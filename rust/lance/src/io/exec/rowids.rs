@@ -8,8 +8,12 @@ use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, cast::AsArray, type
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::common::ColumnStatistics;
 use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::ChildStats;
+use datafusion::physical_plan::StatisticsArgs;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr::EquivalenceProperties;
@@ -17,13 +21,11 @@ use datafusion_physical_plan::Statistics;
 use datafusion_physical_plan::execution_plan::CardinalityEffect;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
-use lance_core::utils::address::RowAddress;
-use lance_core::utils::deletion::DeletionVector;
 use lance_core::{
     Error as LanceError, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_OFFSET, ROW_OFFSET_FIELD,
     Result as LanceResult,
 };
-use lance_table::rowids::RowIdIndex;
+use lance_table::rowids::{FragmentRowOffset, RowIdIndex, compute_row_offset_array};
 
 use crate::Dataset;
 use crate::dataset::rowids::get_row_id_index;
@@ -259,6 +261,13 @@ impl ExecutionPlan for AddRowAddrExec {
         vec![false]
     }
 
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
@@ -288,11 +297,16 @@ impl ExecutionPlan for AddRowAddrExec {
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 
-    fn partition_statistics(
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
         &self,
-        partition: Option<usize>,
-    ) -> Result<Arc<datafusion::physical_plan::Statistics>> {
-        let mut stats = Arc::unwrap_or_clone(self.input.partition_statistics(partition)?);
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let mut stats = Statistics::clone(&input_stats[0]);
 
         let row_id_col_stats = stats.column_statistics.get(self.rowid_pos).ok_or_else(|| {
             DataFusionError::Internal("RowAddrExec: rowid column stats not found".into())
@@ -339,14 +353,6 @@ impl ExecutionPlan for AddRowAddrExec {
     }
 }
 
-#[derive(Debug)]
-struct FragInfo {
-    // The dataset offset of the first row in the fragment
-    row_offset: u64,
-    // The key is the cumulative row offset in the fragment, the value is the number of rows deleted so far
-    deletion_vector: Option<Arc<DeletionVector>>,
-}
-
 /// Add a `_rowoffset` column to a stream of record batches that have a `_rowaddr` column.
 ///
 /// The row offset is the number of rows between the current row and the first row in the dataset.
@@ -354,14 +360,14 @@ struct FragInfo {
 pub struct AddRowOffsetExec {
     input: Arc<dyn ExecutionPlan>,
     row_addr_pos: usize,
-    frag_id_to_offset: Arc<HashMap<u32, FragInfo>>,
+    frag_id_to_offset: Arc<HashMap<u32, FragmentRowOffset>>,
     properties: Arc<PlanProperties>,
 }
 
 impl AddRowOffsetExec {
     fn internal_new(
         input: Arc<dyn ExecutionPlan>,
-        frag_id_to_offset: Arc<HashMap<u32, FragInfo>>,
+        frag_id_to_offset: Arc<HashMap<u32, FragmentRowOffset>>,
     ) -> LanceResult<Self> {
         let input_schema = input.schema();
         let row_addr_pos = input_schema.index_of(ROW_ADDR).map_err(|_| {
@@ -404,94 +410,27 @@ impl AddRowOffsetExec {
         input: Arc<dyn ExecutionPlan>,
         dataset: Arc<Dataset>,
     ) -> LanceResult<Self> {
-        let frag_id_to_offset = Self::compute_frag_id_to_offset(dataset).await?;
-        Self::internal_new(input, frag_id_to_offset)
-    }
-
-    async fn compute_frag_id_to_offset(
-        dataset: Arc<Dataset>,
-    ) -> LanceResult<Arc<HashMap<u32, FragInfo>>> {
-        let mut frag_id_to_offset = HashMap::new();
-        let mut row_offset = 0;
-        for frag in dataset.get_fragments() {
-            let deletion_vector = frag.get_deletion_vector().await?;
-            frag_id_to_offset.insert(
-                frag.id() as u32,
-                FragInfo {
-                    row_offset,
-                    deletion_vector,
-                },
-            );
-            // Should be sync unless the dataset was written by an extremely old lance version
-            row_offset += frag.count_rows(None).await? as u64;
-        }
-
-        Ok(Arc::new(frag_id_to_offset))
+        let offsets = dataset
+            .table_view()
+            .to_table()
+            .fragment_row_offsets()
+            .await?;
+        Self::internal_new(input, Arc::new(offsets))
     }
 
     pub async fn compute_row_offset_array(
         row_addr: &ArrayRef,
         dataset: Arc<Dataset>,
     ) -> Result<ArrayRef> {
-        let frag_id_to_offset = Self::compute_frag_id_to_offset(dataset).await?;
-        Self::compute_row_offsets(row_addr, frag_id_to_offset.as_ref())
-    }
-
-    fn compute_row_offsets(
-        row_addr: &ArrayRef,
-        frag_id_to_offset: &HashMap<u32, FragInfo>,
-    ) -> Result<ArrayRef> {
-        let row_addr_values = row_addr.as_primitive::<UInt64Type>().values();
-        let mut row_offsets = vec![0; row_addr_values.len()];
-        // The deletion iterator only moves forward, so compute in address order and
-        // scatter the offsets back into input order.
-        let mut sorted_row_indices = (0..row_addr_values.len()).collect::<Vec<_>>();
-        sorted_row_indices.sort_unstable_by_key(|index| row_addr_values[*index]);
-
-        let mut last_frag_id = u32::MAX;
-        let mut last_frag_offset = 0;
-        let mut last_frag_delete_count = 0;
-        let mut dv_iter = None;
-
-        for row_index in sorted_row_indices {
-            let addr = RowAddress::new_from_u64(row_addr_values[row_index]);
-            let frag_id = addr.fragment_id();
-            if frag_id != last_frag_id {
-                last_frag_id = frag_id;
-                let Some(frag_info) = frag_id_to_offset.get(&frag_id) else {
-                    return Err(DataFusionError::External(Box::new(LanceError::internal(
-                        format!(
-                            "A row address referred to a fragment {} that wasn't in the frag_id_to_offset map",
-                            frag_id
-                        ),
-                    ))));
-                };
-                last_frag_offset = frag_info.row_offset;
-                last_frag_delete_count = 0;
-                dv_iter = frag_info
-                    .deletion_vector
-                    .as_ref()
-                    .map(|dv| dv.to_sorted_iter().peekable());
-            }
-
-            let row_offset = addr.row_offset();
-            if let Some(dv_iter) = &mut dv_iter {
-                while dv_iter.peek().is_some() {
-                    if *dv_iter.peek().unwrap() < row_offset {
-                        dv_iter.next();
-                        last_frag_delete_count += 1;
-                    } else {
-                        break;
-                    }
-                }
-                row_offsets[row_index] =
-                    last_frag_offset + row_offset as u64 - last_frag_delete_count as u64;
-            } else {
-                row_offsets[row_index] = last_frag_offset + row_offset as u64;
-            }
-        }
-
-        Ok(Arc::new(UInt64Array::from(row_offsets)))
+        let frag_id_to_offset = dataset
+            .table_view()
+            .to_table()
+            .fragment_row_offsets()
+            .await?;
+        Ok(Arc::new(compute_row_offset_array(
+            row_addr.as_primitive::<UInt64Type>(),
+            &frag_id_to_offset,
+        )?))
     }
 }
 
@@ -526,8 +465,22 @@ impl ExecutionPlan for AddRowOffsetExec {
         vec![false]
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
-        self.input.partition_statistics(partition)
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let mut stats = Statistics::clone(&input_stats[0]);
+        stats
+            .column_statistics
+            .push(ColumnStatistics::new_unknown());
+        // The input's byte count excludes the appended row-offset array.
+        stats.total_byte_size = Precision::Absent;
+        Ok(Arc::new(stats))
     }
 
     fn supports_limit_pushdown(&self) -> bool {
@@ -536,6 +489,13 @@ impl ExecutionPlan for AddRowOffsetExec {
 
     fn cardinality_effect(&self) -> CardinalityEffect {
         CardinalityEffect::Equal
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -569,8 +529,8 @@ impl ExecutionPlan for AddRowOffsetExec {
             let frag_id_to_offset = frag_id_to_offset.clone();
             async move {
                 let batch = batch?;
-                let row_addr = batch.column(row_addr_pos);
-                let row_offsets = Self::compute_row_offsets(row_addr, frag_id_to_offset.as_ref())?;
+                let row_addr = batch.column(row_addr_pos).as_primitive::<UInt64Type>();
+                let row_offsets = compute_row_offset_array(row_addr, frag_id_to_offset.as_ref())?;
                 let mut columns = batch.columns().to_vec();
                 columns.push(Arc::new(row_offsets));
                 Ok(RecordBatch::try_new(schema.clone(), columns)?)
@@ -585,12 +545,19 @@ impl ExecutionPlan for AddRowOffsetExec {
 
 #[cfg(test)]
 mod test {
-    use arrow_array::{Int32Array, RecordBatchIterator};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow_array::{Int32Array, RecordBatchIterator, record_batch};
     use arrow_schema::{DataType, Field};
+    use datafusion::physical_plan::StatisticsArgs;
+    use datafusion::physical_plan::StatisticsContext;
     use datafusion::{datasource::memory::MemorySourceConfig, prelude::SessionContext};
     use futures::TryStreamExt;
     use lance_core::{ROW_ADDR, ROW_ID_FIELD};
     use lance_datafusion::exec::OneShotExec;
+    use lance_io::object_store::WrappingObjectStore;
+    use lance_table::io::deletion::DELETIONS_DIR;
+    use rstest::rstest;
 
     use crate::dataset::WriteParams;
 
@@ -721,7 +688,9 @@ mod test {
         let memory_exec =
             MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], schema, None).unwrap();
         let exec = AddRowAddrExec::try_new(memory_exec, dataset.clone(), 0).unwrap();
-        let stats = exec.partition_statistics(None).unwrap();
+        let stats = StatisticsContext::new()
+            .compute(&exec, &StatisticsArgs::new())
+            .unwrap();
         let result = apply_to_batch(batch, dataset).await.unwrap();
 
         assert_eq!(stats.num_rows, Precision::Exact(3));
@@ -736,26 +705,523 @@ mod test {
         assert_eq!(stats.total_byte_size, Precision::Exact(actual_byte_size));
     }
 
-    #[test]
-    fn test_row_offsets_with_unsorted_addresses() {
-        let row_addrs: ArrayRef = Arc::new(UInt64Array::from(vec![
-            u64::from(RowAddress::new_from_parts(0, 100)),
-            u64::from(RowAddress::new_from_parts(0, 50)),
-        ]));
-        let frag_id_to_offset = HashMap::from([(
-            0,
-            FragInfo {
-                row_offset: 1_000,
-                deletion_vector: Some(Arc::new(DeletionVector::from_iter([10, 60]))),
-            },
-        )]);
+    #[rstest]
+    #[case::global(None, false)]
+    #[case::first_partition(Some(0), false)]
+    #[case::second_partition(Some(1), false)]
+    #[case::unknown(None, true)]
+    fn test_row_offset_statistics(
+        #[case] partition: Option<usize>,
+        #[case] has_unknown_statistics: bool,
+    ) {
+        let batch = record_batch!(
+            ("payload", Utf8, [Some("a"), None]),
+            (ROW_ADDR, UInt64, [0, 1])
+        )
+        .unwrap();
+        let input: Arc<dyn ExecutionPlan> = if has_unknown_statistics {
+            Arc::new(OneShotExec::from_batch(batch))
+        } else {
+            MemorySourceConfig::try_new_exec(
+                &[vec![batch.clone()], vec![batch.slice(0, 1)]],
+                batch.schema(),
+                None,
+            )
+            .unwrap()
+        };
+        let args = StatisticsArgs::new().with_partition(partition);
+        let input_stats = StatisticsContext::new()
+            .compute(input.as_ref(), &args)
+            .unwrap();
+        let exec = AddRowOffsetExec::internal_new(input.clone(), Arc::new(HashMap::new())).unwrap();
+        let stats = StatisticsContext::new().compute(&exec, &args).unwrap();
 
-        let row_offsets =
-            AddRowOffsetExec::compute_row_offsets(&row_addrs, &frag_id_to_offset).unwrap();
-
+        assert_eq!(stats.column_statistics.len(), exec.schema().fields().len());
+        assert_eq!(stats.num_rows, input_stats.num_rows);
         assert_eq!(
-            row_offsets.as_primitive::<UInt64Type>().values(),
-            &[1_098, 1_049]
+            stats.column_statistics[..input_stats.column_statistics.len()],
+            input_stats.column_statistics
         );
+        assert_eq!(
+            stats.column_statistics.last().unwrap(),
+            &ColumnStatistics::new_unknown()
+        );
+        // Even an exact input size excludes the newly allocated row-offset array.
+        assert_eq!(stats.total_byte_size, Precision::Absent);
+        if !has_unknown_statistics {
+            assert!(matches!(input_stats.total_byte_size, Precision::Exact(_)));
+        }
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(input.as_ref(), &args)
+                .unwrap(),
+            input_stats
+        );
+    }
+
+    /// Forwards every request, but for deletion-file reads records how many
+    /// were in flight at once. Instantaneous reads never overlap, so a short
+    /// delay on just those reads is what makes concurrency observable.
+    #[derive(Debug)]
+    struct DeletionReadCounter {
+        target: Arc<dyn object_store::ObjectStore>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+    }
+
+    impl DeletionReadCounter {
+        fn is_deletion_path(location: &object_store::path::Path) -> bool {
+            location.as_ref().contains(DELETIONS_DIR)
+        }
+
+        async fn enter(&self) {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl std::fmt::Display for DeletionReadCounter {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "DeletionReadCounter({})", self.target)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for DeletionReadCounter {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.target.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.target.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if Self::is_deletion_path(location) {
+                self.enter().await;
+            }
+            self.target.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &object_store::path::Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<bytes::Bytes>> {
+            if Self::is_deletion_path(location) {
+                self.enter().await;
+            }
+            self.target.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.target.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.target.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.target.copy_opts(from, to, opts).await
+        }
+    }
+
+    /// Installs a [`DeletionReadCounter`] around a dataset's object store.
+    #[derive(Debug)]
+    struct DeletionReadCounterWrapper {
+        max_in_flight: Arc<AtomicUsize>,
+    }
+
+    impl WrappingObjectStore for DeletionReadCounterWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(DeletionReadCounter {
+                target: original,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                max_in_flight: self.max_in_flight.clone(),
+            })
+        }
+
+        // The counter only observes reads, so listings keep their pushdown.
+        fn wrap_paginated(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            Some(original)
+        }
+    }
+
+    /// Planning a `_rowoffset` scan fetches one deletion file per fragment that
+    /// has one. Those reads must overlap instead of going out one fragment at a
+    /// time, or planning pays one read latency per fragment with a deletion
+    /// file.
+    #[tokio::test]
+    async fn test_row_offset_planning_overlaps_deletion_reads() {
+        const NUM_FRAGMENTS: usize = 32;
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter(
+                (0..NUM_FRAGMENTS * 2).map(|i| i as i32),
+            ))],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), NUM_FRAGMENTS);
+        // One deletion per fragment, so every fragment has a deletion file to fetch.
+        dataset.delete("i % 2 = 0").await.unwrap();
+
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let dataset = dataset
+            .with_object_store_wrappers([Arc::new(DeletionReadCounterWrapper {
+                max_in_flight: max_in_flight.clone(),
+            }) as Arc<dyn WrappingObjectStore>]);
+
+        let mut scan = dataset.scan();
+        scan.project(&[ROW_OFFSET]).unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+
+        // One survivor per fragment, so the live row offsets are 0..NUM_FRAGMENTS.
+        let offsets = batch[ROW_OFFSET].as_primitive::<UInt64Type>().values();
+        assert_eq!(offsets, &(0..NUM_FRAGMENTS as u64).collect::<Vec<_>>()[..]);
+
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "deletion-file reads during _rowoffset planning should overlap, but max in-flight was {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+    }
+}
+
+/// Add a `_rowid` column to a stream of record batches that have a `_rowaddr`.
+///
+/// The inverse of [`AddRowAddrExec`], and needed for the same reason in the
+/// other direction: a plan that identifies its rows physically -- full-text
+/// search ranks and pages on the row address its postings store -- still has to
+/// hand back the logical row id when the caller projected one. Translating here,
+/// above the plan's own ordering and fetch, keeps the identifier the plan ranks
+/// on out of it: the row id is an output column, not a sort key.
+///
+/// A dataset without stable row ids needs no translation at all, since a row id
+/// *is* a row address there; the `_rowaddr` column is then copied under its
+/// other name.
+///
+/// The lookup is built from the fragments the batches actually name, not from
+/// the whole manifest: this node sits above the plan's fetch, so a bounded
+/// query hands it `limit` rows spanning a handful of fragments, and building
+/// the whole dataset's would read every live fragment's row id sequence and
+/// deletion vector to answer for a few.
+#[derive(Clone)]
+pub struct AddRowIdExec {
+    input: Arc<dyn ExecutionPlan>,
+    dataset: Arc<Dataset>,
+    rowaddr_pos: usize,
+    rowid_pos: usize,
+    output_schema: SchemaRef,
+    properties: Arc<PlanProperties>,
+    metrics: ExecutionPlanMetricsSet,
+}
+
+type RowAddrToRowIdLookup = Box<dyn Fn(u64) -> Option<u64> + Send + Sync>;
+
+/// A `row_addr -> row_id` lookup grown to cover the fragments asked of it.
+///
+/// One stream's batches usually repeat the same few fragments, so the built
+/// lookup is kept and only rebuilt when a batch names a fragment it does not
+/// already cover -- rebuilt over the union, so it never shrinks.
+#[derive(Default)]
+struct FragmentScopedLookup {
+    covered: std::collections::BTreeSet<u32>,
+    lookup: Option<RowAddrToRowIdLookup>,
+}
+
+impl FragmentScopedLookup {
+    /// The lookup, extended if `fragment_ids` reaches past what it covers.
+    async fn get(
+        &mut self,
+        dataset: &Dataset,
+        fragment_ids: impl IntoIterator<Item = u32>,
+    ) -> LanceResult<&RowAddrToRowIdLookup> {
+        let before = self.covered.len();
+        self.covered.extend(fragment_ids);
+        if self.lookup.is_none() || self.covered.len() != before {
+            let scope = self.covered.iter().copied().collect::<Vec<_>>();
+            let lookup =
+                crate::dataset::rowids::live_row_addr_to_row_id_lookup(dataset, scope).await?;
+            self.lookup = Some(Box::new(lookup) as RowAddrToRowIdLookup);
+        }
+        Ok(self
+            .lookup
+            .as_ref()
+            .expect("the lookup was just built if it was missing"))
+    }
+}
+
+impl AddRowIdExec {
+    /// `rowid_pos` is where the new column lands in the output schema.
+    ///
+    /// # Errors
+    ///
+    /// If the input schema has no `_rowaddr` column.
+    pub fn try_new(
+        input: Arc<dyn ExecutionPlan>,
+        dataset: Arc<Dataset>,
+        rowid_pos: usize,
+    ) -> Result<Self> {
+        let input_schema = input.schema();
+        let rowaddr_pos = input_schema
+            .fields()
+            .iter()
+            .position(|field| field.name() == ROW_ADDR)
+            .ok_or_else(|| {
+                DataFusionError::Internal("rowaddr field not found in input schema".into())
+            })?;
+        let mut fields = input_schema.fields().iter().cloned().collect::<Vec<_>>();
+        fields.insert(rowid_pos, Arc::new(lance_core::ROW_ID_FIELD.clone()));
+        let output_schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            input_schema.metadata().clone(),
+        ));
+        let properties = Arc::new(
+            input
+                .properties()
+                .as_ref()
+                .clone()
+                .with_eq_properties(EquivalenceProperties::new(output_schema.clone())),
+        );
+        Ok(Self {
+            input,
+            dataset,
+            rowaddr_pos,
+            rowid_pos,
+            output_schema,
+            properties,
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
+    }
+
+    fn compute_row_ids(
+        row_addrs: &ArrayRef,
+        lookup: Option<&RowAddrToRowIdLookup>,
+    ) -> Result<ArrayRef> {
+        let Some(lookup) = lookup else {
+            // No stable row ids: the address is the row id.
+            return Ok(row_addrs.clone());
+        };
+        let values = row_addrs.as_primitive_opt::<UInt64Type>().ok_or_else(|| {
+            DataFusionError::Internal("AddRowIdExec: rowaddr column is not a UInt64Array".into())
+        })?;
+        let mut builder = arrow::array::UInt64Builder::with_capacity(values.len());
+        for row_addr in values.iter() {
+            // An address with no live row id is one the dataset no longer
+            // stores; a null row id reports that rather than inventing one.
+            match row_addr.and_then(lookup) {
+                Some(row_id) => builder.append_value(row_id),
+                None => builder.append_null(),
+            }
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+
+    fn do_execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::context::TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let input_stream = self.input.execute(partition, context)?;
+        let rowaddr_pos = self.rowaddr_pos;
+        let rowid_pos = self.rowid_pos;
+        let output_schema = self.output_schema.clone();
+        let dataset = self.dataset.clone();
+        let translates = dataset.manifest.uses_stable_row_ids();
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let elapsed_compute = baseline.elapsed_compute().clone();
+        // Per stream, not per node: the batches of one partition share it, and
+        // nothing is built until a batch names the fragments to build it over.
+        let lookup = Arc::new(tokio::sync::Mutex::new(FragmentScopedLookup::default()));
+        let stream = input_stream.then(move |batch_result| {
+            let output_schema = output_schema.clone();
+            let dataset = dataset.clone();
+            let lookup = lookup.clone();
+            let elapsed_compute = elapsed_compute.clone();
+            async move {
+                let batch = batch_result?;
+                let row_addrs = batch.column(rowaddr_pos).clone();
+                let row_ids = if translates {
+                    let values = row_addrs.as_primitive_opt::<UInt64Type>().ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "AddRowIdExec: rowaddr column is not a UInt64Array".into(),
+                        )
+                    })?;
+                    let fragment_ids = values.iter().flatten().map(|addr| {
+                        lance_core::utils::address::RowAddress::from(addr).fragment_id()
+                    });
+                    let mut lookup = lookup.lock().await;
+                    let lookup = lookup.get(&dataset, fragment_ids).await?;
+                    let _t = elapsed_compute.timer();
+                    Self::compute_row_ids(&row_addrs, Some(lookup))?
+                } else {
+                    let _t = elapsed_compute.timer();
+                    Self::compute_row_ids(&row_addrs, None)?
+                };
+
+                let mut columns = Vec::with_capacity(batch.num_columns() + 1);
+                let existing_columns = batch.columns();
+                columns.extend_from_slice(&existing_columns[..rowid_pos]);
+                columns.push(row_ids);
+                columns.extend_from_slice(&existing_columns[rowid_pos..]);
+                Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
+            }
+        });
+        let stream = stream.map(move |batch| {
+            let poll = baseline.record_poll(std::task::Poll::Ready(Some(batch)));
+            match poll {
+                std::task::Poll::Ready(Some(b)) => b,
+                _ => unreachable!("record_poll preserves Ready(Some) input"),
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.output_schema.clone(),
+            stream,
+        )))
+    }
+}
+
+impl std::fmt::Debug for AddRowIdExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("AddRowIdExec")
+            .field("rowaddr_pos", &self.rowaddr_pos)
+            .field("rowid_pos", &self.rowid_pos)
+            .finish()
+    }
+}
+
+impl DisplayAs for AddRowIdExec {
+    fn fmt_as(
+        &self,
+        _format_type: DisplayFormatType,
+        f: &mut std::fmt::Formatter,
+    ) -> std::fmt::Result {
+        write!(f, "AddRowIdExec")
+    }
+}
+
+impl ExecutionPlan for AddRowIdExec {
+    fn name(&self) -> &str {
+        "AddRowIdExec"
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.output_schema.clone()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return Err(DataFusionError::Internal(
+                "AddRowIdExec: invalid number of children".into(),
+            ));
+        }
+        Ok(Arc::new(Self::try_new(
+            children.into_iter().next().unwrap(),
+            self.dataset.clone(),
+            self.rowid_pos,
+        )?))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::context::TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let schema = self.schema();
+        let this = self.clone();
+        let stream = futures::stream::once(async move { this.do_execute(partition, context) });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream.try_flatten(),
+        )))
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
     }
 }

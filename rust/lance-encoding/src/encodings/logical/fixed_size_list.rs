@@ -13,14 +13,15 @@ use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, StructArra
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::DataType;
 use futures::{FutureExt, future::BoxFuture};
-use lance_arrow::deepcopy::deep_copy_nulls;
+use lance_arrow::{DataTypeExt, FieldExt, deepcopy::deep_copy_nulls};
 use lance_core::{Error, Result};
 
+use super::primitive::fixed_width_decoded_bytes;
 use crate::{
     decoder::{
-        DecodedArray, FilterExpression, ScheduledScanLine, SchedulerContext,
-        StructuralDecodeArrayTask, StructuralFieldDecoder, StructuralFieldScheduler,
-        StructuralSchedulingJob,
+        DecodedArray, DrainLimit, FilterExpression, MessageType, RepeatedSizeEstimate,
+        ScheduledScanLine, SchedulerContext, StructuralDecodeArrayTask, StructuralFieldDecoder,
+        StructuralFieldScheduler, StructuralSchedulingJob,
     },
     encoder::{EncodeTask, FieldEncoder, OutOfLineBuffers},
     repdef::RepDefBuilder,
@@ -88,6 +89,10 @@ impl FieldEncoder for FixedSizeListStructuralEncoder {
             row_number,
             num_rows * dimension as u64,
         )
+    }
+
+    fn prepare_for_flush(&mut self) {
+        self.child.prepare_for_flush();
     }
 
     fn flush(&mut self, external_buffers: &mut OutOfLineBuffers) -> Result<Vec<EncodeTask>> {
@@ -182,30 +187,167 @@ impl StructuralFieldScheduler for StructuralFixedSizeListScheduler {
 }
 
 #[derive(Debug)]
+pub(crate) struct ReusableFixedSizeListScheduler {
+    child: Box<dyn crate::decoder::ReusableFieldScheduler>,
+    dimension: u64,
+}
+
+impl ReusableFixedSizeListScheduler {
+    pub(crate) fn new(
+        child: Box<dyn crate::decoder::ReusableFieldScheduler>,
+        dimension: i32,
+    ) -> Self {
+        Self {
+            child,
+            dimension: dimension as u64,
+        }
+    }
+
+    fn child_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Range<u64>>> {
+        ranges
+            .iter()
+            .map(|range| {
+                let start = range.start.checked_mul(self.dimension).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "fixed-size-list child range start overflowed: {} * {}",
+                        range.start, self.dimension
+                    ))
+                })?;
+                let end = range.end.checked_mul(self.dimension).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "fixed-size-list child range end overflowed: {} * {}",
+                        range.end, self.dimension
+                    ))
+                })?;
+                Ok(start..end)
+            })
+            .collect()
+    }
+}
+
+impl StructuralFieldScheduler for ReusableFixedSizeListScheduler {
+    fn schedule_ranges<'a>(
+        &'a self,
+        ranges: &[Range<u64>],
+        filter: &FilterExpression,
+    ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+        let child_ranges = self.child_ranges(ranges)?;
+        let child = self.child.schedule_ranges(&child_ranges, filter)?;
+        Ok(Box::new(StructuralFixedSizeListSchedulingJob::new(
+            child,
+            self.dimension,
+        )))
+    }
+
+    fn initialize<'a>(
+        &'a mut self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        let child_ranges = match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => Some(child_ranges),
+            Some(Err(error)) => return std::future::ready(Err(error)).boxed(),
+            None => None,
+        };
+        async move {
+            self.child
+                .initialize(child_ranges.as_deref(), filter, context)
+                .await
+        }
+        .boxed()
+    }
+}
+
+impl crate::decoder::ReusableFieldScheduler for ReusableFixedSizeListScheduler {
+    fn try_pin_initialized(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        pinned: &mut crate::decoder::PinnedPages,
+    ) -> bool {
+        match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => self.child.try_pin_initialized(Some(&child_ranges), pinned),
+            Some(Err(_)) => false,
+            None => self.child.try_pin_initialized(None, pinned),
+        }
+    }
+
+    fn initialize_and_pin<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<crate::decoder::PinnedPages>> {
+        let child_ranges = match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => Some(child_ranges),
+            Some(Err(error)) => return std::future::ready(Err(error)).boxed(),
+            None => None,
+        };
+        async move {
+            self.child
+                .initialize_and_pin(child_ranges.as_deref(), filter, context)
+                .await
+        }
+        .boxed()
+    }
+}
+
+#[derive(Debug)]
 struct StructuralFixedSizeListSchedulingJob<'a> {
     child: Box<dyn StructuralSchedulingJob + 'a>,
     dimension: u64,
+    remainder: u64,
+    pending_decoders: Vec<MessageType>,
 }
 
 impl<'a> StructuralFixedSizeListSchedulingJob<'a> {
     fn new(child: Box<dyn StructuralSchedulingJob + 'a>, dimension: u64) -> Self {
-        Self { child, dimension }
+        Self {
+            child,
+            dimension,
+            remainder: 0,
+            pending_decoders: Vec::new(),
+        }
     }
 }
 
 impl StructuralSchedulingJob for StructuralFixedSizeListSchedulingJob<'_> {
     fn schedule_next(&mut self, context: &mut SchedulerContext) -> Result<Vec<ScheduledScanLine>> {
-        // Get the child's scan lines (scheduled in terms of child struct rows)
-        let child_scan_lines = self.child.schedule_next(context)?;
+        let mut out = Vec::new();
+        let mut pending_decoders = std::mem::take(&mut self.pending_decoders);
+        loop {
+            // Get the child's scan lines (scheduled in terms of child struct rows)
+            let child_scan_lines = self.child.schedule_next(context)?;
+            if child_scan_lines.is_empty() {
+                if !pending_decoders.is_empty() {
+                    out.push(ScheduledScanLine {
+                        decoders: pending_decoders,
+                        rows_scheduled: 0,
+                    });
+                }
+                return Ok(out);
+            }
 
-        // Scale down rows_scheduled by dimension to convert from child rows to FSL rows
-        Ok(child_scan_lines
-            .into_iter()
-            .map(|scan_line| ScheduledScanLine {
-                decoders: scan_line.decoders,
-                rows_scheduled: scan_line.rows_scheduled / self.dimension,
-            })
-            .collect())
+            // Carry child-row remainders across scan lines so shards that split
+            // mid-parent-row never drop parent FSL rows, and keep pulling until
+            // at least one parent row is complete (parent struct treats empty as EOF).
+            for scan_line in child_scan_lines {
+                pending_decoders.extend(scan_line.decoders);
+                let total = self.remainder + scan_line.rows_scheduled;
+                let rows_scheduled = total / self.dimension;
+                self.remainder = total % self.dimension;
+                if rows_scheduled > 0 {
+                    out.push(ScheduledScanLine {
+                        decoders: std::mem::take(&mut pending_decoders),
+                        rows_scheduled,
+                    });
+                }
+            }
+            if !out.is_empty() {
+                self.pending_decoders = pending_decoders;
+                return Ok(out);
+            }
+        }
     }
 }
 
@@ -225,7 +367,83 @@ impl StructuralFixedSizeListDecoder {
     }
 }
 
+fn has_unsupported_packed_or_blob_field(field: &arrow_schema::Field) -> Result<bool> {
+    if field.is_blob()
+        || field.is_packed_struct()
+            && (!matches!(field.data_type(), DataType::Struct(fields) if !fields.is_empty())
+                || fixed_width_decoded_bytes(field.data_type(), 0, field.is_nullable())?.is_none())
+    {
+        return Ok(true);
+    }
+    match field.data_type() {
+        DataType::Struct(fields) => {
+            for field in fields {
+                if has_unsupported_packed_or_blob_field(field)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        DataType::FixedSizeList(child, _)
+        | DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::Map(child, _) => has_unsupported_packed_or_blob_field(child),
+        _ => Ok(false),
+    }
+}
+
 impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
+    fn max_rows_to_drain(&self, num_rows: u64, byte_budget: u64) -> Result<DrainLimit> {
+        let dimension = match &self.data_type {
+            DataType::FixedSizeList(_, dimension) => *dimension as u64,
+            _ => {
+                return Err(Error::internal(
+                    "FixedSizeListDecoder has non-FSL data type".to_string(),
+                ));
+            }
+        };
+        if dimension == 0 {
+            return Ok(DrainLimit {
+                rows: num_rows,
+                bytes: 0,
+                dictionary_rows: None,
+            });
+        }
+
+        let child_rows = num_rows.checked_mul(dimension).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Planning {} FixedSizeList rows with dimension {} overflows child row count",
+                num_rows, dimension
+            ))
+        })?;
+        let child_limit = self.child.max_rows_to_drain(child_rows, byte_budget)?;
+        let safe_rows = child_limit.rows / dimension;
+        let dictionary_rows = child_limit
+            .dictionary_rows
+            .map(|dictionary_rows| dictionary_rows / dimension);
+        if safe_rows == 0 {
+            return Ok(DrainLimit {
+                rows: 0,
+                bytes: 0,
+                dictionary_rows,
+            });
+        }
+
+        let planned_child_rows = safe_rows * dimension;
+        let bytes = if planned_child_rows == child_limit.rows {
+            child_limit.bytes
+        } else {
+            self.child
+                .max_rows_to_drain(planned_child_rows, byte_budget)?
+                .bytes
+        };
+        Ok(DrainLimit {
+            rows: safe_rows,
+            bytes,
+            dictionary_rows,
+        })
+    }
+
     fn accept_page(&mut self, child: crate::decoder::LoadedPageShard) -> Result<()> {
         self.child.accept_page(child)
     }
@@ -244,12 +462,111 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
         Ok(Box::new(StructuralFixedSizeListDecodeTask::new(
             child_task,
             self.data_type.clone(),
-            num_rows,
         )))
     }
 
     fn data_type(&self) -> &DataType {
         &self.data_type
+    }
+
+    fn decoded_repeated_bytes(&self, num_rows: u64) -> Result<RepeatedSizeEstimate> {
+        if num_rows == 0 {
+            return Ok(RepeatedSizeEstimate::default());
+        }
+        let DataType::FixedSizeList(child_field, dimension) = &self.data_type else {
+            return Err(Error::internal(
+                "FixedSizeListDecoder has non-FSL data type",
+            ));
+        };
+        let has_supported_children = match child_field.data_type() {
+            DataType::Struct(_) if child_field.is_packed_struct() => {
+                fixed_width_decoded_bytes(child_field.data_type(), 0, child_field.is_nullable())?
+                    .is_some()
+            }
+            DataType::Struct(fields) if !fields.is_empty() => fields.iter().all(|field| {
+                // byte_width_opt also accepts primitive FSL, whose repeated
+                // composition is outside this structural FSL bound.
+                !matches!(field.data_type(), DataType::FixedSizeList(..))
+                    && (field.data_type().byte_width_opt().is_some()
+                        || matches!(
+                            field.data_type(),
+                            DataType::Null
+                                | DataType::Boolean
+                                | DataType::Utf8
+                                | DataType::Binary
+                                | DataType::LargeUtf8
+                                | DataType::LargeBinary
+                        ))
+            }),
+            _ => false,
+        };
+        if !has_supported_children || has_unsupported_packed_or_blob_field(child_field)? {
+            return Err(Error::not_supported(format!(
+                "Repeated FixedSizeList byte planning requires a nonempty ordinary Struct with scalar children or a fixed-width packed Struct, got {child_field:?}"
+            )));
+        }
+        let dimension = u64::try_from(*dimension)
+            .ok()
+            .filter(|&dimension| dimension > 0)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "FixedSizeList dimension must be positive, got {dimension}"
+                ))
+            })?;
+        let child_rows = num_rows.checked_mul(dimension).ok_or_else(|| {
+            Error::not_supported(format!(
+                "Planning {num_rows} repeated FixedSizeList rows with dimension {dimension} overflows child row count"
+            ))
+        })?;
+        // Scheduling and draining scale the requested row domain by dimension.
+        let mut estimate = self.child.decoded_repeated_bytes(child_rows)?;
+        // Keep the child's full level bound: empty/null enclosing lists and
+        // partial boundary chunks need not contain whole groups of FSL values.
+        // It bounds both FSL slots and every enclosing List/Struct layer.
+        estimate.bytes = estimate
+            .bytes
+            .checked_add(estimate.max_items.div_ceil(8))
+            .ok_or_else(|| {
+                Error::not_supported("Repeated FixedSizeList bytes plus validity overflowed u64")
+            })?;
+        Ok(estimate)
+    }
+
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        let DataType::FixedSizeList(child_field, dimension) = &self.data_type else {
+            return Err(Error::internal(
+                "FixedSizeListDecoder has non-FSL data type",
+            ));
+        };
+        // Fixed-width packed children include inherited validity in their schema
+        // bound. Other packed schemas and blob payloads need separate bounds.
+        if has_unsupported_packed_or_blob_field(child_field)? {
+            return Err(Error::not_supported(
+                "FixedSizeList byte planning is unavailable for unsupported packed Struct or blob children",
+            ));
+        }
+        let dimension = u64::try_from(*dimension)
+            .ok()
+            .filter(|&dimension| dimension > 0)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "FixedSizeList dimension must be positive, got {dimension}"
+                ))
+            })?;
+        let child_rows = num_rows.checked_mul(dimension).ok_or_else(|| {
+            Error::not_supported(format!(
+                "Planning {num_rows} FixedSizeList rows with dimension {dimension} overflows child row count"
+            ))
+        })?;
+        let child_bytes = self.child.decoded_bytes(child_rows)?;
+        // The rep/def layer may restore a bitmap even when this field has no
+        // nulls. Reserve one parent bit per row in addition to child validity.
+        child_bytes
+            .checked_add(num_rows.div_ceil(8))
+            .ok_or_else(|| Error::not_supported("FixedSizeList bytes plus validity overflowed u64"))
     }
 }
 
@@ -257,19 +574,13 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
 struct StructuralFixedSizeListDecodeTask {
     child_task: Box<dyn StructuralDecodeArrayTask>,
     data_type: DataType,
-    num_rows: u64,
 }
 
 impl StructuralFixedSizeListDecodeTask {
-    fn new(
-        child_task: Box<dyn StructuralDecodeArrayTask>,
-        data_type: DataType,
-        num_rows: u64,
-    ) -> Self {
+    fn new(child_task: Box<dyn StructuralDecodeArrayTask>, data_type: DataType) -> Self {
         Self {
             child_task,
             data_type,
-            num_rows,
         }
     }
 }
@@ -283,11 +594,21 @@ impl StructuralDecodeArrayTask for StructuralFixedSizeListDecodeTask {
         } = self.child_task.decode()?;
         match &self.data_type {
             DataType::FixedSizeList(child_field, dimension) => {
-                let num_rows = self.num_rows as usize;
-                let validity = repdef.unravel_fsl_validity(num_rows, *dimension as usize)?;
+                let dimension = usize::try_from(*dimension).map_err(|_| {
+                    Error::invalid_input("Fixed-size-list dimension must be positive")
+                })?;
+                if dimension == 0 || !array.len().is_multiple_of(dimension) {
+                    return Err(Error::invalid_input(
+                        "Fixed-size-list child count is not a whole number of slots",
+                    ));
+                }
+                // A surrounding variable list can contain a different number
+                // of FSL values than the top-level rows requested by the scan.
+                let num_rows = array.len() / dimension;
+                let validity = repdef.unravel_fsl_validity(num_rows, dimension)?;
                 let fsl_array = arrow_array::FixedSizeListArray::try_new(
                     child_field.clone(),
-                    *dimension,
+                    dimension as i32,
                     array,
                     validity,
                 )?;
@@ -549,18 +870,25 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use arrow_array::{
-        Array, FixedSizeListArray,
+        Array, ArrayRef, BooleanArray, FixedSizeListArray,
         builder::{Int32Builder, ListBuilder},
         cast::AsArray,
     };
+    use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType, Field, Fields};
+    use lance_arrow::BLOB_META_KEY;
+    use lance_core::{Error, Result};
     use rstest::rstest;
 
-    use super::filter_nested_fsl_garbage;
+    use super::{StructuralFixedSizeListDecoder, filter_nested_fsl_garbage};
     use crate::{
         constants::{
-            STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+            PACKED_STRUCT_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
             STRUCTURAL_ENCODING_MINIBLOCK,
+        },
+        decoder::{
+            LoadedPageShard, RepeatedSizeEstimate, StructuralDecodeArrayTask,
+            StructuralFieldDecoder,
         },
         testing::{
             TestCases, TestEncoding, check_round_trip_encoding_of_data, check_specific_random,
@@ -572,6 +900,200 @@ mod tests {
             Arc::new(Field::new("item", DataType::Struct(struct_fields), true)),
             dimension,
         )
+    }
+
+    #[derive(Debug)]
+    struct RepeatedChildDecoder {
+        data_type: DataType,
+        expected_rows: u64,
+        estimate: RepeatedSizeEstimate,
+    }
+
+    impl StructuralFieldDecoder for RepeatedChildDecoder {
+        fn accept_page(&mut self, _: LoadedPageShard) -> Result<()> {
+            Err(Error::internal("planning-only test decoder"))
+        }
+
+        fn drain(&mut self, _: u64) -> Result<Box<dyn StructuralDecodeArrayTask>> {
+            Err(Error::internal("planning-only test decoder"))
+        }
+
+        fn data_type(&self) -> &DataType {
+            &self.data_type
+        }
+
+        fn decoded_repeated_bytes(&self, num_rows: u64) -> Result<RepeatedSizeEstimate> {
+            assert_eq!(num_rows, self.expected_rows);
+            Ok(self.estimate)
+        }
+    }
+
+    #[test]
+    fn test_repeated_fsl_row_and_item_bounds() {
+        let data_type = make_fsl_struct_type(simple_struct_fields(), 3);
+        let decoder = StructuralFixedSizeListDecoder::new(
+            Box::new(RepeatedChildDecoder {
+                data_type: DataType::Struct(simple_struct_fields()),
+                expected_rows: 6,
+                estimate: RepeatedSizeEstimate {
+                    bytes: 100,
+                    max_items: 23,
+                },
+            }),
+            data_type,
+        );
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let estimate = decoder.decoded_repeated_bytes(2).unwrap();
+        // Boundary chunks and empty/null lists need not align with dimension.
+        assert_eq!(
+            estimate,
+            RepeatedSizeEstimate {
+                bytes: 103,
+                max_items: 23
+            }
+        );
+        assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), estimate);
+    }
+
+    #[rstest]
+    #[case::child_rows(u64::MAX, 0, 1, "child row count")]
+    #[case::fsl_validity(2, u64::MAX, 1, "plus validity")]
+    fn test_repeated_fsl_overflow(
+        #[case] num_rows: u64,
+        #[case] bytes: u64,
+        #[case] max_items: u64,
+        #[case] message: &str,
+    ) {
+        let decoder = StructuralFixedSizeListDecoder::new(
+            Box::new(RepeatedChildDecoder {
+                data_type: DataType::Struct(simple_struct_fields()),
+                expected_rows: 6,
+                estimate: RepeatedSizeEstimate { bytes, max_items },
+            }),
+            make_fsl_struct_type(simple_struct_fields(), 3),
+        );
+        let error = decoder.decoded_repeated_bytes(num_rows).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[rstest]
+    #[case::zero(0)]
+    #[case::negative(-3)]
+    fn test_repeated_fsl_invalid_dimension(#[case] dimension: i32) {
+        let decoder = StructuralFixedSizeListDecoder::new(
+            Box::new(RepeatedChildDecoder {
+                data_type: DataType::Struct(simple_struct_fields()),
+                expected_rows: 0,
+                estimate: RepeatedSizeEstimate::default(),
+            }),
+            make_fsl_struct_type(simple_struct_fields(), dimension),
+        );
+        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("dimension must be positive"));
+    }
+
+    #[rstest]
+    #[case::dictionary(DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)))]
+    #[case::list(DataType::List(Arc::new(Field::new("item", DataType::Int32, true))))]
+    #[case::large_list(DataType::LargeList(Arc::new(Field::new("item", DataType::Int32, true))))]
+    #[case::map(DataType::Map(
+        Arc::new(Field::new("entries", DataType::Struct(simple_struct_fields()), false)),
+        false
+    ))]
+    #[case::primitive_fsl(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::Int32, true)),
+        3
+    ))]
+    #[case::structural_fsl(make_fsl_struct_type(simple_struct_fields(), 3))]
+    #[case::nested_struct(DataType::Struct(simple_struct_fields()))]
+    #[case::utf8_view(DataType::Utf8View)]
+    #[case::binary_view(DataType::BinaryView)]
+    fn test_repeated_fsl_unsupported_scalar(#[case] value_type: DataType) {
+        let fields = vec![Field::new("value", value_type, true)].into();
+        let decoder = StructuralFixedSizeListDecoder::new(
+            Box::new(RepeatedChildDecoder {
+                data_type: DataType::Struct(simple_struct_fields()),
+                expected_rows: 0,
+                estimate: RepeatedSizeEstimate::default(),
+            }),
+            make_fsl_struct_type(fields, 3),
+        );
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("Struct with scalar children"));
+    }
+
+    #[rstest]
+    #[case::packed(PACKED_STRUCT_META_KEY)]
+    #[case::blob(BLOB_META_KEY)]
+    fn test_repeated_fsl_metadata(
+        #[case] metadata_key: &str,
+        #[values(false, true)] on_scalar: bool,
+    ) {
+        let metadata = HashMap::from([(metadata_key.to_string(), "true".to_string())]);
+        let scalar = Field::new("value", DataType::Int32, true);
+        let scalar = if on_scalar {
+            scalar.with_metadata(metadata.clone())
+        } else {
+            scalar
+        };
+        let child = Field::new("item", DataType::Struct(vec![scalar].into()), true);
+        let child = if on_scalar {
+            child
+        } else {
+            child.with_metadata(metadata)
+        };
+        let is_supported = metadata_key == PACKED_STRUCT_META_KEY && !on_scalar;
+        let decoder = StructuralFixedSizeListDecoder::new(
+            Box::new(RepeatedChildDecoder {
+                data_type: child.data_type().clone(),
+                expected_rows: if is_supported { 3 } else { 0 },
+                estimate: RepeatedSizeEstimate {
+                    bytes: 19,
+                    max_items: 7,
+                },
+            }),
+            DataType::FixedSizeList(Arc::new(child), 3),
+        );
+        if is_supported {
+            assert_eq!(
+                decoder.decoded_repeated_bytes(1).unwrap(),
+                RepeatedSizeEstimate {
+                    bytes: 20,
+                    max_items: 7
+                },
+            );
+            return;
+        }
+        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("Struct with scalar children"));
+    }
+
+    #[rstest]
+    #[case::empty_struct(DataType::Struct(Fields::empty()))]
+    #[case::non_struct(DataType::Int32)]
+    fn test_repeated_fsl_unsupported_child(#[case] child_type: DataType) {
+        let decoder = StructuralFixedSizeListDecoder::new(
+            Box::new(RepeatedChildDecoder {
+                data_type: child_type.clone(),
+                expected_rows: 0,
+                estimate: RepeatedSizeEstimate::default(),
+            }),
+            DataType::FixedSizeList(Arc::new(Field::new("item", child_type, true)), 3),
+        );
+        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("Struct with scalar children"));
     }
 
     fn simple_struct_fields() -> Fields {
@@ -734,9 +1256,10 @@ mod tests {
         #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
         encoding: TestEncoding,
         #[values(4096, 1024 * 1024)] page_size: u64,
-        #[values(false, true)] use_slicing: bool,
-        #[values(1, 5, 10)] ingest_batch_count: u32,
+        // Slicing a single ingest batch is a no-op, so that pair is omitted.
+        #[values((false, 1), (false, 5), (false, 10), (true, 5), (true, 10))] ingest: (bool, u32),
     ) {
+        let (use_slicing, ingest_batch_count) = ingest;
         let data_type = make_fsl_struct_type(struct_fields, dimension);
         let mut field_metadata = HashMap::new();
         field_metadata.insert(
@@ -761,6 +1284,37 @@ mod tests {
         let arrow_field = Field::new("test", data_type, true);
         let err = lance_core::datatypes::Field::try_from(&arrow_field).unwrap_err();
         assert!(err.to_string().contains("Unsupported data type"));
+    }
+
+    /// Only fixed-size lists that carry string values are refused. Null lists and
+    /// lists of null items still round-trip.
+    #[rstest]
+    #[case::null_lists(true)]
+    #[case::null_items(false)]
+    #[tokio::test]
+    async fn test_null_fsl_of_strings_round_trip(#[case] null_lists: bool) {
+        let num_lists = 300;
+        let (items, nulls): (ArrayRef, _) = if null_lists {
+            let items = (0..num_lists * 2).map(|i| format!("s{i}"));
+            (
+                Arc::new(arrow_array::StringArray::from_iter_values(items)),
+                Some(arrow_buffer::NullBuffer::new_null(num_lists)),
+            )
+        } else {
+            (
+                arrow_array::new_null_array(&DataType::Utf8, num_lists * 2),
+                None,
+            )
+        };
+        let fsl = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Utf8, true)),
+            2,
+            items,
+            nulls,
+        );
+        let test_cases = TestCases::default()
+            .with_encodings([TestEncoding::StructuralU16, TestEncoding::StructuralU32]);
+        check_round_trip_encoding_of_data(vec![Arc::new(fsl)], &test_cases, HashMap::new()).await;
     }
 
     #[test]
@@ -842,5 +1396,198 @@ mod tests {
             )]),
         )
         .await;
+    }
+
+    fn boolean_fsl(num_rows: i32, dimension: i32, has_null_items: bool) -> ArrayRef {
+        let items = BooleanArray::from_iter(
+            (0..num_rows * dimension)
+                .map(|i| (!has_null_items || i % 5 != 0).then_some(i % 3 == 0)),
+        );
+        Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Boolean, true)),
+            dimension,
+            Arc::new(items),
+            Some(NullBuffer::from(
+                (0..num_rows).map(|i| i % 7 != 0).collect::<Vec<_>>(),
+            )),
+        ))
+    }
+
+    fn structural_encoding_metadata(structural_encoding: Option<&str>) -> HashMap<String, String> {
+        structural_encoding
+            .map(|encoding| {
+                HashMap::from([(
+                    STRUCTURAL_ENCODING_META_KEY.to_string(),
+                    encoding.to_string(),
+                )])
+            })
+            .unwrap_or_default()
+    }
+
+    /// Fixed-size lists of booleans that keep their items bit-packed, which every
+    /// 2.1 and 2.2 reader can read. Lists too wide for mini-block chunks take the
+    /// full-zip layout without being asked to.
+    #[rstest]
+    #[case::mini_block_partial_byte_rows(3, false, None)]
+    #[case::mini_block_null_items(3, true, None)]
+    #[case::mini_block_whole_byte_rows_null_items(16, true, None)]
+    #[case::full_zip_whole_byte_rows(16, false, Some(STRUCTURAL_ENCODING_FULLZIP))]
+    #[case::wide_whole_byte_rows(32768, false, None)]
+    #[tokio::test]
+    async fn test_boolean_fsl_bit_packed_round_trip(
+        #[case] dimension: i32,
+        #[case] has_null_items: bool,
+        #[case] structural_encoding: Option<&str>,
+    ) {
+        let num_rows = 20;
+        check_round_trip_encoding_of_data(
+            vec![boolean_fsl(num_rows, dimension, has_null_items)],
+            &TestCases::default()
+                .with_structural_encodings()
+                .with_range(0..num_rows as u64)
+                .with_range(10..13)
+                .with_indices(vec![0, 9, 19]),
+            structural_encoding_metadata(structural_encoding),
+        )
+        .await;
+    }
+
+    /// Full-zip copies whole bytes per row, so a fixed-size list of booleans whose
+    /// rows do not fill whole bytes, or whose items can be null, needs one byte per
+    /// item there. Released 2.1 and 2.2 readers misread that layout, so only 2.3
+    /// writes it and earlier versions return an error.
+    #[rstest]
+    #[case::full_zip_null_items_one(1, true, Some(STRUCTURAL_ENCODING_FULLZIP))]
+    #[case::full_zip_null_items_three(3, true, Some(STRUCTURAL_ENCODING_FULLZIP))]
+    #[case::full_zip_null_items_eight(8, true, Some(STRUCTURAL_ENCODING_FULLZIP))]
+    #[case::full_zip_null_items_sixteen(16, true, Some(STRUCTURAL_ENCODING_FULLZIP))]
+    #[case::full_zip_partial_byte_rows(3, false, Some(STRUCTURAL_ENCODING_FULLZIP))]
+    #[case::wide_partial_byte_rows(4095, false, None)]
+    #[case::wide_null_items(4095, true, None)]
+    #[tokio::test]
+    async fn test_boolean_fsl_byte_wide_items(
+        #[case] dimension: i32,
+        #[case] has_null_items: bool,
+        #[case] structural_encoding: Option<&str>,
+    ) {
+        use crate::encoder::{EncodingOptions, encode_batch};
+        use crate::testing::test_encoding_strategy;
+        use arrow_array::RecordBatch;
+
+        let num_rows = 20;
+        let lists = boolean_fsl(num_rows, dimension, has_null_items);
+        let metadata = structural_encoding_metadata(structural_encoding);
+
+        let field =
+            Field::new("lists", lists.data_type().clone(), true).with_metadata(metadata.clone());
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![field])),
+            vec![lists.clone()],
+        )
+        .unwrap();
+        let schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap());
+        for encoding in [TestEncoding::StructuralU16, TestEncoding::StructuralU32] {
+            let strategy = test_encoding_strategy(encoding);
+            let err = encode_batch(
+                &batch,
+                schema.clone(),
+                strategy.as_ref(),
+                &EncodingOptions::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("write it with file version 2.3"),
+                "{encoding}: {err}"
+            );
+        }
+
+        check_round_trip_encoding_of_data(
+            vec![lists],
+            &TestCases::default()
+                .with_encoding(TestEncoding::StructuralSparse)
+                .with_range(0..num_rows as u64)
+                .with_range(10..13)
+                .with_indices(vec![0, 9, 19]),
+            metadata,
+        )
+        .await;
+    }
+
+    #[test]
+    fn test_fsl_scheduling_job_preserves_remainder_across_shards() {
+        use super::{
+            ScheduledScanLine, StructuralFixedSizeListSchedulingJob, StructuralSchedulingJob,
+        };
+        use crate::decoder::SchedulerContext;
+        use std::collections::VecDeque;
+
+        #[derive(Debug)]
+        struct MockChildJob {
+            batches: VecDeque<Vec<ScheduledScanLine>>,
+        }
+
+        impl StructuralSchedulingJob for MockChildJob {
+            fn schedule_next(
+                &mut self,
+                _context: &mut SchedulerContext,
+            ) -> lance_core::Result<Vec<ScheduledScanLine>> {
+                Ok(self.batches.pop_front().unwrap_or_default())
+            }
+        }
+
+        let io: Arc<dyn crate::EncodingsIo> =
+            Arc::new(crate::BufferScheduler::new(bytes::Bytes::new()));
+        let cache = Arc::new(lance_core::cache::LanceCache::no_cache());
+        let mut ctx = SchedulerContext::new(io, cache);
+
+        // Case 1: dimension 3, one call emits two child shards [4, 2] -> 2 parent rows [1, 1].
+        let mut job = StructuralFixedSizeListSchedulingJob::new(
+            Box::new(MockChildJob {
+                batches: VecDeque::from([vec![
+                    ScheduledScanLine {
+                        decoders: Vec::new(),
+                        rows_scheduled: 4,
+                    },
+                    ScheduledScanLine {
+                        decoders: Vec::new(),
+                        rows_scheduled: 2,
+                    },
+                ]]),
+            }),
+            3,
+        );
+        let lines = job.schedule_next(&mut ctx).unwrap();
+        assert_eq!(
+            lines.iter().map(|l| l.rows_scheduled).collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        assert!(job.schedule_next(&mut ctx).unwrap().is_empty());
+
+        // Case 2: dimension 3, separate calls return [1] then [2] child elements.
+        // The job must keep pulling until a complete parent row is formed instead
+        // of returning empty (which parent RepDefStructSchedulingJob treats as EOF).
+        let mut job = StructuralFixedSizeListSchedulingJob::new(
+            Box::new(MockChildJob {
+                batches: VecDeque::from([
+                    vec![ScheduledScanLine {
+                        decoders: Vec::new(),
+                        rows_scheduled: 1,
+                    }],
+                    vec![ScheduledScanLine {
+                        decoders: Vec::new(),
+                        rows_scheduled: 2,
+                    }],
+                ]),
+            }),
+            3,
+        );
+        let lines = job.schedule_next(&mut ctx).unwrap();
+        assert_eq!(
+            lines.iter().map(|l| l.rows_scheduled).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(job.schedule_next(&mut ctx).unwrap().is_empty());
     }
 }

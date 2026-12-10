@@ -239,6 +239,8 @@ struct SourceDescriptor {
     column_ordinal: usize,
     segment_ordinal: usize,
     partition: Arc<InvertedPartition>,
+    /// The query mask restricted to the rows the segment may report.
+    mask: Arc<RowAddrMask>,
 }
 
 fn staged_candidate_budget(num_docs: usize, limit: usize) -> usize {
@@ -256,7 +258,7 @@ fn leaf_plan_input(leaf: &PreparedCrossColumnLeaf) -> Result<CompoundLeafPlanInp
     let mut costs_by_position = HashMap::<u32, usize>::new();
     let tokens = leaf.query.tokens();
     for token_index in 0..tokens.len() {
-        let position = tokens.position(token_index);
+        let position = tokens.position_for_query(token_index, leaf.params.phrase_slop.is_some());
         let token = tokens.get_token(token_index);
         if seen_terms.insert((position, token.to_owned())) {
             let frequency = leaf.query.scorer().num_docs_containing_token(token);
@@ -547,13 +549,22 @@ async fn prepare_column_leaves(
     for (leaf_ordinal, leaf) in leaf_queries {
         let effective_params = leaf.effective_params(params);
         let tokens = tokenize_leaf(first_index, leaf, &effective_params)?;
-        let final_tokens = Arc::new(final_query_tokens(indices, &tokens, &effective_params)?);
+        let final_tokens = Arc::new(final_query_tokens(
+            indices,
+            &tokens,
+            &effective_params,
+            leaf.operator(),
+        )?);
         for token in final_tokens.as_ref() {
             if seen_terms.insert(token.clone()) {
                 union_terms.push(token.clone());
             }
         }
-        let has_all_positions = has_all_query_positions(&tokens, final_tokens.as_ref());
+        let has_all_positions = has_all_query_positions(
+            &tokens,
+            final_tokens.as_ref(),
+            effective_params.phrase_slop.is_some(),
+        );
         leaf_metadata.push((
             *leaf_ordinal,
             final_tokens,
@@ -656,7 +667,7 @@ async fn load_source_leaves(
                         leaf.operator,
                         leaf.query.scorer().as_ref(),
                         metrics.as_ref(),
-                        PostingLoadOptions::cache_aware_exact(true),
+                        PostingLoadOptions::cache_aware_exact(),
                     )
                     .await?
                     .postings
@@ -682,6 +693,7 @@ async fn load_source_leaves(
 async fn source_visibility(
     documents: &Arc<PartitionDocuments>,
     mask: Arc<RowAddrMask>,
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
 ) -> Result<DocVisibility> {
     let materialize_selected = mask.max_len().is_some_and(|selected| {
         u128::from(selected).saturating_mul(100)
@@ -689,7 +701,11 @@ async fn source_visibility(
     });
     match documents.immediate_visibility(mask.clone(), materialize_selected) {
         Some(visibility) => Ok(visibility),
-        None => documents.visibility(mask, materialize_selected).await,
+        None => {
+            documents
+                .visibility_with_io_stats(mask, materialize_selected, io_stats)
+                .await
+        }
     }
 }
 
@@ -697,13 +713,13 @@ async fn load_masked_cross_column_source_for_leaves(
     descriptor: SourceDescriptor,
     prepared_leaves: Arc<Vec<PreparedCrossColumnLeaf>>,
     leaf_ordinals: Vec<usize>,
-    mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<Option<LoadedCrossColumnSource>> {
     let SourceDescriptor {
         column_ordinal,
         segment_ordinal,
         partition,
+        mask,
     } = descriptor;
     let viable_leaf_ordinals = viable_leaf_ordinals(
         column_ordinal,
@@ -716,10 +732,11 @@ async fn load_masked_cross_column_source_for_leaves(
         return Ok(None);
     }
 
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let documents = partition.docs.modern().cloned().ok_or_else(|| {
         Error::internal("cross-column FTS source changed from modern to legacy documents")
     })?;
-    let visibility = source_visibility(&documents, mask).await?;
+    let visibility = source_visibility(&documents, mask, io_stats.clone()).await?;
     if visibility.is_empty() {
         return Ok(None);
     }
@@ -741,13 +758,14 @@ async fn load_masked_cross_column_source_for_leaves(
     // Only sources with at least one matching posting need scoring lengths or
     // row-address projection. These independent document columns load once and
     // in parallel.
+    let lengths_io_stats = io_stats.clone();
     let lengths = async {
         match documents.cached_lengths() {
             Some(lengths) => Ok(lengths),
-            None => documents.lengths().await,
+            None => documents.lengths_with_io_stats(lengths_io_stats).await,
         }
     };
-    let projection = documents.address_projection();
+    let projection = documents.address_projection_with_io_stats(io_stats);
     let (lengths, projection) = futures::try_join!(lengths, projection)?;
 
     Ok(Some(LoadedCrossColumnSource {
@@ -763,13 +781,13 @@ async fn load_masked_generator_source(
     descriptor: SourceDescriptor,
     prepared_leaves: Arc<Vec<PreparedCrossColumnLeaf>>,
     leaf_ordinals: Vec<usize>,
-    mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<Option<LoadedGeneratorSource>> {
     let SourceDescriptor {
         column_ordinal,
         segment_ordinal,
         partition,
+        mask,
     } = descriptor;
     let viable_leaf_ordinals = viable_leaf_ordinals(
         column_ordinal,
@@ -782,10 +800,11 @@ async fn load_masked_generator_source(
         return Ok(None);
     }
 
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let documents = partition.docs.modern().cloned().ok_or_else(|| {
         Error::internal("cross-column FTS source changed from modern to legacy documents")
     })?;
-    let visibility = source_visibility(&documents, mask).await?;
+    let visibility = source_visibility(&documents, mask, io_stats).await?;
     if visibility.is_empty() {
         return Ok(None);
     }
@@ -811,21 +830,14 @@ async fn load_masked_cross_column_source(
     descriptor: SourceDescriptor,
     prepared_leaves: Arc<Vec<PreparedCrossColumnLeaf>>,
     leaves_by_column: Arc<Vec<Vec<usize>>>,
-    mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<Option<LoadedCrossColumnSource>> {
     let leaf_ordinals = leaves_by_column
         .get(descriptor.column_ordinal)
         .cloned()
         .ok_or_else(|| Error::internal("cross-column FTS source references a missing column"))?;
-    load_masked_cross_column_source_for_leaves(
-        descriptor,
-        prepared_leaves,
-        leaf_ordinals,
-        mask,
-        metrics,
-    )
-    .await
+    load_masked_cross_column_source_for_leaves(descriptor, prepared_leaves, leaf_ordinals, metrics)
+        .await
 }
 
 async fn load_candidate_cross_column_source(
@@ -839,7 +851,21 @@ async fn load_candidate_cross_column_source(
         column_ordinal,
         segment_ordinal,
         partition,
+        mask,
     } = descriptor;
+    // Candidates come from every segment; this source may only score the ones its
+    // segment is allowed to report.
+    let candidates = if mask.is_select_all() {
+        candidates
+    } else {
+        Arc::new(
+            candidates
+                .iter()
+                .copied()
+                .filter(|address| mask.selected(*address))
+                .collect(),
+        )
+    };
     let leaf_ordinals = leaves_by_column
         .get(column_ordinal)
         .ok_or_else(|| Error::internal("cross-column FTS source references a missing column"))?;
@@ -854,15 +880,18 @@ async fn load_candidate_cross_column_source(
         return Ok(None);
     }
 
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let documents = partition.docs.modern().cloned().ok_or_else(|| {
         Error::internal("cross-column FTS source changed from modern to legacy documents")
     })?;
-    let projection = documents.address_projection().await?;
+    let projection = documents
+        .address_projection_with_io_stats(io_stats.clone())
+        .await?;
     let selected = projection
         .select_sorted_addresses(candidates.as_slice())
         .await?;
     let candidate_doc_ids = selected.iter().map(DocId::new).collect::<Vec<_>>();
-    let visibility = DocVisibility::Selected(selected);
+    let visibility = DocVisibility::Selected(Arc::new(selected));
     if visibility.is_empty() {
         return Ok(None);
     }
@@ -884,7 +913,7 @@ async fn load_candidate_cross_column_source(
         Some(lengths) => LoadedScoringLengths::Dense(lengths),
         None if documents.prefer_sparse_document_read(candidate_doc_ids.len()) => {
             let resolved = documents
-                .resolve_scoring_documents(&candidate_doc_ids)
+                .resolve_scoring_documents_with_io_stats(&candidate_doc_ids, io_stats)
                 .await?
                 .into_iter()
                 .map(
@@ -897,7 +926,7 @@ async fn load_candidate_cross_column_source(
                 .collect();
             LoadedScoringLengths::Sparse(resolved)
         }
-        None => LoadedScoringLengths::Dense(documents.lengths().await?),
+        None => LoadedScoringLengths::Dense(documents.lengths_with_io_stats(io_stats).await?),
     };
 
     Ok(Some(LoadedCrossColumnSource {
@@ -1027,10 +1056,11 @@ fn collect_local_generator_candidates(
 
 async fn resolve_generator_candidates(
     source: LocalGeneratorCandidates,
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
 ) -> Result<ResolvedGeneratorCandidates> {
     let documents = source
         .documents
-        .resolve_scoring_documents(&source.candidate_docs)
+        .resolve_scoring_documents_with_io_stats(&source.candidate_docs, io_stats)
         .await?
         .into_iter()
         .map(
@@ -1072,7 +1102,7 @@ fn score_generator_candidates(
     for source in sources {
         let mut source_address_owners = HashMap::<u64, u32>::new();
         for leaf in source.leaves {
-            let visibility = DocVisibility::Selected(leaf.candidate_docs.clone());
+            let visibility = DocVisibility::Selected(Arc::new(leaf.candidate_docs.clone()));
             let documents = StagedWandDocuments {
                 num_docs: source.num_docs,
                 visibility: &visibility,
@@ -1216,14 +1246,14 @@ fn score_cross_column_sources(
             else {
                 continue;
             };
-            let local_scorer: BoxScorer<'_> = Box::new(WandCursor::new(
+            let local_scorer: BoxScorer<'_> = super::compound::build_leaf_scorer(
                 leaf.operator,
                 leaf.postings,
                 &wand_documents[source_ordinal],
                 leaf.scorer,
                 leaf.params.as_ref(),
                 metrics.as_ref(),
-            ));
+            );
             let cost = local_scorer.cost();
             local_scorers.push((
                 leaf.leaf_ordinal,
@@ -1481,10 +1511,12 @@ pub async fn cross_column_compound_search(
         .iter()
         .enumerate()
         .flat_map(|(column_ordinal, (_, indices))| {
+            let mask = mask.clone();
             indices
                 .iter()
                 .enumerate()
                 .flat_map(move |(segment_ordinal, index)| {
+                    let mask = index.restrict_mask(mask.clone());
                     index
                         .partitions
                         .iter()
@@ -1493,6 +1525,7 @@ pub async fn cross_column_compound_search(
                             column_ordinal,
                             segment_ordinal,
                             partition,
+                            mask: mask.clone(),
                         })
                 })
         })
@@ -1535,7 +1568,6 @@ pub async fn cross_column_compound_search(
                 descriptor,
                 prepared_leaves.clone(),
                 leaf_ordinals,
-                mask.clone(),
                 metrics.clone(),
             )
         }))
@@ -1557,10 +1589,11 @@ pub async fn cross_column_compound_search(
         })
         .await?;
         if let Some(local_candidates) = local_candidates {
+            let io_stats = metrics.io_stats().map(|s| s.recorder());
             let resolved = stream::iter(
                 local_candidates
                     .into_iter()
-                    .map(resolve_generator_candidates),
+                    .map(|source| resolve_generator_candidates(source, io_stats.clone())),
             )
             .buffer_unordered(parallelism)
             .try_collect::<Vec<_>>()
@@ -1629,7 +1662,6 @@ pub async fn cross_column_compound_search(
                 descriptor,
                 prepared_leaves.clone(),
                 leaves_by_column.clone(),
-                mask.clone(),
                 metrics.clone(),
             )
         }))
@@ -1910,42 +1942,66 @@ mod tests {
         assert_eq!(leaves, vec![(0, 100), (2, 100), (1, 10), (3, 10)]);
     }
 
+    #[rstest::rstest]
+    #[case::aliases(false, false, 10)]
+    #[case::ngram_match(true, false, 3)]
+    #[case::ngram_phrase(true, true, 1010)]
     #[test]
-    fn estimates_generator_cost_by_unique_query_positions() {
+    fn estimates_generator_cost_by_unique_query_positions(
+        #[case] has_independent_groups: bool,
+        #[case] is_phrase_query: bool,
+        #[case] expected_cost: usize,
+    ) {
         let tokens = Tokens::with_positions(
             vec![
                 "rare".to_owned(),
                 "rare_alt".to_owned(),
                 "common".to_owned(),
             ],
-            vec![0, 0, 1],
+            if has_independent_groups {
+                vec![0, 0, 0]
+            } else {
+                vec![0, 0, 1]
+            },
             DocType::Text,
-        );
+        )
+        .with_term_groups(if has_independent_groups {
+            vec![0, 1, 2]
+        } else {
+            vec![0, 0, 1]
+        });
         let leaf = prepared_leaf(
             vec![tokens.clone(), tokens],
             Operator::And,
-            None,
+            is_phrase_query.then_some(0),
             10_000,
             [("rare", 7), ("rare_alt", 3), ("common", 1_000)],
         );
         let input = leaf_plan_input(&leaf).unwrap();
         assert!(input.possible);
-        assert_eq!(input.cost, 10);
+        assert_eq!(input.cost, expected_cost);
         assert_eq!(input.bounds.lower(), 0.0);
         assert_eq!(input.bounds.upper(), f32::INFINITY);
 
         let missing = prepared_leaf(
-            vec![Tokens::with_positions(
-                vec!["rare".to_owned(), "missing".to_owned()],
-                vec![0, 1],
-                DocType::Text,
-            )],
+            vec![
+                Tokens::with_positions(
+                    vec!["rare".to_owned(), "missing".to_owned()],
+                    if has_independent_groups {
+                        vec![0, 0]
+                    } else {
+                        vec![0, 1]
+                    },
+                    DocType::Text,
+                )
+                .with_term_groups(vec![0, 1]),
+            ],
             Operator::And,
-            None,
+            is_phrase_query.then_some(0),
             10_000,
             [("rare", 7), ("missing", 0)],
         );
-        assert!(!leaf_plan_input(&missing).unwrap().possible);
+        assert_eq!(leaf_plan_input(&missing).unwrap().possible, is_phrase_query);
     }
 
     #[test]

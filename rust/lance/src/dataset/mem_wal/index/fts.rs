@@ -48,23 +48,24 @@
 #![allow(clippy::type_complexity)]
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use crossbeam_skiplist::SkipMap;
-use fst::{Map, Streamer};
+use fst::automaton::{Automaton, Levenshtein, Str};
+use fst::{IntoStreamer, Map, Streamer};
 use lance_bitpacking::{BitPacker, BitPacker4x};
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_index::scalar::IndexStore as _;
 use lance_index::scalar::InvertedIndexParams;
-use lance_index::scalar::inverted::query::{FtsQuery, Operator, Tokens};
+use lance_index::scalar::inverted::query::{FtsQuery, Operator, Tokens, collect_query_tokens};
 use lance_index::scalar::inverted::tokenizer::document_tokenizer::{DocType, LanceTokenizer};
-use lance_index::scalar::inverted::{DocSet, MemBM25Scorer, Scorer, TokenSet};
+use lance_index::scalar::inverted::{DocSet, MemBM25Scorer, Scorer, TokenSet, select_fuzzy_terms};
 use lance_table::format::IndexMetadata;
 use lance_tokenizer::{SimpleTokenizer, TextAnalyzer, TokenStream};
 use rayon::prelude::*;
@@ -72,18 +73,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use lance_index::IndexType;
 use lance_index::pbold;
-use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V3;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use prost::Message as _;
 
+use super::super::memtable::batch_store::StoredBatch;
 use super::RowPosition;
 use super::plugin::{
     FlushContext, FlushOutcome, MemIndex, MemIndexBuildContext, MemIndexPlugin, MemIndexSpec,
     ResolveContext, ResolvedIndex,
 };
 use super::query::{FtsMemQuery, MemMatches, MemQuery, RankedMatch, SearchContext};
-use crate::index::scalar::inverted::{ResolvedFtsField, resolve_fts_field};
+use crate::index::scalar::inverted::{FtsDocument, ResolvedFtsField, resolve_fts_field};
 
 /// In-memory FTS index entry returned from search.
 #[derive(Debug, Clone)]
@@ -695,6 +696,38 @@ pub fn levenshtein_distance(a: &str, b: &str) -> u32 {
     prev_row[n]
 }
 
+/// Longest ASCII term, in bytes, that fuzzy expansion builds a Levenshtein
+/// automaton for. The work per automaton state grows with the term length,
+/// and with two edits `fst` already gives up at about 50 bytes for most terms,
+/// so a longer term scans the dictionary.
+const FUZZY_AUTOMATON_MAX_TERM_BYTES: usize = 64;
+
+/// Prefixed partition terms per automaton state that fuzzy expansion may
+/// build. Building a state costs about as much as an edit distance or two, so
+/// with more than a few hundred such terms, a build that reaches this limit
+/// and falls back costs at most about as much as the edit distances the
+/// fallback then computes.
+const FUZZY_AUTOMATON_TERMS_PER_STATE: usize = 4;
+
+/// Most automaton states fuzzy expansion builds, `fst`'s default limit for
+/// `Levenshtein::new`.
+const FUZZY_AUTOMATON_MAX_STATES: usize = 10_000;
+
+/// The Levenshtein automaton that expands `term` over partitions holding
+/// `prefixed_terms` terms with the required prefix, or `None` to check those
+/// terms one by one instead. `fst`'s automaton can miss matches for a non-ASCII
+/// term (lance-index keeps its own Unicode automaton for those), and building
+/// one for a long term or for few terms with the prefix can cost far more
+/// than the scan it replaces.
+fn fuzzy_automaton(term: &str, max_distance: u32, prefixed_terms: usize) -> Option<Levenshtein> {
+    let state_limit =
+        (prefixed_terms / FUZZY_AUTOMATON_TERMS_PER_STATE).min(FUZZY_AUTOMATON_MAX_STATES);
+    if !term.is_ascii() || term.len() > FUZZY_AUTOMATON_MAX_TERM_BYTES || state_limit == 0 {
+        return None;
+    }
+    Levenshtein::new_with_limit(term, max_distance, state_limit).ok()
+}
+
 fn char_prefix(term: &str, prefix_length: u32) -> &str {
     if prefix_length == 0 {
         return "";
@@ -705,39 +738,67 @@ fn char_prefix(term: &str, prefix_length: u32) -> &str {
         .unwrap_or(term)
 }
 
+// Counts dictionary terms whose edit distance `expand_fuzzy_term` computed for
+// a partition, so tests can tell an automaton search from a dictionary scan.
+#[cfg(test)]
+thread_local! {
+    static FUZZY_DISTANCES_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_fuzzy_distance_computed() {
+    FUZZY_DISTANCES_COMPUTED.with(|count| count.set(count.get() + 1));
+}
+
 fn query_tokens_to_vec(tokens: &Tokens) -> Vec<String> {
     (0..tokens.len())
         .map(|idx| tokens.get_token(idx).to_string())
         .collect()
 }
 
-fn has_grouped_positions(tokens: &Tokens) -> bool {
+fn has_grouped_terms(tokens: &Tokens) -> bool {
     let mut seen = HashSet::new();
-    (0..tokens.len()).any(|idx| !seen.insert(tokens.position(idx)))
+    (0..tokens.len()).any(|idx| !seen.insert(tokens.term_group(idx)))
 }
 
-fn query_position_groups(tokens: &Tokens) -> Vec<Vec<String>> {
-    let mut groups = Vec::new();
+struct QueryPositionGroup {
+    position: u32,
+    tokens: Vec<String>,
+}
+
+fn query_position_groups(tokens: &Tokens, is_phrase_query: bool) -> Vec<QueryPositionGroup> {
+    let mut groups = Vec::with_capacity(tokens.len());
     let mut current_position = None;
     for idx in 0..tokens.len() {
-        let position = tokens.position(idx);
+        let position = if is_phrase_query {
+            tokens.position(idx)
+        } else {
+            tokens.term_group(idx)
+        };
         if current_position != Some(position) {
             current_position = Some(position);
-            groups.push(Vec::new());
+            groups.push(QueryPositionGroup {
+                position,
+                tokens: Vec::new(),
+            });
         }
         let group = groups
             .last_mut()
             .expect("a group should exist after pushing for position");
         let token = tokens.get_token(idx).to_string();
-        if !group.contains(&token) {
-            group.push(token);
+        if !group.tokens.contains(&token) {
+            group.tokens.push(token);
         }
     }
     groups
 }
 
-fn position_groups_to_tokens(groups: &[Vec<String>]) -> Vec<String> {
-    groups.iter().flatten().cloned().collect()
+fn position_groups_to_tokens(groups: &[QueryPositionGroup]) -> Vec<String> {
+    groups
+        .iter()
+        .flat_map(|group| &group.tokens)
+        .cloned()
+        .collect()
 }
 
 /// Builder for constructing Boolean queries.
@@ -938,12 +999,12 @@ impl BatchMeta {
 /// the tail's term map. An estimate — the node layout is crossbeam-internal.
 const SKIPMAP_ENTRY_OVERHEAD: usize = 32;
 
-/// Size of a sealed batch block. Small enough that copying the partial tail
-/// block on append stays cheap; large enough that sealing (which clones the
+/// Size of a frozen batch block. Small enough that copying the partial tail
+/// block on append stays cheap; large enough that freezing (which clones the
 /// block-pointer vec) is rare.
 const BATCH_BLOCK: usize = 64;
 
-/// Append-only, structurally-shared log of visible batch metadata. Sealed full
+/// Append-only, structurally-shared log of visible batch metadata. Frozen full
 /// blocks are immutable and shared across snapshots; only the current partial
 /// block is copied on append, so publishing a batch is amortized O(1) (instead
 /// of copying every batch pointer per publish — O(batches²) per generation)
@@ -951,7 +1012,7 @@ const BATCH_BLOCK: usize = 64;
 #[derive(Debug, Clone)]
 struct BatchLog {
     /// Immutable full blocks (each `BATCH_BLOCK` long), shared across snapshots.
-    sealed: Arc<Vec<Arc<[Arc<BatchMeta>]>>>,
+    frozen: Arc<Vec<Arc<[Arc<BatchMeta>]>>>,
     /// The current partial block (`< BATCH_BLOCK` entries).
     tail: Arc<[Arc<BatchMeta>]>,
     len: usize,
@@ -960,28 +1021,28 @@ struct BatchLog {
 impl BatchLog {
     fn empty() -> Self {
         Self {
-            sealed: Arc::new(Vec::new()),
+            frozen: Arc::new(Vec::new()),
             tail: Arc::from(Vec::<Arc<BatchMeta>>::new().into_boxed_slice()),
             len: 0,
         }
     }
 
-    /// A new log with `meta` appended; shares every sealed block with `self`,
+    /// A new log with `meta` appended; shares every frozen block with `self`,
     /// copying only the partial tail block.
     fn pushed(&self, meta: Arc<BatchMeta>) -> Self {
         let mut tail: Vec<Arc<BatchMeta>> = self.tail.to_vec();
         tail.push(meta);
         if tail.len() == BATCH_BLOCK {
-            let mut sealed = (*self.sealed).clone();
-            sealed.push(Arc::from(tail.into_boxed_slice()));
+            let mut frozen = (*self.frozen).clone();
+            frozen.push(Arc::from(tail.into_boxed_slice()));
             Self {
-                sealed: Arc::new(sealed),
+                frozen: Arc::new(frozen),
                 tail: Arc::from(Vec::<Arc<BatchMeta>>::new().into_boxed_slice()),
                 len: self.len + 1,
             }
         } else {
             Self {
-                sealed: Arc::clone(&self.sealed),
+                frozen: Arc::clone(&self.frozen),
                 tail: Arc::from(tail.into_boxed_slice()),
                 len: self.len + 1,
             }
@@ -991,15 +1052,15 @@ impl BatchLog {
     fn get(&self, i: usize) -> Option<&Arc<BatchMeta>> {
         let block = i / BATCH_BLOCK;
         let off = i % BATCH_BLOCK;
-        match self.sealed.get(block) {
+        match self.frozen.get(block) {
             Some(b) => b.get(off),
-            None if block == self.sealed.len() => self.tail.get(off),
+            None if block == self.frozen.len() => self.tail.get(off),
             None => None,
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = &Arc<BatchMeta>> {
-        self.sealed
+        self.frozen
             .iter()
             .flat_map(|b| b.iter())
             .chain(self.tail.iter())
@@ -1112,8 +1173,8 @@ impl<'a> PooledTokenizer<'a> {
         }
     }
 
-    fn get_mut(&mut self) -> &mut dyn LanceTokenizer {
-        self.inner.as_mut().expect("tokenizer in scope").as_mut()
+    fn get_mut(&mut self) -> &mut Box<dyn LanceTokenizer> {
+        self.inner.as_mut().expect("tokenizer in scope")
     }
 }
 
@@ -1128,6 +1189,25 @@ impl<'a> Drop for PooledTokenizer<'a> {
 // ============================================================================
 // FtsMemIndex
 // ============================================================================
+
+/// Heap bytes of the writer's term cache at `capacity`: its hash table only,
+/// since its keys and values are clones of `Arc`s the `SkipMap` already owns.
+///
+/// Mirrors the table `std::collections::HashMap` allocates: a power-of-two
+/// bucket count kept at most 7/8 full (fully usable below 8 buckets), one
+/// entry and one control byte per bucket, plus a trailing control group.
+fn term_cache_bytes(capacity: usize) -> usize {
+    const CONTROL_GROUP_BYTES: usize = 16;
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = if capacity < 8 {
+        capacity + 1
+    } else {
+        capacity / 7 * 8
+    };
+    buckets * (std::mem::size_of::<(Arc<str>, Arc<ArcSwap<TermSlice>>)>() + 1) + CONTROL_GROUP_BYTES
+}
 
 /// In-memory full-text search index. See module docs for the concurrency
 /// model and visibility contract.
@@ -1206,6 +1286,7 @@ impl TailIndex {
             .lock()
             .expect("writer term cache poisoned — single-writer invariant violated");
         // Mirrors `memory_size`'s per-term arithmetic; keep the two in step.
+        let cache_before = term_cache_bytes(cache.capacity());
         let mut added = 0;
         for (term, builder) in term_builders {
             let chunk = builder.build(batch_position, with_position);
@@ -1230,6 +1311,9 @@ impl TailIndex {
             let cur = slot.load_full();
             slot.store(TermSlice::push(cur, chunk));
         }
+        // The cache only grows within a tail generation, so this never goes
+        // negative; a freeze drops it along with the tail.
+        added += term_cache_bytes(cache.capacity()) - cache_before;
         drop(cache);
         let document_count = documents.len() as u64;
         let new_meta = Arc::new(BatchMeta {
@@ -1251,6 +1335,12 @@ impl TailIndex {
 
     fn resident_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>();
+        total += term_cache_bytes(
+            self.writer_term_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .capacity(),
+        );
         for entry in self.terms.iter() {
             let term: &Arc<str> = entry.key();
             total += std::mem::size_of::<Arc<str>>() + term.len() + SKIPMAP_ENTRY_OVERHEAD;
@@ -1275,7 +1365,35 @@ struct IndexState {
     tail: Arc<TailIndex>,
 }
 
+/// Pin both the immutable partitions and the visible prefix of the mutable tail
+/// for vocabulary selection, document frequencies and posting traversal.
+struct IndexSnapshot<'a> {
+    state: &'a IndexState,
+    tail: Arc<Snapshot>,
+}
+
+impl IndexSnapshot<'_> {
+    fn contains_term(&self, term: &str, include_tail: bool) -> bool {
+        (include_tail
+            && self.state.tail.terms.get(term).is_some_and(|entry| {
+                has_visible_chunk(&entry.value().load(), self.tail.visible_count)
+            }))
+            || self
+                .state
+                .partitions
+                .iter()
+                .any(|partition| partition.contains_token(term))
+    }
+}
+
 impl IndexState {
+    fn snapshot(&self) -> IndexSnapshot<'_> {
+        IndexSnapshot {
+            state: self,
+            tail: self.tail.snapshot(),
+        }
+    }
+
     fn empty() -> Arc<Self> {
         Arc::new(Self {
             partitions: Arc::from(Vec::<Arc<Partition>>::new().into_boxed_slice()),
@@ -1581,6 +1699,14 @@ impl FtsMemIndex {
     /// cheap, small enough to bound it independent of corpus size.
     const DEFAULT_FREEZE_THRESHOLD_ROWS: usize = 50_000;
 
+    /// Smallest run of document text (bytes) handed to one tokenizer task.
+    /// Below this the rayon handoff costs more than the tokenizing it spreads.
+    const MIN_PARALLEL_RUN_BYTES: usize = 128 * 1024;
+
+    /// Most input (Arrow bytes) tokenized ahead of publication in one window,
+    /// bounding the transient term maps of a large multi-batch insert.
+    const MAX_TOKENIZE_WINDOW_BYTES: usize = 64 * 1024 * 1024;
+
     /// Hard cap on live partitions: when a freeze would exceed it, all
     /// partitions are merged into one synchronously. This is only a safety net;
     /// the background tiered merge normally keeps the count far below it.
@@ -1784,7 +1910,7 @@ impl FtsMemIndex {
 
     /// Insert a batch into the mutable tail.
     pub fn insert(&self, batch: &RecordBatch, row_offset: u64) -> Result<()> {
-        self.insert_batch(batch, row_offset)
+        self.insert_rows(&[(batch, row_offset)], Self::MIN_PARALLEL_RUN_BYTES)
     }
 
     /// Insert a batch. The explicit `batch_position` is accepted for API
@@ -1796,7 +1922,7 @@ impl FtsMemIndex {
         row_offset: u64,
         _batch_position: usize,
     ) -> Result<()> {
-        self.insert_batch(batch, row_offset)
+        self.insert_rows(&[(batch, row_offset)], Self::MIN_PARALLEL_RUN_BYTES)
     }
 
     /// Insert explicit, potentially non-contiguous rows while retaining
@@ -1820,6 +1946,9 @@ impl FtsMemIndex {
         self.insert_batch_with_keys(batch, |row_index| Ok(row_ids.value(row_index)), Some(terms))
     }
 
+    /// Serial reference insert: one batch tokenized on the writer thread.
+    /// The equivalence tests pin [`Self::insert_rows`] to it.
+    #[cfg(test)]
     fn insert_batch(&self, batch: &RecordBatch, row_offset: u64) -> Result<()> {
         self.insert_batch_with_keys(
             batch,
@@ -1841,18 +1970,7 @@ impl FtsMemIndex {
     ) -> Result<QueryLocalFtsStats> {
         let st = self.state.load_full();
         let document_position_start = st.tail.doc_count();
-        if self.resolved_field.get().is_none() {
-            let schema = LanceSchema::try_from(batch.schema().as_ref())?;
-            let resolved = resolve_fts_field(
-                &schema,
-                self.column_name(),
-                self.params.get_document_granularity(),
-            )?;
-            let _ = self.resolved_field.set(resolved);
-        }
-        let resolved = self.resolved_field.get().ok_or_else(|| {
-            Error::internal("MemWAL FTS traversal was not initialized".to_string())
-        })?;
+        let resolved = self.resolve_field(batch)?;
         let extracted_documents = resolved.documents_from_batch(batch)?;
 
         let mut tok_guard = self
@@ -1957,6 +2075,210 @@ impl FtsMemIndex {
             self.freeze(&st)?;
         }
         Ok(query_local_stats)
+    }
+
+    /// Resolve (once) the document traversal for this index's column from the
+    /// schema of the first batch it sees.
+    fn resolve_field(&self, batch: &RecordBatch) -> Result<&ResolvedFtsField> {
+        if self.resolved_field.get().is_none() {
+            let schema = LanceSchema::try_from(batch.schema().as_ref())?;
+            let resolved = resolve_fts_field(
+                &schema,
+                self.column_name(),
+                self.params.get_document_granularity(),
+            )?;
+            let _ = self.resolved_field.set(resolved);
+        }
+        self.resolved_field
+            .get()
+            .ok_or_else(|| Error::internal("MemWAL FTS traversal was not initialized".to_string()))
+    }
+
+    /// Insert `batches` (each `(batch, row_offset)`) in order, tokenizing in
+    /// parallel and publishing on the calling (writer) thread.
+    ///
+    /// Each batch's documents are split into runs of roughly
+    /// `min_run_bytes`..(text / 4·threads) bytes; runs from every batch of a
+    /// window are tokenized concurrently as rayon tasks, each with a pooled
+    /// tokenizer and run-local document positions. Meanwhile the calling
+    /// thread, batch by batch as each batch's runs finish, shifts each run to
+    /// its tail document position, concatenates the runs in document order
+    /// (so postings stay sorted) and publishes the batch through the same
+    /// single `append_batch` + freeze check as the serial path, so publication
+    /// overlaps the tokenizing of later batches. The result is identical to inserting the batches one at a
+    /// time with [`Self::insert_batch_with_keys`]; on error, every batch before
+    /// the failing one is published, as in the serial loop.
+    fn insert_rows(&self, batches: &[(&RecordBatch, u64)], min_run_bytes: usize) -> Result<()> {
+        let mut start = 0;
+        while start < batches.len() {
+            // Bound how much tokenized-but-unpublished state a window holds.
+            let mut end = start + 1;
+            let mut bytes = batches[start].0.get_array_memory_size();
+            while end < batches.len() && bytes < Self::MAX_TOKENIZE_WINDOW_BYTES {
+                bytes += batches[end].0.get_array_memory_size();
+                end += 1;
+            }
+            self.insert_rows_window(&batches[start..end], min_run_bytes)?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn insert_rows_window(
+        &self,
+        batches: &[(&RecordBatch, u64)],
+        min_run_bytes: usize,
+    ) -> Result<()> {
+        let Some((first, _)) = batches.first() else {
+            return Ok(());
+        };
+        let resolved = self.resolve_field(first)?;
+        let extracted: Vec<Result<Vec<FtsDocument>>> = if batches.len() == 1 {
+            vec![resolved.documents_from_batch(first)]
+        } else {
+            batches
+                .par_iter()
+                .map(|(batch, _)| resolved.documents_from_batch(batch))
+                .collect()
+        };
+        // The serial loop never reaches the batches after one that fails to
+        // extract: process those before it, then report its error.
+        let mut documents: Vec<Vec<FtsDocument>> = Vec::with_capacity(extracted.len());
+        let mut extract_error = None;
+        for docs in extracted {
+            match docs {
+                Ok(docs) => documents.push(docs),
+                Err(err) => {
+                    extract_error = Some(err);
+                    break;
+                }
+            }
+        }
+
+        let total_bytes: usize = documents.iter().flatten().map(|doc| doc.text.len()).sum();
+        let threads = rayon::current_num_threads().max(1);
+        let run_bytes = min_run_bytes.max(total_bytes.div_ceil(threads * 4)).max(1);
+
+        // Split every batch's documents into runs of consecutive documents.
+        let mut runs: Vec<(usize, u64, &mut [FtsDocument])> = Vec::new();
+        for (batch_idx, docs) in documents.iter_mut().enumerate() {
+            let row_offset = batches[batch_idx].1;
+            let mut rest: &mut [FtsDocument] = docs.as_mut_slice();
+            while !rest.is_empty() {
+                let mut len = 0;
+                let mut acc = 0;
+                while len < rest.len() && (len == 0 || acc < run_bytes) {
+                    acc += rest[len].text.len();
+                    len += 1;
+                }
+                let (head, tail) = std::mem::take(&mut rest).split_at_mut(len);
+                runs.push((batch_idx, row_offset, head));
+                rest = tail;
+            }
+        }
+        let run_batches: Vec<usize> = runs.iter().map(|(batch_idx, _, _)| *batch_idx).collect();
+        let preserve_zero_token_documents =
+            self.params.get_document_granularity().is_list_element();
+
+        // Blocking on results is only safe off the rayon pool, and only worth
+        // it with more than one run and more than one worker.
+        let parallel = runs.len() > 1 && threads > 1 && rayon::current_thread_index().is_none();
+        let published = if parallel {
+            // Tokenize every run as its own pool task (injected FIFO, so runs
+            // finish roughly in order) while this thread publishes finished
+            // batches in order — publication overlaps later tokenization.
+            let pool = self.tokenizer_pool.as_ref();
+            let (tx, rx) = std::sync::mpsc::channel();
+            rayon::in_place_scope(|scope| {
+                for (run_idx, (_, row_offset, docs)) in runs.into_iter().enumerate() {
+                    let tx = tx.clone();
+                    scope.spawn(move |_| {
+                        let mut tokenizer = PooledTokenizer::new(pool);
+                        let run = tokenize_run(
+                            docs,
+                            row_offset,
+                            tokenizer.get_mut().as_mut(),
+                            preserve_zero_token_documents,
+                        );
+                        let _ = tx.send((run_idx, run));
+                    });
+                }
+                drop(tx);
+                let mut pending: Vec<Option<Result<TokenizedRun>>> =
+                    (0..run_batches.len()).map(|_| None).collect();
+                self.publish_in_order(&run_batches, |run_idx| {
+                    while pending[run_idx].is_none() {
+                        let (idx, run) = rx.recv().map_err(|_| {
+                            Error::internal("MemWAL FTS tokenizer task vanished".to_string())
+                        })?;
+                        pending[idx] = Some(run);
+                    }
+                    pending[run_idx].take().expect("received above")
+                })
+            })
+        } else {
+            let mut tok_guard = self
+                .writer_tokenizer
+                .lock()
+                .expect("writer tokenizer poisoned — single-writer invariant violated");
+            let mut runs = runs.into_iter();
+            self.publish_in_order(&run_batches, |_| {
+                let (_, row_offset, docs) = runs.next().expect("one run per index");
+                tokenize_run(
+                    docs,
+                    row_offset,
+                    tok_guard.as_mut(),
+                    preserve_zero_token_documents,
+                )
+            })
+        };
+        published?;
+        extract_error.map_or(Ok(()), Err)
+    }
+
+    /// Publish runs `0..run_batches.len()` (fetched in order through
+    /// `next_run`), one batch at a time; `run_batches[i]` is run `i`'s batch.
+    /// Stops at the first failing run, leaving earlier batches published.
+    fn publish_in_order(
+        &self,
+        run_batches: &[usize],
+        mut next_run: impl FnMut(usize) -> Result<TokenizedRun>,
+    ) -> Result<()> {
+        let mut run_idx = 0;
+        while run_idx < run_batches.len() {
+            let batch_idx = run_batches[run_idx];
+            let mut batch_runs = Vec::new();
+            while run_idx < run_batches.len() && run_batches[run_idx] == batch_idx {
+                batch_runs.push(next_run(run_idx)?);
+                run_idx += 1;
+            }
+            self.publish_runs(batch_runs)?;
+        }
+        Ok(())
+    }
+
+    /// Merge one batch's tokenized runs at the tail's next document position
+    /// and publish them as a single batch — the serial path's tail step.
+    fn publish_runs(&self, runs: Vec<TokenizedRun>) -> Result<()> {
+        let st = self.state.load_full();
+        let document_position_start = st.tail.doc_count();
+        let merged = TokenizedRun::concat(runs, document_position_start);
+        if merged.documents.is_empty() {
+            return Ok(());
+        }
+        let batch_position = st.tail.next_position();
+        st.tail.append_batch(
+            batch_position,
+            document_position_start,
+            merged.documents,
+            merged.total_tokens,
+            merged.term_builders,
+            self.params.has_positions(),
+        );
+        if self.background_maintenance && st.tail.doc_count() >= self.freeze_threshold_rows as u64 {
+            self.freeze(&st)?;
+        }
+        Ok(())
     }
 
     /// Analyze every exact leaf and return the deduplicated query terms in
@@ -2180,7 +2502,13 @@ impl FtsMemIndex {
     pub fn search(&self, term: &str) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.analyze_for_search(term);
-        self.search_match(&st, &tokens, Operator::Or, None, true, true)
+        self.search_match(
+            &st.snapshot(),
+            &tokens,
+            Operator::Or,
+            &SearchOptions::new(),
+            RowPosition::MAX,
+        )
     }
 
     /// Search for documents containing an exact phrase, optionally allowing
@@ -2188,7 +2516,7 @@ impl FtsMemIndex {
     pub fn search_phrase(&self, phrase: &str, slop: u32) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.analyze_for_search(phrase);
-        self.search_phrase_tokens(&st, &tokens, slop, true)
+        self.search_phrase_tokens(&st.snapshot(), &tokens, slop, true)
     }
 
     /// Freeze the current mutable tail into an immutable partition, so a
@@ -2213,7 +2541,7 @@ impl FtsMemIndex {
         max_expansions: usize,
     ) -> Vec<(String, u32)> {
         let st = self.state.load_full();
-        self.expand_fuzzy_term(&st, term, max_distance, 0, max_expansions, true)
+        self.expand_fuzzy_term(&st.snapshot(), term, max_distance, 0, max_expansions, true)
     }
 
     /// Search for documents using fuzzy matching on each query token.
@@ -2226,7 +2554,7 @@ impl FtsMemIndex {
         let st = self.state.load_full();
         let tokens = self.tokenize_fuzzy_query(query, fuzziness);
         self.search_fuzzy_tokens(
-            &st,
+            &st.snapshot(),
             &tokens,
             Operator::Or,
             fuzziness,
@@ -2244,43 +2572,46 @@ impl FtsMemIndex {
     /// Without a limit, an exact O(matches) scan across partitions + tail.
     fn search_match(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         query_tokens: &Tokens,
         operator: Operator,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
-        if operator == Operator::And && has_grouped_positions(query_tokens) {
-            return self.search_grouped_and(st, query_tokens, limit, include_tail, tail_skip);
+        if operator == Operator::And && has_grouped_terms(query_tokens) {
+            let groups = query_position_groups(query_tokens, false)
+                .into_iter()
+                .map(|group| group.tokens)
+                .collect();
+            return self.search_groups_and(view, groups, options.include_tail);
         }
         let tokens = query_tokens_to_vec(query_tokens);
-        self.search_match_strings(st, &tokens, operator, limit, include_tail, tail_skip)
+        self.search_match_strings(view, &tokens, operator, options, max_visible)
     }
 
     fn search_match_strings(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         tokens: &[String],
         operator: Operator,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         if tokens.is_empty() {
             return Vec::new();
         }
         // Snapshot the tail once so the scorer's stats and the scanned tail
         // postings are from the same visibility point.
-        let tail_snap = st.tail.snapshot();
-        let scan_tail = include_tail && tail_snap.visible_count > 0;
-        let scorer = build_scorer(st, &tail_snap, tokens, include_tail);
+        let st = view.state;
+        let tail_snap = &view.tail;
+        let scan_tail = options.include_tail && tail_snap.visible_count > 0;
+        let scorer = build_scorer(st, tail_snap, tokens, options.include_tail);
         if scorer.num_docs() == 0 {
             return Vec::new();
         }
-        match (operator, limit) {
+        match (operator, options.limit) {
             (Operator::Or, Some(k)) if k > 0 => {
-                let mut topk = TopK::new(k);
+                let mut topk = TopK::new(k, max_visible);
                 // Scan the block-max partitions first to warm the shared
                 // threshold, then the (un-skippable) tail last — so the tail
                 // scan can be skipped wholesale when its score bound can't beat
@@ -2289,13 +2620,13 @@ impl FtsMemIndex {
                     p.or_topk_into(tokens, &scorer, &mut topk);
                 }
                 if scan_tail {
-                    let theta = if tail_skip {
+                    let theta = if options.tail_skip {
                         topk.threshold()
                     } else {
                         f32::NEG_INFINITY
                     };
                     for e in score_terms(
-                        &tail_snap,
+                        tail_snap,
                         &st.tail.terms,
                         tokens,
                         Operator::Or,
@@ -2315,7 +2646,7 @@ impl FtsMemIndex {
                 }
                 if scan_tail {
                     results.extend(score_terms(
-                        &tail_snap,
+                        tail_snap,
                         &st.tail.terms,
                         tokens,
                         operator,
@@ -2336,11 +2667,11 @@ impl FtsMemIndex {
         operator: Operator,
         scorer: &MemBM25Scorer,
     ) -> Vec<FtsEntry> {
-        if operator == Operator::And && has_grouped_positions(query_tokens) {
+        if operator == Operator::And && has_grouped_terms(query_tokens) {
             let mut result_map: Option<HashMap<DocumentKey, f32>> = None;
-            for group in query_position_groups(query_tokens) {
+            for group in query_position_groups(query_tokens, false) {
                 let group_results =
-                    self.search_match_strings_with_scorer(st, &group, Operator::Or, scorer);
+                    self.search_match_strings_with_scorer(st, &group.tokens, Operator::Or, scorer);
                 let group_map = group_results
                     .into_iter()
                     .map(|entry| (entry.key(), entry.score))
@@ -2399,38 +2730,19 @@ impl FtsMemIndex {
         results
     }
 
-    /// Conjunction over the query's position groups; see [`Self::search_groups_and`].
-    fn search_grouped_and(
-        &self,
-        st: &IndexState,
-        query_tokens: &Tokens,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
-    ) -> Vec<FtsEntry> {
-        self.search_groups_and(
-            st,
-            query_position_groups(query_tokens),
-            limit,
-            include_tail,
-            tail_skip,
-        )
-    }
-
     /// Conjunction over term groups: a document must match at least one term of
     /// every group, and its score is the sum of the per-group OR scores.
     fn search_groups_and(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         groups: Vec<Vec<String>>,
-        limit: Option<usize>,
         include_tail: bool,
-        tail_skip: bool,
     ) -> Vec<FtsEntry> {
         let mut result_map: Option<HashMap<DocumentKey, f32>> = None;
+        let options = SearchOptions::new().with_include_tail(include_tail);
         for group in groups {
             let group_results =
-                self.search_match_strings(st, &group, Operator::Or, None, include_tail, tail_skip);
+                self.search_match_strings(view, &group, Operator::Or, &options, RowPosition::MAX);
             let group_map = group_results
                 .into_iter()
                 .map(|entry| (entry.key(), entry.score))
@@ -2452,7 +2764,7 @@ impl FtsMemIndex {
             }
         }
 
-        let mut results = result_map
+        result_map
             .unwrap_or_default()
             .into_iter()
             .map(|(key, score)| FtsEntry {
@@ -2460,21 +2772,12 @@ impl FtsMemIndex {
                 doc_index: public_doc_index(&key.doc_index),
                 score,
             })
-            .collect::<Vec<_>>();
-        if let Some(limit) = limit {
-            results.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            results.truncate(limit);
-        }
-        results
+            .collect()
     }
 
     fn search_phrase_tokens(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         query_tokens: &Tokens,
         slop: u32,
         include_tail: bool,
@@ -2482,19 +2785,18 @@ impl FtsMemIndex {
         if query_tokens.is_empty() {
             return Vec::new();
         }
-        let groups = query_position_groups(query_tokens);
+        let groups = query_position_groups(query_tokens, true);
         if groups.is_empty() {
             return Vec::new();
         }
         if groups.len() == 1 {
             // A single-token phrase reduces to a regular term search.
             return self.search_match_strings(
-                st,
-                &groups[0],
+                view,
+                &groups[0].tokens,
                 Operator::Or,
-                None,
-                include_tail,
-                true,
+                &SearchOptions::new().with_include_tail(include_tail),
+                RowPosition::MAX,
             );
         }
         // A multi-token phrase needs token positions; without them (the index
@@ -2503,11 +2805,12 @@ impl FtsMemIndex {
         if !self.params.has_positions() {
             return Vec::new();
         }
-        let has_grouped_terms = groups.iter().any(|group| group.len() > 1);
+        let has_grouped_terms = groups.iter().any(|group| group.tokens.len() > 1);
         let tokens = position_groups_to_tokens(&groups);
-        let tail_snap = st.tail.snapshot();
+        let st = view.state;
+        let tail_snap = &view.tail;
         let scan_tail = include_tail && tail_snap.visible_count > 0;
-        let scorer = build_scorer(st, &tail_snap, &tokens, include_tail);
+        let scorer = build_scorer(st, tail_snap, &tokens, include_tail);
         if scorer.num_docs() == 0 {
             return Vec::new();
         }
@@ -2516,13 +2819,13 @@ impl FtsMemIndex {
             if has_grouped_terms {
                 results.extend(p.search_phrase_groups(&groups, slop, &scorer));
             } else {
-                results.extend(p.search_phrase(&tokens, slop, &scorer));
+                results.extend(p.search_phrase(&tokens, &groups, slop, &scorer));
             }
         }
         if scan_tail {
             if has_grouped_terms {
                 results.extend(phrase_search_tail_groups(
-                    &tail_snap,
+                    tail_snap,
                     &st.tail.terms,
                     &groups,
                     slop,
@@ -2530,9 +2833,10 @@ impl FtsMemIndex {
                 ));
             } else {
                 results.extend(phrase_search_tail(
-                    &tail_snap,
+                    tail_snap,
                     &st.tail.terms,
                     &tokens,
+                    &groups,
                     slop,
                     &scorer,
                 ));
@@ -2551,17 +2855,22 @@ impl FtsMemIndex {
         if query_tokens.is_empty() || scorer.num_docs() == 0 {
             return Vec::new();
         }
-        let groups = query_position_groups(query_tokens);
+        let groups = query_position_groups(query_tokens, true);
         if groups.is_empty() {
             return Vec::new();
         }
         if groups.len() == 1 {
-            return self.search_match_strings_with_scorer(st, &groups[0], Operator::Or, scorer);
+            return self.search_match_strings_with_scorer(
+                st,
+                &groups[0].tokens,
+                Operator::Or,
+                scorer,
+            );
         }
         if !self.params.has_positions() {
             return Vec::new();
         }
-        let has_grouped_terms = groups.iter().any(|group| group.len() > 1);
+        let has_grouped_terms = groups.iter().any(|group| group.tokens.len() > 1);
         let tokens = position_groups_to_tokens(&groups);
         let tail = st.tail.snapshot();
         let mut results = Vec::new();
@@ -2569,7 +2878,7 @@ impl FtsMemIndex {
             if has_grouped_terms {
                 results.extend(partition.search_phrase_groups(&groups, slop, scorer));
             } else {
-                results.extend(partition.search_phrase(&tokens, slop, scorer));
+                results.extend(partition.search_phrase(&tokens, &groups, slop, scorer));
             }
         }
         if has_grouped_terms {
@@ -2585,6 +2894,7 @@ impl FtsMemIndex {
                 &tail,
                 &st.tail.terms,
                 &tokens,
+                &groups,
                 slop,
                 scorer,
             ));
@@ -2598,8 +2908,8 @@ impl FtsMemIndex {
     #[allow(clippy::too_many_arguments)]
     fn search_fuzzy_tokens(
         &self,
-        st: &IndexState,
-        tokens: &[String],
+        view: &IndexSnapshot<'_>,
+        tokens: &Tokens,
         operator: Operator,
         fuzziness: Option<u32>,
         prefix_length: u32,
@@ -2609,27 +2919,59 @@ impl FtsMemIndex {
         if tokens.is_empty() {
             return Vec::new();
         }
-        // One leaf-wide budget spent in token order, matching the committed
-        // index's `expand_fuzzy_tokens`.
-        let mut remaining = max_expansions;
-        let mut groups: Vec<Vec<String>> = Vec::with_capacity(tokens.len());
-        for tok in tokens {
-            let max_dist = fuzziness.unwrap_or_else(|| auto_fuzziness(tok));
-            let group: Vec<String> = self
-                .expand_fuzzy_term(st, tok, max_dist, prefix_length, remaining, include_tail)
-                .into_iter()
-                .map(|(matched, _)| matched)
-                .collect();
-            remaining -= group.len();
-            // A token with no expansions (none in range or budget spent) makes
-            // the conjunction unsatisfiable.
-            if group.is_empty() && operator == Operator::And {
-                return Vec::new();
-            }
-            groups.push(group);
+        // OR historically spends its budget on each analyzed token in sequence.
+        let independent;
+        let tokens = if operator == Operator::Or && has_grouped_terms(tokens) {
+            independent = Tokens::new(query_tokens_to_vec(tokens), tokens.token_type().clone());
+            &independent
+        } else {
+            tokens
+        };
+        let expanded = select_fuzzy_terms(
+            tokens,
+            operator,
+            false,
+            max_expansions,
+            |_, term| view.contains_term(term, include_tail),
+            |_, sources, limit| {
+                let mut candidates = BTreeSet::new();
+                for &source in sources {
+                    let distance = fuzziness.unwrap_or_else(|| auto_fuzziness(source));
+                    candidates.extend(
+                        self.expand_fuzzy_term(
+                            view,
+                            source,
+                            distance,
+                            prefix_length,
+                            limit,
+                            include_tail,
+                        )
+                        .into_iter()
+                        .map(|(term, _)| term),
+                    );
+                    while candidates.len() > limit {
+                        candidates.pop_last();
+                    }
+                }
+                Ok::<_, std::convert::Infallible>(candidates)
+            },
+        )
+        .unwrap();
+        let groups: Vec<_> = query_position_groups(&expanded, false)
+            .into_iter()
+            .map(|g| g.tokens)
+            .collect();
+        if operator == Operator::And
+            && groups.len()
+                != (0..tokens.len())
+                    .map(|i| tokens.term_group(i))
+                    .collect::<HashSet<_>>()
+                    .len()
+        {
+            return Vec::new();
         }
         match operator {
-            Operator::And => self.search_groups_and(st, groups, None, include_tail, true),
+            Operator::And => self.search_groups_and(view, groups, include_tail),
             Operator::Or => {
                 let mut seen: HashSet<String> = HashSet::new();
                 let expanded: Vec<String> = groups
@@ -2640,7 +2982,13 @@ impl FtsMemIndex {
                 if expanded.is_empty() {
                     return Vec::new();
                 }
-                self.search_match_strings(st, &expanded, Operator::Or, None, include_tail, true)
+                self.search_match_strings(
+                    view,
+                    &expanded,
+                    Operator::Or,
+                    &SearchOptions::new().with_include_tail(include_tail),
+                    RowPosition::MAX,
+                )
             }
         }
     }
@@ -2650,7 +2998,7 @@ impl FtsMemIndex {
     /// smallest matches, as the committed index does.
     fn expand_fuzzy_term(
         &self,
-        st: &IndexState,
+        view: &IndexSnapshot<'_>,
         term: &str,
         max_distance: u32,
         prefix_length: u32,
@@ -2660,22 +3008,15 @@ impl FtsMemIndex {
         if max_expansions == 0 {
             return Vec::new();
         }
-        let tail_snap = st.tail.snapshot();
         if max_distance == 0 {
-            let in_tail = include_tail
-                && st
-                    .tail
-                    .terms
-                    .get(term)
-                    .map(|e| has_visible_chunk(&e.value().load(), tail_snap.visible_count))
-                    .unwrap_or(false);
-            let in_partition = st.partitions.iter().any(|p| p.contains_token(term));
-            return if in_tail || in_partition {
+            return if view.contains_term(term, include_tail) {
                 vec![(term.to_string(), 0)]
             } else {
                 Vec::new()
             };
         }
+        let st = view.state;
+        let tail_snap = &view.tail;
         let mut matches: BTreeMap<String, u32> = BTreeMap::new();
         let prefix = char_prefix(term, prefix_length);
         for entry in st.tail.terms.iter() {
@@ -2691,14 +3032,49 @@ impl FtsMemIndex {
                 matches.insert(key.to_string(), dist);
             }
         }
+        // A partition's dictionary is an FST, so a Levenshtein automaton
+        // yields only the terms within `max_distance`, as the committed index
+        // does. Without one, every partition term with the prefix is checked.
+        let prefixed_terms = st
+            .partitions
+            .iter()
+            .map(|p| p.count_terms_with_prefix(prefix))
+            .sum();
+        let automaton = fuzzy_automaton(term, max_distance, prefixed_terms);
         for p in st.partitions.iter() {
-            for key in p.collect_terms() {
-                if !key.starts_with(prefix) {
-                    continue;
+            match &automaton {
+                Some(automaton) => {
+                    let mut stream = p
+                        .term_fst
+                        .search(automaton.intersection(Str::new(prefix).starts_with()))
+                        .into_stream();
+                    // Matches stream in term order, and only the
+                    // `max_expansions` smallest are kept overall.
+                    let mut kept = 0;
+                    while kept < max_expansions
+                        && let Some((key, _)) = stream.next()
+                    {
+                        let key = std::str::from_utf8(key).expect("FTS terms are UTF-8");
+                        #[cfg(test)]
+                        count_fuzzy_distance_computed();
+                        matches.insert(key.to_string(), levenshtein_distance(term, key));
+                        kept += 1;
+                    }
                 }
-                let dist = levenshtein_distance(term, key.as_ref());
-                if dist <= max_distance {
-                    matches.insert(key.to_string(), dist);
+                None => {
+                    let mut stream = p
+                        .term_fst
+                        .search(Str::new(prefix).starts_with())
+                        .into_stream();
+                    while let Some((key, _)) = stream.next() {
+                        let key = std::str::from_utf8(key).expect("FTS terms are UTF-8");
+                        #[cfg(test)]
+                        count_fuzzy_distance_computed();
+                        let dist = levenshtein_distance(term, key);
+                        if dist <= max_distance {
+                            matches.insert(key.to_string(), dist);
+                        }
+                    }
                 }
             }
         }
@@ -2713,22 +3089,24 @@ impl FtsMemIndex {
     /// per-batch monotonic visibility contract for compound queries.
     pub fn search_query(&self, query: &FtsQueryExpr) -> Vec<FtsEntry> {
         let st = self.state.load_full();
-        self.search_query_with_state(query, &st, None, true, true)
+        self.search_query_in_snapshot(
+            query,
+            &st.snapshot(),
+            &SearchOptions::new(),
+            RowPosition::MAX,
+        )
     }
 
-    /// `limit` is the caller's top-k, threaded down so a top-level `Match`
+    /// The caller's top-k is threaded down so a top-level `Match`
     /// leaf can prune with WAND. Compound branches (`Boolean`/`Boost`/
     /// `MultiMatch`) need their children's full result sets, so they pass
-    /// `None` downward.
-    /// `include_tail` selects read-your-writes vs immutable-only (see
-    /// [`SearchOptions::include_tail`]) and is threaded uniformly to every leaf.
-    fn search_query_with_state(
+    /// unlimited options downward while preserving the tail policy.
+    fn search_query_in_snapshot(
         &self,
         query: &FtsQueryExpr,
-        st: &IndexState,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        view: &IndexSnapshot<'_>,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         match query {
             FtsQueryExpr::Boolean { .. }
@@ -2736,11 +3114,12 @@ impl FtsMemIndex {
             | FtsQueryExpr::MultiMatch { .. } => {
                 // Every leaf of this subtree searches this index, so the leaf
                 // evaluator ignores the binding and keeps the one snapshot.
+                let options = SearchOptions::new().with_include_tail(options.include_tail);
                 combine_compound(query, &|leaf| {
-                    self.search_leaf_with_state(leaf, st, None, include_tail, true)
+                    self.search_leaf_in_snapshot(leaf, view, &options, max_visible)
                 })
             }
-            leaf => self.search_leaf_with_state(leaf, st, limit, include_tail, tail_skip),
+            leaf => self.search_leaf_in_snapshot(leaf, view, options, max_visible),
         }
     }
 
@@ -2748,13 +3127,12 @@ impl FtsMemIndex {
     ///
     /// The leaf's own column binding is not consulted: the caller routes a leaf
     /// to the index holding its column.
-    fn search_leaf_with_state(
+    fn search_leaf_in_snapshot(
         &self,
         leaf: &FtsQueryExpr,
-        st: &IndexState,
-        limit: Option<usize>,
-        include_tail: bool,
-        tail_skip: bool,
+        view: &IndexSnapshot<'_>,
+        options: &SearchOptions,
+        max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
         match leaf {
             FtsQueryExpr::Match {
@@ -2764,8 +3142,7 @@ impl FtsMemIndex {
                 ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let mut results =
-                    self.search_match(st, &tokens, *operator, limit, include_tail, tail_skip);
+                let mut results = self.search_match(view, &tokens, *operator, options, max_visible);
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -2773,7 +3150,8 @@ impl FtsMemIndex {
                 query, slop, boost, ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let mut results = self.search_phrase_tokens(st, &tokens, *slop, include_tail);
+                let mut results =
+                    self.search_phrase_tokens(view, &tokens, *slop, options.include_tail);
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -2788,13 +3166,13 @@ impl FtsMemIndex {
             } => {
                 let tokens = self.tokenize_fuzzy_query(query, *fuzziness);
                 let mut results = self.search_fuzzy_tokens(
-                    st,
+                    view,
                     &tokens,
                     *operator,
                     *fuzziness,
                     *prefix_length,
                     *max_expansions,
-                    include_tail,
+                    options.include_tail,
                 );
                 apply_boost(&mut results, *boost);
                 results
@@ -2813,18 +3191,26 @@ impl FtsMemIndex {
         query: &FtsQueryExpr,
         options: SearchOptions,
     ) -> Vec<FtsEntry> {
+        self.search_with_options_at(query, options, RowPosition::MAX)
+    }
+
+    fn search_with_options_at(
+        &self,
+        query: &FtsQueryExpr,
+        options: SearchOptions,
+        max_visible: RowPosition,
+    ) -> Vec<FtsEntry> {
         if options.limit == Some(0) {
             return Vec::new();
         }
 
         let st = self.state.load_full();
-        let mut results = self.search_query_with_state(
-            query,
-            &st,
-            options.limit,
-            options.include_tail,
-            options.tail_skip,
-        );
+        let mut results =
+            self.search_query_in_snapshot(query, &st.snapshot(), &options, max_visible);
+        if max_visible != RowPosition::MAX {
+            // Collected query paths have yet to apply any score cutoff or limit.
+            results.retain(|entry| entry.row_position <= max_visible);
+        }
         results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -2848,6 +3234,7 @@ impl FtsMemIndex {
         results
     }
 
+    #[cfg(test)]
     fn tokenize_for_search(&self, text: &str) -> Vec<String> {
         query_tokens_to_vec(&self.analyze_for_search(text))
     }
@@ -2855,9 +3242,9 @@ impl FtsMemIndex {
     /// Tokenize like the committed index's `tokenizer_for_match_query`: an
     /// explicit positive distance uses a bare `SimpleTokenizer` (no stop words
     /// or stemming); otherwise the index analyzer.
-    fn tokenize_fuzzy_query(&self, text: &str, fuzziness: Option<u32>) -> Vec<String> {
+    fn tokenize_fuzzy_query(&self, text: &str, fuzziness: Option<u32>) -> Tokens {
         if !matches!(fuzziness, Some(distance) if distance > 0) {
-            return self.tokenize_for_search(text);
+            return self.analyze_for_search(text);
         }
         let mut analyzer = TextAnalyzer::from(SimpleTokenizer::default());
         let mut stream = analyzer.token_stream(text);
@@ -2865,19 +3252,12 @@ impl FtsMemIndex {
         while let Some(token) = stream.next() {
             tokens.push(token.text.clone());
         }
-        tokens
+        Tokens::new(tokens, DocType::Text)
     }
 
     fn analyze_for_search(&self, text: &str) -> Tokens {
-        let mut tok = PooledTokenizer::new(&self.tokenizer_pool);
-        let mut stream = tok.get_mut().token_stream_for_search(text);
-        let mut tokens = Vec::new();
-        let mut positions = Vec::new();
-        while let Some(t) = stream.next() {
-            tokens.push(t.text.clone());
-            positions.push(t.position as u32);
-        }
-        Tokens::with_positions(tokens, positions, DocType::Text)
+        let mut tokenizer = PooledTokenizer::new(&self.tokenizer_pool);
+        collect_query_tokens(text, tokenizer.get_mut())
     }
 
     // ------------------------------------------------------------------
@@ -2890,6 +3270,14 @@ impl FtsMemIndex {
     /// Stored documents are kept in insert order and retain their positions in
     /// the forward-written flush data file. `total_rows` is used only to
     /// validate positions.
+    /// The `index_version` a flushed segment is committed at, and so also the
+    /// column it writes document identities under. A flushed mem-WAL segment
+    /// stays in the pre-migration domain, which
+    /// [`InvertedIndexPlugin::legacy_index_version`] defines for these params.
+    pub(crate) fn flushed_index_version(&self) -> u32 {
+        lance_index::scalar::inverted::InvertedIndexPlugin::legacy_index_version(&self.params)
+    }
+
     pub fn to_index_builder(
         &self,
         partition_id: u64,
@@ -2904,6 +3292,13 @@ impl FtsMemIndex {
         let format_version = self.params.resolved_format_version();
         let posting_tail_codec = format_version.posting_tail_codec();
         let total_rows_u64 = total_rows as u64;
+        // The column follows the version this segment will be committed at, so
+        // the two cannot disagree -- `InvertedIndex::load` rejects a segment
+        // where they do.
+        let identity_column =
+            lance_index::scalar::inverted::InvertedIndexPlugin::identity_column_for_version(
+                self.flushed_index_version(),
+            );
 
         // Step 1: collect (document key, num_tokens) for every doc across all
         // immutable partitions and the visible tail.
@@ -2926,7 +3321,8 @@ impl FtsMemIndex {
                 Default::default(),
                 format_version,
                 block_size,
-            ));
+            )
+            .with_identity_column(identity_column));
         }
 
         // Step 2: assign doc_ids in ascending insert-position order while
@@ -3043,7 +3439,8 @@ impl FtsMemIndex {
             Default::default(),
             format_version,
             block_size,
-        );
+        )
+        .with_identity_column(identity_column);
         builder.set_tokens(tokens);
         builder.set_docs(docs);
         builder.set_posting_lists(posting_lists);
@@ -3098,6 +3495,25 @@ impl BatchTermBuilder {
         self.pos_data.push(position);
     }
 
+    /// Move every recorded document position up by `offset`.
+    fn shift(&mut self, offset: u64) {
+        for row_position in &mut self.row_positions {
+            *row_position += offset;
+        }
+    }
+
+    /// Append `other`'s postings, all of whose documents follow this
+    /// builder's last one.
+    fn append(&mut self, other: Self) {
+        debug_assert!(
+            self.row_positions.last() < other.row_positions.first(),
+            "runs must be appended in document order"
+        );
+        self.row_positions.extend(other.row_positions);
+        self.frequencies.extend(other.frequencies);
+        self.pos_data.extend(other.pos_data);
+    }
+
     /// Freeze the accumulated postings into a `TermChunk`. Positions are stored
     /// only when `with_position` (the column's FTS index config) is set — the
     /// same contract as the on-disk format and Lucene's
@@ -3127,6 +3543,100 @@ impl BatchTermBuilder {
             positions,
         })
     }
+}
+
+/// One tokenized run of consecutive documents from a single batch. Postings
+/// carry run-local document positions (`0..documents.len()`) until
+/// [`TokenizedRun::concat`] places the run at its tail position.
+struct TokenizedRun {
+    term_builders: FxHashMap<Arc<str>, BatchTermBuilder>,
+    documents: Vec<DocumentMetadata>,
+    total_tokens: u64,
+}
+
+impl TokenizedRun {
+    /// Concatenate one batch's runs, in document order, starting at tail
+    /// document position `document_position_start`. Each run's positions are
+    /// shifted past every earlier run's documents, so every term's postings
+    /// remain sorted and match a serial pass over the same documents.
+    fn concat(runs: Vec<Self>, document_position_start: u64) -> Self {
+        let mut runs = runs.into_iter();
+        let Some(mut merged) = runs.next() else {
+            return Self {
+                term_builders: FxHashMap::default(),
+                documents: Vec::new(),
+                total_tokens: 0,
+            };
+        };
+        if document_position_start != 0 {
+            for builder in merged.term_builders.values_mut() {
+                builder.shift(document_position_start);
+            }
+        }
+        let mut offset = document_position_start + merged.documents.len() as u64;
+        for run in runs {
+            // A run with no retained documents has no postings either: only
+            // documents that produced tokens (or, at list-element granularity,
+            // every document) are retained, and only tokens make postings.
+            if run.documents.is_empty() {
+                continue;
+            }
+            for (term, mut builder) in run.term_builders {
+                builder.shift(offset);
+                match merged.term_builders.entry(term) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        entry.into_mut().append(builder)
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(builder);
+                    }
+                }
+            }
+            offset += run.documents.len() as u64;
+            merged.documents.extend(run.documents);
+            merged.total_tokens += run.total_tokens;
+        }
+        merged
+    }
+}
+
+/// Tokenize `documents` (consecutive documents of one batch whose row `n` is
+/// at `row_offset + n`) into a run with run-local document positions. Mirrors
+/// the unfiltered arm of [`FtsMemIndex::insert_batch_with_keys`].
+fn tokenize_run(
+    documents: &mut [FtsDocument],
+    row_offset: u64,
+    tokenizer: &mut dyn LanceTokenizer,
+    preserve_zero_token_documents: bool,
+) -> Result<TokenizedRun> {
+    let mut run = TokenizedRun {
+        term_builders: FxHashMap::default(),
+        documents: Vec::with_capacity(documents.len()),
+        total_tokens: 0,
+    };
+    for document in documents {
+        let row_position = row_offset
+            .checked_add(document.row_index as u64)
+            .ok_or_else(|| Error::invalid_input("MemWAL FTS row position overflow"))?;
+        let document_position = run.documents.len() as u64;
+        let num_tokens = index_text(
+            &document.text,
+            document_position,
+            tokenizer,
+            &mut run.term_builders,
+        )?;
+        if preserve_zero_token_documents || num_tokens > 0 {
+            run.documents.push(DocumentMetadata {
+                key: DocumentKey {
+                    row_position,
+                    doc_index: std::mem::take(&mut document.doc_index),
+                },
+                num_tokens,
+            });
+            run.total_tokens += num_tokens as u64;
+        }
+    }
+    Ok(run)
 }
 
 fn index_text(
@@ -3159,8 +3669,10 @@ fn index_text_with_predicate(
     term_builders: &mut FxHashMap<Arc<str>, BatchTermBuilder>,
     mut retain_term: impl FnMut(&str) -> bool,
 ) -> Result<(u32, bool)> {
+    let discount_overlaps = tokenizer.discount_overlaps();
     let mut stream = tokenizer.token_stream_for_doc(text);
     let mut num_tokens = 0u32;
+    let mut last_position = None;
     let mut retained_term = false;
     while let Some(token) = stream.next() {
         let position = u32::try_from(token.position).map_err(|_| {
@@ -3181,11 +3693,14 @@ fn index_text_with_predicate(
                 );
             }
         }
-        num_tokens = num_tokens.checked_add(1).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "token count overflow for document_position={document_position}"
-            ))
-        })?;
+        if !discount_overlaps || last_position != Some(token.position) {
+            num_tokens = num_tokens.checked_add(1).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "document length overflow for document_position={document_position}"
+                ))
+            })?;
+        }
+        last_position = Some(token.position);
     }
     Ok((num_tokens, retained_term))
 }
@@ -3373,6 +3888,7 @@ fn phrase_search_tail(
     snap: &Snapshot,
     terms: &SkipMap<Arc<str>, Arc<ArcSwap<TermSlice>>>,
     tokens: &[String],
+    query_groups: &[QueryPositionGroup],
     slop: u32,
     scorer: &MemBM25Scorer,
 ) -> Vec<FtsEntry> {
@@ -3395,6 +3911,8 @@ fn phrase_search_tail(
             None => return Vec::new(),
         }
     }
+    // Constant per token; resolved once instead of once per matched document.
+    let query_weights: Vec<f32> = tokens.iter().map(|tok| scorer.query_weight(tok)).collect();
     // Drive the intersection from the rarest token to bound work.
     let smallest_idx = (0..per_token_chunks.len())
         .min_by_key(|&i| {
@@ -3439,14 +3957,14 @@ fn phrase_search_tail(
                     }
                 }
             }
-            if !all_present || !phrase_matches(&all_positions, slop) {
+            if !all_present || !phrase_matches(&all_positions, query_groups, slop) {
                 continue;
             }
             let dl = lookup_dl(snap, document_position).unwrap_or(1);
-            let score: f32 = tokens
+            let score: f32 = query_weights
                 .iter()
-                .enumerate()
-                .map(|(ti, tok)| scorer.query_weight(tok) * scorer.doc_weight(frequencies[ti], dl))
+                .zip(&frequencies)
+                .map(|(&qw, &f)| qw * scorer.doc_weight(f, dl))
                 .sum();
             if let Some(document) = lookup_document(snap, document_position) {
                 results.push(FtsEntry {
@@ -3515,13 +4033,13 @@ where
 fn phrase_search_tail_groups(
     snap: &Snapshot,
     terms: &SkipMap<Arc<str>, Arc<ArcSwap<TermSlice>>>,
-    groups: &[Vec<String>],
+    groups: &[QueryPositionGroup],
     slop: u32,
     scorer: &MemBM25Scorer,
 ) -> Vec<FtsEntry> {
     let mut candidates: Option<HashMap<DocumentKey, PhraseCandidate>> = None;
     for (group_idx, group) in groups.iter().enumerate() {
-        let group_docs = tail_phrase_group_docs(snap, terms, group, scorer);
+        let group_docs = tail_phrase_group_docs(snap, terms, &group.tokens, scorer);
         if group_docs.is_empty()
             || !merge_phrase_group(&mut candidates, group_idx, groups.len(), group_docs)
         {
@@ -3532,7 +4050,7 @@ fn phrase_search_tail_groups(
     candidates
         .unwrap_or_default()
         .into_iter()
-        .filter(|(_, candidate)| phrase_matches(&candidate.positions_by_group, slop))
+        .filter(|(_, candidate)| phrase_matches(&candidate.positions_by_group, groups, slop))
         .map(|(key, candidate)| FtsEntry {
             row_position: key.row_position,
             doc_index: public_doc_index(&key.doc_index),
@@ -3584,27 +4102,48 @@ fn tail_phrase_group_docs(
     docs
 }
 
-fn phrase_matches<T: AsRef<[u32]>>(positions: &[T], slop: u32) -> bool {
+fn phrase_matches<T: AsRef<[u32]>>(
+    positions: &[T],
+    query_groups: &[QueryPositionGroup],
+    slop: u32,
+) -> bool {
+    debug_assert_eq!(
+        positions.len(),
+        query_groups.len(),
+        "each query group must have one document position list"
+    );
     if positions.is_empty() {
         return false;
     }
     for &first_pos in positions[0].as_ref() {
-        if phrase_from_position(positions, first_pos, slop) {
+        if phrase_from_position(positions, query_groups, first_pos, slop) {
             return true;
         }
     }
     false
 }
 
-fn phrase_from_position<T: AsRef<[u32]>>(positions: &[T], first_pos: u32, slop: u32) -> bool {
+fn phrase_from_position<T: AsRef<[u32]>>(
+    positions: &[T],
+    query_groups: &[QueryPositionGroup],
+    first_pos: u32,
+    slop: u32,
+) -> bool {
     let mut expected = first_pos;
-    for token_positions in positions.iter().skip(1) {
-        let min = expected.saturating_add(1);
-        let max = expected.saturating_add(1 + slop);
+    for (idx, token_positions) in positions.iter().enumerate().skip(1) {
+        // Query filters remove tokens without collapsing their positions.
+        let Some(query_delta) = query_groups[idx]
+            .position
+            .checked_sub(query_groups[idx - 1].position)
+        else {
+            return false;
+        };
+        let min = u64::from(expected) + u64::from(query_delta);
+        let max = min + u64::from(slop);
         match token_positions
             .as_ref()
             .iter()
-            .filter(|&&p| p >= min && p <= max)
+            .filter(|&&p| u64::from(p) >= min && u64::from(p) <= max)
             .min()
         {
             Some(&p) => expected = p,
@@ -4392,7 +4931,7 @@ impl Partition {
     }
 
     /// All terms, indexed by term id (recovered from the FST). Used by the
-    /// flush, merge, and fuzzy-expansion paths; not on the hot search path.
+    /// flush and merge paths; not on the hot search path.
     fn collect_terms(&self) -> Vec<Arc<str>> {
         let mut out: Vec<Arc<str>> = vec![Arc::from(""); self.term_fst.len()];
         let mut stream = self.term_fst.stream();
@@ -4400,6 +4939,29 @@ impl Partition {
             out[id as usize] = Arc::from(std::str::from_utf8(key).expect("utf8 term"));
         }
         out
+    }
+
+    /// Number of terms that start with `prefix`. Term ids are dense and follow
+    /// term order, so this is the difference between the ids of the first
+    /// terms at or after `prefix` and after every term with it, found without
+    /// walking the terms in between.
+    fn count_terms_with_prefix(&self, prefix: &str) -> usize {
+        if prefix.is_empty() {
+            return self.term_fst.len();
+        }
+        let first_id_at_or_after = |key: &[u8]| {
+            self.term_fst
+                .range()
+                .ge(key)
+                .into_stream()
+                .next()
+                .map_or(self.term_fst.len(), |(_, id)| id as usize)
+        };
+        // A UTF-8 term never contains the byte 0xFF, so every term with the
+        // prefix sorts before the prefix followed by 0xFF.
+        let mut end = prefix.as_bytes().to_vec();
+        end.push(0xFF);
+        first_id_at_or_after(&end) - first_id_at_or_after(prefix.as_bytes())
     }
 
     /// Exact upper bound on a term's BM25 contribution to any doc: the max over
@@ -4765,11 +5327,22 @@ impl Partition {
     /// Phrase-search by intersecting posting lists: drive from the rarest
     /// token, require every other token to contain the doc, and verify the
     /// token positions satisfy the phrase. `tokens.len() >= 2`.
-    fn search_phrase(&self, tokens: &[String], slop: u32, scorer: &MemBM25Scorer) -> Vec<FtsEntry> {
+    fn search_phrase(
+        &self,
+        tokens: &[String],
+        query_groups: &[QueryPositionGroup],
+        slop: u32,
+        scorer: &MemBM25Scorer,
+    ) -> Vec<FtsEntry> {
         let mut term_ids: Vec<u32> = Vec::with_capacity(tokens.len());
+        // Constant per token; resolved once instead of once per matched document.
+        let mut query_weights: Vec<f32> = Vec::with_capacity(tokens.len());
         for token in tokens {
             match self.term_id(token) {
-                Some(id) => term_ids.push(id),
+                Some(id) => {
+                    term_ids.push(id);
+                    query_weights.push(scorer.query_weight(token));
+                }
                 // A phrase needs every token present in this partition.
                 None => return Vec::new(),
             }
@@ -4801,12 +5374,12 @@ impl Partition {
                     break;
                 }
             }
-            if present && phrase_matches(&all_positions, slop) {
+            if present && phrase_matches(&all_positions, query_groups, slop) {
                 let dl = self.docs.num_tokens(doc);
-                let score: f32 = tokens
+                let score: f32 = query_weights
                     .iter()
                     .zip(&freqs)
-                    .map(|(t, &f)| scorer.query_weight(t) * scorer.doc_weight(f, dl))
+                    .map(|(&qw, &f)| qw * scorer.doc_weight(f, dl))
                     .sum();
                 let key = doc_set_key(&self.docs, doc);
                 results.push(FtsEntry {
@@ -4822,13 +5395,13 @@ impl Partition {
 
     fn search_phrase_groups(
         &self,
-        groups: &[Vec<String>],
+        groups: &[QueryPositionGroup],
         slop: u32,
         scorer: &MemBM25Scorer,
     ) -> Vec<FtsEntry> {
         let mut candidates: Option<HashMap<u32, PhraseCandidate>> = None;
         for (group_idx, group) in groups.iter().enumerate() {
-            let group_docs = self.phrase_group_docs(group, scorer);
+            let group_docs = self.phrase_group_docs(&group.tokens, scorer);
             if group_docs.is_empty()
                 || !merge_phrase_group(&mut candidates, group_idx, groups.len(), group_docs)
             {
@@ -4839,7 +5412,7 @@ impl Partition {
         candidates
             .unwrap_or_default()
             .into_iter()
-            .filter(|(_, candidate)| phrase_matches(&candidate.positions_by_group, slop))
+            .filter(|(_, candidate)| phrase_matches(&candidate.positions_by_group, groups, slop))
             .map(|(doc, candidate)| FtsEntry {
                 row_position: self.docs.row_id(doc),
                 doc_index: public_doc_index(&self.docs.doc_index(doc)),
@@ -4909,13 +5482,15 @@ impl Ord for ScoredEntry {
 /// the WAND pruning bound — and rises monotonically as entries are offered.
 struct TopK {
     k: usize,
+    max_visible: RowPosition,
     heap: BinaryHeap<Reverse<ScoredEntry>>,
 }
 
 impl TopK {
-    fn new(k: usize) -> Self {
+    fn new(k: usize, max_visible: RowPosition) -> Self {
         Self {
             k,
+            max_visible,
             heap: BinaryHeap::with_capacity(k + 1),
         }
     }
@@ -4930,6 +5505,10 @@ impl TopK {
     }
 
     fn offer(&mut self, score: f32, key: DocumentKey) {
+        // An out-of-prefix hit cannot fill a slot or raise the pruning threshold.
+        if key.row_position > self.max_visible {
+            return;
+        }
         if self.heap.len() < self.k {
             self.heap.push(Reverse(ScoredEntry { score, key }));
         } else if score > self.heap.peek().unwrap().0.score {
@@ -5156,21 +5735,27 @@ impl MemIndex for FtsMemIndex {
         Self::insert(self, batch, row_offset)
     }
 
+    /// Tokenizes the batches of one write in parallel, then publishes them in
+    /// order exactly as one-at-a-time inserts would.
+    fn insert_batches(&self, batches: &[StoredBatch]) -> Result<()> {
+        let batches: Vec<(&RecordBatch, u64)> = batches
+            .iter()
+            .map(|stored| (&stored.data, stored.row_offset))
+            .collect();
+        self.insert_rows(&batches, Self::MIN_PARALLEL_RUN_BYTES)
+    }
+
     fn resident_bytes(&self) -> usize {
         Self::resident_bytes(self)
     }
 
-    /// A limit in the query's options applies before rows past
-    /// [`SearchContext::max_visible`] are dropped; set one only when every row
-    /// is visible.
     fn search(&self, query: &dyn MemQuery, ctx: &SearchContext) -> Result<Option<MemMatches>> {
         let Some(query) = self.text_query(query) else {
             return Ok(None);
         };
         Ok(Some(MemMatches::Ranked(
-            self.search_with_options(&query.expr, query.options.clone())
+            self.search_with_options_at(&query.expr, query.options.clone(), ctx.max_visible)
                 .into_iter()
-                .filter(|entry| entry.row_position <= ctx.max_visible)
                 .map(RankedMatch::from)
                 .collect(),
         )))
@@ -5197,11 +5782,7 @@ impl MemIndex for FtsMemIndex {
         let details =
             prost_types::Any::from_msg(&pbold::InvertedIndexDetails::try_from(&self.params)?)
                 .map_err(|e| Error::internal(format!("failed to encode index details: {e}")))?;
-        let index_version = if self.params.get_document_granularity().is_list_element() {
-            INVERTED_INDEX_VERSION_V3
-        } else {
-            self.params.resolved_format_version().index_version()
-        };
+        let index_version = self.flushed_index_version();
         Ok(FlushOutcome::Wrote(Box::new(generation.index_metadata(
             uuid,
             vec![self.field_id],
@@ -5325,10 +5906,10 @@ impl FtsMemIndexPlugin {
         schema: &LanceSchema,
         index_meta: &IndexMetadata,
     ) -> Result<ResolvedIndex> {
-        let [field_id] = index_meta.fields.as_slice() else {
+        let [field_id] = index_meta.keyed_fields() else {
             return Err(Error::invalid_input(format!(
                 "index '{name}' covers {} columns, but this kind covers exactly one",
-                index_meta.fields.len()
+                index_meta.keyed_fields().len()
             )));
         };
 
@@ -5416,6 +5997,8 @@ mod tests {
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
     use lance_index::scalar::inverted::DocumentGranularity;
+    use lance_index::scalar::inverted::query::PhraseQuery;
+    use rstest::rstest;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -5842,6 +6425,169 @@ mod tests {
     }
 
     #[test]
+    fn test_grouped_and_top_k_keeps_visible_hit() {
+        let index = FtsMemIndex::with_params(
+            1,
+            "description".to_string(),
+            InvertedIndexParams::code().split_identifiers(true),
+        );
+        let batch = arrow_array::record_batch!((
+            "description",
+            Utf8,
+            vec![
+                "get user name alpha beta gamma delta epsilon zeta theta omega",
+                "get user name",
+            ]
+        ))
+        .unwrap();
+        index.insert(&batch, 0).unwrap();
+        let terms = "getUserName";
+        assert!(has_grouped_terms(&index.analyze_for_search(terms)));
+        let query = FtsQueryExpr::match_query_with_operator(terms, Operator::And);
+        let options = SearchOptions::new().with_limit(1).with_wand_factor(0.8);
+        assert_eq!(
+            index.search_with_options(&query, options.clone())[0].row_position,
+            1
+        );
+        let query = FtsMemQuery {
+            expr: query,
+            options,
+            granularity: index.document_granularity(),
+        };
+        let matches = MemIndex::search(&index, &query, &SearchContext::new(0))
+            .unwrap()
+            .unwrap();
+        let hits = matches.as_ranked().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].position, 0);
+    }
+
+    #[rstest]
+    #[case::bigrams((2, 2), "abcd", &[0, 5], &[0, 1, 2, 3, 5, 6])]
+    #[case::mixed_lengths((1, 3), "abcd", &[0], &[0, 1, 2, 3, 5, 6])]
+    #[case::missing_gram((2, 2), "abcde", &[], &[0, 1, 2, 3, 5, 6])]
+    #[case::repeated_gram((2, 2), "abab", &[6], &[0, 1, 5, 6])]
+    fn test_ngram_match_groups_preserve_phrase_behavior(
+        #[case] ngram_lengths: (u32, u32),
+        #[case] query: &str,
+        #[case] expected_and: &[u64],
+        #[case] expected_or: &[u64],
+        #[values(false, true)] with_position: bool,
+    ) {
+        let index = FtsMemIndex::with_params(
+            1,
+            "description".to_string(),
+            InvertedIndexParams::default()
+                .base_tokenizer("ngram".into())
+                .ngram_min_length(ngram_lengths.0)
+                .ngram_max_length(ngram_lengths.1)
+                .with_position(with_position),
+        );
+        let batch = arrow_array::record_batch!((
+            "description",
+            Utf8,
+            vec![
+                Some("abcd"),
+                Some("ab"),
+                Some("bc"),
+                Some("cd"),
+                Some("zz"),
+                Some("ab bc cd"),
+                Some("abab"),
+                None,
+                Some("")
+            ]
+        ))
+        .unwrap();
+        let batch_size = batch.num_rows() as u64;
+
+        // Exercise the tail, frozen partitions, and a partition with a new tail.
+        for copy in 0..2 {
+            index.insert(&batch, copy * batch_size).unwrap();
+            for is_flushed in [false, true] {
+                if is_flushed {
+                    index.flush();
+                }
+                let state = index.state.load_full();
+                let tokens = index.analyze_for_search(query);
+                let terms = query_tokens_to_vec(&tokens);
+                let scorer = build_scorer(&state, &state.tail.snapshot(), &terms, true);
+                for (operator, expected) in
+                    [(Operator::And, expected_and), (Operator::Or, expected_or)]
+                {
+                    let expected = (0..=copy)
+                        .flat_map(|copy| expected.iter().map(move |row| row + copy * batch_size))
+                        .collect::<Vec<_>>();
+                    let query = FtsQueryExpr::match_query_with_operator(query, operator);
+                    for entries in [
+                        index.search_query(&query),
+                        index.search_with_options(&query, SearchOptions::new().with_limit(20)),
+                        index.search_match_with_scorer(&state, &tokens, operator, &scorer),
+                    ] {
+                        assert_eq!(
+                            rows(entries),
+                            expected,
+                            "{operator:?}, copy={copy}, is_flushed={is_flushed}"
+                        );
+                    }
+                }
+
+                // Ngram phrase offsets remain zero, preserving their existing
+                // same-position alternatives independently of Match coverage.
+                let expected_phrase = (0..=copy)
+                    .flat_map(|copy| expected_or.iter().map(move |row| row + copy * batch_size))
+                    .collect::<Vec<_>>();
+                for entries in [
+                    index.search_phrase(query, 0),
+                    index.search_query(&FtsQueryExpr::phrase(query)),
+                    index.search_phrase_with_scorer(&state, &tokens, 0, &scorer),
+                ] {
+                    assert_eq!(
+                        rows(entries),
+                        expected_phrase,
+                        "phrase, copy={copy}, is_flushed={is_flushed}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::full(false)]
+    #[case::query_filtered(true)]
+    fn test_code_document_lengths_and_frequencies(#[case] is_filtered: bool) {
+        let mut tokenizer = InvertedIndexParams::code()
+            .split_identifiers(true)
+            .build()
+            .unwrap();
+        let mut terms = FxHashMap::default();
+        let allowed = FxHashSet::from_iter(["get".to_string()]);
+        for (row, text, expected) in [
+            (0, "getUserName", 3),
+            (1, "get_user_name", 3),
+            (2, "get user name", 3),
+            (3, "user name get", 3),
+            (4, "getUserName getUserName", 6),
+            (5, "otherIdentifier", 2),
+        ] {
+            let length = if is_filtered {
+                index_text_filtered(text, row, tokenizer.as_mut(), &mut terms, &allowed)
+                    .unwrap()
+                    .0
+            } else {
+                index_text(text, row, tokenizer.as_mut(), &mut terms).unwrap()
+            };
+            assert_eq!(length, expected, "{text}");
+        }
+        assert_eq!(terms["get"].frequencies, vec![1, 1, 1, 1, 2]);
+        if !is_filtered {
+            assert_eq!(terms["getusername"].frequencies, vec![1, 2]);
+            assert_eq!(terms["getusername"].pos_data, vec![0, 0, 3]);
+            assert_eq!(terms["get_user_name"].frequencies, vec![1]);
+        }
+    }
+
+    #[test]
     fn test_code_analyzer_queries_keep_element_document_identity() {
         let mut tags = ListBuilder::new(StringBuilder::new());
         tags.values().append_value("get");
@@ -5954,6 +6700,95 @@ mod tests {
             rows(index.search_with_options(&query, partition_only)),
             vec![0, 1]
         );
+    }
+
+    #[rstest]
+    #[case::long_token("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", false)]
+    #[case::stop_word("the", true)]
+    fn test_code_analyzer_phrase_preserves_query_gaps(
+        #[case] removed_token: &str,
+        #[case] remove_stop_words: bool,
+        #[values(false, true)] split_identifiers: bool,
+    ) {
+        let index = FtsMemIndex::with_params(
+            1,
+            "description".to_string(),
+            InvertedIndexParams::code()
+                .with_position(true)
+                .split_identifiers(split_identifiers)
+                .remove_stop_words(remove_stop_words),
+        );
+        let batch = arrow_array::record_batch!((
+            "description",
+            Utf8,
+            vec![
+                format!("foo {removed_token} bar"),
+                format!("getUserName {removed_token} bar"),
+                "foo bar getUserName baz".to_string(),
+                format!("foo {removed_token} extra bar"),
+                format!("getUserName {removed_token} extra bar"),
+                format!("foo {removed_token} {removed_token} qux"),
+                "foo qux".to_string(),
+            ]
+        ))
+        .unwrap();
+        index.insert(&batch, 0).unwrap();
+
+        for stage in 0..3 {
+            if stage > 0 {
+                index.flush();
+            }
+            if stage == 1 {
+                index.insert(&batch, 100).unwrap();
+            }
+            for (text, slop, expected) in [
+                (format!("foo {removed_token} bar"), 0, vec![0]),
+                (format!("getUserName {removed_token} bar"), 0, vec![1]),
+                ("foo bar".to_string(), 0, vec![2]),
+                ("getUserName baz".to_string(), 0, vec![2]),
+                (format!("foo {removed_token} bar"), 1, vec![0, 3]),
+                (format!("getUserName {removed_token} bar"), 1, vec![1, 4]),
+                (
+                    format!("foo {removed_token} {removed_token} qux"),
+                    0,
+                    vec![5],
+                ),
+                (
+                    format!("{removed_token} foo {removed_token} bar"),
+                    0,
+                    vec![0],
+                ),
+            ] {
+                let mut all_expected = expected.clone();
+                if stage > 0 {
+                    all_expected.extend(expected.iter().map(|row| row + 100));
+                }
+                let query = FtsQueryExpr::phrase_with_slop(&text, slop);
+                assert_eq!(rows(index.search_phrase(&text, slop)), all_expected);
+                assert_eq!(rows(index.search_query(&query)), all_expected);
+                let partition_expected = match stage {
+                    0 => vec![],
+                    1 => expected,
+                    _ => all_expected.clone(),
+                };
+                assert_eq!(
+                    rows(index.search_with_options(
+                        &query,
+                        SearchOptions::new().with_include_tail(false),
+                    )),
+                    partition_expected,
+                );
+
+                let st = index.state.load_full();
+                let tokens = query_tokens_to_vec(&index.analyze_for_search(&text));
+                let scorer = build_scorer(&st, &st.tail.snapshot(), &tokens, true);
+                let query = FtsQuery::Phrase(PhraseQuery::new(text).with_slop(slop));
+                let leaves = index.exact_leaf_results(&query, &scorer).unwrap();
+                let mut leaf_rows = leaves[0].iter().map(|(row, _)| *row).collect::<Vec<_>>();
+                leaf_rows.sort_unstable();
+                assert_eq!(leaf_rows, all_expected);
+            }
+        }
     }
 
     #[test]
@@ -6555,6 +7390,191 @@ mod tests {
         assert!(matches.len() <= 3);
     }
 
+    #[rstest]
+    #[case::two_edits("bravo", 2, 10_000, true)]
+    #[case::small_dictionary("bravo", 2, 100, false)]
+    #[case::no_partitions("bravo", 2, 0, false)]
+    #[case::non_ascii("café", 1, usize::MAX, false)]
+    #[case::longest_term(
+        "bravobravobravobravobravobravobravobravobravobravobravobravobrav",
+        1,
+        usize::MAX,
+        true
+    )]
+    #[case::too_long(
+        "bravobravobravobravobravobravobravobravobravobravobravobravobravo",
+        1,
+        usize::MAX,
+        false
+    )]
+    #[case::too_many_states("bravobravobravob", 3, usize::MAX, false)]
+    fn test_fuzzy_automaton_bounds(
+        #[case] term: &str,
+        #[case] max_distance: u32,
+        #[case] prefixed_terms: usize,
+        #[case] builds: bool,
+    ) {
+        assert_eq!(
+            fuzzy_automaton(term, max_distance, prefixed_terms).is_some(),
+            builds
+        );
+    }
+
+    #[rstest]
+    #[case::empty("", 7)]
+    #[case::shared("bra", 3)]
+    #[case::whole_term("brave", 2)]
+    #[case::longer_than_a_term("bravest", 0)]
+    #[case::before_all("a", 0)]
+    #[case::between_terms("zz", 0)]
+    #[case::shared_with_non_ascii_term("caf", 2)]
+    #[case::non_ascii("ü", 1)]
+    #[case::after_all("ž", 0)]
+    fn test_count_terms_with_prefix(#[case] prefix: &str, #[case] expected: usize) {
+        let terms = [
+            "banana", "brava", "brave", "bravery", "cafe", "café", "über",
+        ];
+        let mut docs = DocSet::default();
+        docs.append(0, terms.len() as u32);
+        let entries = terms
+            .iter()
+            .map(|term| (Arc::from(*term), vec![(0, 1, vec![0])]))
+            .collect();
+        let partition = build_partition(entries, docs);
+        assert_eq!(partition.count_terms_with_prefix(prefix), expected);
+    }
+
+    /// Partitions expand an ASCII term with a Levenshtein automaton over their
+    /// term FST; the result must equal a scan of every dictionary term,
+    /// including non-ASCII terms, prefix lengths, and a `max_expansions` cap.
+    #[rstest]
+    #[case::one_edit("cafe", 1, 0, 50, 2_000, true)]
+    #[case::two_edits("bravo", 2, 0, 50, 2_000, true)]
+    #[case::prefix("bravo", 2, 1, 50, 2_000, true)]
+    #[case::capped("cafe", 2, 0, 3, 2_000, true)]
+    #[case::non_ascii_query("café", 1, 0, 50, 2_000, false)]
+    // Too few terms to pay for building the automaton.
+    #[case::small_dictionary("bravo", 2, 0, 50, 0, false)]
+    // Plenty of terms, but few of them with the prefix.
+    #[case::few_prefixed_terms("cafe", 2, 1, 50, 2_000, false)]
+    fn test_expand_fuzzy_matches_dictionary_scan(
+        #[case] term: &str,
+        #[case] max_distance: u32,
+        #[case] prefix_length: u32,
+        #[case] max_expansions: usize,
+        #[case] fillers_per_partition: usize,
+        #[case] uses_automaton: bool,
+    ) {
+        let schema = create_test_schema();
+        let params = InvertedIndexParams::default()
+            .ascii_folding(false)
+            .stem(false)
+            .remove_stop_words(false);
+        let mut index = FtsMemIndex::with_params(1, "description".to_string(), params)
+            .with_freeze_threshold_rows(1);
+        let rows = [
+            "cafe café cave care face cafes bravo brave bravos grave crave",
+            "cafe cake safe caff brava bravi bravo drove über uber naïve naive banana cucumber",
+            "zebra cafeteria calf cage bravado bravery bravobravobravo",
+        ];
+        let batch = |text: &str| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![0])),
+                    Arc::new(StringArray::from(vec![text])),
+                ],
+            )
+            .unwrap()
+        };
+        // Far from every query term, these only grow the dictionary, and the
+        // set of terms starting with "b".
+        let fillers: Vec<String> = (0..fillers_per_partition)
+            .map(|i| format!("b{i:05}"))
+            .collect();
+        let fillers = fillers.join(" ");
+        // The first two rows freeze into separate partitions, the third stays
+        // in the tail.
+        index
+            .insert(&batch(&format!("{} {fillers}", rows[0])), 0)
+            .unwrap();
+        index
+            .insert(&batch(&format!("{} {fillers}", rows[1])), 1)
+            .unwrap();
+        index.freeze_threshold_rows = usize::MAX;
+        index.insert(&batch(rows[2]), 2).unwrap();
+        let st = index.state.load_full();
+        assert_eq!(st.partitions.len(), 2);
+
+        let prefix = char_prefix(term, prefix_length);
+        let mut dictionary: BTreeMap<String, u32> = BTreeMap::new();
+        let tail_terms = st.tail.terms.iter().map(|entry| entry.key().to_string());
+        let partition_terms = st
+            .partitions
+            .iter()
+            .flat_map(|partition| partition.collect_terms())
+            .map(|key| key.to_string());
+        for key in tail_terms.chain(partition_terms) {
+            let distance = levenshtein_distance(term, &key);
+            if key.starts_with(prefix) && distance <= max_distance {
+                dictionary.insert(key, distance);
+            }
+        }
+        let expected: Vec<(String, u32)> = dictionary.into_iter().take(max_expansions).collect();
+        assert!(!expected.is_empty());
+
+        FUZZY_DISTANCES_COMPUTED.with(|count| count.set(0));
+        let expanded = index.expand_fuzzy_term(
+            &st.snapshot(),
+            term,
+            max_distance,
+            prefix_length,
+            max_expansions,
+            true,
+        );
+        assert_eq!(expanded, expected);
+
+        // The automaton reaches only the matching partition terms; the
+        // fallback scans every partition term with the prefix.
+        let partition_matches: usize = st
+            .partitions
+            .iter()
+            .map(|partition| {
+                partition
+                    .collect_terms()
+                    .iter()
+                    .filter(|key| {
+                        key.starts_with(prefix) && levenshtein_distance(term, key) <= max_distance
+                    })
+                    .count()
+                    .min(max_expansions)
+            })
+            .sum();
+        let partition_terms: usize = st
+            .partitions
+            .iter()
+            .map(|partition| {
+                partition
+                    .collect_terms()
+                    .iter()
+                    .filter(|key| key.starts_with(prefix))
+                    .count()
+            })
+            .sum();
+        // Otherwise the count cannot tell the two paths apart.
+        assert_ne!(partition_matches, partition_terms);
+        let computed = FUZZY_DISTANCES_COMPUTED.with(|count| count.get());
+        assert_eq!(
+            fuzzy_automaton(term, max_distance, partition_terms).is_some(),
+            uses_automaton
+        );
+        if uses_automaton {
+            assert_eq!(computed, partition_matches);
+        } else {
+            assert_eq!(computed, partition_terms);
+        }
+    }
+
     #[test]
     fn test_search_fuzzy_basic() {
         let schema = create_test_schema();
@@ -6587,10 +7607,10 @@ mod tests {
         let index = FtsMemIndex::new(1, "description".to_string());
         index.insert(&create_fuzzy_test_batch(&schema), 0).unwrap();
         let st = index.state.load_full();
-        let tokens = ["alpho".to_string(), "beta".to_string()];
+        let tokens = index.tokenize_fuzzy_query("alpho beta", Some(1));
         let rows = |operator: Operator| {
             let mut rows: Vec<RowPosition> = index
-                .search_fuzzy_tokens(&st, &tokens, operator, Some(1), 0, 50, true)
+                .search_fuzzy_tokens(&st.snapshot(), &tokens, operator, Some(1), 0, 50, true)
                 .into_iter()
                 .map(|entry| entry.row_position)
                 .collect();
@@ -6600,24 +7620,80 @@ mod tests {
         assert_eq!(rows(Operator::And), vec![0, 1]);
         assert_eq!(rows(Operator::Or), vec![0, 1, 2, 3]);
 
-        // `alpho` spends the whole two-term budget, leaving `beta` none.
-        assert!(
-            index
-                .search_fuzzy_tokens(&st, &tokens, Operator::And, Some(1), 0, 2, true)
-                .is_empty()
-        );
+        for query in ["alpho beta", "beta alpho"] {
+            let query =
+                FtsQueryExpr::fuzzy_with_options(query, Some(1), 0, 2).with_operator(Operator::And);
+            let matched: Vec<_> = index
+                .search_query(&query)
+                .into_iter()
+                .map(|hit| hit.row_position)
+                .collect();
+            assert_eq!(matched, vec![1]);
+        }
 
         // A term that expands to nothing empties the conjunction.
-        let unmatched = ["alpho".to_string(), "xyz".to_string()];
+        let unmatched = index.tokenize_fuzzy_query("alpho xyz", Some(1));
         assert!(
             index
-                .search_fuzzy_tokens(&st, &unmatched, Operator::And, Some(1), 0, 50, true)
+                .search_fuzzy_tokens(
+                    &st.snapshot(),
+                    &unmatched,
+                    Operator::And,
+                    Some(1),
+                    0,
+                    50,
+                    true
+                )
                 .is_empty()
         );
     }
 
-    /// AUTO leaves `xy` exact, but it still needs budget: `alpha` spends the
-    /// only slot, so the conjunction fails.
+    #[test]
+    fn test_fuzzy_and_budget_pins_tail_during_expansion_and_scoring() {
+        let schema = create_test_schema();
+        let index = FtsMemIndex::new(1, "description".into());
+        let insert = |id: i32, text: &str| {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])),
+                    Arc::new(StringArray::from(vec![text])),
+                ],
+            )
+            .unwrap();
+            index.insert(&batch, id as RowPosition).unwrap();
+        };
+        insert(0, "bat dig");
+        let state = index.state.load_full();
+        let view = state.snapshot();
+        let leaf =
+            FtsQueryExpr::fuzzy_with_options("cat dog", Some(1), 0, 2).with_operator(Operator::And);
+        let compound = FtsQueryExpr::boolean()
+            .must(leaf.clone())
+            .must(leaf)
+            .build();
+        let results = |view: &IndexSnapshot<'_>| {
+            index
+                .search_query_in_snapshot(&compound, view, &SearchOptions::new(), RowPosition::MAX)
+                .into_iter()
+                .map(|hit| (hit.row_position, hit.score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let before = results(&view);
+        assert_eq!(before.iter().map(|h| h.0).collect::<Vec<_>>(), vec![0]);
+        insert(1, "cat dog");
+        assert!(Arc::ptr_eq(&state, &index.state.load_full()));
+        assert_eq!(results(&view), before);
+        assert_eq!(
+            results(&state.snapshot())
+                .iter()
+                .map(|h| h.0)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    /// AUTO leaves `xy` exact, but each required group still needs a slot.
     #[test]
     fn test_search_fuzzy_and_zero_distance_term_respects_exhausted_budget() {
         let schema = create_test_schema();
@@ -7167,6 +8243,34 @@ mod tests {
         );
     }
 
+    /// The term cache is charged for the table `HashMap` allocates: a
+    /// power-of-two bucket count whose usable share is what `capacity()`
+    /// reports. Checked against real maps across every growth step.
+    #[test]
+    fn test_term_cache_bytes_follows_the_table() {
+        let entry = std::mem::size_of::<(Arc<str>, Arc<ArcSwap<TermSlice>>)>() + 1;
+        assert_eq!(term_cache_bytes(0), 0);
+        let mut cache: FxHashMap<Arc<str>, Arc<ArcSwap<TermSlice>>> = FxHashMap::default();
+        for i in 0..5_000 {
+            cache.insert(Arc::from(i.to_string()), TermSlice::empty_arc_swap());
+            let capacity = cache.capacity();
+            let buckets = (term_cache_bytes(capacity) - 16) / entry;
+            assert!(
+                buckets.is_power_of_two(),
+                "{buckets} buckets at capacity {capacity}"
+            );
+            let usable = if buckets <= 8 {
+                buckets - 1
+            } else {
+                buckets / 8 * 7
+            };
+            assert_eq!(
+                usable, capacity,
+                "{buckets} buckets do not hold capacity {capacity}"
+            );
+        }
+    }
+
     /// The tail's running byte counter must stay exactly in step with the walk
     /// it replaces, including across a freeze (which swaps in a fresh tail).
     #[test]
@@ -7506,6 +8610,59 @@ mod tests {
         );
         // A phrase not present anywhere returns nothing.
         assert!(index.search_phrase("world hello", 0).is_empty());
+    }
+
+    /// Phrase scores are exact BM25 sums on both the partition and the tail
+    /// path. Row 1 has different frequencies for the two tokens, so pairing a
+    /// token's weight with the other token's frequency changes its score.
+    #[rstest]
+    #[case::partition(3, 1)]
+    #[case::tail(usize::MAX, 0)]
+    fn test_phrase_exact_bm25_scores(
+        #[case] freeze_threshold_rows: usize,
+        #[case] partitions: usize,
+    ) {
+        let schema = create_test_schema();
+        let index =
+            position_index(1, "description").with_freeze_threshold_rows(freeze_threshold_rows);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    "alpha beta",
+                    "beta alpha beta gamma delta epsilon omega",
+                    "alpha beta alpha beta",
+                    "alpha gamma delta alpha",
+                    "sigma tau omega",
+                ])),
+            ],
+        )
+        .unwrap();
+        index.insert(&batch, 0).unwrap();
+        let st = index.state.load_full();
+        assert_eq!(st.partitions.len(), partitions);
+
+        let entries = index.search_phrase("alpha beta", 0);
+        assert_eq!(rows(entries.clone()), vec![0, 1, 2]);
+
+        // Corpus stats the query scorer sees: 5 docs, 20 tokens total;
+        // "alpha" occurs in 4 docs, "beta" in 3.
+        let scorer = MemBM25Scorer::new(
+            20,
+            5,
+            HashMap::from([("alpha".to_string(), 4), ("beta".to_string(), 3)]),
+        );
+        // Bit-exact: query_weight(token) * doc_weight(freq, doc_length),
+        // summed over the tokens.
+        let expected = |fa: u32, fb: u32, dl: u32| {
+            scorer.query_weight("alpha") * scorer.doc_weight(fa, dl)
+                + scorer.query_weight("beta") * scorer.doc_weight(fb, dl)
+        };
+        let by_row: HashMap<u64, f32> = entries.iter().map(|e| (e.row_position, e.score)).collect();
+        assert_eq!(by_row[&0], expected(1, 1, 2));
+        assert_eq!(by_row[&1], expected(1, 2, 7));
+        assert_eq!(by_row[&2], expected(2, 2, 4));
     }
 
     #[test]
@@ -7980,5 +9137,506 @@ mod tests {
         assert_eq!(c.doc(), Some(100));
         c.skip_to(260);
         assert_eq!(c.doc(), Some(260));
+    }
+}
+
+/// Parallel (`insert_rows`) vs serial (`insert_batch`) ingest equivalence, and
+/// an ignored ingest-throughput micro-benchmark.
+#[cfg(test)]
+mod parallel_insert_tests {
+    use super::*;
+    use arrow_array::builder::{ListBuilder, StringBuilder};
+    use arrow_array::{ArrayRef, StringArray};
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use lance_index::scalar::inverted::DocumentGranularity;
+    use rstest::rstest;
+    use std::time::Instant;
+
+    /// Deterministic xorshift64* generator.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Synthetic English-like vocabulary: a few real (incl. stop) words plus
+    /// pseudo-words built from syllables, picked with a Zipf-ish skew.
+    struct Corpus {
+        vocab: Vec<String>,
+        rng: Rng,
+    }
+
+    impl Corpus {
+        fn new(seed: u64, vocab_size: usize) -> Self {
+            const COMMON: &[&str] = &[
+                "the", "of", "and", "to", "in", "is", "that", "for", "it", "as", "was", "with",
+                "learning", "students", "running", "runs", "water", "history", "science",
+            ];
+            const SYLLABLES: &[&str] = &[
+                "ka", "lo", "mi", "ter", "son", "pra", "vel", "dun", "ex", "qui", "ra", "to",
+                "ing", "ed", "ness", "al", "ous", "be", "con", "re", "st", "an", "or", "ly",
+            ];
+            let mut rng = Rng(seed | 1);
+            let mut vocab: Vec<String> = COMMON.iter().map(|w| w.to_string()).collect();
+            while vocab.len() < vocab_size {
+                let n = 1 + rng.below(4) as usize;
+                let word: String = (0..n)
+                    .map(|_| SYLLABLES[rng.below(SYLLABLES.len() as u64) as usize])
+                    .collect();
+                vocab.push(word);
+            }
+            Self { vocab, rng }
+        }
+
+        fn word(&mut self) -> &str {
+            // Squaring a uniform draw skews toward low (common) ranks.
+            let u = self.rng.below(1 << 20) as f64 / (1u64 << 20) as f64;
+            let idx = ((u * u * u) * self.vocab.len() as f64) as usize;
+            &self.vocab[idx.min(self.vocab.len() - 1)]
+        }
+
+        fn document(&mut self, max_words: u64) -> String {
+            let words = self.rng.below(max_words + 1);
+            let mut text = String::new();
+            for i in 0..words {
+                if i > 0 {
+                    text.push(if self.rng.below(12) == 0 { '.' } else { ' ' });
+                    text.push(' ');
+                }
+                let w = self.word().to_string();
+                text.push_str(&w);
+            }
+            text
+        }
+
+        /// Row-granularity batch: nulls, empty / stop-word-only (zero token)
+        /// rows, and documents of varying length.
+        fn text_batch(&mut self, rows: usize, max_words: u64) -> RecordBatch {
+            let values: Vec<Option<String>> = (0..rows)
+                .map(|_| match self.rng.below(20) {
+                    0 => None,
+                    1 => Some(String::new()),
+                    2 => Some("the of and".to_string()),
+                    _ => Some(self.document(max_words)),
+                })
+                .collect();
+            let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+                "text",
+                DataType::Utf8,
+                true,
+            )]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(StringArray::from(values)) as ArrayRef],
+            )
+            .unwrap()
+        }
+
+        /// List-element batch: each row a list of short documents, some empty.
+        fn list_batch(&mut self, rows: usize) -> RecordBatch {
+            let mut builder = ListBuilder::new(StringBuilder::new());
+            for _ in 0..rows {
+                if self.rng.below(15) == 0 {
+                    builder.append_null();
+                    continue;
+                }
+                for _ in 0..self.rng.below(4) {
+                    if self.rng.below(6) == 0 {
+                        builder.values().append_value("");
+                    } else {
+                        let doc = self.document(12);
+                        builder.values().append_value(doc);
+                    }
+                }
+                builder.append(true);
+            }
+            let list = builder.finish();
+            let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+                "tags",
+                list.data_type().clone(),
+                true,
+            )]));
+            RecordBatch::try_new(schema, vec![Arc::new(list) as ArrayRef]).unwrap()
+        }
+    }
+
+    type ChunkState = (usize, Vec<u64>, Vec<u32>, u32, Option<(Vec<u32>, Vec<u32>)>);
+
+    /// Every observable piece of index state, in a comparable form.
+    #[derive(Debug, PartialEq)]
+    struct IndexDump {
+        partitions: Vec<PartitionDump>,
+        tail_terms: Vec<(String, Vec<ChunkState>)>,
+        tail_batches: Vec<(usize, u64, Vec<(DocumentKey, u32)>)>,
+        tail_visible: usize,
+        tail_doc_count: u64,
+        tail_total_tokens: u64,
+        tail_next_position: usize,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PartitionDump {
+        term_fst: Vec<u8>,
+        postings: Vec<(u32, u32, u32)>,
+        block_bytes: Vec<u8>,
+        doc_freq_data: Vec<u8>,
+        pos_data: Vec<u8>,
+        docs: Vec<(DocumentKey, u32)>,
+        total_tokens: u64,
+    }
+
+    fn dump(index: &FtsMemIndex) -> IndexDump {
+        let st = index.state.load_full();
+        let partitions = st
+            .partitions
+            .iter()
+            .map(|p| PartitionDump {
+                term_fst: p.term_fst.as_fst().as_bytes().to_vec(),
+                postings: p
+                    .postings
+                    .iter()
+                    .map(|r| (r.meta_offset, r.block_count, r.doc_count))
+                    .collect(),
+                block_bytes: p.block_bytes.to_vec(),
+                doc_freq_data: p.doc_freq_data.to_vec(),
+                pos_data: p.pos_data.to_vec(),
+                docs: (0..p.docs.len() as u32)
+                    .map(|d| (doc_set_key(&p.docs, d), p.docs.num_tokens(d)))
+                    .collect(),
+                total_tokens: p.docs.total_tokens_num(),
+            })
+            .collect();
+        let tail = &st.tail;
+        let snap = tail.snapshot();
+        let tail_terms = tail
+            .terms
+            .iter()
+            .map(|entry| {
+                let mut chunks: Vec<ChunkState> = entry
+                    .value()
+                    .load()
+                    .chunks()
+                    .map(|c| {
+                        (
+                            c.batch_position,
+                            c.row_positions.clone(),
+                            c.frequencies.clone(),
+                            c.max_freq,
+                            c.positions
+                                .as_ref()
+                                .map(|p| (p.offsets.clone(), p.data.clone())),
+                        )
+                    })
+                    .collect();
+                chunks.sort_by_key(|c| c.0);
+                (entry.key().to_string(), chunks)
+            })
+            .collect();
+        let tail_batches = snap
+            .batches
+            .iter()
+            .map(|b| {
+                (
+                    b.batch_position,
+                    b.document_position_start,
+                    b.documents
+                        .iter()
+                        .map(|d| (d.key.clone(), d.num_tokens))
+                        .collect(),
+                )
+            })
+            .collect();
+        IndexDump {
+            partitions,
+            tail_terms,
+            tail_batches,
+            tail_visible: snap.visible_count,
+            tail_doc_count: snap.cumulative_doc_count,
+            tail_total_tokens: snap.cumulative_total_tokens,
+            tail_next_position: tail.next_batch_position.load(Ordering::Relaxed),
+        }
+    }
+
+    fn sorted_results(mut entries: Vec<FtsEntry>) -> Vec<(u64, Option<Vec<u32>>, u32)> {
+        let mut out: Vec<_> = entries
+            .drain(..)
+            .map(|e| (e.row_position, e.doc_index, e.score.to_bits()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn queries(corpus: &mut Corpus, with_position: bool) -> Vec<FtsQueryExpr> {
+        let mut out = Vec::new();
+        for _ in 0..12 {
+            let a = corpus.word().to_string();
+            let b = corpus.word().to_string();
+            out.push(FtsQueryExpr::match_query(a.clone()));
+            out.push(FtsQueryExpr::match_query(format!("{a} {b}")));
+            out.push(FtsQueryExpr::match_query_with_operator(
+                format!("{a} {b}"),
+                Operator::And,
+            ));
+            out.push(FtsQueryExpr::fuzzy(a.clone()));
+            if with_position {
+                out.push(FtsQueryExpr::phrase(format!("{a} {b}")));
+                out.push(FtsQueryExpr::phrase_with_slop(format!("{a} {b}"), 2));
+            }
+        }
+        out
+    }
+
+    fn assert_same_search(
+        serial: &FtsMemIndex,
+        parallel: &FtsMemIndex,
+        queries: &[FtsQueryExpr],
+        column: &str,
+    ) {
+        for query in queries {
+            let query = query.clone().bind_unbound_leaves(column);
+            let s = sorted_results(serial.search_with_options(&query, SearchOptions::new()));
+            let p = sorted_results(parallel.search_with_options(&query, SearchOptions::new()));
+            assert_eq!(s, p, "query {query:?}");
+            let s = sorted_results(
+                serial.search_with_options(&query, SearchOptions::new().with_limit(10)),
+            );
+            let p = sorted_results(
+                parallel.search_with_options(&query, SearchOptions::new().with_limit(10)),
+            );
+            assert_eq!(s, p, "top-10 query {query:?}");
+        }
+    }
+
+    fn row_batches(corpus: &mut Corpus, count: usize) -> Vec<(RecordBatch, u64)> {
+        let mut offset = 0u64;
+        (0..count)
+            .map(|i| {
+                // > 64 rows per batch, uneven sizes.
+                let rows = 65 + (i * 37) % 160;
+                let batch = corpus.text_batch(rows, 40);
+                let out = (batch, offset);
+                offset += rows as u64;
+                out
+            })
+            .collect()
+    }
+
+    /// The parallel path yields exactly the serial index — partitions, tail,
+    /// batch metadata, counters — and identical search results, across
+    /// several freezes. `min_run_bytes` 1 forces many runs per batch; the
+    /// large value keeps one run per batch so parallelism is across batches.
+    #[rstest]
+    #[case::positions_many_runs(true, 1)]
+    #[case::positions_batch_runs(true, usize::MAX / 2)]
+    #[case::no_positions_many_runs(false, 1)]
+    fn parallel_insert_matches_serial(#[case] with_position: bool, #[case] min_run_bytes: usize) {
+        let mut corpus = Corpus::new(7, 3_000);
+        let batches = row_batches(&mut corpus, 60);
+        let total_docs: usize = batches.iter().map(|(b, _)| b.num_rows()).sum();
+        let threshold = 1_500;
+        assert!(
+            total_docs > 3 * threshold,
+            "must cross the freeze threshold"
+        );
+        let params = InvertedIndexParams::default().with_position(with_position);
+        let new_index = || {
+            FtsMemIndex::try_with_params(1, "text".to_string(), params.clone())
+                .unwrap()
+                .with_freeze_threshold_rows(threshold)
+        };
+
+        let serial = new_index();
+        for (batch, offset) in &batches {
+            serial.insert_batch(batch, *offset).unwrap();
+        }
+
+        // Feed the parallel index in uneven multi-batch writes.
+        let parallel = new_index();
+        let refs: Vec<(&RecordBatch, u64)> = batches.iter().map(|(b, o)| (b, *o)).collect();
+        let mut start = 0;
+        for (i, len) in [1usize, 7, 3, 20, 2, 27].into_iter().enumerate() {
+            let end = (start + len).min(refs.len());
+            if i % 2 == 0 {
+                parallel
+                    .insert_rows(&refs[start..end], min_run_bytes)
+                    .unwrap();
+            } else {
+                let stored: Vec<StoredBatch> = refs[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, (b, o))| StoredBatch::new((*b).clone(), *o, start + j))
+                    .collect();
+                // Through the `MemIndex` trait, as the WAL applier calls it.
+                MemIndex::insert_batches(&parallel, &stored).unwrap();
+            }
+            start = end;
+        }
+        assert_eq!(start, refs.len());
+
+        let serial_dump = dump(&serial);
+        assert!(serial_dump.partitions.len() >= 3);
+        assert!(!serial_dump.tail_batches.is_empty());
+        assert_eq!(serial_dump, dump(&parallel));
+        assert_eq!(serial.doc_count(), parallel.doc_count());
+        assert_eq!(serial.entry_count(), parallel.entry_count());
+
+        let qs = queries(&mut corpus, with_position);
+        assert_same_search(&serial, &parallel, &qs, "text");
+    }
+
+    /// List-element granularity retains zero-token documents, which shifts
+    /// every later document position; runs must account for them.
+    #[test]
+    fn parallel_insert_matches_serial_list_elements() {
+        let mut corpus = Corpus::new(11, 500);
+        let mut offset = 0u64;
+        let batches: Vec<(RecordBatch, u64)> = (0..12)
+            .map(|_| {
+                let batch = corpus.list_batch(120);
+                let out = (batch, offset);
+                offset += 120;
+                out
+            })
+            .collect();
+        let params = InvertedIndexParams::default()
+            .with_position(true)
+            .document_granularity(DocumentGranularity::ListElement);
+        let new_index = || {
+            FtsMemIndex::try_with_params(1, "tags".to_string(), params.clone())
+                .unwrap()
+                .with_freeze_threshold_rows(400)
+        };
+        let serial = new_index();
+        for (batch, offset) in &batches {
+            serial.insert_batch(batch, *offset).unwrap();
+        }
+        let parallel = new_index();
+        let refs: Vec<(&RecordBatch, u64)> = batches.iter().map(|(b, o)| (b, *o)).collect();
+        parallel.insert_rows(&refs, 1).unwrap();
+
+        let serial_dump = dump(&serial);
+        assert!(!serial_dump.partitions.is_empty());
+        assert_eq!(serial_dump, dump(&parallel));
+        let qs = queries(&mut corpus, true);
+        assert_same_search(&serial, &parallel, &qs, "tags");
+    }
+
+    /// A failing batch stops the write after publishing every earlier batch,
+    /// exactly as the serial one-at-a-time loop does.
+    #[test]
+    fn parallel_insert_publishes_batches_before_a_failure() {
+        let mut corpus = Corpus::new(3, 200);
+        let good = corpus.text_batch(100, 20);
+        let other_schema = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new(
+                "other",
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(vec!["x"; 80])) as ArrayRef],
+        )
+        .unwrap();
+        let serial = FtsMemIndex::new(1, "text".to_string());
+        serial.insert_batch(&good, 0).unwrap();
+        serial.insert_batch(&other_schema, 100).unwrap_err();
+
+        let parallel = FtsMemIndex::new(1, "text".to_string());
+        parallel
+            .insert_rows(&[(&good, 0), (&other_schema, 100), (&good, 180)], 1)
+            .unwrap_err();
+        assert_eq!(dump(&serial), dump(&parallel));
+        assert_eq!(parallel.doc_count(), serial.doc_count());
+
+        // A failure while tokenizing (row position overflow) behaves the same.
+        let near_max = u64::MAX - 10;
+        serial.insert_batch(&good, 200).unwrap();
+        serial.insert_batch(&good, near_max).unwrap_err();
+        parallel
+            .insert_rows(&[(&good, 200), (&good, near_max), (&good, 300)], 1)
+            .unwrap_err();
+        assert_eq!(dump(&serial), dump(&parallel));
+    }
+
+    /// Ingest throughput, serial vs parallel, over ~200 MB of synthetic
+    /// English-like text in 512-row batches written 8 batches at a time.
+    ///
+    /// `cargo test -p lance --release --lib fts_ingest_throughput -- --ignored --nocapture`
+    /// (`FTS_BENCH_MB` overrides the corpus size).
+    #[test]
+    #[ignore]
+    #[allow(clippy::print_stdout)]
+    fn fts_ingest_throughput() {
+        let target_mb: usize = std::env::var("FTS_BENCH_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200);
+        let mut corpus = Corpus::new(42, 60_000);
+        let rows_per_batch = 512;
+        let mut batches: Vec<(RecordBatch, u64)> = Vec::new();
+        let mut bytes = 0usize;
+        let mut offset = 0u64;
+        while bytes < target_mb * 1_000_000 {
+            // ~600 words ≈ 4 KB average, close to FineWeb-Edu documents.
+            let batch = corpus.text_batch(rows_per_batch, 1_200);
+            let text = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            bytes += text.value_data().len();
+            batches.push((batch, offset));
+            offset += rows_per_batch as u64;
+        }
+        let rows = offset as f64;
+        let mb = bytes as f64 / 1e6;
+        println!(
+            "corpus: {} batches, {} rows, {:.1} MB text, rayon threads {}",
+            batches.len(),
+            offset,
+            mb,
+            rayon::current_num_threads()
+        );
+        for with_position in [false, true] {
+            let params = InvertedIndexParams::default().with_position(with_position);
+            let serial =
+                FtsMemIndex::try_with_params(1, "text".to_string(), params.clone()).unwrap();
+            let t = Instant::now();
+            for (batch, offset) in &batches {
+                serial.insert_batch(batch, *offset).unwrap();
+            }
+            let serial_secs = t.elapsed().as_secs_f64();
+
+            let parallel = FtsMemIndex::try_with_params(1, "text".to_string(), params).unwrap();
+            let t = Instant::now();
+            for group in batches.chunks(8) {
+                let stored: Vec<StoredBatch> = group
+                    .iter()
+                    .enumerate()
+                    .map(|(j, (b, o))| StoredBatch::new(b.clone(), *o, j))
+                    .collect();
+                MemIndex::insert_batches(&parallel, &stored).unwrap();
+            }
+            let parallel_secs = t.elapsed().as_secs_f64();
+            assert_eq!(serial.doc_count(), parallel.doc_count());
+            println!(
+                "with_position={with_position}: serial {:.0} rows/s {:.1} MB/s ({:.2}s) | parallel {:.0} rows/s {:.1} MB/s ({:.2}s) | speedup {:.2}x",
+                rows / serial_secs,
+                mb / serial_secs,
+                serial_secs,
+                rows / parallel_secs,
+                mb / parallel_secs,
+                parallel_secs,
+                serial_secs / parallel_secs
+            );
+        }
     }
 }

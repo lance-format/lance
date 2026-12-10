@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::{num::NonZero, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
@@ -21,7 +21,8 @@ pub(crate) use field_types::ExpectedTypes;
 pub use field_types::FieldTypeMismatch;
 
 /// Page buffers in current Lance files are aligned to 64 bytes.
-pub(crate) const PAGE_BUFFER_ALIGNMENT: usize = 64;
+pub(crate) const PAGE_BUFFER_ALIGNMENT: usize =
+    lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT as usize;
 pub(crate) const ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES: &str = "LANCE_FILE_WRITER_MAX_PAGE_BYTES";
 
 /// Summary of a completed Lance file write.
@@ -33,6 +34,42 @@ pub struct FileWriteSummary {
     pub size_bytes: u64,
 }
 
+/// Result of a completed current-format Lance file write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileWriteResult {
+    summary: FileWriteSummary,
+    metadata_size_bytes: NonZero<u64>,
+}
+
+impl FileWriteResult {
+    /// Return the row count and total file size.
+    pub fn summary(&self) -> FileWriteSummary {
+        self.summary
+    }
+
+    /// Return the exact number of bytes from the file descriptor through EOF.
+    pub fn metadata_size_bytes(&self) -> NonZero<u64> {
+        self.metadata_size_bytes
+    }
+
+    pub(crate) fn try_new(summary: FileWriteSummary, metadata_start: u64) -> Result<Self> {
+        let metadata_size_bytes = summary
+            .size_bytes
+            .checked_sub(metadata_start)
+            .and_then(NonZero::new)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "invalid metadata suffix: metadata_start={metadata_start}, file_size={}",
+                    summary.size_bytes
+                ))
+            })?;
+        Ok(Self {
+            summary,
+            metadata_size_bytes,
+        })
+    }
+}
+
 /// Runtime options shared by all current-format writers.
 ///
 /// These options control buffering and execution only. Select the file grammar
@@ -41,10 +78,14 @@ pub struct FileWriteSummary {
 pub struct FileWriterOptions {
     /// How many bytes to use for buffering column data.
     ///
-    /// The budget is divided evenly across columns. The default is 8 MiB per
-    /// column.
+    /// This is an aggregate budget divided evenly across the cache-owning field
+    /// encoders, including encoders nested inside structs, lists, and maps.
+    /// The default is 8 MiB per cache owner.
     pub data_cache_bytes: Option<u64>,
-    /// A best-effort maximum encoded page size.
+    /// Best-effort target page size in bytes. The 2.0 writer estimates page count
+    /// from the in-memory Arrow buffer size when flushing a single array. In 2.1 and
+    /// later, this option plans splits by uncompressed value bytes for eligible wide
+    /// variable-width values only.
     pub max_page_bytes: Option<u64>,
     /// Keep input arrays instead of copying buffered slices.
     ///
@@ -76,15 +117,40 @@ pub enum FileWriter {
     V2_3(Box<versions::v2_3::Writer>),
 }
 
+fn encode_any_envelope<M: prost::Name>(msg: &M) -> Result<Vec<u8>> {
+    let type_url = M::type_url();
+    let value_len = msg.encoded_len();
+    let total_len = prost::encoding::string::encoded_len(1, &type_url)
+        + prost::encoding::key_len(2)
+        + prost::encoding::encoded_len_varint(value_len as u64)
+        + value_len;
+    let mut buf = Vec::with_capacity(total_len);
+    prost::encoding::string::encode(1, &type_url, &mut buf);
+    prost::encoding::encode_key(2, prost::encoding::WireType::LengthDelimited, &mut buf);
+    prost::encoding::encode_varint(value_len as u64, &mut buf);
+    msg.encode(&mut buf)?;
+    Ok(buf)
+}
+
+/// Serialize an execution description using its format's wire grammar.
+pub(crate) fn encode_page_encoding(encoding: &PageEncoding) -> Result<Vec<u8>> {
+    match encoding {
+        PageEncoding::Legacy(layout) => encode_any_envelope(layout),
+        PageEncoding::Structural(layout) => {
+            let layout =
+                lance_encoding::format::pb21::PageLayout::try_from(layout.as_ref().clone())?;
+            encode_any_envelope(&layout)
+        }
+        PageEncoding::Planar(layout) => encode_any_envelope(layout.as_ref()),
+    }
+}
+
 fn column_info_to_metadata(column: &ColumnInfo) -> Result<pbfile::ColumnMetadata> {
     let pages = column
         .page_infos
         .iter()
         .map(|page| {
-            let encoding = match &page.encoding {
-                PageEncoding::Legacy(encoding) => Any::from_msg(encoding)?.encode_to_vec(),
-                PageEncoding::Structural(encoding) => Any::from_msg(encoding)?.encode_to_vec(),
-            };
+            let encoding = encode_page_encoding(&page.encoding)?;
             let (buffer_offsets, buffer_sizes) =
                 page.buffer_offsets_and_sizes.iter().copied().unzip();
             Ok(pbfile::column_metadata::Page {
@@ -178,6 +244,65 @@ impl FileWriter {
         }
     }
 
+    /// Schedule a batch of data and defer writing its pages.
+    ///
+    /// Page encoding of up to `max_pending` batches overlaps with the in-order
+    /// writes of earlier ones, which helps when a caller writes many batches in
+    /// sequence and encoding and writing are both significant. The file written
+    /// is identical to one produced by [`Self::write_batch`]. Pending batches are
+    /// written by [`Self::write_pending`] or by any other operation on the writer
+    /// (including [`Self::write_batch`] and [`Self::finish`]).
+    ///
+    /// A batch whose encoding needs out-of-line buffers (for example blob columns)
+    /// cannot be deferred while earlier batches are unwritten and returns an error;
+    /// the writer should be abandoned in that case. Use [`Self::write_batch`] for
+    /// such schemas.
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lance_core::Result;
+    /// # use lance_file::writer::FileWriter;
+    /// # async fn example(writer: &mut FileWriter, batches: &[RecordBatch]) -> Result<()> {
+    /// for batch in batches {
+    ///     writer.write_batch_deferred(batch, 4).await?;
+    /// }
+    /// writer.write_pending().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn write_batch_deferred(
+        &mut self,
+        batch: &RecordBatch,
+        max_pending: usize,
+    ) -> Result<()> {
+        match self {
+            Self::V2_0(writer) => writer.write_batch_deferred(batch, max_pending).await,
+            Self::V2_1(writer) => writer.write_batch_deferred(batch, max_pending).await,
+            Self::V2_2(writer) => writer.write_batch_deferred(batch, max_pending).await,
+            Self::V2_3(writer) => writer.write_batch_deferred(batch, max_pending).await,
+        }
+    }
+
+    /// Write every batch deferred by [`Self::write_batch_deferred`].
+    pub async fn write_pending(&mut self) -> Result<()> {
+        match self {
+            Self::V2_0(writer) => writer.write_pending().await,
+            Self::V2_1(writer) => writer.write_pending().await,
+            Self::V2_2(writer) => writer.write_pending().await,
+            Self::V2_3(writer) => writer.write_pending().await,
+        }
+    }
+
+    /// Mark the next batch as ending the current file page.
+    pub fn prepare_for_flush(&mut self) {
+        match self {
+            Self::V2_0(writer) => writer.prepare_for_flush(),
+            Self::V2_1(writer) => writer.prepare_for_flush(),
+            Self::V2_2(writer) => writer.prepare_for_flush(),
+            Self::V2_3(writer) => writer.prepare_for_flush(),
+        }
+    }
+
     /// Write one top-level column.
     pub async fn write_column(&mut self, column_index: usize, array: ArrayRef) -> Result<()> {
         match self {
@@ -250,11 +375,16 @@ impl FileWriter {
 
     /// Finish the file and close its object writer.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_with_metadata_size().await?.summary())
+    }
+
+    /// Finish the file and return the exact metadata suffix size.
+    pub async fn finish_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         match self {
-            Self::V2_0(writer) => writer.finish().await,
-            Self::V2_1(writer) => writer.finish().await,
-            Self::V2_2(writer) => writer.finish().await,
-            Self::V2_3(writer) => writer.finish().await,
+            Self::V2_0(writer) => writer.finish_with_metadata_size().await,
+            Self::V2_1(writer) => writer.finish_with_metadata_size().await,
+            Self::V2_2(writer) => writer.finish_with_metadata_size().await,
+            Self::V2_3(writer) => writer.finish_with_metadata_size().await,
         }
     }
 
@@ -278,6 +408,17 @@ impl FileWriter {
         }
     }
 
+    /// Return the encoded bytes still pending at a position returned by [`Self::tell`].
+    ///
+    /// Fragment size limits include deferred page buffers and their alignment.
+    #[doc(hidden)]
+    pub fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        match self {
+            Self::V2_3(writer) => writer.pending_encoded_bytes(position),
+            _ => 0,
+        }
+    }
+
     /// Return the field-id to physical-column mapping.
     pub fn field_id_to_column_indices(&self) -> &[(u32, u32)] {
         match self {
@@ -291,4 +432,4 @@ impl FileWriter {
 
 #[cfg(test)]
 #[path = "writer_tests.rs"]
-mod writer_tests;
+pub(crate) mod writer_tests;

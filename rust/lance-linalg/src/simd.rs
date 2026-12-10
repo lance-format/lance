@@ -26,7 +26,13 @@ pub(crate) mod x86;
 use num_traits::{Float, Num};
 use u8::u8x16;
 
-/// Lance SIMD lib
+/// Lance SIMD lib.
+///
+/// `Mul` operates independently on each lane. Integer implementations keep the
+/// low bits of each product, wrapping on overflow, while floating-point
+/// implementations follow the scalar type's multiplication semantics.
+/// `Add` and `Sub` retain implementation-specific overflow behavior; notably,
+/// [`u8x16`] addition saturates while its subtraction wraps.
 ///
 pub trait SIMD<T: Num + Copy, const N: usize>:
     std::fmt::Debug
@@ -52,29 +58,40 @@ pub trait SIMD<T: Num + Copy, const N: usize>:
     ///
     /// # Safety
     ///
-    /// It crashes if the ptr is not aligned.
+    /// `ptr` must satisfy the implementation's vector alignment (32 bytes for
+    /// the x86_64 AVX implementations) and be valid for reads of `N` elements.
     unsafe fn load(ptr: *const T) -> Self;
 
     /// Load unaligned data from memory.
     ///
     /// # Safety
+    ///
+    /// `ptr` must be valid for reads of `N` elements of `T`.
+    ///
+    /// `u8x16` has no target-feature requirements beyond the architecture
+    /// baseline.
     unsafe fn load_unaligned(ptr: *const T) -> Self;
 
     /// Store the values to aligned memory.
     ///
     /// # Safety
     ///
-    /// It crashes if the ptr is not aligned
+    /// `ptr` must satisfy the implementation's vector alignment (32 bytes for
+    /// the x86_64 AVX implementations) and be valid for writes of `N` elements.
     unsafe fn store(&self, ptr: *mut T);
 
     /// Store the values to unaligned memory.
     ///
     /// # Safety
+    ///
+    /// `ptr` must be valid for writes of `N` elements of `T`.
     unsafe fn store_unaligned(&self, ptr: *mut T);
 
     /// Return the values as an array.
     fn as_array(&self) -> [T; N] {
         let mut arr = [T::zero(); N];
+        // SAFETY: `arr` has `N` elements, matching the number of lanes written by
+        // `store_unaligned`.
         unsafe {
             self.store_unaligned(arr.as_mut_ptr());
         }

@@ -12,6 +12,45 @@ use crate::RawJsonb;
 use crate::core::ArrayIterator;
 use crate::error::*;
 
+/// An owning iterator over the elements of a JSONB array.
+///
+/// Created by [`RawJsonb::array_elements`]. Iterates the elements in order in
+/// a single pass over the array's JEntries, and ends after the first decode
+/// error.
+pub struct ArrayElementIterator<'a> {
+    // `None` after a decode error: the inner iterator does not advance past a
+    // bad JEntry, so it would return the same error forever.
+    inner: Option<ArrayIterator<'a>>,
+}
+
+impl<'a> ArrayElementIterator<'a> {
+    fn new(inner: ArrayIterator<'a>) -> Self {
+        Self { inner: Some(inner) }
+    }
+}
+
+impl Iterator for ArrayElementIterator<'_> {
+    type Item = Result<OwnedJsonb>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.inner.as_mut()?.next()?.and_then(OwnedJsonb::from_item) {
+            Ok(element) => Some(Ok(element)),
+            Err(e) => {
+                self.inner = None;
+                Some(Err(e))
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        // After a decode error the wrapper is empty. Otherwise the inner
+        // iterator's upper bound, its declared remainder, still applies.
+        self.inner
+            .as_ref()
+            .map_or((0, Some(0)), ArrayIterator::size_hint)
+    }
+}
+
 impl RawJsonb<'_> {
     /// Gets the element at the specified index in a JSONB array.
     ///
@@ -56,15 +95,96 @@ impl RawJsonb<'_> {
     /// assert!(element.is_none()); // Not an array
     /// ```
     pub fn get_by_index(&self, index: usize) -> Result<Option<OwnedJsonb>> {
-        let array_iter_opt = ArrayIterator::new(*self)?;
-        if let Some(mut array_iter) = array_iter_opt
-            && let Some(item_result) = array_iter.nth(index)
-        {
-            let item = item_result?;
-            let value = OwnedJsonb::from_item(item)?;
-            return Ok(Some(value));
+        let Some(mut array_iter) = ArrayIterator::new(*self)? else {
+            return Ok(None);
+        };
+        if index >= array_iter.declared_remaining() {
+            return Ok(None);
         }
-        Ok(None)
+        // Consume the elements before `index` one by one. `nth` would call
+        // `next` past a value that does not decode, and the iterator ends on
+        // that error, so it would report a missing element instead.
+        for _ in 0..index {
+            array_iter.next().transpose()?;
+        }
+        let Some(item_result) = array_iter.next() else {
+            return Ok(None);
+        };
+        let value = OwnedJsonb::from_item(item_result?)?;
+        Ok(Some(value))
+    }
+
+    /// Gets the number of elements in a JSONB array.
+    ///
+    /// Reads the length from the array container header in O(1), unlike
+    /// iterating to count elements. If the JSONB value is not an array,
+    /// this function returns `Ok(None)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - The JSONB value.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(Some(usize))` - The number of elements, if the input is an array.
+    /// * `Ok(None)` - If the input is not an array.
+    /// * `Err(Error)` - If an error occurred during decoding (e.g., invalid JSONB data).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use lance_jsonb::OwnedJsonb;
+    ///
+    /// let arr_jsonb = r#"[1, "hello", {"a": 1}]"#.parse::<OwnedJsonb>().unwrap();
+    /// assert_eq!(arr_jsonb.as_raw().array_len().unwrap(), Some(3));
+    ///
+    /// let empty_jsonb = "[]".parse::<OwnedJsonb>().unwrap();
+    /// assert_eq!(empty_jsonb.as_raw().array_len().unwrap(), Some(0));
+    ///
+    /// let obj_jsonb = r#"{"a": 1}"#.parse::<OwnedJsonb>().unwrap();
+    /// assert_eq!(obj_jsonb.as_raw().array_len().unwrap(), None); // Not an array
+    /// ```
+    pub fn array_len(&self) -> Result<Option<usize>> {
+        Ok(ArrayIterator::new(*self)?.map(|iter| iter.declared_remaining()))
+    }
+
+    /// Iterates over the elements of a JSONB array.
+    ///
+    /// Each element is returned as an `OwnedJsonb`. Iteration walks the
+    /// array's JEntries once, so scanning all elements is O(n) — unlike
+    /// repeated [`RawJsonb::get_by_index`] calls, which walk the prefix of
+    /// the array on every call.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - The JSONB value.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(Some(ArrayElementIterator))` - An iterator over the elements, if the input is an array.
+    /// * `Ok(None)` - If the input is not an array.
+    /// * `Err(Error)` - If an error occurred during decoding (e.g., invalid JSONB data).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use lance_jsonb::OwnedJsonb;
+    ///
+    /// let arr_jsonb = r#"[1, "hello", true]"#.parse::<OwnedJsonb>().unwrap();
+    /// let elements: Vec<String> = arr_jsonb
+    ///     .as_raw()
+    ///     .array_elements()
+    ///     .unwrap()
+    ///     .unwrap()
+    ///     .map(|elem| elem.unwrap().to_string())
+    ///     .collect();
+    /// assert_eq!(elements, vec!["1", r#""hello""#, "true"]);
+    ///
+    /// let obj_jsonb = r#"{"a": 1}"#.parse::<OwnedJsonb>().unwrap();
+    /// assert!(obj_jsonb.as_raw().array_elements().unwrap().is_none());
+    /// ```
+    pub fn array_elements(&self) -> Result<Option<ArrayElementIterator<'_>>> {
+        Ok(ArrayIterator::new(*self)?.map(ArrayElementIterator::new))
     }
 
     /// Gets the value associated with a given key in a JSONB object.

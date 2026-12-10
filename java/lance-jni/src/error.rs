@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::Utf8Error;
 
 use arrow_schema::ArrowError;
@@ -12,18 +13,22 @@ use serde_json::Error as JsonError;
 #[derive(Debug, PartialEq, Eq)]
 pub enum JavaExceptionClass {
     IllegalArgumentException,
+    IllegalStateException,
     IOException,
     RuntimeException,
     UnsupportedOperationException,
     AlreadyInException,
     LanceNamespaceException,
     LanceTimeoutException,
+    DatasetNotFoundException,
+    DatasetAlreadyExistsException,
 }
 
 impl JavaExceptionClass {
     pub fn as_str(&self) -> &str {
         match self {
             Self::IllegalArgumentException => "java/lang/IllegalArgumentException",
+            Self::IllegalStateException => "java/lang/IllegalStateException",
             Self::IOException => "java/io/IOException",
             Self::RuntimeException => "java/lang/RuntimeException",
             Self::UnsupportedOperationException => "java/lang/UnsupportedOperationException",
@@ -31,6 +36,8 @@ impl JavaExceptionClass {
             Self::AlreadyInException => "AlreadyInException",
             Self::LanceNamespaceException => "org/lance/namespace/errors/LanceNamespaceException",
             Self::LanceTimeoutException => "org/lance/LanceTimeoutException",
+            Self::DatasetNotFoundException => "org/lance/DatasetNotFoundException",
+            Self::DatasetAlreadyExistsException => "org/lance/DatasetAlreadyExistsException",
         }
     }
 }
@@ -73,6 +80,14 @@ impl Error {
 
     pub fn timeout_error(message: String) -> Self {
         Self::new(message, JavaExceptionClass::LanceTimeoutException)
+    }
+
+    pub fn dataset_not_found_error(message: String) -> Self {
+        Self::new(message, JavaExceptionClass::DatasetNotFoundException)
+    }
+
+    pub fn dataset_already_exists_error(message: String) -> Self {
+        Self::new(message, JavaExceptionClass::DatasetAlreadyExistsException)
     }
 
     pub fn namespace_error(code: u32, message: String) -> Self {
@@ -173,6 +188,20 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Contain Rust unwinding before it reaches a JNI entry point.
+pub(crate) fn catch_panic<T>(context: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic payload");
+        Err(Error::runtime_error(format!(
+            "Rust panic while {context}: {reason}"
+        )))
+    })
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.java_class.as_str(), self.message)
@@ -187,11 +216,16 @@ impl From<LanceError> for Error {
             .unwrap_or_default();
         let message = format!("{}{}", err, backtrace_suffix);
 
-        match &err {
-            LanceError::DatasetNotFound { .. }
-            | LanceError::DatasetAlreadyExists { .. }
-            | LanceError::CommitConflict { .. }
-            | LanceError::InvalidInput { .. } => Self::input_error(message),
+        // Classify by the root error so a coalesced `Error::Shared(..)` maps to
+        // the same Java exception as the error it wraps, not a RuntimeException.
+        match err.find_root() {
+            // Both Java classes extend IllegalArgumentException, which these errors mapped to
+            // before, so existing handlers still catch them.
+            LanceError::DatasetNotFound { .. } => Self::dataset_not_found_error(message),
+            LanceError::DatasetAlreadyExists { .. } => Self::dataset_already_exists_error(message),
+            LanceError::CommitConflict { .. } | LanceError::InvalidInput { .. } => {
+                Self::input_error(message)
+            }
             LanceError::IO { .. } => Self::io_error(message),
             LanceError::Timeout { .. } => Self::timeout_error(message),
             LanceError::NotSupported { .. } => Self::unsupported_error(message),
@@ -251,7 +285,64 @@ impl From<Utf8Error> for Error {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+    use std::sync::Arc;
+
+    use arrow_array::{RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use rstest::rstest;
+
     use super::*;
+    use crate::blocking_dataset::BlockingDataset;
+
+    #[rstest]
+    #[case::borrowed(Box::new("unaligned buffer"), "unaligned buffer")]
+    #[case::owned(Box::new(String::from("unaligned buffer")), "unaligned buffer")]
+    #[case::opaque(Box::new(42_u32), "unknown panic payload")]
+    fn test_catch_panic(#[case] payload: Box<dyn Any + Send>, #[case] expected: &str) {
+        let error = catch_panic::<()>("importing an Arrow stream", || {
+            std::panic::resume_unwind(payload)
+        })
+        .unwrap_err();
+        assert_eq!(error.java_class, JavaExceptionClass::RuntimeException);
+        assert_eq!(
+            error.message,
+            format!("Rust panic while importing an Arrow stream: {expected}")
+        );
+    }
+
+    #[test]
+    fn test_catch_panic_preserves_results() {
+        assert_eq!(catch_panic("writing a dataset", || Ok(42)).unwrap(), 42);
+        let error = catch_panic::<()>("writing a dataset", || {
+            Err(Error::input_error("invalid stream".to_string()))
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.java_class,
+            JavaExceptionClass::IllegalArgumentException
+        );
+        assert_eq!(error.message, "invalid stream");
+    }
+
+    #[test]
+    fn test_catch_panic_from_write_worker() {
+        let reader = RecordBatchIterator::new(
+            std::iter::once_with(|| -> std::result::Result<RecordBatch, ArrowError> {
+                std::panic::resume_unwind(Box::new("write worker panic"))
+            }),
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+        );
+        let error = catch_panic::<()>("writing a dataset", || {
+            BlockingDataset::write(reader, "memory://", None).map(|_| ())
+        })
+        .unwrap_err();
+        assert_eq!(error.java_class, JavaExceptionClass::RuntimeException);
+        assert_eq!(
+            error.message,
+            "Rust panic while writing a dataset: write worker panic"
+        );
+    }
 
     // Helper: extract the java_class from an Error via Display output
     fn java_class(err: &Error) -> &JavaExceptionClass {
@@ -270,25 +361,40 @@ mod tests {
     }
 
     #[test]
-    fn test_dataset_not_found_maps_to_illegal_argument() {
+    fn test_dataset_not_found_maps_to_dataset_not_found() {
         let lance_err = LanceError::dataset_not_found("my_dataset", "not found".to_string().into());
         let jni_err: Error = lance_err.into();
         assert_eq!(
             *java_class(&jni_err),
-            JavaExceptionClass::IllegalArgumentException
+            JavaExceptionClass::DatasetNotFoundException
         );
         assert!(jni_err.message.contains("my_dataset"));
     }
 
     #[test]
-    fn test_dataset_already_exists_maps_to_illegal_argument() {
+    fn test_dataset_already_exists_maps_to_dataset_already_exists() {
         let lance_err = LanceError::dataset_already_exists("my_dataset");
         let jni_err: Error = lance_err.into();
         assert_eq!(
             *java_class(&jni_err),
-            JavaExceptionClass::IllegalArgumentException
+            JavaExceptionClass::DatasetAlreadyExistsException
         );
         assert!(jni_err.message.contains("my_dataset"));
+    }
+
+    #[test]
+    fn test_shared_dataset_not_found_maps_to_dataset_not_found() {
+        let lance_err = LanceError::Shared {
+            source: std::sync::Arc::new(LanceError::dataset_not_found(
+                "my_dataset",
+                "not found".to_string().into(),
+            )),
+        };
+        let jni_err: Error = lance_err.into();
+        assert_eq!(
+            *java_class(&jni_err),
+            JavaExceptionClass::DatasetNotFoundException
+        );
     }
 
     #[test]
@@ -347,5 +453,17 @@ mod tests {
             "Expected no backtrace suffix, got: {}",
             jni_err.message
         );
+    }
+
+    #[test]
+    fn test_shared_io_maps_to_ioexception_not_runtime() {
+        // A coalesced cache/IO error arrives wrapped in Error::Shared; it must
+        // still map to IOException, not fall through to RuntimeException.
+        let lance_err = LanceError::Shared {
+            source: std::sync::Arc::new(LanceError::io("disk failure")),
+        };
+        let jni_err: Error = lance_err.into();
+        assert_eq!(*java_class(&jni_err), JavaExceptionClass::IOException);
+        assert!(jni_err.message.contains("disk failure"));
     }
 }

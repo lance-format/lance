@@ -3,8 +3,8 @@
 
 use std::{any::Any, collections::VecDeque, ops::Range, sync::Arc};
 
-use arrow_array::{Array, ArrayRef, new_empty_array, new_null_array};
-use arrow_buffer::ScalarBuffer;
+use arrow_array::{Array, ArrayRef, cast::AsArray, new_empty_array, new_null_array};
+use arrow_buffer::{ArrowNativeType, ScalarBuffer};
 use arrow_schema::DataType;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -18,12 +18,13 @@ use lance_core::{
 use crate::{
     EncodingsIo,
     buffer::LanceBuffer,
-    decoder::PageEncoding,
+    compression::VariableWidthOffsets,
+    decoder::{DecodePageTask, DecodedPage, PageEncoding, VariablePageDecodePlan},
     encoder::EncodedPage,
     encodings::logical::primitive::{
         CachedPageData, PageInitialization, PageInitializationBuffers, PageLoadTask,
     },
-    format::ProtobufUtils21,
+    format::EncodingUtils,
     repdef::{DefinitionInterpretation, RepDefUnraveler, max_visible_level},
 };
 
@@ -43,7 +44,7 @@ pub(crate) fn encode_constant_page(
         ))
     };
 
-    let description = ProtobufUtils21::constant_layout(&repdef.def_meaning, inline_value);
+    let description = EncodingUtils::constant_layout(&repdef.def_meaning, inline_value);
 
     let has_repdef = repdef.repetition_levels.is_some() || repdef.definition_levels.is_some();
 
@@ -70,7 +71,7 @@ pub(crate) fn encode_constant_page(
     Ok(EncodedPage {
         column_idx,
         data,
-        description: PageEncoding::Structural(description),
+        description: PageEncoding::from(description),
         num_rows,
         row_number,
     })
@@ -116,6 +117,7 @@ struct ConstantBufferLayout {
 
 #[derive(Debug)]
 pub struct ConstantPageScheduler {
+    pub(super) structural_projection: Option<super::structure::StructuralProjection>,
     scalar_source: ScalarSource,
     data_type: DataType,
     def_meaning: Arc<[DefinitionInterpretation]>,
@@ -195,6 +197,7 @@ impl ConstantPageScheduler {
 
         Ok(Self {
             scalar_source,
+            structural_projection: None,
             data_type,
             def_meaning,
             max_rep,
@@ -209,7 +212,10 @@ impl crate::encodings::logical::primitive::StructuralPageScheduler for ConstantP
     fn init_layout(&self) -> Result<PageInitialization> {
         // Order must match `init_from_buffers`' consumption: scalar, rep, def.
         Ok(PageInitialization::new([
-            self.layout.scalar.clone(),
+            self.layout
+                .scalar
+                .clone()
+                .filter(|_| self.structural_projection.is_none()),
             self.layout.rep.clone(),
             self.layout.def.clone(),
         ]))
@@ -224,21 +230,33 @@ impl crate::encodings::logical::primitive::StructuralPageScheduler for ConstantP
         // declared them, using the shared layout's presence flags.
         let scalar_source = self.scalar_source.clone();
         let data_type = self.data_type.clone();
+        let structural_projection = self.structural_projection.clone();
         async move {
             let [scalar_buffer, rep_buffer, def_buffer] = buffers.try_into_array("constant")?;
 
-            let scalar = match (scalar_source, scalar_buffer) {
-                (ScalarSource::Inline(inline), None) => {
-                    lance_arrow::scalar::decode_scalar_from_inline_value(&data_type, &inline)?
-                }
-                (ScalarSource::ValueBuffer(_), Some(bytes)) => {
-                    let buf = LanceBuffer::from_bytes(bytes, 1);
-                    lance_arrow::scalar::decode_scalar_from_value_buffer(&data_type, buf.as_ref())?
-                }
-                _ => {
-                    return Err(Error::internal(
-                        "Constant page scalar buffer does not match its initialization layout",
-                    ));
+            let scalar = if let Some(projection) = structural_projection {
+                arrow_array::make_array(
+                    projection
+                        .placeholder_values(1)?
+                        .into_arrow(data_type, true)?,
+                )
+            } else {
+                match (scalar_source, scalar_buffer) {
+                    (ScalarSource::Inline(inline), None) => {
+                        lance_arrow::scalar::decode_scalar_from_inline_value(&data_type, &inline)?
+                    }
+                    (ScalarSource::ValueBuffer(_), Some(bytes)) => {
+                        let buf = LanceBuffer::from_bytes(bytes, 1);
+                        lance_arrow::scalar::decode_scalar_from_value_buffer(
+                            &data_type,
+                            buf.as_ref(),
+                        )?
+                    }
+                    _ => {
+                        return Err(Error::internal(
+                            "Constant page scalar buffer does not match its initialization layout",
+                        ));
+                    }
                 }
             };
 
@@ -338,7 +356,7 @@ impl ConstantPageDecoder {
         ranges
     }
 
-    fn take_row(&mut self) -> Result<(Range<usize>, u64)> {
+    fn take_row(&mut self) -> Result<()> {
         let start = self.cursor_level;
         let end = if let Some(rep) = &self.rep {
             if start >= rep.len() {
@@ -360,21 +378,22 @@ impl ConstantPageDecoder {
             start + 1
         };
 
-        let visible = if let Some(def) = &self.def {
-            def[start..end]
-                .iter()
-                .filter(|d| **d <= self.max_visible_def)
-                .count() as u64
-        } else {
-            (end - start) as u64
-        };
-
         self.cursor_level = end;
         self.cursor_row += 1;
-        Ok((start..end, visible))
+        Ok(())
     }
 
     fn skip_to_row(&mut self, target_row: u64) -> Result<()> {
+        debug_assert!(
+            target_row >= self.cursor_row,
+            "rows must be requested in order"
+        );
+        if self.rep.is_none() {
+            // Without repetition every row is exactly one level, so jump straight there
+            self.cursor_row = self.cursor_row.max(target_row);
+            self.cursor_level = self.cursor_row as usize;
+            return Ok(());
+        }
         while self.cursor_row < target_row {
             self.take_row()?;
         }
@@ -383,25 +402,30 @@ impl ConstantPageDecoder {
 }
 
 impl crate::encodings::logical::primitive::StructuralPageDecoder for ConstantPageDecoder {
-    fn drain(&mut self, num_rows: u64) -> Result<Box<dyn crate::decoder::DecodePageTask>> {
+    fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         let drained_ranges = self.drain_ranges(num_rows);
 
         let mut level_slices: Vec<Range<usize>> = Vec::new();
         let mut visible_items_total: u64 = 0;
 
+        // Each row range is one contiguous level slice, so locate both ends rather than
+        // stepping through it row by row
         for range in drained_ranges {
             self.skip_to_row(range.start)?;
-            for _ in range.start..range.end {
-                let (level_range, visible) = self.take_row()?;
-                visible_items_total += visible;
-                if let Some(last) = level_slices.last_mut()
-                    && last.end == level_range.start
-                {
-                    last.end = level_range.end;
-                    continue;
-                }
-                level_slices.push(level_range);
+            let level_start = self.cursor_level;
+            self.skip_to_row(range.end)?;
+            let level_range = level_start..self.cursor_level;
+            // With definition levels `decode` counts the visible items from the sliced levels
+            if self.def.is_none() {
+                visible_items_total += level_range.len() as u64;
             }
+            if let Some(last) = level_slices.last_mut()
+                && last.end == level_range.start
+            {
+                last.end = level_range.end;
+                continue;
+            }
+            level_slices.push(level_range);
         }
 
         Ok(Box::new(DecodeConstantTask {
@@ -432,6 +456,45 @@ struct DecodeConstantTask {
 }
 
 impl DecodeConstantTask {
+    fn variable_scalar(&self) -> Option<(u8, &[u8])> {
+        if self.scalar.len() != 1 || self.scalar.null_count() != 0 {
+            return None;
+        }
+        match self.scalar.data_type() {
+            DataType::Utf8 => Some((32, self.scalar.as_string_opt::<i32>()?.value(0).as_bytes())),
+            DataType::LargeUtf8 => {
+                Some((64, self.scalar.as_string_opt::<i64>()?.value(0).as_bytes()))
+            }
+            DataType::Binary => Some((32, self.scalar.as_binary_opt::<i32>()?.value(0))),
+            DataType::LargeBinary => Some((64, self.scalar.as_binary_opt::<i64>()?.value(0))),
+            _ => None,
+        }
+    }
+
+    fn append_variable<O: ArrowNativeType>(
+        &self,
+        scalar: &[u8],
+        def: Option<&[u16]>,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut Vec<O>,
+    ) -> u64 {
+        let start = out_offsets.len();
+        if let Some(def) = def {
+            for &level in def.iter().filter(|&&level| level <= self.max_visible_def) {
+                if level == 0 {
+                    out_data.extend_from_slice(scalar);
+                }
+                out_offsets.push(O::usize_as(out_data.len()));
+            }
+        } else {
+            for _ in 0..self.visible_items_total {
+                out_data.extend_from_slice(scalar);
+                out_offsets.push(O::usize_as(out_data.len()));
+            }
+        }
+        (out_offsets.len() - start) as u64
+    }
+
     fn slice_levels(
         levels: &Option<ScalarBuffer<u16>>,
         slices: &[Range<usize>],
@@ -489,8 +552,8 @@ impl DecodeConstantTask {
     }
 }
 
-impl crate::decoder::DecodePageTask for DecodeConstantTask {
-    fn decode(self: Box<Self>) -> Result<crate::decoder::DecodedPage> {
+impl DecodePageTask for DecodeConstantTask {
+    fn decode(self: Box<Self>) -> Result<DecodedPage> {
         let rep = Self::slice_levels(&self.rep, &self.level_slices);
         let def = Self::slice_levels(&self.def, &self.level_slices);
 
@@ -501,14 +564,62 @@ impl crate::decoder::DecodePageTask for DecodeConstantTask {
         };
 
         let values = self.materialize_values(def.as_deref(), visible_items_total)?;
-        let data = crate::data::DataBlock::from_array(values);
+        let data = crate::data::DataBlock::from_decoded_array(values);
         let unraveler =
             RepDefUnraveler::new(rep, def, self.def_meaning.clone(), visible_items_total);
 
-        Ok(crate::decoder::DecodedPage {
+        Ok(DecodedPage {
             data,
             repdef: unraveler,
         })
+    }
+
+    fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        let (bits_per_offset, scalar) = self.variable_scalar()?;
+        let (num_values, num_non_null) = if let Some(def) = &self.def {
+            self.level_slices
+                .iter()
+                .flat_map(|range| &def[range.clone()])
+                .fold((0, 0), |(visible, valid), &level| {
+                    (
+                        visible + u64::from(level <= self.max_visible_def),
+                        valid + u64::from(level == 0),
+                    )
+                })
+        } else {
+            (self.visible_items_total, self.visible_items_total)
+        };
+        Some(VariablePageDecodePlan {
+            num_values,
+            decompressed_bytes: num_non_null.checked_mul(scalar.len() as u64)?,
+            bits_per_offset,
+        })
+    }
+
+    fn decode_variable_into(
+        self: Box<Self>,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        let (bits, scalar) = self.variable_scalar().ok_or_else(|| {
+            Error::internal("Cannot bridge a constant page without a variable-width scalar")
+        })?;
+        let def = Self::slice_levels(&self.def, &self.level_slices);
+        let num_values = match (bits, out_offsets) {
+            (32, VariableWidthOffsets::U32(offsets)) => {
+                self.append_variable(scalar, def.as_deref(), out_data, offsets)
+            }
+            (64, VariableWidthOffsets::U64(offsets)) => {
+                self.append_variable(scalar, def.as_deref(), out_data, offsets)
+            }
+            _ => {
+                return Err(Error::internal(
+                    "Constant page offset width does not match output",
+                ));
+            }
+        };
+        let rep = Self::slice_levels(&self.rep, &self.level_slices);
+        Ok(RepDefUnraveler::new(rep, def, self.def_meaning, num_values))
     }
 }
 

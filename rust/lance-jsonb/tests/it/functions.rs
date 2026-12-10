@@ -6,12 +6,16 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use ethnum::I256;
 use lance_jsonb::Date;
 use lance_jsonb::Decimal64;
 use lance_jsonb::Decimal128;
 use lance_jsonb::Decimal256;
+use lance_jsonb::Error;
 use lance_jsonb::Interval;
 use lance_jsonb::Number;
 use lance_jsonb::OwnedJsonb;
@@ -19,6 +23,11 @@ use lance_jsonb::RawJsonb;
 use lance_jsonb::Timestamp;
 use lance_jsonb::TimestampTz;
 use lance_jsonb::Value;
+use lance_jsonb::from_raw_jsonb;
+use lance_jsonb::jsonpath::Expr;
+use lance_jsonb::jsonpath::JsonPath;
+use lance_jsonb::jsonpath::Path;
+use lance_jsonb::jsonpath::PathValue;
 use lance_jsonb::jsonpath::Selector;
 use lance_jsonb::jsonpath::parse_json_path;
 use lance_jsonb::parse_value;
@@ -28,8 +37,31 @@ fn test_path_exists() {
     let sources = vec![
         (r#"{"a":1,"b":2}"#, r#"$.a"#, true),
         (r#"{"a":1,"b":2}"#, r#"$.c"#, false),
+        (r#"{"1example":1}"#, r#"1example"#, true),
         (r#"{"a":1,"b":2}"#, r#"$.a ? (@ == 1)"#, true),
         (r#"{"a":1,"b":2}"#, r#"$.a ? (@ > 1)"#, false),
+        (
+            r#"[{"confidence":0.8},{"confidence":0.95}]"#,
+            r#"$[*] ? (@.confidence > 0.9)"#,
+            true,
+        ),
+        (
+            r#"[{"confidence":0.8},{"confidence":0.9}]"#,
+            r#"$[*] ? (@.confidence > 9E-1)"#,
+            false,
+        ),
+        (r#"[1234,1235]"#, r#"$[*] ? (@ > 1234.5)"#, true),
+        (r#"[-1,0]"#, r#"$[*] ? (@ < -0.5)"#, true),
+        (
+            r#"[9007199254740992,9007199254740993]"#,
+            r#"$[*] ? (@ == 9007199254740993)"#,
+            true,
+        ),
+        (
+            r#"[9007199254740992]"#,
+            r#"$[*] ? (@ == 9007199254740993)"#,
+            false,
+        ),
         (r#"{"a":1,"b":[1,2,3]}"#, r#"$.b[0]"#, true),
         (r#"{"a":1,"b":[1,2,3]}"#, r#"$.b[3]"#, false),
         (
@@ -48,6 +80,45 @@ fn test_path_exists() {
         let res = Selector::new(raw_jsonb).exists(&json_path);
         assert_eq!(res, Ok(expect));
     }
+}
+
+/// A slice whose end resolves before its start, or that is applied to an empty
+/// array, selects nothing, and an index past either end of the `i32` range is
+/// clamped like any other. Resolving the bounds in `i32` and clamping only the
+/// upper one used to wrap the end index to `usize::MAX` and never return.
+#[test]
+fn test_select_by_path_slice_out_of_range() {
+    let sources = [
+        (r#"{"a":[]}"#, r#"$.a[1 to last]"#, 0),
+        (r#"{"a":[]}"#, r#"$.a[0 to 5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to -1]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last-5]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[0 to last+2147483647]"#, 3),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[last+2147483647]"#, 0),
+        (r#"{"a":[1,2,3]}"#, r#"$.a[1 to last]"#, 2),
+    ];
+    let expected: Vec<usize> = sources.iter().map(|(_, _, count)| *count).collect();
+    // The selection runs on a helper thread so that a regression fails after
+    // the timeout instead of hanging the test binary.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let counts: Vec<usize> = sources
+            .iter()
+            .map(|(json, path, _)| {
+                let owned_jsonb = json.parse::<OwnedJsonb>().unwrap();
+                let json_path = parse_json_path(path.as_bytes()).unwrap();
+                Selector::new(owned_jsonb.as_raw())
+                    .select_values(&json_path)
+                    .unwrap()
+                    .len()
+            })
+            .collect();
+        tx.send(counts).unwrap();
+    });
+    let counts = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("slice selection did not return");
+    assert_eq!(counts, expected);
 }
 
 #[test]
@@ -122,7 +193,7 @@ fn test_path_exists_expr() {
 
 #[test]
 fn test_select_by_path() {
-    let source = r#"{"name":"Fred","phones":[{"type":"home","number":3720453},{"type":"work","number":5062051}],"car_no":123,"测试\"\uD83D\uDC8E":"ab","numbers":[2,3,4],"key":null}"#;
+    let source = r#"{"name":"Fred","phones":[{"type":"home","number":3720453},{"type":"work","number":5062051}],"car_no":123,"测试\"\uD83D\uDC8E":"ab","numbers":[2,3,4],"key":null,"big":18446744073709551615,"two63":9223372036854775808,"neg":-1,"neg5":-5,"neg_min":-9223372036854775808}"#;
 
     let paths = vec![
         (r#"$.name"#, vec![r#""Fred""#]),
@@ -215,6 +286,20 @@ fn test_select_by_path() {
         (r#"+$.numbers"#, vec![r#"2"#, r#"3"#, r#"4"#]),
         (r#"-$.numbers"#, vec![r#"-2"#, r#"-3"#, r#"-4"#]),
         (r#"$.numbers[1] / 2"#, vec![r#"1.5"#]),
+        (r#"$.numbers[0]+0.9"#, vec!["2.9"]),
+        (r#"9E-1+$.numbers[0]"#, vec!["2.9"]),
+        // u64 values above i64::MAX must stay exact through arithmetic:
+        // narrowing them through i64 casts wraps and returns wrong values.
+        (r#"$.big + $.neg"#, vec![r#"18446744073709551614"#]),
+        (r#"$.big - 1"#, vec![r#"18446744073709551614"#]),
+        (r#"$.two63 - 0"#, vec![r#"9223372036854775808"#]),
+        (r#"$.big % -2"#, vec![r#"1"#]),
+        (r#"$.neg5 % $.big"#, vec![r#"-5"#]),
+        (r#"$.neg_min % $.big"#, vec![r#"-9223372036854775808"#]),
+        (r#"$.neg_min % $.two63"#, vec![r#"0"#]),
+        (r#"$.two63 - $.neg"#, vec![r#"9223372036854775809"#]),
+        (r#"$.neg * $.two63"#, vec![r#"-9223372036854775808"#]),
+        (r#"-$.two63"#, vec![r#"-9223372036854775808"#]),
     ];
 
     let owned_jsonb = source.parse::<OwnedJsonb>().unwrap();
@@ -230,6 +315,159 @@ fn test_select_by_path() {
             assert_eq!(owned_jsonb.as_raw(), RawJsonb::new(&expected_buf));
         }
     }
+}
+
+#[test]
+fn test_select_by_index_union() {
+    let array: OwnedJsonb = "[0, 1, 2, 3, 4, 5, 6, 7]".parse().unwrap();
+    let texts = |path: &str| {
+        let json_path = parse_json_path(path.as_bytes()).unwrap();
+        let values = Selector::new(array.as_raw())
+            .select_values(&json_path)
+            .unwrap();
+        values
+            .iter()
+            .map(|value| value.as_raw().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(texts("$[0, 5, 3]"), ["0", "5", "3"]);
+    assert_eq!(texts("$[2, 2]"), ["2", "2"]);
+    assert_eq!(texts("$[0 to 2, 1]"), ["0", "1", "2", "1"]);
+    assert_eq!(texts("$[last - 1 to last]"), ["6", "7"]);
+    assert_eq!(
+        texts("$[0 to last]"),
+        ["0", "1", "2", "3", "4", "5", "6", "7"]
+    );
+    assert!(texts("$[8]").is_empty());
+    assert!(texts("$[5 to 3]").is_empty());
+    assert!(texts("$[0 to -1]").is_empty());
+}
+
+#[test]
+fn test_select_by_filter_wildcard_compare() {
+    // A wildcard comparison (`@.x[*] == 1`) is existential: any pair
+    // comparing true selects the item. An incomparable pair (e.g. null vs
+    // number) must not abort the search, otherwise the filter result would
+    // depend on the order of elements inside the array.
+    let sources = vec![
+        // Both elements match: in the second one the incomparable null
+        // precedes the matching 1.
+        (
+            r#"{"items":[{"x":[1,null]},{"x":[null,1]}]}"#,
+            r#"$.items[*]?(@.x[*] == 1)"#,
+            vec![r#"{"x":[1,null]}"#, r#"{"x":[null,1]}"#],
+        ),
+        // Items whose arrays differ only in element order must agree.
+        (
+            r#"{"items":[{"x":[1,null]}]}"#,
+            r#"$.items[*]?(@.x[*] == 1)"#,
+            vec![r#"{"x":[1,null]}"#],
+        ),
+        (
+            r#"{"items":[{"x":[null,1]}]}"#,
+            r#"$.items[*]?(@.x[*] == 1)"#,
+            vec![r#"{"x":[null,1]}"#],
+        ),
+        // A root predicate reports the same existential result.
+        (r#"{"x":[null,1]}"#, r#"$.x[*] == 1"#, vec![r#"true"#]),
+        // No pair compares true: SQL-style unknown still filters the item
+        // out, with or without an incomparable pair present.
+        (
+            r#"{"items":[{"x":[2,null]},{"x":[null]}]}"#,
+            r#"$.items[*]?(@.x[*] == 1)"#,
+            vec![],
+        ),
+        // The connectives follow the same SQL three-valued logic: a true
+        // disjunct selects the item even when the other one is unknown.
+        (
+            r#"{"items":[{"a":1,"b":{"x":1}},{"a":0,"b":2}]}"#,
+            r#"$.items[*]?(@.a == 1 || @.b == 2)"#,
+            vec![r#"{"a":1,"b":{"x":1}}"#, r#"{"a":0,"b":2}"#],
+        ),
+        // The standalone form reports unknown as null, so the same shape is
+        // true under `||` and false under `&&`.
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"true"#],
+        ),
+        (
+            r#"{"a":0,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"false"#],
+        ),
+        (
+            r#"{"a":"x","b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        // Converting the integer to f64 would round it to the filter value.
+        (
+            r#"{"items":[{"n":9007199254740992},{"n":9007199254740993}]}"#,
+            r#"$.items[*]?(@.n == 9007199254740992.0)"#,
+            vec![r#"{"n":9007199254740992}"#],
+        ),
+        // The float's exact integer value differs from its shortest rendering.
+        (
+            r#"{"items":[{"n":1000000000000000100},{"n":1000000000000000128}]}"#,
+            r#"$.items[*]?(@.n == 1000000000000000128.0)"#,
+            vec![r#"{"n":1000000000000000128}"#],
+        ),
+        // unknown || false is still unknown, and true && unknown is too.
+        (
+            r#"{"a":0,"b":"y"}"#,
+            r#"$.a == 1 || $.b == 2"#,
+            vec![r#"null"#],
+        ),
+        (
+            r#"{"a":1,"b":"x"}"#,
+            r#"$.a == 1 && $.b == 2"#,
+            vec![r#"null"#],
+        ),
+    ];
+
+    for (source, path, expects) in sources {
+        let owned_jsonb = source.parse::<OwnedJsonb>().unwrap();
+        let raw_jsonb = owned_jsonb.as_raw();
+        let json_path = parse_json_path(path.as_bytes()).unwrap();
+        let res = Selector::new(raw_jsonb).select_values(&json_path);
+        assert!(res.is_ok());
+        let owned_jsonbs = res.unwrap();
+        assert_eq!(owned_jsonbs.len(), expects.len(), "path: {path}");
+        for (owned_jsonb, expect) in owned_jsonbs.into_iter().zip(expects.iter()) {
+            let expected_buf = parse_value(expect.as_bytes()).unwrap().to_vec();
+            assert_eq!(owned_jsonb.as_raw(), RawJsonb::new(&expected_buf));
+        }
+    }
+}
+
+/// Arithmetic is not a predicate. Inside a filter it can only be a mistake,
+/// so it is rejected like every other non-boolean operand is, instead of
+/// parsing and then selecting nothing.
+#[test]
+fn test_filter_rejects_arithmetic() {
+    for path in [
+        r#"$.items[*]?(@.a + 1)"#,
+        r#"$.items[*]?(@.a == 1 || @.b + 1)"#,
+        r#"$.items[*]?(-@.a)"#,
+        r#"$.items[*]?(@.a)"#,
+        r#"$.items[*]?(@.a && @.b)"#,
+    ] {
+        assert_eq!(
+            parse_json_path(path.as_bytes()),
+            Err(Error::InvalidJsonPath),
+            "path: {path}"
+        );
+    }
+    // At the root of the expression arithmetic stays a computation.
+    let owned_jsonb = r#"{"items":[{"a":1}]}"#.parse::<OwnedJsonb>().unwrap();
+    let json_path = parse_json_path(br#"$.items[0].a + 1"#).unwrap();
+    let values = Selector::new(owned_jsonb.as_raw())
+        .select_values(&json_path)
+        .unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].as_raw().to_string(), "2");
 }
 
 #[test]
@@ -257,6 +495,139 @@ fn test_get_by_index() {
             None => assert_eq!(owned_jsonb_opt, None),
         }
     }
+}
+
+#[test]
+fn test_array_elements_stops_after_a_decode_error() {
+    // An array header claiming two elements with no entries behind it: the
+    // first element fails to decode and the iterator ends there, rather than
+    // returning the same error on every call.
+    let owned_jsonb = OwnedJsonb::from(vec![0x80, 0, 0, 2]);
+    let raw_jsonb = owned_jsonb.as_raw();
+    assert_eq!(raw_jsonb.array_len().unwrap(), Some(2));
+
+    let mut elements = raw_jsonb.array_elements().unwrap().unwrap();
+    assert!(elements.next().unwrap().is_err());
+    assert!(elements.next().is_none());
+    assert_eq!(elements.size_hint(), (0, Some(0)));
+}
+
+#[test]
+fn test_get_by_index_reports_a_decode_error_before_the_index() {
+    // Two declared elements; the first string's payload is missing. Asking
+    // for the second reports the corrupt data rather than a missing element,
+    // which is what `nth` returned once a failed read ended the iterator.
+    let bytes = [0x80, 0, 0, 2, 0x10, 0, 0, 1, 0, 0, 0, 0];
+    assert!(matches!(
+        RawJsonb::new(&bytes).get_by_index(1),
+        Err(Error::InvalidJsonb)
+    ));
+
+    // An index past the declared length is still a missing element.
+    assert_eq!(RawJsonb::new(&bytes).get_by_index(2).unwrap(), None);
+}
+
+#[test]
+fn test_json_text_is_not_decoded_as_jsonb() {
+    // A JSON document starting with `"` or a digit lands inside the JSONB
+    // scalar header range. Its jentry is not a valid scalar entry, so these
+    // bytes are rejected instead of decoded as false/true/null.
+    for text in [
+        br#""2024-01-01""#.as_slice(),
+        b"12345678".as_slice(),
+        b"1234\n\n\n\n".as_slice(),
+    ] {
+        let raw_jsonb = RawJsonb::new(text);
+        assert!(raw_jsonb.try_to_string().is_err(), "{raw_jsonb:?}");
+        assert_eq!(
+            raw_jsonb.to_string(),
+            String::from_utf8_lossy(text),
+            "{raw_jsonb:?}"
+        );
+    }
+}
+
+#[test]
+fn test_check_root_header_distinguishes_jsonb_from_text() {
+    for text in [
+        r#"{"a": [1, "two", null, true, {}, []], "b": 2.5}"#,
+        r#"[0, -1, 3.25, 1e300]"#,
+        r#""s""#,
+        "true",
+        "[]",
+        "{}",
+    ] {
+        let owned: OwnedJsonb = text.parse().unwrap();
+        assert!(owned.as_raw().check_root_header().is_ok(), "{text}");
+    }
+
+    // '[' overlaps the object header range. Whitespace, quotes and digits
+    // overlap the scalar header range.
+    for text in [
+        br#"{"a": 1}"#.as_slice(),
+        b"[1, 2, 3]".as_slice(),
+        b"    null".as_slice(),
+        br#""2024-01-01""#.as_slice(),
+        b"12345678".as_slice(),
+        b"1234\n\n\n\n".as_slice(),
+    ] {
+        assert!(RawJsonb::new(text).check_root_header().is_err(), "{text:?}");
+    }
+}
+
+#[test]
+fn test_invalid_utf8_is_rejected() {
+    fn with_invalid_utf8(json: &str, payload_offset: usize) -> OwnedJsonb {
+        let mut data = json.parse::<OwnedJsonb>().unwrap().to_vec();
+        data[payload_offset] = 0xff;
+        OwnedJsonb::from(data)
+    }
+
+    fn assert_invalid_utf8<T: std::fmt::Debug>(result: Result<T, Error>) {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidUtf8));
+        assert_eq!(error.to_string(), "InvalidUtf8");
+    }
+
+    fn assert_serde_invalid_utf8(raw: &RawJsonb<'_>) {
+        let error = serde_json::to_string(raw).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid utf-8"),
+            "unexpected error: {error}"
+        );
+    }
+
+    // A scalar header and its JEntry occupy the first eight bytes.
+    let scalar = with_invalid_utf8(r#""a""#, 8);
+    let raw = scalar.as_raw();
+    assert_invalid_utf8(from_raw_jsonb::<String>(&raw));
+    assert_invalid_utf8(raw.to_str());
+    assert_serde_invalid_utf8(&raw);
+
+    // A one-element array header and its JEntry also occupy eight bytes.
+    let array = with_invalid_utf8(r#"["a"]"#, 8);
+    let raw = array.as_raw();
+    assert_invalid_utf8(raw.get_by_index(0));
+    let mut elements = raw.array_elements().unwrap().unwrap();
+    assert_invalid_utf8(elements.next().unwrap());
+    assert!(elements.next().is_none());
+    assert_serde_invalid_utf8(&raw);
+
+    // An object header and two JEntries occupy twelve bytes. The one-byte key
+    // precedes the value payload.
+    let object_value = with_invalid_utf8(r#"{"a":"b"}"#, 13);
+    let raw = object_value.as_raw();
+    assert_invalid_utf8(raw.get_by_name("a", false));
+    let path = parse_json_path(b"$.*").unwrap();
+    assert_invalid_utf8(Selector::new(raw).select_values(&path));
+    assert_serde_invalid_utf8(&raw);
+
+    let object_key = with_invalid_utf8(r#"{"a":"b"}"#, 12);
+    assert_serde_invalid_utf8(&object_key.as_raw());
+
+    let unicode = r#"{"emoji":"💎","ключ":"значение"}"#;
+    let valid = unicode.parse::<OwnedJsonb>().unwrap();
+    assert_eq!(valid.as_raw().to_string(), unicode);
 }
 
 #[test]
@@ -765,5 +1136,187 @@ fn test_to_string() {
 
         let res = raw_jsonb.to_string();
         assert_eq!(res, expect);
+    }
+}
+
+/// Stored decimal bytes carry their scale as one byte, which need not be one
+/// the crate's own encoders produce. Formatting such a number as text has to
+/// produce text rather than panic. (`RawJsonb::to_string` takes the serde
+/// path, which writes a decimal as a float.)
+#[test]
+fn test_decimal_bytes_with_any_scale_display() {
+    // A scalar whose payload is a Decimal64: the NUMBER_DECIMAL tag, an i64
+    // coefficient and a scale byte.
+    let mut bytes = vec![0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x0A, 0x70];
+    bytes.extend_from_slice(&1i64.to_be_bytes());
+    bytes.push(200);
+    let owned = OwnedJsonb::from(bytes.clone());
+    let number = owned.as_raw().as_number().unwrap().unwrap();
+    assert_eq!(number.to_string(), format!("0.{}1", "0".repeat(199)));
+    // The serde path is not allowed to panic either.
+    let _ = owned.to_string();
+    assert!(serde_json::to_string(&owned.as_raw()).is_ok());
+
+    // The most negative coefficient.
+    let n = bytes.len();
+    bytes[n - 9..n - 1].copy_from_slice(&i64::MIN.to_be_bytes());
+    bytes[n - 1] = 1;
+    let owned = OwnedJsonb::from(bytes);
+    assert_eq!(
+        owned.as_raw().as_number().unwrap().unwrap().to_string(),
+        "-922337203685477580.8"
+    );
+}
+
+/// A JEntry describes up to 2^28 - 1 payload bytes. A longer value cannot be
+/// stored; it has to be reported, not written with a length that spills into
+/// the type code and reads back as another kind of value.
+#[test]
+fn test_value_too_large_for_the_format_is_an_error() {
+    let text = "a".repeat(0x1000_0000);
+    let error = Value::String(Cow::Borrowed(&text))
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+
+    let error = Value::Array(vec![Value::String(Cow::Borrowed(&text))])
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+
+    // A path built in Rust can hold such a literal; selecting it reports the
+    // error instead of panicking.
+    let path = JsonPath {
+        paths: vec![Path::Expr(Box::new(Expr::Value(Box::new(
+            PathValue::String(Cow::Borrowed(&text)),
+        ))))],
+    };
+    let root: OwnedJsonb = "{}".parse().unwrap();
+    let error = Selector::new(root.as_raw())
+        .select_value(&path)
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+}
+
+/// A timestamp with an offset orders by its UTC instant: an earlier instant
+/// with a positive offset sorts before a later one in UTC.
+#[test]
+fn test_timestamp_tz_orders_by_instant() {
+    let earlier_east = TimestampTz {
+        offset: 8 * 3600,
+        value: 0,
+    };
+    let later_utc = TimestampTz {
+        offset: 0,
+        value: 3_600_000_000,
+    };
+    assert_eq!(earlier_east.cmp(&later_utc), Ordering::Less);
+    assert_eq!(later_utc.cmp(&earlier_east), Ordering::Greater);
+
+    let earlier_bytes = Value::TimestampTz(earlier_east).to_vec();
+    let later_bytes = Value::TimestampTz(later_utc).to_vec();
+    let earlier = RawJsonb::new(&earlier_bytes);
+    let later = RawJsonb::new(&later_bytes);
+    assert_eq!(earlier.cmp(&later), Ordering::Less);
+    assert_eq!(later.cmp(&earlier), Ordering::Greater);
+
+    // The same instant in two zones stays distinct, adjacent in offset order.
+    let utc = TimestampTz {
+        offset: 0,
+        value: 0,
+    };
+    let plus_one_hour = TimestampTz {
+        offset: 3600,
+        value: 0,
+    };
+    assert_eq!(utc.cmp(&plus_one_hour), Ordering::Less);
+    assert_ne!(utc, plus_one_hour);
+    assert_eq!(utc.cmp(&utc.clone()), Ordering::Equal);
+}
+
+/// `char` is one character, not one byte: a single non-ASCII character is a
+/// valid `char`.
+#[test]
+fn test_deserialize_char_counts_characters() {
+    for (json, expected) in [
+        (r#""a""#, Some('a')),
+        (r#""é""#, Some('é')),
+        (r#""中""#, Some('中')),
+        (r#""ab""#, None),
+        (r#""""#, None),
+    ] {
+        let owned = json.parse::<OwnedJsonb>().unwrap();
+        assert_eq!(
+            from_raw_jsonb::<char>(&owned.as_raw()).ok(),
+            expected,
+            "{json}"
+        );
+    }
+}
+
+/// The three type bits of a JEntry name seven kinds; the eighth code is
+/// malformed input, not an unreachable case.
+#[test]
+fn test_undefined_jentry_type_is_rejected() {
+    // An array of one element whose JEntry has type code 0b111.
+    let array = OwnedJsonb::from(vec![0x80, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00]);
+    let raw = array.as_raw();
+    assert!(matches!(raw.get_by_index(0), Err(Error::InvalidJsonb)));
+    assert!(serde_json::to_string(&raw).is_err());
+
+    // An object of one entry: header, key JEntry, value JEntry, then the key.
+    let object = OwnedJsonb::from(vec![
+        0x40, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x70, 0x00, 0x00, 0x00, b'a',
+    ]);
+    let raw = object.as_raw();
+    assert!(matches!(
+        raw.get_by_name("a", false),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(serde_json::to_string(&raw).is_err());
+}
+
+/// serde skips any value it is not given a type for: the unknown keys of a
+/// derived struct, `#[serde(skip_deserializing)]` fields, and `IgnoredAny`.
+#[test]
+fn test_deserialize_skips_unknown_keys() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Person {
+        name: String,
+        age: u32,
+    }
+
+    let owned = r#"{"name":"Alice","age":20,"extra":[1,{"k":null}]}"#
+        .parse::<OwnedJsonb>()
+        .unwrap();
+    assert_eq!(
+        from_raw_jsonb::<Person>(&owned.as_raw()).unwrap(),
+        Person {
+            name: "Alice".to_string(),
+            age: 20,
+        }
+    );
+    let skipped = from_raw_jsonb::<serde::de::IgnoredAny>(&owned.as_raw()).unwrap();
+    assert_eq!(skipped, serde::de::IgnoredAny);
+}
+
+/// A persisted value whose payload is cut short still has JEntries that claim
+/// the full length. `RawJsonb::new` takes such bytes, so the decoders have to
+/// fail with an error rather than panic.
+#[test]
+fn test_truncated_payload_is_rejected() {
+    // A scalar header and its JEntry occupy the first eight bytes.
+    for json in [r#""abcdef""#, "1.5"] {
+        let full = json.parse::<OwnedJsonb>().unwrap().to_vec();
+        for cut in 8..full.len() {
+            let raw = RawJsonb::new(&full[..cut]);
+            assert!(
+                matches!(
+                    from_raw_jsonb::<serde_json::Value>(&raw),
+                    Err(Error::InvalidJsonb)
+                ),
+                "{json} cut to {cut} bytes"
+            );
+        }
     }
 }

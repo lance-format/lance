@@ -8,6 +8,7 @@ Tests that Lance files can be read and written across different versions,
 covering various data types and file format versions.
 """
 
+import json
 from pathlib import Path
 
 import lance
@@ -20,6 +21,156 @@ from .compat_decorator import (
     compat_test,
 )
 from .util import build_basic_types, build_large, safe_data_storage_version
+
+
+class BoundedDictionaryCompatibility:
+    def __init__(self, path):
+        self.path = path
+
+    @staticmethod
+    def bits():
+        values = [0, 1 << 63, 0x7FF8000000000001, 0x7FF8000000000017]
+        values.extend(range(1, 994))
+        return pa.array((values[i % len(values)] for i in range(65536)), pa.uint64())
+
+    def read_released(self):
+        result = lance.dataset(self.path).to_table()["value"].combine_chunks()
+        assert result.view(pa.uint64()).equals(self.bits())
+
+
+@pytest.mark.compat
+@pytest.mark.parametrize("enabled", [True, False])
+def test_bounded_dictionary_released_reader(
+    venv_factory, tmp_path, monkeypatch, enabled
+):
+    case = BoundedDictionaryCompatibility(tmp_path / "dictionary.lance")
+    if enabled:
+        monkeypatch.delenv("LANCE_ENCODING_BOUNDED_DICT", raising=False)
+    else:
+        monkeypatch.setenv("LANCE_ENCODING_BOUNDED_DICT", "0")
+    field = pa.field(
+        "value", pa.float64(), metadata={"lance-encoding:dict-divisor": "32"}
+    )
+    table = pa.Table.from_arrays(
+        [case.bits().view(pa.float64())], schema=pa.schema([field])
+    )
+    lance.write_dataset(table, case.path, data_storage_version="2.2")
+    (data_file,) = (case.path / "data").glob("*.lance")
+    (page,) = LanceFileReader(str(data_file)).metadata().columns[0].pages
+    expected_items = 997 if enabled else 0
+    assert f"num_dictionary_items: {expected_items}," in str(page.encoding)
+    venv_factory.get_venv("14.0.3").execute_method(case, "read_released")
+
+
+class RetentionCleanupCompatibility:
+    def __init__(self, path: Path):
+        self.path = path
+
+    def create_released(self):
+        for value in [1, 2, 3]:
+            lance.write_dataset(
+                pa.table({"value": [value] * 4}),
+                self.path,
+                mode="create" if value == 1 else "overwrite",
+                max_rows_per_file=2,
+                data_storage_version="2.0",
+            )
+        assert [v["version"] for v in lance.dataset(self.path).versions()] == [1, 2, 3]
+
+    def append_released(self):
+        assert [v["version"] for v in lance.dataset(self.path).versions()] == [
+            1,
+            2,
+            3,
+            4,
+        ]
+        before_files = len(list((self.path / "data").glob("*.lance")))
+        dataset = lance.write_dataset(
+            pa.table({"value": [99]}), self.path, mode="append"
+        )
+        assert [v["version"] for v in dataset.versions()] == [1, 2, 3, 4, 5]
+        assert len(list((self.path / "data").glob("*.lance"))) == before_files + 1
+        for version in range(1, 4):
+            assert lance.dataset(self.path, version=version).to_table() == pa.table(
+                {"value": [version] * 4}
+            )
+        assert dataset.to_table()["value"].to_pylist() == [3, 3, 3, 3, 99]
+
+    def enable_legacy_interval(self):
+        dataset = lance.dataset(self.path)
+        dataset.update_config(
+            {
+                "lance.auto_cleanup.interval": "1",
+                "lance.auto_cleanup.older_than": "30days",
+            }
+        )
+
+
+@pytest.mark.compat
+@pytest.mark.parametrize("shorthand", [False, True])
+def test_retention_auto_cleanup_remains_safe_for_released_writers(
+    venv_factory, tmp_path, shorthand
+):
+    case = RetentionCleanupCompatibility(tmp_path / "retention.lance")
+    released = venv_factory.get_venv("13.0.0")
+    released.execute_method(case, "create_released")
+    dataset = lance.dataset(case.path)
+    config = {"lance.auto_cleanup.policy_interval": "1"}
+    if shorthand:
+        config["lance.auto_cleanup.keep_one.per_interval"] = "1day"
+        config["lance.auto_cleanup.keep_one.older_than"] = "2days"
+    else:
+        config["lance.auto_cleanup.policy"] = json.dumps(
+            {
+                "rules": [
+                    {"type": "keep_one", "per_interval": "1h", "older_than": "2days"},
+                    {"type": "keep_one", "per_interval": "1day", "older_than": "7days"},
+                    {"type": "remove_all", "older_than": "30days"},
+                ]
+            }
+        )
+    applied = dataset.update_config(config)
+    assert "lance.auto_cleanup.interval" not in applied
+    released.execute_method(case, "append_released")
+    dataset = lance.write_dataset(pa.table({"value": [100]}), case.path, mode="append")
+    assert [v["version"] for v in dataset.versions()] == [1, 2, 3, 4, 5, 6]
+    assert dataset.to_table()["value"].to_pylist() == [3, 3, 3, 3, 99, 100]
+
+
+@pytest.mark.compat
+def test_released_legacy_interval_does_not_block_upgraded_writes(
+    venv_factory, tmp_path
+):
+    case = RetentionCleanupCompatibility(tmp_path / "retention.lance")
+    released = venv_factory.get_venv("13.0.0")
+    released.execute_method(case, "create_released")
+    dataset = lance.dataset(case.path)
+    dataset.update_config(
+        {
+            "lance.auto_cleanup.policy_interval": "1",
+            "lance.auto_cleanup.policy": json.dumps(
+                {
+                    "rules": [
+                        {
+                            "type": "keep_one",
+                            "per_interval": "1h",
+                            "older_than": "2days",
+                        },
+                        {
+                            "type": "keep_one",
+                            "per_interval": "1day",
+                            "older_than": "7days",
+                        },
+                        {"type": "remove_all", "older_than": "30days"},
+                    ]
+                }
+            ),
+        }
+    )
+    released.execute_method(case, "enable_legacy_interval")
+    dataset = lance.write_dataset(pa.table({"value": [100]}), case.path, mode="append")
+    assert [v["version"] for v in dataset.versions()] == [1, 2, 3, 4, 5, 6]
+    assert dataset.to_table()["value"].to_pylist() == [3, 3, 3, 3, 100]
 
 
 class ManagedBlobCompatibility:
@@ -170,9 +321,8 @@ class BasicTypes2_1(UpgradeDowngradeTest):
             writer.write_batch(build_basic_types())
 
 
-# File format 2.2 is not in the stable 2.0.x line; gate this on the first
-# available pre-release that includes 2.2 support.
-@compat_test(min_version="4.0.0b1")
+# File format 2.2 is not in the stable 2.0.x line.
+@compat_test(min_version="4.0.0")
 class BasicTypes2_2(UpgradeDowngradeTest):
     """Test file format 2.2 compatibility with basic data types."""
 

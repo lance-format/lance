@@ -115,9 +115,9 @@ impl MemIndex for StubMemIndex {
                 .get(&value.to_string())
                 .cloned()
                 .unwrap_or_default(),
-            SargableQuery::IsIn(values) => values
-                .iter()
-                .filter_map(|value| postings.get(&value.to_string()))
+            SargableQuery::IsIn(values) => (0..values.len())
+                .filter_map(|row| Self::key(values.as_ref(), row))
+                .filter_map(|key| postings.get(&key))
                 .flatten()
                 .copied()
                 .collect(),
@@ -439,6 +439,8 @@ fn fts_index_metadata_with_details(
         created_at: None,
         base_id: None,
         files: None,
+        clustering_id: None,
+        metadata: Default::default(),
     }
 }
 
@@ -753,6 +755,8 @@ fn fts_from_metadata_preserves_format_version() {
     let arrow_schema = create_test_schema();
     let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
+    // Below INVERTED_ROW_ADDR_DOMAIN_VERSION the posting format is implied by
+    // the index version, so metadata without it still resolves.
     for (index_version, expected_format_version) in [
         (0, InvertedListFormatVersion::V1),
         (1, InvertedListFormatVersion::V1),
@@ -772,6 +776,47 @@ fn fts_from_metadata_preserves_format_version() {
             expected_format_version
         );
     }
+
+    // From INVERTED_ROW_ADDR_DOMAIN_VERSION the two axes are independent, so
+    // the posting format is read from the details and any of them can pair
+    // with version 4.
+    for expected_format_version in [
+        InvertedListFormatVersion::V1,
+        InvertedListFormatVersion::V2,
+        InvertedListFormatVersion::V3,
+    ] {
+        let details = pbold::InvertedIndexDetails {
+            posting_format_version: Some(expected_format_version.index_version()),
+            ..Default::default()
+        };
+        let config = FtsMemIndexPlugin::resolve_from_metadata(
+            "fts_idx",
+            &schema,
+            &fts_index_metadata_with_details(4, Some(details)),
+        )
+        .unwrap();
+        let config = fts_params(&config);
+        assert_eq!(
+            config.params.resolved_format_version(),
+            expected_format_version
+        );
+    }
+}
+
+/// From INVERTED_ROW_ADDR_DOMAIN_VERSION the posting format is no longer
+/// implied by the index version, and every writer of such a segment records
+/// it, so metadata missing it is rejected rather than guessed at.
+#[test]
+fn fts_from_metadata_rejects_a_row_address_segment_without_a_posting_format() {
+    let arrow_schema = create_test_schema();
+    let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(4))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("records no posting_format_version"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -779,10 +824,11 @@ fn fts_from_metadata_rejects_unsupported_format_version() {
     let arrow_schema = create_test_schema();
     let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
-    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(4))
+    // 4 (INVERTED_ROW_ADDR_DOMAIN_VERSION) is supported now; 5 is not.
+    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(5))
         .unwrap_err();
     assert!(
-        err.to_string().contains("unsupported index_version 4"),
+        err.to_string().contains("unsupported index_version 5"),
         "{err}"
     );
 }
@@ -872,7 +918,7 @@ fn fts_from_metadata_accepts_v3_with_256_block_size() {
     assert_eq!(config.params.posting_block_size(), 256);
 }
 
-/// HNSW reports its graph before the first insert allocates it.
+/// HNSW reports its graph's fixed part before the first insert allocates it.
 #[test]
 fn test_resident_bytes_charges_hnsw_before_first_insert() {
     let max_rows = 100_000;
@@ -898,8 +944,8 @@ fn test_resident_bytes_charges_hnsw_before_first_insert() {
     )
     .unwrap();
     assert!(
-        with_hnsw.resident_bytes() > max_rows * 128,
-        "HNSW must report its preallocated graph, got {}",
+        with_hnsw.resident_bytes() > max_rows * 64,
+        "HNSW must report its graph's fixed part, got {}",
         with_hnsw.resident_bytes()
     );
 }

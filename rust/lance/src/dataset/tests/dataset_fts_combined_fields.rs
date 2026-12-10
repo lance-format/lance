@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod reconstruction;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::vec;
@@ -23,12 +25,12 @@ use arrow_array::{
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema};
-use lance_core::ROW_ID;
 use lance_core::utils::tempfile::TempStrDir;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
-    Language,
+    InvertedListFormatVersion, Language,
     query::{MatchQuery, Operator},
     tokenizer::InvertedIndexParams,
 };
@@ -37,7 +39,9 @@ use lance_select::{RowAddrMask, RowAddrTreeMap};
 
 use lance_index::scalar::inverted::builder::BLOCK_SIZE;
 use lance_index::scalar::inverted::oracle::{brute_force_bm25f, brute_force_ids};
-use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsQuery, MultiMatchQuery};
+use lance_index::scalar::inverted::query::{
+    BooleanQuery, CombinedFieldsQuery, FtsQuery, MultiMatchQuery, Occur,
+};
 use rstest::rstest;
 
 /// Whitespace-tokenizing index params, so `brute_force_bm25f` can mirror them.
@@ -210,6 +214,145 @@ async fn fts_result_id_scores(
         .collect()
 }
 
+#[tokio::test]
+async fn boolean_boost_scales_combined_fields_score() {
+    let (uri, _) = indexed_two_column_dataset(&["mysql"], &["innodb"], None).await;
+    let dataset = append_fts_dataset(
+        &uri,
+        combined_fields_batch(vec![1], vec!["innodb"], vec!["mysql"]),
+        None,
+    )
+    .await;
+    let clause = |term, boost: f32| -> FtsQuery {
+        serde_json::from_value(serde_json::json!({"combined_fields": {
+            "query": term, "columns": ["title", "body"], "boost": [2.0, 1.0],
+            "query_boost": boost,
+        }}))
+        .unwrap()
+    };
+    let scores = |pairs: Vec<(i32, f32)>| pairs.into_iter().collect::<HashMap<_, _>>();
+    let topic = scores(fts_result_id_scores(&dataset, clause("mysql", 1.0), None).await);
+    let keywords = scores(fts_result_id_scores(&dataset, clause("innodb", 1.0), None).await);
+    assert_eq!(topic.len(), 2);
+    for boost in [3.0, 0.5, 0.0] {
+        let leaf = clause("mysql", boost);
+        let boosted = scores(fts_result_id_scores(&dataset, leaf.clone(), None).await);
+        let query = BooleanQuery::new([
+            (Occur::Should, leaf),
+            (Occur::Should, clause("innodb", 1.0)),
+        ]);
+        let combined = scores(fts_result_id_scores(&dataset, query.into(), None).await);
+        for id in [0, 1] {
+            assert!(topic[&id] > 0.0 && keywords[&id] > 0.0);
+            assert_eq!(boosted[&id], boost * topic[&id]);
+            assert_eq!(combined[&id], boost * topic[&id] + keywords[&id]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn combined_fields_zero_boost_breaks_top_k_ties_by_row_id() {
+    let (_uri, dataset) =
+        indexed_two_column_dataset(&["mysql filler", "mysql mysql"], &["filler", "mysql"], None)
+            .await;
+    let query =
+        CombinedFieldsQuery::try_new("mysql".into(), vec!["title".into(), "body".into()]).unwrap();
+    let unboosted = fts_result_id_scores(&dataset, query.clone().into(), Some(1)).await;
+    assert_eq!(unboosted[0].0, 1);
+    let zero = query.try_with_boost(0.0).unwrap();
+    assert_eq!(
+        fts_result_id_scores(&dataset, zero.into(), Some(1)).await,
+        [(0, 0.0)]
+    );
+}
+
+/// Page through `query` one row at a time, `pages` pages deep, and return the
+/// ids each page yielded in page order.
+async fn fts_single_row_pages(dataset: &Dataset, query: FtsQuery, pages: i64) -> Vec<i32> {
+    let mut ids = Vec::new();
+    for offset in 0..pages {
+        let batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap()
+            .limit(Some(1), Some(offset))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        ids.extend(
+            batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied(),
+        );
+    }
+    ids
+}
+
+/// The pagination contract for a tied FTS result: every one-row page visits a
+/// row the earlier pages did not, and the pages agree with the order the same
+/// query returns unpaginated.
+///
+/// It deliberately does not pin a particular id sequence. Ties are ordered by
+/// the identifier the index stores -- a physical row address -- which a rewrite
+/// moves, so the sequence is not stable across compaction and Lance does not
+/// promise that it is. What ties do need is same-version determinism and pages
+/// that neither skip nor repeat, which is what this asserts. (Nothing stronger
+/// is available anyway: a delete shifts `docCount`/`avgdl`/`docFreq` and so
+/// moves the scores themselves.)
+async fn assert_tied_pages_visit_each_row_once(
+    dataset: &Dataset,
+    query: FtsQuery,
+    pages: i64,
+    context: &str,
+) {
+    let paged = fts_single_row_pages(dataset, query.clone(), pages).await;
+    let distinct = paged.iter().copied().collect::<HashSet<_>>();
+    assert_eq!(
+        distinct.len(),
+        paged.len(),
+        "{context}: one-row pages repeated a row: {paged:?}"
+    );
+    let unpaginated = fts_result_id_scores(dataset, query, Some(pages))
+        .await
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paged, unpaginated,
+        "{context}: paging disagrees with the unpaginated order of the same query"
+    );
+}
+
+/// Assert an explicit zero candidate budget returns no rows and keeps the
+/// projected schema of the same unbounded query. The positive outer limit makes
+/// the inner budget the only reason the result is empty.
+async fn assert_zero_candidate_is_empty(dataset: &Dataset, query: FtsQuery) {
+    let mut positive = dataset.scan();
+    positive
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap();
+    let expected_schema = positive.schema().await.unwrap();
+
+    let mut zero = dataset.scan();
+    zero.project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query).limit(Some(0)))
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+    assert_eq!(zero.schema().await.unwrap(), expected_schema);
+    let batch = zero.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 0);
+    assert_eq!(batch.schema(), expected_schema);
+}
+
 /// The scan's ids as a set. A set compare on its own would hide a duplicate
 /// emission, so the count is pinned here.
 fn unique_ids(ids: Vec<i32>) -> HashSet<i32> {
@@ -239,6 +382,231 @@ fn assert_matches_brute_force(actual: &[(i32, f32)], expected: &[Option<f32>], c
             (score - want).abs() < 1e-3,
             "score mismatch for id {id} ({context}): scan={score}, brute force={want}"
         );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fts_9058_global_corpus(
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] combined: bool,
+    #[values(false, true)] index_body: bool,
+    #[values("all", "prefilter", "indexed", "unindexed", "mixed", "empty")] scope: &str,
+    #[values(None, Some(1))] limit: Option<i64>,
+) {
+    let titles = [
+        "alpha",
+        "beta",
+        "alpha",
+        "alpha alpha",
+        "",
+        "",
+        "alpha",
+        "alpha",
+    ];
+    let bodies = ["", "", "alpha", "", "beta", "", "alpha gamma", "alpha"];
+    let batch = record_batch!(
+        ("id", Int32, (0..8).collect::<Vec<_>>()),
+        (
+            "title",
+            Utf8,
+            [
+                Some("alpha"),
+                Some("beta"),
+                Some("alpha"),
+                Some("alpha alpha"),
+                None,
+                Some(""),
+                Some("alpha"),
+                Some("alpha")
+            ]
+        ),
+        (
+            "body",
+            Utf8,
+            [
+                None,
+                None,
+                Some("alpha"),
+                Some(""),
+                Some("beta"),
+                None,
+                Some("alpha gamma"),
+                Some("alpha")
+            ]
+        )
+    )
+    .unwrap();
+    let uri = TempStrDir::default();
+    let mut dataset = write_fts_dataset(
+        &uri,
+        batch.slice(0, 2),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut dataset, &["title"], &combined_fields_test_params()).await;
+    dataset = append_fts_dataset(&uri, batch.slice(2, 6), Some(3)).await;
+    // Different per-column coverage must fold each residual row exactly once.
+    if index_body {
+        create_inverted_indices(&mut dataset, &["body"], &combined_fields_test_params()).await;
+    }
+    let query = if combined {
+        combined_query_with_boosts("alpha beta", Operator::Or, Some(vec![1.0, 2.0]))
+    } else {
+        MatchQuery::new("alpha beta".to_owned())
+            .with_column(Some("title".to_owned()))
+            .with_fuzziness(Some(0))
+            .into()
+    };
+    let columns = if combined {
+        vec![(1.0, titles.to_vec()), (2.0, bodies.to_vec())]
+    } else {
+        vec![(1.0, titles.to_vec())]
+    };
+    let mut expected = brute_force_bm25f(&columns, "alpha beta", false);
+    for (id, score) in expected.iter_mut().enumerate() {
+        let selected = match scope {
+            "empty" => false,
+            "prefilter" | "indexed" => id < 2,
+            "unindexed" => (2..5).contains(&id),
+            "mixed" => id < 5,
+            _ => true,
+        };
+        if !selected {
+            *score = None;
+        }
+    }
+    for optimized in [false, true] {
+        if optimized {
+            dataset
+                .optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+        }
+        let mut scanner = dataset.scan();
+        scanner
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()).limit(limit))
+            .unwrap();
+        if scope == "prefilter" || scope == "empty" {
+            scanner
+                .prefilter(true)
+                .filter(if scope == "empty" { "id < 0" } else { "id < 2" })
+                .unwrap();
+        } else if scope != "all" {
+            let fragments = dataset.get_fragments();
+            let selected = match scope {
+                "indexed" => vec![fragments[0].clone().into()],
+                "unindexed" => vec![fragments[1].clone().into()],
+                "mixed" => fragments[..2].iter().cloned().map(Into::into).collect(),
+                _ => unreachable!(),
+            };
+            scanner.with_fragments(selected);
+        }
+        let result = scanner.try_into_batch().await.unwrap();
+        let ids = result["id"].as_primitive::<Int32Type>();
+        let scores = result["_score"].as_primitive::<Float32Type>();
+        let actual: Vec<_> = ids
+            .values()
+            .iter()
+            .copied()
+            .zip(scores.values().iter().copied())
+            .collect();
+        let context = format!(
+            "combined={combined}, index_body={index_body}, scope={scope}, optimized={optimized}"
+        );
+        if scope == "empty" {
+            assert!(actual.is_empty(), "{context}: {actual:?}");
+        } else if let Some(limit) = limit {
+            assert_topk_matches_brute_force(&actual, &expected, limit as usize, &context);
+        } else {
+            assert_matches_brute_force(&actual, &expected, &context);
+        }
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fts_9058_code_analyzer_corpus(
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] prefilter: bool,
+) {
+    let uri = TempStrDir::default();
+    let batch = combined_fields_batch(
+        (0..6).collect(),
+        vec![
+            "getUser",
+            "setUser name",
+            "user",
+            "user user",
+            "loadUser cache",
+            "other thing here",
+        ],
+        vec![""; 6],
+    );
+    let mut dataset = write_fts_dataset(
+        &uri,
+        batch.slice(0, 3),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let params = InvertedIndexParams::default()
+        .analyzer("code")
+        .unwrap()
+        .split_identifiers(true);
+    create_inverted_indices(&mut dataset, &["title"], &params).await;
+    dataset = append_fts_dataset(&uri, batch.slice(3, 3), None).await;
+    let mut before: Option<Vec<(i32, f32)>> = None;
+    for optimized in [false, true] {
+        if optimized {
+            dataset
+                .optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+        }
+        let mut scanner = dataset.scan();
+        scanner
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(
+                MatchQuery::new("user".to_owned())
+                    .with_column(Some("title".to_owned()))
+                    .into(),
+            ))
+            .unwrap();
+        if prefilter {
+            scanner.prefilter(true).filter("id % 2 = 1").unwrap();
+        }
+        let result = scanner.try_into_batch().await.unwrap();
+        let ids = result["id"].as_primitive::<Int32Type>();
+        let scores = result["_score"].as_primitive::<Float32Type>();
+        let mut actual: Vec<_> = ids
+            .values()
+            .iter()
+            .copied()
+            .zip(scores.values().iter().copied())
+            .collect();
+        actual.sort_by_key(|(id, _)| *id);
+        assert!(!actual.is_empty());
+        if let Some(before) = &before {
+            assert_eq!(actual.len(), before.len());
+            for ((id, score), (old_id, old_score)) in actual.iter().zip(before) {
+                assert_eq!(id, old_id, "optimization changed matches");
+                assert!(
+                    (score - old_score).abs() < 1e-5,
+                    "optimization changed id={id} score: {old_score} -> {score}"
+                );
+            }
+        } else {
+            before = Some(actual);
+        }
     }
 }
 
@@ -763,12 +1131,38 @@ async fn test_fts_combined_fields_tokenizer_validation() {
     let rejected = combined_query_over(&["title", "alt"], "aa", Operator::Or, None);
     let result = dataset
         .scan()
-        .full_text_search(FullTextSearchQuery::new_query(rejected))
+        .full_text_search(FullTextSearchQuery::new_query(rejected.clone()))
         .unwrap()
         .try_into_batch()
         .await;
     let message = result
         .expect_err("expected a tokenizer-mismatch error")
+        .to_string();
+    assert!(
+        message.contains("combined_fields") && message.contains("tokenizer"),
+        "unexpected error: {message}"
+    );
+
+    // A zero candidate budget still has to execute the mixed plan far enough to
+    // report the same tokenizer mismatch; the empty result cannot mask it.
+    let appended = arrow_array::record_batch!(
+        ("id", Int32, [2]),
+        ("title", Utf8, ["aa"]),
+        ("body", Utf8, ["aa"]),
+        ("alt", Utf8, ["aa"])
+    )
+    .unwrap();
+    dataset = append_fts_dataset(&test_uri, appended, None).await;
+    let result = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new_query(rejected).limit(Some(0)))
+        .unwrap()
+        .limit(Some(1), None)
+        .unwrap()
+        .try_into_batch()
+        .await;
+    let message = result
+        .expect_err("expected the zero-budget mixed plan to report the tokenizer mismatch")
         .to_string();
     assert!(
         message.contains("combined_fields") && message.contains("tokenizer"),
@@ -904,6 +1298,7 @@ async fn test_fts_combined_fields_covers_unindexed_fragments(#[case] operator: O
         &expected,
         "rows in unindexed fragments must be reached exactly once through the index/flat union",
     );
+    assert_zero_candidate_is_empty(&dataset, combined_query("alpha omega", operator)).await;
 }
 
 /// An external row-address prefilter
@@ -1250,6 +1645,11 @@ async fn test_fts_combined_fields_partially_indexed_columns() {
         vec![best],
         "limit=1 on the flat-only plan did not return the top-scoring row"
     );
+    assert_zero_candidate_is_empty(
+        &dataset,
+        combined_query_with_boosts("aa", Operator::Or, Some(weights.to_vec())),
+    )
+    .await;
 }
 
 /// Every row scores identically, so the whole result is one tie and
@@ -1816,8 +2216,11 @@ async fn assert_combined_fields_flat_list_column<
 /// A target column reached through a list (`List<Struct<Utf8>>`) is a shape a Lance
 /// projection cannot address by its public path, so the flat side scans the list
 /// root and walks down to the leaf itself.
+#[rstest]
 #[tokio::test]
-async fn test_fts_combined_fields_column_under_a_list() {
+async fn test_fts_combined_fields_column_under_a_list(
+    #[values(false, true)] is_reconstructed: bool,
+) {
     let params = combined_fields_test_params();
     // Rows 0-1 are indexed and match "aa" nowhere, so every "aa" hit comes from
     // the flat side and its score is the exact blended BM25F. Row 2 spreads the
@@ -1901,17 +2304,26 @@ async fn test_fts_combined_fields_column_under_a_list() {
                 !brute_force_ids(&expected).is_empty(),
                 "the reference must match something"
             );
-            let actual = fts_result_id_scores(
-                &dataset,
-                combined_query_over(
-                    &["docs.content", "title"],
-                    terms,
-                    Operator::Or,
-                    Some(weights.to_vec()),
-                ),
-                None,
-            )
-            .await;
+            let query = combined_query_over(
+                &["docs.content", "title"],
+                terms,
+                Operator::Or,
+                Some(weights.to_vec()),
+            );
+            let actual = if is_reconstructed {
+                let mut scanner = dataset.scan();
+                scanner
+                    .project(&["id"])
+                    .unwrap()
+                    .full_text_search(FullTextSearchQuery::new_query(query))
+                    .unwrap();
+                reconstruction::id_scores(reconstruction::reconstruct_plan(
+                    scanner.create_plan().await.unwrap(),
+                ))
+                .await
+            } else {
+                fts_result_id_scores(&dataset, query, None).await
+            };
             assert_matches_brute_force(
                 &actual,
                 &expected,
@@ -2395,4 +2807,1093 @@ async fn test_fts_combined_fields_nested_columns() {
             "id {id}: scan={score}, brute force={want}"
         );
     }
+}
+
+/// Rebuild `index_name`'s single committed segment the way a pre-
+/// `INVERTED_ROW_ADDR_DOMAIN_VERSION` writer would have written it: its stored
+/// identities are remapped from row addresses back to row ids, and its
+/// `index_version` is relabeled down to match. `addr_to_row_id` supplies that
+/// remapping for every row whose address differs from its id.
+///
+/// Unlike the relabel-only pattern the migration guard tests use, the returned
+/// segment's contents really are row-id domain, so a query reading it is
+/// reading the same bytes an index written before the migration holds.
+async fn legacy_row_id_segment(
+    ds: &Dataset,
+    index_name: &str,
+    column: &str,
+    addr_to_row_id: HashMap<u64, Option<u64>>,
+) -> lance_table::format::IndexMetadata {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use crate::index::DatasetIndexInternalExt;
+    use lance_core::utils::row_addr_remap::RowAddrRemap;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::scalar::index_files_to_table;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    let meta = ds.load_index_by_name(index_name).await.unwrap().unwrap();
+    let index = ds
+        .open_scalar_index(column, &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::new_v4();
+    let store = LanceIndexStore::from_dataset_for_new(ds, &uuid).unwrap();
+    let created = index
+        .remap(&RowAddrRemap::direct(addr_to_row_id), &store)
+        .await
+        .unwrap();
+    // The remap inherits the source segment's identity column along with its
+    // version; relabelling to 3 also means naming that version's column, or
+    // the segment is rejected at load for contradicting itself.
+    crate::utils::test::rewrite_fts_docs_to_row_id_column(ds, &uuid)
+        .await
+        .unwrap();
+    let segment = lance_table::format::IndexMetadata {
+        uuid,
+        index_version: 3,
+        index_details: Some(Arc::new(created.index_details)),
+        files: Some(index_files_to_table(created.files)),
+        ..meta
+    };
+    // The rewrite changed the files, so the recorded sizes have to follow.
+    match crate::index::scalar::inverted::finalize_segment_files_if_needed(ds, &segment)
+        .await
+        .unwrap()
+    {
+        Some(files) => lance_table::format::IndexMetadata {
+            files: Some(index_files_to_table(files)),
+            ..segment
+        },
+        None => segment,
+    }
+}
+
+/// Two fragments of two rows each under stable row ids, both text columns
+/// indexed. Row id 2 lives at the head of fragment 1, so its row address
+/// (`1 << 32`) differs from its row id -- the gap the identity domain has to
+/// agree about.
+async fn two_fragment_domain_fixture(dir: &TempStrDir) -> Dataset {
+    let mut ds = write_fts_dataset(
+        dir,
+        combined_fields_batch(
+            vec![0, 1, 2, 3],
+            vec!["other", "other", "alpha", "other"],
+            vec!["other", "other", "beta", "other"],
+        ),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+    ds
+}
+
+/// The second fragment's address -> row id remapping for the fixture above.
+fn second_fragment_addr_to_row_id() -> HashMap<u64, Option<u64>> {
+    HashMap::from([(1u64 << 32, Some(2)), ((1u64 << 32) | 1, Some(3))])
+}
+
+async fn fts_query_error(ds: &Dataset, query: FtsQuery) -> String {
+    let result = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap()
+        .limit(Some(10), None)
+        .unwrap()
+        .try_into_batch()
+        .await;
+    match result {
+        Ok(batch) => panic!(
+            "expected a mixed-domain query to be rejected, got {} rows",
+            batch.num_rows()
+        ),
+        Err(err) => err.to_string(),
+    }
+}
+
+/// Rebuilding one column's FTS index after the row-address migration leaves
+/// its sibling column on the older domain. The whole FTS path ranks and pages
+/// on the identifier the postings store, so a row-id-domain segment cannot
+/// answer at all under stable row ids -- and a multi-column query merges two
+/// columns' postings on that identifier alone, so row id `2` from one index and
+/// row address `1 << 32` from the other would score as two unrelated documents
+/// and an AND query would silently return nothing. Both query shapes that span
+/// columns have to reject the stale index instead.
+#[rstest]
+#[case::combined_fields(false)]
+#[case::cross_column_compound(true)]
+#[tokio::test]
+async fn test_fts_mixed_domain_across_columns_is_rejected(#[case] compound: bool) {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    let legacy =
+        legacy_row_id_segment(&ds, "title_idx", "title", second_fragment_addr_to_row_id()).await;
+    ds.commit_existing_index_segments("title_idx", "title", vec![legacy])
+        .await
+        .unwrap();
+
+    let query = if compound {
+        use lance_index::scalar::inverted::query::{BooleanQuery, Occur};
+        BooleanQuery::new([
+            (
+                Occur::Must,
+                MatchQuery::new("alpha".into())
+                    .with_column(Some("title".into()))
+                    .into(),
+            ),
+            (
+                Occur::Must,
+                MatchQuery::new("beta".into())
+                    .with_column(Some("body".into()))
+                    .into(),
+            ),
+        ])
+        .into()
+    } else {
+        combined_query("alpha beta", Operator::And)
+    };
+
+    let err = fts_query_error(&ds, query).await;
+    assert!(err.contains("stores row ids"), "unexpected error: {err}");
+    assert!(
+        err.contains("title_idx"),
+        "error should name the index to rebuild: {err}"
+    );
+    assert!(
+        err.contains("create_index"),
+        "error should say how to fix it: {err}"
+    );
+}
+
+/// **Legacy.** An index written wholly before the row-address migration still
+/// answers queries on a dataset with stable row ids: its hits are translated
+/// from row ids to row addresses once they are selected, which is bounded by
+/// the search's limit rather than the match set.
+///
+/// The fixture is two fragments with stable row ids on purpose: on one
+/// fragment, or without stable row ids, a row id *is* a row address and there
+/// would be no translation to exercise. Row id 2 is the only "alpha", and it
+/// lives in the second fragment, whose address (`1 << 32`) differs from its row
+/// id -- so a plan that skipped the translation would fetch the wrong row.
+#[tokio::test]
+async fn test_fts_row_id_domain_segment_is_queryable_under_stable_row_ids() {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    let legacy =
+        legacy_row_id_segment(&ds, "title_idx", "title", second_fragment_addr_to_row_id()).await;
+    ds.commit_existing_index_segments("title_idx", "title", vec![legacy])
+        .await
+        .unwrap();
+
+    let query: FtsQuery = MatchQuery::new("alpha".into())
+        .with_column(Some("title".into()))
+        .into();
+    let batch = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap()
+        .limit(Some(10), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .expect("a wholly row-id-domain index should still answer queries");
+    let ids = batch["id"]
+        .as_any()
+        .downcast_ref::<arrow_array::Int32Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(ids, vec![2]);
+}
+
+/// Paging a tie over a *legacy* index has to visit each row once, the same as
+/// over an address-domain one.
+///
+/// A legacy segment cuts its top-k on the row ids it stores, and its hits are
+/// converted to addresses before they leave the node, so the order it selected
+/// in is not the order the plan sorts by. Without tie completion and the
+/// address re-rank, widening a page admits a hit that sorts ahead of one
+/// already returned: the four tied rows below came back as `[0, 0, 0, 3]`.
+///
+/// The update moves row id 0's address to the end while leaving its row id
+/// first, which is what pulls the two orders apart; the appended fourth row
+/// gives the plan a flat arm to merge against the indexed one.
+#[rstest]
+#[case::combined_fields(false)]
+#[case::multi_match(true)]
+#[tokio::test]
+async fn test_fts_legacy_segment_tie_pagination_visits_each_row_once(#[case] multi_match: bool) {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1, 2], vec!["alpha"; 3], vec!["beta"; 3]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    let params = combined_fields_test_params().format_version(InvertedListFormatVersion::V3);
+    create_inverted_indices(&mut ds, &["title", "body"], &params).await;
+
+    // Remap each column's index back into the row ids it would have stored
+    // before `INVERTED_ROW_ADDR_DOMAIN_VERSION`.
+    let batch = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let addrs = batch[ROW_ADDR].as_primitive::<arrow_array::types::UInt64Type>();
+    let row_ids = batch[ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+    let mapping: HashMap<u64, Option<u64>> = (0..batch.num_rows())
+        .map(|row| (addrs.value(row), Some(row_ids.value(row))))
+        .collect();
+    assert!(
+        mapping.iter().any(|(addr, id)| Some(*addr) != *id),
+        "the fixture must make at least one address differ from its row id, \
+         or the two orders cannot disagree and this proves nothing"
+    );
+    for column in ["title", "body"] {
+        let name = format!("{column}_idx");
+        let legacy = legacy_row_id_segment(&ds, &name, column, mapping.clone()).await;
+        ds.commit_existing_index_segments(&name, column, vec![legacy])
+            .await
+            .unwrap();
+    }
+
+    let ds = append_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![3], vec!["alpha"], vec!["beta"]),
+        None,
+    )
+    .await;
+    let query: FtsQuery = if multi_match {
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()])
+            .unwrap()
+            .into()
+    } else {
+        combined_query("alpha beta", Operator::And)
+    };
+    assert_tied_pages_visit_each_row_once(&ds, query, 4, "legacy stored row IDs").await;
+}
+
+/// Make every target column of the two-fragment fixture a legacy row-id-domain
+/// segment. Each column's index is replaced in place, so a query spanning them
+/// sees one agreed (legacy) domain rather than a mixed one.
+async fn commit_legacy_segments_for(ds: &mut Dataset, columns: &[&str]) {
+    for column in columns {
+        let index_name = format!("{column}_idx");
+        let legacy =
+            legacy_row_id_segment(ds, &index_name, column, second_fragment_addr_to_row_id()).await;
+        ds.commit_existing_index_segments(&index_name, column, vec![legacy])
+            .await
+            .unwrap();
+    }
+}
+
+/// A `combined_fields` query over legacy segments has to leave the node in the
+/// row addresses the plan fetches by.
+///
+/// `combined_fields_search` returns the identifiers its segments store, which
+/// for a legacy index are row ids. Emitting those under `FTS_SCHEMA`'s
+/// `_rowaddr` would have the take read row id 2 as a physical address, and the
+/// only matching row -- which lives at `1 << 32` -- would vanish.
+#[tokio::test]
+async fn test_fts_combined_fields_legacy_segments_return_their_rows() {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    let hits =
+        fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), Some(10)).await;
+    assert_eq!(
+        hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![2],
+        "a legacy combined_fields query lost its only matching row"
+    );
+}
+
+/// The WAND exactness certificate must not convert a legacy segment's hits on
+/// its own: every outcome of that branch leaves through the node's single
+/// conversion boundary, and converting twice looks a row address up as a row
+/// id and drops the hit.
+#[tokio::test]
+async fn test_fts_multi_match_legacy_segments_return_their_rows() {
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    let query: FtsQuery =
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()])
+            .unwrap()
+            .into();
+    // Bounded, so the certificate path runs; it is the path that used to
+    // convert early.
+    let hits = fts_result_id_scores(&ds, query, Some(1)).await;
+    assert_eq!(
+        hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![2],
+        "a bounded legacy MultiMatch query lost its only matching row"
+    );
+}
+
+/// An overlay that rewrites a row with the same text must not move anyone's
+/// score: the index subtracts the row's pre-overlay statistics and the flat arm
+/// folds its current ones back in, so it counts once either way.
+///
+/// The subtraction set reaches a legacy index in the row ids it stores. Handing
+/// it row addresses instead would miss every lookup, subtract nothing, and
+/// leave the flat arm's copy double-counted.
+#[tokio::test]
+async fn test_fts_combined_fields_legacy_overlay_stats_subtract_once() {
+    use super::dataset_overlay_index_masking::commit_overlay;
+    use lance_table::format::overlay::OverlayCoverage;
+
+    let dir = TempStrDir::default();
+    let mut ds = two_fragment_domain_fixture(&dir).await;
+    let before = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), None).await;
+    commit_legacy_segments_for(&mut ds, &["title", "body"]).await;
+
+    // Fragment 1, row offset 0 (id = 2): rewritten with the text it already
+    // has. Fields 1 and 2 are `title` and `body`.
+    let ds = commit_overlay(
+        ds,
+        "legacy_same_value_overlay",
+        1,
+        &[1, 2],
+        OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0])),
+        vec![
+            Arc::new(StringArray::from(vec!["alpha"])),
+            Arc::new(StringArray::from(vec!["beta"])),
+        ],
+    )
+    .await;
+
+    let after = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), None).await;
+    assert_eq!(
+        after, before,
+        "an overlay that changed no searchable value moved the BM25F scores"
+    );
+}
+
+/// `optimize_indices` refuses to merge segments whose domains disagree. This
+/// pins the other half: publishing one named index that holds both is refused
+/// at commit time too, so a mixed *within-index* set is not a state Lance's
+/// own writer can leave behind for a reader to puzzle over.
+#[tokio::test]
+async fn test_fts_mixed_domain_within_one_index_is_rejected_at_commit() {
+    let dir = TempStrDir::default();
+    let ds = two_fragment_domain_fixture(&dir).await;
+    let current = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
+    let legacy =
+        legacy_row_id_segment(&ds, "title_idx", "title", second_fragment_addr_to_row_id()).await;
+
+    // Segments in one index must cover disjoint fragments, so split the
+    // fixture's two fragments between the address-domain original and the
+    // row-id-domain copy.
+    let address_segment = lance_table::format::IndexMetadata {
+        fragment_bitmap: Some(roaring::RoaringBitmap::from_iter([0u32])),
+        ..current
+    };
+    let row_id_segment = lance_table::format::IndexMetadata {
+        fragment_bitmap: Some(roaring::RoaringBitmap::from_iter([1u32])),
+        ..legacy
+    };
+    let mut ds = ds;
+    let error = ds
+        .commit_existing_index_segments("title_idx", "title", vec![address_segment, row_id_segment])
+        .await
+        .expect_err("a mixed-domain index should not be committable");
+    assert!(
+        error.to_string().contains("mixes row-ID and row-address"),
+        "unexpected error: {error}"
+    );
+}
+
+/// The same pagination guarantee for a large tie. Equal scores across many
+/// short documents are an ordinary FTS case, not a corner one, so the
+/// guarantee cannot rest on holding a bounded number of tied candidates: 131
+/// identical rows would exceed any fixed margin. It holds instead because
+/// top-k selection and the plan's sort rank on the same identifier, so no tie
+/// group has to be held at all.
+#[rstest]
+#[case::small_tie(8, 1.0)]
+#[case::large_tie(131, 1.0)]
+#[case::large_tie_zero_boost(131, 0.0)]
+#[tokio::test]
+async fn test_fts_combined_fields_tied_pagination_completes_large_ties(
+    #[case] rows: i32,
+    #[case] boost: f32,
+) {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(
+            (0..rows).collect(),
+            vec!["alpha"; rows as usize],
+            vec!["beta"; rows as usize],
+        ),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    // Moves row id 0's address behind every other row's, while its row id
+    // still sorts first.
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+    let ds = append_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![rows], vec!["alpha"], vec!["beta"]),
+        None,
+    )
+    .await;
+
+    let query: FtsQuery =
+        CombinedFieldsQuery::try_new("alpha beta".into(), vec!["title".into(), "body".into()])
+            .unwrap()
+            .with_operator(Operator::And)
+            .try_with_boost(boost)
+            .unwrap()
+            .into();
+    if boost == 0.0 {
+        // A zero boost scores every match 0.0, so the tie spans the whole match
+        // set and the order rests entirely on the ranked identifier.
+        for (id, score) in fts_result_id_scores(&ds, query.clone(), Some(i64::from(rows) + 1)).await
+        {
+            assert_eq!(
+                score.to_bits(),
+                0.0_f32.to_bits(),
+                "row {id} scored {score} under a zero boost"
+            );
+        }
+    }
+
+    // Page through every matching row, not just the first few: a tie that
+    // straddles the cutoff is only visible at the page boundary it crosses.
+    assert_tied_pages_visit_each_row_once(
+        &ds,
+        query,
+        i64::from(rows) + 1,
+        &format!("{rows}-row tie, boost {boost}"),
+    )
+    .await;
+}
+
+/// Paging a tie on a dataset whose row ids and row addresses deliberately
+/// disagree: the update below rewrites row id 0 into a new fragment, so its
+/// address sorts after row id 1's while its row id still sorts before. A
+/// single-fragment fixture would pass under either domain and prove nothing.
+#[tokio::test]
+async fn test_fts_combined_fields_tied_pagination_visits_each_row_once() {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1], vec!["alpha", "alpha"], vec!["beta", "beta"]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    // Rewrites row id 0 into a new fragment, so its address now sorts after
+    // row id 1's while its row id still sorts before.
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+    let ds = append_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![2], vec!["alpha"], vec!["beta"]),
+        None,
+    )
+    .await;
+
+    assert_tied_pages_visit_each_row_once(
+        &ds,
+        combined_query("alpha beta", Operator::And),
+        3,
+        "moved row address",
+    )
+    .await;
+
+    // The same three rows come back whichever order they are in, so a reader
+    // that pages the whole tie sees the whole tie.
+    let all = fts_result_id_scores(&ds, combined_query("alpha beta", Operator::And), Some(10))
+        .await
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<HashSet<_>>();
+    assert_eq!(all, HashSet::from([0, 1, 2]));
+}
+
+/// The same large-tie guarantee for the query shapes that do not go through
+/// `combined_fields`: a cross-column MUST query, a single-column boolean, and
+/// a bare Match. Each reaches a different collector, so each needs its own
+/// check that selection and the sort above it rank on the same identifier.
+#[rstest]
+#[case::cross_column_must(true, false)]
+#[case::single_column_boolean(false, true)]
+#[case::bare_match(false, false)]
+#[tokio::test]
+async fn test_fts_large_tie_pagination_across_query_shapes(
+    #[case] cross_column: bool,
+    #[case] single_boolean: bool,
+) {
+    use lance_index::scalar::inverted::query::{BooleanQuery, Occur};
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch((0..131).collect(), vec!["alpha"; 131], vec!["beta"; 131]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+
+    let title: FtsQuery = MatchQuery::new("alpha".into())
+        .with_column(Some("title".into()))
+        .into();
+    let query: FtsQuery = if cross_column {
+        BooleanQuery::new([
+            (Occur::Must, title),
+            (
+                Occur::Must,
+                MatchQuery::new("beta".into())
+                    .with_column(Some("body".into()))
+                    .into(),
+            ),
+        ])
+        .into()
+    } else if single_boolean {
+        BooleanQuery::new([(Occur::Must, title.clone()), (Occur::Should, title)]).into()
+    } else {
+        title
+    };
+    assert_tied_pages_visit_each_row_once(&ds, query, 131, "131-row tie").await;
+}
+
+/// Every row here ties on score, so the plan's second sort key alone decides
+/// the order -- and that key is now `_rowaddr`, the identifier the postings
+/// store and selection cuts on, not `_rowid`.
+///
+/// The update below rewrites row id 0, which moves its address to the end
+/// without touching its score, so the two orders genuinely disagree: paging
+/// visits it last rather than first. What the test pins is that paging follows
+/// one total order and visits each row once, whichever order that is, so the
+/// expected ids are read back in address order rather than assumed.
+#[tokio::test]
+async fn test_fts_v3_multi_match_tie_pagination_follows_row_addr_order() {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch((0..300).collect(), vec!["alpha"; 300], vec!["beta"; 300]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    // Move row id 0 to the end of address order without changing its score.
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    let params = combined_fields_test_params().format_version(InvertedListFormatVersion::V3);
+    create_inverted_indices(&mut ds, &["title", "body"], &params).await;
+
+    let query =
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()]).unwrap();
+    // Exercise page depths where a bounded WAND completion can or cannot see
+    // the whole tie before truncating its candidates.
+    let offsets = [0u32, 1, 2, 170, 171, 172];
+
+    // The ids of every row, in ascending `_rowaddr` -- the order the paged
+    // scan has to walk.
+    let by_address = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut address_order: Vec<(u64, i32)> = {
+        let addrs = by_address[ROW_ADDR].as_primitive::<arrow_array::types::UInt64Type>();
+        let ids = by_address["id"].as_primitive::<Int32Type>();
+        (0..by_address.num_rows())
+            .map(|row| (addrs.value(row), ids.value(row)))
+            .collect()
+    };
+    address_order.sort_unstable();
+    let expected: Vec<i32> = offsets
+        .iter()
+        .map(|offset| address_order[*offset as usize].1)
+        .collect();
+    // The update really did pull the two orders apart; without that this test
+    // would pass whether or not paging keyed on the address.
+    assert_ne!(
+        expected,
+        offsets
+            .iter()
+            .map(|offset| *offset as i32)
+            .collect::<Vec<_>>(),
+        "row-id order and address order agree, so this fixture proves nothing"
+    );
+
+    let mut pages = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        let batch = ds
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(query.clone().into()))
+            .unwrap()
+            .limit(Some(1), Some(i64::from(offset)))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 1, "page at offset {offset}");
+        pages.push(batch["id"].as_primitive::<Int32Type>().value(0));
+    }
+    assert_eq!(pages, expected);
+}
+
+/// The identity column in `docs.lance` has to be named for the domain the
+/// segment is committed with: `_rowaddr` when it keeps
+/// `INVERTED_ROW_ADDR_DOMAIN_VERSION`, `_rowid` when `build_scalar_index`
+/// relabels it down for older readers. The reader resolves whichever name is
+/// present, so only an assertion on the written file catches a build path that
+/// was never told which to write.
+#[rstest]
+#[case::stable_row_ids(true, "_rowaddr")]
+#[case::without_stable_row_ids(false, "_rowid")]
+#[tokio::test]
+async fn test_fts_docs_identity_column_matches_index_version(
+    #[case] stable_row_ids: bool,
+    #[case] expected_column: &str,
+) {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1, 2, 3], vec!["alpha"; 4], vec!["beta"; 4]),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title"], &combined_fields_test_params()).await;
+
+    let meta = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
+    // With stable row ids the segment keeps the row-address-domain version;
+    // without them `build_scalar_index` relabels it down to whichever legacy
+    // version its posting format implies.
+    assert_eq!(
+        meta.results_are_row_addrs(),
+        stable_row_ids,
+        "index_version {} does not match the expected domain",
+        meta.index_version
+    );
+
+    // Read the committed docs file's schema straight off disk.
+    let store = LanceIndexStore::from_dataset_for_existing(&ds, &meta)
+        .await
+        .unwrap();
+    let mut docs = None;
+    let mut tried = Vec::new();
+    for id in 0..4u64 {
+        for candidate in [format!("part_{id}_docs.lance"), "docs.lance".to_string()] {
+            match store.open_index_file(&candidate).await {
+                Ok(reader) => {
+                    docs = Some(reader);
+                    break;
+                }
+                Err(err) => tried.push(format!("{candidate}: {err}")),
+            }
+        }
+        if docs.is_some() {
+            break;
+        }
+    }
+    let docs = docs.unwrap_or_else(|| panic!("no docs file; tried:\n{}", tried.join("\n")));
+    let columns = docs
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.name.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        columns.iter().any(|name| name == expected_column),
+        "docs.lance for index_version {} must name its identity column \
+         {expected_column}, got {columns:?}",
+        meta.index_version
+    );
+    let unexpected = if expected_column == "_rowaddr" {
+        "_rowid"
+    } else {
+        "_rowaddr"
+    };
+    assert!(
+        !columns.iter().any(|name| name == unexpected),
+        "docs.lance must not also carry {unexpected}: {columns:?}"
+    );
+
+    // Optimizing rewrites the segment but keeps its version, so the column has
+    // to survive a merge too.
+    ds.append(
+        RecordBatchIterator::new(
+            vec![Ok(combined_fields_batch(
+                vec![4, 5],
+                vec!["alpha"; 2],
+                vec!["beta"; 2],
+            ))],
+            combined_fields_batch(vec![4], vec!["alpha"], vec!["beta"]).schema(),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let merged = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
+    let merged_store = LanceIndexStore::from_dataset_for_existing(&ds, &merged)
+        .await
+        .unwrap();
+    let mut merged_docs = None;
+    for id in 0..6u64 {
+        if let Ok(reader) = merged_store
+            .open_index_file(&format!("part_{id}_docs.lance"))
+            .await
+        {
+            merged_docs = Some(reader);
+            break;
+        }
+    }
+    let merged_columns = merged_docs
+        .expect("merged index must have a docs file")
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.name.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        merged_columns.iter().any(|name| name == expected_column)
+            && !merged_columns.iter().any(|name| name == unexpected),
+        "a merge must keep the identity column name, got {merged_columns:?} \
+         (merged index_version {}, addr-domain {})",
+        merged.index_version,
+        merged.results_are_row_addrs()
+    );
+
+    // And the index still answers, read back through the resolved name.
+    let ids = fts_result_ids(
+        &ds,
+        MatchQuery::new("alpha".into())
+            .with_column(Some("title".into()))
+            .into(),
+    )
+    .await;
+    assert_eq!(unique_ids(ids), HashSet::from([0, 1, 2, 3, 4, 5]));
+}
+
+/// Without stable row ids a logical row id *is* a physical row address, so a
+/// whole-fragment (`Full`) allow or block mask is a legitimate shape rather
+/// than the mislabelled one `translate_treemap_to_row_addr_domain` reports.
+/// Forcing it through translation regressed these queries, which pass on the
+/// base commit.
+#[rstest]
+#[case::allow_list(true)]
+#[case::block_list(false)]
+#[tokio::test]
+async fn test_fts_whole_fragment_mask_without_stable_row_ids(#[case] allow: bool) {
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1, 2, 3], vec!["alpha"; 4], vec!["beta"; 4]),
+        Some(WriteParams {
+            enable_stable_row_ids: false,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title"], &combined_fields_test_params()).await;
+
+    // A mask naming whole fragments, not individual rows.
+    let mut fragments = RowAddrTreeMap::new();
+    fragments.insert_fragment(0);
+    let mask = if allow {
+        RowAddrMask::from_allowed(fragments)
+    } else {
+        RowAddrMask::from_block(fragments)
+    };
+
+    let mut scan = ds.scan();
+    scan.project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(
+            MatchQuery::new("alpha".into())
+                .with_column(Some("title".into()))
+                .into(),
+        ))
+        .unwrap()
+        .with_row_id_prefilter(mask);
+    let batch = scan
+        .try_into_batch()
+        .await
+        .expect("a whole-fragment mask must not fail the query");
+    let ids = batch["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    // Fragment 0 holds ids 0 and 1 (two rows per file).
+    let expected: HashSet<i32> = if allow {
+        HashSet::from([0, 1])
+    } else {
+        HashSet::from([2, 3])
+    };
+    assert_eq!(ids, expected);
+}
+
+/// `HybridCompoundQueryExec` merges an indexed arm with a residual one, each
+/// holding up to `k` rows, so its own truncation is the only thing bounding the
+/// result when there is no outer scanner limit: without it a `k = 1` query
+/// returns both arms' candidates.
+#[tokio::test]
+async fn test_fts_hybrid_compound_respects_requested_limit() {
+    use lance_index::scalar::inverted::query::{BooleanQuery, Occur};
+
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch((0..40).collect(), vec!["alpha"; 40], vec!["beta"; 40]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 20,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+    // Unindexed rows force the residual side, making this the hybrid plan.
+    let ds = append_fts_dataset(
+        &dir,
+        combined_fields_batch((40..45).collect(), vec!["alpha"; 5], vec!["beta"; 5]),
+        None,
+    )
+    .await;
+
+    let query: FtsQuery = BooleanQuery::new([(
+        Occur::Must,
+        MatchQuery::new("alpha".into())
+            .with_column(Some("title".into()))
+            .into(),
+    )])
+    .into();
+    // No outer scanner limit: the FTS node's own `k` is the only bound.
+    let batch = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query).limit(Some(1)))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        batch.num_rows(),
+        1,
+        "a k=1 hybrid query must return one row, got {}",
+        batch.num_rows()
+    );
+}
+
+/// A rewrite keeps its source's `index_version`, so it has to keep the column
+/// that version names. `DocSet::load_with_remapping` detected the column but
+/// dropped it on the returned set, so a batch-remapped merge wrote `_rowid`
+/// while still committing version 4 -- readable only because the reader
+/// resolves either name, and unreadable to a strict v4 reader.
+#[tokio::test]
+async fn test_fts_identity_column_survives_a_batch_remapped_merge() {
+    use crate::dataset::index::LanceIndexStoreExt;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use lance_core::cache::LanceCache;
+    use lance_index::progress::noop_progress;
+    use lance_index::scalar::BatchRowIdRemapper;
+    use lance_index::scalar::IndexStore;
+    use lance_index::scalar::inverted::{InvertedIndex, InvertedIndexPlugin};
+    use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_index::scalar::registry::ScalarIndexPlugin;
+
+    #[derive(Debug)]
+    struct IdentityRemapper;
+    #[async_trait::async_trait]
+    impl BatchRowIdRemapper for IdentityRemapper {
+        async fn remap_row_ids(&self, ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
+            Ok(ids.iter().copied().map(Some).collect())
+        }
+    }
+
+    /// Every `docs.lance` file an index committed, by name.
+    async fn docs_columns(ds: &Dataset, meta: &lance_table::format::IndexMetadata) -> Vec<String> {
+        let store = LanceIndexStore::from_dataset_for_existing(ds, meta)
+            .await
+            .unwrap();
+        let mut columns = Vec::new();
+        for file in meta
+            .files
+            .as_ref()
+            .expect("committed index records its files")
+            .iter()
+            .filter(|file| file.path.ends_with("docs.lance"))
+        {
+            let reader = store.open_index_file(&file.path).await.unwrap();
+            columns.extend(reader.schema().fields.iter().map(|f| f.name.clone()));
+        }
+        columns
+    }
+
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1, 2, 3], vec!["alpha"; 4], vec!["beta"; 4]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await;
+    create_inverted_indices(&mut ds, &["title"], &combined_fields_test_params()).await;
+    let meta = ds.load_index_by_name("title_idx").await.unwrap().unwrap();
+    assert!(
+        docs_columns(&ds, &meta)
+            .await
+            .iter()
+            .any(|c| c == "_rowaddr"),
+        "the source index should already be _rowaddr"
+    );
+
+    // Open through the batch-remapping loader, then rewrite via a merge.
+    let store = LanceIndexStore::from_dataset_for_existing(&ds, &meta)
+        .await
+        .unwrap();
+    let opened = InvertedIndexPlugin
+        .load_index_with_remapping(
+            Arc::new(store),
+            meta.index_details.as_ref().unwrap().as_ref(),
+            meta.index_version as u32,
+            Some(Arc::new(IdentityRemapper)),
+            &LanceCache::no_cache(),
+        )
+        .await
+        .unwrap();
+    let source = Arc::new(
+        opened
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .unwrap()
+            .clone(),
+    );
+
+    let uuid = uuid::Uuid::new_v4();
+    let dest = LanceIndexStore::from_dataset_for_new(&ds, &uuid).unwrap();
+    let empty = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("title", DataType::Utf8, false),
+        ArrowField::new("_rowaddr", DataType::UInt64, false),
+    ]));
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        empty,
+        futures::stream::empty(),
+    ));
+    let created = InvertedIndex::merge_segments(&[source], stream, &dest, &[None], noop_progress())
+        .await
+        .unwrap();
+    assert_eq!(
+        created.index_version, 4,
+        "the rewrite keeps the source's version"
+    );
+
+    let rewritten = lance_table::format::IndexMetadata {
+        uuid,
+        index_details: Some(Arc::new(created.index_details)),
+        files: Some(lance_index::scalar::index_files_to_table(created.files)),
+        ..meta
+    };
+    let columns = docs_columns(&ds, &rewritten).await;
+    assert!(
+        columns.iter().any(|c| c == "_rowaddr") && !columns.iter().any(|c| c == "_rowid"),
+        "a version-4 rewrite must write _rowaddr, got {columns:?}"
+    );
 }

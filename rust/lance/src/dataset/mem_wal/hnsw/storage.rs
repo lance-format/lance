@@ -3,14 +3,12 @@
 
 use std::mem::MaybeUninit;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float32Type;
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, RecordBatch, UInt64Array,
-};
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use lance_core::{Error, ROW_ID, Result};
 use lance_linalg::distance::{DistanceType, cosine_distance, dot_distance, l2_f32};
@@ -69,11 +67,17 @@ pub trait VectorSource: Send + Sync {
         compute_f32_distance(self.vector(left), self.vector(right), self.distance_type())
     }
 
-    /// HNSW neighbor diversity heuristic.
+    /// HNSW neighbor diversity heuristic. A tie keeps the candidate, unless it
+    /// repeats a selected neighbor's vector: pruning ties lets a node linked to
+    /// its exact copy drop every other neighbor, leaving copies linked only to
+    /// each other.
     fn prefers_candidate(&self, candidate: ScoredPoint, selected: &[ScoredPoint]) -> bool {
-        selected
-            .iter()
-            .all(|other| candidate.distance < self.distance_between(candidate.id, other.id))
+        selected.iter().all(|other| {
+            let between = self.distance_between(candidate.id, other.id);
+            candidate.distance < between
+                || (candidate.distance == between
+                    && self.vector(candidate.id) != self.vector(other.id))
+        })
     }
 }
 
@@ -90,15 +94,19 @@ pub fn compute_f32_distance(query: &[f32], vector: &[f32], distance_type: Distan
 
 /// Zero-copy Arrow-backed vector store for active MemTables.
 ///
-/// The store is append-only and follows a single-writer / multi-reader model.
-/// Appended vector batches are retained by `Arc`, while id-to-batch lookup
-/// tables make `vector(id)` O(1).
+/// The store is append-only and follows a single-writer / multi-reader model;
+/// an internal lock serializes accidental concurrent appends, and readers never
+/// take it. Appended vector batches are retained by `Arc`, while id-to-batch
+/// lookup tables make `vector(id)` O(1).
 pub struct ArrowFixedSizeListVectorStore {
     batches: *mut MaybeUninit<StoredArrowBatch>,
     row_to_batch: *mut MaybeUninit<RowLookup>,
     row_ids: *mut MaybeUninit<u64>,
     committed_batches: AtomicUsize,
     committed_len: AtomicUsize,
+    /// Held by `append_batch` while it claims, fills and publishes slots, so
+    /// two callers sharing the store cannot write the same slots.
+    append_lock: Mutex<()>,
     capacity: usize,
     max_batches: usize,
     dim: usize,
@@ -106,9 +114,15 @@ pub struct ArrowFixedSizeListVectorStore {
     schema: SchemaRef,
 }
 
-// SAFETY: writes are single-threaded and publish initialized slots with
-// Release stores. Readers use Acquire loads and only read committed slots.
+// SAFETY: the store owns its three slot allocations. A stored batch holds an
+// `Arc` of the Arrow array and a pointer into that array's immutable values, so
+// both can move to another thread together with the store.
 unsafe impl Send for ArrowFixedSizeListVectorStore {}
+// SAFETY: `append_batch` writes only slots past the published lengths, holds
+// `append_lock` while it does, and publishes them with Release stores. Readers
+// load the lengths with Acquire and read only slots below them (snapshot reads
+// rely on the HNSW graph passing ids below the snapshot length), and those
+// slots are never written again.
 unsafe impl Sync for ArrowFixedSizeListVectorStore {}
 
 impl Drop for ArrowFixedSizeListVectorStore {
@@ -188,6 +202,7 @@ impl ArrowFixedSizeListVectorStore {
             row_ids: Box::into_raw(row_ids) as *mut MaybeUninit<u64>,
             committed_batches: AtomicUsize::new(0),
             committed_len: AtomicUsize::new(0),
+            append_lock: Mutex::new(()),
             capacity,
             max_batches,
             dim,
@@ -229,9 +244,18 @@ impl ArrowFixedSizeListVectorStore {
     ///
     /// Null-vector rows (e.g. tombstones, or rows written without an embedding)
     /// are skipped — they get no graph node — matching base-table vector index
-    /// semantics. Surviving non-null rows are compacted into a contiguous node
-    /// range, but each node's `row_ids` entry preserves its *original* offset in
-    /// the input batch so search still resolves a hit back to the correct row.
+    /// semantics. Surviving non-null rows are assigned a contiguous node id
+    /// range, while each node's `row_to_batch` offset and `row_ids` entry
+    /// preserve its *original* position in the input batch so the values buffer
+    /// is never copied and search still resolves a hit back to the right row.
+    ///
+    /// Non-empty batches with at least one valid vector retain the input array
+    /// by reference (including any null-row slots or sliced-away regions of its
+    /// backing Arrow buffer) until the store is dropped; inside a MemTable
+    /// those buffers are already owned and charged by the `BatchStore`, while a
+    /// standalone caller without a `BatchStore` keeps that backing buffer
+    /// pinned after dropping its own handle. All-null batches publish nothing
+    /// and retain no reference.
     pub fn append_batch(
         &self,
         vectors: Arc<FixedSizeListArray>,
@@ -248,45 +272,65 @@ impl ArrowFixedSizeListVectorStore {
                 vectors.value_length()
             )));
         }
+        if vectors.len() > u32::MAX as usize {
+            return Err(Error::invalid_input(format!(
+                "vector batch length must fit in u32, got {}",
+                vectors.len()
+            )));
+        }
 
-        // Compact away null-vector rows, remembering each survivor's original
-        // offset. The all-non-null case keeps the input array as-is (offsets are
-        // the identity) to avoid a copy on the hot path.
-        let (stored_array, original_offsets): (Arc<FixedSizeListArray>, Option<Vec<u32>>) =
-            if vectors.null_count() == 0 {
-                (vectors, None)
-            } else {
-                let valid = vectors
-                    .nulls()
-                    .ok_or_else(|| Error::internal("null_count > 0 but no null buffer"))?;
-                let mask = BooleanArray::new(valid.inner().clone(), None);
-                let filtered = arrow_select::filter::filter(vectors.as_ref(), &mask)?;
-                let fsl = filtered
-                    .as_fixed_size_list_opt()
-                    .ok_or_else(|| {
-                        Error::internal("filtered vector column is not a FixedSizeList")
-                    })?
-                    .clone();
-                let offsets: Vec<u32> = (0..vectors.len() as u32)
-                    .filter(|&i| valid.is_valid(i as usize))
-                    .collect();
-                (Arc::new(fsl), Some(offsets))
+        let values_ptr = {
+            let values = vectors.values();
+            let Some(values_f32) = values.as_primitive_opt::<Float32Type>() else {
+                return Err(Error::invalid_input(format!(
+                    "vector values must be Float32, got {:?}",
+                    values.data_type()
+                )));
             };
+            let expected_values = vectors.len().checked_mul(self.dim).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "vector values length overflow: rows={}, dim={}",
+                    vectors.len(),
+                    self.dim
+                ))
+            })?;
+            if values_f32.len() < expected_values {
+                return Err(Error::internal(format!(
+                    "vector values buffer too short: expected at least {}, got {}",
+                    expected_values,
+                    values_f32.len()
+                )));
+            }
+            values_f32.values().as_ptr()
+        };
 
-        let num_rows = stored_array.len();
+        let null_count = vectors.null_count();
+        let num_rows = vectors.len().checked_sub(null_count).ok_or_else(|| {
+            Error::internal(format!(
+                "null_count {} exceeds vector batch length {}",
+                null_count,
+                vectors.len()
+            ))
+        })?;
         if num_rows == 0 {
-            // All rows were null (e.g. an all-tombstone memtable): no graph node.
+            // All rows were null (e.g. an all-tombstone memtable): no graph node
+            // and no retained array reference.
             let start = self.committed_len.load(Ordering::Relaxed) as u32;
             return Ok(start..start);
         }
+        if null_count > 0 && vectors.nulls().is_none() {
+            return Err(Error::internal("null_count > 0 but no null buffer"));
+        }
 
-        let values = stored_array.values();
-        let Some(values_f32) = values.as_primitive_opt::<Float32Type>() else {
-            return Err(Error::invalid_input(format!(
-                "vector values must be Float32, got {:?}",
-                values.data_type()
-            )));
-        };
+        // Held through the publishing stores at the end, so two appends never
+        // claim the same slots. Every store to the lengths happens under it,
+        // which makes the Relaxed loads below enough. A panicked append
+        // publishes nothing and leaves only `Copy` row slots behind, so a
+        // poisoned lock is still safe to take.
+        let _append_guard = self
+            .append_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
 
         // Exhaustion is a shard-construction bug (store sized below the memtable),
         // not caller input — hence `internal`, not `invalid_input`.
@@ -315,32 +359,62 @@ impl ArrowFixedSizeListVectorStore {
             )));
         }
 
-        // SAFETY: slots are not visible until the Release stores below. The
-        // single writer reserves `batch_idx` and `start..end`.
+        // SAFETY: `append_lock` is held, so no other append can claim
+        // `batch_idx` or `start..end`, and both were bounds-checked above.
+        // Readers cannot see these slots until the Release stores below.
         unsafe {
+            if null_count == 0 {
+                for offset in 0..num_rows {
+                    self.row_to_batch
+                        .add(start + offset)
+                        .write(MaybeUninit::new(RowLookup {
+                            batch_idx: batch_idx as u32,
+                            offset: offset as u32,
+                        }));
+                    self.row_ids
+                        .add(start + offset)
+                        .write(MaybeUninit::new(row_id_start + offset as u64));
+                }
+            } else {
+                let valid = vectors
+                    .nulls()
+                    .ok_or_else(|| Error::internal("null_count > 0 but no null buffer"))?;
+                let mut written = 0usize;
+                for orig_idx in valid.valid_indices() {
+                    if written >= num_rows || orig_idx >= vectors.len() {
+                        return Err(Error::internal(format!(
+                            "null buffer validity mismatch: valid index {orig_idx} at position \
+                             {written} (expected {num_rows} valid rows out of {})",
+                            vectors.len()
+                        )));
+                    }
+                    self.row_to_batch
+                        .add(start + written)
+                        .write(MaybeUninit::new(RowLookup {
+                            batch_idx: batch_idx as u32,
+                            offset: orig_idx as u32,
+                        }));
+                    // The node maps back to the survivor's *original* row position,
+                    // so a compacted node still resolves to the right row.
+                    self.row_ids
+                        .add(start + written)
+                        .write(MaybeUninit::new(row_id_start + orig_idx as u64));
+                    written += 1;
+                }
+                if written != num_rows {
+                    return Err(Error::internal(format!(
+                        "null buffer validity mismatch: wrote {written} valid rows, expected {num_rows}"
+                    )));
+                }
+            }
+            // Written after the loop, which can panic on a row id overflow, so a
+            // panicked append never leaves an `Arc` in a slot that is not dropped.
             self.batches
                 .add(batch_idx)
                 .write(MaybeUninit::new(StoredArrowBatch {
-                    _array: stored_array.clone(),
-                    values_ptr: values_f32.values().as_ptr(),
+                    _array: vectors,
+                    values_ptr,
                 }));
-            for offset in 0..num_rows {
-                self.row_to_batch
-                    .add(start + offset)
-                    .write(MaybeUninit::new(RowLookup {
-                        batch_idx: batch_idx as u32,
-                        offset: offset as u32,
-                    }));
-                // The node maps back to the survivor's *original* row position,
-                // so a compacted node still resolves to the right row.
-                let original = match &original_offsets {
-                    Some(offsets) => offsets[offset] as u64,
-                    None => offset as u64,
-                };
-                self.row_ids
-                    .add(start + offset)
-                    .write(MaybeUninit::new(row_id_start + original));
-            }
         }
 
         self.committed_batches
@@ -365,10 +439,18 @@ impl ArrowFixedSizeListVectorStore {
         let visible_len = self.committed_len();
         after_visible_len();
         let committed_batches = self.committed_batches.load(Ordering::Acquire);
-        let contiguous_values_addr = if committed_batches == 1 {
+        let contiguous_values_addr = if visible_len > 0 && committed_batches == 1 {
             // SAFETY: batch slot 0 is initialized before committed_batches is
             // published. The store Arc retained by the snapshot keeps it alive.
-            unsafe { (*self.batches.cast::<StoredArrowBatch>()).values_ptr as usize }
+            // A single batch is contiguous in node-id order only when it had no
+            // null rows skipped; mixed-null batches retain original offsets and
+            // must resolve through `row_to_batch`.
+            let batch0 = unsafe { &*self.batches.cast::<StoredArrowBatch>() };
+            if batch0._array.null_count() == 0 {
+                batch0.values_ptr as usize
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -441,6 +523,34 @@ impl ArrowFixedSizeListVectorStore {
             std::slice::from_raw_parts(ptr, self.dim)
         }
     }
+
+    #[cfg(test)]
+    fn stored_arrays(&self) -> Vec<Arc<FixedSizeListArray>> {
+        let count = self.committed_batches.load(Ordering::Acquire);
+        (0..count)
+            .map(|idx| {
+                // SAFETY: `count` was loaded with Acquire and every slot below
+                // `committed_batches` is initialized before publication.
+                unsafe {
+                    (*self.batches.add(idx).cast::<StoredArrowBatch>())
+                        ._array
+                        .clone()
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn stored_values_ptrs(&self) -> Vec<*const f32> {
+        let count = self.committed_batches.load(Ordering::Acquire);
+        (0..count)
+            .map(|idx| {
+                // SAFETY: `count` was loaded with Acquire and every slot below
+                // `committed_batches` is initialized before publication.
+                unsafe { (*self.batches.add(idx).cast::<StoredArrowBatch>()).values_ptr }
+            })
+            .collect()
+    }
 }
 
 /// Snapshot of an [`ArrowFixedSizeListVectorStore`].
@@ -490,8 +600,13 @@ impl VectorSource for VectorStoreSnapshot {
             self.visible_len
         );
         if self.contiguous_values_addr != 0 {
-            // SAFETY: this snapshot holds the store Arc, which retains the
-            // Arrow batch backing this pointer. The id was checked above.
+            // SAFETY: the HNSW graph passes only ids below this snapshot's
+            // length: search caps neighbor ids at it, and inserts check that it
+            // covers the range they build (debug builds also check above). The
+            // address is set only while batch 0 was the only published batch
+            // and contained no skipped null rows, so node id == row offset and
+            // the whole visible prefix lies contiguously in that batch's
+            // values, which the store `Arc` held by this snapshot keeps alive.
             unsafe {
                 let ptr =
                     (self.contiguous_values_addr as *const f32).add(id as usize * self.store.dim);
@@ -659,5 +774,560 @@ mod tests {
             "all-null batch yields an empty node range"
         );
         assert_eq!(store.committed_len(), 0);
+    }
+
+    #[test]
+    fn test_concurrent_appends_are_serialized() {
+        const WRITERS: usize = 8;
+        const APPENDS_PER_WRITER: usize = 50;
+        const ROWS: usize = WRITERS * APPENDS_PER_WRITER;
+        let store = Arc::new(
+            ArrowFixedSizeListVectorStore::try_new(ROWS, ROWS, 2, DistanceType::L2).unwrap(),
+        );
+        let start = Arc::new(Barrier::new(WRITERS));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let store = store.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    (0..APPENDS_PER_WRITER)
+                        .map(|append| {
+                            let row_id = (writer * APPENDS_PER_WRITER + append) as u64;
+                            let vector = vec![row_id as f32, -(row_id as f32)];
+                            (row_id, store.append_batch(fsl(vector, 2), row_id).unwrap())
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let appended: Vec<_> = writers
+            .into_iter()
+            .flat_map(|writer| writer.join().unwrap())
+            .collect();
+
+        // Each append got its own one-row range, and the store holds what that
+        // append wrote there.
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.len(), ROWS);
+        for (row_id, ids) in appended {
+            assert_eq!(ids.len(), 1);
+            assert_eq!(snapshot.row_id(ids.start), row_id);
+            assert_eq!(
+                snapshot.vector(ids.start),
+                &[row_id as f32, -(row_id as f32)]
+            );
+        }
+    }
+
+    // The row id overflow below panics only where overflow checks are on.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_append_after_a_panicked_append() {
+        let store =
+            Arc::new(ArrowFixedSizeListVectorStore::try_new(8, 2, 2, DistanceType::L2).unwrap());
+        // The second row's id overflows after the first row's slots are written.
+        let abandoned = fsl(vec![1.0, 2.0, 3.0, 4.0], 2);
+        let append = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.append_batch(abandoned.clone(), u64::MAX)
+        }));
+        assert!(append.is_err());
+        assert_eq!(store.committed_len(), 0);
+
+        // The poisoned lock does not block the next append, which reuses the slots.
+        assert_eq!(store.append_batch(fsl(vec![5.0, 6.0], 2), 7).unwrap(), 0..1);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.row_id(0), 7);
+        assert_eq!(snapshot.vector(0), &[5.0, 6.0]);
+
+        drop(snapshot);
+        drop(store);
+        assert_eq!(
+            Arc::strong_count(&abandoned),
+            1,
+            "the panicked append left a reference to its batch behind"
+        );
+    }
+
+    fn distinct_buffer_bytes<'a>(
+        arrays: impl IntoIterator<Item = &'a FixedSizeListArray>,
+    ) -> usize {
+        use std::collections::HashSet;
+
+        fn walk(data: &arrow::array::ArrayData, seen: &mut HashSet<usize>, total: &mut usize) {
+            for buffer in data.buffers() {
+                if seen.insert(buffer.data_ptr().as_ptr() as usize) {
+                    *total += buffer.capacity().max(buffer.len());
+                }
+            }
+            if let Some(nulls) = data.nulls()
+                && seen.insert(nulls.buffer().data_ptr().as_ptr() as usize)
+            {
+                *total += nulls.buffer().capacity().max(nulls.buffer().len());
+            }
+            for child in data.child_data() {
+                walk(child, seen, total);
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut total = 0;
+        for arr in arrays {
+            walk(&arr.to_data(), &mut seen, &mut total);
+        }
+        total
+    }
+
+    fn values_ptr_of(arr: &FixedSizeListArray) -> *const f32 {
+        arr.values().as_primitive::<Float32Type>().values().as_ptr()
+    }
+
+    #[test]
+    fn test_append_mixed_null_is_zero_copy_and_disables_contiguous_fast_path() {
+        struct MixedNullCase<'a> {
+            label: &'a str,
+            rows: &'a [Option<Vec<f32>>],
+            expected_row_ids: &'a [u64],
+            expected_vecs: &'a [&'a [f32]],
+        }
+        let cases = [
+            MixedNullCase {
+                label: "leading null",
+                rows: &[None, Some(vec![1.0, 2.0]), Some(vec![3.0, 4.0])],
+                expected_row_ids: &[11, 12],
+                expected_vecs: &[&[1.0, 2.0], &[3.0, 4.0]],
+            },
+            MixedNullCase {
+                label: "interior null",
+                rows: &[Some(vec![1.0, 2.0]), None, Some(vec![3.0, 4.0])],
+                expected_row_ids: &[10, 12],
+                expected_vecs: &[&[1.0, 2.0], &[3.0, 4.0]],
+            },
+            MixedNullCase {
+                label: "trailing null",
+                rows: &[Some(vec![1.0, 2.0]), Some(vec![3.0, 4.0]), None],
+                expected_row_ids: &[10, 11],
+                expected_vecs: &[&[1.0, 2.0], &[3.0, 4.0]],
+            },
+        ];
+
+        for MixedNullCase {
+            label,
+            rows,
+            expected_row_ids,
+            expected_vecs,
+        } in cases
+        {
+            let store = Arc::new(
+                ArrowFixedSizeListVectorStore::try_new(8, 2, 2, DistanceType::L2).unwrap(),
+            );
+            let batch = fsl_opt(rows, 2);
+            let input_ptr = values_ptr_of(&batch);
+
+            assert_eq!(
+                store.append_batch(batch.clone(), 10).unwrap(),
+                0..expected_vecs.len() as u32,
+                "{label}"
+            );
+            assert_eq!(
+                Arc::strong_count(&batch),
+                2,
+                "{label}: store must retain input Arc without copying"
+            );
+            assert_eq!(
+                store.stored_values_ptrs(),
+                vec![input_ptr],
+                "{label}: stored values_ptr must alias input buffer"
+            );
+            assert!(
+                Arc::ptr_eq(&store.stored_arrays()[0], &batch),
+                "{label}: stored array must be the input Arc"
+            );
+
+            let snapshot = store.snapshot();
+            assert_eq!(
+                snapshot.contiguous_values_addr, 0,
+                "{label}: single mixed-null batch must disable contiguous fast path"
+            );
+            for (id, (&expected_row_id, &expected_vec)) in expected_row_ids
+                .iter()
+                .zip(expected_vecs.iter())
+                .enumerate()
+            {
+                assert_eq!(snapshot.row_id(id as u32), expected_row_id, "{label}");
+                assert_eq!(snapshot.vector(id as u32), expected_vec, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_single_batch_contiguous_fast_path_preserved_for_all_valid() {
+        // 1. Plain all-valid single batch.
+        let store =
+            Arc::new(ArrowFixedSizeListVectorStore::try_new(8, 4, 2, DistanceType::L2).unwrap());
+        let batch = fsl(vec![1.0, 2.0, 3.0, 4.0], 2);
+        let ptr = values_ptr_of(&batch);
+        assert_eq!(store.append_batch(batch, 0).unwrap(), 0..2);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.contiguous_values_addr, ptr as usize);
+        assert_eq!(snapshot.vector(0), &[1.0, 2.0]);
+        assert_eq!(snapshot.vector(1), &[3.0, 4.0]);
+
+        // 2. All-null batch followed by all-valid batch still uses slot 0 and
+        // enables the contiguous fast path.
+        let store =
+            Arc::new(ArrowFixedSizeListVectorStore::try_new(8, 4, 2, DistanceType::L2).unwrap());
+        assert!(
+            store
+                .append_batch(fsl_opt(&[None, None], 2), 0)
+                .unwrap()
+                .is_empty()
+        );
+        let valid = fsl(vec![7.0, 8.0, 9.0, 10.0], 2);
+        let valid_ptr = values_ptr_of(&valid);
+        assert_eq!(store.append_batch(valid, 20).unwrap(), 0..2);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.contiguous_values_addr, valid_ptr as usize);
+        assert_eq!(snapshot.row_id(0), 20);
+        assert_eq!(snapshot.row_id(1), 21);
+        assert_eq!(snapshot.vector(1), &[9.0, 10.0]);
+
+        // 3. All-valid slice of a nullable parent (nulls exist only outside the
+        // slice, so `nulls()` is `Some` while `null_count() == 0`).
+        let parent = fsl_opt(
+            &[None, Some(vec![10.0, 11.0]), Some(vec![12.0, 13.0]), None],
+            2,
+        );
+        let sliced = Arc::new(parent.slice(1, 2));
+        assert!(sliced.nulls().is_some());
+        assert_eq!(sliced.null_count(), 0);
+        let sliced_ptr = values_ptr_of(&sliced);
+        let store =
+            Arc::new(ArrowFixedSizeListVectorStore::try_new(8, 4, 2, DistanceType::L2).unwrap());
+        assert_eq!(store.append_batch(sliced, 50).unwrap(), 0..2);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.contiguous_values_addr, sliced_ptr as usize);
+        assert_eq!(snapshot.row_id(0), 50);
+        assert_eq!(snapshot.row_id(1), 51);
+        assert_eq!(snapshot.vector(0), &[10.0, 11.0]);
+        assert_eq!(snapshot.vector(1), &[12.0, 13.0]);
+    }
+
+    #[test]
+    fn test_append_sliced_mixed_null_and_all_null_batches() {
+        // 10-row parent with nulls at non-byte-aligned bit positions.
+        let parent = fsl_opt(
+            &[
+                Some(vec![0.0, 0.1]), // 0
+                None,                 // 1
+                Some(vec![2.0, 2.1]), // 2
+                None,                 // 3
+                None,                 // 4
+                Some(vec![5.0, 5.1]), // 5
+                Some(vec![6.0, 6.1]), // 6
+                None,                 // 7
+                Some(vec![8.0, 8.1]), // 8
+                Some(vec![9.0, 9.1]), // 9
+            ],
+            2,
+        );
+        let store =
+            Arc::new(ArrowFixedSizeListVectorStore::try_new(16, 8, 2, DistanceType::L2).unwrap());
+
+        // Slice [1..6): [None, 2, None, None, 5] -> bit offset 1, survivors at local offsets 1 and 4.
+        let slice_a = Arc::new(parent.slice(1, 5));
+        let ptr_a = values_ptr_of(&slice_a);
+        assert_eq!(store.append_batch(slice_a.clone(), 100).unwrap(), 0..2);
+        assert_eq!(store.stored_values_ptrs(), vec![ptr_a]);
+        assert_eq!(store.snapshot().contiguous_values_addr, 0);
+
+        // Slice [3..5): all-null slice -> publishes nothing and retains no batch.
+        let slice_null = Arc::new(parent.slice(3, 2));
+        assert!(
+            store
+                .append_batch(slice_null.clone(), 200)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(Arc::strong_count(&slice_null), 1);
+        assert_eq!(store.stored_arrays().len(), 1);
+
+        // Slice [5..10): [5, 6, None, 8, 9] -> bit offset 5, survivors at local offsets 0, 1, 3, 4.
+        let slice_b = Arc::new(parent.slice(5, 5));
+        let ptr_b = values_ptr_of(&slice_b);
+        assert_eq!(store.append_batch(slice_b.clone(), 300).unwrap(), 2..6);
+        assert_eq!(store.stored_values_ptrs(), vec![ptr_a, ptr_b]);
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.len(), 6);
+        let expected_ids = [101u64, 104, 300, 301, 303, 304];
+        let expected_vecs: [&[f32]; 6] = [
+            &[2.0, 2.1],
+            &[5.0, 5.1],
+            &[5.0, 5.1],
+            &[6.0, 6.1],
+            &[8.0, 8.1],
+            &[9.0, 9.1],
+        ];
+        for i in 0..6 {
+            assert_eq!(snapshot.row_id(i as u32), expected_ids[i]);
+            assert_eq!(snapshot.vector(i as u32), expected_vecs[i]);
+        }
+
+        // Flush/save parity: `to_record_batch` matches both forward and reversed row IDs.
+        let rb = store.to_record_batch(None).unwrap();
+        let rb_ids = rb
+            .column(0)
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        assert_eq!(rb_ids.values().as_ref(), &expected_ids);
+        let rb_vecs = rb.column(1).as_fixed_size_list();
+        assert_eq!(rb_vecs.null_count(), 0);
+        for (i, expected) in expected_vecs.iter().enumerate() {
+            let v = rb_vecs.value(i);
+            assert_eq!(v.as_primitive::<Float32Type>().values().as_ref(), *expected);
+        }
+
+        let rb_rev = snapshot.to_record_batch(Some(400)).unwrap();
+        let rev_ids = rb_rev
+            .column(0)
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        assert_eq!(rev_ids.values().as_ref(), &[298u64, 295, 99, 98, 96, 95]);
+    }
+
+    #[test]
+    fn test_mixed_null_retained_bytes_batch_store_and_standalone_post_drop() {
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+
+        const ROWS: usize = 2048;
+        const DIM: usize = 128;
+        const EXPECTED_VALUES_BYTES: usize = ROWS * DIM * std::mem::size_of::<f32>();
+
+        let make_batch =
+            |null_pattern: &dyn Fn(usize) -> bool| -> (RecordBatch, Arc<FixedSizeListArray>) {
+                let values: Vec<f32> = (0..ROWS * DIM).map(|i| (i % 97) as f32).collect();
+                let validity: Vec<bool> = (0..ROWS).map(null_pattern).collect();
+                let has_null = validity.iter().any(|&v| !v);
+                let nulls = has_null.then(|| {
+                    arrow_buffer::NullBuffer::new(arrow_buffer::BooleanBuffer::from(validity))
+                });
+                let fsl = Arc::new(
+                    FixedSizeListArray::try_new(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        DIM as i32,
+                        Arc::new(Float32Array::from(values)) as ArrayRef,
+                        nulls,
+                    )
+                    .unwrap(),
+                );
+                let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+                    "vector",
+                    fsl.data_type().clone(),
+                    true,
+                )]));
+                let rb = RecordBatch::try_new(schema, vec![fsl.clone() as ArrayRef]).unwrap();
+                (rb, fsl)
+            };
+
+        // Scenario 1: MemTable / BatchStore-backed ownership.
+        // BatchStore owns and charges the original buffers; ArrowFixedSizeListVectorStore
+        // must add 0 duplicate vector bytes across all-valid, dense mixed-null,
+        // sparse mixed-null, and all-null batches.
+        for (label, pattern, expected_valid) in [
+            ("all-valid", (&|_| true) as &dyn Fn(usize) -> bool, ROWS),
+            ("dense-mixed-null (1 null)", &|i| i != 7, ROWS - 1),
+            ("sparse-mixed-null (1 valid)", &|i| i == 1024, 1),
+            ("all-null", &|_| false, 0),
+        ] {
+            let (rb, fsl) = make_batch(pattern);
+            let input_bytes = distinct_buffer_bytes([fsl.as_ref()]);
+            assert!(input_bytes >= EXPECTED_VALUES_BYTES);
+
+            let batch_store = BatchStore::with_capacity(4);
+            batch_store.append(rb).unwrap();
+            let vec_store = Arc::new(
+                ArrowFixedSizeListVectorStore::try_new(ROWS, 4, DIM, DistanceType::L2).unwrap(),
+            );
+            let stored_fsl = Arc::new(
+                batch_store
+                    .get_batch(0)
+                    .unwrap()
+                    .column(0)
+                    .as_fixed_size_list()
+                    .clone(),
+            );
+            // Drop caller's original local handle; BatchStore still owns the batch.
+            drop(fsl);
+
+            let range = vec_store.append_batch(stored_fsl, 0).unwrap();
+            assert_eq!(range.len(), expected_valid, "{label}");
+            assert_eq!(
+                vec_store.resident_bytes(),
+                ArrowFixedSizeListVectorStore::reserved_bytes(ROWS, 4),
+                "{label}: resident_bytes stays slab-only"
+            );
+
+            let batch_store_fsl = batch_store
+                .get_batch(0)
+                .unwrap()
+                .column(0)
+                .as_fixed_size_list();
+            let stored_arrays = vec_store.stored_arrays();
+            let mut all_arrays: Vec<&FixedSizeListArray> = vec![batch_store_fsl];
+            all_arrays.extend(stored_arrays.iter().map(|a| a.as_ref()));
+            let combined_distinct = distinct_buffer_bytes(all_arrays);
+            assert_eq!(
+                combined_distinct, input_bytes,
+                "{label}: combined BatchStore + VectorStore distinct buffer bytes must add 0 duplicate payload"
+            );
+            assert_eq!(
+                batch_store.retained_bytes(),
+                input_bytes,
+                "{label}: BatchStore::retained_bytes already charges the full buffer"
+            );
+        }
+
+        // Scenario 2: Standalone (no BatchStore) post-drop retention.
+        // - All-null retains 0 bytes after caller drops input.
+        // - Dense and sparse mixed-null retain the single original backing buffer
+        //   by reference (0 duplicate copy bytes; sparse pins original buffer just
+        //   like a 1-row slice of an all-valid batch).
+        for (label, pattern, expected_batches, expected_retained) in [
+            (
+                "standalone all-null",
+                (&|_| false) as &dyn Fn(usize) -> bool,
+                0usize,
+                0usize,
+            ),
+            (
+                "standalone dense-mixed-null",
+                &|i| i != 7,
+                1,
+                EXPECTED_VALUES_BYTES,
+            ),
+            (
+                "standalone sparse-mixed-null",
+                &|i| i == 1024,
+                1,
+                EXPECTED_VALUES_BYTES,
+            ),
+        ] {
+            let (_rb, fsl) = make_batch(pattern);
+            let orig_ptr = values_ptr_of(&fsl);
+            let orig_total = distinct_buffer_bytes([fsl.as_ref()]);
+            let vec_store = Arc::new(
+                ArrowFixedSizeListVectorStore::try_new(ROWS, 4, DIM, DistanceType::L2).unwrap(),
+            );
+            vec_store.append_batch(fsl, 0).unwrap();
+            // Drop `_rb` so only `vec_store` holds any reference.
+            drop(_rb);
+
+            let stored = vec_store.stored_arrays();
+            assert_eq!(stored.len(), expected_batches, "{label}");
+            let post_drop_bytes = distinct_buffer_bytes(stored.iter().map(|a| a.as_ref()));
+            if expected_batches == 0 {
+                assert_eq!(post_drop_bytes, expected_retained, "{label}");
+            } else {
+                assert_eq!(post_drop_bytes, orig_total, "{label}");
+                assert!(post_drop_bytes >= expected_retained, "{label}");
+                assert_eq!(vec_store.stored_values_ptrs(), vec![orig_ptr], "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_snapshot_stays_with_visible_prefix_during_mixed_null_commit() {
+        // Case 1: batch 0 is mixed-null, batch 1 commits concurrently.
+        let store =
+            Arc::new(ArrowFixedSizeListVectorStore::try_new(8, 2, 2, DistanceType::L2).unwrap());
+        store
+            .append_batch(
+                fsl_opt(&[None, Some(vec![1.0, 2.0]), None, Some(vec![3.0, 4.0])], 2),
+                10,
+            )
+            .unwrap();
+
+        let visible_len_loaded = Arc::new(Barrier::new(2));
+        let continue_snapshot = Arc::new(Barrier::new(2));
+        let snapshot_store = store.clone();
+        let snapshot_visible_len_loaded = visible_len_loaded.clone();
+        let snapshot_continue = continue_snapshot.clone();
+        let snapshot_thread = std::thread::spawn(move || {
+            snapshot_store.snapshot_after_visible_len(|| {
+                snapshot_visible_len_loaded.wait();
+                snapshot_continue.wait();
+            })
+        });
+
+        visible_len_loaded.wait();
+        store
+            .append_batch(fsl_opt(&[Some(vec![5.0, 6.0]), None], 2), 20)
+            .unwrap();
+        continue_snapshot.wait();
+
+        let snapshot = snapshot_thread.join().unwrap();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot.contiguous_values_addr, 0);
+        assert_eq!(snapshot.row_id(0), 11);
+        assert_eq!(snapshot.row_id(1), 13);
+        assert_eq!(snapshot.vector(0), &[1.0, 2.0]);
+        assert_eq!(snapshot.vector(1), &[3.0, 4.0]);
+
+        // Case 2: empty store when snapshot loads visible_len == 0 while mixed-null
+        // batch 0 commits concurrently; snapshot stays empty with fast path off.
+        let store =
+            Arc::new(ArrowFixedSizeListVectorStore::try_new(8, 2, 2, DistanceType::L2).unwrap());
+        let visible_len_loaded = Arc::new(Barrier::new(2));
+        let continue_snapshot = Arc::new(Barrier::new(2));
+        let snapshot_store = store.clone();
+        let snapshot_visible_len_loaded = visible_len_loaded.clone();
+        let snapshot_continue = continue_snapshot.clone();
+        let snapshot_thread = std::thread::spawn(move || {
+            snapshot_store.snapshot_after_visible_len(|| {
+                snapshot_visible_len_loaded.wait();
+                snapshot_continue.wait();
+            })
+        });
+
+        visible_len_loaded.wait();
+        store.append_batch(fsl(vec![1.0, 2.0], 2), 0).unwrap();
+        continue_snapshot.wait();
+
+        let snapshot = snapshot_thread.join().unwrap();
+        assert_eq!(snapshot.len(), 0);
+        assert_eq!(snapshot.contiguous_values_addr, 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_append_mixed_null_after_a_panicked_append() {
+        let store =
+            Arc::new(ArrowFixedSizeListVectorStore::try_new(8, 2, 2, DistanceType::L2).unwrap());
+        // First valid row is at offset 1 -> `u64::MAX + 1` panics on overflow.
+        let abandoned = fsl_opt(&[None, Some(vec![1.0, 2.0]), Some(vec![3.0, 4.0])], 2);
+        let append = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.append_batch(abandoned.clone(), u64::MAX)
+        }));
+        assert!(append.is_err());
+        assert_eq!(store.committed_len(), 0);
+        assert!(store.stored_arrays().is_empty());
+
+        // Subsequent append reuses slot 0 cleanly.
+        assert_eq!(
+            store
+                .append_batch(fsl_opt(&[None, Some(vec![5.0, 6.0])], 2), 7)
+                .unwrap(),
+            0..1
+        );
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.row_id(0), 8);
+        assert_eq!(snapshot.vector(0), &[5.0, 6.0]);
+
+        drop(snapshot);
+        drop(store);
+        assert_eq!(
+            Arc::strong_count(&abandoned),
+            1,
+            "the panicked mixed-null append left a reference to its batch behind"
+        );
     }
 }

@@ -8,16 +8,15 @@
 use lance_core::{Error, Result};
 use lance_index::mem_wal::MEM_WAL_INDEX_NAME;
 use lance_index::registry::display_type_from_url;
-use lance_table::feature_flags::{
-    FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, frag_reuse_with_stable_row_ids_enabled,
-};
 use lance_table::format::{IndexMetadata, Manifest, pb as table_pb};
 use lance_table::system_index::frag_reuse::is_frag_reuse_index_entry;
 use prost::Name;
 use prost_types::Any;
 
 use super::scalar::IndexDetails;
-use super::{index_is_usable, unsupported_index_version};
+use super::segment::{index_details_have_reader, index_is_usable, unsupported_index_version};
+
+pub mod history;
 
 fn details_type_name(details: &Any) -> &str {
     details
@@ -34,10 +33,11 @@ fn is_mem_wal_index_entry(index: &IndexMetadata) -> bool {
         })
 }
 
-/// An empty fragment reuse index counts.
-pub fn has_frag_reuse_with_stable_row_ids(manifest: &Manifest, indices: &[IndexMetadata]) -> bool {
-    manifest.uses_stable_row_ids() && indices.iter().any(is_frag_reuse_index_entry)
-}
+#[cfg(test)]
+use lance_table::feature_flags::FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
+#[cfg(test)]
+pub use lance_table_runtime::frag_reuse::apply_frag_reuse_with_stable_row_ids_flag;
+pub use lance_table_runtime::frag_reuse::has_frag_reuse_with_stable_row_ids;
 
 /// `supports_batch_row_id_remapping` is only a proxy for applying the legacy
 /// fragment reuse index on load, so every admitted type needs a query test on
@@ -48,16 +48,13 @@ fn address_index_incompatibility(index: &IndexMetadata) -> Option<String> {
     };
     let type_name = details_type_name(details);
     let display_type = display_type_from_url(&details.type_url);
-    let details = IndexDetails(details.clone());
-    if !details.has_reader() {
+    if !index_details_have_reader(&details.type_url) {
         return Some(format!(
             "an index of type `{type_name}`, which is not known to this build of Lance"
         ));
     }
     if type_name.eq_ignore_ascii_case(&lance_index::pb::JsonIndexDetails::full_name()) {
-        return Some(
-            "a JSON index, which does not record the identifiers its target index stores".into(),
-        );
+        return Some("a JSON index, which does not apply the fragment reuse index".into());
     }
     if let Some(max_supported_version) = unsupported_index_version(index) {
         return Some(format!(
@@ -71,7 +68,7 @@ fn address_index_incompatibility(index: &IndexMetadata) -> Option<String> {
             "a {display_type} index, which stores stable row IDs"
         ));
     }
-    let applies_frag_reuse = details
+    let applies_frag_reuse = IndexDetails(details.clone())
         .get_plugin()
         .is_ok_and(|plugin| plugin.supports_batch_row_id_remapping());
     if !applies_frag_reuse {
@@ -96,79 +93,74 @@ fn incompatible_indices(indices: &[IndexMetadata]) -> Vec<(&IndexMetadata, Strin
         .collect()
 }
 
-pub fn apply_frag_reuse_with_stable_row_ids_flag(
-    manifest: &mut Manifest,
-    indices: &[IndexMetadata],
-) {
-    if has_frag_reuse_with_stable_row_ids(manifest, indices) {
-        manifest.reader_feature_flags |= FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-        manifest.writer_feature_flags |= FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-    } else {
-        manifest.reader_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-        manifest.writer_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-    }
-}
-
-pub fn validate_frag_reuse_with_stable_row_ids(
-    manifest: &Manifest,
-    indices: &[IndexMetadata],
-) -> Result<()> {
-    validate_frag_reuse_with_stable_row_ids_when(
-        manifest,
-        indices,
-        frag_reuse_with_stable_row_ids_enabled(),
-    )
+fn list_incompatible(incompatible: &[(&IndexMetadata, String)]) -> String {
+    incompatible
+        .iter()
+        .map(|(index, reason)| format!("`{}` ({}): {reason}", index.name, index.uuid))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Split out so the release-build refusal is testable from a debug build.
+#[cfg(test)]
 fn validate_frag_reuse_with_stable_row_ids_when(
     manifest: &Manifest,
     indices: &[IndexMetadata],
     is_supported: bool,
 ) -> Result<()> {
-    if !has_frag_reuse_with_stable_row_ids(manifest, indices) {
+    if !lance_table_runtime::frag_reuse::validate_stable_row_id_fri_shape(
+        manifest,
+        indices,
+        is_supported,
+    )? {
         return Ok(());
     }
+    validate_stable_row_id_user_indices(manifest, indices)
+}
+
+pub fn validate_stable_row_id_user_indices(
+    manifest: &Manifest,
+    indices: &[IndexMetadata],
+) -> Result<()> {
     let version = manifest.version;
-    if !is_supported {
-        return Err(Error::not_supported(format!(
-            "Cannot commit version {version}: the dataset uses stable row IDs and carries a \
-             fragment reuse index, which this build of Lance does not support"
-        )));
-    }
-    let frag_reuse_entries: Vec<_> = indices
-        .iter()
-        .filter(|index| is_frag_reuse_index_entry(index))
-        .collect();
-    if frag_reuse_entries.len() != 1 {
-        return Err(Error::invalid_input(format!(
-            "Cannot commit version {version}: the dataset carries {} fragment reuse index \
-             entries, but exactly one is allowed",
-            frag_reuse_entries.len()
-        )));
-    }
-    let frag_reuse_version = frag_reuse_entries[0].index_version;
-    if frag_reuse_version != 0 {
-        return Err(Error::invalid_input(format!(
-            "Cannot commit version {version}: the dataset uses stable row IDs and carries a \
-             fragment reuse index with index_version {frag_reuse_version}, but datasets with \
-             stable row IDs support only index_version 0"
-        )));
-    }
     let incompatible = incompatible_indices(indices);
     if incompatible.is_empty() {
         return Ok(());
     }
-    let listed = incompatible
-        .iter()
-        .map(|(index, reason)| format!("`{}` ({}): {reason}", index.name, index.uuid))
-        .collect::<Vec<_>>()
-        .join("; ");
+    let listed = list_incompatible(&incompatible);
     Err(Error::invalid_input(format!(
         "Cannot commit version {version}: the dataset uses stable row IDs and carries a \
          fragment reuse index, which is applied to every index as row-address moves, so each \
          index must be one this build of Lance can confirm stores row addresses and applies \
          the fragment reuse index. These indices cannot be confirmed: {listed}"
+    )))
+}
+
+#[cfg(test)]
+fn ensure_frag_reuse_recording_allowed_when(
+    manifest: &Manifest,
+    indices: &[IndexMetadata],
+    is_supported: bool,
+) -> Result<()> {
+    lance_table_runtime::frag_reuse::validate_stable_row_id_recording_format(
+        manifest,
+        indices,
+        is_supported,
+    )?;
+    validate_compaction_index_recording(indices)
+}
+
+pub fn validate_compaction_index_recording(indices: &[IndexMetadata]) -> Result<()> {
+    let incompatible = incompatible_indices(indices);
+    if incompatible.is_empty() {
+        return Ok(());
+    }
+    let listed = list_incompatible(&incompatible);
+    Err(Error::invalid_input(format!(
+        "Cannot compact with defer_index_remap: the dataset uses stable row IDs, and the \
+         fragment reuse index that records the row-address moves is applied to every index, \
+         so each index must be one this build of Lance can confirm stores row addresses and \
+         applies the fragment reuse index. These indices cannot be confirmed: {listed}"
     )))
 }
 
@@ -263,10 +255,11 @@ mod tests {
     use lance_datagen::{Dimension, array, gen_batch};
     use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use lance_index::metrics::NoOpMetricsCollector;
-    use lance_index::scalar::{BuiltinIndexType, InvertedIndexParams, ScalarIndexParams};
+    use lance_index::scalar::btree::BTREE_INDEX_VERSION;
+    use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use lance_index::{IndexType, pb, pbold};
     use lance_linalg::distance::MetricType;
-    use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+    use lance_table::feature_flags::{FLAG_FRAGMENT_REUSE_INDEX, FLAG_STABLE_ROW_IDS};
     use lance_table::format::DataStorageFormat;
     use lance_table::io::commit::write_manifest_file_to_path;
     use lance_table::system_index::frag_reuse::{
@@ -283,7 +276,10 @@ mod tests {
     use crate::dataset::{CommitBuilder, WriteParams};
     use crate::index::frag_reuse::build_frag_reuse_index_metadata;
     use crate::index::vector::VectorIndexParams;
-    use crate::index::{DatasetIndexExt, DatasetIndexInternalExt, load_all_indices};
+    use crate::index::{
+        DatasetIndexExt,
+        loading::{DatasetIndexInternalExt, load_all_indices},
+    };
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     fn index_with(name: &str, details: Option<Any>, index_version: i32) -> IndexMetadata {
@@ -299,11 +295,26 @@ mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            clustering_id: None,
+            metadata: Default::default(),
         }
     }
 
     fn details<M: prost::Name>(message: &M) -> Option<Any> {
         Some(Any::from_msg(message).unwrap())
+    }
+
+    /// What a list-element index records today: a B-tree target at its
+    /// current version, with Arrow row key encoding.
+    fn list_element_details() -> Option<Any> {
+        details(&pb::ListElementIndexDetails {
+            key_field_ids: vec![2, 3],
+            keys: vec!["label".to_string(), "confidence".to_string()],
+            key_types: vec!["string".to_string(), "float".to_string()],
+            key_encoding: pb::ListElementKeyEncoding::ArrowRowV1.into(),
+            target_details: details(&pbold::BTreeIndexDetails::default()),
+            target_index_version: BTREE_INDEX_VERSION,
+        })
     }
 
     fn foreign(type_name: &str) -> Option<Any> {
@@ -318,6 +329,7 @@ mod tests {
             path: "x".to_string(),
             target_details: target,
             target_data_type: pb::JsonTargetDataType::Unspecified as i32,
+            target_index_version: None,
         })
     }
 
@@ -336,14 +348,21 @@ mod tests {
     #[rstest]
     #[case::zone_map(details(&pbold::ZoneMapIndexDetails::default()), 0, true)]
     #[case::bloom_filter(details(&pb::BloomFilterIndexDetails::default()), 0, true)]
-    #[case::btree(details(&pbold::BTreeIndexDetails::default()), 0, false)]
+    #[case::btree(details(&pbold::BTreeIndexDetails::default()), 1, true)]
+    #[case::legacy_btree(details(&pbold::BTreeIndexDetails::default()), 0, false)]
+    #[case::list_element(list_element_details(), 0, true)]
     #[case::bitmap(details(&pbold::BitmapIndexDetails::default()), 0, false)]
     #[case::label_list(details(&pbold::LabelListIndexDetails::default()), 0, false)]
     #[case::ngram(details(&pbold::NGramIndexDetails::default()), 0, false)]
+    #[case::ngram_address_domain(details(&pbold::NGramIndexDetails::default()), 1, true)]
+    #[case::rtree(details(&pb::RTreeIndexDetails::default()), 0, false)]
+    #[case::rtree_address_domain(details(&pb::RTreeIndexDetails::default()), 1, true)]
     #[case::inverted(details(&pbold::InvertedIndexDetails::default()), 0, false)]
+    #[case::inverted_address_domain(details(&pbold::InvertedIndexDetails::default()), 4, true)]
     #[case::vector(details(&pb::VectorIndexDetails::default()), 0, false)]
     #[case::fm(details(&pb::FmIndexDetails::default()), 0, false)]
     #[case::min_hash(details(&pb::MinHashLshIndexDetails::default()), 0, false)]
+    #[case::min_hash_address_domain(details(&pb::MinHashLshIndexDetails::default()), 1, false)]
     #[case::json(details(&pb::JsonIndexDetails::default()), 0, false)]
     #[case::json_over_zone_map(
         json_over(details(&pbold::ZoneMapIndexDetails::default())),
@@ -351,6 +370,11 @@ mod tests {
         false
     )]
     #[case::json_over_btree(json_over(details(&pbold::BTreeIndexDetails::default())), 0, false)]
+    #[case::json_over_address_domain_btree(
+        json_over(details(&pbold::BTreeIndexDetails::default())),
+        1,
+        false
+    )]
     #[case::undecodable_json(undecodable_json(), 0, false)]
     #[case::legacy_without_details(None, 0, false)]
     #[case::unknown_type(foreign("example.ForeignIndexDetails"), 0, false)]
@@ -460,12 +484,20 @@ mod tests {
         )
         .unwrap();
 
+        // A tagged history is allowed beside indices storing row addresses.
+        validate_frag_reuse_with_stable_row_ids_when(
+            &manifest,
+            &[frag_reuse_entry(1), zone_map.clone()],
+            true,
+        )
+        .unwrap();
+
         for (indices, expected) in [
             (
                 vec![frag_reuse_entry(0), frag_reuse_entry(0)],
                 "exactly one is allowed",
             ),
-            (vec![frag_reuse_entry(1)], "support only index_version 0"),
+            (vec![frag_reuse_entry(2)], "index_version 2"),
             (vec![frag_reuse_entry(0), zone_map, bitmap], "`bitmap`"),
         ] {
             let error = validate_frag_reuse_with_stable_row_ids_when(&manifest, &indices, true)
@@ -477,6 +509,59 @@ mod tests {
                 assert!(!message.to_lowercase().contains(advice), "{message}");
             }
         }
+    }
+
+    #[test]
+    fn test_recording_policy() {
+        let zone_map = index_with(
+            "zone_map",
+            details(&pbold::ZoneMapIndexDetails::default()),
+            0,
+        );
+        let bitmap = index_with("bitmap", details(&pbold::BitmapIndexDetails::default()), 0);
+        let manifest = stable_row_id_manifest();
+        ensure_frag_reuse_recording_allowed_when(
+            &manifest,
+            &[frag_reuse_entry(0), zone_map.clone()],
+            true,
+        )
+        .unwrap();
+
+        // As a release build.
+        let error = ensure_frag_reuse_recording_allowed_when(&manifest, &[], false).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+
+        let mut flagged = manifest.clone();
+        flagged.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        flagged.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        for (manifest, indices) in [(&flagged, vec![]), (&manifest, vec![frag_reuse_entry(1)])] {
+            let error =
+                ensure_frag_reuse_recording_allowed_when(manifest, &indices, true).unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+            assert!(error.to_string().contains("tagged"), "{error}");
+        }
+
+        let result = ensure_frag_reuse_recording_allowed_when(&manifest, &[zone_map, bitmap], true);
+        assert!(
+            !result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("`zone_map`")
+        );
+        assert_rejected(result, "`bitmap`");
+
+        // Field dependencies are maintained by ordinary schema commits. The
+        // recording gate only needs to establish row-address compatibility.
+        let mut list_index = index_with("detections_idx", list_element_details(), 0);
+        list_index.fields.extend([2, 3]);
+        assert!(address_index_incompatibility(&list_index).is_none());
+        ensure_frag_reuse_recording_allowed_when(
+            &manifest,
+            std::slice::from_ref(&list_index),
+            true,
+        )
+        .unwrap();
     }
 
     async fn stable_row_id_dataset(uri: &str) -> Dataset {
@@ -537,14 +622,15 @@ mod tests {
         manifest.transaction_section = None;
         apply_frag_reuse_with_stable_row_ids_flag(&mut manifest, &indices);
         let location = dataset
+            .table_state
             .commit_handler
             .commit(
                 &mut manifest,
                 Some(indices),
-                &dataset.base,
-                &dataset.object_store,
+                &dataset.table_state.base,
+                &dataset.table_state.object_store,
                 write_manifest_file_to_path,
-                dataset.manifest_location.naming_scheme,
+                dataset.table_state.manifest_location.naming_scheme,
                 None,
             )
             .await
@@ -597,6 +683,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!has_flag(&dataset));
+        let without_entry = dataset.version().version;
 
         let frag_reuse = empty_frag_reuse_index(&dataset, RoaringBitmap::new()).await;
         commit_new_indices(&mut dataset, vec![frag_reuse])
@@ -623,8 +710,12 @@ mod tests {
         assert!(deep.manifest.uses_stable_row_ids());
         assert!(has_flag(&deep));
 
-        dataset.drop_index(FRAG_REUSE_INDEX_NAME).await.unwrap();
-        assert!(!has_flag(&dataset));
+        let error = dataset.drop_index(FRAG_REUSE_INDEX_NAME).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(has_flag(&dataset));
+        let mut restored = dataset.checkout_version(without_entry).await.unwrap();
+        restored.restore().await.unwrap();
+        assert!(!has_flag(&restored));
     }
 
     #[tokio::test]
@@ -665,14 +756,25 @@ mod tests {
     #[tokio::test]
     async fn test_publication_rejects_an_incompatible_index(#[case] publication: Publication) {
         let mut dataset = stable_row_id_dataset("memory://").await;
-        dataset
+        // A fresh Inverted index always trains in row-address domain, so a
+        // row-id-domain one (the incompatible case this test exercises) is
+        // simulated by relabeling a freshly built segment's `index_version`
+        // down -- the same trick `results_are_row_addrs` itself relies on to
+        // tell the two apart.
+        let segment = dataset
             .create_index_builder(
                 &["category"],
-                IndexType::Bitmap,
-                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                IndexType::Inverted,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
             )
             .name("category_idx".to_string())
             .train(false)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
+        dataset
+            .commit_existing_index_segments("category_idx", "category", vec![legacy_segment])
             .await
             .unwrap();
         let version = dataset.version().version;
@@ -716,21 +818,47 @@ mod tests {
 
     /// Typed requests ignore the params' index type; generic ones resolve it.
     #[rstest]
-    #[case::typed_zone_map(IndexType::ZoneMap, ScalarIndexParams::default(), None)]
+    #[case::typed_zone_map("i", IndexType::ZoneMap, ScalarIndexParams::default(), None)]
     #[case::generic_zone_map(
+        "i",
         IndexType::Scalar,
         ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
         None
     )]
-    #[case::generic_default_btree(IndexType::Scalar, ScalarIndexParams::default(), Some("BTree"))]
+    // BTree always stores row addresses now, so it applies the fragment
+    // reuse index like ZoneMap/Bitmap and is no longer rejected here.
+    #[case::generic_default_btree("i", IndexType::Scalar, ScalarIndexParams::default(), None)]
     #[case::typed_btree_with_zone_map_params(
+        "i",
         IndexType::BTree,
         ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
-        Some("BTree")
+        None
     )]
-    #[case::typed_bitmap(IndexType::Bitmap, ScalarIndexParams::default(), Some("Bitmap"))]
+    // Bitmap also always stores row addresses now, so it is no longer rejected
+    // here either -- see the generic_default_btree case above.
+    #[case::typed_bitmap("i", IndexType::Bitmap, ScalarIndexParams::default(), None)]
+    // NGram also stores row addresses now; it needs a text column, hence the
+    // different column here.
+    #[case::typed_ngram("category", IndexType::NGram, ScalarIndexParams::default(), None)]
+    // Inverted also always stores row addresses now, so it is no longer
+    // rejected here either -- see the generic_default_btree case above.
+    #[case::typed_inverted(
+        "category",
+        IndexType::Inverted,
+        ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
+        None
+    )]
+    // MinHash LSH stores row addresses but does not apply the fragment reuse
+    // index when it is loaded.
+    #[case::typed_minhash_lsh(
+        "category",
+        IndexType::MinHashLsh,
+        ScalarIndexParams::default(),
+        Some("MinHashLsh")
+    )]
     #[tokio::test]
     async fn test_create_scalar_index_under_frag_reuse(
+        #[case] column: &str,
         #[case] index_type: IndexType,
         #[case] params: ScalarIndexParams,
         #[case] rejected_type: Option<&str>,
@@ -742,12 +870,15 @@ mod tests {
             .unwrap();
         let version = dataset.version().version;
 
-        let result = create_index(&mut dataset, "i", index_type, &params).await;
+        let result = create_index(&mut dataset, column, index_type, &params).await;
         match rejected_type {
             None => result.unwrap(),
             Some(type_name) => {
                 let message = result.as_ref().unwrap_err().to_string();
-                assert!(message.contains("Cannot create index `i_idx`"), "{message}");
+                assert!(
+                    message.contains(&format!("Cannot create index `{column}_idx`")),
+                    "{message}"
+                );
                 assert_rejected(result, type_name);
                 dataset.checkout_latest().await.unwrap();
                 assert_eq!(dataset.version().version, version);
@@ -755,32 +886,17 @@ mod tests {
         }
     }
 
-    fn generic_full_text_params() -> ScalarIndexParams {
-        ScalarIndexParams {
-            index_type: "inverted".to_string(),
-            ..Default::default()
-        }
-    }
-
-    /// Only the refusal before training names the index kind.
+    /// Only the refusal before training names the index kind. Vector is the
+    /// only kind still refused this way: every scalar index type, Inverted
+    /// included, now trains in row-address domain (see
+    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION`), so none of them can be known to
+    /// be incompatible before training runs.
     #[rstest]
     #[case::vector(
         "vec",
         IndexType::IvfFlat,
         Box::new(VectorIndexParams::ivf_flat(1, MetricType::L2)),
         "Cannot create a vector index on column `vec`"
-    )]
-    #[case::full_text(
-        "category",
-        IndexType::Inverted,
-        Box::new(InvertedIndexParams::default()),
-        "Cannot create a full-text index on column `category`"
-    )]
-    #[case::generic_full_text(
-        "category",
-        IndexType::Scalar,
-        Box::new(generic_full_text_params()),
-        "Cannot create a full-text index on column `category`"
     )]
     #[tokio::test]
     async fn test_row_id_index_kinds_are_refused_before_training(
@@ -828,14 +944,25 @@ mod tests {
         let dir = TempStrDir::default();
         let uri = format!("{}/source", dir.as_str());
         let mut dataset = stable_row_id_dataset(&uri).await;
-        dataset
+        // A fresh Inverted index always trains in row-address domain, so a
+        // row-id-domain one (the incompatible case this test plants) is
+        // simulated by relabeling a freshly built segment's `index_version`
+        // down -- the same trick `results_are_row_addrs` itself relies on to
+        // tell the two apart.
+        let segment = dataset
             .create_index_builder(
                 &["category"],
-                IndexType::Bitmap,
-                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                IndexType::Inverted,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
             )
             .name("category_idx".to_string())
             .train(false)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
+        dataset
+            .commit_existing_index_segments("category_idx", "category", vec![legacy_segment])
             .await
             .unwrap();
         let mut indices = load_all_indices(&dataset).await.unwrap().as_ref().clone();
@@ -928,19 +1055,26 @@ mod tests {
         values
     }
 
-    /// The bitmap's stable row ids collide with compacted fragment 0's old
+    /// The Inverted index's stable row ids collide with compacted fragment 0's old
     /// addresses, so applying the fragment reuse index to it would lose rows.
     #[tokio::test]
     async fn test_incompatible_indices_are_hidden_from_readers() {
         let mut dataset = stable_row_id_dataset("memory://").await;
-        create_index(
-            &mut dataset,
-            "category",
-            IndexType::Bitmap,
-            &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
-        )
-        .await
-        .unwrap();
+        let segment = dataset
+            .create_index_builder(
+                &["category"],
+                IndexType::Inverted,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
+            )
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
+        let name = legacy_segment.name.clone();
+        dataset
+            .commit_existing_index_segments(&name, "category", vec![legacy_segment])
+            .await
+            .unwrap();
         create_index(
             &mut dataset,
             "vec",
@@ -1128,15 +1262,18 @@ mod tests {
             addresses
         );
 
+        // Vector is the only kind still refused this way: every scalar index
+        // type, Inverted included, now trains in row-address domain (see
+        // `INVERTED_ROW_ADDR_DOMAIN_VERSION`).
         assert_rejected(
             create_index(
                 &mut dataset,
-                "category",
-                IndexType::Bitmap,
-                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                "vec",
+                IndexType::IvfFlat,
+                &VectorIndexParams::ivf_flat(1, MetricType::L2),
             )
             .await,
-            "Cannot create index `category_idx`",
+            "Cannot create a vector index on column `vec`",
         );
         let bitmap = index_with(
             "category_idx",
@@ -1159,32 +1296,35 @@ mod tests {
 
     #[rstest]
     #[case::frag_reuse_index_first(true)]
-    #[case::bitmap_first(false)]
+    #[case::inverted_first(false)]
     #[tokio::test]
     async fn test_racing_index_creation_is_rejected_after_rebase(#[case] frag_reuse_first: bool) {
         let dir = TempStrDir::default();
         let mut dataset = stable_row_id_dataset(dir.as_str()).await;
         let mut other = Dataset::open(dir.as_str()).await.unwrap();
         let frag_reuse = empty_frag_reuse_index(&dataset, RoaringBitmap::new()).await;
-        let bitmap = other
+        let inverted_index = other
             .create_index_builder(
                 &["category"],
-                IndexType::Bitmap,
-                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                IndexType::Inverted,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
             )
             .name("category_idx".to_string())
             .train(false)
             .execute_uncommitted()
             .await
             .unwrap();
+        let inverted_index = crate::utils::test::as_legacy_row_id_segment(inverted_index);
 
         let result = if frag_reuse_first {
             commit_new_indices(&mut dataset, vec![frag_reuse])
                 .await
                 .unwrap();
-            commit_new_indices(&mut other, vec![bitmap]).await
+            commit_new_indices(&mut other, vec![inverted_index]).await
         } else {
-            commit_new_indices(&mut other, vec![bitmap]).await.unwrap();
+            commit_new_indices(&mut other, vec![inverted_index])
+                .await
+                .unwrap();
             commit_new_indices(&mut dataset, vec![frag_reuse]).await
         };
         assert_rejected(result, "`category_idx`");

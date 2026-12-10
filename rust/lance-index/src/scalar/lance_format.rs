@@ -3,23 +3,26 @@
 
 //! Utilities for serializing and deserializing scalar indices in the lance format
 
-use super::{IndexFile, IndexReader, IndexStore, IndexWriter};
+use super::{IndexBinaryReader, IndexFile, IndexReader, IndexStore, IndexWriter};
 use arrow_array::RecordBatch;
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Schema};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, cache::LanceCache};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::LanceEncodingsIo;
-use lance_file::reader::{CachedFileMetadata, FileReader as CurrentFileReader, FileReaderOptions};
+use lance_file::reader::{
+    CachedFileMetadata, FileReader as CurrentFileReader, FileReaderOptions, ReaderProjection,
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::{self, OpenedFileReader};
 use lance_file::writer as current_writer;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::stream::RecordBatchStream;
 use lance_io::utils::CachedFileSize;
 use lance_io::{ReadBatchParams, object_store::ObjectStore};
 use lance_table::format::SelfDescribingFileReader;
@@ -27,6 +30,7 @@ use lance_table::format::list_index_files_with_sizes;
 use object_store::path::Path;
 use std::cmp::min;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::pin::Pin;
 use std::{any::Any, sync::Arc};
 
@@ -82,6 +86,8 @@ pub struct LanceIndexStore {
     format_version: ConcreteFileVersion,
     /// Base I/O priority for all requests this store submits to `scheduler`.
     io_priority: u64,
+    /// None preserves the normal file-writer default; Some caps its configured column cache.
+    write_buffer_size: Option<u64>,
 }
 
 impl DeepSizeOf for LanceIndexStore {
@@ -129,6 +135,7 @@ impl LanceIndexStore {
             file_sizes: Arc::default(),
             format_version,
             io_priority: 0,
+            write_buffer_size: None,
         }
     }
 
@@ -254,6 +261,13 @@ impl IndexReader for V1IndexReader {
         )))
     }
 
+    fn guarantees_byte_splitting(&self) -> bool {
+        // A batch is exactly one row group, and the V1 format bounds the
+        // offsets inside a row group, so a batch never merges rows into one
+        // oversized offset array.
+        true
+    }
+
     async fn num_batches(&self, _batch_size: u64) -> u32 {
         self.0.num_batches() as u32
     }
@@ -270,58 +284,263 @@ impl IndexReader for V1IndexReader {
 /// Newtype wrapper to allow implementing IndexReader for CurrentFileReader (a foreign type)
 struct CurrentIndexReader(CurrentFileReader);
 
+#[derive(Debug)]
+struct LanceBinaryReader(lance_encoding::encodings::physical::binary::PreparedBinaryValue);
+
+#[async_trait]
+impl IndexBinaryReader for LanceBinaryReader {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    async fn read_slices(&self, slices: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>> {
+        self.0.read_slices(slices).await
+    }
+}
+
 impl CurrentIndexReader {
     /// Row range covered by batch `offset`, clamped to the end of the file.
-    fn batch_bounds(&self, offset: u64, batch_size: u64) -> (usize, usize) {
+    fn batch_range(&self, offset: u64, batch_size: u64) -> Range<usize> {
+        // Match `num_batches` and `read_range_stream` for a zero batch size.
+        let batch_size = batch_size.max(1);
         let num_rows = self.0.num_rows();
-        let start = (offset * batch_size).min(num_rows);
-        let end = (start + batch_size).min(num_rows);
-        (start as usize, end as usize)
+        let start = offset.saturating_mul(batch_size).min(num_rows);
+        let end = start.saturating_add(batch_size).min(num_rows);
+        start as usize..end as usize
     }
+
+    fn resolve_projection(&self, columns: Option<&[&str]>) -> Result<ReaderProjection> {
+        match columns {
+            Some(columns) => versions::reader_projection_from_column_names(
+                self.0.version(),
+                self.0.schema(),
+                columns,
+            ),
+            None => Ok(versions::reader_projection_from_whole_schema(
+                self.0.schema(),
+                self.0.version(),
+            )),
+        }
+    }
+
+    async fn read_sorted_batches(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+        columns: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        if let [batch_number] = batch_numbers {
+            let range = self.batch_range(*batch_number, batch_size);
+            return Ok(vec![self.read_range(range, columns).await?]);
+        }
+
+        let projection = self.resolve_projection(columns)?;
+        let mut runs: Vec<Range<u64>> = Vec::with_capacity(batch_numbers.len());
+        let mut page_rows = Vec::with_capacity(batch_numbers.len());
+        for &batch_number in batch_numbers {
+            let range = self.batch_range(batch_number, batch_size);
+            page_rows.push(range.len());
+            if range.is_empty() {
+                continue;
+            }
+            let start = range.start as u64;
+            let end = range.end as u64;
+            if let Some(last) = runs.last_mut()
+                && last.end == start
+            {
+                last.end = end;
+            } else {
+                runs.push(start..end);
+            }
+        }
+        let params = match runs.as_slice() {
+            [] => {
+                let schema = Arc::new(projection.schema.as_ref().into());
+                return Ok(vec![RecordBatch::new_empty(schema); batch_numbers.len()]);
+            }
+            [run] => ReadBatchParams::Range(run.start as usize..run.end as usize),
+            _ => ReadBatchParams::Ranges(runs.into()),
+        };
+
+        // Small fixed-width requests (including ids-only reads) can decode in
+        // one batch. Keep variable-width requests page-sized so the decoder's
+        // byte limits apply without materializing all pages into one array.
+        const MAX_COMBINED_BATCH_BYTES: usize = 8 * 1024 * 1024;
+        let total_rows = page_rows.iter().sum::<usize>();
+        let combined_bytes = projection
+            .schema
+            .fields
+            .iter()
+            .try_fold(0usize, |width, field| {
+                field
+                    .data_type()
+                    .primitive_width()
+                    .map(|bytes| width + bytes + 1)
+            })
+            .and_then(|width| width.checked_mul(total_rows));
+        let rows_per_decode =
+            if combined_bytes.is_some_and(|bytes| bytes <= MAX_COMBINED_BATCH_BYTES) {
+                total_rows as u64
+            } else {
+                batch_size.max(1).min(total_rows as u64)
+            };
+        // Short cold reads can decode page-sized batches inline without a
+        // separate task for each page or a larger variable-width allocation.
+        let batches = self
+            .0
+            .read_stream_projected_with_inline_decode(
+                params,
+                u32::try_from(rows_per_decode).unwrap_or(u32::MAX),
+                batch_numbers.len().min(16) as u32,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await?;
+        collect_index_batches(batches, page_rows).await
+    }
+}
+
+/// Restore logical page boundaries across physical decode batches, including
+/// when the decoder splits one requested page at its decoded byte limit.
+async fn collect_index_batches(
+    mut batches: Pin<Box<dyn RecordBatchStream>>,
+    page_rows: Vec<usize>,
+) -> Result<Vec<RecordBatch>> {
+    let schema = batches.schema();
+    let empty = RecordBatch::new_empty(schema.clone());
+    let mut decoded = empty.clone();
+    let mut offset = 0;
+    let mut pages = Vec::with_capacity(page_rows.len());
+    for mut remaining in page_rows {
+        if remaining == 0 {
+            pages.push(empty.clone());
+            continue;
+        }
+        let mut pieces = Vec::new();
+        loop {
+            if offset == decoded.num_rows() {
+                decoded = batches.try_next().await?.ok_or_else(|| {
+                    Error::internal(format!(
+                        "index page read ended with {remaining} rows missing"
+                    ))
+                })?;
+                offset = 0;
+                if decoded.num_rows() == 0 {
+                    continue;
+                }
+            }
+            let take = remaining.min(decoded.num_rows() - offset);
+            let piece = if take == decoded.num_rows() {
+                decoded.clone()
+            } else {
+                decoded.slice(offset, take)
+            };
+            remaining -= take;
+            offset += take;
+            if remaining == 0 {
+                if pieces.is_empty() {
+                    pages.push(piece);
+                } else {
+                    pieces.push(piece);
+                    pages.push(arrow_select::concat::concat_batches(&schema, &pieces)?);
+                }
+                break;
+            }
+            pieces.push(piece);
+        }
+    }
+    if offset != decoded.num_rows() || batches.try_next().await?.is_some() {
+        return Err(Error::internal("index page read returned excess rows"));
+    }
+    Ok(pages)
 }
 
 #[async_trait]
 impl IndexReader for CurrentIndexReader {
-    async fn read_record_batch(&self, offset: u64, batch_size: u64) -> Result<RecordBatch> {
-        let (start, end) = self.batch_bounds(offset, batch_size);
-        self.read_range(start..end, None).await
+    fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn IndexReader>> {
+        Some(Arc::new(Self(self.0.with_io_stats(stats))))
     }
 
-    /// Fold every requested batch into one [`Self::read_ranges`] call.
-    ///
-    /// Batch N occupies rows `[N * batch_size, (N + 1) * batch_size)`, so a set
-    /// of batch numbers maps directly onto a set of row ranges, and `read_ranges`
-    /// already merges adjacent and nearby ranges into shared requests.  A range
-    /// query that touches thousands of consecutive batches therefore becomes a
-    /// handful of large reads rather than one request per batch.
+    fn metadata_cache(&self) -> Option<WeakLanceCache> {
+        Some(self.0.metadata_cache())
+    }
+
+    async fn try_prepare_binary_value(
+        &self,
+        column: &str,
+        row: u64,
+    ) -> Result<Option<Arc<dyn IndexBinaryReader>>> {
+        let schema = self.0.schema();
+        let field = schema.field(column).ok_or_else(|| {
+            Error::invalid_input(format!("binary byte read column {column:?} is missing"))
+        })?;
+        if !matches!(field.data_type(), DataType::Binary | DataType::LargeBinary) {
+            return Ok(None);
+        }
+        let projection = versions::reader_projection_from_column_names(
+            self.0.metadata().version(),
+            schema,
+            &[column],
+        )?;
+        let [column_index] = projection.column_indices.as_slice() else {
+            return Ok(None);
+        };
+        Ok(self
+            .0
+            .try_prepare_binary_value(*column_index as usize, row)
+            .await?
+            .map(|value| Arc::new(LanceBinaryReader(value)) as Arc<dyn IndexBinaryReader>))
+    }
+
+    async fn read_record_batch(&self, offset: u64, batch_size: u64) -> Result<RecordBatch> {
+        self.read_range(self.batch_range(offset, batch_size), None)
+            .await
+    }
+
     async fn read_record_batches(
         &self,
         batch_numbers: &[u64],
         batch_size: u64,
     ) -> Result<Vec<RecordBatch>> {
+        self.read_record_batches_projected(batch_numbers, batch_size, None)
+            .await
+    }
+
+    async fn read_record_batches_projected(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+        projection: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
         if batch_numbers.is_empty() {
             return Ok(Vec::new());
         }
-        let ranges = batch_numbers
+        if batch_numbers.windows(2).all(|pair| pair[0] < pair[1]) {
+            return self
+                .read_sorted_batches(batch_numbers, batch_size, projection)
+                .await;
+        }
+
+        // The scheduler needs disjoint ascending ranges. Read each unique
+        // page once and restore the caller's order and multiplicity.
+        let mut unique = batch_numbers.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let batches = self
+            .read_sorted_batches(&unique, batch_size, projection)
+            .await?;
+        batch_numbers
             .iter()
-            .map(|n| {
-                let (start, end) = self.batch_bounds(*n, batch_size);
-                start..end
+            .map(|number| {
+                let index = unique.binary_search(number).map_err(|_| {
+                    Error::internal(format!("batch {number} missing from index page request"))
+                })?;
+                Ok(batches[index].clone())
             })
-            .collect::<Vec<_>>();
-        let merged = self.read_ranges(&ranges, None).await?;
-        // `read_ranges` returns the rows in the order the ranges were given, so
-        // the batches come back out as consecutive slices of the merged batch.
-        let mut offset = 0;
-        Ok(ranges
-            .iter()
-            .map(|range| {
-                let len = range.end - range.start;
-                let batch = merged.slice(offset, len);
-                offset += len;
-                batch
-            })
-            .collect())
+            .collect()
     }
 
     async fn read_global_buffer(&self, n: u32) -> Result<Bytes> {
@@ -330,40 +549,49 @@ impl IndexReader for CurrentIndexReader {
 
     async fn read_range(
         &self,
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         projection: Option<&[&str]>,
     ) -> Result<RecordBatch> {
+        let projection = self.resolve_projection(projection)?;
         if range.is_empty() {
             return Ok(RecordBatch::new_empty(Arc::new(
-                self.0.schema().as_ref().into(),
+                projection.schema.as_ref().into(),
             )));
         }
-        let projection = if let Some(projection) = projection {
-            versions::reader_projection_from_column_names(
-                self.0.metadata().version(),
-                self.0.schema(),
-                projection,
-            )?
-        } else {
-            versions::reader_projection_from_whole_schema(
-                self.0.schema(),
-                self.0.metadata().version(),
-            )
-        };
-        let batches = self
+        let rows = range.len();
+        let batch_size = u32::try_from(rows).unwrap_or(u32::MAX);
+        let mut batches = self
             .0
             .read_stream_projected(
                 ReadBatchParams::Range(range),
-                u32::MAX,
-                u32::MAX,
+                batch_size,
+                1,
                 projection,
                 FilterExpression::no_filter(),
             )
-            .await?
-            .try_collect::<Vec<_>>()
             .await?;
-        assert_eq!(batches.len(), 1);
-        Ok(batches[0].clone())
+        let first = batches.try_next().await?.ok_or_else(|| {
+            Error::internal(format!(
+                "index range read returned no rows, expected {rows}"
+            ))
+        })?;
+        if first.num_rows() == rows {
+            return Ok(first);
+        }
+        // The decoder can split the range at its decoded byte limit.
+        let schema = first.schema();
+        let mut pieces = vec![first];
+        while let Some(batch) = batches.try_next().await? {
+            pieces.push(batch);
+        }
+        let batch = arrow_select::concat::concat_batches(&schema, &pieces)?;
+        if batch.num_rows() != rows {
+            return Err(Error::internal(format!(
+                "index range read returned {} rows, expected {rows}",
+                batch.num_rows()
+            )));
+        }
+        Ok(batch)
     }
 
     async fn read_ranges(
@@ -501,10 +729,18 @@ impl IndexReader for CurrentIndexReader {
             .await
     }
 
+    fn guarantees_byte_splitting(&self) -> bool {
+        // The V2.0 decoder splits a batch before its i32 offsets overflow
+        // (#9225). The V2.1+ structural decoder drains by row count alone, so
+        // a multi-row batch of huge rows can overflow inside one batch.
+        self.0.metadata().version() == ConcreteFileVersion::V2_0
+    }
+
     // V2 format has removed the row group concept,
     // so here we assume each batch is with 4096 rows.
     async fn num_batches(&self, batch_size: u64) -> u32 {
-        CurrentFileReader::num_rows(&self.0).div_ceil(batch_size) as u32
+        // Match `read_range_stream`: a zero batch size selects one row per batch.
+        CurrentFileReader::num_rows(&self.0).div_ceil(batch_size.max(1)) as u32
     }
 
     fn num_rows(&self) -> usize {
@@ -519,6 +755,113 @@ impl IndexReader for CurrentIndexReader {
         // The manifest records each index file's size and passes it to the reader
         // at open, so it's already in metadata here (no extra I/O).
         Some(self.0.metadata().file_size())
+    }
+}
+
+impl LanceIndexStore {
+    #[cfg(test)]
+    pub(crate) fn scheduler_stats(&self) -> lance_io::scheduler::ScanStats {
+        self.scheduler.stats()
+    }
+
+    async fn open_index_file_inner(
+        &self,
+        name: &str,
+        open_io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        bind_returned_reader: bool,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let path = self.index_file_path(name)?;
+        // Use cached file size if available, otherwise unknown (requires HEAD call)
+        let cached_size = self
+            .file_sizes
+            .get(name)
+            .map(|&size| CachedFileSize::new(size))
+            .unwrap_or_else(CachedFileSize::unknown);
+        let base_file_scheduler = self
+            .scheduler
+            .open_file_with_priority(&path, self.io_priority, &cached_size)
+            .await?;
+        let open_file_scheduler = match &open_io_stats {
+            Some(stats) => base_file_scheduler.with_io_stats(stats.clone()),
+            None => base_file_scheduler.clone(),
+        };
+        let options = FileReaderOptions::default();
+        let metadata_key = IndexFileMetadataKey { path: &path };
+
+        // Fast path: the file's metadata was decoded by an earlier open of this
+        // same (immutable) file. Build the reader from it directly so that no
+        // footer/schema/column-metadata bytes are fetched again.
+        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
+            let reader_scheduler = if bind_returned_reader {
+                open_file_scheduler
+            } else {
+                base_file_scheduler
+            };
+            let io = Arc::new(
+                LanceEncodingsIo::new(reader_scheduler)
+                    .with_read_chunk_size(options.read_chunk_size),
+            );
+            let reader = CurrentFileReader::try_open_with_file_metadata(
+                io,
+                path,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                metadata,
+                &self.metadata_cache,
+                options,
+            )
+            .await?;
+            return Ok(Arc::new(CurrentIndexReader(reader)));
+        }
+
+        match versions::open_self_described_reader(
+            open_file_scheduler,
+            Arc::<DecoderPlugins>::default(),
+            &self.metadata_cache,
+            options.clone(),
+        )
+        .await?
+        {
+            OpenedFileReader::V1 { .. } => {
+                // Legacy files are not cached; they are opened through the v1
+                // reader which has its own (manifest-based) metadata handling.
+                let reader = V1FileReader::try_new_self_described(
+                    &self.object_store,
+                    &path,
+                    Some(&self.metadata_cache),
+                )
+                .await?;
+                Ok(Arc::new(V1IndexReader(reader)))
+            }
+            OpenedFileReader::Current(reader) => {
+                let metadata = reader.metadata().clone();
+                self.metadata_cache
+                    .insert_with_key(&metadata_key, metadata.clone())
+                    .await;
+                if open_io_stats.is_some() && !bind_returned_reader {
+                    // Opening I/O was attributed to `open_io_stats`, but the caller
+                    // intends to cache this reader across unrelated future queries:
+                    // rebuild a zero-I/O handle on the unbound base scheduler so no
+                    // per-request recorder is retained.
+                    let io = Arc::new(
+                        LanceEncodingsIo::new(base_file_scheduler)
+                            .with_read_chunk_size(options.read_chunk_size),
+                    );
+                    let unbound = CurrentFileReader::try_open_with_file_metadata(
+                        io,
+                        path,
+                        None,
+                        Arc::<DecoderPlugins>::default(),
+                        metadata,
+                        &self.metadata_cache,
+                        options,
+                    )
+                    .await?;
+                    return Ok(Arc::new(CurrentIndexReader(unbound)));
+                }
+                Ok(Arc::new(CurrentIndexReader(reader)))
+            }
+        }
     }
 }
 
@@ -539,6 +882,10 @@ impl IndexStore for LanceIndexStore {
         })
     }
 
+    fn readers_may_pin_local_files(&self) -> bool {
+        self.object_store.has_direct_local_paths()
+    }
+
     fn io_parallelism(&self) -> usize {
         self.object_store.io_parallelism()
     }
@@ -555,11 +902,24 @@ impl IndexStore for LanceIndexStore {
             self.format_version,
             writer,
             schema,
-            current_writer::FileWriterOptions::default(),
+            current_writer::FileWriterOptions {
+                data_cache_bytes: self.write_buffer_size,
+                ..Default::default()
+            },
         )?;
         Ok(Box::new(LanceIndexWriter {
             path: name.to_string(),
             inner: writer,
+        }))
+    }
+
+    fn with_write_buffer_size(&self, bytes: u64) -> Result<Arc<dyn IndexStore>> {
+        if bytes == 0 {
+            return Err(Error::invalid_input("writer buffer must be positive"));
+        }
+        Ok(Arc::new(Self {
+            write_buffer_size: Some(bytes),
+            ..self.clone()
         }))
     }
 
@@ -588,66 +948,24 @@ impl IndexStore for LanceIndexStore {
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        let path = self.index_file_path(name)?;
-        // Use cached file size if available, otherwise unknown (requires HEAD call)
-        let cached_size = self
-            .file_sizes
-            .get(name)
-            .map(|&size| CachedFileSize::new(size))
-            .unwrap_or_else(CachedFileSize::unknown);
-        let file_scheduler = self
-            .scheduler
-            .open_file_with_priority(&path, self.io_priority, &cached_size)
-            .await?;
-        let options = FileReaderOptions::default();
-        let metadata_key = IndexFileMetadataKey { path: &path };
+        self.open_index_file_inner(name, None, false).await
+    }
 
-        // Fast path: the file's metadata was decoded by an earlier open of this
-        // same (immutable) file. Build the reader from it directly so that no
-        // footer/schema/column-metadata bytes are fetched again.
-        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
-            let io = Arc::new(
-                LanceEncodingsIo::new(file_scheduler).with_read_chunk_size(options.read_chunk_size),
-            );
-            let reader = CurrentFileReader::try_open_with_file_metadata(
-                io,
-                path,
-                None,
-                Arc::<DecoderPlugins>::default(),
-                metadata,
-                &self.metadata_cache,
-                options,
-            )
-            .await?;
-            return Ok(Arc::new(CurrentIndexReader(reader)));
-        }
+    async fn open_index_file_with_io_stats(
+        &self,
+        name: &str,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file_inner(name, Some(stats), true).await
+    }
 
-        match versions::open_self_described_reader(
-            file_scheduler,
-            Arc::<DecoderPlugins>::default(),
-            &self.metadata_cache,
-            options,
-        )
-        .await?
-        {
-            OpenedFileReader::V1 { .. } => {
-                // Legacy files are not cached; they are opened through the v1
-                // reader which has its own (manifest-based) metadata handling.
-                let reader = V1FileReader::try_new_self_described(
-                    &self.object_store,
-                    &path,
-                    Some(&self.metadata_cache),
-                )
-                .await?;
-                Ok(Arc::new(V1IndexReader(reader)))
-            }
-            OpenedFileReader::Current(reader) => {
-                self.metadata_cache
-                    .insert_with_key(&metadata_key, reader.metadata().clone())
-                    .await;
-                Ok(Arc::new(CurrentIndexReader(reader)))
-            }
-        }
+    async fn open_index_file_recording_open(
+        &self,
+        name: &str,
+        open_stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file_inner(name, Some(open_stats), false)
+            .await
     }
 
     async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
@@ -660,6 +978,17 @@ impl IndexStore for LanceIndexStore {
         new_name: &str,
         dest_store: &dyn IndexStore,
     ) -> Result<IndexFile> {
+        self.copy_index_file_to_with_observer(name, new_name, dest_store, None)
+            .await
+    }
+
+    async fn copy_index_file_to_with_observer(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+        observer: Option<&dyn lance_io::object_store::CopyObserver>,
+    ) -> Result<IndexFile> {
         let path = self.index_file_path(name)?;
 
         match dest_store.as_any().downcast_ref::<Self>() {
@@ -667,7 +996,7 @@ impl IndexStore for LanceIndexStore {
                 let dest_path = dest_store.index_file_path(new_name)?;
                 let result = self
                     .object_store
-                    .copy_bulk(&path, &dest_store.object_store, &dest_path)
+                    .copy_bulk_with_observer(&path, &dest_store.object_store, &dest_path, observer)
                     .await?;
                 Ok(IndexFile {
                     path: new_name.to_string(),
@@ -748,10 +1077,10 @@ mod tests {
     use arrow_schema::Schema as ArrowSchema;
     use arrow_schema::{DataType, Field, TimeUnit};
     use arrow_select::take::TakeOptions;
-    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion_common::ScalarValue;
+    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::FutureExt;
-    use lance_core::ROW_ID;
+    use lance_core::ROW_ADDR;
     use lance_core::utils::row_addr_remap::RowAddrRemap;
     use lance_core::utils::tempfile::TempDir;
     use lance_datagen::{ArrayGeneratorExt, BatchCount, ByteCount, RowCount, array, gen_batch};
@@ -767,6 +1096,94 @@ mod tests {
             128 * 1024 * 1024,
         ));
         Arc::new(LanceIndexStore::new(object_store, test_path, cache))
+    }
+
+    #[tokio::test]
+    async fn binary_slices_index_reader_preserves_named_column_and_fallback() -> Result<()> {
+        let tempdir = TempDir::default();
+        let (_, store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            store.object_store.clone(),
+            store.index_dir.clone(),
+            store.metadata_cache.clone(),
+            ConcreteFileVersion::V2_3,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::UInt32, false),
+            Field::new("payload", DataType::LargeBinary, false).with_metadata(HashMap::from([(
+                lance_encoding::constants::STRUCTURAL_ENCODING_META_KEY.to_owned(),
+                lance_encoding::constants::STRUCTURAL_ENCODING_MINIBLOCK.to_owned(),
+            )])),
+        ]));
+        let payloads = (0..4).map(|row| vec![b'a' + row; 8192]).collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::UInt32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(arrow_array::LargeBinaryArray::from_iter_values(&payloads)),
+            ],
+        )?;
+        let mut writer = store.new_index_file("bytes.lance", schema).await?;
+        writer.write_record_batch(batch.clone()).await?;
+        writer.finish().await?;
+        let reader = store.open_index_file("bytes.lance").await?;
+        let slices = [100..112, 0..0, 103..108];
+        for row in [0, 2, 3] {
+            let selected = reader
+                .try_prepare_binary_value("payload", row)
+                .await?
+                .unwrap();
+            assert_eq!(selected.len(), payloads[row as usize].len() as u64);
+            assert!(!selected.is_empty());
+            let tail = selected
+                .read_slices(&[selected.len() - 1..selected.len()])
+                .await?;
+            assert_eq!(tail[0].as_ref(), &payloads[row as usize][8191..]);
+            let selected = selected.read_slices(&slices).await?;
+            for (actual, slice) in selected.iter().zip(&slices) {
+                assert_eq!(
+                    actual.as_ref(),
+                    &payloads[row as usize][slice.start as usize..slice.end as usize]
+                );
+            }
+        }
+        assert!(reader.try_prepare_binary_value("id", 0).await?.is_none());
+        let error = reader
+            .try_prepare_binary_value("missing", 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("missing"));
+        assert_eq!(reader.read_range(0..4, None).await?, batch);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_writer_scope_preserves_store_and_read_format() -> Result<()> {
+        let tempdir = TempDir::default();
+        let (_, store) = concrete_test_store(&tempdir);
+        let error = store.with_write_buffer_size(0).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("positive"));
+        let bounded = store.with_write_buffer_size(4096)?;
+        assert_eq!(store.write_buffer_size, None);
+        assert_eq!(
+            bounded
+                .as_any()
+                .downcast_ref::<LanceIndexStore>()
+                .unwrap()
+                .write_buffer_size,
+            Some(4096)
+        );
+        let batch = arrow_array::record_batch!(("value", Int32, [1, 2, 3]))?;
+        let mut writer = bounded
+            .new_index_file("bounded.lance", batch.schema())
+            .await?;
+        writer.write_record_batch(batch.clone()).await?;
+        writer.finish().await?;
+        let reader = store.open_index_file("bounded.lance").await?;
+        assert_eq!(reader.read_range(0..3, None).await?, batch);
+        Ok(())
     }
 
     #[tokio::test]
@@ -935,6 +1352,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_num_batches_clamps_zero_batch_size() {
+        const FILE_NAME: &str = "pages.lance";
+        let tempdir = TempDir::default();
+        let (_, store) = concrete_test_store(&tempdir);
+        let expected = write_int_index_file(&store, FILE_NAME).await;
+        let reader = store.open_index_file(FILE_NAME).await.unwrap();
+
+        // A zero batch size would divide by zero; it is treated as one row per
+        // batch, matching `read_range_stream`.
+        assert_eq!(reader.num_batches(0).await, 1000);
+        assert_eq!(reader.num_batches(1).await, 1000);
+        assert_eq!(reader.num_batches(1000).await, 1);
+
+        // Every advertised batch reads back the row the stream returns for the
+        // same batch number, so iterating the batches loses no rows.
+        let streamed = reader
+            .clone()
+            .read_record_batch_stream(0, 1)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(streamed.len(), 1000);
+        let streamed_rows =
+            arrow_select::concat::concat_batches(&Arc::new(reader.schema().into()), &streamed)
+                .unwrap();
+        assert_eq!(streamed_rows, expected);
+
+        for (batch_number, streamed_batch) in streamed.iter().enumerate() {
+            let batch = reader
+                .read_record_batch(batch_number as u64, 0)
+                .await
+                .unwrap();
+            assert_eq!(&batch, streamed_batch);
+        }
+    }
+
+    #[tokio::test]
     async fn test_index_file_metadata_cache_is_keyed_by_full_path() {
         // Two different files in the same store must not share cached metadata.
         let tempdir = TempDir::default();
@@ -996,7 +1452,7 @@ mod tests {
         };
         let params = serde_json::to_string(&params).unwrap();
         let btree_plugin = BTreeIndexPlugin;
-        let data = lance_datafusion::utils::reader_to_stream(Box::new(data));
+        let data = lance_datafusion_exec::utils::reader_to_stream(Box::new(data));
         let request = btree_plugin
             .new_training_request(
                 &params,
@@ -1052,14 +1508,14 @@ mod tests {
         let index_store = test_store(&tempdir);
         let data = gen_batch()
             .col(VALUE_COLUMN_NAME, array::step::<Int32Type>())
-            .col(ROW_ID, array::step::<UInt64Type>())
+            .col(ROW_ADDR, array::step::<UInt64Type>())
             .into_reader_rows(RowCount::from(4096), BatchCount::from(100));
         train_index(&index_store, data, None).await;
         let index = BTreeIndexPlugin
             .load_index(
                 index_store,
                 &default_details::<pbold::BTreeIndexDetails>(),
-                0,
+                crate::scalar::btree::BTREE_INDEX_VERSION,
                 None,
                 &LanceCache::no_cache(),
             )
@@ -1118,14 +1574,14 @@ mod tests {
         let index_store = test_store(&index_dir);
         let data = gen_batch()
             .col(VALUE_COLUMN_NAME, array::step::<Int32Type>())
-            .col(ROW_ID, array::step::<UInt64Type>())
+            .col(ROW_ADDR, array::step::<UInt64Type>())
             .into_reader_rows(RowCount::from(4096), BatchCount::from(100));
         train_index(&index_store, data, None).await;
         let index = BTreeIndexPlugin
             .load_index(
                 index_store,
                 &default_details::<pbold::BTreeIndexDetails>(),
-                0,
+                crate::scalar::btree::BTREE_INDEX_VERSION,
                 None,
                 &LanceCache::no_cache(),
             )
@@ -1137,14 +1593,14 @@ mod tests {
                 VALUE_COLUMN_NAME,
                 array::step_custom::<Int32Type>(4096 * 100, 1),
             )
-            .col(ROW_ID, array::step_custom::<UInt64Type>(4096 * 100, 1))
+            .col(ROW_ADDR, array::step_custom::<UInt64Type>(4096 * 100, 1))
             .into_reader_rows(RowCount::from(4096), BatchCount::from(100));
 
         let updated_index_dir = TempDir::default();
         let updated_index_store = test_store(&updated_index_dir);
         index
             .update(
-                lance_datafusion::utils::reader_to_stream(Box::new(data)),
+                lance_datafusion_exec::utils::reader_to_stream(Box::new(data)),
                 updated_index_store.as_ref(),
                 None,
             )
@@ -1154,7 +1610,7 @@ mod tests {
             .load_index(
                 updated_index_store,
                 &default_details::<pbold::BTreeIndexDetails>(),
-                0,
+                crate::scalar::btree::BTREE_INDEX_VERSION,
                 None,
                 &LanceCache::no_cache(),
             )
@@ -1206,21 +1662,24 @@ mod tests {
                 VALUE_COLUMN_NAME,
                 array::cycle::<Int32Type>(vec![0, 1, 4, 5]),
             )
-            .col(ROW_ID, array::cycle::<UInt64Type>(vec![0, 1, 2, 3]))
+            .col(ROW_ADDR, array::cycle::<UInt64Type>(vec![0, 1, 2, 3]))
             .into_batch_rows(RowCount::from(4));
         let batch_two = gen_batch()
             .col(
                 VALUE_COLUMN_NAME,
                 array::cycle::<Int32Type>(vec![10, 11, 11, 15]),
             )
-            .col(ROW_ID, array::cycle::<UInt64Type>(vec![40, 50, 60, 70]))
+            .col(ROW_ADDR, array::cycle::<UInt64Type>(vec![40, 50, 60, 70]))
             .into_batch_rows(RowCount::from(4));
         let batch_three = gen_batch()
             .col(
                 VALUE_COLUMN_NAME,
                 array::cycle::<Int32Type>(vec![15, 15, 15, 15]),
             )
-            .col(ROW_ID, array::cycle::<UInt64Type>(vec![400, 500, 600, 700]))
+            .col(
+                ROW_ADDR,
+                array::cycle::<UInt64Type>(vec![400, 500, 600, 700]),
+            )
             .into_batch_rows(RowCount::from(4));
         let batch_four = gen_batch()
             .col(
@@ -1228,14 +1687,14 @@ mod tests {
                 array::cycle::<Int32Type>(vec![15, 16, 20, 20]),
             )
             .col(
-                ROW_ID,
+                ROW_ADDR,
                 array::cycle::<UInt64Type>(vec![4000, 5000, 6000, 7000]),
             )
             .into_batch_rows(RowCount::from(4));
         let batches = vec![batch_one, batch_two, batch_three, batch_four];
         let schema = Arc::new(Schema::new(vec![
             Field::new(VALUE_COLUMN_NAME, DataType::Int32, false),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let data = RecordBatchIterator::new(batches, schema);
         train_index(&index_store, data, Some(4)).await;
@@ -1243,7 +1702,7 @@ mod tests {
             .load_index(
                 index_store,
                 &default_details::<pbold::BTreeIndexDetails>(),
-                0,
+                crate::scalar::btree::BTREE_INDEX_VERSION,
                 None,
                 &LanceCache::no_cache(),
             )
@@ -1446,7 +1905,7 @@ mod tests {
         let index_store = test_store(&tempdir);
         let data: RecordBatch = gen_batch()
             .col(VALUE_COLUMN_NAME, array::rand_type(&data_type))
-            .col(ROW_ID, array::step::<UInt64Type>())
+            .col(ROW_ADDR, array::step::<UInt64Type>())
             .into_batch_rows(RowCount::from(4096 * 3))
             .unwrap();
 
@@ -1486,7 +1945,7 @@ mod tests {
             .load_index(
                 index_store,
                 &default_details::<pbold::BTreeIndexDetails>(),
-                0,
+                crate::scalar::btree::BTREE_INDEX_VERSION,
                 None,
                 &LanceCache::no_cache(),
             )
@@ -1517,7 +1976,7 @@ mod tests {
                 VALUE_COLUMN_NAME,
                 array::rand_utf8(ByteCount::from(0), false).with_nulls(&[true]),
             )
-            .col(ROW_ID, array::step::<UInt64Type>())
+            .col(ROW_ADDR, array::step::<UInt64Type>())
             .into_batch_rows(RowCount::from(4096));
         assert_eq!(
             batch.as_ref().unwrap()[VALUE_COLUMN_NAME].null_count(),
@@ -1526,10 +1985,10 @@ mod tests {
         let batches = vec![batch];
         let schema = Arc::new(Schema::new(vec![
             Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let data = RecordBatchIterator::new(batches, schema);
-        let data = lance_datafusion::utils::reader_to_stream(Box::new(data));
+        let data = lance_datafusion_exec::utils::reader_to_stream(Box::new(data));
 
         train_btree_index(
             data,
@@ -1545,7 +2004,7 @@ mod tests {
             .load_index(
                 index_store,
                 &default_details::<pbold::BTreeIndexDetails>(),
-                0,
+                crate::scalar::btree::BTREE_INDEX_VERSION,
                 None,
                 &LanceCache::no_cache(),
             )
@@ -1625,7 +2084,7 @@ mod tests {
 
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
 
         let batch1 = RecordBatch::try_new(
@@ -1654,7 +2113,7 @@ mod tests {
         let data = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
         train_bitmap(&index_store, data).await;
 
-        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache())
+        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
 
@@ -1693,10 +2152,10 @@ mod tests {
         let index_store = test_store(&tempdir);
         let data = gen_batch()
             .col(VALUE_COLUMN_NAME, array::step::<Int32Type>())
-            .col(ROW_ID, array::step::<UInt64Type>())
+            .col(ROW_ADDR, array::step::<UInt64Type>())
             .into_reader_rows(RowCount::from(4096), BatchCount::from(100));
         train_bitmap(&index_store, data).await;
-        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache())
+        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
 
@@ -1760,21 +2219,24 @@ mod tests {
                 VALUE_COLUMN_NAME,
                 array::cycle::<Int32Type>(vec![0, 1, 4, 5]),
             )
-            .col(ROW_ID, array::cycle::<UInt64Type>(vec![0, 1, 2, 3]))
+            .col(ROW_ADDR, array::cycle::<UInt64Type>(vec![0, 1, 2, 3]))
             .into_batch_rows(RowCount::from(4));
         let batch_two = gen_batch()
             .col(
                 VALUE_COLUMN_NAME,
                 array::cycle::<Int32Type>(vec![10, 11, 11, 15]),
             )
-            .col(ROW_ID, array::cycle::<UInt64Type>(vec![40, 50, 60, 70]))
+            .col(ROW_ADDR, array::cycle::<UInt64Type>(vec![40, 50, 60, 70]))
             .into_batch_rows(RowCount::from(4));
         let batch_three = gen_batch()
             .col(
                 VALUE_COLUMN_NAME,
                 array::cycle::<Int32Type>(vec![15, 15, 15, 15]),
             )
-            .col(ROW_ID, array::cycle::<UInt64Type>(vec![400, 500, 600, 700]))
+            .col(
+                ROW_ADDR,
+                array::cycle::<UInt64Type>(vec![400, 500, 600, 700]),
+            )
             .into_batch_rows(RowCount::from(4));
         let batch_four = gen_batch()
             .col(
@@ -1782,18 +2244,18 @@ mod tests {
                 array::cycle::<Int32Type>(vec![15, 16, 20, 20]),
             )
             .col(
-                ROW_ID,
+                ROW_ADDR,
                 array::cycle::<UInt64Type>(vec![4000, 5000, 6000, 7000]),
             )
             .into_batch_rows(RowCount::from(4));
         let batches = vec![batch_one, batch_two, batch_three, batch_four];
         let schema = Arc::new(Schema::new(vec![
             Field::new(VALUE_COLUMN_NAME, DataType::Int32, false),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let data = RecordBatchIterator::new(batches, schema);
         train_bitmap(&index_store, data).await;
-        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache())
+        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
 
@@ -1978,31 +2440,32 @@ mod tests {
         let index_store = test_store(&index_dir);
         let data = gen_batch()
             .col(VALUE_COLUMN_NAME, array::step::<Int32Type>())
-            .col(ROW_ID, array::step::<UInt64Type>())
+            .col(ROW_ADDR, array::step::<UInt64Type>())
             .into_reader_rows(RowCount::from(4096), BatchCount::from(1));
         train_bitmap(&index_store, data).await;
-        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache())
+        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
 
         let data = gen_batch()
             .col(VALUE_COLUMN_NAME, array::step_custom::<Int32Type>(4096, 1))
-            .col(ROW_ID, array::step_custom::<UInt64Type>(4096, 1))
+            .col(ROW_ADDR, array::step_custom::<UInt64Type>(4096, 1))
             .into_reader_rows(RowCount::from(4096), BatchCount::from(1));
 
         let updated_index_dir = TempDir::default();
         let updated_index_store = test_store(&updated_index_dir);
         index
             .update(
-                lance_datafusion::utils::reader_to_stream(Box::new(data)),
+                lance_datafusion_exec::utils::reader_to_stream(Box::new(data)),
                 updated_index_store.as_ref(),
                 None,
             )
             .await
             .unwrap();
-        let updated_index = BitmapIndex::load(updated_index_store, None, &LanceCache::no_cache())
-            .await
-            .unwrap();
+        let updated_index =
+            BitmapIndex::load(updated_index_store, None, &LanceCache::no_cache(), true)
+                .await
+                .unwrap();
 
         let result = updated_index
             .search(
@@ -2024,10 +2487,10 @@ mod tests {
         let index_store = test_store(&index_dir);
         let data = gen_batch()
             .col(VALUE_COLUMN_NAME, array::step::<Int32Type>())
-            .col(ROW_ID, array::step::<UInt64Type>())
+            .col(ROW_ADDR, array::step::<UInt64Type>())
             .into_reader_rows(RowCount::from(50), BatchCount::from(1));
         train_bitmap(&index_store, data).await;
-        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache())
+        let index = BitmapIndex::load(index_store, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
 
@@ -2050,7 +2513,7 @@ mod tests {
             .remap(&RowAddrRemap::direct(mapping), remapped_store.as_ref())
             .await
             .unwrap();
-        let remapped_index = BitmapIndex::load(remapped_store, None, &LanceCache::no_cache())
+        let remapped_index = BitmapIndex::load(remapped_store, None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
 
@@ -2096,7 +2559,7 @@ mod tests {
         index_store: &Arc<dyn IndexStore>,
         data: impl RecordBatchReader + Send + Sync + 'static,
     ) {
-        let data = lance_datafusion::utils::reader_to_stream(Box::new(data));
+        let data = lance_datafusion_exec::utils::reader_to_stream(Box::new(data));
         let request = LabelListIndexPlugin
             .new_training_request(
                 "{}",
@@ -2132,7 +2595,7 @@ mod tests {
                     false,
                 )))),
             )
-            .col(ROW_ID, array::step::<UInt64Type>())
+            .col(ROW_ADDR, array::step::<UInt64Type>())
             .into_batch_rows(RowCount::from(40960))
             .unwrap();
 
@@ -2248,7 +2711,7 @@ mod tests {
                 DataType::List(Arc::new(Field::new("item", DataType::UInt8, true))),
                 true,
             ),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batch = RecordBatch::try_new(
             schema.clone(),
@@ -2310,13 +2773,13 @@ mod tests {
         let row_ids = UInt64Array::from(vec![0, 2]);
         let schema = Arc::new(Schema::new(vec![
             Field::new(VALUE_COLUMN_NAME, DataType::UInt8, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values), Arc::new(row_ids)])
             .unwrap();
 
         BitmapIndexPlugin::train_bitmap_index(
-            lance_datafusion::utils::reader_to_stream(Box::new(RecordBatchIterator::new(
+            lance_datafusion_exec::utils::reader_to_stream(Box::new(RecordBatchIterator::new(
                 vec![Ok(batch)],
                 schema,
             ))),
@@ -2352,5 +2815,148 @@ mod tests {
             }
             _ => panic!("Expected Exact search result"),
         }
+    }
+
+    #[rstest::rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0, None)]
+    #[case::stable(ConcreteFileVersion::V2_2, None)]
+    #[case::stable_byte_budget(ConcreteFileVersion::V2_2, Some(16))]
+    #[tokio::test]
+    async fn test_read_record_batches_projected_duplicate_and_out_of_order(
+        #[case] version: ConcreteFileVersion,
+        #[case] byte_budget: Option<u64>,
+    ) -> Result<()> {
+        let tempdir = TempDir::default();
+        let (object_store, store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            object_store,
+            store.index_dir,
+            store.metadata_cache,
+            version,
+        );
+        let batch = arrow_array::record_batch!(
+            (
+                "values",
+                Utf8,
+                [
+                    "a", "bb", "ccc", "dddd", "eeee", "f", "gg", "h", "iii", "jj", "k"
+                ]
+            ),
+            (
+                "ids",
+                UInt64,
+                [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110]
+            )
+        )?;
+        let mut writer = store.new_index_file("pages.lance", batch.schema()).await?;
+        writer.write_record_batch(batch.clone()).await?;
+        let file = writer.finish().await?;
+        let reader: Arc<dyn IndexReader> = if let Some(bytes) = byte_budget {
+            let scheduler = store
+                .scheduler
+                .open_file_with_priority(
+                    &store.index_file_path(&file.path)?,
+                    store.io_priority,
+                    &CachedFileSize::new(file.size_bytes),
+                )
+                .await?;
+            let reader = CurrentFileReader::try_open(
+                scheduler,
+                None,
+                Arc::default(),
+                &store.metadata_cache,
+                FileReaderOptions {
+                    batch_size_bytes: Some(bytes),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let reader = CurrentIndexReader(reader);
+            let split = reader.read_range_stream(0..4, None, 4, 1).await?;
+            assert!(split.try_collect::<Vec<_>>().await?.len() > 1);
+            Arc::new(reader)
+        } else {
+            store.open_index_file(&file.path).await?
+        };
+
+        for (columns, expected) in [
+            (None, batch.clone()),
+            (Some(&["ids"][..]), batch.project(&[1])?),
+        ] {
+            let reordered = reader
+                .read_record_batches_projected(&[2, 0, 2, u64::MAX, 1], 4, columns)
+                .await?;
+            assert_eq!(
+                reordered,
+                [
+                    expected.slice(8, 3),
+                    expected.slice(0, 4),
+                    expected.slice(8, 3),
+                    expected.slice(11, 0),
+                    expected.slice(4, 4),
+                ]
+            );
+            let disjoint = reader
+                .read_record_batches_projected(&[0, 2], 4, columns)
+                .await?;
+            assert_eq!(disjoint, [expected.slice(0, 4), expected.slice(8, 3)]);
+            let repeated = reader
+                .read_record_batches_projected(&[2, 2], 0, columns)
+                .await?;
+            assert_eq!(repeated, [expected.slice(2, 1), expected.slice(2, 1)]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_current_index_reader_with_io_stats_isolates_concurrent_reads() -> Result<()> {
+        use lance_io::scheduler::IoStats;
+
+        let tempdir = TempDir::default();
+        let (object_store, store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            object_store,
+            store.index_dir,
+            store.metadata_cache,
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(
+            ("values", Utf8, ["alpha", "beta", "gamma", "delta"]),
+            ("ids", UInt64, [10, 20, 30, 40])
+        )?;
+        let mut writer = store.new_index_file("shared.lance", batch.schema()).await?;
+        writer.write_record_batch(batch).await?;
+        let file = writer.finish().await?;
+
+        let shared = store.open_index_file(&file.path).await?;
+        let stats_a = IoStats::new();
+        let stats_b = IoStats::new();
+        let reader_a = shared.with_io_stats(stats_a.recorder()).unwrap();
+        let reader_b = shared.with_io_stats(stats_b.recorder()).unwrap();
+
+        let (batch_a, batch_b, batch_unbound) = tokio::join!(
+            reader_a.read_range(0..2, Some(&["ids"])),
+            reader_b.read_range(0..4, Some(&["values", "ids"])),
+            shared.read_range(2..4, Some(&["values"])),
+        );
+        assert_eq!(batch_a?.num_rows(), 2);
+        assert_eq!(batch_b?.num_rows(), 4);
+        assert_eq!(batch_unbound?.num_rows(), 2);
+
+        let snap_a = stats_a.snapshot();
+        let snap_b = stats_b.snapshot();
+        assert!(snap_a.bytes_read > 0 && snap_a.iops > 0);
+        assert!(snap_b.bytes_read > 0 && snap_b.iops > 0);
+        // Reading both columns (`values` + `ids`) must exceed reading only `ids`,
+        // and subsequent reads on the unbound shared reader must not leak into either sink.
+        assert!(snap_b.bytes_read > snap_a.bytes_read);
+
+        let extra = shared.read_range(0..4, None).await?;
+        assert_eq!(extra.num_rows(), 4);
+        assert_eq!(stats_a.snapshot().bytes_read, snap_a.bytes_read);
+        assert_eq!(stats_a.snapshot().iops, snap_a.iops);
+        assert_eq!(stats_b.snapshot().bytes_read, snap_b.bytes_read);
+        assert_eq!(stats_b.snapshot().iops, snap_b.iops);
+        Ok(())
     }
 }

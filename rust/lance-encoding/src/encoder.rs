@@ -36,6 +36,9 @@ pub mod structural;
 /// The minimum alignment for a page buffer.  Writers must respect this.
 pub const MIN_PAGE_BUFFER_ALIGNMENT: u64 = 8;
 
+/// Alignment of file page buffers written by Lance.
+pub const DEFAULT_PAGE_BUFFER_ALIGNMENT: u64 = 64;
+
 /// An array encoded with the `pb::ArrayEncoding` grammar.
 #[derive(Debug)]
 pub struct EncodedArray {
@@ -209,6 +212,14 @@ pub trait FieldEncoder: Send {
         row_number: u64,
         num_rows: u64,
     ) -> Result<Vec<EncodeTask>>;
+
+    /// Prepare the next input to end its current file page.
+    ///
+    /// File writers call this when the next batch reaches a hard file boundary.
+    /// The next batch can then be encoded before its borrowed source is
+    /// released instead of being copied into a queue that outlives it.
+    fn prepare_for_flush(&mut self) {}
+
     /// Flush any remaining data from the buffers into encoding tasks
     ///
     /// Each encode task produces a single page.  The order of these pages will be maintained
@@ -259,8 +270,10 @@ pub struct EncodingOptions {
     ///
     /// This cache is applied on a per-column basis
     pub cache_bytes_per_column: u64,
-    /// The maximum size of a page in bytes, if a single array would create
-    /// a page larger than this then it will be split into multiple pages
+    /// Best-effort target page size in bytes. The 2.0 encoder estimates page count
+    /// from the in-memory Arrow buffer size when flushing a single array. In 2.1 and
+    /// later, this option plans splits by uncompressed value bytes for eligible wide
+    /// variable-width values only.
     pub max_page_bytes: u64,
     /// If false (the default) then arrays will be copied (deeply) before
     /// being cached.  This ensures any data kept alive by the array can
@@ -280,7 +293,7 @@ impl Default for EncodingOptions {
             cache_bytes_per_column: 8 * 1024 * 1024,
             max_page_bytes: 32 * 1024 * 1024,
             keep_original_array: true,
-            buffer_alignment: 64,
+            buffer_alignment: DEFAULT_PAGE_BUFFER_ALIGNMENT,
         }
     }
 }
@@ -362,6 +375,12 @@ impl BatchEncoder {
             .iter()
             .map(|field_encoder| field_encoder.num_columns())
             .sum::<u32>()
+    }
+
+    pub fn prepare_for_flush(&mut self) {
+        for encoder in &mut self.field_encoders {
+            encoder.prepare_for_flush();
+        }
     }
 }
 
@@ -520,6 +539,9 @@ mod tests {
             ArrowDataType::LargeUtf8 => Buffer::from_slice_ref([0_i64, 2, 1, 3]),
             _ => unreachable!(),
         };
+        // SAFETY: the child's offsets are deliberately non-monotonic. `build_unchecked` leaves
+        // validity to the caller, and the encoder must reject them, as this test checks, before
+        // anything reads the strings.
         let child_data = unsafe {
             ArrayData::builder(item_type.clone())
                 .len(3)
@@ -527,11 +549,14 @@ mod tests {
                 .add_buffer(Buffer::from(b"abc"))
                 .build_unchecked()
         };
-        let item_field = Arc::new(ArrowField::new("item", item_type, false));
-        let data_type = ArrowDataType::FixedSizeList(item_field, 1);
+        let data_type =
+            ArrowDataType::Dictionary(Box::new(ArrowDataType::Int32), Box::new(item_type));
+        // SAFETY: the keys are in bounds for the three-value child; its offsets, covered above,
+        // are the only invalid part.
         let array_data = unsafe {
             ArrayData::builder(data_type.clone())
                 .len(3)
+                .add_buffer(Buffer::from_slice_ref([0_i32, 1, 2]))
                 .add_child_data(child_data)
                 .build_unchecked()
         };
@@ -598,6 +623,142 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("FixedSizeList<Struct> is not enabled by the selected file format")
+        );
+    }
+
+    /// Released 2.1 and 2.2 readers cannot parse the `decimal:32` and `decimal:64`
+    /// logical types, so only the 2.3 grammar builds encoders for them, at any depth.
+    #[rstest]
+    #[case::decimal32(ArrowDataType::Decimal32(9, 2), false)]
+    #[case::decimal64(ArrowDataType::Decimal64(18, 2), false)]
+    #[case::fixed_size_list(
+        ArrowDataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", ArrowDataType::Decimal32(9, 2), true)),
+            2
+        ),
+        false
+    )]
+    #[case::struct_child(ArrowDataType::Struct(ArrowFields::from(vec![ArrowField::new(
+        "price",
+        ArrowDataType::Decimal64(18, 2),
+        true
+    )])), false)]
+    #[case::packed_struct_child(ArrowDataType::Struct(ArrowFields::from(vec![ArrowField::new(
+        "amount",
+        ArrowDataType::Decimal32(9, 2),
+        true
+    )])), true)]
+    fn test_decimal32_and_decimal64_require_v2_3(
+        #[case] data_type: ArrowDataType,
+        #[case] is_packed: bool,
+        #[values(TestEncoding::StructuralU16, TestEncoding::StructuralU32)] encoding: TestEncoding,
+    ) {
+        let arrow_field = ArrowField::new("price", data_type.clone(), true);
+        let arrow_field = if is_packed {
+            arrow_field.with_metadata(HashMap::from([(
+                crate::constants::PACKED_STRUCT_META_KEY.to_string(),
+                "true".to_string(),
+            )]))
+        } else {
+            arrow_field
+        };
+        let field = Field::try_from(&arrow_field).unwrap();
+        let strategy = test_encoding_strategy(encoding);
+        let err = create_test_field_encoder(
+            strategy.as_ref(),
+            &field,
+            &mut ColumnIndexSequence::default(),
+            &EncodingOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "{encoding} {data_type}: {err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("field 'price'")
+                && message.contains("write Decimal32 and Decimal64 columns with file version 2.3"),
+            "{encoding} {data_type}: {message}"
+        );
+
+        let strategy = test_encoding_strategy(TestEncoding::StructuralSparse);
+        create_test_field_encoder(
+            strategy.as_ref(),
+            &field,
+            &mut ColumnIndexSequence::default(),
+            &EncodingOptions::default(),
+        )
+        .unwrap();
+    }
+
+    /// The 2.0 strategy builds child encoders without passing back through
+    /// `create_field_encoder`, so the check has to cover every nested shape.
+    #[rstest]
+    #[case::decimal32(ArrowDataType::Decimal32(9, 2), false)]
+    #[case::fixed_size_list(
+        ArrowDataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", ArrowDataType::Decimal32(9, 2), true)),
+            2
+        ),
+        false
+    )]
+    #[case::list_of_fixed_size_list(
+        ArrowDataType::List(Arc::new(ArrowField::new(
+            "item",
+            ArrowDataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", ArrowDataType::Decimal64(18, 2), true)),
+                2
+            ),
+            true
+        ))),
+        false
+    )]
+    #[case::struct_child(ArrowDataType::Struct(ArrowFields::from(vec![ArrowField::new(
+        "inner",
+        ArrowDataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", ArrowDataType::Decimal64(18, 2), true)),
+            2
+        ),
+        true
+    )])), false)]
+    #[case::packed_struct_child(ArrowDataType::Struct(ArrowFields::from(vec![ArrowField::new(
+        "amount",
+        ArrowDataType::Decimal32(9, 2),
+        true
+    )])), true)]
+    fn test_decimal32_and_decimal64_rejected_by_v2_0(
+        #[case] data_type: ArrowDataType,
+        #[case] is_packed: bool,
+    ) {
+        let arrow_field = ArrowField::new("price", data_type.clone(), true);
+        let arrow_field = if is_packed {
+            arrow_field.with_metadata(HashMap::from([(
+                crate::constants::PACKED_STRUCT_META_KEY.to_string(),
+                "true".to_string(),
+            )]))
+        } else {
+            arrow_field
+        };
+        let field = Field::try_from(&arrow_field).unwrap();
+        let strategy = test_encoding_strategy(TestEncoding::Array);
+        let err = create_test_field_encoder(
+            strategy.as_ref(),
+            &field,
+            &mut ColumnIndexSequence::default(),
+            &EncodingOptions::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "{data_type}: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("write Decimal32 and Decimal64 columns with file version 2.3"),
+            "{data_type}: {err}"
         );
     }
 }

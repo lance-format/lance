@@ -25,6 +25,42 @@ use crate::format::{IndexMetadata, pb};
 
 pub const MEM_WAL_INDEX_NAME: &str = "__lance_mem_wal";
 
+/// Name of the legacy MemWAL directory, used when the index carries no `dir_id`.
+const LEGACY_MEM_WAL_DIR: &str = "_mem_wal";
+
+/// Check whether a directory name is reserved for a MemWAL index.
+///
+/// Both legacy and directory-ID names are recognized case-insensitively.
+///
+/// ```
+/// # use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
+/// assert!(is_mem_wal_dir_name("_mem_wal"));
+/// assert!(is_mem_wal_dir_name("_a1b2c3d4_MEM_WAL"));
+/// ```
+pub fn is_mem_wal_dir_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == LEGACY_MEM_WAL_DIR
+        || name
+            .strip_prefix('_')
+            .and_then(|name| name.strip_suffix(LEGACY_MEM_WAL_DIR))
+            .is_some_and(|dir_id| !dir_id.is_empty())
+}
+
+/// Name of the MemWAL directory for `dir_id`: `_{dir_id}_mem_wal`, or the
+/// legacy `_mem_wal` when `dir_id` is empty.
+///
+/// ```
+/// # use lance_table::system_index::mem_wal::mem_wal_dir_name;
+/// assert_eq!(mem_wal_dir_name("a1b2c3d4"), "_a1b2c3d4_mem_wal");
+/// ```
+pub fn mem_wal_dir_name(dir_id: &str) -> String {
+    if dir_id.is_empty() {
+        LEGACY_MEM_WAL_DIR.to_string()
+    } else {
+        format!("_{dir_id}{LEGACY_MEM_WAL_DIR}")
+    }
+}
+
 /// Type alias for shard identifier (UUID v4).
 pub type ShardId = Uuid;
 
@@ -33,7 +69,9 @@ pub type ShardId = Uuid;
 pub struct SsTable {
     pub generation: u64,
     pub path: String,
-    /// Payload size of the rows, as the writer's MemTable accounted for them.
+    /// Payload size of the rows, as the writer's MemTable accounted for them,
+    /// plus the payload of the blob values the generation keeps in packed and
+    /// dedicated sidecar files.
     ///
     /// An estimate of the payload, not a bound on what reading the SSTable
     /// costs: it excludes the per-array structure a reader materializes, so a
@@ -253,6 +291,17 @@ pub struct ShardManifest {
     /// Lifecycle status (drop-table 2PC). Defaults to `Active`; preserved
     /// across claims via `..base` so only fresh constructions set it.
     pub status: ShardStatus,
+    /// The operation holding the seal; set with `Sealed`, cleared on unseal.
+    pub sealed_by: Option<SealedBy>,
+}
+
+/// The holder of a shard's seal, persisted in [`ShardManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedBy {
+    /// Caller-chosen id of the operation that sealed the shard.
+    pub txn: String,
+    /// When the seal was taken, in Unix milliseconds.
+    pub sealed_at_millis: i64,
 }
 
 impl ShardManifest {
@@ -293,6 +342,10 @@ impl From<&ShardManifest> for pb::ShardManifest {
             current_generation: rm.current_generation,
             sstables: rm.sstables.iter().map(|sstable| sstable.into()).collect(),
             status: rm.status.to_i32(),
+            sealed_by: rm.sealed_by.as_ref().map(|sealed_by| pb::SealedBy {
+                txn: sealed_by.txn.clone(),
+                sealed_at_millis: sealed_by.sealed_at_millis,
+            }),
         }
     }
 }
@@ -322,6 +375,10 @@ impl TryFrom<pb::ShardManifest> for ShardManifest {
             current_generation: rm.current_generation,
             sstables: rm.sstables.into_iter().map(SsTable::from).collect(),
             status: ShardStatus::from_i32(rm.status),
+            sealed_by: rm.sealed_by.map(|sealed_by| SealedBy {
+                txn: sealed_by.txn,
+                sealed_at_millis: sealed_by.sealed_at_millis,
+            }),
         })
     }
 }
@@ -406,6 +463,17 @@ pub struct MemWalIndexDetails {
     /// an individual writer may still override any value at runtime in its
     /// own (non-persisted) `ShardWriterConfig`.
     pub writer_config_defaults: HashMap<String, String>,
+    /// Names this MemWAL's storage directory (`_{dir_id}_mem_wal/`; empty is
+    /// the legacy `_mem_wal/`). Minted once per initialization, so unlike the
+    /// index UUID, which every rewrite re-mints, it identifies one incarnation.
+    pub dir_id: String,
+}
+
+impl MemWalIndexDetails {
+    /// Whether anything has been compacted; until then no index can be behind.
+    pub fn tracks_coverage(&self) -> bool {
+        !self.compacted_sstables.is_empty() || !self.index_catchup.is_empty()
+    }
 }
 
 impl From<&MemWalIndexDetails> for pb::MemWalIndexDetails {
@@ -424,6 +492,7 @@ impl From<&MemWalIndexDetails> for pb::MemWalIndexDetails {
                 .collect(),
             index_catchup: details.index_catchup.iter().map(|icp| icp.into()).collect(),
             writer_config_defaults: details.writer_config_defaults.clone(),
+            dir_id: details.dir_id.clone(),
         }
     }
 }
@@ -454,6 +523,7 @@ impl TryFrom<pb::MemWalIndexDetails> for MemWalIndexDetails {
                 .map(IndexCatchupProgress::try_from)
                 .collect::<lance_core::Result<_>>()?,
             writer_config_defaults: details.writer_config_defaults,
+            dir_id: details.dir_id,
         })
     }
 }
@@ -515,6 +585,23 @@ pub fn open_mem_wal_index(index: IndexMetadata) -> Result<Arc<MemWalIndex>> {
     )?)))
 }
 
+/// Rejects with [`Error::StaleMemWal`] unless `indices` carries the MemWAL
+/// `dir_id`. Runs at manifest build, so it also catches commits that never rebase.
+pub fn check_mem_wal_dir_id(indices: &[IndexMetadata], dir_id: &str) -> Result<()> {
+    let Some(index) = indices.iter().find(|idx| idx.name == MEM_WAL_INDEX_NAME) else {
+        return Err(Error::stale_mem_wal(format!(
+            "the MemWAL `{dir_id}` this commit was built for was removed"
+        )));
+    };
+    let current = load_mem_wal_index_details(index.clone())?.dir_id;
+    if current != dir_id {
+        return Err(Error::stale_mem_wal(format!(
+            "the MemWAL `{dir_id}` this commit was built for was replaced by `{current}`"
+        )));
+    }
+    Ok(())
+}
+
 /// Update `compacted_sstables` in the MemWAL index.
 ///
 /// Called from the final data-changing merge-insert commit for a compaction
@@ -536,9 +623,21 @@ pub fn update_mem_wal_index_compacted_sstables(
     if new_compacted_sstables.is_empty() {
         return Ok(());
     }
+    check_distinct_compacted_shards(&new_compacted_sstables)?;
+    let pos = mem_wal_index_position_for_progress(indices)?;
+    // Validated against a copy so a rejected update leaves `indices` exactly as
+    // the caller passed it.
+    let mut details = load_mem_wal_index_details(indices[pos].clone())?;
+    advance_compacted_sstables(&mut details, new_compacted_sstables)?;
+    // Replaced in place so the index list keeps its order.
+    indices[pos] = new_mem_wal_index_meta(dataset_version, details)?;
+    Ok(())
+}
 
+/// Refuse an SSTable compaction update that advances one shard twice.
+pub fn check_distinct_compacted_shards(new_compacted_sstables: &[CompactedSsTable]) -> Result<()> {
     let mut seen_shards = HashSet::with_capacity(new_compacted_sstables.len());
-    for sstable in &new_compacted_sstables {
+    for sstable in new_compacted_sstables {
         if !seen_shards.insert(sstable.shard_id) {
             return Err(Error::invalid_input(format!(
                 "Duplicate shard {} in one SSTable compaction update; each shard \
@@ -547,11 +646,16 @@ pub fn update_mem_wal_index_compacted_sstables(
             )));
         }
     }
+    Ok(())
+}
 
+/// Where the MemWAL index sits in `indices`, which recording compaction
+/// progress requires.
+pub fn mem_wal_index_position_for_progress(indices: &[IndexMetadata]) -> Result<usize> {
     // Default details would describe a table with no MemWAL shards at all, so
     // the recorded generation would name a shard nothing can corroborate.
     // Refuse instead of inventing metadata.
-    let pos = indices
+    indices
         .iter()
         .position(|idx| idx.name == MEM_WAL_INDEX_NAME)
         .ok_or_else(|| {
@@ -560,12 +664,16 @@ pub fn update_mem_wal_index_compacted_sstables(
                  does not exist on this table",
                 MEM_WAL_INDEX_NAME
             ))
-        })?;
+        })
+}
 
-    // Validated against a copy so a rejected update leaves `indices` exactly as
-    // the caller passed it.
-    let mut details = load_mem_wal_index_details(indices[pos].clone())?;
-
+/// Record `new_compacted_sstables` in `details`, one generation per shard.
+/// The shards must already be distinct; see
+/// [`check_distinct_compacted_shards`].
+pub fn advance_compacted_sstables(
+    details: &mut MemWalIndexDetails,
+    new_compacted_sstables: Vec<CompactedSsTable>,
+) -> Result<()> {
     for new_sstable in new_compacted_sstables {
         match details
             .compacted_sstables
@@ -583,9 +691,6 @@ pub fn update_mem_wal_index_compacted_sstables(
             None => details.compacted_sstables.push(new_sstable),
         }
     }
-
-    // Replaced in place so the index list keeps its order.
-    indices[pos] = new_mem_wal_index_meta(dataset_version, details)?;
     Ok(())
 }
 
@@ -614,6 +719,8 @@ pub fn new_mem_wal_index_meta(
         base_id: None,
         // Memory WAL index is inline (no files)
         files: None,
+        clustering_id: None,
+        metadata: Default::default(),
     })
 }
 
@@ -656,5 +763,44 @@ mod tests {
         assert_eq!(encoded.physical_rows, Some(10));
         assert_eq!(encoded.primary_key_bytes, Some(80));
         assert_eq!(SsTable::from(encoded), recorded);
+    }
+
+    /// The seal's holder and the MemWAL `dir_id` survive the round trip; a
+    /// manifest without a holder decodes as unsealed by anyone.
+    #[test]
+    fn the_seal_holder_and_dir_id_survive_the_round_trip() {
+        let sealed = ShardManifest {
+            shard_id: Uuid::new_v4(),
+            version: 3,
+            shard_spec_id: 0,
+            shard_field_values: HashMap::new(),
+            writer_epoch: 4,
+            replay_after_wal_entry_position: 0,
+            wal_entry_position_last_seen: 0,
+            current_generation: 1,
+            sstables: vec![],
+            status: ShardStatus::Sealed,
+            sealed_by: Some(SealedBy {
+                txn: "txn-1".to_string(),
+                sealed_at_millis: 1_700_000_000_000,
+            }),
+        };
+        let decoded = ShardManifest::try_from(pb::ShardManifest::from(&sealed)).unwrap();
+        assert_eq!(decoded, sealed);
+
+        let unsealed = ShardManifest {
+            status: ShardStatus::Active,
+            sealed_by: None,
+            ..sealed
+        };
+        let decoded = ShardManifest::try_from(pb::ShardManifest::from(&unsealed)).unwrap();
+        assert_eq!(decoded.sealed_by, None);
+
+        let details = MemWalIndexDetails {
+            dir_id: "a1b2c3d4".to_string(),
+            ..Default::default()
+        };
+        let decoded = MemWalIndexDetails::try_from(pb::MemWalIndexDetails::from(&details)).unwrap();
+        assert_eq!(decoded.dir_id, "a1b2c3d4");
     }
 }

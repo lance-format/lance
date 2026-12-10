@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Cgroup-aware memory budgets and write sizing for FTS builds and merges.
+
+use std::sync::Arc;
+
+use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
+use lance_core::{Error, Result};
+
+use super::{
+    InvertedIndexParams, LANCE_FTS_NUM_SHARDS, LANCE_FTS_PARTITION_SIZE,
+    LANCE_FTS_WRITE_QUEUE_SIZE, MERGE_WORKING_SET_DEN, MERGE_WORKING_SET_NUM, POSTING_BATCH_BYTES,
+};
+use crate::scalar::IndexStore;
+use crate::scalar::inverted::index::POSTING_READ_CHUNK_TARGET_BYTES;
+
+const MIN_CONSTRAINED_WORKER_SHARE_BYTES: u64 = 32 << 20;
+const MAX_CONSTRAINED_DEFAULT_WORKERS: usize = 2;
+const MIN_CONSTRAINED_WRITE_BUFFER_BYTES: u64 = 1 << 20;
+const MAX_CONSTRAINED_WRITE_BUFFER_BYTES: u64 = 8 << 20;
+const MIN_CONSTRAINED_POSTING_BATCH_BYTES: u64 = 512 << 10;
+const MIN_CONSTRAINED_READ_CHUNK_BYTES: u64 = 1 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PartitionWriteOptions {
+    pub(super) posting_batch_bytes: usize,
+    pub(super) write_queue_size: usize,
+    pub(super) sequential_writes: bool,
+}
+
+impl Default for PartitionWriteOptions {
+    fn default() -> Self {
+        Self {
+            posting_batch_bytes: POSTING_BATCH_BYTES,
+            write_queue_size: (*LANCE_FTS_WRITE_QUEUE_SIZE).max(1),
+            sequential_writes: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FtsBuildMemoryPolicy {
+    pub(super) worker_memory_limit_bytes: u64,
+    /// Hard single-document rejection limit. `None` when the flush threshold was
+    /// lowered automatically by constrained-cgroup sizing so valid documents above
+    /// the soft flush target are accepted and immediately flushed regardless of
+    /// whether they arrive first or after a smaller document.
+    pub(super) single_doc_memory_limit_bytes: Option<u64>,
+    pub(super) write_buffer_bytes: Option<u64>,
+    pub(super) write_options: PartitionWriteOptions,
+    pub(super) constrained_cgroup_limit: Option<u64>,
+}
+
+fn env_var_present(name: &str) -> bool {
+    std::env::var_os(name).is_some()
+}
+
+pub(super) fn resolve_num_workers_for_limit(
+    params: &InvertedIndexParams,
+    max_workers: usize,
+    env_num_shards: Option<usize>,
+    default_num_shards: usize,
+    cgroup_limit: Option<u64>,
+) -> usize {
+    let max_workers = max_workers.max(1);
+    if let Some(requested) = params.num_workers {
+        return requested.clamp(1, max_workers);
+    }
+    if let Some(env_workers) = env_num_shards {
+        return env_workers.clamp(1, max_workers);
+    }
+    if let Some(limit) = constrained_cgroup_limit_bytes(cgroup_limit) {
+        let total_budget = (limit / 4).max(1);
+        let by_memory = (total_budget / MIN_CONSTRAINED_WORKER_SHARE_BYTES) as usize;
+        return by_memory
+            .clamp(1, MAX_CONSTRAINED_DEFAULT_WORKERS)
+            .min(max_workers);
+    }
+    default_num_shards.clamp(1, max_workers)
+}
+
+pub(super) fn resolve_build_memory_policy(
+    params: &InvertedIndexParams,
+    num_workers: usize,
+) -> FtsBuildMemoryPolicy {
+    let env_partition_size =
+        env_var_present("LANCE_FTS_PARTITION_SIZE").then(|| *LANCE_FTS_PARTITION_SIZE);
+    let env_write_queue =
+        env_var_present("LANCE_FTS_WRITE_QUEUE_SIZE").then(|| *LANCE_FTS_WRITE_QUEUE_SIZE);
+    resolve_build_memory_policy_for_limit(
+        params,
+        num_workers,
+        env_partition_size,
+        *LANCE_FTS_PARTITION_SIZE,
+        env_write_queue,
+        *LANCE_FTS_WRITE_QUEUE_SIZE,
+        cgroup_memory_limit_bytes(),
+    )
+}
+
+pub(super) fn resolve_build_memory_policy_for_limit(
+    params: &InvertedIndexParams,
+    num_workers: usize,
+    env_partition_size_mib: Option<u64>,
+    default_partition_size_mib: u64,
+    env_write_queue_size: Option<usize>,
+    default_write_queue_size: usize,
+    cgroup_limit: Option<u64>,
+) -> FtsBuildMemoryPolicy {
+    let num_workers = num_workers.max(1) as u64;
+    let constrained = constrained_cgroup_limit_bytes(cgroup_limit);
+
+    let (worker_memory_limit_bytes, single_doc_memory_limit_bytes) =
+        if let Some(memory_limit_mb) = params.memory_limit_mb {
+            let limit = (memory_limit_mb << 20) / num_workers;
+            (limit, Some(limit))
+        } else if let Some(env_mib) = env_partition_size_mib {
+            let limit = env_mib << 20;
+            (limit, Some(limit))
+        } else if let Some(limit) = constrained {
+            let total_budget = (limit / 4).max(1);
+            let worker_limit = (total_budget / (num_workers.saturating_mul(2))).max(1);
+            (worker_limit, None)
+        } else {
+            let limit = default_partition_size_mib << 20;
+            (limit, Some(limit))
+        };
+
+    let (write_buffer_bytes, write_options) = if let Some(limit) = constrained {
+        let clamped_limit = limit.max(1);
+        let write_buffer = (limit / 64)
+            .clamp(
+                MIN_CONSTRAINED_WRITE_BUFFER_BYTES,
+                MAX_CONSTRAINED_WRITE_BUFFER_BYTES,
+            )
+            .min(clamped_limit);
+        let posting_batch = (limit / 64)
+            .clamp(
+                MIN_CONSTRAINED_POSTING_BATCH_BYTES,
+                POSTING_BATCH_BYTES as u64,
+            )
+            .min(clamped_limit) as usize;
+        let write_queue = env_write_queue_size.unwrap_or(1).max(1);
+        (
+            Some(write_buffer),
+            PartitionWriteOptions {
+                posting_batch_bytes: posting_batch.max(1),
+                write_queue_size: write_queue,
+                sequential_writes: true,
+            },
+        )
+    } else {
+        (
+            None,
+            PartitionWriteOptions {
+                posting_batch_bytes: POSTING_BATCH_BYTES,
+                write_queue_size: env_write_queue_size
+                    .unwrap_or(default_write_queue_size)
+                    .max(1),
+                sequential_writes: false,
+            },
+        )
+    };
+
+    FtsBuildMemoryPolicy {
+        worker_memory_limit_bytes,
+        single_doc_memory_limit_bytes,
+        write_buffer_bytes,
+        write_options,
+        constrained_cgroup_limit: constrained,
+    }
+}
+
+pub(super) fn resolve_finalize_budget_bytes_for_limit(
+    params: &InvertedIndexParams,
+    memory_limit_bytes: u64,
+    env_partition_size_mib: Option<u64>,
+    cgroup_limit: Option<u64>,
+) -> u64 {
+    if let Some(mb) = params.memory_limit_mb {
+        return mb << 20;
+    }
+    let default_budget =
+        memory_limit_bytes.saturating_mul(MERGE_WORKING_SET_NUM / MERGE_WORKING_SET_DEN + 1);
+    if env_partition_size_mib.is_some() {
+        return default_budget;
+    }
+    if let Some(limit) = constrained_cgroup_limit_bytes(cgroup_limit) {
+        return (limit / 4).max(1);
+    }
+    if let Some(limit) = cgroup_limit {
+        return default_budget.min((limit / 2).max(1));
+    }
+    default_budget
+}
+
+pub(super) fn resolve_finalize_budget_bytes(
+    params: &InvertedIndexParams,
+    memory_limit_bytes: u64,
+) -> u64 {
+    let env_partition_size =
+        env_var_present("LANCE_FTS_PARTITION_SIZE").then(|| *LANCE_FTS_PARTITION_SIZE);
+    resolve_finalize_budget_bytes_for_limit(
+        params,
+        memory_limit_bytes,
+        env_partition_size,
+        cgroup_memory_limit_bytes(),
+    )
+}
+
+pub(super) fn resolve_num_workers_with_cgroup(
+    params: &InvertedIndexParams,
+    max_workers: usize,
+) -> usize {
+    let env_num_shards = env_var_present("LANCE_FTS_NUM_SHARDS").then(|| *LANCE_FTS_NUM_SHARDS);
+    resolve_num_workers_for_limit(
+        params,
+        max_workers,
+        env_num_shards,
+        *LANCE_FTS_NUM_SHARDS,
+        cgroup_memory_limit_bytes(),
+    )
+}
+
+pub(in super::super) fn constrained_posting_read_chunk_target_bytes(
+    cgroup_limit: Option<u64>,
+) -> u64 {
+    if let Some(limit) = constrained_cgroup_limit_bytes(cgroup_limit) {
+        (limit / 64)
+            .clamp(
+                MIN_CONSTRAINED_READ_CHUNK_BYTES,
+                POSTING_READ_CHUNK_TARGET_BYTES,
+            )
+            .min(limit.max(1))
+    } else {
+        POSTING_READ_CHUNK_TARGET_BYTES
+    }
+}
+
+pub(super) fn bounded_write_store(
+    store: &dyn IndexStore,
+    write_buffer_bytes: Option<u64>,
+) -> Result<Arc<dyn IndexStore>> {
+    let Some(bytes) = write_buffer_bytes else {
+        return Ok(store.clone_arc());
+    };
+    match store.with_write_buffer_size(bytes.max(1)) {
+        Ok(bounded) => Ok(bounded),
+        Err(Error::NotSupported { .. }) => Ok(store.clone_arc()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_num_workers_for_limit_precedence() {
+        let default = InvertedIndexParams::default();
+        assert_eq!(
+            resolve_num_workers_for_limit(&default, 16, None, 16, None),
+            16
+        );
+        assert_eq!(
+            resolve_num_workers_for_limit(&default, 16, None, 16, Some(4 << 30)),
+            16
+        );
+        // 256 MiB -> total_budget = 64 MiB -> 2 workers
+        assert_eq!(
+            resolve_num_workers_for_limit(&default, 16, None, 16, Some(256 << 20)),
+            2
+        );
+        // 128 MiB -> total_budget = 32 MiB -> 1 worker
+        assert_eq!(
+            resolve_num_workers_for_limit(&default, 16, None, 16, Some(128 << 20)),
+            1
+        );
+        // Explicit env var overrides constrained cgroup
+        assert_eq!(
+            resolve_num_workers_for_limit(&default, 16, Some(6), 16, Some(256 << 20)),
+            6
+        );
+        // Explicit param overrides both env and cgroup
+        let explicit = InvertedIndexParams::default().num_workers(5);
+        assert_eq!(
+            resolve_num_workers_for_limit(&explicit, 16, Some(6), 16, Some(256 << 20)),
+            5
+        );
+    }
+
+    #[test]
+    fn test_resolve_build_memory_policy_for_limit_precedence() {
+        let default = InvertedIndexParams::default();
+
+        // Uncapped host preserves 2048 MiB default and hard single-doc limit.
+        let uncapped =
+            resolve_build_memory_policy_for_limit(&default, 16, None, 2048, None, 4, None);
+        assert_eq!(uncapped.worker_memory_limit_bytes, 2048 << 20);
+        assert_eq!(uncapped.single_doc_memory_limit_bytes, Some(2048 << 20));
+        assert_eq!(uncapped.write_buffer_bytes, None);
+        assert!(!uncapped.write_options.sequential_writes);
+        assert_eq!(uncapped.write_options.write_queue_size, 4);
+
+        // 256 MiB cgroup with 2 workers: 64 MiB total / (2 * 2) = 16 MiB soft flush target,
+        // no hard single-doc rejection, 4 MiB write buffer/batch, queue=1, sequential writes.
+        let constrained = resolve_build_memory_policy_for_limit(
+            &default,
+            2,
+            None,
+            2048,
+            None,
+            4,
+            Some(256 << 20),
+        );
+        assert_eq!(constrained.worker_memory_limit_bytes, 16 << 20);
+        assert_eq!(constrained.single_doc_memory_limit_bytes, None);
+        assert_eq!(constrained.write_buffer_bytes, Some(4 << 20));
+        assert_eq!(constrained.write_options.posting_batch_bytes, 4 << 20);
+        assert_eq!(constrained.write_options.write_queue_size, 1);
+        assert!(constrained.write_options.sequential_writes);
+
+        // Explicit memory_limit_mb preserves caller's hard single-doc limit even in 256 MiB cgroup.
+        let explicit = InvertedIndexParams::default().memory_limit_mb(64);
+        let policy = resolve_build_memory_policy_for_limit(
+            &explicit,
+            2,
+            None,
+            2048,
+            None,
+            4,
+            Some(256 << 20),
+        );
+        assert_eq!(policy.worker_memory_limit_bytes, 32 << 20);
+        assert_eq!(policy.single_doc_memory_limit_bytes, Some(32 << 20));
+
+        // Explicit env LANCE_FTS_PARTITION_SIZE and LANCE_FTS_WRITE_QUEUE_SIZE take precedence.
+        let env_override = resolve_build_memory_policy_for_limit(
+            &default,
+            2,
+            Some(128),
+            2048,
+            Some(3),
+            4,
+            Some(256 << 20),
+        );
+        assert_eq!(env_override.worker_memory_limit_bytes, 128 << 20);
+        assert_eq!(env_override.single_doc_memory_limit_bytes, Some(128 << 20));
+        assert_eq!(env_override.write_options.write_queue_size, 3);
+    }
+
+    #[test]
+    fn test_resolve_finalize_budget_bytes_for_limit() {
+        let default = InvertedIndexParams::default();
+        let worker_limit = 2048 << 20;
+        // Uncapped keeps 5 * worker_limit = 10 GiB.
+        assert_eq!(
+            resolve_finalize_budget_bytes_for_limit(&default, worker_limit, None, None),
+            5 * worker_limit
+        );
+        // 256 GiB host keeps 10 GiB.
+        assert_eq!(
+            resolve_finalize_budget_bytes_for_limit(&default, worker_limit, None, Some(256 << 30)),
+            5 * worker_limit
+        );
+        // 4 GiB pod caps finalize budget to limit / 2 = 2 GiB (instead of 10 GiB).
+        assert_eq!(
+            resolve_finalize_budget_bytes_for_limit(&default, worker_limit, None, Some(4 << 30)),
+            2 << 30
+        );
+        // 256 MiB cgroup caps finalize budget to limit / 4 = 64 MiB.
+        assert_eq!(
+            resolve_finalize_budget_bytes_for_limit(&default, 16 << 20, None, Some(256 << 20)),
+            64 << 20
+        );
+        // Explicit memory_limit_mb takes precedence.
+        let explicit = InvertedIndexParams::default().memory_limit_mb(96);
+        assert_eq!(
+            resolve_finalize_budget_bytes_for_limit(&explicit, 16 << 20, None, Some(256 << 20)),
+            96 << 20
+        );
+    }
+
+    #[test]
+    fn test_constrained_posting_read_chunk_target_bytes() {
+        assert_eq!(
+            constrained_posting_read_chunk_target_bytes(None),
+            POSTING_READ_CHUNK_TARGET_BYTES
+        );
+        assert_eq!(
+            constrained_posting_read_chunk_target_bytes(Some(4 << 30)),
+            POSTING_READ_CHUNK_TARGET_BYTES
+        );
+        assert_eq!(
+            constrained_posting_read_chunk_target_bytes(Some(256 << 20)),
+            4 << 20
+        );
+    }
+}

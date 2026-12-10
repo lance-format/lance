@@ -3,13 +3,16 @@
 
 //! Compose mapping readers along fragment lineage to reach live fragments.
 
+use super::lifecycle::DerivedIndexListing;
 use crate::Dataset;
+use crate::index::frag_reuse::MissingCoverageReason;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
+use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_table::format::IndexMetadata;
 use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
 use roaring::RoaringBitmap;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 mod cache;
@@ -33,16 +36,17 @@ fn check_reader_path() -> Result<()> {
 /// The returned coverage bitmaps are snapshot-derived query inputs and must
 /// never be persisted back to a manifest: stored segment metadata keeps its
 /// original provenance.
+///
 pub(super) async fn load_indices(
     dataset: &Dataset,
     fri: &IndexMetadata,
     indices: &[IndexMetadata],
-) -> Result<Arc<Vec<IndexMetadata>>> {
+) -> Result<DerivedIndexListing> {
     let mapping = FragmentReuseIndex::open(dataset, fri).await?;
     let mut groups: HashMap<&str, Vec<(usize, &IndexMetadata)>> = HashMap::new();
     let mut result = vec![None; indices.len()];
     for (position, index) in indices.iter().enumerate() {
-        if !super::index_is_usable(index) {
+        if !super::segment::index_is_usable(index) {
             continue;
         }
         // System indices are table-level metadata; the user-index coverage
@@ -62,31 +66,32 @@ pub(super) async fn load_indices(
                 .push((position, index));
         }
     }
-    // Third state, decided once: a dropped unknown transition loses the record
-    // of which fragments it touched, so no user-index segment's stored
-    // addresses can be proven translatable (supporting the remap plugin is
-    // necessary but not sufficient when the mapping itself is gone). Exclude
-    // every such segment up front (no coverage, scan fallback) rather than grant
-    // coverage a translator cannot honor, which would drop rows silently. System
-    // indices were already passed through above, and `may_need_translation`
-    // reports true in this state as well, so this is the same decision made
-    // explicitly here without consulting the plugin registry per segment.
-    let unsupported_history = mapping.ledger.has_unsupported_transitions();
+    let mut unverifiable = BTreeSet::new();
+    let mut empty_segments = HashSet::new();
     for members in groups.into_values() {
         let mut supported = Vec::with_capacity(members.len());
         for (position, index) in members {
-            if unsupported_history {
-                continue;
-            }
-            if mapping.may_need_translation(index.fragment_bitmap.as_ref()) {
-                let can_remap = segment_supports_batch_remapping(dataset, index)
-                    .await?
-                    .unwrap_or(false);
-                if index.fragment_bitmap.is_none() || !can_remap {
-                    continue;
+            match coverage_membership(dataset, &mapping, index).await {
+                CoverageMembership::Member => supported.push((position, index)),
+                CoverageMembership::ExcludedNoBatchRemapper
+                | CoverageMembership::ExcludedUnsupportedHistory
+                | CoverageMembership::Excluded(_) => {}
+                // Planning every query on the table must not fail for an
+                // unreadable marker. Treat the segment as unknown for THIS
+                // call only (no coverage, scan fallback) and mark the listing
+                // for re-derivation, so the next call reclassifies once the
+                // store answers again.
+                CoverageMembership::Unverifiable(error) => {
+                    log::warn!(
+                        "index {} (segment {}): could not read its format marker ({error}); \
+                         excluding it from coverage for this query, its fragments are \
+                         scanned until the read succeeds",
+                        index.name,
+                        index.uuid,
+                    );
+                    unverifiable.insert(index.name.clone());
                 }
             }
-            supported.push((position, index));
         }
         // Only usable segments may establish coverage. A destination needs all
         // contributing sources; every retained contributing segment must be queried.
@@ -106,6 +111,7 @@ pub(super) async fn load_indices(
             .zip(mapping.segment_coverage(&provenance))
         {
             if coverage.is_empty() {
+                empty_segments.insert(index.uuid);
                 continue;
             }
             let mut index = index.clone();
@@ -113,7 +119,11 @@ pub(super) async fn load_indices(
             result[position] = Some(index);
         }
     }
-    Ok(Arc::new(result.into_iter().flatten().collect()))
+    Ok(DerivedIndexListing {
+        indices: Arc::new(result.into_iter().flatten().collect()),
+        unverifiable,
+        empty_segments,
+    })
 }
 
 impl FragmentReuseIndex {
@@ -123,25 +133,89 @@ impl FragmentReuseIndex {
     }
 }
 
+/// Whether the tagged reader lets a user-index segment establish coverage for
+/// its logical index. None of the exclusions is a verdict that the segment
+/// covers nothing: each says this build cannot vouch for its translation.
+pub(super) enum CoverageMembership {
+    Member,
+    /// `Unsupported` because its stored addresses need translation and its
+    /// index type has no batch remapper in this build, whatever its files.
+    ExcludedNoBatchRemapper,
+    /// `Unsupported` because the history carries transitions this build
+    /// cannot interpret, so no user-index segment can be translated.
+    ExcludedUnsupportedHistory,
+    /// A reason specific to this segment: this build cannot translate its
+    /// files (`Unsupported`), or its details cannot be interpreted
+    /// (`Corrupt`).
+    Excluded(MissingCoverageReason),
+    /// Its format marker could not be read, so whether it can be translated
+    /// is unknown.
+    Unverifiable(Error),
+}
+
+/// The membership rule [`load_indices`] applies to every user-index segment,
+/// shared with callers that plan a composition the manifest does not list.
+pub(super) async fn coverage_membership(
+    dataset: &Dataset,
+    mapping: &FragmentReuseIndex,
+    index: &IndexMetadata,
+) -> CoverageMembership {
+    // A dropped unknown transition loses the record of which fragments it
+    // touched, so no user-index segment's stored addresses can be proven
+    // translatable (supporting the remap plugin is necessary but not
+    // sufficient when the mapping itself is gone). Exclude every such segment
+    // rather than grant coverage a translator cannot honor, which would drop
+    // rows silently. `may_need_translation` reports true in this state as
+    // well, so this is the same decision made without consulting the plugin
+    // registry per segment.
+    if !super::segment::index_is_usable(index) {
+        return CoverageMembership::Excluded(MissingCoverageReason::Unsupported);
+    }
+    if mapping.ledger.has_unsupported_transitions() {
+        return CoverageMembership::ExcludedUnsupportedHistory;
+    }
+    if !mapping.may_need_translation(index.fragment_bitmap.as_ref()) {
+        return CoverageMembership::Member;
+    }
+    match segment_supports_batch_remapping(dataset, index).await {
+        Ok(Some(true)) if index.fragment_bitmap.is_some() => CoverageMembership::Member,
+        Ok(Some(false)) if batch_remapping_is_decided_by_type(index) => {
+            CoverageMembership::ExcludedNoBatchRemapper
+        }
+        Ok(Some(_)) => CoverageMembership::Excluded(MissingCoverageReason::Unsupported),
+        Ok(None) => CoverageMembership::Excluded(MissingCoverageReason::Corrupt),
+        Err(error) => CoverageMembership::Unverifiable(error),
+    }
+}
+
+/// Whether [`segment_supports_batch_remapping`] answers for `index`'s type
+/// rather than for its own files: vector and inverted segments are decided by
+/// their file format, the other scalar types by their plugin.
+fn batch_remapping_is_decided_by_type(index: &IndexMetadata) -> bool {
+    index.index_details.as_ref().is_some_and(|details| {
+        !super::segment::segment_has_vector_details(index)
+            && !is_inverted_details_type(&details.type_url)
+    })
+}
+
 /// Whether this build can translate `index`'s stored addresses in batches:
 /// `Some(true)` when its type has a batch remapper, `Some(false)` when it
 /// does not, `None` when its details are missing or cannot be interpreted.
-pub(super) async fn segment_supports_batch_remapping(
+pub(crate) async fn segment_supports_batch_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
 ) -> Result<Option<bool>> {
     let Some(details) = index.index_details.as_ref() else {
         return Ok(None);
     };
-    if super::segment_has_vector_details(index) {
+    if super::segment::segment_has_vector_details(index) {
         return Ok(Some(
             super::frag_reuse_remapping::vector_supports_batch_remapping(dataset, index).await?,
         ));
     }
-    if details.type_url.ends_with("InvertedIndexDetails") {
-        return Ok(Some(
-            super::frag_reuse_remapping::inverted_supports_batch_remapping(dataset, index).await?,
-        ));
+    if is_inverted_details_type(&details.type_url) {
+        return super::frag_reuse_remapping::inverted_supports_batch_remapping(dataset, index)
+            .await;
     }
     Ok(super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
         .get_plugin_by_details(details)
@@ -161,6 +235,22 @@ pub struct SegmentPlanParts {
     /// pass through on their way to `coverage`: every transition whose
     /// resolved contributors include this segment.
     pub path: Vec<usize>,
+}
+
+/// Which stored rows a committed segment may translate: those starting in its
+/// stored bitmap or in a descendant of it, or passing through it on the way.
+/// Writers that merge segments store translated addresses under the union of
+/// the sources' stored bitmaps, so a row may start at a descendant.
+///
+/// Descendant membership admits a row stored at a descendant fragment without
+/// proving it originated from this segment's own source; it exists to keep
+/// segments written by merges of earlier versions readable.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SegmentOwnership {
+    /// The segment's stored bitmap in the manifest.
+    pub(crate) stored: RoaringBitmap,
+    /// Every fragment reachable from `stored` through retained transitions.
+    pub(crate) descendants: RoaringBitmap,
 }
 
 /// A validated FRI graph whose mapping payloads are opened only when needed.
@@ -188,7 +278,7 @@ impl FragmentReuseIndex {
         }
         Ok(Arc::new(Self {
             ledger,
-            live_fragments: dataset.fragment_bitmap.clone(),
+            live_fragments: dataset.table_state.fragment_bitmap.clone(),
             readers,
         }))
     }
@@ -218,6 +308,24 @@ impl FragmentReuseIndex {
                     .iter()
                     .any(|fragment| self.ledger.contains_fragment(fragment))
         })
+    }
+
+    /// The fragments of `stored` a reader can still relate to the live
+    /// fragments: those that are live or take part in a retained transition.
+    /// Any other was deleted outright off the history, and no reader translates
+    /// it. While the history carries transitions this build cannot interpret,
+    /// a fragment the retained ledger does not name may belong to a dropped
+    /// one, so all of `stored` is returned.
+    pub(crate) fn traceable_fragments(&self, stored: &RoaringBitmap) -> RoaringBitmap {
+        if self.ledger.has_unsupported_transitions() {
+            return stored.clone();
+        }
+        stored
+            .iter()
+            .filter(|&fragment| {
+                self.live_fragments.contains(fragment) || self.ledger.contains_fragment(fragment)
+            })
+            .collect()
     }
 
     /// Resolve each live fragment backwards to the nearest available index coverage.
@@ -340,6 +448,62 @@ impl FragmentReuseIndex {
             .collect()
     }
 
+    /// The ownership of a committed segment whose manifest bitmap is `stored`.
+    pub(crate) fn segment_ownership(&self, stored: &RoaringBitmap) -> SegmentOwnership {
+        SegmentOwnership {
+            stored: stored.clone(),
+            descendants: self.reachable(stored, true),
+        }
+    }
+
+    /// Every fragment reached from `fragments` through retained transitions,
+    /// following them to their destinations (`forward`) or to their sources.
+    /// Each transition is expanded once, so the walk is linear in the ledger.
+    fn reachable(&self, fragments: &RoaringBitmap, forward: bool) -> RoaringBitmap {
+        self.reachable_with_visits(fragments, forward).0
+    }
+
+    /// [`Self::reachable`] and the number of endpoint digests it visited.
+    fn reachable_with_visits(
+        &self,
+        fragments: &RoaringBitmap,
+        forward: bool,
+    ) -> (RoaringBitmap, usize) {
+        let transitions = self.ledger.transitions();
+        // Every endpoint on one side of a transition leads to the same
+        // transition, so it is expanded only the first time it is reached.
+        let mut expanded = vec![false; transitions.len()];
+        let mut reached = RoaringBitmap::new();
+        let mut visits = 0;
+        let mut pending: Vec<u32> = fragments.iter().collect();
+        while let Some(fragment) = pending.pop() {
+            let index = if forward {
+                self.ledger.consumer(fragment)
+            } else {
+                self.ledger.producer(fragment)
+            };
+            let Some(index) = index else {
+                continue;
+            };
+            if std::mem::replace(&mut expanded[index], true) {
+                continue;
+            }
+            let next = if forward {
+                transitions[index].destinations()
+            } else {
+                transitions[index].sources()
+            };
+            for digest in next {
+                visits += 1;
+                let id = digest.id as u32;
+                if reached.insert(id) {
+                    pending.push(id);
+                }
+            }
+        }
+        (reached, visits)
+    }
+
     /// The translation identity of one segment: a hash of everything that
     /// decides its translated output, so cached objects that embed translated
     /// addresses can be keyed by it and go cold only when that state changes.
@@ -361,14 +525,36 @@ impl FragmentReuseIndex {
         excluded: &RoaringBitmap,
         path: &[usize],
     ) -> [u8; 32] {
+        self.translation_fingerprint_with_ownership(coverage, excluded, None, path)
+    }
+
+    /// [`Self::translation_fingerprint`] of a segment translated under
+    /// `ownership`. Ownership is hashed with its descendants, and `excluded`
+    /// also hashed on `coverage` and its ancestors: an owned row starting in
+    /// `excluded` is dropped, which changes the output only for a start from
+    /// which `coverage` is reachable. Without ownership the identity is
+    /// unchanged from before ownership existed.
+    pub(crate) fn translation_fingerprint_with_ownership(
+        &self,
+        coverage: &RoaringBitmap,
+        excluded: &RoaringBitmap,
+        ownership: Option<&SegmentOwnership>,
+        path: &[usize],
+    ) -> [u8; 32] {
         let transitions = self.ledger.transitions();
-        let path_destinations: RoaringBitmap = path
+        let mut relevant: RoaringBitmap = path
             .iter()
             .flat_map(|&index| transitions[index].destinations())
             .map(|destination| destination.id as u32)
             .collect();
+        let tag: &[u8] = if ownership.is_some() {
+            relevant |= coverage | &self.reachable(coverage, false);
+            b"fri-translation/2"
+        } else {
+            b"fri-translation/1"
+        };
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"fri-translation/1");
+        hasher.update(tag);
         hasher.update(&[u8::from(self.ledger.has_unsupported_transitions())]);
         hasher.update(b"coverage");
         // The serialized form is canonical for a given set; the hasher
@@ -377,9 +563,17 @@ impl FragmentReuseIndex {
             .serialize_into(&mut hasher)
             .expect("hashing a bitmap cannot fail");
         hasher.update(b"excluded");
-        (excluded & path_destinations)
+        (excluded & relevant)
             .serialize_into(&mut hasher)
             .expect("hashing a bitmap cannot fail");
+        if let Some(ownership) = ownership {
+            hasher.update(b"ownership");
+            for bitmap in [&ownership.stored, &ownership.descendants] {
+                bitmap
+                    .serialize_into(&mut hasher)
+                    .expect("hashing a bitmap cannot fail");
+            }
+        }
         hasher.update(b"path");
         for &index in path {
             hasher.update(transitions[index].fingerprint());
@@ -390,25 +584,51 @@ impl FragmentReuseIndex {
     /// Remap physical row IDs through supported lineage, stopping at live fragments.
     /// Missing or deleted paths produce `None`. Input order and duplicates are preserved.
     pub async fn remap_row_ids(self: &Arc<Self>, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
-        self.remap_row_ids_excluding(row_ids, &RoaringBitmap::new())
+        self.remap_row_ids_excluding(row_ids, &RoaringBitmap::new(), None)
             .await
     }
 
     /// Drop paths that enter fragments supplied by other selected index segments.
     /// Check after each mapping, not only at live destinations: branches may reconverge.
-    /// Starting addresses are not excluded because legacy metadata can already describe
-    /// projected coverage rather than the original addresses stored in an index.
+    ///
+    /// Without `ownership` starting addresses are not excluded, because legacy
+    /// metadata can already describe projected coverage rather than the
+    /// original addresses stored in an index. With it, a row is kept only if
+    /// its start lies in the stored bitmap or its descendants, or some hop
+    /// output lies in the stored bitmap (projected legacy metadata). A row
+    /// whose start is in the stored bitmap or its descendants and in
+    /// `excluded_fragments` is dropped (a sibling's direct coverage wins at
+    /// the start as on every hop); any other start may still reach a
+    /// projected stored bitmap, which the per-hop exclusion guards.
     pub(super) async fn remap_row_ids_excluding(
         self: &Arc<Self>,
         row_ids: &[u64],
         excluded_fragments: &RoaringBitmap,
+        ownership: Option<&SegmentOwnership>,
     ) -> Result<Vec<Option<u64>>> {
+        let fragment = |row_id: u64| RowAddress::from(row_id).fragment_id();
         let mut result = Vec::with_capacity(row_ids.len());
         for batch in row_ids.chunks(64 * 1024) {
             let mut output: Vec<_> = batch.iter().copied().map(Some).collect();
+            let mut owned: Vec<bool> = batch
+                .iter()
+                .map(|&row_id| {
+                    ownership.is_none_or(|ownership| {
+                        ownership.stored.contains(fragment(row_id))
+                            || ownership.descendants.contains(fragment(row_id))
+                    })
+                })
+                .collect();
             let mut pending: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
             for (position, address) in output.iter_mut().enumerate() {
                 let current = RowAddress::from(batch[position]);
+                if ownership.is_some()
+                    && owned[position]
+                    && excluded_fragments.contains(current.fragment_id())
+                {
+                    *address = None;
+                    continue;
+                }
                 if self.live_fragments.contains(current.fragment_id()) {
                     continue;
                 }
@@ -439,6 +659,8 @@ impl FragmentReuseIndex {
                     });
                     output[position] = address;
                     if let Some(current) = address {
+                        owned[position] |= ownership
+                            .is_some_and(|ownership| ownership.stored.contains(fragment(current)));
                         let current = RowAddress::from(current);
                         if self.live_fragments.contains(current.fragment_id()) {
                             continue;
@@ -449,6 +671,11 @@ impl FragmentReuseIndex {
                             output[position] = None;
                         }
                     }
+                }
+            }
+            for (address, owned) in output.iter_mut().zip(owned) {
+                if !owned {
+                    *address = None;
                 }
             }
             result.extend(output);
@@ -472,7 +699,6 @@ async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReu
         let end = file
             .offset
             .checked_add(file.size)
-            .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| corrupt("external FRI range overflow"))?;
         let path = dataset
             .indice_files_dir(index)?
@@ -483,7 +709,7 @@ async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReu
             .await?
             .open(&path)
             .await?
-            .get_range(file.offset as usize..end)
+            .get_range_u64(file.offset..end)
             .await
             .map_err(Error::from)
     })
@@ -494,7 +720,7 @@ async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReu
 pub mod tests {
     use super::*;
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
-    use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+    use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
     use crate::session::index_caches::IndexMetadataKey;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow_array::types::Int32Type;
@@ -543,7 +769,7 @@ pub mod tests {
         }
         let batch = dataset
             .scan()
-            .with_row_id()
+            .with_row_address()
             .project_with_transform(&[("value", "i")])
             .unwrap()
             .try_into_batch()
@@ -620,7 +846,12 @@ pub mod tests {
             scan.with_fragments(source_fragments.clone());
             scan.try_into_batch().await.unwrap()
         };
-        let values = batch["i"].as_primitive::<Int32Type>();
+        // The detection fixtures name this column `id`.
+        let values = batch
+            .column_by_name("i")
+            .or_else(|| batch.column_by_name("id"))
+            .unwrap()
+            .as_primitive::<Int32Type>();
         let labels: Vec<_> = values.iter().map(|v| (v.unwrap() % 2) as u16).collect();
         let mut destinations = Vec::new();
         for label in 0..2 {
@@ -679,8 +910,13 @@ pub mod tests {
         }
         let id = Uuid::new_v4();
         let store = LanceIndexStore::with_format_version(
-            dataset.object_store.clone(),
-            dataset.base.clone().join("_fri").join(id.to_string()),
+            dataset.table_state.object_store.clone(),
+            dataset
+                .table_state
+                .base
+                .clone()
+                .join("_fri")
+                .join(id.to_string()),
             Arc::new(LanceCache::with_capacity(1024 * 1024)),
             lance_file::version::ConcreteFileVersion::V2_1,
         );
@@ -734,7 +970,12 @@ pub mod tests {
                 .indices_dir()
                 .join(uuid.to_string())
                 .join("details.binpb");
-            let mut writer = dataset.object_store.create(&path).await.unwrap();
+            let mut writer = dataset
+                .table_state
+                .object_store
+                .create(&path)
+                .await
+                .unwrap();
             writer.write_all(&content).await.unwrap();
             writer.shutdown().await.unwrap();
             field(
@@ -764,13 +1005,15 @@ pub mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            clustering_id: None,
+            metadata: Default::default(),
         };
         indices.push(fri.clone());
         let manifest = Arc::make_mut(&mut dataset.manifest);
         manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
         manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
         Arc::make_mut(&mut dataset.manifest).fragments = destinations.into();
-        dataset.fragment_bitmap = Arc::new(
+        dataset.table_state.fragment_bitmap = Arc::new(
             dataset
                 .manifest
                 .fragments
@@ -778,10 +1021,11 @@ pub mod tests {
                 .map(|f| f.id as u32)
                 .collect(),
         );
+        dataset.index_cache.clear().await;
         let key = IndexMetadataKey {
             version: dataset.manifest.version,
-            store_identity: &dataset.object_store.store_prefix,
-            e_tag: dataset.manifest_location.e_tag.as_deref(),
+            store_identity: &dataset.table_state.object_store.store_prefix,
+            e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
         };
         dataset
             .index_cache
@@ -793,20 +1037,28 @@ pub mod tests {
     // Maintenance and clone reopen the manifest instead of using the query cache.
     // Persist the assembled fixture without requiring the future rewrite writer.
     pub async fn persist_fixture(dataset: &mut Dataset, indices: Vec<IndexMetadata>) {
+        persist_fixture_with_transaction(dataset, indices, None).await;
+    }
+
+    pub async fn persist_fixture_with_transaction(
+        dataset: &mut Dataset,
+        indices: Vec<IndexMetadata>,
+        transaction: Option<lance_table::format::Transaction>,
+    ) {
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.version += 1;
         manifest.update_max_fragment_id();
         manifest.transaction_file = None;
         manifest.transaction_section = None;
         let location = crate::dataset::write_manifest_file(
-            &dataset.object_store,
-            dataset.commit_handler.as_ref(),
-            &dataset.base,
+            &dataset.table_state.object_store,
+            dataset.table_state.commit_handler.as_ref(),
+            &dataset.table_state.base,
             &mut manifest,
             Some(indices),
-            &crate::dataset::ManifestWriteConfig::default(),
-            dataset.manifest_location.naming_scheme,
-            None,
+            &lance_table::format::ManifestBuildConfig::default(),
+            dataset.table_state.manifest_location.naming_scheme,
+            transaction,
             false,
         )
         .await
@@ -825,7 +1077,7 @@ pub mod tests {
         .encode_to_vec();
         let mut fri = install(&mut dataset, content, destinations, false).await;
         fri.index_version = 2;
-        let indices = crate::index::load_all_indices(&dataset)
+        let indices = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
             .iter()
@@ -865,7 +1117,7 @@ pub mod tests {
         }
         .encode_to_vec();
         let fri = install(&mut dataset, content, destinations, false).await;
-        let indices = crate::index::load_all_indices(&dataset)
+        let indices = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
             .as_ref()
@@ -895,7 +1147,9 @@ pub mod tests {
             "{error}"
         );
         assert_eq!(dataset.manifest.version, version);
-        let indices = crate::index::load_all_indices(&dataset).await.unwrap();
+        let indices = crate::index::loading::load_all_indices(&dataset)
+            .await
+            .unwrap();
         assert_eq!(
             indices.iter().find(|index| index.uuid == fri.uuid),
             Some(&fri)
@@ -921,7 +1175,7 @@ pub mod tests {
         }
         .encode_to_vec();
         let fri = install(&mut dataset, content, destinations, external).await;
-        let indices = crate::index::load_all_indices(&dataset)
+        let indices = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
             .as_ref()
@@ -939,8 +1193,8 @@ pub mod tests {
         for mut target in [legacy, tagged] {
             let fragments = target.manifest.fragments.clone();
             let expected_indices = lance_table::io::manifest::read_manifest_indexes(
-                &target.object_store,
-                &target.manifest_location,
+                &target.table_state.object_store,
+                &target.table_state.manifest_location,
                 &target.manifest,
             )
             .await
@@ -950,8 +1204,8 @@ pub mod tests {
             assert_eq!(target.manifest.version, latest);
             assert_eq!(target.manifest.fragments, fragments);
             let restored_indices = lance_table::io::manifest::read_manifest_indexes(
-                &target.object_store,
-                &target.manifest_location,
+                &target.table_state.object_store,
+                &target.table_state.manifest_location,
                 &target.manifest,
             )
             .await
@@ -995,7 +1249,7 @@ pub mod tests {
         }
         .encode_to_vec();
         install(&mut dataset, content, destinations, false).await;
-        let indices = crate::index::load_all_indices(&dataset)
+        let indices = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
             .as_ref()
@@ -1005,13 +1259,13 @@ pub mod tests {
         manifest.reader_feature_flags &= !flag;
         manifest.writer_feature_flags &= !flag;
         let error = crate::dataset::write_manifest_file(
-            &dataset.object_store,
-            dataset.commit_handler.as_ref(),
-            &dataset.base,
+            &dataset.table_state.object_store,
+            dataset.table_state.commit_handler.as_ref(),
+            &dataset.table_state.base,
             &mut manifest,
             Some(indices),
             &Default::default(),
-            dataset.manifest_location.naming_scheme,
+            dataset.table_state.manifest_location.naming_scheme,
             None,
             false,
         )
@@ -1083,6 +1337,7 @@ pub mod tests {
             .unwrap();
         assert!(result[0].is_some_and(|a| {
             dataset
+                .table_state
                 .fragment_bitmap
                 .contains(RowAddress::from(a).fragment_id())
         }));
@@ -1117,7 +1372,9 @@ pub mod tests {
                 )
                 .await
                 .unwrap();
-                let indices = crate::index::load_all_indices(&dataset).await.unwrap();
+                let indices = crate::index::loading::load_all_indices(&dataset)
+                    .await
+                    .unwrap();
                 let fri = indices
                     .iter()
                     .find(|i| i.name == FRAG_REUSE_INDEX_NAME)
@@ -1155,7 +1412,7 @@ pub mod tests {
         }
         .encode_to_vec();
         let fri = install(&mut dataset, content, destinations, false).await;
-        let indices = crate::index::load_all_indices(&dataset)
+        let indices = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
             .as_ref()
@@ -1195,13 +1452,14 @@ pub mod tests {
         assert!(Arc::ptr_eq(&first.readers[0], &current.readers[0]));
         assert!(Arc::ptr_eq(
             &first.live_fragments,
-            &previous.fragment_bitmap
+            &previous.table_state.fragment_bitmap
         ));
         assert!(Arc::ptr_eq(
             &current.live_fragments,
-            &dataset.fragment_bitmap
+            &dataset.table_state.fragment_bitmap
         ));
-        let added = (&*dataset.fragment_bitmap - &*previous.fragment_bitmap)
+        let added = (&*dataset.table_state.fragment_bitmap
+            - &*previous.table_state.fragment_bitmap)
             .min()
             .unwrap();
         let added = u64::from(RowAddress::new_from_parts(added, 0));
@@ -1268,7 +1526,7 @@ pub mod tests {
             type_url: "/lance.table.FragmentReuseIndexDetails".into(),
             value: field(1, &content),
         }));
-        let mut indices = crate::index::load_all_indices(&dataset)
+        let mut indices = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
             .as_ref()
@@ -1307,7 +1565,8 @@ pub mod tests {
         let fri = install(&mut dataset, content, destinations, false).await;
         let first = FragmentReuseIndex::open(&dataset, &fri).await.unwrap();
         let mut rebound = dataset.clone();
-        rebound.object_store = Arc::new(dataset.object_store.as_ref().clone());
+        rebound.table_state.object_store =
+            Arc::new(dataset.table_state.object_store.as_ref().clone());
         let second = FragmentReuseIndex::open(&rebound, &fri).await.unwrap();
         assert!(Arc::ptr_eq(&first.ledger, &second.ledger));
         assert!(!Arc::ptr_eq(&first.readers[0], &second.readers[0]));
@@ -1497,7 +1756,13 @@ pub mod tests {
         orphan_user_index.fragment_bitmap = None;
 
         let indices = vec![fri.clone(), mem_wal.clone(), orphan_user_index.clone()];
-        let listing = load_indices(&dataset, &fri, &indices).await.unwrap();
+        let derived = load_indices(&dataset, &fri, &indices).await.unwrap();
+        assert!(
+            derived.unverifiable.is_empty(),
+            "every marker is readable in this fixture"
+        );
+        assert!(derived.empty_segments.is_empty());
+        let listing = derived.indices;
 
         assert!(
             listing.iter().any(|i| i.name == MEM_WAL_INDEX_NAME),
@@ -1728,6 +1993,85 @@ pub mod tests {
         );
     }
 
+    /// Live {4, 5}; the history names 0 to 5. Fragment 9 is neither: it was
+    /// deleted outright and is left out.
+    #[tokio::test]
+    async fn an_off_history_deleted_fragment_is_not_traceable() {
+        let reader = chain_reader().await;
+        assert_eq!(
+            reader.traceable_fragments(&RoaringBitmap::from_iter([0, 4, 9])),
+            RoaringBitmap::from_iter([0, 4])
+        );
+        assert!(
+            reader
+                .traceable_fragments(&RoaringBitmap::from_iter([9]))
+                .is_empty()
+        );
+    }
+
+    /// [`chain_reader`]'s history with {0, 1} -> {2, 3} recorded as a legacy
+    /// version and lifted, then the tagged {2, 3} -> {4, 5}; live {4, 5}. The
+    /// retired sources of the lifted record are traceable like any other;
+    /// fragment 9 is not.
+    #[tokio::test]
+    async fn a_retired_source_of_a_lifted_record_is_traceable() {
+        let digest = |id: u32| FragmentDigest {
+            id: u64::from(id),
+            physical_rows: 1,
+            num_deleted_rows: 0,
+        };
+        let changed_row_addrs = |sources: &[u32]| {
+            let mut bytes = Vec::new();
+            roaring::RoaringTreemap::from_iter(
+                sources
+                    .iter()
+                    .map(|&source| u64::from(RowAddress::new_from_parts(source, 0))),
+            )
+            .serialize_into(&mut bytes)
+            .unwrap();
+            bytes
+        };
+        let details = prost_types::Any {
+            type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+            value: field(
+                1,
+                &InlineContent {
+                    legacy_versions: vec![pb::fragment_reuse_index_details::Version {
+                        dataset_version: 1,
+                        groups: vec![pb::fragment_reuse_index_details::Group {
+                            changed_row_addrs: changed_row_addrs(&[0, 1]),
+                            old_fragments: vec![digest(0), digest(1)],
+                            new_fragments: vec![digest(2), digest(3)],
+                        }],
+                    }],
+                    transitions: vec![Transition {
+                        sources: vec![digest(2), digest(3)],
+                        destinations: vec![digest(4), digest(5)],
+                        mapping: Some(transition::Mapping::OrderedCompaction(
+                            pb::fragment_reuse_index_details::OrderedCompaction {
+                                changed_row_addrs: changed_row_addrs(&[2, 3]),
+                            },
+                        )),
+                    }],
+                }
+                .encode_to_vec(),
+            ),
+        };
+        let ledger = FragReuseLedger::decode(1, &details, |_| async { panic!("inline history") })
+            .await
+            .unwrap();
+        assert!(!ledger.has_unsupported_transitions());
+        let reader = FragmentReuseIndex {
+            ledger: Arc::new(ledger),
+            live_fragments: Arc::new(RoaringBitmap::from_iter([4, 5])),
+            readers: vec![],
+        };
+        assert_eq!(
+            reader.traceable_fragments(&RoaringBitmap::from_iter([0, 1, 4, 9])),
+            RoaringBitmap::from_iter([0, 1, 4])
+        );
+    }
+
     #[tokio::test]
     async fn segment_plans_excludes_the_sibling_direct_union() {
         let reader = chain_reader().await;
@@ -1871,7 +2215,7 @@ pub mod tests {
         let inputs = [0, 1, 2, 3, 9].map(|f| u64::from(RowAddress::new_from_parts(f, 1)));
         assert_eq!(
             mapping
-                .remap_row_ids_excluding(&inputs, &RoaringBitmap::from_iter([2]))
+                .remap_row_ids_excluding(&inputs, &RoaringBitmap::from_iter([2]), None)
                 .await
                 .unwrap(),
             vec![
@@ -1899,6 +2243,649 @@ pub mod tests {
                 .map(|coverage| coverage & mapping.live_fragments.as_ref())
                 .collect::<Vec<_>>(),
             vec![RoaringBitmap::new(), RoaringBitmap::from_iter([3])]
+        );
+    }
+
+    #[tokio::test]
+    async fn ownership_is_part_of_the_translation_identity() {
+        let reader = chain_reader().await;
+        let provenance = vec![
+            RoaringBitmap::from_iter([0]),
+            RoaringBitmap::from_iter([1]),
+            RoaringBitmap::from_iter([4]),
+        ];
+        let plans = reader.segment_plans(&provenance);
+        let ownership: Vec<_> = provenance
+            .iter()
+            .map(|stored| reader.segment_ownership(stored))
+            .collect();
+        // F0 and F1 are rewritten into F2 and F3, then into F4 and F5; F4 is
+        // never rewritten.
+        for ownership in &ownership[..2] {
+            assert_eq!(
+                ownership.descendants,
+                RoaringBitmap::from_iter([2, 3, 4, 5])
+            );
+        }
+        assert!(ownership[2].descendants.is_empty());
+
+        let fingerprint = |plan: &SegmentPlanParts,
+                           excluded: &RoaringBitmap,
+                           ownership: Option<&SegmentOwnership>| {
+            reader.translation_fingerprint_with_ownership(
+                &plan.coverage,
+                excluded,
+                ownership,
+                &plan.path,
+            )
+        };
+        let x = &plans[0];
+        let base = fingerprint(x, &x.excluded, Some(&ownership[0]));
+        assert_eq!(base, fingerprint(x, &x.excluded, Some(&ownership[0])));
+        assert_eq!(
+            fingerprint(x, &x.excluded, None),
+            reader.translation_fingerprint(&x.coverage, &x.excluded, &x.path),
+            "the public identity is the one without ownership"
+        );
+        assert_ne!(
+            base,
+            fingerprint(x, &x.excluded, None),
+            "admitting every resolved row differs from owning"
+        );
+        assert_ne!(
+            base,
+            fingerprint(x, &x.excluded, Some(&ownership[1])),
+            "a different stored bitmap changes the identity"
+        );
+        assert_ne!(
+            base,
+            fingerprint(
+                x,
+                &x.excluded,
+                Some(&reader.segment_ownership(&RoaringBitmap::from_iter([0, 99])))
+            ),
+            "a wider stored bitmap changes the identity"
+        );
+        // F1 is an ancestor of X's coverage: excluding it at the start
+        // matters only under ownership.
+        let mut on_source = x.excluded.clone();
+        on_source.remove(1);
+        assert_ne!(base, fingerprint(x, &on_source, Some(&ownership[0])));
+        assert_eq!(
+            fingerprint(x, &x.excluded, None),
+            fingerprint(x, &on_source, None)
+        );
+        let mut off_path = x.excluded.clone();
+        off_path.insert(99);
+        assert_eq!(
+            base,
+            fingerprint(x, &off_path, Some(&ownership[0])),
+            "an exclusion that cannot reach the coverage leaves the identity unchanged"
+        );
+    }
+
+    /// `(sources, destinations, kept)` of one ordered-compaction transition.
+    type CompactionStep<'a> = (&'a [(u32, u64)], &'a [(u32, u64)], &'a [(u32, u32)]);
+
+    /// An inline ordered-compaction history with loaded mapping readers. Each
+    /// transition is `(sources, destinations, kept)`: fragments as
+    /// `(id, physical_rows)` and the surviving source rows as
+    /// `(fragment, offset)`; a source row not kept was deleted.
+    async fn ordered_reader(
+        transitions: &[CompactionStep<'_>],
+        live: &[u32],
+    ) -> Arc<FragmentReuseIndex> {
+        let transitions = transitions
+            .iter()
+            .map(|&(sources, destinations, kept)| {
+                let mut changed_row_addrs = Vec::new();
+                roaring::RoaringTreemap::from_iter(kept.iter().map(|&(fragment, offset)| {
+                    u64::from(RowAddress::new_from_parts(fragment, offset))
+                }))
+                .serialize_into(&mut changed_row_addrs)
+                .unwrap();
+                let source = |&(id, physical_rows): &(u32, u64)| FragmentDigest {
+                    id: u64::from(id),
+                    physical_rows,
+                    num_deleted_rows: physical_rows
+                        - kept.iter().filter(|(fragment, _)| *fragment == id).count() as u64,
+                };
+                let destination = |&(id, physical_rows): &(u32, u64)| FragmentDigest {
+                    id: u64::from(id),
+                    physical_rows,
+                    num_deleted_rows: 0,
+                };
+                Transition {
+                    sources: sources.iter().map(source).collect(),
+                    destinations: destinations.iter().map(destination).collect(),
+                    mapping: Some(transition::Mapping::OrderedCompaction(
+                        pb::fragment_reuse_index_details::OrderedCompaction { changed_row_addrs },
+                    )),
+                }
+            })
+            .collect();
+        let details = prost_types::Any {
+            type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+            value: field(
+                1,
+                &InlineContent {
+                    legacy_versions: vec![],
+                    transitions,
+                }
+                .encode_to_vec(),
+            ),
+        };
+        let ledger = FragReuseLedger::decode(1, &details, |_| async { panic!("inline history") })
+            .await
+            .unwrap();
+        Arc::new(FragmentReuseIndex {
+            live_fragments: Arc::new(live.iter().copied().collect()),
+            readers: ledger
+                .transitions()
+                .iter()
+                .map(|t| {
+                    let Mapping::OrderedCompaction(remap) = t.mapping() else {
+                        unreachable!()
+                    };
+                    CachedMapping::uncached(Arc::new(OrderedCompactionMapping::new(remap.clone())))
+                })
+                .collect(),
+            ledger: Arc::new(ledger),
+        })
+    }
+
+    fn addr(fragment: u32, offset: u32) -> u64 {
+        u64::from(RowAddress::new_from_parts(fragment, offset))
+    }
+
+    /// Translate `inputs` as committed segment `segment` of the group
+    /// `provenance`, before the final coverage filter.
+    async fn translate_as(
+        mapping: &Arc<FragmentReuseIndex>,
+        provenance: &[RoaringBitmap],
+        segment: usize,
+        inputs: &[u64],
+    ) -> Vec<Option<u64>> {
+        let plan = &mapping.segment_plans(provenance)[segment];
+        let ownership = mapping.segment_ownership(&provenance[segment]);
+        mapping
+            .remap_row_ids_excluding(inputs, &plan.excluded, Some(&ownership))
+            .await
+            .unwrap()
+    }
+
+    /// `translate_as` without ownership: the admission before it existed.
+    async fn translate_unowned(
+        mapping: &Arc<FragmentReuseIndex>,
+        provenance: &[RoaringBitmap],
+        segment: usize,
+        inputs: &[u64],
+    ) -> Vec<Option<u64>> {
+        let plan = &mapping.segment_plans(provenance)[segment];
+        mapping
+            .remap_row_ids_excluding(inputs, &plan.excluded, None)
+            .await
+            .unwrap()
+    }
+
+    // {0,1} -> 25 and {10,11} -> 24; F0 holds two rows, the second deleted.
+    async fn merge_reader() -> Arc<FragmentReuseIndex> {
+        ordered_reader(
+            &[
+                (&[(0, 2), (1, 1)], &[(25, 2)], &[(0, 0), (1, 0)]),
+                (&[(10, 1), (11, 1)], &[(24, 2)], &[(10, 0), (11, 0)]),
+            ],
+            &[24, 25],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_start_joined_with_an_owned_fragment_is_dropped() {
+        // A was built over {10, 11} and narrowed to {11} when F10 was
+        // rewritten in place and re-indexed by B; {10, 11} -> 20 then joins
+        // them.
+        let mapping = ordered_reader(
+            &[(&[(10, 1), (11, 1)], &[(20, 2)], &[(10, 0), (11, 0)])],
+            &[20],
+        )
+        .await;
+        let provenance = [
+            RoaringBitmap::from_iter([11]),
+            RoaringBitmap::from_iter([10]),
+        ];
+        let plans = mapping.segment_plans(&provenance);
+        assert!(plans[0].coverage.contains(20));
+        assert!(plans[1].coverage.contains(20));
+        let a = translate_as(&mapping, &provenance, 0, &[addr(10, 0), addr(11, 0)]).await;
+        let b = translate_as(&mapping, &provenance, 1, &[addr(10, 0)]).await;
+        assert_eq!(a, vec![None, Some(addr(20, 1))]);
+        assert_eq!(b, vec![Some(addr(20, 0))]);
+        let mut served: Vec<_> = a.into_iter().chain(b).flatten().collect();
+        served.sort_unstable();
+        assert_eq!(
+            served,
+            vec![addr(20, 0), addr(20, 1)],
+            "each row exactly once"
+        );
+        // Without ownership A's stale row lands beside B's.
+        assert_eq!(
+            translate_unowned(&mapping, &provenance, 0, &[addr(10, 0), addr(11, 0)]).await,
+            vec![Some(addr(20, 0)), Some(addr(20, 1))]
+        );
+    }
+
+    #[tokio::test]
+    async fn projected_owner_with_source_sibling_keeps_its_rows() {
+        // {0, 1} -> {10, 11}. A names the projected {10} while its file still
+        // holds source addresses; B names {0, 1}.
+        let mapping = ordered_reader(
+            &[(&[(0, 1), (1, 1)], &[(10, 1), (11, 1)], &[(0, 0), (1, 0)])],
+            &[10, 11],
+        )
+        .await;
+        let provenance = [
+            RoaringBitmap::from_iter([10]),
+            RoaringBitmap::from_iter([0, 1]),
+        ];
+        let plans = mapping.segment_plans(&provenance);
+        assert_eq!(plans[0].coverage, RoaringBitmap::from_iter([10]));
+        assert_eq!(plans[1].coverage, RoaringBitmap::from_iter([11]));
+        let inputs = [addr(0, 0), addr(1, 0)];
+        let baseline = translate_unowned(&mapping, &provenance, 0, &inputs).await;
+        assert_eq!(baseline[0], Some(addr(10, 0)));
+        let current = translate_as(&mapping, &provenance, 0, &inputs).await;
+        assert_eq!(
+            current[0],
+            Some(addr(10, 0)),
+            "valid projected owner's row is lost"
+        );
+    }
+
+    #[tokio::test]
+    async fn translated_rows_need_ownership_on_their_path() {
+        let mapping = merge_reader().await;
+        // S owns {1, 10, 11}; the sibling owns {0}. Both cover F25.
+        let provenance = [
+            RoaringBitmap::from_iter([1, 10, 11]),
+            RoaringBitmap::from_iter([0]),
+        ];
+        let inputs = [
+            addr(0, 0),
+            addr(1, 0),
+            addr(10, 0),
+            addr(11, 0),
+            addr(25, 0),
+        ];
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            vec![
+                None,
+                Some(addr(25, 1)),
+                Some(addr(24, 0)),
+                Some(addr(24, 1)),
+                Some(addr(25, 0)),
+            ],
+            "S's row in the sibling's F0 is dropped at its start; a row S stores at F25 \
+             is admitted because F25 descends from S's stored bitmap, which keeps merged \
+             segments written by earlier versions readable and does not prove the row \
+             originated from S"
+        );
+        assert_eq!(
+            translate_as(&mapping, &provenance, 1, &inputs[..1]).await,
+            vec![Some(addr(25, 0))]
+        );
+        // The unrestricted remap still follows every path.
+        assert_eq!(
+            mapping.remap_row_ids(&inputs).await.unwrap(),
+            vec![
+                Some(addr(25, 0)),
+                Some(addr(25, 1)),
+                Some(addr(24, 0)),
+                Some(addr(24, 1)),
+                Some(addr(25, 0)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ownership_is_checked_across_a_chain() {
+        // {0} -> 20, then {20, 1} -> 25. Y owns {0}; S owns {1}.
+        let mapping = ordered_reader(
+            &[
+                (&[(0, 1)], &[(20, 1)], &[(0, 0)]),
+                (&[(20, 1), (1, 1)], &[(25, 2)], &[(20, 0), (1, 0)]),
+            ],
+            &[25],
+        )
+        .await;
+        let provenance = [RoaringBitmap::from_iter([1]), RoaringBitmap::from_iter([0])];
+        let inputs = [addr(0, 0), addr(1, 0)];
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            vec![None, Some(addr(25, 1))]
+        );
+        assert_eq!(
+            translate_as(&mapping, &provenance, 1, &inputs[..1]).await,
+            vec![Some(addr(25, 0))]
+        );
+    }
+
+    #[tokio::test]
+    async fn projected_ownership_admits_rows_by_their_final_fragment() {
+        let mapping = merge_reader().await;
+        // Legacy projected metadata: the bitmap names the destinations while
+        // the stored addresses are still the sources'.
+        let provenance = [RoaringBitmap::from_iter([24, 25])];
+        let inputs = [addr(0, 0), addr(1, 0), addr(10, 0), addr(11, 0)];
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            vec![
+                Some(addr(25, 0)),
+                Some(addr(25, 1)),
+                Some(addr(24, 0)),
+                Some(addr(24, 1)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn split_destinations_admit_only_owned_landings() {
+        // {0, 1} -> {2, 3}: F0's first two rows land in F2, its third in F3.
+        let split: CompactionStep<'_> = (
+            &[(0, 3), (1, 1)],
+            &[(2, 2), (3, 2)],
+            &[(0, 0), (0, 1), (0, 2), (1, 0)],
+        );
+        let provenance = [RoaringBitmap::from_iter([2]), RoaringBitmap::from_iter([3])];
+        let inputs = [addr(0, 0), addr(0, 2)];
+        let mapping = ordered_reader(&[split], &[2, 3]).await;
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            vec![Some(addr(2, 0)), None]
+        );
+        // A further {2, 3} -> 25 keeps the verdict made at the split.
+        let mapping = ordered_reader(
+            &[
+                split,
+                (
+                    &[(2, 2), (3, 2)],
+                    &[(25, 4)],
+                    &[(2, 0), (2, 1), (3, 0), (3, 1)],
+                ),
+            ],
+            &[25],
+        )
+        .await;
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            vec![Some(addr(25, 0)), None]
+        );
+        // Without the sibling in the group nothing is excluded; ownership
+        // alone drops the path through F3.
+        assert_eq!(
+            translate_as(&mapping, &provenance[..1], 0, &inputs).await,
+            vec![Some(addr(25, 0)), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn ownership_never_restores_a_deleted_row() {
+        let mapping = merge_reader().await;
+        let provenance = [RoaringBitmap::from_iter([0, 99])];
+        // F0's second row was deleted; F99 has no live path.
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &[addr(0, 1), addr(99, 0)]).await,
+            vec![None, None]
+        );
+    }
+
+    /// Layout written by merges of earlier versions: stored bitmap {0, 12},
+    /// rows already at the live addresses {10, 11, 12} after 0 -> {10, 11}.
+    const SPLIT_ZERO: CompactionStep<'static> = (&[(0, 2)], &[(10, 1), (11, 1)], &[(0, 0), (0, 1)]);
+    const MERGE_TEN_ELEVEN: CompactionStep<'static> =
+        (&[(10, 1), (11, 1)], &[(20, 2)], &[(10, 0), (11, 0)]);
+
+    #[tokio::test]
+    async fn merged_segments_admit_rows_at_descendants_of_their_bitmap() {
+        let provenance = [RoaringBitmap::from_iter([0, 12])];
+        let inputs = [addr(10, 0), addr(11, 0), addr(12, 0)];
+        let mapping = ordered_reader(&[SPLIT_ZERO], &[10, 11, 12]).await;
+        assert_eq!(
+            mapping.segment_plans(&provenance)[0].coverage,
+            RoaringBitmap::from_iter([10, 11, 12])
+        );
+        assert_eq!(
+            mapping.segment_ownership(&provenance[0]).descendants,
+            RoaringBitmap::from_iter([10, 11])
+        );
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            inputs.map(Some).to_vec()
+        );
+        // A later {10, 11} -> 20 keeps every row.
+        let mapping = ordered_reader(&[SPLIT_ZERO, MERGE_TEN_ELEVEN], &[12, 20]).await;
+        assert_eq!(
+            mapping.segment_plans(&provenance)[0].coverage,
+            RoaringBitmap::from_iter([12, 20])
+        );
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            vec![Some(addr(20, 0)), Some(addr(20, 1)), Some(addr(12, 0))]
+        );
+    }
+
+    #[tokio::test]
+    async fn rows_already_merged_at_a_descendant_stay_admitted() {
+        // Known limitation: in a layout written by a merge of an earlier version, the reader
+        // cannot tell a withdrawn-origin entry at F24 from a legitimate one; recovery is a rebuild.
+        let mapping = ordered_reader(
+            &[
+                (&[(2, 1), (3, 1)], &[(10, 1), (11, 1)], &[(2, 0), (3, 0)]),
+                (&[(0, 1), (1, 1)], &[(24, 2)], &[(0, 0), (1, 0)]),
+            ],
+            &[10, 11, 24],
+        )
+        .await;
+        let provenance = [RoaringBitmap::from_iter([0, 1, 10, 11])];
+        let inputs = [addr(10, 0), addr(11, 0), addr(24, 0), addr(24, 1)];
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            inputs.map(Some).to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sibling_on_a_descendant_takes_the_start() {
+        // D is built directly on F10, then {10, 11} -> 20.
+        let mapping = ordered_reader(&[SPLIT_ZERO, MERGE_TEN_ELEVEN], &[12, 20]).await;
+        let provenance = [
+            RoaringBitmap::from_iter([0, 12]),
+            RoaringBitmap::from_iter([10]),
+        ];
+        let plans = mapping.segment_plans(&provenance);
+        assert_eq!(plans[0].coverage, RoaringBitmap::from_iter([12, 20]));
+        assert_eq!(plans[1].coverage, RoaringBitmap::from_iter([20]));
+        assert_eq!(
+            mapping.segment_ownership(&provenance[0]).descendants,
+            RoaringBitmap::from_iter([10, 11, 20])
+        );
+        let inputs = [addr(10, 0), addr(11, 0), addr(12, 0)];
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            vec![None, Some(addr(20, 1)), Some(addr(12, 0))]
+        );
+        assert_eq!(
+            translate_as(&mapping, &provenance, 1, &inputs[..1]).await,
+            vec![Some(addr(20, 0))]
+        );
+    }
+
+    #[tokio::test]
+    async fn descendants_and_start_exclusion_follow_a_chain() {
+        // ... then {20, 12} -> 30.
+        let mapping = ordered_reader(
+            &[
+                SPLIT_ZERO,
+                MERGE_TEN_ELEVEN,
+                (
+                    &[(20, 2), (12, 1)],
+                    &[(30, 3)],
+                    &[(20, 0), (20, 1), (12, 0)],
+                ),
+            ],
+            &[30],
+        )
+        .await;
+        let inputs = [addr(10, 0), addr(11, 0), addr(12, 0)];
+        let alone = [RoaringBitmap::from_iter([0, 12])];
+        assert_eq!(
+            translate_as(&mapping, &alone, 0, &inputs).await,
+            vec![Some(addr(30, 0)), Some(addr(30, 1)), Some(addr(30, 2))]
+        );
+        // D built directly on F11 before the two compactions.
+        let provenance = [
+            RoaringBitmap::from_iter([0, 12]),
+            RoaringBitmap::from_iter([11]),
+        ];
+        assert!(mapping.segment_plans(&provenance)[0].coverage.contains(30));
+        assert_eq!(
+            translate_as(&mapping, &provenance, 0, &inputs).await,
+            vec![Some(addr(30, 0)), None, Some(addr(30, 2))]
+        );
+        assert_eq!(
+            translate_as(&mapping, &provenance, 1, &inputs[1..2]).await,
+            vec![Some(addr(30, 1))]
+        );
+    }
+
+    /// `(start, forward, reached)` of one walk.
+    type Walk<'a> = (&'a [u32], bool, &'a [u32]);
+    /// `(name, history, live fragments, walks)` of one ledger shape.
+    type Shape<'a> = (&'a str, &'a [CompactionStep<'a>], &'a [u32], &'a [Walk<'a>]);
+
+    #[tokio::test]
+    async fn reachable_follows_every_transition_on_the_path() {
+        let cases: [Shape<'_>; 4] = [
+            (
+                "chain",
+                &[
+                    (&[(0, 1)], &[(1, 1)], &[(0, 0)]),
+                    (&[(1, 1)], &[(2, 1)], &[(1, 0)]),
+                ],
+                &[2],
+                &[
+                    (&[0], true, &[1, 2]),
+                    (&[0, 1], true, &[1, 2]),
+                    (&[2], true, &[]),
+                    (&[2], false, &[0, 1]),
+                    (&[0], false, &[]),
+                ],
+            ),
+            (
+                "split",
+                &[(&[(0, 2)], &[(1, 1), (2, 1)], &[(0, 0), (0, 1)])],
+                &[1, 2],
+                &[
+                    (&[0], true, &[1, 2]),
+                    (&[1], false, &[0]),
+                    (&[1, 2], false, &[0]),
+                ],
+            ),
+            (
+                "join",
+                &[(&[(0, 1), (1, 1)], &[(2, 2)], &[(0, 0), (1, 0)])],
+                &[2],
+                &[
+                    (&[0], true, &[2]),
+                    (&[0, 1], true, &[2]),
+                    (&[2], false, &[0, 1]),
+                ],
+            ),
+            (
+                "diamond",
+                &[
+                    (&[(0, 2)], &[(1, 1), (2, 1)], &[(0, 0), (0, 1)]),
+                    (&[(1, 1), (2, 1)], &[(3, 2)], &[(1, 0), (2, 0)]),
+                ],
+                &[3],
+                &[
+                    (&[0], true, &[1, 2, 3]),
+                    (&[1], true, &[3]),
+                    (&[1, 2], true, &[3]),
+                    (&[3], false, &[0, 1, 2]),
+                    (&[1], false, &[0]),
+                ],
+            ),
+        ];
+        for (shape, steps, live, walks) in cases {
+            let mapping = ordered_reader(steps, live).await;
+            for &(start, forward, expected) in walks {
+                assert_eq!(
+                    mapping.reachable(&start.iter().copied().collect(), forward),
+                    expected.iter().copied().collect::<RoaringBitmap>(),
+                    "{shape}: from {start:?}, forward: {forward}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reachable_expands_a_wide_transition_once() {
+        const WIDTH: u32 = 2_000;
+        let sources: Vec<(u32, u64)> = (0..WIDTH).map(|id| (id, 1)).collect();
+        let destinations: Vec<(u32, u64)> = (WIDTH..2 * WIDTH).map(|id| (id, 1)).collect();
+        let kept: Vec<(u32, u32)> = (0..WIDTH).map(|id| (id, 0)).collect();
+        let mapping = ordered_reader(
+            &[(sources.as_slice(), destinations.as_slice(), kept.as_slice())],
+            &[],
+        )
+        .await;
+        let source_ids: RoaringBitmap = (0..WIDTH).collect();
+        let destination_ids: RoaringBitmap = (WIDTH..2 * WIDTH).collect();
+        let bound = 2 * WIDTH as usize;
+        for (start, forward, expected) in [
+            (&source_ids, true, &destination_ids),
+            (&destination_ids, false, &source_ids),
+        ] {
+            let (reached, visits) = mapping.reachable_with_visits(start, forward);
+            assert_eq!(&reached, expected, "forward: {forward}");
+            assert!(
+                visits <= bound,
+                "forward: {forward}: {visits} digest visits exceed {bound}"
+            );
+            assert_eq!(
+                visits, WIDTH as usize,
+                "forward: {forward}: the transition is expanded once"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn segments_owning_every_start_translate_as_before() {
+        let mapping = merge_reader().await;
+        let provenance = [
+            RoaringBitmap::from_iter([0, 1]),
+            RoaringBitmap::from_iter([10, 11]),
+        ];
+        for (segment, inputs) in [
+            (0, vec![addr(0, 0), addr(0, 1), addr(1, 0)]),
+            (1, vec![addr(10, 0), addr(11, 0)]),
+        ] {
+            assert_eq!(
+                translate_as(&mapping, &provenance, segment, &inputs).await,
+                translate_unowned(&mapping, &provenance, segment, &inputs).await
+            );
+        }
+        assert_eq!(
+            translate_as(
+                &mapping,
+                &provenance,
+                0,
+                &[addr(0, 0), addr(0, 1), addr(1, 0)]
+            )
+            .await,
+            vec![Some(addr(25, 0)), None, Some(addr(25, 1))]
         );
     }
 
@@ -1952,7 +2939,12 @@ pub mod tests {
             .join(uuid.to_string())
             .join("details.binpb");
         let details = if external {
-            let mut writer = dataset.object_store.create(&details_path).await.unwrap();
+            let mut writer = dataset
+                .table_state
+                .object_store
+                .create(&details_path)
+                .await
+                .unwrap();
             writer.write_all(&content).await.unwrap();
             writer.shutdown().await.unwrap();
             field(
@@ -1982,6 +2974,8 @@ pub mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            clustering_id: None,
+            metadata: Default::default(),
         };
         // Installed by writing the manifest directly: the commit chokepoint
         // (correctly) refuses a hand-built tagged entry, and no writer of this
@@ -2054,8 +3048,8 @@ pub mod tests {
         assert_eq!(dataset.manifest.writer_feature_flags & flag, flag);
 
         let indices = lance_table::io::manifest::read_manifest_indexes(
-            &dataset.object_store,
-            &dataset.manifest_location,
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
         .await
@@ -2063,11 +3057,12 @@ pub mod tests {
         assert_eq!(indices.iter().find(|index| index.uuid == uuid), Some(&fri));
         if external {
             let bytes = dataset
+                .table_state
                 .object_store
                 .open(&details_path)
                 .await
                 .unwrap()
-                .get_range(0..content.len())
+                .get_range_u64(0..content.len() as u64)
                 .await
                 .unwrap();
             assert_eq!(bytes.as_ref(), content);

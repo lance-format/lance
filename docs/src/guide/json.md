@@ -160,10 +160,10 @@ Extracts a boolean value with strict type conversion.
 
 **Returns:** Boolean, null if conversion fails
 
-**Type Conversion:** Uses JSONB's strict `to_bool()` conversion:
+**Type Conversion:**
 - Numbers: 0 → false, non-zero → true
-- Strings: "true" → true, "false" → false (exact match required)
-- Other values may fail conversion
+- Strings: "true"/"yes" → true, "false"/"no" → false, case-insensitive
+- Other values are null
 
 **Example:**
 ```python
@@ -171,6 +171,31 @@ result = dataset.to_table(
     filter="json_get_bool(data, 'active') = true"
 )
 ```
+
+### Typed JSONPath Extraction
+
+`json_extract_string`, `json_extract_int`, `json_extract_float` and `json_extract_bool` evaluate a
+JSONPath, like `json_extract`, and return a typed value instead of serialized JSON text. They
+convert the value with the same rules as the matching `json_get_*` function.
+
+**Syntax:** `json_extract_int(json_column, json_path)`
+
+**Returns:** String, 64-bit integer, 64-bit float or boolean. The result is null if the path is
+not found, the value is JSON `null`, the value cannot be converted, or the path matches several
+values (which are selected as one array).
+
+**Example:**
+```python
+# Sample data: {"user": {"profile": {"name": "Alice"}, "age": 30}}
+result = dataset.to_table(
+    filter="json_extract_string(data, '$.user.profile.name') = 'Alice' "
+           "AND json_extract_int(data, '$.user.age') > 25"
+)
+```
+
+Use `json_get_*` for one literal key or array index; a key that contains `.` is only
+unambiguous there. Use `json_extract` when you need the JSON text of a nested value. These functions
+do not use a JSON index.
 
 ### Existence and Array Functions
 
@@ -199,9 +224,8 @@ Checks if a JSON array contains a specific value.
 **Returns:** Boolean
 
 **Comparison Logic:** 
-- Compares array elements as JSON strings
-- For string matching, tries both with and without quotes
-- Example: searching for 'python' matches both `"python"` and `python` in the array
+- An element matches if the value equals its JSON text, or for a string element, its content
+- Example: searching for `'python'` or `'"python"'` matches the element `"python"`, and `'say "hi"'` matches the element `"say \"hi\""`
 
 **Example:**
 ```python
@@ -219,8 +243,8 @@ Returns the length of a JSON array.
 
 **Returns:** 
 - Integer: length of the array
-- null: if path doesn't exist
-- Error: if path points to a non-array value
+- Integer: number of matched values, when the path matches more than one (the length of the array `json_extract` returns for the same path)
+- null: if path doesn't exist or points to a non-array value
 
 **Example:**
 ```python
@@ -281,7 +305,11 @@ result = dataset.to_table(filter="json_get_int(data, 'x') = 10")
     The JSON index matches queries by path literal. For example, if the index is built
     with `path="x"`, then the filter should also use `"x"` with a function such as
     `json_get_int(data, 'x')`. If the index is built with `path="$.user.name"`, then
-    the filter should use `json_extract(data, '$.user.name')`.
+    a filter such as `json_extract(data, '$.user.name') = '"Alice"'` can look up the
+    decoded string key `Alice`. Equality and `IN` can use canonical JSON string,
+    integer, or boolean literals that match the index type. The path may include
+    nested object keys and individual array positions. Range comparisons use
+    serialized text order, so they are evaluated on the rows.
 
 ### Full-Text Search on JSON Documents
 
@@ -419,7 +447,7 @@ complex_projects = dataset.to_table(
 1. **Choose the right function**: Use `json_get_*` functions for direct field access and type conversion; use `json_extract` for complex JSONPath queries.
 2. **Index frequently queried paths**: Use a JSON scalar index on frequently filtered paths before creating computed columns for the same fields.
 3. **Minimize deep nesting**: While Lance supports arbitrary nesting, flatter structures generally perform better.
-4. **Understand type conversion**: The `json_get_*` functions use strict type conversion, which may fail if types don't match. Plan your schema accordingly.
+4. **Understand type conversion**: The `json_get_*` functions use strict type conversion and return null for a value that does not convert. Plan your schema accordingly.
 5. **Array access**: When working with JSON arrays, you can access elements by index using numeric strings (e.g., "0", "1") with `json_get` functions.
 
 ## Integration with DataFusion

@@ -2,11 +2,56 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::search_memory::{CacheBacking, PostingAllocations};
 
-/// New type just to allow Positions implement DeepSizeOf so it can be put
-/// in the cache.
+/// The cached position stream and the serialized backing for a disk hit.
 #[derive(Clone)]
-pub struct Positions(pub(in super::super) CompressedPositionStorage);
+pub struct Positions(
+    pub(in super::super) CompressedPositionStorage,
+    pub(in super::super) Option<CacheBacking>,
+);
+
+impl Positions {
+    pub(in super::super) fn new(storage: CompressedPositionStorage) -> Self {
+        Self(storage, None)
+    }
+}
+
+/// Charge retained Arrow allocations once per cached group, including unused
+/// capacity and array objects. A slice keeps its backing allocation alive.
+pub(super) fn retained_cache_bytes(
+    array: &dyn Array,
+    context: &mut lance_core::deepsize::Context,
+) -> usize {
+    fn buffer_bytes(buffer: &Buffer, context: &mut lance_core::deepsize::Context) -> usize {
+        if context.mark_seen(buffer.data_ptr().as_ptr() as usize) {
+            buffer.capacity()
+        } else {
+            0
+        }
+    }
+    if !context.mark_seen(array as *const dyn Array as *const () as usize) {
+        return 0;
+    }
+    let null_bytes = array
+        .nulls()
+        .map(|nulls| buffer_bytes(nulls.inner().inner(), context))
+        .unwrap_or(0);
+    let children = match array.data_type() {
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            buffer_bytes(list.offsets().inner().inner(), context)
+                + retained_cache_bytes(list.values().as_ref(), context)
+        }
+        _ => array
+            .to_data()
+            .buffers()
+            .iter()
+            .map(|buffer| buffer_bytes(buffer, context))
+            .sum(),
+    };
+    std::mem::size_of_val(array) + null_bytes + children
+}
 
 /// Slice-aware cache-size charge for the Arrow array shapes stored in posting
 /// caches. [`Array::get_buffer_memory_size`] reports the full capacity of shared
@@ -263,22 +308,73 @@ impl DeepSizeOf for CompressedPositionStorage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SharedPositionStream {
     codec: PositionStreamCodec,
     block_offsets: Arc<[u32]>,
     // Stored with shared ownership so cache hits can clone position streams
     // without copying either offsets or bytes.
     bytes: bytes::Bytes,
+    retained_bytes: usize,
 }
+
+impl PartialEq for SharedPositionStream {
+    fn eq(&self, other: &Self) -> bool {
+        self.codec == other.codec
+            && self.block_offsets == other.block_offsets
+            && self.bytes == other.bytes
+    }
+}
+
+impl Eq for SharedPositionStream {}
 
 impl SharedPositionStream {
     pub fn new(codec: PositionStreamCodec, block_offsets: Vec<u32>, bytes: bytes::Bytes) -> Self {
         Self {
             codec,
             block_offsets: Arc::from(block_offsets.into_boxed_slice()),
+            retained_bytes: bytes.len(),
             bytes,
         }
+    }
+
+    pub(super) fn from_arrow(
+        codec: PositionStreamCodec,
+        block_offsets: Vec<u32>,
+        values: LargeBinaryArray,
+    ) -> Self {
+        debug_assert_eq!(values.len(), 1);
+        let offset = values.value_offsets()[0] as usize;
+        let len = values.value_length(0) as usize;
+        let (_, buffer, _) = values.into_parts();
+        let capacity = buffer.capacity();
+        // Capacity alone is insufficient: custom owners can report a small
+        // visible span while retaining a much larger allocation. Consuming
+        // conversions certify unique standard ownership without copying.
+        // Permit at most one 64-byte alignment tail, charged in full.
+        let bytes = if capacity > 0 && capacity <= len.saturating_add(64) {
+            match buffer.into_vec::<u8>() {
+                Ok(bytes) => Ok(bytes::Bytes::from(bytes).slice(offset..offset + len)),
+                Err(buffer) => buffer.into_mutable().map(|buffer| {
+                    let buffer = arrow::buffer::ScalarBuffer::<u8>::from(
+                        Buffer::from(buffer).slice_with_length(offset, len),
+                    );
+                    bytes::Bytes::from_owner(buffer)
+                }),
+            }
+        } else {
+            Err(buffer)
+        };
+        let (bytes, retained_bytes) = match bytes {
+            Ok(bytes) => (bytes, capacity),
+            Err(buffer) => (
+                bytes::Bytes::copy_from_slice(&buffer[offset..offset + len]),
+                len,
+            ),
+        };
+        let mut stream = Self::new(codec, block_offsets, bytes);
+        stream.retained_bytes = retained_bytes;
+        stream
     }
 
     pub fn codec(&self) -> PositionStreamCodec {
@@ -313,7 +409,19 @@ impl SharedPositionStream {
     }
 
     pub fn size(&self) -> usize {
-        self.block_offsets.len() * std::mem::size_of::<u32>() + self.bytes.len()
+        self.block_offsets.len() * std::mem::size_of::<u32>() + self.retained_bytes
+    }
+
+    pub(super) fn add_allocations(
+        &self,
+        allocations: &mut PostingAllocations,
+        backing: Option<CacheBacking>,
+    ) {
+        allocations.add(
+            self.block_offsets.as_ptr() as usize,
+            2 * size_of::<usize>() + size_of_val(self.block_offsets.as_ref()),
+        );
+        allocations.add_buffer(self.bytes.as_ptr() as usize, self.retained_bytes, backing);
     }
 }
 
@@ -339,6 +447,28 @@ pub(in super::super) enum PostingListGroupStorage {
     Materialized(Vec<PostingList>),
 }
 
+/// Shared lazily decoded derived state for multi-block (`> 1` block) slots in a
+/// [`PackedPostingListGroup`]. Single-block slots (`<= 1` block) dominate sparse
+/// and Zipfian vocabularies and do not retain per-token `OnceLock` state in the
+/// cache group.
+#[derive(Debug)]
+pub(super) struct PackedMultiBlockStates {
+    /// Strictly increasing row indices in `batch` whose posting list has > 1 block.
+    pub(super) slots: Box<[u32]>,
+    /// Shared lazily decoded block-head arrays, aligned with `slots`.
+    pub(super) first_docs: Arc<[OnceLock<Box<[u32]>>]>,
+    first_docs_bytes: usize,
+    /// Shared lazily decoded impact skip data, aligned with `slots` when `IMPACT_COL` exists.
+    pub(super) impacts: Option<Box<[OnceLock<ImpactSkipData>]>>,
+}
+
+impl PackedMultiBlockStates {
+    #[inline]
+    fn slot_index(&self, slot: u32) -> Option<usize> {
+        self.slots.binary_search(&slot).ok()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in super::super) struct PackedPostingListGroup {
     pub(in super::super) batch: RecordBatch,
@@ -347,18 +477,23 @@ pub(in super::super) struct PackedPostingListGroup {
     // Every query builds one posting view per (partition, term), so what a
     // view reads is resolved from `batch` once: views neither search the
     // schema nor chase `ArrayRef`s into cold array objects. Only those buffers
-    // are kept, since each group holds them inline and prewarm caches one
-    // group per 128 dictionary rows of every partition.
+    // are kept, since each group holds them inline and prewarm caches compact
+    // contiguous ranges of dictionary rows.
     posting_offsets: OffsetBuffer<i32>,
     posting_blocks: LargeBinaryArray,
     // Inline (max_score, length) values; absent when the reader supplies them.
     metadata: Option<(ScalarBuffer<f32>, ScalarBuffer<u32>)>,
-    // The impact column position, read only when a slot first decodes its
-    // skip data, and those per-slot states.
-    impacts: Option<(usize, Arc<[OnceLock<ImpactSkipData>]>)>,
-    pub(super) first_docs_states: Arc<[OnceLock<Box<[u32]>>]>,
+    // The impact column position, read only when a slot builds impact skip data.
+    impact_column: Option<usize>,
+    // Shared lazy state for multi-block slots only; absent when every slot in
+    // the group has <= 1 posting block.
+    pub(super) multi_block_states: Option<Arc<PackedMultiBlockStates>>,
+    // Bounded lazy cache for keyed impact bounds on hot single-block slots;
+    // absent when the group has no impact column or no single-block slots.
+    pub(super) single_block_impact_cache: Option<Arc<SingleBlockImpactCache>>,
     pub(super) first_docs_state_capacity_bytes: usize,
     pub(super) impact_state_capacity_bytes: usize,
+    pub(in super::super) cache_backing: Option<CacheBacking>,
 }
 
 /// Position of the named column after checking that it is a non-null
@@ -405,7 +540,7 @@ impl DeepSizeOf for PostingListGroup {
                 .batch
                 .columns()
                 .iter()
-                .map(|column| sliced_cache_bytes(column.as_ref()))
+                .map(|column| retained_cache_bytes(column.as_ref(), context))
                 .sum::<usize>()
                 .saturating_add(group.first_docs_state_capacity_bytes)
                 .saturating_add(group.impact_state_capacity_bytes),
@@ -468,55 +603,102 @@ impl PostingListGroup {
         let postings = batch.column(posting_column).as_list::<i32>();
         let posting_offsets = postings.offsets().clone();
         let posting_blocks = postings.values().as_binary::<i64>().clone();
-        let total_posting_blocks = (0..batch.num_rows())
-            .map(|slot| postings.value_length(slot) as usize)
-            .sum::<usize>();
-        let first_docs_states: Arc<[OnceLock<Box<[u32]>>]> = (0..batch.num_rows())
-            .map(|_| OnceLock::new())
-            .collect::<Vec<_>>()
-            .into();
-        // Reserve the compact per-slot state slab and the block-head arrays it
-        // can lazily retain, so warming these derived values cannot grow the
-        // cache beyond its admission charge.
-        let first_docs_state_capacity_bytes = first_docs_states
-            .len()
-            .saturating_mul(std::mem::size_of::<OnceLock<Box<[u32]>>>())
-            .saturating_add(total_posting_blocks.saturating_mul(std::mem::size_of::<u32>()));
-        let (impacts, impact_state_capacity_bytes) = if let Some(impact_column) =
-            packed_list_column(&batch, IMPACT_COL)?
-        {
-            let impacts = batch.column(impact_column).as_list::<i32>();
-            let mut derived_cache_bytes = 0usize;
-            for slot in 0..batch.num_rows() {
-                let posting_blocks = postings.value_length(slot) as usize;
+        let impact_column = packed_list_column(&batch, IMPACT_COL)?;
+        let impact_list = impact_column.map(|col| batch.column(col).as_list::<i32>());
+
+        let mut multi_block_slots = Vec::new();
+        let mut multi_block_posting_blocks = 0usize;
+        let mut multi_block_impact_derived_bytes = 0usize;
+        let mut single_block_count = 0usize;
+        for slot in 0..batch.num_rows() {
+            let slot_blocks = postings.value_length(slot) as usize;
+            let impact_entries = if let Some(impacts) = impact_list {
                 let impact_entries = impacts.value_length(slot) as usize;
                 let expected_impact_entries =
-                    posting_blocks.saturating_add(posting_blocks.div_ceil(IMPACT_LEVEL1_BLOCKS));
+                    slot_blocks.saturating_add(slot_blocks.div_ceil(IMPACT_LEVEL1_BLOCKS));
                 if impact_entries != expected_impact_entries {
                     return Err(Error::index(format!(
-                        "packed posting group impact slot {slot} has {impact_entries} entries, expected {expected_impact_entries} for {posting_blocks} posting blocks"
+                        "packed posting group impact slot {slot} has {impact_entries} entries, expected {expected_impact_entries} for {slot_blocks} posting blocks"
                     )));
                 }
-                derived_cache_bytes = derived_cache_bytes.saturating_add(
-                    ImpactSkipData::derived_cache_bytes_for_entries(impact_entries),
-                );
+                Some(impact_entries)
+            } else {
+                None
+            };
+            if slot_blocks > 1 {
+                let slot_u32 = u32::try_from(slot).map_err(|_| {
+                    Error::index(format!("packed posting group slot {slot} exceeds u32"))
+                })?;
+                multi_block_slots.push(slot_u32);
+                multi_block_posting_blocks = multi_block_posting_blocks.saturating_add(slot_blocks);
+                if let Some(impact_entries) = impact_entries {
+                    multi_block_impact_derived_bytes = multi_block_impact_derived_bytes
+                        .saturating_add(ImpactSkipData::derived_cache_bytes_for_entries(
+                            impact_entries,
+                        ));
+                }
+            } else if slot_blocks == 1 {
+                single_block_count = single_block_count.saturating_add(1);
             }
+        }
 
-            let states: Arc<[OnceLock<ImpactSkipData>]> = (0..batch.num_rows())
-                .map(|_| OnceLock::new())
-                .collect::<Vec<_>>()
-                .into();
-            // Account up front for every allocation that the lazy states can
-            // eventually retain. The impact entry bytes themselves remain in
-            // `batch` and are already charged exactly once above.
-            let capacity_bytes = states
-                .len()
-                .saturating_mul(std::mem::size_of::<OnceLock<ImpactSkipData>>())
-                .saturating_add(derived_cache_bytes);
-            (Some((impact_column, states)), capacity_bytes)
-        } else {
-            (None, 0)
-        };
+        let (single_block_impact_cache, single_block_impact_capacity_bytes) =
+            if impact_column.is_some() && single_block_count > 0 {
+                (
+                    Some(Arc::new(SingleBlockImpactCache::new(single_block_count))),
+                    SingleBlockImpactCache::capacity_bytes(single_block_count),
+                )
+            } else {
+                (None, 0)
+            };
+
+        let (multi_block_states, first_docs_state_capacity_bytes, multi_block_impact_capacity) =
+            if multi_block_slots.is_empty() {
+                (None, 0, 0)
+            } else {
+                let count = multi_block_slots.len();
+                let slots = multi_block_slots.into_boxed_slice();
+                let first_docs: Arc<[OnceLock<Box<[u32]>>]> = (0..count)
+                    .map(|_| OnceLock::new())
+                    .collect::<Vec<_>>()
+                    .into();
+                let impacts = impact_column.map(|_| {
+                    (0..count)
+                        .map(|_| OnceLock::new())
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                });
+                // Reserve the multi-block state container, slot index, lazy
+                // first-docs slab, and block-head arrays it can retain so
+                // warming derived state cannot grow past admission charge.
+                let first_docs_capacity = 2 * std::mem::size_of::<usize>()
+                    + std::mem::size_of::<PackedMultiBlockStates>()
+                    + count.saturating_mul(std::mem::size_of::<u32>())
+                    + 2 * std::mem::size_of::<usize>()
+                    + count.saturating_mul(std::mem::size_of::<OnceLock<Box<[u32]>>>())
+                    + multi_block_posting_blocks.saturating_mul(std::mem::size_of::<u32>());
+                let impact_capacity = if impacts.is_some() {
+                    count
+                        .saturating_mul(std::mem::size_of::<OnceLock<ImpactSkipData>>())
+                        .saturating_add(multi_block_impact_derived_bytes)
+                } else {
+                    0
+                };
+                (
+                    Some(Arc::new(PackedMultiBlockStates {
+                        slots,
+                        first_docs_bytes: 2 * size_of::<usize>()
+                            + size_of_val(first_docs.as_ref())
+                            + multi_block_posting_blocks * size_of::<u32>(),
+                        first_docs,
+                        impacts,
+                    })),
+                    first_docs_capacity,
+                    impact_capacity,
+                )
+            };
+        let impact_state_capacity_bytes =
+            multi_block_impact_capacity.saturating_add(single_block_impact_capacity_bytes);
         let metadata = match (
             batch.column_by_name(MAX_SCORE_COL),
             batch.column_by_name(LENGTH_COL),
@@ -557,12 +739,70 @@ impl PostingListGroup {
                 posting_offsets,
                 posting_blocks,
                 metadata,
-                impacts,
-                first_docs_states,
+                impact_column,
+                multi_block_states,
+                single_block_impact_cache,
                 first_docs_state_capacity_bytes,
                 impact_state_capacity_bytes,
+                cache_backing: None,
             }),
         })
+    }
+
+    /// Validate dense DocId bounds across every slot in a packed group directly
+    /// on `POSTING_COL`, without constructing `PostingList` views or warming
+    /// lazy `ImpactSkipData` / `first_docs` states.
+    pub(super) fn validate_modern_doc_ids(
+        &self,
+        start_token_id: u32,
+        lengths: Option<&[u32]>,
+        num_docs: usize,
+    ) -> Result<()> {
+        match &self.storage {
+            PostingListGroupStorage::Packed(group) => {
+                let num_rows = group.batch.num_rows();
+                let mut validator = ModernPostingValidator::new(group.block_size);
+                for slot in 0..num_rows {
+                    let token_id = start_token_id + slot as u32;
+                    let length = match &group.metadata {
+                        Some((_, inline_lengths)) => inline_lengths[slot],
+                        None => lengths
+                            .and_then(|slice| slice.get(slot).copied())
+                            .ok_or_else(|| {
+                                Error::index(format!(
+                                    "packed posting group requires length metadata for token {token_id}"
+                                ))
+                            })?,
+                    };
+                    let block_start = group.posting_offsets[slot] as usize;
+                    let block_end = group.posting_offsets[slot + 1] as usize;
+                    let block_count = block_end - block_start;
+                    let last_block =
+                        (block_count > 0).then(|| group.posting_blocks.value(block_end - 1));
+                    validator.validate_compressed(
+                        last_block,
+                        block_count,
+                        length,
+                        group.posting_tail_codec,
+                        group.block_size,
+                        &format!("token id {token_id}"),
+                        num_docs,
+                    )?;
+                }
+                Ok(())
+            }
+            PostingListGroupStorage::Materialized(posting_lists) => {
+                for (slot, posting) in posting_lists.iter().enumerate() {
+                    let token_id = start_token_id + slot as u32;
+                    validate_modern_posting_doc_ids(
+                        posting,
+                        &format!("token id {token_id}"),
+                        num_docs,
+                    )?;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub(in super::super) fn len(&self) -> usize {
@@ -617,17 +857,57 @@ impl PostingListGroup {
                         })?,
                     ),
                 };
-                let impacts = group.impacts.as_ref().map(|(impact_column, states)| {
-                    states[slot]
-                        .get_or_init(|| {
-                            let impacts = group.batch.column(*impact_column).as_list::<i32>();
-                            let entries =
-                                list_slot(impacts.offsets(), impacts.values().as_binary(), slot);
-                            ImpactSkipData::new(entries, blocks.len())
-                                .expect("packed impact entry count was validated at construction")
-                        })
-                        .clone()
-                });
+                let multi_idx = if blocks.len() > 1 {
+                    let slot_u32 = u32::try_from(slot).map_err(|_| {
+                        Error::index(format!("packed posting group slot {slot} exceeds u32"))
+                    })?;
+                    group
+                        .multi_block_states
+                        .as_ref()
+                        .and_then(|states| states.slot_index(slot_u32))
+                } else {
+                    None
+                };
+                let first_docs = match (multi_idx, group.multi_block_states.as_ref()) {
+                    (Some(idx), Some(states)) => FirstDocsState::packed(
+                        states.first_docs.clone(),
+                        idx,
+                        states.first_docs_bytes,
+                    ),
+                    _ => FirstDocsState::inline_for_blocks(blocks.len()),
+                };
+                let impacts =
+                    group.impact_column.map(|impact_column| {
+                        let entries = || {
+                            let impacts = group.batch.column(impact_column).as_list::<i32>();
+                            list_slot(impacts.offsets(), impacts.values().as_binary(), slot)
+                        };
+                        match (multi_idx, group.multi_block_states.as_ref()) {
+                            (Some(idx), Some(states)) => states.impacts.as_ref().expect(
+                                "packed multi-block impact states must match impact_column",
+                            )[idx]
+                                .get_or_init(|| {
+                                    ImpactSkipData::new(entries(), blocks.len()).expect(
+                                        "packed impact entry count was validated at construction",
+                                    )
+                                })
+                                .clone(),
+                            _ if blocks.len() == 1 => {
+                                if let (Some(slot_u32), Some(sb_cache)) = (
+                                    u32::try_from(slot).ok().filter(|&s| s != u32::MAX),
+                                    group.single_block_impact_cache.as_ref(),
+                                ) {
+                                    sb_cache.get_or_insert(slot_u32, entries)
+                                } else {
+                                    ImpactSkipData::new(entries(), 1).expect(
+                                        "packed impact entry count was validated at construction",
+                                    )
+                                }
+                            }
+                            _ => ImpactSkipData::new(entries(), blocks.len())
+                                .expect("packed impact entry count was validated at construction"),
+                        }
+                    });
                 Ok(Some(PostingList::Compressed(
                     CompressedPostingList::new_packed_slot(
                         blocks,
@@ -636,9 +916,9 @@ impl PostingListGroup {
                         group.posting_tail_codec,
                         group.block_size,
                         impacts,
-                        group.first_docs_states.clone(),
-                        slot,
-                    ),
+                        first_docs,
+                    )
+                    .with_cache_backing(group.cache_backing),
                 )))
             }
         }

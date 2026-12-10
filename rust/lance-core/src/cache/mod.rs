@@ -46,27 +46,41 @@
 //!    `codec.deserialize(reader)` on get to persist entries across restarts.
 
 pub mod backend;
+mod backend_metrics;
 mod backend_uri;
 pub mod codec;
+mod diagnostics;
 mod entry_io;
 mod key;
 mod moka;
+mod prewarm;
 mod priority;
 mod quick;
 pub use priority::PriorityEntries;
 mod registry;
+pub mod telemetry;
 
-pub use backend::{CacheBackend, CacheEntry, CacheTier};
+pub use backend::{CacheBackend, CacheEntry, CacheLoader, CacheTier, ImmediateCacheRead};
 pub use backend_uri::{build_from_uri, parse_backend_uri};
 pub use codec::{
     CacheCodec, CacheCodecImpl, CacheDecode, CacheMissReason, CacheRangeReader, MAGIC,
     has_cache_envelope,
 };
+pub use diagnostics::{
+    CacheActivity, CacheBackendDiagnostics, CacheBackendKind, CacheByTypeDiagnostics,
+    CacheDiagnostics, CacheLoadOrigin, CacheLoadOutcome, CacheMetricsKind, CacheOccupancyByType,
+    CacheOperationContext, CacheSnapshotMode, CacheTypeActivity, CacheTypeOccupancy,
+    CacheWarmActivity, MAX_CACHE_TYPE_SERIES,
+};
 pub use entry_io::{CacheEntryReader, CacheEntryWriter};
 pub use key::{CACHE_KEY_FORMAT, CacheKeySchema, CacheNamespace, InternalCacheKey, KeyBuilder};
-pub use moka::MokaCacheBackend;
+pub use moka::{MokaCacheBackend, MokaCacheBackendBuilder};
+pub use prewarm::{CacheEntryOwner, CachePrewarmPolicy, IndexFileRegistration};
+use prewarm::{PREWARM, ScopedPrewarm};
 pub use quick::{QuickCacheBackend, QuickCacheShardPolicy, recommended_cache_shards};
 pub use registry::{BackendBuildFn, BackendConfig, build_from_config, register_backend};
+#[cfg(feature = "metrics")]
+pub use telemetry::{describe_metrics, histogram_bounds, refresh_metrics};
 
 use std::any::TypeId;
 use std::borrow::Cow;
@@ -140,6 +154,15 @@ pub trait CacheKey {
         builder.write_str(self.key().as_ref());
     }
 
+    /// Reuse a canonical key already computed for this namespace.
+    ///
+    /// Most keys should keep the default and use [`LanceCache::prepare_key`]
+    /// when repeated reads justify retaining the digest. A returned key must
+    /// match this key's schema, fields, value type, and the supplied namespace.
+    fn precomputed_key(&self, _namespace: CacheNamespace) -> Option<InternalCacheKey> {
+        None
+    }
+
     /// Per-key cache policy, defaulting to the value type's codec.
     fn codec_for_key(&self) -> Option<CacheCodec> {
         Self::codec()
@@ -155,6 +178,68 @@ pub trait CacheKey {
     /// by value is cheap — no allocation needed.
     fn codec() -> Option<CacheCodec> {
         None
+    }
+}
+
+/// A typed key with its canonical digest prepared for one cache namespace.
+///
+/// Use [`LanceCache::prepare_key`] or [`WeakLanceCache::prepare_key`] to create
+/// one. It retains neither the cache nor its value, so eviction and weak-cache
+/// lifetimes are unchanged. Using it in another namespace safely recomputes
+/// the digest from the original logical key.
+/// The logical key's identity must remain immutable after preparation.
+#[derive(Clone, Debug)]
+pub struct PreparedCacheKey<K> {
+    logical: K,
+    namespace: CacheNamespace,
+    physical: InternalCacheKey,
+}
+
+impl<K: CacheKey> PreparedCacheKey<K> {
+    fn new(namespace: CacheNamespace, logical: K) -> Self {
+        let mut builder = KeyBuilder::new(namespace, K::stable_type_id(), K::schema());
+        logical.write_key(&mut builder);
+        Self {
+            logical,
+            namespace,
+            physical: builder.finish(),
+        }
+    }
+}
+
+impl<K: CacheKey> CacheKey for PreparedCacheKey<K> {
+    type ValueType = K::ValueType;
+
+    fn key(&self) -> Cow<'_, str> {
+        self.logical.key()
+    }
+
+    fn type_name() -> &'static str {
+        K::type_name()
+    }
+
+    fn stable_type_id() -> &'static str {
+        K::stable_type_id()
+    }
+
+    fn schema() -> CacheKeySchema {
+        K::schema()
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        self.logical.write_key(builder);
+    }
+
+    fn precomputed_key(&self, namespace: CacheNamespace) -> Option<InternalCacheKey> {
+        (namespace == self.namespace).then_some(self.physical)
+    }
+
+    fn codec_for_key(&self) -> Option<CacheCodec> {
+        self.logical.codec_for_key()
+    }
+
+    fn codec() -> Option<CacheCodec> {
+        K::codec()
     }
 }
 
@@ -220,25 +305,180 @@ where
 #[derive(Debug)]
 struct CacheState {
     backend: Arc<dyn CacheBackend>,
+    #[cfg(feature = "metrics")]
+    cache_kind: CacheMetricsKind,
+    #[cfg(feature = "metrics")]
+    backend_kind: CacheBackendKind,
     hits: AtomicU64,
     misses: AtomicU64,
+    hits_at_clear: AtomicU64,
+    misses_at_clear: AtomicU64,
+    clear_epoch: AtomicU64,
+    native_hits: std::sync::atomic::AtomicU64,
+    native_misses: std::sync::atomic::AtomicU64,
+    activity: diagnostics::ActivityCounters,
+    type_activity: diagnostics::TypeActivityRegistry,
     entry_size_accessors: RwLock<HashMap<TypeId, CacheEntrySizeAccessor>>,
 }
 
 impl CacheState {
-    fn new(backend: Arc<dyn CacheBackend>) -> Self {
+    fn new(backend: Arc<dyn CacheBackend>, cache_kind: CacheMetricsKind) -> Self {
+        let backend_kind = backend.diagnostics().kind;
+        telemetry::register_backend(&backend);
         Self {
             backend,
+            #[cfg(feature = "metrics")]
+            cache_kind,
+            #[cfg(feature = "metrics")]
+            backend_kind,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            hits_at_clear: AtomicU64::new(0),
+            misses_at_clear: AtomicU64::new(0),
+            clear_epoch: AtomicU64::new(0),
+            native_hits: std::sync::atomic::AtomicU64::new(0),
+            native_misses: std::sync::atomic::AtomicU64::new(0),
+            activity: Default::default(),
+            type_activity: diagnostics::TypeActivityRegistry::new(cache_kind, backend_kind),
             entry_size_accessors: RwLock::new(HashMap::new()),
         }
+    }
+
+    #[inline]
+    fn record_hit(&self, by_type: diagnostics::TypeActivityHandle) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.record_native_hit(by_type);
+    }
+
+    #[inline]
+    fn record_native_hit(&self, by_type: diagnostics::TypeActivityHandle) {
+        self.native_hits.fetch_add(1, Ordering::Relaxed);
+        self.type_activity.record_hit(by_type);
+        #[cfg(feature = "metrics")]
+        {
+            self.type_activity
+                .note_event(by_type, self.cache_kind, self.backend_kind);
+            let type_key = self.type_activity.lookup_metric_key(by_type, true);
+            telemetry::lookup(type_key);
+        }
+    }
+
+    #[inline]
+    fn record_miss(&self, by_type: diagnostics::TypeActivityHandle) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.record_native_miss(by_type);
+    }
+
+    #[inline]
+    fn record_native_miss(&self, by_type: diagnostics::TypeActivityHandle) {
+        self.native_misses.fetch_add(1, Ordering::Relaxed);
+        self.type_activity.record_miss(by_type);
+        #[cfg(feature = "metrics")]
+        {
+            self.type_activity
+                .note_event(by_type, self.cache_kind, self.backend_kind);
+            let type_key = self.type_activity.lookup_metric_key(by_type, false);
+            telemetry::lookup(type_key);
+        }
+    }
+
+    #[inline]
+    fn record_lookup_error(
+        &self,
+        by_type: diagnostics::TypeActivityHandle,
+        reason: &'static str,
+        origin: CacheLoadOrigin,
+    ) {
+        self.activity.lookup_errors.fetch_add(1, Ordering::Relaxed);
+        self.type_activity.record_lookup_error(by_type);
+        if origin == CacheLoadOrigin::Warm {
+            self.activity.record_warm_error(
+                self.type_activity.activity(by_type),
+                self.type_activity.event_metric_keys(by_type),
+            );
+        }
+        #[cfg(feature = "metrics")]
+        {
+            self.type_activity
+                .note_event(by_type, self.cache_kind, self.backend_kind);
+            self.type_activity
+                .event_metric_keys(by_type)
+                .lookup_error(reason);
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = reason;
+    }
+
+    #[inline]
+    fn record_type_mismatch(
+        &self,
+        by_type: diagnostics::TypeActivityHandle,
+        origin: CacheLoadOrigin,
+    ) {
+        self.activity
+            .type_mismatches
+            .fetch_add(1, Ordering::Relaxed);
+        self.type_activity.record_type_mismatch(by_type);
+        self.record_lookup_error(by_type, "type_mismatch", origin);
+    }
+
+    fn record_warm_attempt(
+        &self,
+        by_type: diagnostics::TypeActivityHandle,
+        origin: CacheLoadOrigin,
+    ) {
+        if origin != CacheLoadOrigin::Warm {
+            return;
+        }
+        #[cfg(feature = "metrics")]
+        self.type_activity
+            .note_event(by_type, self.cache_kind, self.backend_kind);
+        self.activity.record_warm_attempt(
+            self.type_activity.activity(by_type),
+            self.type_activity.event_metric_keys(by_type),
+        );
+    }
+
+    fn record_warm_hit(&self, by_type: diagnostics::TypeActivityHandle, origin: CacheLoadOrigin) {
+        if origin == CacheLoadOrigin::Warm {
+            self.activity.record_warm_hit(
+                self.type_activity.activity(by_type),
+                self.type_activity.event_metric_keys(by_type),
+            );
+        }
+    }
+
+    fn record_warm_insert(
+        &self,
+        by_type: diagnostics::TypeActivityHandle,
+        origin: CacheLoadOrigin,
+        size_bytes: usize,
+    ) {
+        if origin == CacheLoadOrigin::Warm {
+            self.activity.record_warm_insert(
+                self.type_activity.activity(by_type),
+                self.type_activity.event_metric_keys(by_type),
+                size_bytes.try_into().unwrap_or(u64::MAX),
+            );
+        }
+    }
+
+    fn record_clear(&self, hits: u64, misses: u64) {
+        // Concurrent clears can publish samples in a different order. An older
+        // sample must not restore activity excluded by a more recent clear.
+        self.hits_at_clear.fetch_max(hits, Ordering::Relaxed);
+        self.misses_at_clear.fetch_max(misses, Ordering::Relaxed);
     }
 
     fn entry_size<T>(&self, value: &T) -> usize
     where
         T: DeepSizeOf + Send + Sync + 'static,
     {
+        if !self.backend.uses_entry_sizes() {
+            // The backend drops entries without accounting them, so a
+            // deep-size traversal per load would be discarded work.
+            return 0;
+        }
         let type_id = TypeId::of::<T>();
         let is_registered = self
             .entry_size_accessors
@@ -268,6 +508,9 @@ impl CacheState {
 pub struct LanceCache {
     state: Arc<CacheState>,
     namespace: key::CacheNamespace,
+    origin: CacheLoadOrigin,
+    owner: Option<CacheEntryOwner>,
+    index_file: Option<Arc<IndexFileRegistration>>,
 }
 
 impl std::fmt::Debug for LanceCache {
@@ -302,16 +545,99 @@ impl DeepSizeOf for LanceCache {
     }
 }
 
+tokio::task_local! {
+    static NON_ADMITTING_CACHE: Arc<dyn CacheBackend>;
+}
+
+/// Result of a synchronous in-memory cache probe.
+#[derive(Debug)]
+pub enum ImmediateCacheLookup<T> {
+    /// Entry was found synchronously in memory.
+    Hit(Arc<T>),
+    /// Backend confirmed synchronously that the entry is absent.
+    Miss,
+    /// Backend requires an asynchronous lookup (for example Moka or a tiered disk cache).
+    Deferred,
+}
+
 impl LanceCache {
+    /// Reuse existing hits and load misses without admitting new entries to this backend.
+    /// The operation must await its cache work in the current task.
+    pub async fn without_admission<T>(&self, operation: impl Future<Output = T>) -> T {
+        NON_ADMITTING_CACHE
+            .scope(self.state.backend.clone(), operation)
+            .await
+    }
+
+    /// During scoped prewarm, read dependencies without admitting them to the
+    /// index cache. Ordinary readers retain their normal admission behavior.
+    #[doc(hidden)]
+    pub async fn without_admission_during_prewarm<T>(
+        &self,
+        operation: impl Future<Output = T>,
+    ) -> T {
+        if ScopedPrewarm::current(&self.state.backend).is_some() {
+            self.without_admission(operation).await
+        } else {
+            operation.await
+        }
+    }
+
+    fn admission_disabled(&self) -> bool {
+        NON_ADMITTING_CACHE
+            .try_with(|backend| Arc::ptr_eq(backend, &self.state.backend))
+            .unwrap_or(false)
+    }
+
+    /// Prepare a typed key for repeated operations in this cache namespace.
+    ///
+    /// This avoids recomputing its digest on each read without retaining the
+    /// cached value. Prepared and original keys address the same entry.
+    ///
+    /// ```
+    /// # use std::{borrow::Cow, sync::Arc};
+    /// # use lance_core::cache::{CacheKey, LanceCache};
+    /// # struct Page(u32);
+    /// # impl CacheKey for Page {
+    /// #     type ValueType = Vec<u32>;
+    /// #     fn key(&self) -> Cow<'_, str> { self.0.to_string().into() }
+    /// #     fn type_name() -> &'static str { "example.Page" }
+    /// # }
+    /// # async fn example() {
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let page = cache.prepare_key(Page(7));
+    /// cache.insert_with_key(&Page(7), Arc::new(vec![1, 2])).await;
+    /// assert_eq!(cache.get_with_key(&page).await.as_deref(), Some(&vec![1, 2]));
+    /// # }
+    /// ```
+    pub fn prepare_key<K: CacheKey>(&self, key: K) -> PreparedCacheKey<K> {
+        PreparedCacheKey::new(self.namespace, key)
+    }
+
     pub fn with_capacity(capacity: usize) -> Self {
         Self::with_backend(Arc::new(MokaCacheBackend::with_capacity(capacity)))
     }
 
     /// Create a cache backed by a custom [`CacheBackend`].
     pub fn with_backend(backend: Arc<dyn CacheBackend>) -> Self {
+        Self::with_backend_and_metrics_kind(backend, CacheMetricsKind::Other)
+    }
+
+    /// Create a cache with a bounded logical classification for exported metrics.
+    ///
+    /// This classification affects only wrapper activity labels. Physical
+    /// backend metrics omit it because one backend may be shared by caches with
+    /// different logical roles.
+    pub fn with_backend_and_metrics_kind(
+        backend: Arc<dyn CacheBackend>,
+        cache_kind: CacheMetricsKind,
+    ) -> Self {
         Self {
-            state: Arc::new(CacheState::new(backend)),
+            state: Arc::new(CacheState::new(backend, cache_kind)),
             namespace: key::CacheNamespace::root(),
+            origin: CacheLoadOrigin::Demand,
+            owner: None,
+            index_file: None,
         }
     }
 
@@ -328,6 +654,200 @@ impl LanceCache {
         Self {
             state: self.state.clone(),
             namespace: self.namespace.child(prefix),
+            origin: self.origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
+        }
+    }
+
+    /// Return a handle that attributes its cache operations to `origin`.
+    ///
+    /// The returned handle shares keys, entries, and diagnostics with `self`.
+    /// The origin is carried by the handle so it remains correct across async
+    /// task boundaries without thread-local state.
+    ///
+    /// ```
+    /// use lance_core::cache::{CacheLoadOrigin, LanceCache};
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let warm = cache.with_load_origin(CacheLoadOrigin::Warm);
+    /// assert_eq!(warm.diagnostics().activity.warm.attempts, 0);
+    /// ```
+    pub fn with_load_origin(&self, origin: CacheLoadOrigin) -> Self {
+        Self {
+            state: self.state.clone(),
+            namespace: self.namespace,
+            origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
+        }
+    }
+
+    /// Tag future admissions in this namespace with the index segment owner.
+    pub fn with_index_owner(&self, owner: CacheEntryOwner) -> Self {
+        Self {
+            owner: Some(owner),
+            ..self.clone()
+        }
+    }
+
+    /// Tag admissions for one physical index file without changing the cache
+    /// namespace. A shallow-clone reference passes no owner, protecting its
+    /// file's resident entries when the clone opens it in the same cache.
+    #[doc(hidden)]
+    pub fn with_index_file_owner(
+        mut self,
+        store_prefix: &str,
+        file_path: &str,
+        owner: Option<CacheEntryOwner>,
+    ) -> Self {
+        let key = self
+            .with_key_prefix(store_prefix)
+            .with_key_prefix(file_path)
+            .index_collection("physical-index-file");
+        self.index_file = self
+            .state
+            .backend
+            .register_index_file(key, owner.map(|owner| owner.collection));
+        self.owner = owner.filter(|_| self.index_file.is_some());
+        self
+    }
+
+    /// Derive an opaque identity for a logical index in this namespace.
+    pub fn index_collection(&self, index_name: &str) -> InternalCacheKey {
+        KeyBuilder::new(
+            self.namespace.child(index_name),
+            "IndexCacheCollection",
+            CacheKeySchema::new("lance.index.cache-collection", 1),
+        )
+        .finish()
+    }
+
+    /// Whether this cache supports limiting eviction during explicit prewarm.
+    pub fn supports_scoped_prewarm(&self) -> bool {
+        self.state.backend.supports_scoped_prewarm()
+    }
+
+    /// Apply a scoped admission policy to a prewarm future and verify its
+    /// observed entries before returning. The prewarm must await its loaders
+    /// within this future so they run under the same admission policy.
+    pub async fn with_scoped_prewarm<T>(
+        &self,
+        policy: CachePrewarmPolicy,
+        warm: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let scope = Arc::new(ScopedPrewarm::new(self.state.backend.clone(), policy));
+        let result = PREWARM.scope(scope.clone(), warm).await;
+        scope.check_error()?;
+        let result = result?;
+        scope.verify().await?;
+        Ok(result)
+    }
+
+    fn operation_context(&self, type_name: &'static str) -> CacheOperationContext {
+        let mut context = CacheOperationContext::new(type_name, self.origin);
+        context.owner = self.owner;
+        context.index_file = self.index_file.as_ref().map(|file| file.key);
+        context
+    }
+
+    async fn insert_entry(
+        &self,
+        key: &InternalCacheKey,
+        value: CacheEntry,
+        size: usize,
+        codec: Option<CacheCodec>,
+        type_name: &'static str,
+    ) -> bool {
+        if self.admission_disabled() {
+            return false;
+        }
+        let context = self.operation_context(type_name);
+        if let Some(scope) = ScopedPrewarm::current(&self.state.backend) {
+            if scope.check_error().is_err() {
+                return false;
+            }
+            match self
+                .state
+                .backend
+                .admit_prewarm(key, value, size, codec, context, &scope.policy)
+                .await
+            {
+                Ok(_) => scope.record_resident(*key),
+                Err(error) => {
+                    scope.record_error(error);
+                    return false;
+                }
+            }
+        } else {
+            self.state
+                .backend
+                .insert_with_context(key, value, size, codec, context)
+                .await;
+        }
+        true
+    }
+
+    fn source_loader<'a>(
+        &'a self,
+        key: InternalCacheKey,
+        loader: impl Future<Output = Result<(CacheEntry, usize)>> + Send + 'a,
+        context: CacheOperationContext,
+    ) -> CacheLoader<'a> {
+        // Erase the typed loader before the caller awaits cache lookup. The
+        // hook and the second box are needed only if this loader runs.
+        Box::pin(async move {
+            self.state
+                .backend
+                .load_with_context(&key, Box::pin(loader), context)
+                .await
+        })
+    }
+
+    async fn load_entry(
+        &self,
+        key: &InternalCacheKey,
+        load: CacheLoader<'_>,
+        codec: Option<CacheCodec>,
+        context: CacheOperationContext,
+    ) -> Result<(CacheEntry, CacheLoadOutcome)> {
+        if self.admission_disabled() {
+            return match self.state.backend.get_resident(key).await {
+                Some(value) => Ok((value, CacheLoadOutcome::ResidentHit)),
+                None => load
+                    .await
+                    .map(|(value, _)| (value, CacheLoadOutcome::Loaded)),
+            };
+        }
+        if let Some(scope) = ScopedPrewarm::current(&self.state.backend) {
+            scope.check_error()?;
+            let result = if let Some(value) = self.state.backend.get_resident(key).await {
+                Ok((value, CacheLoadOutcome::ResidentHit))
+            } else {
+                let (value, size) = load.await?;
+                self.state
+                    .backend
+                    .admit_prewarm(key, value, size, codec, context, &scope.policy)
+                    .await
+                    .map(|value| (value, CacheLoadOutcome::Loaded))
+            };
+            if result.is_ok() {
+                scope.record_resident(*key);
+            }
+            result
+        } else {
+            self.state
+                .backend
+                .get_or_insert_with_context_outcome(key, load, codec, context)
+                .await
+        }
+    }
+
+    fn record_prewarm_hit(&self, key: InternalCacheKey, resident: bool) {
+        if resident
+            && let Some(scope) = ScopedPrewarm::current(&self.state.backend)
+            && !self.admission_disabled()
+        {
+            scope.record_resident(key);
         }
     }
 
@@ -348,12 +868,39 @@ impl LanceCache {
         self.state.backend.capacity_bytes()
     }
 
+    /// Change the backend's weighted capacity, evicting entries as needed.
+    ///
+    /// Backends that cannot resize after construction return an error.
+    pub fn set_capacity(&self, capacity: usize) -> Result<()> {
+        self.state.backend.set_capacity(capacity)
+    }
+
+    /// Largest admissible RAM entry, if reported by the backend. An admitted
+    /// entry remains subject to ordinary cache eviction.
+    ///
+    /// ```
+    /// use lance_core::cache::LanceCache;
+    /// let cache = LanceCache::with_capacity(1024);
+    /// assert_eq!(cache.max_entry_bytes(), Some(1024));
+    /// ```
+    pub fn max_entry_bytes(&self) -> Option<u64> {
+        self.state.backend.max_entry_bytes()
+    }
+
     // -- Stats / clear --------------------------------------------------------
 
     pub async fn stats(&self) -> CacheStats {
         CacheStats {
-            hits: self.state.hits.load(Ordering::Relaxed),
-            misses: self.state.misses.load(Ordering::Relaxed),
+            hits: self
+                .state
+                .hits
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.state.hits_at_clear.load(Ordering::Relaxed)),
+            misses: self
+                .state
+                .misses
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.state.misses_at_clear.load(Ordering::Relaxed)),
             num_entries: self.state.backend.num_entries().await,
             size_bytes: self.state.backend.size_bytes().await,
         }
@@ -361,8 +908,91 @@ impl LanceCache {
 
     pub async fn clear(&self) {
         self.state.backend.clear().await;
-        self.state.hits.store(0, Ordering::Relaxed);
-        self.state.misses.store(0, Ordering::Relaxed);
+        self.state.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        // Reset the legacy view using watermarks so hot lookups still need
+        // only one atomic increment for both lifetime and resettable stats.
+        self.state.record_clear(
+            self.state.hits.load(Ordering::Relaxed),
+            self.state.misses.load(Ordering::Relaxed),
+        );
+    }
+
+    /// Monotonic epoch incremented each time [`clear`](Self::clear) is called
+    /// on this wrapper (or any of its clones / child namespaces).
+    pub fn wrapper_clear_epoch(&self) -> u64 {
+        self.state.clear_epoch.load(Ordering::Acquire)
+    }
+
+    /// Underlying backend clear epoch, if the backend tracks clears across
+    /// distinct wrappers sharing the same backend.
+    pub fn backend_clear_epoch(&self) -> Option<u64> {
+        self.state.backend.clear_epoch()
+    }
+
+    /// Combined `(wrapper_clear_epoch, backend_clear_epoch)` snapshot.
+    pub fn clear_epoch(&self) -> (u64, Option<u64>) {
+        (self.wrapper_clear_epoch(), self.backend_clear_epoch())
+    }
+
+    /// Cheap lifetime diagnostics, shared with clones and child namespaces.
+    /// No entry traversal, maintenance, or installed recorder is required.
+    /// See [`CacheDiagnostics`] for byte accounting and absence semantics.
+    pub fn diagnostics(&self) -> CacheDiagnostics {
+        CacheDiagnostics::new(self.activity_snapshot(), self.state.backend.diagnostics())
+    }
+
+    /// Collect diagnostics with optionally refreshed backend accounting.
+    ///
+    /// ```
+    /// # async fn example() {
+    /// use lance_core::cache::{CacheSnapshotMode, LanceCache};
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let snapshot = cache.diagnostics_with_mode(CacheSnapshotMode::Refreshed).await;
+    /// assert_eq!(snapshot.backend.size_bytes, Some(0));
+    /// # }
+    /// ```
+    pub async fn diagnostics_with_mode(&self, mode: CacheSnapshotMode) -> CacheDiagnostics {
+        let backend = self.state.backend.diagnostics_with_mode(mode).await;
+        CacheDiagnostics::new(self.activity_snapshot(), backend)
+    }
+
+    /// Scan backend records and collect explicit per-type diagnostics.
+    ///
+    /// Activity remains bounded and constant-cost to update. Occupancy requires
+    /// an entry scan and is approximate under concurrent mutation. Custom
+    /// backends report occupancy as unavailable unless they override the
+    /// context-aware diagnostic method.
+    ///
+    /// ```
+    /// # async fn example() {
+    /// use lance_core::cache::{CacheSnapshotMode, LanceCache};
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let snapshot = cache
+    ///     .diagnostics_by_type(CacheSnapshotMode::Approximate)
+    ///     .await;
+    /// assert!(snapshot.by_type.is_some());
+    /// # }
+    /// ```
+    pub async fn diagnostics_by_type(&self, mode: CacheSnapshotMode) -> CacheDiagnostics {
+        let (backend, occupancy) = self.state.backend.diagnostics_with_types(mode).await;
+        let aggregate = self.activity_snapshot();
+        let (activity, type_label_overflow_events) = self.state.type_activity.snapshot();
+        CacheDiagnostics::with_by_type(
+            aggregate,
+            backend,
+            CacheByTypeDiagnostics {
+                activity,
+                occupancy,
+                type_label_overflow_events,
+            },
+        )
+    }
+
+    fn activity_snapshot(&self) -> CacheActivity {
+        self.state.activity.snapshot(
+            self.state.native_hits.load(Ordering::Relaxed),
+            self.state.native_misses.load(Ordering::Relaxed),
+        )
     }
 
     // -- CacheKey-based methods -----------------------------------------------
@@ -372,12 +1002,30 @@ impl LanceCache {
         K: CacheKey,
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
+        let by_type = if self.origin == CacheLoadOrigin::Warm {
+            let by_type = self.state.type_activity.get(K::stable_type_id());
+            self.state.record_warm_attempt(by_type, self.origin);
+            Some(by_type)
+        } else {
+            None
+        };
         let size = self.state.entry_size(metadata.as_ref());
         let key = self.sized_key(cache_key);
-        self.state
-            .backend
-            .insert(&key, metadata, size, cache_key.codec_for_key())
-            .await;
+        if !self
+            .insert_entry(
+                &key,
+                metadata,
+                size,
+                cache_key.codec_for_key(),
+                K::stable_type_id(),
+            )
+            .await
+        {
+            return;
+        }
+        if let Some(by_type) = by_type {
+            self.state.record_warm_insert(by_type, self.origin, size);
+        }
     }
 
     /// Read a resident entry without loading its disk copy.
@@ -386,19 +1034,20 @@ impl LanceCache {
         K: CacheKey,
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(cache_key);
-        self.state
-            .backend
-            .get_resident(&key)
-            .await?
-            .downcast::<K::ValueType>()
-            .ok()
+        let entry = self.state.backend.get_resident(&key).await;
+        self.record_prewarm_hit(key, entry.is_some());
+        self.lookup_result(entry, by_type, K::stable_type_id(), false)
     }
 
     /// Report whether an entry is resident without counting as an access.
     pub async fn peek_resident_with_key<K: CacheKey>(&self, cache_key: &K) -> bool {
         let key = self.sized_key(cache_key);
-        self.state.backend.peek_resident(&key).await
+        let resident = self.state.backend.peek_resident(&key).await;
+        self.record_prewarm_hit(key, resident);
+        resident
     }
 
     /// Predict which tier would serve a read of the entry, without reading it
@@ -413,6 +1062,17 @@ impl LanceCache {
         self.state.backend.plane_admission_gated()
     }
 
+    /// Whether every serving tier supports reads without RAM promotion.
+    ///
+    /// ```
+    /// use lance_core::cache::LanceCache;
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let _supports_all_tiers = cache.supports_non_promoting_reads();
+    /// ```
+    pub fn supports_non_promoting_reads(&self) -> bool {
+        self.state.backend.supports_non_promoting_reads()
+    }
+
     /// Read memory or persistent storage without promoting a persistent hit.
     pub async fn get_without_promotion_with_key<K>(
         &self,
@@ -422,13 +1082,15 @@ impl LanceCache {
         K: CacheKey,
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(cache_key);
-        self.state
+        let entry = self
+            .state
             .backend
             .get_without_promotion(&key, cache_key.codec_for_key())
-            .await?
-            .downcast::<K::ValueType>()
-            .ok()
+            .await;
+        self.lookup_result(entry, by_type, K::stable_type_id(), false)
     }
 
     /// Read selected rows from a persistent entry without memory admission.
@@ -441,12 +1103,83 @@ impl LanceCache {
         K: CacheKey,
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
-        self.state
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let entry = self
+            .state
             .backend
             .get_rows(&self.sized_key(cache_key), rows, cache_key.codec_for_key())
-            .await?
-            .downcast::<K::ValueType>()
-            .ok()
+            .await;
+        self.lookup_result(entry, by_type, K::stable_type_id(), false)
+    }
+
+    /// Synchronous fast-path lookup for an in-memory cache hit.
+    ///
+    /// Returns `Some(value)` only when the backend resolves the entry immediately
+    /// without async I/O. Returns `None` on a miss or when the backend requires an
+    /// async lookup, without recording miss metrics so callers can fall through to
+    /// the async load path.
+    pub fn try_get_immediate_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        match self.probe_immediate_with_key_inner(cache_key, false) {
+            ImmediateCacheLookup::Hit(value) => Some(value),
+            ImmediateCacheLookup::Miss | ImmediateCacheLookup::Deferred => None,
+        }
+    }
+
+    /// Synchronous cache probe that distinguishes a confirmed in-memory miss
+    /// from an async-only backend ([`ImmediateCacheLookup::Deferred`]).
+    ///
+    /// Records miss telemetry on confirmed synchronous misses so callers that
+    /// bypass `get_with_key` on `Miss` preserve cache hit/miss accounting.
+    pub fn probe_immediate_with_key<K>(&self, cache_key: &K) -> ImmediateCacheLookup<K::ValueType>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        self.probe_immediate_with_key_inner(cache_key, true)
+    }
+
+    fn probe_immediate_with_key_inner<K>(
+        &self,
+        cache_key: &K,
+        record_miss: bool,
+    ) -> ImmediateCacheLookup<K::ValueType>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        let key = self.sized_key(cache_key);
+        let codec = cache_key.codec_for_key();
+        match self.state.backend.get_immediate(&key, codec) {
+            ImmediateCacheRead::Ready(Some(entry)) => {
+                let by_type = self.state.type_activity.get(K::stable_type_id());
+                self.state.record_warm_attempt(by_type, self.origin);
+                self.record_prewarm_hit(key, true);
+                match self.lookup_result(Some(entry), by_type, K::stable_type_id(), true) {
+                    Some(value) => ImmediateCacheLookup::Hit(value),
+                    None => ImmediateCacheLookup::Miss,
+                }
+            }
+            ImmediateCacheRead::Ready(None) => {
+                if record_miss {
+                    let by_type = self.state.type_activity.get(K::stable_type_id());
+                    self.state.record_warm_attempt(by_type, self.origin);
+                    self.record_prewarm_hit(key, false);
+                    let _ = self.lookup_result::<K::ValueType>(
+                        None,
+                        by_type,
+                        K::stable_type_id(),
+                        true,
+                    );
+                }
+                ImmediateCacheLookup::Miss
+            }
+            ImmediateCacheRead::Deferred => ImmediateCacheLookup::Deferred,
+        }
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -454,19 +1187,47 @@ impl LanceCache {
         K: CacheKey,
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(cache_key);
-        let Some(entry) = self
-            .state
-            .backend
-            .get(&key, cache_key.codec_for_key())
-            .await
-        else {
-            self.state.misses.fetch_add(1, Ordering::Relaxed);
+        let codec = cache_key.codec_for_key();
+        let context = CacheOperationContext::new(K::stable_type_id(), self.origin);
+        let entry = match self.state.backend.get_immediate(&key, codec) {
+            ImmediateCacheRead::Ready(entry) => entry,
+            ImmediateCacheRead::Deferred => {
+                self.state
+                    .backend
+                    .get_with_context(&key, codec, context)
+                    .await
+            }
+        };
+        self.record_prewarm_hit(key, entry.is_some());
+        self.lookup_result(entry, by_type, K::stable_type_id(), true)
+    }
+
+    fn lookup_result<T: Send + Sync + 'static>(
+        &self,
+        entry: Option<CacheEntry>,
+        by_type: diagnostics::TypeActivityHandle,
+        type_name: &'static str,
+        count_legacy: bool,
+    ) -> Option<Arc<T>> {
+        let Some(entry) = entry else {
+            if count_legacy {
+                self.state.record_miss(by_type);
+            } else {
+                self.state.record_native_miss(by_type);
+            }
             return None;
         };
-        match entry.downcast::<K::ValueType>() {
+        match entry.downcast::<T>() {
             Ok(value) => {
-                self.state.hits.fetch_add(1, Ordering::Relaxed);
+                if count_legacy {
+                    self.state.record_hit(by_type);
+                } else {
+                    self.state.record_native_hit(by_type);
+                }
+                self.state.record_warm_hit(by_type, self.origin);
                 Some(value)
             }
             Err(_) => {
@@ -475,9 +1236,14 @@ impl LanceCache {
                 // intermediate state). Treat as a miss.
                 log::warn!(
                     "cache backend returned a value with the wrong concrete type for key type {:?}",
-                    K::stable_type_id()
+                    type_name
                 );
-                self.state.misses.fetch_add(1, Ordering::Relaxed);
+                if count_legacy {
+                    self.state.record_miss(by_type);
+                } else {
+                    self.state.record_native_miss(by_type);
+                }
+                self.state.record_type_mismatch(by_type, self.origin);
                 None
             }
         }
@@ -494,9 +1260,195 @@ impl LanceCache {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<K::ValueType>> + Send,
     {
-        self.get_or_insert_with_key_hit(cache_key, loader)
+        self.get_or_insert_with_key_outcome(cache_key, loader)
             .await
             .map(|(value, _)| value)
+    }
+
+    /// Get or load an entry with an advisory estimate for the source loader.
+    ///
+    /// Pass `None` if the estimate is unavailable. Backends that weigh entries
+    /// for admission receive the measured weight separately. Hits and coalesced
+    /// callers skip the source loader and its accounting hook.
+    pub async fn get_or_insert_with_key_and_size<K, F, Fut>(
+        &self,
+        cache_key: K,
+        expected_size_bytes: Option<usize>,
+        loader: F,
+    ) -> Result<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<K::ValueType>> + Send,
+    {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.sized_key(&cache_key);
+        let mut context = self.operation_context(K::stable_type_id());
+        context.expected_size_bytes = expected_size_bytes;
+        let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+        let result = self
+            .load_entry(&key, load, cache_key.codec_for_key(), context)
+            .await;
+        self.finish_sized_lookup::<K>(result, by_type)
+            .map(|(value, _)| value)
+    }
+
+    /// Run a source loader through the backend's accounting hook without
+    /// looking up or admitting a cache entry.
+    ///
+    /// Use this when another object owns the loaded value, for example a
+    /// dictionary held by its index. The caller owns the returned value and
+    /// any deduplication. `None` means unknown, and `Some(0)` is a known zero
+    /// estimate. The hook covers the load phase. Accounting for the value
+    /// after this call belongs to its owner.
+    ///
+    /// ```
+    /// # use std::borrow::Cow;
+    /// # use lance_core::cache::{CacheKey, LanceCache};
+    /// # struct Dictionary;
+    /// # impl CacheKey for Dictionary {
+    /// #     type ValueType = Vec<u8>;
+    /// #     fn key(&self) -> Cow<'_, str> { Cow::Borrowed("tokens") }
+    /// #     fn type_name() -> &'static str { "example.Dictionary" }
+    /// # }
+    /// # async fn example() -> lance_core::Result<()> {
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let dictionary = cache
+    ///     .load_without_admission_with_key(Dictionary, Some(3), || async { Ok(vec![1, 2, 3]) })
+    ///     .await?;
+    /// assert_eq!(&*dictionary, &[1, 2, 3]);
+    /// assert_eq!(cache.size().await, 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn load_without_admission_with_key<K, F, Fut>(
+        &self,
+        cache_key: K,
+        expected_size_bytes: Option<usize>,
+        loader: F,
+    ) -> Result<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<K::ValueType>> + Send,
+    {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.sized_key(&cache_key);
+        let mut context = self.operation_context(K::stable_type_id());
+        context.expected_size_bytes = expected_size_bytes;
+        let (entry, _) = self
+            .state
+            .backend
+            .load_with_context(
+                &key,
+                Box::pin(self.load_sized_value(by_type, loader)),
+                context,
+            )
+            .await?;
+        entry.downcast::<K::ValueType>().map_err(|_| {
+            self.state.record_type_mismatch(by_type, self.origin);
+            Error::io(format!(
+                "cache backend returned a value with the wrong concrete type for key type {:?}",
+                K::stable_type_id()
+            ))
+        })
+    }
+
+    /// Get or load an entry and report how the backend obtained its value.
+    ///
+    /// Built-in backends report every distinction their synchronization
+    /// primitive can prove. Moka reports [`CacheLoadOutcome::LoaderSkippedUnknown`]
+    /// when its loader was skipped, because the public Moka API cannot distinguish
+    /// a resident hit from a shared concurrent load. Custom backends retain source
+    /// compatibility and may report the same outcome.
+    pub async fn get_or_insert_with_key_outcome<K, F, Fut>(
+        &self,
+        cache_key: K,
+        loader: F,
+    ) -> Result<(Arc<K::ValueType>, CacheLoadOutcome)>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<K::ValueType>> + Send,
+    {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.sized_key(&cache_key);
+        let context = self.operation_context(K::stable_type_id());
+        let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+        let result = self
+            .load_entry(&key, load, cache_key.codec_for_key(), context)
+            .await;
+        self.finish_sized_lookup::<K>(result, by_type)
+    }
+
+    fn finish_sized_lookup<K>(
+        &self,
+        result: Result<(CacheEntry, CacheLoadOutcome)>,
+        by_type: diagnostics::TypeActivityHandle,
+    ) -> Result<(Arc<K::ValueType>, CacheLoadOutcome)>
+    where
+        K: CacheKey,
+        K::ValueType: Send + Sync + 'static,
+    {
+        let (entry, outcome) = result.inspect_err(|_| {
+            self.state.record_lookup_error(by_type, "load", self.origin);
+        })?;
+        let entry = entry.downcast::<K::ValueType>().map_err(|_| {
+            self.state.record_miss(by_type);
+            self.state.record_type_mismatch(by_type, self.origin);
+            Error::io(format!(
+                "cache backend returned a value with the wrong concrete type for key type {:?}",
+                K::stable_type_id()
+            ))
+        })?;
+        if outcome.was_loader_skipped() {
+            self.state.record_hit(by_type);
+            self.state.record_warm_hit(by_type, self.origin);
+        } else {
+            self.state.record_miss(by_type);
+        }
+        Ok((entry, outcome))
+    }
+
+    async fn load_sized_value<T, F, Fut>(
+        &self,
+        by_type: diagnostics::TypeActivityHandle,
+        loader: F,
+    ) -> Result<(CacheEntry, usize)>
+    where
+        T: DeepSizeOf + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<T>> + Send,
+    {
+        let state = &self.state;
+        let origin = self.origin;
+        #[cfg(feature = "metrics")]
+        state
+            .type_activity
+            .note_event(by_type, state.cache_kind, state.backend_kind);
+        let guard = state.activity.start_load(
+            state.type_activity.activity(by_type),
+            state.type_activity.event_metric_keys(by_type),
+            origin,
+        );
+        let result = loader().await;
+        guard.finish(result.is_ok());
+        let value = Arc::new(result?);
+        let size = state.entry_size(value.as_ref());
+        if origin == CacheLoadOrigin::Warm {
+            state.activity.record_warm_load_bytes(
+                state.type_activity.activity(by_type),
+                state.type_activity.event_metric_keys(by_type),
+                size.try_into().unwrap_or(u64::MAX),
+            );
+        }
+        Ok((value as CacheEntry, size))
     }
 
     /// Same as [`get_or_insert_with_key`](Self::get_or_insert_with_key), but
@@ -509,11 +1461,10 @@ impl LanceCache {
     ///   caller produced the value.
     /// - `false` means the loader ran on this call (a real cache miss).
     ///
-    /// Callers that want strict "served from cache" semantics should treat
-    /// coalesced loads as misses; the current backend does not distinguish the
-    /// two cases. Prefer this over rolling a caller-side `Arc<AtomicBool>`
-    /// when the caller needs per-query hit/miss counters — the backend already
-    /// tracks this bit internally and this method just exposes it.
+    /// Callers that need to distinguish resident hits from shared loads should
+    /// use [`get_or_insert_with_key_outcome`](Self::get_or_insert_with_key_outcome).
+    /// Prefer this method over rolling a caller-side `Arc<AtomicBool>` when only
+    /// the legacy loader-skipped bit is needed.
     pub async fn get_or_insert_with_key_hit<K, F, Fut>(
         &self,
         cache_key: K,
@@ -525,32 +1476,9 @@ impl LanceCache {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<K::ValueType>> + Send,
     {
-        let key = self.sized_key(&cache_key);
-        let state = self.state.clone();
-        let typed_loader = Box::pin(async move {
-            let value = Arc::new(loader().await?);
-            let size = state.entry_size(value.as_ref());
-            Ok((value as CacheEntry, size))
-        });
-
-        let (entry, was_cached) = self
-            .state
-            .backend
-            .get_or_insert(&key, typed_loader, cache_key.codec_for_key())
-            .await?;
-        let entry = entry.downcast::<K::ValueType>().map_err(|_| {
-            self.state.misses.fetch_add(1, Ordering::Relaxed);
-            Error::io(format!(
-                "cache backend returned a value with the wrong concrete type for key type {:?}",
-                K::stable_type_id()
-            ))
-        })?;
-        if was_cached {
-            self.state.hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.state.misses.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok((entry, was_cached))
+        self.get_or_insert_with_key_outcome(cache_key, loader)
+            .await
+            .map(|(entry, outcome)| (entry, outcome.was_loader_skipped()))
     }
 
     pub async fn insert_unsized_with_key<K>(&self, cache_key: &K, metadata: Arc<K::ValueType>)
@@ -558,10 +1486,25 @@ impl LanceCache {
         K: UnsizedCacheKey,
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
+        let by_type = if self.origin == CacheLoadOrigin::Warm {
+            let by_type = self.state.type_activity.get(K::stable_type_id());
+            self.state.record_warm_attempt(by_type, self.origin);
+            Some(by_type)
+        } else {
+            None
+        };
         let metadata = Arc::new(metadata);
         let size = self.state.entry_size(metadata.as_ref());
         let key = self.unsized_key(cache_key);
-        self.state.backend.insert(&key, metadata, size, None).await;
+        if !self
+            .insert_entry(&key, metadata, size, None, K::stable_type_id())
+            .await
+        {
+            return;
+        }
+        if let Some(by_type) = by_type {
+            self.state.record_warm_insert(by_type, self.origin, size);
+        }
     }
 
     pub async fn get_or_insert_unsized_with_key<K, F, Fut>(
@@ -575,32 +1518,75 @@ impl LanceCache {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<Arc<K::ValueType>>> + Send,
     {
-        let key = self.unsized_key(&cache_key);
-        let state = self.state.clone();
-        let typed_loader = Box::pin(async move {
-            let value = loader().await?;
-            let size = state.entry_size(&value);
-            Ok((Arc::new(value) as CacheEntry, size))
-        });
+        self.get_or_insert_unsized_with_key_outcome(cache_key, loader)
+            .await
+            .map(|(value, _)| value)
+    }
 
-        let (entry, was_cached) = self
-            .state
-            .backend
-            .get_or_insert(&key, typed_loader, None)
-            .await?;
+    /// Get or load an unsized entry and report how the backend obtained it.
+    pub async fn get_or_insert_unsized_with_key_outcome<K, F, Fut>(
+        &self,
+        cache_key: K,
+        loader: F,
+    ) -> Result<(Arc<K::ValueType>, CacheLoadOutcome)>
+    where
+        K: UnsizedCacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<Arc<K::ValueType>>> + Send,
+    {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.unsized_key(&cache_key);
+        let state = &self.state;
+        let origin = self.origin;
+        let typed_loader = async move {
+            #[cfg(feature = "metrics")]
+            state
+                .type_activity
+                .note_event(by_type, state.cache_kind, state.backend_kind);
+            let guard = state.activity.start_load(
+                state.type_activity.activity(by_type),
+                state.type_activity.event_metric_keys(by_type),
+                origin,
+            );
+            let result = loader().await;
+            guard.finish(result.is_ok());
+            let value = result?;
+            let size = state.entry_size(&value);
+            if origin == CacheLoadOrigin::Warm {
+                state.activity.record_warm_load_bytes(
+                    state.type_activity.activity(by_type),
+                    state.type_activity.event_metric_keys(by_type),
+                    size.try_into().unwrap_or(u64::MAX),
+                );
+            }
+            Ok((Arc::new(value) as CacheEntry, size))
+        };
+
+        let context = self.operation_context(K::stable_type_id());
+        let load = self.source_loader(key, typed_loader, context);
+        let (entry, outcome) = self
+            .load_entry(&key, load, None, context)
+            .await
+            .inspect_err(|_| {
+                self.state.record_lookup_error(by_type, "load", self.origin);
+            })?;
         let entry = entry.downcast::<Arc<K::ValueType>>().map_err(|_| {
-            self.state.misses.fetch_add(1, Ordering::Relaxed);
+            self.state.record_miss(by_type);
+            self.state.record_type_mismatch(by_type, self.origin);
             Error::io(format!(
                 "cache backend returned a value with the wrong concrete type for unsized key type {:?}",
                 K::stable_type_id()
             ))
         })?;
-        if was_cached {
-            self.state.hits.fetch_add(1, Ordering::Relaxed);
+        if outcome.was_loader_skipped() {
+            self.state.record_hit(by_type);
+            self.state.record_warm_hit(by_type, self.origin);
         } else {
-            self.state.misses.fetch_add(1, Ordering::Relaxed);
+            self.state.record_miss(by_type);
         }
-        Ok(entry.as_ref().clone())
+        Ok((entry.as_ref().clone(), outcome))
     }
 
     pub async fn get_unsized_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -608,14 +1594,27 @@ impl LanceCache {
         K: UnsizedCacheKey,
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
         let key = self.unsized_key(cache_key);
-        let Some(entry) = self.state.backend.get(&key, None).await else {
-            self.state.misses.fetch_add(1, Ordering::Relaxed);
+        let Some(entry) = self
+            .state
+            .backend
+            .get_with_context(
+                &key,
+                None,
+                CacheOperationContext::new(K::stable_type_id(), self.origin),
+            )
+            .await
+        else {
+            self.state.record_miss(by_type);
             return None;
         };
+        self.record_prewarm_hit(key, true);
         match entry.downcast::<Arc<K::ValueType>>() {
             Ok(value) => {
-                self.state.hits.fetch_add(1, Ordering::Relaxed);
+                self.state.record_hit(by_type);
+                self.state.record_warm_hit(by_type, self.origin);
                 Some(value.as_ref().clone())
             }
             Err(_) => {
@@ -626,13 +1625,17 @@ impl LanceCache {
                     "cache backend returned a value with the wrong concrete type for unsized key type {:?}",
                     K::stable_type_id()
                 );
-                self.state.misses.fetch_add(1, Ordering::Relaxed);
+                self.state.record_miss(by_type);
+                self.state.record_type_mismatch(by_type, self.origin);
                 None
             }
         }
     }
 
     fn sized_key<K: CacheKey>(&self, cache_key: &K) -> InternalCacheKey {
+        if let Some(key) = cache_key.precomputed_key(self.namespace) {
+            return key;
+        }
         let mut builder = KeyBuilder::new(self.namespace, K::stable_type_id(), K::schema());
         cache_key.write_key(&mut builder);
         builder.finish()
@@ -655,13 +1658,27 @@ impl LanceCache {
 pub struct WeakLanceCache {
     state: Weak<CacheState>,
     namespace: key::CacheNamespace,
+    origin: CacheLoadOrigin,
+    owner: Option<CacheEntryOwner>,
+    index_file: Option<Arc<IndexFileRegistration>>,
 }
 
 impl WeakLanceCache {
+    /// Prepare a key without retaining the cache or any cached value.
+    ///
+    /// See [`LanceCache::prepare_key`] for an example. The key remains safe to
+    /// reuse with another namespace, and a dropped weak cache still misses.
+    pub fn prepare_key<K: CacheKey>(&self, key: K) -> PreparedCacheKey<K> {
+        PreparedCacheKey::new(self.namespace, key)
+    }
+
     pub fn from(cache: &LanceCache) -> Self {
         Self {
             state: Arc::downgrade(&cache.state),
             namespace: cache.namespace,
+            origin: cache.origin,
+            owner: cache.owner,
+            index_file: cache.index_file.clone(),
         }
     }
 
@@ -669,6 +1686,27 @@ impl WeakLanceCache {
         Self {
             state: self.state.clone(),
             namespace: self.namespace.child(prefix),
+            origin: self.origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
+        }
+    }
+
+    /// Return a weak handle that attributes its operations to `origin`.
+    ///
+    /// ```
+    /// use lance_core::cache::{CacheLoadOrigin, LanceCache};
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let warm = lance_core::cache::WeakLanceCache::from(&cache)
+    ///     .with_load_origin(CacheLoadOrigin::Warm);
+    /// ```
+    pub fn with_load_origin(&self, origin: CacheLoadOrigin) -> Self {
+        Self {
+            state: self.state.clone(),
+            namespace: self.namespace,
+            origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
         }
     }
 
@@ -704,6 +1742,22 @@ impl WeakLanceCache {
             .is_none_or(|cache| cache.plane_admission_gated())
     }
 
+    /// Whether all serving tiers support non-promoting reads; a dropped cache
+    /// has no backend that can provide this capability.
+    ///
+    /// ```
+    /// use lance_core::cache::{LanceCache, WeakLanceCache};
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let weak = WeakLanceCache::from(&cache);
+    /// assert_eq!(weak.supports_non_promoting_reads(), cache.supports_non_promoting_reads());
+    /// drop(cache);
+    /// assert!(!weak.supports_non_promoting_reads());
+    /// ```
+    pub fn supports_non_promoting_reads(&self) -> bool {
+        self.upgrade()
+            .is_some_and(|cache| cache.supports_non_promoting_reads())
+    }
+
     /// Read a cached candidate plane without whole-entry RAM admission.
     pub async fn get_without_promotion_with_key<K>(
         &self,
@@ -735,6 +1789,41 @@ impl WeakLanceCache {
     /// reports one.
     pub fn capacity_bytes(&self) -> Option<usize> {
         self.upgrade()?.capacity_bytes()
+    }
+
+    /// Whether the cache is live and can retain entries. A backend with
+    /// unreported capacity is treated as enabled.
+    ///
+    /// ```
+    /// use lance_core::cache::{LanceCache, WeakLanceCache};
+    /// let cache = LanceCache::with_capacity(4096);
+    /// assert!(WeakLanceCache::from(&cache).is_enabled());
+    /// assert!(!WeakLanceCache::from(&LanceCache::no_cache()).is_enabled());
+    /// ```
+    pub fn is_enabled(&self) -> bool {
+        self.upgrade()
+            .is_some_and(|cache| cache.capacity_bytes() != Some(0))
+    }
+
+    pub fn try_get_immediate_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        self.upgrade()?.try_get_immediate_with_key(cache_key)
+    }
+
+    /// Synchronous cache probe; returns [`ImmediateCacheLookup::Miss`] if the
+    /// underlying cache has already been dropped.
+    pub fn probe_immediate_with_key<K>(&self, cache_key: &K) -> ImmediateCacheLookup<K::ValueType>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        match self.upgrade() {
+            Some(cache) => cache.probe_immediate_with_key(cache_key),
+            None => ImmediateCacheLookup::Miss,
+        }
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -772,9 +1861,32 @@ impl WeakLanceCache {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<K::ValueType>> + Send,
     {
-        self.get_or_insert_with_key_hit(cache_key, loader)
+        self.get_or_insert_with_key_outcome(cache_key, loader)
             .await
             .map(|(value, _)| value)
+    }
+
+    /// Get or load an item and report how the live backend obtained it.
+    pub async fn get_or_insert_with_key_outcome<K, F, Fut>(
+        &self,
+        cache_key: K,
+        loader: F,
+    ) -> Result<(Arc<K::ValueType>, CacheLoadOutcome)>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<K::ValueType>> + Send,
+    {
+        let Some(cache) = self.upgrade() else {
+            log::warn!("WeakLanceCache: cache no longer available, computing without caching");
+            return loader()
+                .await
+                .map(|value| (Arc::new(value), CacheLoadOutcome::Loaded));
+        };
+        cache
+            .get_or_insert_with_key_outcome(cache_key, loader)
+            .await
     }
 
     /// Same as [`get_or_insert_with_key`](Self::get_or_insert_with_key), but
@@ -792,11 +1904,9 @@ impl WeakLanceCache {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<K::ValueType>> + Send,
     {
-        let Some(cache) = self.upgrade() else {
-            log::warn!("WeakLanceCache: cache no longer available, computing without caching");
-            return loader().await.map(|value| (Arc::new(value), false));
-        };
-        cache.get_or_insert_with_key_hit(cache_key, loader).await
+        self.get_or_insert_with_key_outcome(cache_key, loader)
+            .await
+            .map(|(value, outcome)| (value, outcome.was_loader_skipped()))
     }
 
     pub async fn get_unsized_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -823,6 +1933,9 @@ impl WeakLanceCache {
         Some(LanceCache {
             state: self.state.upgrade()?,
             namespace: self.namespace,
+            origin: self.origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
         })
     }
 }
@@ -896,6 +2009,66 @@ mod tests {
         .await
     }
 
+    /// Counts its own deep-size traversals. The counter lives in the value so
+    /// that two tests using this type cannot disturb each other's count.
+    struct CountingSizeValue(Arc<AtomicUsize>);
+
+    impl DeepSizeOf for CountingSizeValue {
+        fn deep_size_of_children(&self, _context: &mut Context) -> usize {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+    }
+
+    struct CountingSizeKey(u64);
+
+    impl CacheKey for CountingSizeKey {
+        type ValueType = CountingSizeValue;
+
+        fn key(&self) -> Cow<'_, str> {
+            self.0.to_string().into()
+        }
+
+        fn type_name() -> &'static str {
+            "test.CountingSize"
+        }
+
+        fn schema() -> CacheKeySchema {
+            CacheKeySchema::new("test.counting-size", 1)
+        }
+
+        fn write_key(&self, builder: &mut KeyBuilder) {
+            builder.write_u64(self.0);
+        }
+    }
+
+    /// A backend that discards entries without accounting them, so a deep-size
+    /// traversal per load would be charged and then thrown away. Each phase
+    /// gets its own counter; the assertion is the traversal count, not a
+    /// cumulative total.
+    #[tokio::test]
+    async fn backends_that_ignore_entry_sizes_skip_the_traversal() {
+        async fn traversals(cache: LanceCache) -> usize {
+            let counter = Arc::new(AtomicUsize::new(0));
+            cache
+                .get_or_insert_with_key_hit(CountingSizeKey(1), || async {
+                    Ok(CountingSizeValue(counter.clone()))
+                })
+                .await
+                .unwrap();
+            counter.load(Ordering::Relaxed)
+        }
+
+        assert_eq!(traversals(LanceCache::no_cache()).await, 0);
+        assert_eq!(traversals(LanceCache::with_capacity(1024)).await, 1);
+        // The session caches use the quick backend, so it needs the same gate.
+        let quick = |capacity| {
+            LanceCache::with_backend(Arc::new(quick::QuickCacheBackend::with_capacity(capacity)))
+        };
+        assert_eq!(traversals(quick(0)).await, 0);
+        assert_eq!(traversals(quick(1024)).await, 1);
+    }
+
     #[derive(Clone)]
     struct VersionedTestKey<const SCHEMA_VERSION: u32> {
         id: u64,
@@ -927,6 +2100,34 @@ mod tests {
 
         fn write_key(&self, builder: &mut KeyBuilder) {
             builder.write_u64(self.id);
+        }
+    }
+
+    struct FirstTypedKey(u64);
+
+    impl CacheKey for FirstTypedKey {
+        type ValueType = Vec<u32>;
+
+        fn key(&self) -> Cow<'_, str> {
+            self.0.to_string().into()
+        }
+
+        fn type_name() -> &'static str {
+            "test.FirstVecU32"
+        }
+    }
+
+    struct SecondTypedKey(u64);
+
+    impl CacheKey for SecondTypedKey {
+        type ValueType = Vec<u32>;
+
+        fn key(&self) -> Cow<'_, str> {
+            self.0.to_string().into()
+        }
+
+        fn type_name() -> &'static str {
+            "test.SecondVecU32"
         }
     }
 
@@ -984,7 +2185,7 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum TestBackendKind {
         Moka,
         Quick,
@@ -992,12 +2193,100 @@ mod tests {
 
     impl TestBackendKind {
         fn cache(self, capacity: usize) -> LanceCache {
+            LanceCache::with_backend(self.backend(capacity))
+        }
+
+        fn backend(self, capacity: usize) -> Arc<dyn CacheBackend> {
             match self {
-                Self::Moka => LanceCache::with_capacity(capacity),
-                Self::Quick => {
-                    LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(capacity)))
+                Self::Moka => Arc::new(MokaCacheBackend::with_capacity(capacity)),
+                Self::Quick => Arc::new(QuickCacheBackend::with_capacity(capacity)),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct AccountingBackend {
+        inner: Arc<dyn CacheBackend>,
+        estimates: std::sync::Mutex<Vec<Option<usize>>>,
+        active_loads: AtomicUsize,
+    }
+
+    impl AccountingBackend {
+        fn new(kind: TestBackendKind) -> Self {
+            Self {
+                inner: kind.backend(4096),
+                estimates: Default::default(),
+                active_loads: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CacheBackend for AccountingBackend {
+        async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
+            self.inner.get_resident(key).await
+        }
+
+        async fn get(
+            &self,
+            key: &InternalCacheKey,
+            codec: Option<CacheCodec>,
+        ) -> Option<CacheEntry> {
+            self.inner.get(key, codec).await
+        }
+
+        async fn insert(
+            &self,
+            key: &InternalCacheKey,
+            entry: CacheEntry,
+            size_bytes: usize,
+            codec: Option<CacheCodec>,
+        ) {
+            self.inner.insert(key, entry, size_bytes, codec).await;
+        }
+
+        async fn get_or_insert<'a>(
+            &self,
+            key: &InternalCacheKey,
+            loader: CacheLoader<'a>,
+            codec: Option<CacheCodec>,
+        ) -> Result<(CacheEntry, bool)> {
+            self.inner.get_or_insert(key, loader, codec).await
+        }
+
+        async fn load_with_context<'a>(
+            &self,
+            _key: &InternalCacheKey,
+            loader: CacheLoader<'a>,
+            context: CacheOperationContext,
+        ) -> Result<(CacheEntry, usize)> {
+            struct Reservation<'a>(&'a AtomicUsize);
+
+            impl Drop for Reservation<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
                 }
             }
+
+            self.estimates
+                .lock()
+                .unwrap()
+                .push(context.expected_size_bytes());
+            self.active_loads.fetch_add(1, Ordering::Relaxed);
+            let _reservation = Reservation(&self.active_loads);
+            loader.await
+        }
+
+        async fn clear(&self) {
+            self.inner.clear().await;
+        }
+
+        async fn num_entries(&self) -> usize {
+            self.inner.num_entries().await
+        }
+
+        async fn size_bytes(&self) -> usize {
+            self.inner.size_bytes().await
         }
     }
 
@@ -1078,10 +2367,21 @@ mod tests {
     #[derive(Debug, Default)]
     struct HashMapBackend {
         entries: tokio::sync::Mutex<HashMap<InternalCacheKey, (CacheEntry, usize)>>,
+        lookup_contexts: tokio::sync::Mutex<Vec<CacheOperationContext>>,
     }
 
     #[async_trait::async_trait]
     impl CacheBackend for HashMapBackend {
+        async fn get_with_context(
+            &self,
+            key: &InternalCacheKey,
+            codec: Option<CacheCodec>,
+            context: CacheOperationContext,
+        ) -> Option<CacheEntry> {
+            self.lookup_contexts.lock().await.push(context);
+            self.get(key, codec).await
+        }
+
         async fn get(
             &self,
             key: &InternalCacheKey,
@@ -1178,9 +2478,16 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::asynchronous(false)]
+    #[case::immediate(true)]
     #[tokio::test]
-    async fn typed_roundtrip_stats_clear_and_namespace_isolation() {
-        let cache = LanceCache::with_capacity(4096);
+    async fn typed_roundtrip_stats_clear_and_namespace_isolation(#[case] immediate: bool) {
+        let cache = if immediate {
+            LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(4096)))
+        } else {
+            LanceCache::with_capacity(4096)
+        };
         let left = cache.with_key_prefix("left");
         let right = cache.with_key_prefix("right");
         left.insert_with_key(&TestKey::new(7), Arc::new(vec![1, 2, 3]))
@@ -1197,6 +2504,29 @@ mod tests {
         cache.clear().await;
         let stats = left.stats().await;
         assert_eq!((stats.hits, stats.misses, stats.num_entries), (0, 0, 0));
+
+        let prepared = left.prepare_key(TestKey::new(7));
+        left.insert_with_key(&prepared, Arc::new(vec![11])).await;
+        right
+            .insert_with_key(&TestKey::new(7), Arc::new(vec![22]))
+            .await;
+        assert_eq!(
+            left.get_with_key(&TestKey::new(7)).await.as_deref(),
+            Some(&vec![11])
+        );
+        assert_eq!(
+            left.get_with_key(&prepared).await.as_deref(),
+            Some(&vec![11])
+        );
+        // A prepared digest must never bypass the destination's namespace.
+        assert_eq!(
+            right.get_with_key(&prepared).await.as_deref(),
+            Some(&vec![22])
+        );
+        let other_schema = left.prepare_key(TestKeyV2::new(7));
+        assert!(left.get_with_key(&other_schema).await.is_none());
+        left.clear().await;
+        assert!(left.get_with_key(&prepared).await.is_none());
     }
 
     #[tokio::test]
@@ -1204,11 +2534,9 @@ mod tests {
         let cache = LanceCache::with_capacity(4096);
         let child = cache.with_key_prefix("child");
         let weak = WeakLanceCache::from(&child);
+        let prepared = weak.prepare_key(TestKey::new(1));
 
-        assert!(
-            weak.insert_with_key(&TestKey::new(1), Arc::new(vec![1]))
-                .await
-        );
+        assert!(weak.insert_with_key(&prepared, Arc::new(vec![1])).await);
         assert_eq!(
             child.get_with_key(&TestKey::new(1)).await.as_deref(),
             Some(&vec![1])
@@ -1221,6 +2549,9 @@ mod tests {
             Some(&vec![2])
         );
         assert_eq!((cache.stats().await.hits, cache.size().await), (2, 2));
+        drop(child);
+        drop(cache);
+        assert!(weak.get_with_key(&prepared).await.is_none());
     }
 
     #[test]
@@ -1344,6 +2675,54 @@ mod tests {
         assert!(was_cached);
     }
 
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn get_or_insert_reports_loaded_and_skipped_outcomes(#[case] kind: TestBackendKind) {
+        let cache = kind.cache(4096);
+
+        let (value, outcome) = cache
+            .get_or_insert_with_key_outcome(TestKey::new(1), || async { Ok(vec![1, 2, 3]) })
+            .await
+            .unwrap();
+        assert_eq!(value.as_slice(), &[1, 2, 3]);
+        assert_eq!(outcome, CacheLoadOutcome::Loaded);
+
+        let (_, outcome) = cache
+            .get_or_insert_with_key_outcome(TestKey::new(1), || async {
+                panic!("resident loader must not run")
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            match kind {
+                TestBackendKind::Moka => CacheLoadOutcome::LoaderSkippedUnknown,
+                TestBackendKind::Quick => CacheLoadOutcome::ResidentHit,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_backend_reports_unknown_skipped_loader_outcome() {
+        let cache = LanceCache::with_backend(Arc::new(HashMapBackend::default()));
+
+        let (_, cold) = cache
+            .get_or_insert_with_key_outcome(TestKey::new(1), || async { Ok(vec![1]) })
+            .await
+            .unwrap();
+        let (_, warm) = cache
+            .get_or_insert_with_key_outcome(TestKey::new(1), || async {
+                panic!("resident loader must not run")
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(cold, CacheLoadOutcome::Loaded);
+        assert_eq!(warm, CacheLoadOutcome::LoaderSkippedUnknown);
+    }
+
     #[tokio::test]
     async fn default_string_bridge_matches_explicit_legacy_encoding() {
         let cache = LanceCache::with_capacity(4096);
@@ -1407,6 +2786,678 @@ mod tests {
         assert!(error.to_string().contains("test.VecU32"));
         let stats = cache.stats().await;
         assert_eq!((stats.hits, stats.misses), (0, 2));
+        let activity = cache.diagnostics().activity;
+        assert_eq!((activity.lookup_errors, activity.type_mismatches), (2, 2));
+        assert_eq!(activity.loads_started, 0);
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn diagnostics_share_lifetime_activity_and_preserve_legacy_clear(
+        #[case] kind: TestBackendKind,
+    ) {
+        let cache = kind.cache(4096);
+        let child = cache.with_key_prefix("child");
+        let weak = WeakLanceCache::from(&child);
+        assert!(child.get_with_key(&TestKey::new(1)).await.is_none());
+        child
+            .get_or_insert_with_key(TestKey::new(1), || async { Ok(vec![1]) })
+            .await
+            .unwrap();
+        assert!(weak.get_with_key(&TestKey::new(1)).await.is_some());
+        child
+            .get_or_insert_with_key_hit(TestKey::new(1), || async { panic!("resident loader") })
+            .await
+            .unwrap();
+        let error = child
+            .get_or_insert_with_key(TestKey::new(2), || async {
+                Err(Error::timeout("diagnostic loader failure"))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error.find_root(), Error::Timeout { .. }));
+        assert!(error.to_string().contains("diagnostic loader failure"));
+        let before = cache.diagnostics().activity;
+        assert_eq!(
+            (before.hits, before.misses, before.lookup_errors),
+            (2, 2, 1)
+        );
+        assert_eq!(
+            (
+                before.loads_started,
+                before.loads_succeeded,
+                before.loads_failed
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!((before.loads_cancelled, before.loads_in_flight), (0, 0));
+        cache.clear().await;
+        let legacy = child.stats().await;
+        assert_eq!((legacy.hits, legacy.misses), (0, 0));
+        let after = cache.diagnostics().activity;
+        assert_eq!((after.hits, after.misses, after.lookup_errors), (2, 2, 1));
+        assert!(weak.get_with_key(&TestKey::new(1)).await.is_none());
+        assert_eq!(cache.diagnostics().activity.misses, 3);
+        assert_eq!(cache.stats().await.misses, 1);
+        drop(child);
+        let state = Arc::downgrade(&cache.state);
+        drop(cache);
+        assert!(state.upgrade().is_none());
+        assert!(weak.get_with_key(&TestKey::new(1)).await.is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn specialized_reads_extend_diagnostics_without_changing_legacy_stats(
+        #[case] kind: TestBackendKind,
+    ) {
+        let cache = kind.cache(4096);
+        let key = TestKey::new(1);
+        cache.insert_with_key(&key, Arc::new(vec![1])).await;
+        let legacy_before = cache.stats().await;
+        let native_before = cache.diagnostics().activity;
+
+        assert!(cache.get_resident_with_key(&key).await.is_some());
+        assert!(cache.get_without_promotion_with_key(&key).await.is_some());
+        assert!(cache.get_rows_with_key(&key, &[0]).await.is_none());
+
+        let legacy_after = cache.stats().await;
+        let native_after = cache.diagnostics().activity;
+        assert_eq!(
+            (legacy_after.hits, legacy_after.misses),
+            (legacy_before.hits, legacy_before.misses)
+        );
+        assert_eq!(
+            (native_after.hits, native_after.misses),
+            (native_before.hits + 2, native_before.misses + 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_lookups_forward_context_to_custom_backends() {
+        let backend = Arc::new(HashMapBackend::default());
+        let cache = LanceCache::with_backend(backend.clone());
+        let warm = cache.with_load_origin(CacheLoadOrigin::Warm);
+        assert!(cache.get_with_key(&TestKey::new(1)).await.is_none());
+        assert!(
+            warm.get_unsized_with_key(&LegacyUnsizedBridgeKey("missing"))
+                .await
+                .is_none()
+        );
+
+        let contexts = backend.lookup_contexts.lock().await;
+        assert_eq!(contexts.len(), 2);
+        assert_eq!(contexts[0].type_name(), Some(TestKey::stable_type_id()));
+        assert_eq!(contexts[0].origin(), CacheLoadOrigin::Demand);
+        assert_eq!(
+            contexts[1].type_name(),
+            Some(LegacyUnsizedBridgeKey::stable_type_id())
+        );
+        assert_eq!(contexts[1].origin(), CacheLoadOrigin::Warm);
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn legacy_clear_watermarks_ignore_older_samples(#[case] kind: TestBackendKind) {
+        let cache = kind.cache(4096);
+        for _ in 0..2 {
+            assert!(cache.get_with_key(&TestKey::new(1)).await.is_none());
+        }
+        let older = cache.diagnostics().activity;
+        cache
+            .insert_with_key(&TestKey::new(1), Arc::new(vec![1]))
+            .await;
+        for _ in 0..2 {
+            assert!(cache.get_with_key(&TestKey::new(1)).await.is_some());
+            assert!(cache.get_with_key(&TestKey::new(2)).await.is_none());
+        }
+        let newer = cache.diagnostics().activity;
+        // Model an earlier clear publishing its sample after another clear.
+        // Using real lookups also verifies that lifetime counters do not reset.
+        cache.state.record_clear(newer.hits, newer.misses);
+        cache.state.record_clear(older.hits, older.misses);
+        let stats = cache.stats().await;
+        assert_eq!((stats.hits, stats.misses), (0, 0));
+        assert!(cache.get_with_key(&TestKey::new(1)).await.is_some());
+        let stats = cache.stats().await;
+        assert_eq!((stats.hits, stats.misses), (1, 0));
+        cache.clear().await;
+        let stats = cache.stats().await;
+        assert_eq!((stats.hits, stats.misses), (0, 0));
+        let activity = cache.diagnostics().activity;
+        assert_eq!((activity.hits, activity.misses), (3, 4));
+    }
+
+    #[rstest::rstest]
+    #[case::moka_demand(TestBackendKind::Moka, CacheLoadOrigin::Demand)]
+    #[case::quick_demand(TestBackendKind::Quick, CacheLoadOrigin::Demand)]
+    #[case::moka_warm(TestBackendKind::Moka, CacheLoadOrigin::Warm)]
+    #[case::quick_warm(TestBackendKind::Quick, CacheLoadOrigin::Warm)]
+    #[tokio::test]
+    async fn diagnostics_cancel_only_executing_loaders(
+        #[case] kind: TestBackendKind,
+        #[case] origin: CacheLoadOrigin,
+    ) {
+        let cache = kind.cache(4096).with_load_origin(origin);
+        let mut load = Box::pin(cache.get_or_insert_with_key(TestKey::new(1), || async {
+            futures::future::pending::<Result<Vec<u32>>>().await
+        }));
+        assert!(futures::poll!(load.as_mut()).is_pending());
+        let during = cache.diagnostics().activity;
+        assert_eq!((during.loads_started, during.loads_in_flight), (1, 1));
+        let mut waiter =
+            Box::pin(cache.get_or_insert_with_key(TestKey::new(1), || async { Ok(vec![2]) }));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        drop(waiter);
+        assert_eq!(cache.diagnostics().activity.loads_cancelled, 0);
+        drop(load);
+        let after = cache.diagnostics().activity;
+        assert_eq!(
+            (
+                after.loads_started,
+                after.loads_cancelled,
+                after.loads_in_flight
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!((after.hits, after.misses, after.lookup_errors), (0, 0, 0));
+        assert_eq!(
+            (after.warm.loads_started, after.warm.loads_cancelled),
+            if origin == CacheLoadOrigin::Warm {
+                (1, 1)
+            } else {
+                (0, 0)
+            }
+        );
+        let unpolled = cache.get_or_insert_with_key(TestKey::new(2), || async { Ok(vec![3]) });
+        drop(unpolled);
+        assert_eq!(cache.diagnostics().activity.loads_started, 1);
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn diagnostics_instrument_unsized_values(#[case] kind: TestBackendKind) {
+        let cache = kind.cache(4096);
+        let value: Arc<dyn TestDynValue> = Arc::new(vec![1_u32]);
+        let (_, loaded) = cache
+            .get_or_insert_unsized_with_key_outcome(LegacyUnsizedBridgeKey("loaded"), || async {
+                Ok(value)
+            })
+            .await
+            .unwrap();
+        assert_eq!(loaded, CacheLoadOutcome::Loaded);
+        let (_, resident) = cache
+            .get_or_insert_unsized_with_key_outcome(LegacyUnsizedBridgeKey("loaded"), || async {
+                panic!("resident unsized loader must not run")
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            resident,
+            match kind {
+                TestBackendKind::Moka => CacheLoadOutcome::LoaderSkippedUnknown,
+                TestBackendKind::Quick => CacheLoadOutcome::ResidentHit,
+            }
+        );
+        let error = cache
+            .get_or_insert_unsized_with_key(LegacyUnsizedBridgeKey("failed"), || async {
+                Err(Error::timeout("unsized loader failure"))
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error.find_root(), Error::Timeout { .. }));
+        assert!(error.to_string().contains("unsized loader failure"));
+        let activity = cache.diagnostics().activity;
+        assert_eq!(
+            (activity.hits, activity.misses, activity.lookup_errors),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (
+                activity.loads_started,
+                activity.loads_succeeded,
+                activity.loads_failed
+            ),
+            (2, 1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_backend_diagnostics_default_to_unsupported() {
+        let cache = LanceCache::with_backend(Arc::new(HashMapBackend::default()));
+        let backend = cache.diagnostics().backend;
+        assert_eq!(backend.kind, CacheBackendKind::Custom);
+        assert_eq!((backend.capacity_bytes, backend.enabled), (None, None));
+        assert_eq!(
+            (
+                backend.size_bytes,
+                backend.num_entries,
+                backend.write_attempts
+            ),
+            (None, None, None)
+        );
+        let refreshed = cache
+            .diagnostics_with_mode(CacheSnapshotMode::Refreshed)
+            .await;
+        assert_eq!(
+            (refreshed.backend.size_bytes, refreshed.backend.num_entries),
+            (Some(0), Some(0))
+        );
+        assert_eq!(refreshed.utilization, None);
+        let by_type = cache
+            .diagnostics_by_type(CacheSnapshotMode::Refreshed)
+            .await
+            .by_type
+            .unwrap();
+        assert!(by_type.occupancy.is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn diagnostics_by_type_distinguish_keys_and_track_occupancy(
+        #[case] kind: TestBackendKind,
+    ) {
+        let backend = kind.backend(4096);
+        let cache = LanceCache::with_backend(backend.clone());
+
+        cache
+            .get_or_insert_with_key(FirstTypedKey(1), || async { Ok(vec![1, 2]) })
+            .await
+            .unwrap();
+        assert!(cache.get_with_key(&FirstTypedKey(1)).await.is_some());
+        cache
+            .insert_with_key(&SecondTypedKey(1), Arc::new(vec![3, 4, 5]))
+            .await;
+        assert!(cache.get_with_key(&SecondTypedKey(1)).await.is_some());
+
+        // Calls made directly against the compatibility API remain visible as
+        // untagged occupancy.
+        backend
+            .insert(
+                &InternalCacheKey::from_bytes([9; 16]),
+                Arc::new(9_u64),
+                8,
+                None,
+            )
+            .await;
+
+        let snapshot = cache
+            .diagnostics_by_type(CacheSnapshotMode::Refreshed)
+            .await;
+        let by_type = snapshot.by_type.unwrap();
+        assert_eq!(by_type.activity.len(), 2);
+        let first = by_type
+            .activity
+            .iter()
+            .find(|activity| activity.type_name == "test.FirstVecU32")
+            .unwrap();
+        let second = by_type
+            .activity
+            .iter()
+            .find(|activity| activity.type_name == "test.SecondVecU32")
+            .unwrap();
+        assert_eq!(
+            (
+                first.activity.hits,
+                first.activity.misses,
+                first.activity.loads_started,
+                first.activity.loads_succeeded,
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(
+            (
+                second.activity.hits,
+                second.activity.misses,
+                second.activity.loads_started,
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(
+            (
+                first.activity.hits + second.activity.hits,
+                first.activity.misses + second.activity.misses,
+                first.activity.loads_started + second.activity.loads_started,
+                first.activity.loads_succeeded + second.activity.loads_succeeded,
+            ),
+            (
+                snapshot.activity.hits,
+                snapshot.activity.misses,
+                snapshot.activity.loads_started,
+                snapshot.activity.loads_succeeded,
+            )
+        );
+
+        let occupancy = by_type.occupancy.unwrap();
+        assert_eq!(occupancy.types.len(), 2);
+        assert_eq!(occupancy.untagged_num_entries, 1);
+        assert_eq!(occupancy.untagged_size_bytes, 24);
+        let typed_size = occupancy
+            .types
+            .iter()
+            .map(|occupancy| occupancy.size_bytes)
+            .sum::<u64>();
+        let typed_entries = occupancy
+            .types
+            .iter()
+            .map(|occupancy| occupancy.num_entries)
+            .sum::<u64>();
+        assert_eq!(
+            typed_size + occupancy.untagged_size_bytes,
+            snapshot.backend.size_bytes.unwrap()
+        );
+        assert_eq!(
+            typed_entries + occupancy.untagged_num_entries,
+            snapshot.backend.num_entries.unwrap()
+        );
+
+        cache
+            .insert_with_key(&FirstTypedKey(1), Arc::new(vec![6]))
+            .await;
+        let replaced = cache
+            .diagnostics_by_type(CacheSnapshotMode::Refreshed)
+            .await;
+        let replaced_occupancy = replaced.by_type.unwrap().occupancy.unwrap();
+        assert_eq!(
+            replaced_occupancy
+                .types
+                .iter()
+                .map(|occupancy| occupancy.num_entries)
+                .sum::<u64>(),
+            2
+        );
+
+        cache.clear().await;
+        let cleared = cache
+            .diagnostics_by_type(CacheSnapshotMode::Refreshed)
+            .await;
+        let cleared_by_type = cleared.by_type.unwrap();
+        assert!(cleared_by_type.occupancy.unwrap().types.is_empty());
+        assert_eq!((cleared.activity.hits, cleared.activity.misses), (2, 1));
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn warm_origin_tracks_actual_work_separately_from_demand(#[case] kind: TestBackendKind) {
+        let cache = LanceCache::with_backend(kind.backend(4096));
+        let warm = cache.with_load_origin(CacheLoadOrigin::Warm);
+        warm.get_or_insert_with_key(FirstTypedKey(1), || async { Ok(vec![1, 2]) })
+            .await
+            .unwrap();
+        warm.get_or_insert_with_key(FirstTypedKey(1), || async {
+            panic!("resident warm lookup must skip loader")
+        })
+        .await
+        .unwrap();
+        warm.insert_with_key(&SecondTypedKey(1), Arc::new(vec![3]))
+            .await;
+        assert!(cache.get_with_key(&SecondTypedKey(1)).await.is_some());
+
+        let error = warm
+            .get_or_insert_with_key(FirstTypedKey(2), || async {
+                Err::<Vec<u32>, _>(Error::timeout("warm load failed"))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error.find_root(), Error::Timeout { .. }));
+        assert!(error.to_string().contains("warm load failed"));
+
+        let snapshot = cache
+            .diagnostics_by_type(CacheSnapshotMode::Refreshed)
+            .await;
+        let warm_activity = &snapshot.activity.warm;
+        assert_eq!(warm_activity.attempts, 4);
+        assert_eq!(warm_activity.hits, 1);
+        assert_eq!(warm_activity.loads_started, 3);
+        assert_eq!(warm_activity.loads_succeeded, 2);
+        assert_eq!(warm_activity.loads_failed, 1);
+        assert_eq!(warm_activity.errors, 1);
+        assert!(warm_activity.load_bytes > 0);
+        let by_type = snapshot.by_type.unwrap();
+        let second = &by_type
+            .activity
+            .iter()
+            .find(|row| row.type_name == "test.SecondVecU32")
+            .unwrap()
+            .activity
+            .warm;
+        assert_eq!(second.attempts, 1);
+        assert_eq!(second.loads_started, 1);
+        assert_eq!(second.loads_succeeded, 1);
+        assert_eq!(second.load_bytes, cache_entry_size(&vec![3_u32]) as u64);
+        assert_eq!(
+            by_type
+                .activity
+                .iter()
+                .map(|row| row.activity.warm.attempts)
+                .sum::<u64>(),
+            warm_activity.attempts
+        );
+        assert_eq!(
+            by_type
+                .activity
+                .iter()
+                .map(|row| row.activity.warm.load_bytes)
+                .sum::<u64>(),
+            warm_activity.load_bytes
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn backend_diagnostics_writes_replacement_clear_and_oversize(
+        #[case] kind: TestBackendKind,
+    ) {
+        let backend = kind.backend(256);
+        let key = InternalCacheKey::from_bytes([0; 16]);
+        let entry: CacheEntry = Arc::new(());
+        backend.insert(&key, entry.clone(), 48, None).await;
+        let cold = backend
+            .diagnostics_with_mode(CacheSnapshotMode::Refreshed)
+            .await;
+        assert_eq!((cold.write_attempts, cold.write_bytes), (Some(1), Some(64)));
+        assert_eq!((cold.num_entries, cold.size_bytes), (Some(1), Some(64)));
+        assert_eq!(
+            cold.size_removals,
+            (kind == TestBackendKind::Quick).then_some(0)
+        );
+        assert!(cold.pool_id.is_some());
+        assert_eq!((cold.admissions, cold.resident_evictions), (None, None));
+        assert_eq!(cold.coalesced_loads, None);
+        assert!(!cold.write_rejections_complete);
+
+        backend.insert(&key, entry.clone(), 80, None).await;
+        let (_, was_cached) = backend
+            .get_or_insert(
+                &key,
+                Box::pin(async { panic!("resident lookup must not submit a write") }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(was_cached);
+        let replacement = backend
+            .diagnostics_with_mode(CacheSnapshotMode::Refreshed)
+            .await;
+        assert_eq!(
+            (replacement.write_attempts, replacement.write_bytes),
+            (Some(2), Some(160))
+        );
+        assert_eq!(
+            (replacement.num_entries, replacement.size_bytes),
+            (Some(1), Some(96))
+        );
+        assert_eq!(
+            replacement.size_removals,
+            (kind == TestBackendKind::Quick).then_some(0)
+        );
+
+        // Reusing the same value Arc still replaces the previous submission.
+        backend.insert(&key, entry.clone(), 80, None).await;
+        assert_eq!(
+            backend.diagnostics().size_removals,
+            (kind == TestBackendKind::Quick).then_some(0)
+        );
+
+        let loader_key = InternalCacheKey::from_bytes([1; 16]);
+        let value = entry.clone();
+        backend
+            .get_or_insert(&loader_key, Box::pin(async move { Ok((value, 8)) }), None)
+            .await
+            .unwrap();
+        let error_key = InternalCacheKey::from_bytes([2; 16]);
+        let error = backend
+            .get_or_insert(
+                &error_key,
+                Box::pin(async { Err(Error::timeout("backend loader failure")) }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error.find_root(), Error::Timeout { .. }));
+        assert!(error.to_string().contains("backend loader failure"));
+        backend.clear().await;
+        let cleared = backend
+            .diagnostics_with_mode(CacheSnapshotMode::Refreshed)
+            .await;
+        assert_eq!(
+            (cleared.write_attempts, cleared.write_bytes),
+            (Some(4), Some(280))
+        );
+        assert_eq!(
+            (cleared.num_entries, cleared.size_bytes),
+            (Some(0), Some(0))
+        );
+        assert_eq!(
+            cleared.size_removals,
+            (kind == TestBackendKind::Quick).then_some(0)
+        );
+
+        backend.insert(&key, entry, 1024, None).await;
+        let oversized = backend
+            .diagnostics_with_mode(CacheSnapshotMode::Refreshed)
+            .await;
+        assert_eq!(
+            (oversized.num_entries, oversized.size_bytes),
+            (Some(0), Some(0))
+        );
+        assert_eq!(
+            (oversized.size_removals, oversized.size_removed_bytes),
+            if kind == TestBackendKind::Quick {
+                (Some(1), Some(1040))
+            } else {
+                (None, None)
+            }
+        );
+        assert_eq!(oversized.write_attempts, Some(5));
+        assert_eq!(oversized.pool_id, cold.pool_id);
+        assert_eq!(oversized.resident_evictions, None);
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn backend_diagnostics_size_pressure(#[case] kind: TestBackendKind) {
+        let backend = kind.backend(256);
+        let entry: CacheEntry = Arc::new(());
+        for id in 0..8 {
+            backend
+                .insert(
+                    &InternalCacheKey::from_bytes([id; 16]),
+                    entry.clone(),
+                    48,
+                    None,
+                )
+                .await;
+        }
+        let snapshot = backend
+            .diagnostics_with_mode(CacheSnapshotMode::Refreshed)
+            .await;
+        assert_eq!(snapshot.write_attempts, Some(8));
+        if kind == TestBackendKind::Quick {
+            assert!(snapshot.size_removals.unwrap() > 0);
+            assert_eq!(
+                snapshot.size_removed_bytes.unwrap(),
+                snapshot.size_removals.unwrap() * 64
+            );
+        } else {
+            assert_eq!(
+                (snapshot.size_removals, snapshot.size_removed_bytes),
+                (None, None)
+            );
+        }
+        assert!(snapshot.size_bytes.unwrap() <= 256);
+        assert_eq!(snapshot.resident_evictions, None);
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka, 1, 1)]
+    #[case::quick(TestBackendKind::Quick, 2, 0)]
+    #[tokio::test]
+    async fn backend_diagnostics_disabled_submissions_and_bypasses(
+        #[case] kind: TestBackendKind,
+        #[case] writes: u64,
+        #[case] bypasses: u64,
+    ) {
+        let backend = kind.backend(0);
+        let cache = LanceCache::with_backend(backend);
+        cache
+            .insert_with_key(&TestKey::new(1), Arc::new(vec![1]))
+            .await;
+        cache
+            .get_or_insert_with_key(TestKey::new(2), || async { Ok(vec![2]) })
+            .await
+            .unwrap();
+        let snapshot = cache
+            .diagnostics_with_mode(CacheSnapshotMode::Refreshed)
+            .await;
+        assert_eq!(snapshot.backend.enabled, Some(false));
+        assert_eq!(snapshot.utilization, None);
+        assert_eq!(snapshot.backend.write_attempts, Some(writes));
+        assert_eq!(snapshot.backend.disabled_write_rejections, Some(writes));
+        assert_eq!(snapshot.backend.disabled_bypasses, Some(bypasses));
+        assert_eq!(snapshot.backend.num_entries, Some(0));
+        assert_eq!(
+            (
+                snapshot.activity.loads_started,
+                snapshot.activity.loads_succeeded
+            ),
+            (1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_diagnostics_shared_pool_has_separate_wrapper_activity() {
+        let backend = Arc::new(QuickCacheBackend::with_capacity(4096));
+        let first = LanceCache::with_backend(backend.clone());
+        let second = LanceCache::with_backend(backend);
+        first
+            .insert_with_key(&TestKey::new(1), Arc::new(vec![1]))
+            .await;
+        assert!(second.get_with_key(&TestKey::new(1)).await.is_some());
+        let first = first.diagnostics();
+        let second = second.diagnostics();
+        assert!(first.backend.pool_id.is_some());
+        assert_eq!(first.backend.pool_id, second.backend.pool_id);
+        assert_eq!(first.backend.write_attempts, second.backend.write_attempts);
+        assert_eq!((first.activity.hits, second.activity.hits), (0, 1));
+        assert_eq!(first.backend.num_entries, Some(1));
     }
 
     #[tokio::test]
@@ -1505,11 +3556,119 @@ mod tests {
         assert_eq!(cache.size().await, 0);
     }
 
+    #[test]
+    fn cache_lookup_erases_the_source_future() {
+        const SOURCE_BUFFER_BYTES: usize = 64 * 1024;
+        let cache = LanceCache::with_capacity(4096);
+        let lookup = cache.get_or_insert_with_key_outcome(TestKey::new(1), || async {
+            let buffer = [42u8; SOURCE_BUFFER_BYTES];
+            tokio::task::yield_now().await;
+            Ok(vec![u32::from(std::hint::black_box(&buffer)[0])])
+        });
+        // The source buffer lives across suspension in the loader. The
+        // caller's future should carry a pointer to it, independent of size.
+        assert!(std::mem::size_of_val(&lookup) < SOURCE_BUFFER_BYTES);
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn estimates_reach_only_the_source_loader(#[case] kind: TestBackendKind) {
+        let backend = Arc::new(AccountingBackend::new(kind));
+        let cache = LanceCache::with_backend(backend.clone());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut owner = std::pin::pin!(cache.get_or_insert_with_key_and_size(
+            TestKey::new(1),
+            Some(13),
+            || async {
+                assert_eq!(*backend.estimates.lock().unwrap(), vec![Some(13)]);
+                assert_eq!(backend.active_loads.load(Ordering::Relaxed), 1);
+                wait.await.unwrap();
+                Ok(vec![42])
+            },
+        ));
+        assert!(futures::poll!(owner.as_mut()).is_pending());
+        let mut waiter = std::pin::pin!(cache.get_or_insert_with_key_and_size(
+            TestKey::new(1),
+            Some(987),
+            || async { panic!("the waiter must share the first load") },
+        ));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        release.send(()).unwrap();
+        let owner_value = owner.await.unwrap();
+        assert_eq!(*waiter.await.unwrap(), *owner_value);
+        let resident = cache
+            .get_or_insert_with_key_and_size(TestKey::new(1), None, || async {
+                panic!("a resident lookup must skip the loader")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&resident, &owner_value));
+        assert_eq!(*backend.estimates.lock().unwrap(), vec![Some(13)]);
+        assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn loads_without_admission_release_accounting_and_remain_retryable() {
+        let backend = Arc::new(AccountingBackend::new(TestBackendKind::Quick));
+        let cache = LanceCache::with_backend(backend.clone());
+        let mut load = Box::pin(
+            cache.without_admission(cache.get_or_insert_with_key_and_size(
+                TestKey::new(1),
+                Some(0),
+                || async {
+                    assert_eq!(backend.active_loads.load(Ordering::Relaxed), 1);
+                    std::future::pending::<Result<Vec<u32>>>().await
+                },
+            )),
+        );
+        assert!(futures::poll!(load.as_mut()).is_pending());
+        drop(load);
+        assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
+
+        let error = cache
+            .load_without_admission_with_key(TestKey::new(1), None, || async {
+                assert_eq!(backend.active_loads.load(Ordering::Relaxed), 1);
+                Err(Error::timeout("uncached source timed out"))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error.find_root(), Error::Timeout { .. }));
+        assert!(error.to_string().contains("uncached source timed out"));
+        assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.size().await, 0);
+
+        let value = cache
+            .get_or_insert_with_key(TestKey::new(1), || async { Ok(vec![42]) })
+            .await
+            .unwrap();
+        let bypassed = cache
+            .load_without_admission_with_key(TestKey::new(1), Some(50), || async { Ok(vec![99]) })
+            .await
+            .unwrap();
+        assert_eq!(bypassed.as_slice(), &[99]);
+        assert!(Arc::ptr_eq(
+            &cache.get_with_key(&TestKey::new(1)).await.unwrap(),
+            &value
+        ));
+        assert_eq!(
+            *backend.estimates.lock().unwrap(),
+            vec![Some(0), None, None, Some(50)]
+        );
+        assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn single_flight_coalesces_success_after_contenders_are_parked() {
+    async fn single_flight_coalesces_success_after_contenders_are_parked(
+        #[case] kind: TestBackendKind,
+    ) {
         const CONTENDERS: usize = 4;
 
-        let cache = Arc::new(LanceCache::with_capacity(4096));
+        let cache = Arc::new(kind.cache(4096));
         let loader_calls = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(tokio::sync::Notify::new());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -1520,7 +3679,7 @@ mod tests {
             let release = release.clone();
             tokio::spawn(async move {
                 cache
-                    .get_or_insert_with_key(TestKey::new(10), move || async move {
+                    .get_or_insert_with_key_outcome(TestKey::new(10), move || async move {
                         loader_calls.fetch_add(1, Ordering::SeqCst);
                         let _ = started_tx.send(());
                         release.notified().await;
@@ -1540,7 +3699,7 @@ mod tests {
             parked.push(parked_rx);
             contenders.push(tokio::spawn(async move {
                 report_first_pending(
-                    cache.get_or_insert_with_key(TestKey::new(10), move || async move {
+                    cache.get_or_insert_with_key_outcome(TestKey::new(10), move || async move {
                         loader_calls.fetch_add(1, Ordering::SeqCst);
                         Ok(vec![99])
                     }),
@@ -1558,12 +3717,40 @@ mod tests {
         assert!(contenders.iter().all(|handle| !handle.is_finished()));
 
         release.notify_one();
-        assert_eq!(owner.await.unwrap().unwrap().as_slice(), &[10]);
+        let (owner_value, owner_outcome) = owner.await.unwrap().unwrap();
+        assert_eq!(owner_value.as_slice(), &[10]);
+        assert_eq!(owner_outcome, CacheLoadOutcome::Loaded);
         for contender in contenders {
-            assert_eq!(contender.await.unwrap().unwrap().as_slice(), &[10]);
+            let (value, outcome) = contender.await.unwrap().unwrap();
+            assert_eq!(value.as_slice(), &[10]);
+            assert_eq!(outcome, CacheLoadOutcome::LoaderSkippedUnknown);
         }
+        let (resident, outcome) = cache
+            .get_or_insert_with_key_outcome(TestKey::new(10), || async {
+                panic!("a resident lookup must skip its loader")
+            })
+            .await
+            .unwrap();
+        assert_eq!(resident.as_slice(), &[10]);
+        assert_eq!(
+            outcome,
+            match kind {
+                TestBackendKind::Moka => CacheLoadOutcome::LoaderSkippedUnknown,
+                TestBackendKind::Quick => CacheLoadOutcome::ResidentHit,
+            }
+        );
         let stats = cache.stats().await;
-        assert_eq!((stats.hits, stats.misses), (CONTENDERS as u64, 1),);
+        assert_eq!((stats.hits, stats.misses), (CONTENDERS as u64 + 1, 1));
+        let activity = cache.diagnostics().activity;
+        assert_eq!(
+            (
+                activity.loads_started,
+                activity.loads_succeeded,
+                activity.loads_in_flight
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(cache.diagnostics().backend.coalesced_loads, None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1619,14 +3806,28 @@ mod tests {
         assert!(contenders.iter().all(|handle| !handle.is_finished()));
 
         release.notify_one();
-        assert!(matches!(owner.await.unwrap(), Err(Error::Timeout { .. })));
+        // The loader error is shared across every waiter, so it comes back
+        // wrapped in `Error::Shared`; `find_root` recovers the timeout.
+        let owner_err = owner.await.unwrap().expect_err("owner must see the error");
+        assert!(matches!(owner_err.find_root(), Error::Timeout { .. }));
         for contender in contenders {
-            assert!(matches!(
-                contender.await.unwrap(),
-                Err(Error::Timeout { .. })
-            ));
+            let err = contender
+                .await
+                .unwrap()
+                .expect_err("contender must see the error");
+            assert!(matches!(err.find_root(), Error::Timeout { .. }));
         }
         assert_eq!(loader_calls.load(Ordering::SeqCst), 1);
+        let activity = cache.diagnostics().activity;
+        assert_eq!(
+            (
+                activity.loads_started,
+                activity.loads_failed,
+                activity.loads_in_flight
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(activity.lookup_errors, CONTENDERS as u64 + 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1700,5 +3901,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value.as_slice(), &[7]);
+    }
+
+    #[tokio::test]
+    async fn clear_epoch_tracks_builtin_shared_and_custom_backends() {
+        for backend in [
+            Arc::new(MokaCacheBackend::with_capacity(4096)) as Arc<dyn CacheBackend>,
+            Arc::new(MokaCacheBackend::no_cache()) as Arc<dyn CacheBackend>,
+            Arc::new(QuickCacheBackend::with_capacity(4096)) as Arc<dyn CacheBackend>,
+            Arc::new(QuickCacheBackend::with_capacity(0)) as Arc<dyn CacheBackend>,
+        ] {
+            let wrapper_a = LanceCache::with_backend(backend.clone());
+            let wrapper_b = LanceCache::with_backend(backend.clone());
+            assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+            assert_eq!(wrapper_a.backend_clear_epoch(), Some(0));
+            assert_eq!(wrapper_b.backend_clear_epoch(), Some(0));
+
+            wrapper_b.clear().await;
+            assert_eq!(wrapper_b.wrapper_clear_epoch(), 1);
+            assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+            assert_eq!(wrapper_b.backend_clear_epoch(), Some(1));
+            assert_eq!(wrapper_a.backend_clear_epoch(), Some(1));
+        }
+
+        let custom: Arc<dyn CacheBackend> = Arc::new(HashMapBackend::default());
+        let wrapper_a = LanceCache::with_backend(custom.clone());
+        let wrapper_b = LanceCache::with_backend(custom);
+        assert_eq!(wrapper_a.backend_clear_epoch(), None);
+        wrapper_b.clear().await;
+        assert_eq!(wrapper_b.wrapper_clear_epoch(), 1);
+        assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+        assert_eq!(wrapper_a.backend_clear_epoch(), None);
     }
 }

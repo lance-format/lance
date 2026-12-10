@@ -4,7 +4,8 @@
 use crate::Error;
 use crate::JNIEnvExt;
 use crate::block_on;
-use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET, extract_namespace_info};
+use crate::blocking_dataset::conversions::extract_namespace_info;
+use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
 use crate::traits::{
     FromJObjectWithEnv, FromJString, IntoJava, JLance, export_vec, import_vec_from_method,
@@ -30,6 +31,7 @@ use lance_core::datatypes::Field;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::{LanceFileVersion, V2_FORMAT_2_0, V2_FORMAT_2_1, V2_FORMAT_2_2};
 use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
+use lance_select::RowAddrTreeMap;
 use lance_table::format::Manifest;
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
@@ -127,12 +129,24 @@ fn export_unsigned_longs<'a>(
 impl IntoJava for &IndexFile {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
         let path = env.new_string(&self.path)?;
+        let metadata_size = match self.file_metadata_size_bytes {
+            Some(size) => env.new_object(
+                "java/lang/Long",
+                "(J)V",
+                &[JValue::Long(u64_to_jlong(
+                    "newIndexFiles.fileMetadataSizeBytes",
+                    size.get(),
+                )?)],
+            )?,
+            None => JObject::null(),
+        };
         Ok(env.new_object(
             "org/lance/index/IndexFile",
-            "(Ljava/lang/String;J)V",
+            "(Ljava/lang/String;JLjava/lang/Long;)V",
             &[
                 JValue::Object(&path),
                 JValue::Long(u64_to_jlong("newIndexFiles.sizeBytes", self.size_bytes)?),
+                JValue::Object(&metadata_size),
             ],
         )?)
     }
@@ -140,12 +154,25 @@ impl IntoJava for &IndexFile {
 
 impl FromJObjectWithEnv<IndexFile> for JObject<'_> {
     fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<IndexFile> {
+        let file_metadata_size_bytes =
+            env.get_optional_from_method(self, "getFileMetadataSizeBytes", |env, value| {
+                let raw = nonnegative_jlong_to_u64(
+                    "newIndexFiles.fileMetadataSizeBytes",
+                    env.call_method(&value, "longValue", "()J", &[])?.j()?,
+                )?;
+                std::num::NonZeroU64::new(raw).ok_or_else(|| {
+                    Error::input_error(
+                        "newIndexFiles.fileMetadataSizeBytes must be positive".to_string(),
+                    )
+                })
+            })?;
         Ok(IndexFile {
             path: env.get_string_from_method(self, "getPath")?,
             size_bytes: nonnegative_jlong_to_u64(
                 "newIndexFiles.sizeBytes",
                 env.call_method(self, "getSizeBytes", "()J", &[])?.j()?,
             )?,
+            file_metadata_size_bytes,
         })
     }
 }
@@ -341,6 +368,7 @@ impl FromJObjectWithEnv<RewrittenIndex> for JObject<'_> {
                 ))
             })?,
             new_index_files,
+            new_minor_version: None,
         })
     }
 }
@@ -422,10 +450,7 @@ fn key_existence_filter_from_java(
             FilterType::ExactSet(values.into_iter().map(|value| value as u64).collect())
         }
         "BLOOM" => {
-            let bitmap = env
-                .call_method(object, "getBloomBitmap", "()[B", &[])?
-                .l()?;
-            let bitmap = env.convert_byte_array(JByteArray::from(bitmap))?;
+            let bitmap = env.get_vec_u8_from_method(object, "getBloomBitmap")?;
             let num_bits = u32::try_from(
                 env.call_method(object, "getBloomNumBits", "()I", &[])?
                     .i()?,
@@ -739,6 +764,17 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
             created_at,
             base_id,
             files,
+            clustering_id: env
+                .get_optional_u64_from_method(self, "clusteringId")?
+                .map(|id| {
+                    u32::try_from(id).map_err(|_| {
+                        Error::input_error(format!(
+                            "index.clusteringId {id} is outside the unsigned 32-bit range"
+                        ))
+                    })
+                })
+                .transpose()?,
+            metadata: crate::fragment::extract_metadata_map(env, self, "metadata")?,
         })
     }
 }
@@ -827,15 +863,36 @@ fn inner_read_transaction<'local>(
     };
 
     let transaction = match transaction {
-        Some(transaction) => convert_to_java_transaction(env, transaction)?,
+        Some(transaction) => {
+            convert_to_java_transaction(env, transaction, CommitMetadata::default())?
+        }
         None => JObject::null(),
     };
     Ok(transaction)
 }
 
+#[derive(Default)]
+pub(crate) struct CommitMetadata {
+    pub(crate) affected_rows: Option<RowAddrTreeMap>,
+    pub(crate) inserted_row_count: Option<u64>,
+}
+
+impl CommitMetadata {
+    pub(crate) fn configure_builder(self, mut builder: CommitBuilder) -> CommitBuilder {
+        if let Some(affected_rows) = self.affected_rows {
+            builder = builder.with_affected_rows(affected_rows);
+        }
+        if let Some(count) = self.inserted_row_count {
+            builder = builder.with_inserted_row_count(count);
+        }
+        builder
+    }
+}
+
 pub(crate) fn convert_to_java_transaction<'local>(
     env: &mut JNIEnv<'local>,
     transaction: Transaction,
+    commit_metadata: CommitMetadata,
 ) -> Result<JObject<'local>> {
     let uuid = env.new_string(transaction.uuid)?;
     let tag = match transaction.tag {
@@ -847,10 +904,29 @@ pub(crate) fn convert_to_java_transaction<'local>(
         _ => JObject::null(),
     };
     let operation = convert_to_java_operation(env, Some(transaction.operation))?;
+    let affected_rows = match commit_metadata.affected_rows {
+        Some(rows) => {
+            let size = rows.serialized_size();
+            if size > i32::MAX as usize {
+                return Err(Error::runtime_error(format!(
+                    "Cannot export {size} bytes of affected rows to a Java byte array"
+                )));
+            }
+            let mut bytes = Vec::with_capacity(size);
+            rows.serialize_into(&mut bytes)?;
+            JObject::from(env.byte_array_from_slice(&bytes)?)
+        }
+        None => JObject::null(),
+    };
+    let inserted_row_count = commit_metadata
+        .inserted_row_count
+        .map(|count| u64_to_jlong("transaction.insertedRowCount", count))
+        .transpose()?
+        .unwrap_or(-1);
 
     let java_transaction = env.new_object(
         "org/lance/Transaction",
-        "(JLjava/lang/String;Lorg/lance/operation/Operation;Ljava/lang/String;Ljava/util/Map;)V",
+        "(JLjava/lang/String;Lorg/lance/operation/Operation;Ljava/lang/String;Ljava/util/Map;[BJ)V",
         &[
             JValue::Long(u64_to_jlong(
                 "transaction.readVersion",
@@ -860,6 +936,8 @@ pub(crate) fn convert_to_java_transaction<'local>(
             JValue::Object(&operation),
             JValue::Object(&tag),
             JValue::Object(&transaction_properties),
+            JValue::Object(&affected_rows),
+            JValue::Long(inserted_row_count),
         ],
     )?;
     Ok(java_transaction)
@@ -876,6 +954,7 @@ pub(crate) fn convert_to_java_operation<'local>(
     Ok(operation)
 }
 
+/// Convert a Rust [`Operation`] to its `org.lance.operation` Java object.
 fn convert_to_java_operation_inner<'local>(
     env: &mut JNIEnv<'local>,
     operation: Operation,
@@ -964,6 +1043,7 @@ fn convert_to_java_operation_inner<'local>(
             new_fragments,
             fields_modified,
             compacted_sstables,
+            mem_wal_dir_id,
             fields_for_preserving_frag_bitmap,
             update_mode,
             inserted_rows_filter,
@@ -989,6 +1069,10 @@ fn convert_to_java_operation_inner<'local>(
                 )?
                 .l()?;
             let compacted_sstables = export_compacted_sstables(env, &compacted_sstables)?;
+            let mem_wal_dir_id = match mem_wal_dir_id {
+                Some(dir_id) => JObject::from(env.new_string(dir_id)?),
+                None => JObject::null(),
+            };
             let inserted_rows_filter = match inserted_rows_filter {
                 Some(filter) => key_existence_filter_into_java(env, &filter)?,
                 None => JObject::null(),
@@ -1037,7 +1121,7 @@ fn convert_to_java_operation_inner<'local>(
             };
             Ok(env.new_object(
                 "org/lance/operation/Update",
-                "(Ljava/util/List;Ljava/util/List;Ljava/util/List;[J[JLjava/util/Optional;Ljava/util/Map;Ljava/util/List;Lorg/lance/operation/KeyExistenceFilter;)V",
+                "(Ljava/util/List;Ljava/util/List;Ljava/util/List;[J[JLjava/util/Optional;Ljava/util/Map;Ljava/util/List;Ljava/lang/String;Lorg/lance/operation/KeyExistenceFilter;)V",
                 &[
                     JValue::Object(&removed_fragment_ids_obj),
                     JValue::Object(&updated_fragments_obj),
@@ -1047,6 +1131,7 @@ fn convert_to_java_operation_inner<'local>(
                     JValue::Object(&update_mode_optional),
                     JValue::Object(&java_offsets_map),
                     JValue::Object(&compacted_sstables),
+                    JValue::Object(&mem_wal_dir_id),
                     JValue::Object(&inserted_rows_filter),
                 ],
             )?)
@@ -1127,13 +1212,19 @@ fn convert_to_java_operation_inner<'local>(
             )?;
             Ok(java_operation)
         }
-        Operation::DataReplacement { replacements } => {
+        Operation::DataReplacement {
+            replacements,
+            data_change,
+        } => {
             let java_replacements = export_vec(env, &replacements)?;
 
             Ok(env.new_object(
                 "org/lance/operation/DataReplacement",
-                "(Ljava/util/List;)V",
-                &[JValue::Object(&java_replacements)],
+                "(Ljava/util/List;Z)V",
+                &[
+                    JValue::Object(&java_replacements),
+                    JValue::Bool(data_change as u8),
+                ],
             )?)
         }
         Operation::DataOverlay { groups } => {
@@ -1175,12 +1266,16 @@ fn convert_to_java_operation_inner<'local>(
                 num_fragments,
             )?)],
         )?),
-        Operation::UpdateMemWalState { compacted_sstables } => {
+        Operation::UpdateMemWalState {
+            compacted_sstables,
+            dir_id,
+        } => {
             let compacted_sstables = export_compacted_sstables(env, &compacted_sstables)?;
+            let dir_id = env.new_string(dir_id)?;
             Ok(env.new_object(
                 "org/lance/operation/UpdateMemWalState",
-                "(Ljava/util/List;)V",
-                &[JValue::Object(&compacted_sstables)],
+                "(Ljava/util/List;Ljava/lang/String;)V",
+                &[JValue::Object(&compacted_sstables), JValue::Object(&dir_id)],
             )?)
         }
         Operation::Clone {
@@ -1221,6 +1316,11 @@ fn convert_to_java_operation_inner<'local>(
         }
         Operation::Unknown { .. } => Err(Error::input_error(
             "Cannot convert an operation written by a newer version of Lance".to_string(),
+        )),
+        // Transaction V2 is experimental for now and has no Java surface yet;
+        // a composite operation has no Java class to map onto.
+        Operation::CompositeOperation(_) => Err(Error::unsupported_error(
+            "CompositeOperation transactions are not exposed to the Java bindings".to_string(),
         )),
     }
 }
@@ -1429,7 +1529,7 @@ fn inner_commit_to_dataset<'local>(
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(&java_dataset, NATIVE_DATASET) }?;
         BlockingDataset::new(dataset_guard.inner.clone())
     };
-    let transaction = convert_to_rust_transaction(
+    let (transaction, commit_metadata) = convert_to_rust_transaction(
         env,
         java_transaction,
         Some(&java_allocator),
@@ -1460,6 +1560,7 @@ fn inner_commit_to_dataset<'local>(
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(&java_dataset, NATIVE_DATASET) }?;
         dataset_guard.commit_transaction(
             transaction,
+            commit_metadata,
             store_params,
             detached,
             enable_v2_manifest_paths,
@@ -1479,7 +1580,7 @@ fn convert_to_rust_transaction(
     java_transaction: JObject,
     allocator: Option<&JObject>,
     dataset: Option<&mut BlockingDataset>,
-) -> Result<Transaction> {
+) -> Result<(Transaction, CommitMetadata)> {
     let read_ver = nonnegative_jlong_to_u64(
         "transaction.readVersion",
         env.call_method(&java_transaction, "readVersion", "()J", &[])?
@@ -1509,11 +1610,28 @@ fn convert_to_rust_transaction(
             to_rust_map(env, &transaction_properties)
         },
     )?;
-    Ok(TransactionBuilder::new(read_ver, op)
+    let affected_rows = env
+        .get_field(&java_transaction, "affectedRows", "[B")?
+        .l()?;
+    let affected_rows = if affected_rows.is_null() {
+        None
+    } else {
+        let bytes = env.convert_byte_array(JByteArray::from(affected_rows))?;
+        Some(RowAddrTreeMap::deserialize_from(bytes.as_slice())?)
+    };
+    let inserted_row_count = env
+        .get_field(&java_transaction, "insertedRowCount", "J")?
+        .j()?;
+    let commit_metadata = CommitMetadata {
+        affected_rows,
+        inserted_row_count: u64::try_from(inserted_row_count).ok(),
+    };
+    let transaction = TransactionBuilder::new(read_ver, op)
         .uuid(uuid)
         .tag(tag)
         .transaction_properties(transaction_properties.map(Arc::new))
-        .build())
+        .build();
+    Ok((transaction, commit_metadata))
 }
 
 struct ConvertedSchema {
@@ -1736,6 +1854,7 @@ impl FieldExt for Field {
     }
 }
 
+/// Convert an `org.lance.operation` Java object to a Rust [`Operation`].
 fn convert_to_rust_operation(
     env: &mut JNIEnv<'_>,
     java_operation: &JObject<'_>,
@@ -2052,12 +2171,15 @@ fn convert_to_rust_operation(
                 }
             };
 
+            let mem_wal_dir_id =
+                env.get_optional_string_from_method(java_operation, "getMemWalDirId")?;
             Operation::Update {
                 removed_fragment_ids,
                 updated_fragments,
                 new_fragments,
                 fields_modified,
                 compacted_sstables,
+                mem_wal_dir_id,
                 fields_for_preserving_frag_bitmap,
                 update_mode,
                 inserted_rows_filter,
@@ -2069,7 +2191,13 @@ fn convert_to_rust_operation(
                 import_vec_from_method(env, java_operation, "replacements", |env, replacement| {
                     replacement.extract_object(env)
                 })?;
-            Operation::DataReplacement { replacements }
+            let data_change = env
+                .call_method(java_operation, "dataChange", "()Z", &[])?
+                .z()?;
+            Operation::DataReplacement {
+                replacements,
+                data_change,
+            }
         }
         "DataOverlay" => {
             let groups = import_vec_from_method(env, java_operation, "getGroups", |env, group| {
@@ -2154,7 +2282,10 @@ fn convert_to_rust_operation(
                 "getCompactedSstables",
                 |env, sstable| compacted_sstable_from_java(env, &sstable),
             )?;
-            Operation::UpdateMemWalState { compacted_sstables }
+            Operation::UpdateMemWalState {
+                compacted_sstables,
+                dir_id: env.get_string_from_method(java_operation, "getDirId")?,
+            }
         }
         "Clone" => Operation::Clone {
             is_shallow: env.get_boolean_from_method(java_operation, "isShallow")?,
@@ -2417,7 +2548,7 @@ fn inner_commit_to_uri<'local>(
     } else {
         Some(allocator_obj)
     };
-    let transaction =
+    let (transaction, commit_metadata) =
         convert_to_rust_transaction(env, java_transaction, allocator_ref.as_ref(), ds.as_mut())?;
 
     // Build CommitBuilder with URI
@@ -2450,6 +2581,7 @@ fn inner_commit_to_uri<'local>(
         builder = builder.with_commit_handler(commit_handler);
     }
 
+    let builder = commit_metadata.configure_builder(builder);
     let dataset = block_on(builder.execute(transaction))?;
     let blocking_ds = BlockingDataset { inner: dataset };
     blocking_ds.into_java(env)

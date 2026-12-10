@@ -6,6 +6,7 @@ use std::iter::Sum;
 use std::sync::Arc;
 use std::{collections::hash_map::DefaultHasher, hash::Hash, hash::Hasher};
 
+use arrow_array::make_array;
 use arrow_array::{
     Array, ArrayRef, ArrowNumericType, ArrowPrimitiveType, FixedSizeListArray, GenericStringArray,
     OffsetSizeTrait, PrimitiveArray, UInt64Array,
@@ -15,10 +16,12 @@ use arrow_array::{
         UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
+use arrow_buffer::ScalarBuffer;
 use arrow_schema::{ArrowError, DataType};
 use half::{bf16, f16};
 use num_traits::AsPrimitive;
 use num_traits::{Float, Num, bounds::Bounded};
+use rayon::prelude::*;
 
 use crate::{Error, Result};
 
@@ -37,6 +40,13 @@ pub fn argmax<T: Num + Bounded + PartialOrd>(iter: impl Iterator<Item = T>) -> O
     max_idx
 }
 
+/// Finds the index of the maximum value in an iterator of optional values.
+///
+/// `None` elements are skipped.
+///
+/// Returns `None` if the iterator is empty, contains only `None` values,
+/// or no value is strictly greater than the initial lower bound
+/// (`T::min_value()`).
 pub fn argmax_opt<T: Num + Bounded + PartialOrd>(
     iter: impl Iterator<Item = Option<T>>,
 ) -> Option<u32> {
@@ -89,6 +99,17 @@ pub fn argmin_value_float<T: Float>(iter: impl Iterator<Item = T>) -> Option<(u3
     min_idx.map(|idx| (idx, min_value))
 }
 
+/// Finds the index and value of the element minimizing `value + bias`,
+/// where `bias` comes from an optional second iterator.
+///
+/// The comparison uses `value + bias`, but the returned value is the
+/// original `value` without the bias term. Passing `None` for `bias`
+/// is equivalent to [`argmin_value_float`].
+///
+/// The two iterators are zipped, so iteration stops at the shorter one.
+///
+/// Returns `None` if the zipped iterator is empty or no `value + bias`
+/// is strictly less than the initial bound (`T::infinity()`).
 #[inline]
 pub fn argmin_value_float_with_bias<T: Float>(
     iter: impl Iterator<Item = T>,
@@ -111,6 +132,14 @@ pub fn argmin_value_float_with_bias<T: Float>(
     min_idx.map(|idx| (idx, min_original_value))
 }
 
+/// Finds the index and value of the minimum element in an iterator of
+/// optional values.
+///
+/// `None` elements are skipped.
+///
+/// Returns `None` if the iterator is empty, contains only `None` values,
+/// or no value is strictly less than the initial upper bound
+/// (`T::max_value()`).
 pub fn argmin_value_opt<T: Num + Bounded + PartialOrd>(
     iter: impl Iterator<Item = Option<T>>,
 ) -> Option<(u32, T)> {
@@ -223,18 +252,30 @@ pub fn normalize_arrow(v: &dyn Array) -> Result<(ArrayRef, f32)> {
     }
 }
 
-fn do_normalize_fsl<T: ArrowPrimitiveType>(fsl: &FixedSizeListArray) -> Result<FixedSizeListArray>
+fn do_normalize_fsl<T: ArrowPrimitiveType>(
+    fsl: &FixedSizeListArray,
+    keep_value_nulls: bool,
+) -> Result<FixedSizeListArray>
 where
     T::Native: Normalizable,
 {
     let dim = fsl.value_length() as usize;
-    let norm_arr = PrimitiveArray::<T>::from_iter_values(
-        fsl.values()
-            .as_primitive::<T>()
-            .values()
-            .chunks(dim)
-            .flat_map(|chunk| normalize(chunk).0),
-    );
+    if dim == 0 {
+        // `chunks_mut(0)` panics, and a zero-width vector has no L2 norm.
+        return Err(ArrowError::InvalidArgumentError(
+            "cannot normalize zero-width vectors".to_string(),
+        ));
+    }
+    let values = fsl.values().as_primitive::<T>().values();
+    let mut normalized = vec![T::Native::default(); values.len()];
+    normalize_rows_into(values, &mut normalized, dim);
+    // `normalize_fsl` has always dropped component nulls, and callers such as
+    // coverage statistics depend on that. `normalize_fsl_owned` keeps them so
+    // IVF training can still filter out vectors with a null component.
+    let value_nulls = keep_value_nulls
+        .then(|| fsl.values().nulls().cloned())
+        .flatten();
+    let norm_arr = PrimitiveArray::<T>::new(normalized.into(), value_nulls);
 
     // Extract the field from the data type
     let field = match fsl.data_type() {
@@ -254,13 +295,79 @@ where
 /// L2 normalize a [FixedSizeListArray] (of vectors).
 pub fn normalize_fsl(fsl: &FixedSizeListArray) -> Result<FixedSizeListArray> {
     match fsl.value_type() {
-        DataType::Float16 => do_normalize_fsl::<Float16Type>(fsl),
-        DataType::Float32 => do_normalize_fsl::<Float32Type>(fsl),
-        DataType::Float64 => do_normalize_fsl::<Float64Type>(fsl),
+        DataType::Float16 => do_normalize_fsl::<Float16Type>(fsl, false),
+        DataType::Float32 => do_normalize_fsl::<Float32Type>(fsl, false),
+        DataType::Float64 => do_normalize_fsl::<Float64Type>(fsl, false),
         _ => Err(ArrowError::SchemaError(format!(
             "Normalize only supports float array, got: {}",
             fsl.value_type()
         ))),
+    }
+}
+
+/// Values below which [`normalize_rows`] stays on the calling thread, where
+/// splitting the work would cost more than it saves.
+const PARALLEL_NORMALIZE_MIN_VALUES: usize = 1 << 20;
+
+/// The L2 norm of `row`, accumulated in the wider type; see [`Normalizable`].
+fn row_norm<T: Normalizable>(row: &[T]) -> T::Acc {
+    row.iter()
+        .map(|x| {
+            let x: T::Acc = x.as_();
+            x * x
+        })
+        .sum::<T::Acc>()
+        .sqrt()
+}
+
+fn normalize_row_in_place<T: Normalizable>(row: &mut [T]) {
+    let l2_norm = row_norm(row);
+    for x in row.iter_mut() {
+        *x = (x.as_() / l2_norm).as_();
+    }
+}
+
+fn normalize_row<T: Normalizable>(src: &[T], dst: &mut [T]) {
+    let l2_norm = row_norm(src);
+    for (out, x) in dst.iter_mut().zip(src) {
+        *out = (x.as_() / l2_norm).as_();
+    }
+}
+
+/// Rows per parallel task: enough work to outweigh scheduling it.
+fn min_rows_per_task(dim: usize) -> usize {
+    (PARALLEL_NORMALIZE_MIN_VALUES / 16 / dim.max(1)).max(1)
+}
+
+/// L2 normalize each `dim`-long row of `values` in place.
+///
+/// IVF training normalizes its whole cosine sample, often many GB, so large
+/// inputs are split across threads; every row is computed exactly as on one
+/// thread, so the result does not depend on the split.
+fn normalize_rows<T: Normalizable + Send>(values: &mut [T], dim: usize) {
+    if values.len() < PARALLEL_NORMALIZE_MIN_VALUES {
+        values.chunks_mut(dim).for_each(normalize_row_in_place);
+    } else {
+        values
+            .par_chunks_mut(dim)
+            .with_min_len(min_rows_per_task(dim))
+            .for_each(normalize_row_in_place);
+    }
+}
+
+/// [`normalize_rows`] from `src` into `dst`, which has the same length, so a
+/// shared input is normalized in one parallel pass instead of a serial copy
+/// followed by an in-place pass.
+fn normalize_rows_into<T: Normalizable + Send + Sync>(src: &[T], dst: &mut [T], dim: usize) {
+    if src.len() < PARALLEL_NORMALIZE_MIN_VALUES {
+        dst.chunks_mut(dim)
+            .zip(src.chunks(dim))
+            .for_each(|(out, row)| normalize_row(row, out));
+    } else {
+        dst.par_chunks_mut(dim)
+            .zip(src.par_chunks(dim))
+            .with_min_len(min_rows_per_task(dim))
+            .for_each(|(out, row)| normalize_row(row, out));
     }
 }
 
@@ -271,42 +378,45 @@ where
     T::Native: Normalizable,
 {
     let dim = fsl.value_length() as usize;
+    if dim == 0 {
+        // `chunks_mut(0)` panics, and a zero-width vector has no L2 norm.
+        return Err(ArrowError::InvalidArgumentError(
+            "cannot normalize zero-width vectors".to_string(),
+        ));
+    }
     let (field, size, values_array, nulls) = fsl.into_parts();
-
-    // Clone the PrimitiveArray (shares the underlying buffer), then drop the
-    // Arc<dyn Array> so the buffer's refcount drops to 1.
-    let prim = values_array
-        .as_any()
-        .downcast_ref::<PrimitiveArray<T>>()
-        .expect("values must be PrimitiveArray")
-        .clone();
+    let values = values_array.to_data();
+    // Drop the array so the values buffer can be uniquely owned.
     drop(values_array);
 
-    // into_builder gives mutable access when the buffer is uniquely owned,
-    // avoiding a full copy of the (potentially multi-GB) training data.
-    match prim.into_builder() {
-        Ok(mut builder) => {
-            for chunk in builder.values_slice_mut().chunks_mut(dim) {
-                // Accumulate in the wider type; see [`Normalizable`].
-                let l2_norm = chunk
-                    .iter()
-                    .map(|x| {
-                        let x: <T::Native as Normalizable>::Acc = x.as_();
-                        x * x
-                    })
-                    .sum::<<T::Native as Normalizable>::Acc>()
-                    .sqrt();
-                for x in chunk.iter_mut() {
-                    *x = (x.as_() / l2_norm).as_();
-                }
+    let len = values.len();
+    // Only a buffer holding exactly the values can be reinterpreted in place.
+    let exact = values.buffers()[0].len() == len * std::mem::size_of::<T::Native>();
+    if values.offset() == 0 && values.nulls().is_none() && exact {
+        let buffer = values.buffers()[0].clone();
+        drop(values);
+        // `Buffer::into_mutable` reuses the allocation whenever this is its only
+        // owner. `PrimitiveArray::into_builder` would go through a `Vec`, which
+        // silently copies a buffer not allocated as one, such as a sample
+        // assembled in a `MutableBuffer`: a serial copy of many GB.
+        return match buffer.into_mutable() {
+            Ok(mut buffer) => {
+                normalize_rows(&mut buffer.typed_data_mut::<T::Native>()[..len], dim);
+                let normalized =
+                    PrimitiveArray::<T>::new(ScalarBuffer::new(buffer.into(), 0, len), None);
+                FixedSizeListArray::try_new(field, size, Arc::new(normalized), nulls)
             }
-            FixedSizeListArray::try_new(field, size, Arc::new(builder.finish()), nulls)
-        }
-        Err(prim) => {
-            let fsl = FixedSizeListArray::try_new(field, size, Arc::new(prim), nulls)?;
-            do_normalize_fsl::<T>(&fsl)
-        }
+            Err(buffer) => {
+                let shared = PrimitiveArray::<T>::new(ScalarBuffer::new(buffer, 0, len), None);
+                do_normalize_fsl::<T>(
+                    &FixedSizeListArray::try_new(field, size, Arc::new(shared), nulls)?,
+                    true,
+                )
+            }
+        };
     }
+    let fsl = FixedSizeListArray::try_new(field, size, make_array(values), nulls)?;
+    do_normalize_fsl::<T>(&fsl, true)
 }
 
 /// L2 normalize a [FixedSizeListArray] (of vectors), attempting in-place mutation.
@@ -391,6 +501,7 @@ mod tests {
     use arrow_buffer::NullBuffer;
     use arrow_schema::Field;
     use half::f16;
+    use rstest::rstest;
 
     #[test]
     fn test_argmax() {
@@ -446,6 +557,26 @@ mod tests {
         let empty_vec: Vec<i16> = vec![];
         let empty = Int16Array::from(empty_vec);
         assert_eq!(argmin_opt(empty.iter()), None)
+    }
+
+    #[rstest]
+    #[case::no_bias(vec![5.0, 1.0, 3.0], None::<Vec<f32>>, (1, 1.0))]
+    #[case::biased_value(vec![5.0, 8.0], Some(vec![-1.0, -5.0]), (1, 8.0))]
+    // The unpaired value would win if the shorter iterator were not truncated.
+    #[case::shorter_bias(vec![5.0, 8.0, 1.0], Some(vec![-1.0, -5.0]), (1, 8.0))]
+    fn test_argmin_value_float_with_bias(
+        #[case] values: Vec<f32>,
+        #[case] bias: Option<Vec<f32>>,
+        #[case] expected: (u32, f32),
+    ) {
+        let f = Float32Array::from(values);
+        assert_eq!(
+            argmin_value_float_with_bias(
+                f.values().iter().copied(),
+                bias.map(|bias| bias.into_iter())
+            ),
+            Some(expected)
+        );
     }
 
     #[test]
@@ -768,6 +899,28 @@ mod tests {
         assert_relative_eq!(values.value(3), 1.0);
     }
 
+    #[test]
+    fn test_normalize_fsl_rejects_zero_width() {
+        // A zero-size FixedSizeListArray is a legal Arrow array, but it has no
+        // vectors to normalize; it used to panic in `chunks_mut(0)`.
+        let field = Arc::new(Field::new("item", DataType::Float32, true));
+        let fsl = FixedSizeListArray::try_new(
+            field,
+            0,
+            Arc::new(Float32Array::from(Vec::<f32>::new())),
+            None,
+        )
+        .unwrap();
+
+        let error = normalize_fsl(&fsl).unwrap_err();
+        assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+        assert!(error.to_string().contains("zero-width"), "{error}");
+
+        let error = normalize_fsl_owned(fsl).unwrap_err();
+        assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+        assert!(error.to_string().contains("zero-width"), "{error}");
+    }
+
     fn make_fsl(values: &[f32], dim: i32) -> FixedSizeListArray {
         let field = Arc::new(Field::new("item", DataType::Float32, true));
         FixedSizeListArray::try_new(
@@ -836,6 +989,54 @@ mod tests {
         assert_eq!(ptr, new_ptr, "expected in-place mutation");
     }
 
+    /// A buffer assembled in a `MutableBuffer`, as IVF training samples are, is
+    /// normalized in place too, rather than copied through a `Vec`.
+    #[test]
+    fn test_normalize_fsl_owned_inplace_mutable_buffer() {
+        let mut buffer = arrow_buffer::MutableBuffer::new(4 * std::mem::size_of::<f32>());
+        buffer.extend_from_slice(&[3.0f32, 4.0, 5.0, 12.0]);
+        let values = Float32Array::new(ScalarBuffer::new(buffer.into(), 0, 4), None);
+        let field = Arc::new(Field::new("item", DataType::Float32, true));
+        let fsl = FixedSizeListArray::try_new(field, 2, Arc::new(values), None).unwrap();
+        let ptr = fsl.values().as_primitive::<Float32Type>().values().as_ptr();
+        let result = normalize_fsl_owned(fsl).unwrap();
+        assert_eq!(
+            result
+                .values()
+                .as_primitive::<Float32Type>()
+                .values()
+                .as_ptr(),
+            ptr,
+            "expected in-place mutation"
+        );
+        assert_fsl_eq(
+            &result,
+            &[Some(0.6), Some(0.8), Some(5.0 / 13.0), Some(12.0 / 13.0)],
+            "mutable_buffer",
+        );
+    }
+
+    /// A values buffer longer than its elements, as arrays built from raw
+    /// `ArrayData` may have, takes the copy path instead of panicking.
+    #[test]
+    fn test_normalize_fsl_owned_oversized_buffer() {
+        let mut bytes = arrow_buffer::MutableBuffer::new(17);
+        bytes.extend_from_slice(&[3.0f32, 4.0, 5.0, 12.0]);
+        bytes.push(0u8);
+        let data = arrow_data::ArrayData::builder(DataType::Float32)
+            .len(4)
+            .add_buffer(bytes.into())
+            .build()
+            .unwrap();
+        let field = Arc::new(Field::new("item", DataType::Float32, true));
+        let fsl = FixedSizeListArray::try_new(field, 2, make_array(data), None).unwrap();
+        assert_fsl_eq(
+            &normalize_fsl_owned(fsl).unwrap(),
+            &[Some(0.6), Some(0.8), Some(5.0 / 13.0), Some(12.0 / 13.0)],
+            "oversized",
+        );
+    }
+
     /// Sliced inputs normalize correctly via the by-reference path.
     /// (normalize_fsl_owned uses into_builder which does not support sliced
     /// arrays; use normalize_fsl for sliced data.)
@@ -859,6 +1060,38 @@ mod tests {
         assert_fsl_eq(&normalize_fsl_owned(fsl).unwrap(), expected, "fallback");
     }
 
+    /// Inputs large enough to normalize in parallel give, row for row, the
+    /// values of the per-vector kernel, on both the in-place and copy paths.
+    #[test]
+    fn test_normalize_fsl_parallel_matches_per_vector() {
+        let dim = 96;
+        let rows = 2 * PARALLEL_NORMALIZE_MIN_VALUES / dim + 7;
+        let values: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i * 7919) % 1000) as f32 - 500.0)
+            .collect();
+        let expected: Vec<f32> = values
+            .chunks(dim)
+            .flat_map(|row| normalize(row).0.collect::<Vec<_>>())
+            .collect();
+        let fsl = make_fsl(&values, dim as i32);
+        for (name, result) in [
+            ("copy", normalize_fsl(&fsl).unwrap()),
+            (
+                "in_place",
+                normalize_fsl_owned(make_fsl(&values, dim as i32)).unwrap(),
+            ),
+        ] {
+            let got = result.values().as_primitive::<Float32Type>().values();
+            assert_eq!(got.len(), expected.len(), "{name}");
+            assert!(
+                got.iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{name}: parallel result differs from the per-vector kernel"
+            );
+        }
+    }
+
     /// Null buffer is preserved through normalization.
     #[test]
     fn test_normalize_fsl_owned_preserves_nulls() {
@@ -868,5 +1101,12 @@ mod tests {
         let fsl =
             FixedSizeListArray::try_new(field, 2, Arc::new(values), Some(nulls.clone())).unwrap();
         assert_eq!(normalize_fsl_owned(fsl).unwrap().nulls(), Some(&nulls));
+
+        let values = Float32Array::from(vec![Some(3.0), None, Some(5.0), Some(12.0)]);
+        let field = Arc::new(Field::new("item", DataType::Float32, true));
+        let fsl = FixedSizeListArray::try_new(field, 2, Arc::new(values), None).unwrap();
+        let normalized = normalize_fsl_owned(fsl).unwrap();
+        assert_eq!(normalized.values().null_count(), 1);
+        assert!(normalized.values().is_null(1));
     }
 }

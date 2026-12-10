@@ -2,20 +2,21 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! The indexed `combined_fields` entry point: load every term's postings across
-//! the target columns, merge them into the shared row-id space, and score every
-//! candidate.
+//! the target columns, merge them into the shared row-id space, and rank them
+//! with MAXSCORE.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
+use futures::future::try_join_all;
 use lance_core::Result;
 use lance_core::utils::tokio::spawn_cpu;
+use rayon::prelude::*;
 
-use super::super::documents::AddressKeyedDocuments;
-use super::super::query::{FtsSearchParams, Operator, Tokens};
+use super::super::query::{CombinedFieldsScoring, FtsSearchParams, Tokens};
 use super::super::scorer::CombinedFieldsBM25Scorer;
-use super::cursor::{CombinedTermPostings, LoadedSource, build_term_postings};
+use super::cursor::{LoadedSource, MaterializedTerm, build_materialized_term};
+use super::maxscore::combined_maxscore;
 use super::{CombinedFieldColumn, unique_terms};
 use crate::metrics::MetricsCollector;
 use crate::prefilter::PreFilter;
@@ -26,23 +27,24 @@ use crate::vector::graph::OrderedFloat;
 /// `classify_wand_exactness_certificate`.
 ///
 /// [`ScoredDoc`](super::super::builder::ScoredDoc) compares on score alone, which
-/// is not enough for a bounded heap: among equal scores it evicts whichever row
-/// the heap happens to hold at the bottom, so rows that belong in the top-k are
-/// dropped and no later sort can bring them back. A fully covered plan returns
-/// this search's output directly, with no `SortExec` above it, so the order and
-/// the membership both have to be settled here.
+/// is not enough for the bounded heap [`combined_maxscore`] collects into: among
+/// equal scores it evicts whichever row the heap happens to hold at the bottom, so
+/// rows that belong in the top-k are dropped and no later sort can bring them
+/// back. A fully covered plan returns this search's output directly, with no
+/// `SortExec` above it, so the order and the membership both have to be settled
+/// here.
 ///
 /// `row_id` is stored reversed so that the derived lexicographic ordering ranks a
 /// higher row id lower. The heap's smallest element is then the lowest score with
 /// the highest row id, which is exactly the candidate a full heap should evict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct RankedDoc {
-    score: OrderedFloat,
-    row_id: Reverse<u64>,
+pub(super) struct RankedDoc {
+    pub(super) score: OrderedFloat,
+    pub(super) row_id: Reverse<u64>,
 }
 
 impl RankedDoc {
-    fn new(row_id: u64, score: f32) -> Self {
+    pub(super) fn new(row_id: u64, score: f32) -> Self {
         Self {
             score: OrderedFloat(score),
             row_id: Reverse(row_id),
@@ -53,8 +55,9 @@ impl RankedDoc {
 /// Exact cross-field BM25F search over the target columns.
 ///
 /// Loads each query term's postings across every column and partition, then
-/// scores the union of those postings and keeps a bounded top-k. Every candidate
-/// is scored; there is no pruning, so the result is exact by construction.
+/// ranks them with `combined_maxscore`, which skips candidates that cannot reach
+/// the running k-th score. The top-k equals that of an exhaustive scan.
+///
 /// Results come back ordered by `score DESC, row_id ASC`, which is a total order,
 /// so the same data always yields the same top-k even when scores tie.
 ///
@@ -65,7 +68,7 @@ pub async fn combined_fields_search(
     columns: &[CombinedFieldColumn],
     tokens: &Tokens,
     params: &FtsSearchParams,
-    operator: Operator,
+    scoring: impl Into<CombinedFieldsScoring>,
     scorer: &CombinedFieldsBM25Scorer,
     prefilter: Arc<dyn PreFilter>,
     metrics: &dyn MetricsCollector,
@@ -77,95 +80,101 @@ pub async fn combined_fields_search(
     }
 
     let mask = prefilter.mask();
-    let require_all_terms = operator == Operator::And;
+    let scoring = scoring.into();
 
-    // Load every term's postings across all columns, in the canonical
-    // column → index → partition order. The length sources are collected in that
-    // same order so `dl'` sums in the exact scan's order too (float addition is
-    // order-sensitive; matching the order keeps every score bit-identical).
-    let mut loaded: Vec<Vec<LoadedSource>> = (0..terms.len()).map(|_| Vec::new()).collect();
-    let mut length_sources: Vec<(f32, AddressKeyedDocuments)> = Vec::new();
+    // Load every partition's docs and matching term postings concurrently,
+    // then assemble `loaded` and `length_sources` in canonical
+    // column → index → partition order so `dl'` and `tf'` float sums remain
+    // bit-identical to the sequential load order.
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
+    let mut partition_tasks = Vec::new();
     for column in columns {
         let weight = column.weight;
         for index in &column.indices {
+            let mask_seg = index.restrict_mask(mask.clone());
             for partition in &index.partitions {
-                let docs = partition.docs.address_keyed().await?;
+                let mask_part = mask_seg.clone();
+                let partition = partition.clone();
+                let io_stats = io_stats.clone();
                 let is_legacy = partition.is_legacy();
-                for (term_index, term) in terms.iter().enumerate() {
-                    let Some(token_id) = partition.tokens.get(term) else {
-                        continue;
-                    };
-                    let posting = partition
-                        .inverted_list
-                        .posting_list(token_id, false, metrics)
-                        .await?;
-                    loaded[term_index].push(LoadedSource {
-                        weight,
-                        docs: docs.clone(),
-                        is_legacy,
-                        posting,
+                let term_token_ids: Vec<(usize, u32)> = terms
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(term_index, term)| {
+                        partition.tokens.get(term).map(|tid| (term_index, tid))
+                    })
+                    .collect();
+                partition_tasks.push(async move {
+                    let posting_futs = term_token_ids.into_iter().map(|(term_index, token_id)| {
+                        let partition = partition.clone();
+                        async move {
+                            let posting = partition
+                                .inverted_list
+                                .posting_list(token_id, false, metrics)
+                                .await?;
+                            Result::Ok((term_index, posting))
+                        }
                     });
-                }
-                length_sources.push((weight, docs));
+                    let (docs, postings) = tokio::try_join!(
+                        partition.docs.address_keyed_with_io_stats(io_stats),
+                        try_join_all(posting_futs),
+                    )?;
+                    Result::Ok((weight, docs, is_legacy, mask_part, postings))
+                });
             }
         }
     }
-    // Everything past the loads is uninterruptible CPU work: building and sorting
-    // a per-term `HashMap`, then the whole scoring loop with no await. Offload it
-    // so a large query cannot hold a DataFusion
-    // worker past a stream drop or task cancellation, matching how the
-    // single-column `InvertedIndex::bm25_search` dispatches its per-partition
-    // scoring and how `flat_combined_fields_search_stream` dispatches its own
-    // scoring loop. The `'static` closure clones the borrowed `scorer` (a handful
-    // of per-term statistics) and moves everything else in.
-    let scorer = Arc::new(scorer.clone());
-    let top = spawn_cpu(move || {
-        let dl_prime = |row_id: u64| -> f32 {
-            length_sources
-                .iter()
-                .map(|(weight, docs)| weight * docs.doc_length_at(row_id) as f32)
-                .sum()
-        };
-        let terms: Vec<CombinedTermPostings> = terms
-            .iter()
-            .zip(loaded)
-            .map(|(term, sources)| build_term_postings(term, sources, &mask, scorer.as_ref()))
-            .collect();
+    let partition_results = try_join_all(partition_tasks).await?;
 
-        // Score every candidate: the union of the terms' postings for `Or`, and the
-        // same union filtered to the documents holding every term for `And`. A row
-        // absent from a term contributes no `tf'`, so it is skipped rather than
-        // scored as zero.
-        //
-        // Ties are settled by [`RankedDoc`], not left to the heap: it orders on
-        // `(score, row_id)` as a whole, so both which rows survive the k-th score and
-        // the order they come back in are fixed by the data alone.
-        let candidates: BTreeSet<u64> = terms
-            .iter()
-            .flat_map(|term| term.postings.iter().map(|(row_id, _)| *row_id))
-            .collect();
-        let mut top: BinaryHeap<Reverse<RankedDoc>> = BinaryHeap::new();
-        for row_id in candidates {
-            let dl = dl_prime(row_id);
-            let mut score = 0.0f32;
-            let mut missing_term = false;
-            for term in &terms {
-                let tf = term.tf_prime(row_id);
-                if tf <= 0.0 {
-                    missing_term = true;
+    let mut loaded: Vec<Vec<LoadedSource>> = (0..terms.len()).map(|_| Vec::new()).collect();
+    let mut length_sources = Vec::with_capacity(partition_results.len());
+    for (weight, docs, is_legacy, mask_part, postings) in partition_results {
+        for (term_index, posting) in postings {
+            loaded[term_index].push(LoadedSource {
+                weight,
+                docs: docs.clone(),
+                is_legacy,
+                posting,
+                mask: mask_part.clone(),
+            });
+        }
+        let bounds = docs.address_bounds();
+        length_sources.push((weight, docs, mask_part, bounds));
+    }
+
+    let scorer = Arc::new(scorer.clone());
+    let (top, _stats) = spawn_cpu(move || {
+        // A segment that may not report `row_id` can still hold a stale length for it.
+        // Skip partitions whose closed `[min_addr, max_addr]` range cannot contain
+        // `row_id` before probing `AddressDocIdLookup`.
+        let dl_prime = |row_id: u64| -> f32 {
+            let mut sum = 0.0_f32;
+            for (weight, docs, mask, bounds) in &length_sources {
+                if let Some((min_addr, max_addr)) = *bounds
+                    && (row_id < min_addr || row_id > max_addr)
+                {
                     continue;
                 }
-                score += term.idf * scorer.doc_weight(tf, dl);
+                if mask.selected(row_id) {
+                    sum += weight * docs.doc_length_at(row_id) as f32;
+                }
             }
-            if require_all_terms && missing_term {
-                continue;
-            }
-            top.push(Reverse(RankedDoc::new(row_id, score)));
-            if top.len() > limit {
-                top.pop();
-            }
-        }
-        Result::Ok(top)
+            sum
+        };
+        let mut cursors: Vec<MaterializedTerm> = if terms.len() > 1 {
+            terms
+                .par_iter()
+                .zip(loaded.into_par_iter())
+                .map(|(term, sources)| build_materialized_term(term, sources, &scorer))
+                .collect()
+        } else {
+            terms
+                .iter()
+                .zip(loaded)
+                .map(|(term, sources)| build_materialized_term(term, sources, &scorer))
+                .collect()
+        };
+        combined_maxscore(&mut cursors, dl_prime, limit, scoring, &scorer)
     })
     .await?;
 
@@ -181,6 +190,7 @@ pub async fn combined_fields_search(
 #[cfg(test)]
 mod tests {
     use super::super::super::index::InvertedListFormatVersion;
+    use super::super::super::query::Operator;
     use super::super::super::scorer::idf;
     use super::super::super::tokenizer::document_tokenizer::DocType;
     use super::super::stats::{CombinedCorpusStats, build_combined_bm25_scorer};

@@ -4,18 +4,21 @@
 //! Abstract scalar index traits and types for Lance index plugins
 
 use crate::remapping::{RowAddrTranslator, materialize_remap};
-use arrow_array::{BooleanArray, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, Schema};
+use arrow_array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
 use async_trait::async_trait;
 use bytes::Bytes;
-use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion_common::scalar::ScalarValue;
+use datafusion_execution::SendableRecordBatchStream;
 use datafusion_expr::Expr;
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::cache::WeakLanceCache;
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
-use lance_core::{Error, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::{RoaringBitmap, RoaringTreemap};
@@ -23,6 +26,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::{any::Any, sync::Arc};
 
 use crate::metrics::MetricsCollector;
@@ -173,9 +177,91 @@ pub trait IndexWriter: Send {
     ) -> Result<IndexFile>;
 }
 
+/// Prepared byte-range access to one binary value in an immutable index file.
+#[async_trait]
+pub trait IndexBinaryReader: std::fmt::Debug + Send + Sync {
+    /// The exact payload length, available without reading the payload.
+    fn len(&self) -> u64;
+
+    /// Whether the value has no payload bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Read value-relative ranges in input order, including overlaps/empties.
+    /// Returned buffers may share I/O backing; visible lengths are not retained
+    /// allocation bounds. Preparation metadata is reused between calls.
+    async fn read_slices(&self, slices: &[std::ops::Range<u64>]) -> Result<Vec<Bytes>>;
+}
+
 /// Trait for reading an index (or parts of an index) from storage
 #[async_trait]
 pub trait IndexReader: Send + Sync {
+    /// Bind an [`IoStatsRecorder`](lance_core::utils::io_stats::IoStatsRecorder)
+    /// to a copy of this immutable reader so I/O performed through the returned
+    /// handle is attributed to `stats` without affecting other callers sharing
+    /// `self`.
+    ///
+    /// Implementations without a scoped scheduler may return `None` to fall back
+    /// to the existing reader.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::utils::io_stats::IoStatsRecorder;
+    /// # use lance_index_core::scalar::IndexReader;
+    /// # fn bind(reader: &dyn IndexReader, stats: Arc<dyn IoStatsRecorder>) -> Option<Arc<dyn IndexReader>> {
+    /// reader.with_io_stats(stats)
+    /// # }
+    /// ```
+    fn with_io_stats(
+        &self,
+        _stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn IndexReader>> {
+        None
+    }
+
+    /// Return this immutable file's optional, bounded metadata cache namespace.
+    ///
+    /// Auxiliary metadata can use this tier independently of index payload
+    /// eviction. The weak handle must not retain a request's I/O scope. Readers
+    /// without a separate metadata tier return `None`; callers keep their normal
+    /// fallback. A disabled cache is still a supported tier, without retention.
+    ///
+    /// ```
+    /// # use lance_index_core::scalar::IndexReader;
+    /// # fn example(reader: &dyn IndexReader) {
+    /// if let Some(file_metadata) = reader.metadata_cache() {
+    ///     // Reuse the existing file namespace for immutable metadata loaders.
+    ///     # drop(file_metadata);
+    /// }
+    /// # }
+    /// ```
+    fn metadata_cache(&self) -> Option<WeakLanceCache> {
+        None
+    }
+
+    /// Optionally prepare byte reads for one binary value without reading its payload.
+    ///
+    /// `row` is relative to the named column. `None` requests ordinary decoding;
+    /// the default does not issue I/O. Handles retain the current I/O scope and
+    /// must not be cached across requests with different statistics/priority.
+    ///
+    /// ```
+    /// # use lance_index_core::scalar::IndexReader;
+    /// # async fn example(reader: &dyn IndexReader) -> lance_core::Result<()> {
+    /// if let Some(value) = reader.try_prepare_binary_value("positions", 0).await? {
+    ///     let _tail = value.read_slices(&[value.len().saturating_sub(8)..value.len()]).await?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    async fn try_prepare_binary_value(
+        &self,
+        _column: &str,
+        _row: u64,
+    ) -> Result<Option<Arc<dyn IndexBinaryReader>>> {
+        Ok(None)
+    }
+
     /// Read the n-th record batch from the file
     async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch>;
     /// Read several record batches, returning one batch per entry of
@@ -200,6 +286,18 @@ pub trait IndexReader: Send + Sync {
             .buffered(get_num_compute_intensive_cpus())
             .try_collect()
             .await
+    }
+    /// Read several record batches with an optional column projection.
+    ///
+    /// Readers that support range-based column projection override this to skip
+    /// reading unprojected columns (e.g. `values` on fully-matched BTree pages).
+    async fn read_record_batches_projected(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+        _projection: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        self.read_record_batches(batch_numbers, batch_size).await
     }
     /// Reads a global buffer by index.
     async fn read_global_buffer(&self, _index: u32) -> Result<Bytes> {
@@ -293,6 +391,17 @@ pub trait IndexReader: Send + Sync {
             .buffered(batch_readahead.max(1) as usize);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
+    /// Whether the decoder behind this reader splits batches before their i32
+    /// offsets overflow.
+    ///
+    /// Callers streaming rows of unbounded size (e.g. large posting lists) may
+    /// request multi-row batches only when this returns `true`: a decoder that
+    /// splits by row count alone can overflow its i32 offsets within a single
+    /// batch. When it returns `false`, such callers should request one row per
+    /// batch instead, which still reads the file in one sequential pass.
+    fn guarantees_byte_splitting(&self) -> bool {
+        false
+    }
     /// Return the number of batches in the file
     async fn num_batches(&self, batch_size: u64) -> u32;
     /// Return the number of rows in the file
@@ -339,6 +448,13 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
         false
     }
 
+    /// Whether keeping an index reader alive can pin a local file descriptor.
+    /// Stores that open persistent local file handles should opt in so wide
+    /// merges can release their readers between reads.
+    fn readers_may_pin_local_files(&self) -> bool {
+        false
+    }
+
     /// Suggested I/O parallelism for the store
     fn io_parallelism(&self) -> usize;
 
@@ -348,6 +464,34 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
 
     /// Open an existing file for retrieval
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>>;
+
+    /// Open an existing file for retrieval, attributing both file-open metadata
+    /// reads and subsequent reads on the returned reader to `stats`.
+    ///
+    /// The default implementation opens via [`Self::open_index_file`] and binds
+    /// `stats` onto the returned reader when supported.
+    async fn open_index_file_with_io_stats(
+        &self,
+        name: &str,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let reader = self.open_index_file(name).await?;
+        Ok(reader.with_io_stats(stats).unwrap_or(reader))
+    }
+
+    /// Open an existing file while attributing any cold file-open metadata I/O
+    /// to `open_stats`, returning an **unbound** reader safe to share/cache
+    /// across unrelated future callers.
+    ///
+    /// Callers that also want their own subsequent reads attributed should bind
+    /// their recorder via [`IndexReader::with_io_stats`] on the returned handle.
+    async fn open_index_file_recording_open(
+        &self,
+        name: &str,
+        _open_stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file(name).await
+    }
 
     /// Return a store that submits its I/O at the given base priority.
     fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore>;
@@ -369,6 +513,25 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// that silently gets no bound cannot tell.
     fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore>;
 
+    /// Return a scope whose index writers use at most `bytes` of configured
+    /// column buffering per file. A single Arrow row and encoding scratch may
+    /// exceed that buffer, so callers must separately bound their batches.
+    /// Unsupported stores return an error rather than silently ignoring a cap.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance_core::Result;
+    /// use lance_index_core::scalar::IndexStore;
+    /// fn bounded_writers(store: &dyn IndexStore) -> Result<Arc<dyn IndexStore>> {
+    ///     store.with_write_buffer_size(8 << 20)
+    /// }
+    /// ```
+    fn with_write_buffer_size(&self, bytes: u64) -> Result<Arc<dyn IndexStore>> {
+        Err(Error::not_supported(format!(
+            "index store does not support a writer buffer of {bytes} bytes"
+        )))
+    }
+
     /// Copy a range of batches from an index file from this store to another
     ///
     /// This is often useful when remapping or updating
@@ -388,6 +551,18 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
                 "copying index file {name} to {new_name} is not supported by this index store"
             )))
         }
+    }
+
+    /// Copy a named file and report observable transfer boundaries. Stores without
+    /// byte-level visibility use their ordinary copy operation.
+    async fn copy_index_file_to_with_observer(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+        _observer: Option<&dyn lance_io::object_store::CopyObserver>,
+    ) -> Result<IndexFile> {
+        self.copy_index_file_to(name, new_name, dest_store).await
     }
 
     /// Rename an index file
@@ -421,6 +596,16 @@ pub trait AnyQuery: std::fmt::Debug + Any + Send + Sync {
     fn to_expr(&self, col: String) -> Expr;
     /// Compare this query to another query
     fn dyn_eq(&self, other: &dyn AnyQuery) -> bool;
+    /// Whether every index answering this query reports the rows where the
+    /// predicate is SQL NULL in the `nulls` set of its [`SearchResult`].
+    ///
+    /// Reporting those rows as FALSE instead keeps the result exact under
+    /// `WHERE`, which drops NULL and FALSE rows alike, but `NOT` would turn them
+    /// into TRUE. The planner only pushes `NOT` down to queries that return
+    /// `true` here.
+    fn reports_null_rows(&self) -> bool {
+        true
+    }
 }
 
 impl PartialEq for dyn AnyQuery {
@@ -547,23 +732,32 @@ pub struct UpdateCriteria {
 
 /// Filter used when merging existing scalar-index rows during update.
 ///
-/// The caller must pick a filter mode that matches the row-id semantics of the
-/// dataset:
-/// - address-style row IDs: fragment filtering is valid
-/// - stable row IDs: use exact row-id membership instead
+/// When we are doing an update we have an opportunity (not a requirement) to
+/// prune fragments from the index.  This can happen because the fragment was
+/// deleted or because it was invalidated (the indexed column was modified).
+/// Pruning these rows can lead to a smaller, more efficient index.  However,
+/// we will always subtract these fragments from the result either way so this
+/// is only an optimization opportunity and not a correctness requirement.
+///
+/// Legacy indexes that store row IDs needed to use a less efficient RowAddrTreeMap
+/// for this approach.  As these indexes fade from support we can hopefully remove
+/// this branch.
 #[derive(Debug, Clone)]
 pub enum OldIndexDataFilter {
     /// Keeps track of which fragments are still valid and which are no longer valid.
-    ///
-    /// This is valid for address-style row IDs.
     Fragments {
         to_keep: RoaringBitmap,
         to_remove: RoaringBitmap,
     },
-    /// Keep old rows whose row IDs are in this exact allow-list.
-    ///
-    /// This is required for stable row IDs, where row IDs are opaque and
-    /// should not be interpreted as encoded row addresses.
+    /// Keep addresses in retained fragments except for deletion-marked positions.
+    /// The exclusion set stores only deleted offsets, not a mapping for every live row.
+    RowAddresses {
+        to_keep: RoaringBitmap,
+        to_remove: RoaringBitmap,
+        deleted_rows: RowAddrTreeMap,
+    },
+    /// Keep old rows whose identifier is in this exact allow-list, used for id-domain
+    /// indexes when stable row id is enabled.
     RowIds(RowAddrTreeMap),
 }
 
@@ -579,6 +773,19 @@ impl OldIndexDataFilter {
                 .iter()
                 .map(|id| id.map(|id| valid_row_ids.contains(id)))
                 .collect(),
+            Self::RowAddresses {
+                to_keep,
+                deleted_rows,
+                ..
+            } => row_ids
+                .iter()
+                .map(|address| {
+                    address.map(|address| {
+                        to_keep.contains(RowAddress::from(address).fragment_id())
+                            && !deleted_rows.contains(address)
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -590,6 +797,14 @@ impl OldIndexDataFilter {
         match self {
             Self::Fragments { to_keep, .. } => rows.retain_fragments(to_keep.iter()),
             Self::RowIds(valid_row_ids) => *rows &= valid_row_ids,
+            Self::RowAddresses {
+                to_keep,
+                deleted_rows,
+                ..
+            } => {
+                rows.retain_fragments(to_keep.iter());
+                *rows -= deleted_rows;
+            }
         }
     }
 }
@@ -640,6 +855,51 @@ impl SearchOptions {
     }
 }
 
+/// Column of a [`ScalarIndex::lookup`] batch holding, for each match, the
+/// position in the looked-up keys of the key that matched.
+pub const LOOKUP_KEY_INDEX: &str = "key_index";
+
+static LOOKUP_ROW_ID_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| lookup_schema_with_row_column(ROW_ID));
+static LOOKUP_ROW_ADDR_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| lookup_schema_with_row_column(ROW_ADDR));
+
+fn lookup_schema_with_row_column(row_column: &str) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(LOOKUP_KEY_INDEX, DataType::UInt32, false),
+        Field::new(row_column, DataType::UInt64, false),
+    ]))
+}
+
+/// The schema of the batches [`ScalarIndex::lookup`] streams.
+///
+/// The second column is the matched row, named [`ROW_ADDR`] when the index
+/// reports row addresses (see [`ScalarIndex::results_are_row_addresses`]) and
+/// [`ROW_ID`] otherwise.
+pub fn lookup_schema(results_are_row_addresses: bool) -> SchemaRef {
+    if results_are_row_addresses {
+        LOOKUP_ROW_ADDR_SCHEMA.clone()
+    } else {
+        LOOKUP_ROW_ID_SCHEMA.clone()
+    }
+}
+
+/// Build one [`ScalarIndex::lookup`] batch: match `i` pairs the key at
+/// position `key_indices[i]` with row `rows[i]`.
+pub fn lookup_batch(
+    results_are_row_addresses: bool,
+    key_indices: Vec<u32>,
+    rows: Vec<u64>,
+) -> Result<RecordBatch> {
+    Ok(RecordBatch::try_new(
+        lookup_schema(results_are_row_addresses),
+        vec![
+            Arc::new(UInt32Array::from(key_indices)),
+            Arc::new(UInt64Array::from(rows)),
+        ],
+    )?)
+}
+
 /// A trait for a scalar index, a structure that can determine row ids that satisfy scalar queries
 #[async_trait]
 pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
@@ -666,21 +926,72 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
         self.search(query, metrics).await
     }
 
+    /// Return a superset of matching fragment IDs in this segment's current
+    /// physical address domain. An empty bitmap proves no match within the
+    /// segment's coverage. Return `None` when the query cannot be answered.
+    ///
+    /// The caller accounts for index coverage and changes since index creation.
+    async fn candidate_fragment_ids(
+        &self,
+        _query: &dyn AnyQuery,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<Option<RoaringBitmap>> {
+        Ok(None)
+    }
+
+    /// This index as an [`OrderedScalarIndex`], or `None` when it cannot
+    /// stream rows in key order.
+    fn as_ordered(&self) -> Option<&dyn OrderedScalarIndex> {
+        None
+    }
+
+    /// Find the rows whose indexed value equals each of `keys`.
+    ///
+    /// Streams one row per match in batches with [`lookup_schema`]: the
+    /// key's position in `keys` and the matched row. A key matching several
+    /// rows yields one match per row, a key matching nothing yields none, and
+    /// matches come in no particular order. A key matches exactly the rows
+    /// `search` returns for an equality query on it, so for floats `-0.0`
+    /// and `0.0` compare equal and NaN matches NaN. A null key never matches,
+    /// not even a null indexed value. `keys` must have the index's value type.
+    ///
+    /// Like [`Self::search`], the rows may include deleted rows, so callers
+    /// must filter them, and any fragment-reuse remapping the index was loaded
+    /// with is already applied.
+    ///
+    /// Indices that cannot answer exact-equality lookups return
+    /// [`Error::NotSupported`], which is the default.
+    fn lookup<'a>(
+        &'a self,
+        _keys: ArrayRef,
+        _metrics: &'a dyn MetricsCollector,
+    ) -> Result<BoxStream<'a, Result<RecordBatch>>> {
+        Err(Error::not_supported(format!(
+            "{} index does not support key lookup",
+            self.index_type()
+        )))
+    }
+
     /// Returns true if this index reports matches as physical row addresses
     /// (`fragment_id << 32 | offset`) rather than row ids
-    ///
-    /// Address-domain indices (e.g. zone map, bloom filter) are built over the
-    /// `_rowaddr` column. On a dataset with stable row ids the address and
-    /// row-id domains diverge, so these results must be translated back to row
-    /// ids (via the per-fragment row-id sequences, known only at the dataset
-    /// layer) before they are combined with row-id results or handed to the
-    /// scan. The default (row-id domain) needs no translation.
     fn results_are_row_addresses(&self) -> bool {
         false
     }
 
-    /// Returns true if the remap operation is supported
-    fn can_remap(&self) -> bool;
+    /// Returns true if the remap operation is supported.
+    ///
+    /// Deprecated: new index implementations should report remap support from
+    /// persisted metadata through their scalar index plugin, so callers can
+    /// decide without opening the index. This instance-level check remains for
+    /// existing implementations; returning `false` keeps the index on the
+    /// safe fallback path during maintenance. The default is `true` because an
+    /// index that does not override this method may still be remappable.
+    #[deprecated(
+        note = "report remap support from persisted metadata through the scalar index plugin instead"
+    )]
+    fn can_remap(&self) -> bool {
+        true
+    }
 
     /// Remap the row ids, creating a new remapped version of this index in `dest_store`
     ///
@@ -775,6 +1086,71 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
     /// deletes): safe to prune with, not guaranteed tight.
     fn value_range(&self) -> Option<(ScalarValue, ScalarValue)> {
         None
+    }
+}
+
+/// A [`ScalarIndex`] that streams rows in key order, reached through
+/// [`ScalarIndex::as_ordered`].
+pub trait OrderedScalarIndex: ScalarIndex {
+    /// Stream the rows that satisfy `query` in the key order of `options`, or
+    /// every row, null keys included, when `query` is `None`.
+    ///
+    /// Each batch has two columns: the key, then the row identifier that
+    /// [`ScalarIndex::search`] returns, named `_rowaddr` when
+    /// [`ScalarIndex::results_are_row_addresses`] is true and `_rowid`
+    /// otherwise. A query yields only the rows where it is true, so null keys
+    /// appear only for `IS NULL` and for a range unbounded at both ends, which
+    /// is true for every row. The order of rows with equal keys is up to the
+    /// index.
+    ///
+    /// The stream is complete and exact: it yields every matching row once.
+    /// It has no limit, so a consumer that stops reading early owns that
+    /// truncation and must not report what it read as the full answer.
+    /// Dropping the stream stops further index reads.
+    ///
+    /// An index that finds its files out of key order returns
+    /// [`Error::NotSupported`].
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_schema::SortOptions;
+    /// # use futures::StreamExt;
+    /// # use lance_index_core::metrics::NoOpMetricsCollector;
+    /// # use lance_index_core::scalar::ScalarIndex;
+    /// # async fn test(index: &dyn ScalarIndex) -> lance_core::Result<()> {
+    /// if let Some(index) = index.as_ordered() {
+    ///     let options = SortOptions { descending: true, nulls_first: false };
+    ///     let mut stream = index.search_ordered(None, options, Arc::new(NoOpMetricsCollector))?;
+    ///     let largest_keys = stream.next().await;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn search_ordered(
+        &self,
+        query: Option<&dyn AnyQuery>,
+        options: SortOptions,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream>;
+
+    /// Stream rows satisfying `query` in `options` order, optionally starting at
+    /// or before `resume_after` (an inclusive key-order resume bound, including
+    /// `ScalarValue::is_null()` for null keys).
+    ///
+    /// This is a sound page-pruning optimization orthogonal to `query`: it never
+    /// skips any row whose key is equal to or after `resume_after` in `options`
+    /// order, and callers apply exact row-level tie filtering (e.g. `_rowaddr >
+    /// last_row_addr`) downstream. Implementations that do not support key-based
+    /// seeking default to [`Self::search_ordered`].
+    fn search_ordered_from(
+        &self,
+        query: Option<&dyn AnyQuery>,
+        options: SortOptions,
+        resume_after: Option<&ScalarValue>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream> {
+        let _ = resume_after;
+        self.search_ordered(query, options, metrics)
     }
 }
 

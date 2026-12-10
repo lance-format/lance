@@ -23,16 +23,17 @@
 //! - [`ScalarBackend`] for everything else: the original `OrderableScalarValue`
 //!   key (fat node, but handles arbitrary scalar types).
 
+use std::any::Any;
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use arrow_array::types::*;
-use arrow_array::{Array, RecordBatch, UInt64Array};
+use arrow_array::{Array, RecordBatch, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, Result};
 use lance_index::IndexType;
 use lance_index::scalar::btree::OrderableScalarValue;
 use lance_index::scalar::expression::{SargableQueryParser, ScalarQueryParser};
@@ -46,6 +47,7 @@ use super::plugin::{
     MemIndexSpec, PrimaryKeyIndex,
 };
 use super::query::{MemMatches, MemQuery, MemSearchResult, PositionSet, SearchContext};
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 
 /// Composite key for the scalar (fallback) backend.
 ///
@@ -275,6 +277,21 @@ fn value_bytes(value: &ScalarValue) -> Option<&[u8]> {
         ScalarValue::Binary(Some(b))
         | ScalarValue::LargeBinary(Some(b))
         | ScalarValue::FixedSizeBinary(_, Some(b)) => Some(b.as_slice()),
+        _ => None,
+    }
+}
+
+/// Borrow the same key bytes as `value_bytes` directly from an IN-list.
+fn array_value_bytes(values: &dyn Array, row: usize) -> Option<&[u8]> {
+    if values.is_null(row) {
+        return None;
+    }
+    match values.data_type() {
+        DataType::Utf8 => Some(values.as_string::<i32>().value(row).as_bytes()),
+        DataType::LargeUtf8 => Some(values.as_string::<i64>().value(row).as_bytes()),
+        DataType::Binary => Some(values.as_binary::<i32>().value(row)),
+        DataType::LargeBinary => Some(values.as_binary::<i64>().value(row)),
+        DataType::FixedSizeBinary(_) => Some(values.as_fixed_size_binary().value(row)),
         _ => None,
     }
 }
@@ -648,6 +665,10 @@ impl BytesBackend {
             }
             return Some(Vec::new());
         };
+        self.get_bytes(bytes, limit)
+    }
+
+    fn get_bytes(&self, bytes: &[u8], limit: usize) -> Option<Vec<RowPosition>> {
         let start = BytesKey {
             bytes: InlineBytes::new(bytes),
             position: 0,
@@ -723,10 +744,40 @@ impl BytesBackend {
     }
 }
 
+/// Heap a stored `ScalarValue` key owns outside the arena node it sits in.
+///
+/// Only the string and binary variants own their bytes; numeric, boolean,
+/// decimal and temporal values live inline in the node. A dictionary value
+/// boxes its key type and its decoded value, which may itself own a string.
+/// Nested values (lists, structs, maps) hold an Arrow array sliced from the
+/// inserted batch, sharing buffers the batch store already charges; only a
+/// small per-row header and offsets array is theirs, and that is not counted.
+/// `ScalarValue::size` is no substitute: it reports the whole shared buffer
+/// for every row.
+fn owned_heap_bytes(value: &ScalarValue) -> usize {
+    match value {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => s.capacity(),
+        ScalarValue::Binary(Some(b))
+        | ScalarValue::LargeBinary(Some(b))
+        | ScalarValue::BinaryView(Some(b))
+        | ScalarValue::FixedSizeBinary(_, Some(b)) => b.capacity(),
+        ScalarValue::Dictionary(_, inner) => {
+            std::mem::size_of::<DataType>().next_multiple_of(16)
+                + std::mem::size_of::<ScalarValue>().next_multiple_of(16)
+                + owned_heap_bytes(inner)
+        }
+        _ => 0,
+    }
+}
+
 /// Fallback backend for arbitrary scalar types, keyed by `OrderableScalarValue`.
 struct ScalarBackend {
     reader: SkipListReader<IndexKey>,
     writer: Mutex<SkipListWriter<IndexKey>>,
+    /// Heap the stored keys own outside the arena (see [`owned_heap_bytes`]).
+    key_heap_bytes: AtomicUsize,
 }
 
 impl ScalarBackend {
@@ -735,10 +786,17 @@ impl ScalarBackend {
         Self {
             reader,
             writer: Mutex::new(writer),
+            key_heap_bytes: AtomicUsize::new(0),
         }
     }
 
     fn add(&self, value: OrderableScalarValue, row_position: RowPosition) -> bool {
+        // Charged before the key is published, so a concurrent memory read
+        // never sees a key without its heap.
+        let heap = owned_heap_bytes(&value.0);
+        if heap > 0 {
+            self.key_heap_bytes.fetch_add(heap, Ordering::Relaxed);
+        }
         let probe = value.clone();
         self.writer.lock().unwrap().insert_and_check_neighbors(
             IndexKey {
@@ -850,15 +908,15 @@ impl ScalarBackend {
             .flatten()
     }
 
-    fn get(&self, value: &ScalarValue, limit: usize) -> Option<Vec<RowPosition>> {
+    fn get(&self, value: ScalarValue, limit: usize) -> Option<Vec<RowPosition>> {
         let start = IndexKey {
-            value: OrderableScalarValue(value.clone()),
+            value: OrderableScalarValue(value),
             row_position: 0,
         };
         collect_within(
             self.reader
                 .range_from(&start)
-                .take_while(|key| key.value.0 == *value)
+                .take_while(|key| key.value == start.value)
                 .map(|key| key.row_position),
             limit,
         )
@@ -951,8 +1009,26 @@ impl Backend {
         match self {
             Self::FixedInt(b) => b.get(value, limit),
             Self::Bytes(b) => b.get(value, limit),
-            Self::Scalar(b) => b.get(value, limit),
+            Self::Scalar(b) => b.get(value.clone(), limit),
         }
+    }
+
+    fn get_array_value(
+        &self,
+        values: &dyn Array,
+        row: usize,
+        limit: usize,
+    ) -> Result<Option<Vec<RowPosition>>> {
+        if let Self::Bytes(backend) = self
+            && let Some(bytes) = array_value_bytes(values, row)
+        {
+            return Ok(backend.get_bytes(bytes, limit));
+        }
+        let value = ScalarValue::try_from_array(values, row)?;
+        Ok(match self {
+            Self::Scalar(backend) => backend.get(value, limit),
+            _ => self.get(&value, limit),
+        })
     }
 
     /// The positions in `[lower, upper)`, or `None` once there are more than
@@ -990,7 +1066,7 @@ impl Backend {
                     + b.null_bytes.load(Ordering::Relaxed)
                     + b.key_heap_bytes.load(Ordering::Relaxed)
             }
-            Self::Scalar(b) => b.reader.resident_bytes(),
+            Self::Scalar(b) => b.reader.resident_bytes() + b.key_heap_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -1043,6 +1119,7 @@ pub struct BTreeMemIndex {
     backend: OnceLock<Backend>,
     field_id: i32,
     column: String,
+    nested: Option<Box<NestedBTree>>,
 }
 
 impl std::fmt::Debug for BTreeMemIndex {
@@ -1062,6 +1139,7 @@ impl BTreeMemIndex {
             backend: OnceLock::new(),
             field_id,
             column: column_name,
+            nested: None,
         }
     }
 
@@ -1097,18 +1175,20 @@ impl BTreeMemIndex {
         batch: &RecordBatch,
         row_offset: RowPosition,
     ) -> Result<bool> {
-        let col_idx = batch
-            .schema()
-            .column_with_name(self.column_name())
-            .map(|(idx, _)| idx)
+        let nested = self
+            .nested
+            .as_ref()
+            .map(|field| field.values(batch))
+            .transpose()?;
+        let column = nested
+            .as_ref()
+            .or_else(|| batch.column_by_name(self.column_name()))
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "Column '{}' not found in batch",
                     self.column_name()
                 ))
             })?;
-
-        let column = batch.column(col_idx);
         let backend = self
             .backend
             .get_or_init(|| Backend::for_type(column.data_type()));
@@ -1189,6 +1269,8 @@ impl BTreeMemIndex {
 
     /// Export the index data as sorted RecordBatches for BTree index training.
     pub fn to_training_batches(&self, batch_size: usize) -> Result<Vec<RecordBatch>> {
+        use lance_core::ROW_ADDR;
+
         let snapshot = self.snapshot();
         if snapshot.is_empty() {
             return Ok(vec![]);
@@ -1197,7 +1279,7 @@ impl BTreeMemIndex {
         let data_type = snapshot[0].0.0.data_type();
         let schema = Arc::new(Schema::new(vec![
             Field::new(VALUE_COLUMN_NAME, data_type, true),
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
         ]));
 
         let mut batches = Vec::new();
@@ -1293,11 +1375,16 @@ impl MemIndex for BTreeMemIndex {
             SargableQuery::Equals(value) => self.get_within(value, limit),
             SargableQuery::IsIn(values) => {
                 let mut positions = Vec::new();
-                for value in values {
-                    let Some(found) = self.get_within(value, limit - positions.len()) else {
-                        return Ok(None);
-                    };
-                    positions.extend(found);
+                if let Some(backend) = self.backend.get() {
+                    for row in 0..values.len() {
+                        let remaining = limit - positions.len();
+                        let Some(found) =
+                            backend.get_array_value(values.as_ref(), row, remaining)?
+                        else {
+                            return Ok(None);
+                        };
+                        positions.extend(found);
+                    }
                 }
                 Some(positions)
             }
@@ -1447,7 +1534,7 @@ impl MemIndexPlugin for BTreeMemIndexPlugin {
     }
 
     fn training_criteria(&self) -> TrainingCriteria {
-        TrainingCriteria::new(TrainingOrdering::Values).with_row_id()
+        TrainingCriteria::new(TrainingOrdering::Values).with_row_addr()
     }
 
     fn query_parser(
@@ -1463,15 +1550,23 @@ impl MemIndexPlugin for BTreeMemIndexPlugin {
         )))
     }
 
-    /// One top-level column, of any type.
+    /// A top-level column, or a nested leaf selected on an existing MemWAL.
     fn validate(&self, ctx: &MemIndexBuildContext<'_>) -> Result<()> {
         ctx.single_column()?;
-        ctx.check_top_level_columns()
+        if (ctx.params as &dyn Any).is::<NestedBTree>() {
+            ctx.check_columns_resolve()
+        } else {
+            ctx.check_top_level_columns()
+        }
     }
 
     fn create(&self, ctx: &MemIndexBuildContext<'_>) -> Result<Arc<dyn MemIndex>> {
         let (column, field_id) = ctx.single_column()?;
-        Ok(Arc::new(BTreeMemIndex::new(field_id, column.to_string())))
+        let mut index = BTreeMemIndex::new(field_id, column.to_string());
+        index.nested = (ctx.params as &dyn Any)
+            .downcast_ref::<NestedBTree>()
+            .map(|nested| Box::new(nested.clone()));
+        Ok(Arc::new(index))
     }
 }
 
@@ -1489,6 +1584,35 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use rstest::rstest;
     use std::sync::Arc;
+
+    /// Keys the fallback backend copies into owned strings are charged for
+    /// those bytes; values stored inline in the node add nothing.
+    #[test]
+    fn test_scalar_backend_charges_owned_key_bytes() {
+        let rows = 100;
+        let long = "x".repeat(1024);
+        let key_heap = |array: ArrayRef| {
+            let backend = Backend::for_type(array.data_type());
+            let Backend::Scalar(scalar) = &backend else {
+                panic!("{} should use the fallback backend", array.data_type());
+            };
+            backend.insert_array_and_report_existing(&array, 0).unwrap();
+            assert_eq!(
+                backend.resident_bytes(),
+                scalar.reader.resident_bytes() + scalar.key_heap_bytes.load(Ordering::Relaxed)
+            );
+            scalar.key_heap_bytes.load(Ordering::Relaxed)
+        };
+
+        let strings = arrow_array::StringViewArray::from(vec![long.as_str(); rows]);
+        assert!(key_heap(Arc::new(strings)) >= rows * long.len());
+        // A dictionary of strings decodes each value into an owned string too.
+        let dictionary: arrow_array::DictionaryArray<arrow_array::types::Int32Type> =
+            vec![long.as_str(); rows].into_iter().collect();
+        assert!(key_heap(Arc::new(dictionary)) >= rows * long.len());
+        let floats = arrow_array::Float64Array::from(vec![1.5; rows]);
+        assert_eq!(key_heap(Arc::new(floats)), 0);
+    }
 
     fn create_test_schema() -> Arc<ArrowSchema> {
         Arc::new(ArrowSchema::new(vec![
@@ -1546,11 +1670,15 @@ mod tests {
         assert_eq!(found(SargableQuery::Equals(value(8))), Some(1));
         assert_eq!(found(SargableQuery::Equals(value(7))), None);
         assert_eq!(
-            found(SargableQuery::IsIn((20..30).map(value).collect())),
+            found(SargableQuery::IsIn(
+                ScalarValue::iter_to_array((20..30).map(value)).unwrap()
+            )),
             Some(10)
         );
         assert_eq!(
-            found(SargableQuery::IsIn((20..31).map(value).collect())),
+            found(SargableQuery::IsIn(
+                ScalarValue::iter_to_array((20..31).map(value)).unwrap()
+            )),
             None
         );
 
@@ -1796,6 +1924,38 @@ mod tests {
         index
     }
 
+    #[test]
+    fn test_in_list_borrows_sliced_string_keys() {
+        let long = "a key longer than the inline storage threshold";
+        let keys = StringArray::from(vec![Some("skip"), Some(long), None, Some("x"), Some(long)]);
+        let values = keys.slice(1, 2);
+        assert!(std::ptr::eq(
+            array_value_bytes(&values, 0).unwrap(),
+            keys.value(1).as_bytes()
+        ));
+        assert!(array_value_bytes(&values, 1).is_none());
+
+        let index = index_over(Arc::new(keys));
+        let query = SargableQuery::IsIn(Arc::new(values));
+        let search = |budget| {
+            MemIndex::search(
+                &index,
+                &query,
+                &SearchContext::new(3).with_match_budget(budget),
+            )
+            .unwrap()
+        };
+        let answer = search(3).unwrap();
+        assert_eq!(
+            Vec::from(answer.as_filter().unwrap().at_most.clone()),
+            [1, 2]
+        );
+        assert!(
+            search(2).is_none(),
+            "the budget also counts invisible matches"
+        );
+    }
+
     fn sorted(mut positions: Vec<RowPosition>) -> Vec<RowPosition> {
         positions.sort_unstable();
         positions
@@ -1852,7 +2012,10 @@ mod tests {
             "past the visibility cut"
         );
         assert_eq!(
-            ask(SargableQuery::IsIn(vec![one.clone(), one]), u64::MAX),
+            ask(
+                SargableQuery::IsIn(ScalarValue::iter_to_array([one.clone(), one]).unwrap()),
+                u64::MAX
+            ),
             [0, 3],
             "each row once"
         );
@@ -1877,7 +2040,7 @@ mod tests {
 
     #[test]
     fn test_btree_index_to_training_batches() {
-        use lance_core::ROW_ID;
+        use lance_core::ROW_ADDR;
         use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 
         let schema = create_test_schema();
@@ -1890,7 +2053,7 @@ mod tests {
         let batch = &batches[0];
         assert_eq!(batch.num_rows(), 6);
         assert_eq!(batch.schema().field(0).name(), VALUE_COLUMN_NAME);
-        assert_eq!(batch.schema().field(1).name(), ROW_ID);
+        assert_eq!(batch.schema().field(1).name(), ROW_ADDR);
 
         let values = batch
             .column_by_name(VALUE_COLUMN_NAME)
@@ -1903,7 +2066,7 @@ mod tests {
             vec![0, 1, 2, 10, 11, 12]
         );
         let row_ids = batch
-            .column_by_name(ROW_ID)
+            .column_by_name(ROW_ADDR)
             .unwrap()
             .as_any()
             .downcast_ref::<arrow_array::UInt64Array>()
@@ -1921,7 +2084,7 @@ mod tests {
     /// page for every later probe.
     #[test]
     fn test_btree_index_to_training_batches_dedups_repeated_positions() {
-        use lance_core::ROW_ID;
+        use lance_core::ROW_ADDR;
         use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 
         // Int and bytes backends both dedup; check each.
@@ -1935,7 +2098,7 @@ mod tests {
         let batches = index.to_training_batches(100).unwrap();
         assert_eq!(batches.len(), 1);
         let row_ids = batches[0]
-            .column_by_name(ROW_ID)
+            .column_by_name(ROW_ADDR)
             .unwrap()
             .as_any()
             .downcast_ref::<arrow_array::UInt64Array>()
@@ -1966,7 +2129,7 @@ mod tests {
         index.insert(&batch, 0).unwrap();
         let batches = index.to_training_batches(100).unwrap();
         let row_ids = batches[0]
-            .column_by_name(ROW_ID)
+            .column_by_name(ROW_ADDR)
             .unwrap()
             .as_any()
             .downcast_ref::<arrow_array::UInt64Array>()

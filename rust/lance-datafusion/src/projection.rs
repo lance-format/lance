@@ -3,9 +3,16 @@
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use datafusion::{logical_expr::Expr, physical_plan::projection::ProjectionExec};
+use datafusion::{
+    common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+    logical_expr::{
+        Expr, ExprSchemable, Volatility, expr::ScalarFunction,
+        physical_planning_context::PhysicalPlanningContext,
+    },
+    physical_plan::projection::ProjectionExec,
+};
 use datafusion_common::{Column, DFSchema};
-use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::{PhysicalExpr, expressions::CastExpr};
 use futures::TryStreamExt;
 use std::{
     collections::{HashMap, HashSet},
@@ -16,7 +23,7 @@ use tracing::instrument;
 use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, ROW_OFFSET,
     Result, WILDCARD,
-    datatypes::{OnMissing, OnTypeMismatch, Projectable, Projection, Schema},
+    datatypes::{Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema},
 };
 
 use crate::{
@@ -38,6 +45,7 @@ struct ProjectionBuilder {
     output: HashMap<String, Expr>,
     output_cols: Vec<OutputColumn>,
     scoring_exprs: HashMap<String, String>,
+    raw_output_exprs: HashMap<String, Expr>,
     physical_cols_set: HashSet<String>,
     physical_cols: Vec<String>,
     needs_row_id: bool,
@@ -60,6 +68,7 @@ impl ProjectionBuilder {
             output: HashMap::default(),
             output_cols: Vec::default(),
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
             physical_cols_set: HashSet::default(),
             physical_cols: Vec::default(),
             needs_row_id: false,
@@ -85,6 +94,8 @@ impl ProjectionBuilder {
         self.check_duplicate_column(output_name)?;
 
         let expr = self.planner.parse_expr(raw_expr)?;
+        self.raw_output_exprs
+            .insert(output_name.to_string(), expr.clone());
         let expr = if Self::references_scoring_column(&expr) {
             // A scoring name can refer to either a stored column or a search-generated
             // Float32 column. Reparse and coerce once the physical input schema disambiguates it.
@@ -98,27 +109,17 @@ impl ProjectionBuilder {
             self.planner.optimize_expr(expr)?
         };
 
-        // If the expression is a bare column reference to a system column, mark that we need it
-        if let Expr::Column(Column {
-            name,
-            relation: None,
-            ..
-        }) = &expr
-        {
-            if name == ROW_ID {
-                self.needs_row_id = true;
-            } else if name == ROW_ADDR {
-                self.needs_row_addr = true;
-            } else if name == ROW_OFFSET {
-                self.must_add_row_offset = true;
-            } else if name == ROW_LAST_UPDATED_AT_VERSION {
-                self.needs_row_last_updated_at = true;
-            } else if name == ROW_CREATED_AT_VERSION {
-                self.needs_row_created_at = true;
-            }
-        }
-
         for col in Planner::column_names_in_expr(&expr) {
+            // A system column has to be requested whether it is the whole
+            // expression or part of one, such as `_rowid + 1`.
+            match col.as_str() {
+                ROW_ID => self.needs_row_id = true,
+                ROW_ADDR => self.needs_row_addr = true,
+                ROW_OFFSET => self.must_add_row_offset = true,
+                ROW_LAST_UPDATED_AT_VERSION => self.needs_row_last_updated_at = true,
+                ROW_CREATED_AT_VERSION => self.needs_row_created_at = true,
+                _ => {}
+            }
             // Discovery can bind an exact provisional scoring field beside a mixed-case stored
             // field. Load the stored field too so final-schema replanning can select the stored
             // or search-generated field from the physical input.
@@ -196,6 +197,7 @@ impl ProjectionBuilder {
             must_add_row_offset: self.must_add_row_offset,
             requested_output_expr: self.output_cols,
             scoring_exprs: self.scoring_exprs,
+            raw_output_exprs: self.raw_output_exprs,
         })
     }
 }
@@ -221,6 +223,159 @@ pub struct ProjectionPlan {
 
     /// Original SQL for scoring expressions that must be replanned against the physical schema.
     scoring_exprs: HashMap<String, String>,
+
+    /// Unoptimized parsed expressions before constant folding (for volatility inspection).
+    raw_output_exprs: HashMap<String, Expr>,
+}
+
+/// Like [`inlinable_derived_columns`], but returns the pre-optimization parsed AST for every
+/// non-scoring derived column (without filtering out non-immutable definitions) so callers such
+/// as cursor pagination can reject filters referencing non-deterministic aliases like `now()`.
+pub fn raw_derived_columns(
+    plan: &ProjectionPlan,
+    filterable_schema: &ArrowSchema,
+) -> HashMap<String, Expr> {
+    let known_columns: HashSet<&str> = filterable_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    plan.requested_output_expr
+        .iter()
+        .filter(|column| !known_columns.contains(column.name.as_str()))
+        .filter(|column| !plan.scoring_exprs.contains_key(&column.name))
+        .map(|column| {
+            let raw = plan
+                .raw_output_exprs
+                .get(&column.name)
+                .unwrap_or(&column.expr)
+                .clone();
+            (column.name.clone(), raw)
+        })
+        .collect()
+}
+
+pub fn inlinable_derived_columns(
+    plan: &ProjectionPlan,
+    filterable_schema: &ArrowSchema,
+) -> Result<HashMap<String, Expr>> {
+    let known_columns: HashSet<&str> = filterable_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    let candidates: HashMap<String, Expr> = plan
+        .requested_output_expr
+        .iter()
+        .filter(|column| !known_columns.contains(column.name.as_str()))
+        .filter(|column| !plan.scoring_exprs.contains_key(&column.name))
+        .map(|column| (column.name.clone(), column.expr.clone()))
+        .collect();
+
+    let mut definitions = HashMap::with_capacity(candidates.len());
+    let mut visiting = HashSet::new();
+    let mut resolved = HashSet::new();
+    for (name, expr) in &candidates {
+        if is_inlinable_definition(name, expr, &candidates, &mut visiting, &mut resolved)? {
+            definitions.insert(name.clone(), expr.clone());
+        }
+    }
+    Ok(definitions)
+}
+
+fn is_inlinable_definition(
+    name: &str,
+    expr: &Expr,
+    candidates: &HashMap<String, Expr>,
+    visiting: &mut HashSet<String>,
+    resolved: &mut HashSet<String>,
+) -> Result<bool> {
+    if resolved.contains(name) {
+        return Ok(true);
+    }
+    if !visiting.insert(name.to_string()) {
+        return Ok(false);
+    }
+
+    let mut inlinable = is_immutable(expr)?;
+    if inlinable {
+        for referenced in Planner::column_names_in_expr(expr) {
+            if let Some(definition) = candidates.get(&referenced)
+                && !is_inlinable_definition(
+                    &referenced,
+                    definition,
+                    candidates,
+                    visiting,
+                    resolved,
+                )?
+            {
+                inlinable = false;
+                break;
+            }
+        }
+    }
+
+    visiting.remove(name);
+    if inlinable {
+        resolved.insert(name.to_string());
+    }
+    Ok(inlinable)
+}
+
+fn is_immutable(expr: &Expr) -> Result<bool> {
+    let mut immutable = true;
+    expr.apply(|node| {
+        if let Expr::ScalarFunction(ScalarFunction { func, .. }) = node
+            && func.signature().volatility != Volatility::Immutable
+        {
+            immutable = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(immutable)
+}
+
+pub fn inline_derived_columns(expr: Expr, definitions: &HashMap<String, Expr>) -> Result<Expr> {
+    let rewritten = expr.transform_down(|node| {
+        if let Expr::Column(column) = &node
+            && let Some(definition) = definitions.get(&column.name)
+        {
+            return Ok(Transformed::yes(definition.clone()));
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok(rewritten.data)
+}
+
+pub fn parse_schema_with_derived_columns(
+    full_schema: &ArrowSchema,
+    derived_columns: &HashMap<String, Expr>,
+) -> Result<ArrowSchema> {
+    if derived_columns.is_empty() {
+        return Ok(full_schema.clone());
+    }
+
+    let df_schema = DFSchema::try_from(full_schema.clone())?;
+    let mut fields = full_schema.fields().to_vec();
+    for (name, expr) in derived_columns {
+        if full_schema.index_of(name).is_ok() {
+            return Err(Error::internal(format!(
+                "Derived column {name} would duplicate a field name"
+            )));
+        }
+        if let Ok((_, field)) = expr.to_field(&df_schema) {
+            fields.push(Arc::new(ArrowField::new(
+                name.clone(),
+                field.data_type().clone(),
+                field.is_nullable(),
+            )));
+        }
+    }
+    Ok(ArrowSchema::new_with_metadata(
+        fields,
+        full_schema.metadata().clone(),
+    ))
 }
 
 impl ProjectionPlan {
@@ -295,71 +450,11 @@ impl ProjectionPlan {
     ///
     /// This is something that cannot be done easily using expressions.
     pub fn from_schema(base: Arc<dyn Projectable>, projection: &Schema) -> Result<Self> {
-        // Separate data columns from system columns
-        // System columns (_rowid, _rowaddr, etc.) are handled via flags in Projection,
-        // not as fields in the Schema
-        let mut data_fields = Vec::new();
-        let mut with_row_id = false;
-        let mut with_row_addr = false;
-        let mut must_add_row_offset = false;
-        let mut with_row_last_updated_at_version = false;
-        let mut with_row_created_at_version = false;
-
-        for field in projection.fields.iter() {
-            if lance_core::is_system_column(&field.name) {
-                // Handle known system columns that can be included in projections
-                if field.name == ROW_ID {
-                    // Only `_rowoffset` needs `AddRowOffsetExec`. Requesting that node for
-                    // `_rowid` leaves it without the `_rowaddr` column it reads, so the scan
-                    // fails to plan with "Input plan does not have a _rowaddr column".
-                    with_row_id = true;
-                } else if field.name == ROW_ADDR {
-                    with_row_addr = true;
-                } else if field.name == ROW_OFFSET {
-                    with_row_addr = true;
-                    must_add_row_offset = true;
-                } else if field.name == ROW_LAST_UPDATED_AT_VERSION {
-                    with_row_last_updated_at_version = true;
-                } else if field.name == ROW_CREATED_AT_VERSION {
-                    with_row_created_at_version = true;
-                }
-            } else {
-                // Regular data column - validate it exists in base schema
-                if base.schema().field(&field.name).is_none() {
-                    return Err(Error::invalid_input(format!(
-                        "Column '{}' not found in schema",
-                        field.name
-                    )));
-                }
-                data_fields.push(field.clone());
-            }
-        }
-
-        // Create a schema with only data columns for the physical projection
-        let data_schema = Schema {
-            fields: data_fields,
-            metadata: projection.metadata.clone(),
-        };
-
-        // Resolve the requested fields against the base schema first.
-        // `union_schema` records any field carrying a non-negative id without
-        // checking that the base knows that id, so a schema numbered
-        // independently of the dataset -- `Schema::try_from(&ArrowSchema)` gives
-        // every field a fresh id -- yields a projection that silently resolves
-        // to fewer columns than were asked for, or to the wrong ones. Matching
-        // by name and type here reports that instead.
-        let data_schema = base.schema().project_by_schema(
-            &data_schema,
-            OnMissing::Error,
-            OnTypeMismatch::Error,
-        )?;
-
-        // Calculate the physical projection from data columns only
-        let mut physical_projection = Projection::empty(base).union_schema(&data_schema);
-        physical_projection.with_row_id = with_row_id;
-        physical_projection.with_row_addr = with_row_addr;
-        physical_projection.with_row_last_updated_at_version = with_row_last_updated_at_version;
-        physical_projection.with_row_created_at_version = with_row_created_at_version;
+        let physical_projection = Projection::from_schema(base, projection)?;
+        let must_add_row_offset = projection
+            .fields
+            .iter()
+            .any(|field| field.name == ROW_OFFSET);
 
         // Build output expressions preserving the original order (including system columns)
         let exprs = projection
@@ -376,6 +471,7 @@ impl ProjectionPlan {
             requested_output_expr: exprs,
             must_add_row_offset,
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
         })
     }
 
@@ -403,6 +499,7 @@ impl ProjectionPlan {
             must_add_row_offset: false,
             requested_output_expr,
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
         })
     }
 
@@ -414,6 +511,7 @@ impl ProjectionPlan {
         current_schema: &ArrowSchema,
     ) -> Result<Vec<(Arc<dyn PhysicalExpr>, String)>> {
         let physical_df_schema = Arc::new(DFSchema::try_from(current_schema.clone())?);
+        let projection_schema = self.physical_projection.to_schema();
         self.requested_output_expr
             .iter()
             .map(|output_column| {
@@ -424,14 +522,44 @@ impl ProjectionPlan {
                 } else {
                     output_column.expr.clone()
                 };
-                Ok((
-                    datafusion::physical_expr::create_physical_expr(
-                        &expr,
-                        physical_df_schema.as_ref(),
-                        &Default::default(),
-                    )?,
-                    output_column.name.clone(),
-                ))
+                let mut physical_expr = datafusion::physical_expr::create_physical_expr(
+                    &expr,
+                    physical_df_schema.as_ref(),
+                    &Default::default(),
+                    &PhysicalPlanningContext::default(),
+                )?;
+                // A filter can load additional children of a projected struct or list.
+                // A bare column expression would retain those filter-only children.
+                if let Expr::Column(column) = &expr
+                    && let Some(field) = projection_schema
+                        .fields
+                        .iter()
+                        .find(|field| field.name == column.name)
+                    && field.data_type().is_nested()
+                {
+                    let current_field = physical_expr.return_field(current_schema)?;
+                    if current_field.data_type().is_nested()
+                        && field.data_type() != *current_field.data_type()
+                    {
+                        // Readers may materialize blob children as plain binary. Select
+                        // children from that runtime field so their types and metadata survive.
+                        let projected_type = Field::try_from(current_field.as_ref())?
+                            .project_by_field(field, OnTypeMismatch::TakeSelf)?
+                            .data_type();
+                        if projected_type != *current_field.data_type() {
+                            let target_field = current_field
+                                .as_ref()
+                                .clone()
+                                .with_data_type(projected_type);
+                            physical_expr = Arc::new(CastExpr::new_with_target_field(
+                                physical_expr,
+                                Arc::new(target_field),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                Ok((physical_expr, output_column.name.clone()))
             })
             .collect::<Result<Vec<_>>>()
     }
@@ -534,6 +662,74 @@ mod tests {
     use arrow_array::{ArrayRef, Float32Array, Int64Array};
     use arrow_schema::Fields;
     use lance_arrow::json::{is_json_field, json_field};
+    use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+    use lance_core::datatypes::{BLOB_V2_LOGICAL_MINIMAL_FIELDS, BlobHandling};
+
+    #[rstest::rstest]
+    #[case::full(false)]
+    #[case::partial(true)]
+    fn test_nested_projection_preserves_materialized_blob_fields(
+        #[case] is_partial: bool,
+        #[values(false, true)] is_list: bool,
+    ) {
+        let filter_field = ArrowField::new("t", DataType::Int32, true);
+        let blob_field = ArrowField::new(
+            "b",
+            DataType::Struct(BLOB_V2_LOGICAL_MINIMAL_FIELDS.clone()),
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            BLOB_V2_EXT_NAME.to_string(),
+        )]));
+        let nested_field = |fields: Vec<ArrowField>| {
+            let data_type = DataType::Struct(fields.into());
+            let data_type = if is_list {
+                DataType::List(Arc::new(ArrowField::new("item", data_type, true)))
+            } else {
+                data_type
+            };
+            ArrowField::new("c", data_type, true).with_metadata(HashMap::from([(
+                "container".to_string(),
+                "metadata".to_string(),
+            )]))
+        };
+        let base = Arc::new(
+            Schema::try_from(&ArrowSchema::new(vec![nested_field(vec![
+                filter_field.clone(),
+                blob_field,
+            ])]))
+            .unwrap(),
+        );
+        let path = if !is_partial {
+            "c"
+        } else if is_list {
+            "c.item.b"
+        } else {
+            "c.b"
+        };
+        let requested = base.project(&[path]).unwrap();
+        let mut plan = ProjectionPlan::from_schema(base, &requested).unwrap();
+        plan.physical_projection.blob_handling = BlobHandling::AllBinary;
+
+        let materialized = ArrowField::new("b", DataType::LargeBinary, true).with_metadata(
+            HashMap::from([("reader".to_string(), "binary".to_string())]),
+        );
+        let current_schema = ArrowSchema::new(vec![nested_field(vec![
+            filter_field.clone(),
+            materialized.clone(),
+        ])]);
+        let expected = nested_field(if is_partial {
+            vec![materialized]
+        } else {
+            vec![filter_field, materialized]
+        });
+        let exprs = plan.to_physical_exprs(&current_schema).unwrap();
+        assert_eq!(
+            exprs[0].0.return_field(&current_schema).unwrap().as_ref(),
+            &expected,
+        );
+    }
 
     #[test]
     fn test_scoring_column_expression() {
@@ -747,6 +943,24 @@ mod tests {
         assert!(is_json_field(output_field));
     }
 
+    #[rstest::rstest]
+    #[case::plain("plain")]
+    #[case::embedded_backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    #[case::quoted_system_name("`_rowaddr`")]
+    fn test_from_schema_preserves_literal_names(#[case] name: &str) {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new(name, DataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let plan = ProjectionPlan::from_schema(Arc::new(schema.clone()), &schema).unwrap();
+
+        assert_eq!(plan.physical_projection.to_arrow_schema(), arrow_schema);
+        assert!(!plan.physical_projection.with_row_addr);
+        assert_eq!(plan.output_schema().unwrap().as_ref(), &arrow_schema);
+    }
+
     fn nested_base_schema() -> Schema {
         Schema::try_from(&ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),
@@ -825,5 +1039,30 @@ mod tests {
             vec!["b"],
             "the projection must follow the requested name, not the colliding id"
         );
+    }
+
+    #[test]
+    fn test_inlinable_derived_columns_with_wide_schema() {
+        let arrow_schema = ArrowSchema::new(
+            (0..512)
+                .map(|i| ArrowField::new(format!("c{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        let base = Arc::new(Schema::try_from(&arrow_schema).unwrap());
+        let mut plan = ProjectionPlan::full(base).unwrap();
+
+        assert!(
+            inlinable_derived_columns(&plan, &arrow_schema)
+                .unwrap()
+                .is_empty()
+        );
+
+        plan.requested_output_expr.push(OutputColumn {
+            name: "alias_c0".to_string(),
+            expr: Expr::Column(Column::from_name("c0")),
+        });
+        let definitions = inlinable_derived_columns(&plan, &arrow_schema).unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert!(definitions.contains_key("alias_c0"));
     }
 }

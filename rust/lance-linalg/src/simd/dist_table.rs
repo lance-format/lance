@@ -7,9 +7,6 @@ use std::arch::aarch64::*;
 use std::arch::x86_64::*;
 use std::mem::MaybeUninit;
 
-#[allow(unused_imports)]
-use lance_core::utils::cpu::{SIMD_SUPPORT, SimdSupport};
-
 pub const PERM0: [usize; 16] = [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
 pub const PERM0_INVERSE: [usize; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15];
 pub const BATCH_SIZE: usize = 32;
@@ -18,63 +15,98 @@ pub const BATCH_SIZE: usize = 32;
 /// Callers that cannot cap their table must use [`sum_4bit_dist_table_u32`].
 pub const SAFE_U16_CODE_LEN: usize = 128;
 
-/// Which kernel a `dist_table` entry point prefers on this host. An entry point
-/// with no arm for the chosen backend falls through to scalar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DistTableBackend {
-    Avx512,
-    Avx2,
-    Neon,
-    Scalar,
+/// Sums row-major 4-bit codes into `u16`s: `(codes, dist_table, code_len,
+/// dists)` sums `dists.len()` rows, a multiple of [`BATCH_SIZE`], and
+/// initializes every slot of `dists`.
+type SumU16Fn = unsafe fn(&[u8], &[u8], usize, &mut [MaybeUninit<u16>]);
+
+lance_core::dispatch! {
+    static SUM_U16: Dispatch<SumU16Fn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[SUM_U16_AVX512, SUM_U16_AVX2, SUM_U16_SCALAR]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[SUM_U16_NEON, SUM_U16_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[SUM_U16_SCALAR]
+        }
+    };
 }
 
-/// Picks the kernel from a tier and two feature bits passed in, reading neither
-/// `SIMD_SUPPORT` nor the CPU, so the consequences of the tier ladder are
-/// testable without a host of each kind.
-///
-/// `avx512_kernel` says whether the calling entry point has an AVX-512 kernel to
-/// offer: `sum_4bit_dist_table_uninit` has one behind
-/// `kernel_support = "avx512_dist_table"`, `sum_4bit_dist_table_transposed` and
-/// `filter_4bit_dist_table_transposed` have a Rust one on every x86_64 build
-/// with no `kernel_support` cfg, the exact `f32` entry points pass `true` on
-/// every build since only an x86_64 tier can select it, and the hacc entry
-/// point has none.
-fn dist_table_backend(
-    support: SimdSupport,
-    avx512_kernel: bool,
-    has_avx512bw: bool,
-    has_avx2: bool,
-) -> DistTableBackend {
-    match support {
-        SimdSupport::Avx512 | SimdSupport::Avx512FP16 if avx512_kernel && has_avx512bw => {
-            DistTableBackend::Avx512
+/// [`SumU16Fn`] widening into `u32`s for arbitrarily wide `code_len`.
+type SumU32Fn = unsafe fn(&[u8], &[u8], usize, &mut [MaybeUninit<u32>]);
+
+lance_core::dispatch! {
+    static SUM_U32: Dispatch<SumU32Fn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[SUM_U32_AVX512, SUM_U32_AVX2, SUM_U32_SCALAR]
         }
-        // `SIMD_SUPPORT` is a single exclusive tier, so an AVX-512 host reports
-        // `Avx512` or `Avx512FP16` and never `Avx2`. Naming only `Avx2` here
-        // would send an AVX-512 host that missed the arm above down the scalar
-        // path while it has AVX2.
-        SimdSupport::Avx512 | SimdSupport::Avx512FP16 | SimdSupport::Avx2 if has_avx2 => {
-            DistTableBackend::Avx2
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[SUM_U32_NEON, SUM_U32_SCALAR]
         }
-        SimdSupport::Neon => DistTableBackend::Neon,
-        _ => DistTableBackend::Scalar,
-    }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[SUM_U32_SCALAR]
+        }
+    };
 }
 
-/// The two feature bits [`dist_table_backend`] needs, or `false` off x86_64.
+/// [`SumU16Fn`] for the high-accuracy table, which holds `64` bytes per code
+/// byte and sums into `u32`s.
+type SumHaccFn = unsafe fn(&[u8], &[u8], usize, &mut [MaybeUninit<u32>]);
+
+lance_core::dispatch! {
+    static SUM_HACC: Dispatch<SumHaccFn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[SUM_HACC_AVX512, SUM_HACC_AVX2, SUM_HACC_SCALAR]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[SUM_HACC_NEON, SUM_HACC_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[SUM_HACC_SCALAR]
+        }
+    };
+}
+
+/// Checks the bounds the row-major kernels rely on to sum `n` rows. Products
+/// are checked: a wrapped one would let short slices past the unchecked pointer
+/// arithmetic of the SIMD kernels.
 #[inline]
-fn x86_dist_table_features() -> (bool, bool) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        (
-            std::arch::is_x86_feature_detected!("avx512bw"),
-            std::arch::is_x86_feature_detected!("avx2"),
-        )
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        (false, false)
-    }
+fn assert_row_major_bounds(
+    n: usize,
+    code_len: usize,
+    codes: &[u8],
+    dist_table: &[u8],
+    table_bytes_per_code: usize,
+) {
+    assert!(
+        n.is_multiple_of(BATCH_SIZE),
+        "n = {n} is not a multiple of {BATCH_SIZE}"
+    );
+    assert!(
+        n.checked_mul(code_len)
+            .is_some_and(|needed| codes.len() >= needed),
+        "codes has {} bytes, fewer than n * code_len = {n} * {code_len}",
+        codes.len()
+    );
+    assert!(
+        code_len
+            .checked_mul(table_bytes_per_code)
+            .is_some_and(|needed| dist_table.len() >= needed),
+        "dist_table has {} bytes, fewer than {table_bytes_per_code} * code_len = \
+         {table_bytes_per_code} * {code_len}",
+        dist_table.len()
+    );
 }
 
 // This function is used to sum the distance table for 4-bit codes.
@@ -99,91 +131,161 @@ pub fn sum_4bit_dist_table(
     dist_table: &[u8],
     dists: &mut [u16],
 ) {
-    assert!(n.is_multiple_of(BATCH_SIZE));
-    assert!(dists.len() >= n);
-    assert!(codes.len() >= n * code_len);
-    assert!(dist_table.len() >= BATCH_SIZE * code_len);
-    // A `u16` slice is also a valid `MaybeUninit<u16>` slice. The dispatched
-    // kernels overwrite every output slot.
+    // SAFETY: A `u16` slice is also a valid `MaybeUninit<u16>` slice. The
+    // dispatched kernels overwrite every slot in `dists[..n]`.
     let dists = unsafe {
         std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<MaybeUninit<u16>>(), dists.len())
     };
-    unsafe { sum_4bit_dist_table_uninit(n, code_len, codes, dist_table, dists) };
+    sum_4bit_dist_table_uninit(n, code_len, codes, dist_table, dists);
 }
 
 /// Sum a 4-bit distance table into potentially uninitialized output storage.
 ///
 /// Every element in `dists[..n]` is initialized before this function returns.
 ///
-/// # Safety
+/// # Panics
 ///
-/// `n` must be a multiple of [`BATCH_SIZE`], `codes` must contain at least
-/// `n * code_len` bytes, `dist_table` must contain at least
-/// `BATCH_SIZE * code_len` bytes, and `dists` must contain at least `n` slots.
+/// Unless `n` is a multiple of [`BATCH_SIZE`], `codes` holds at least
+/// `n * code_len` bytes, `dist_table` at least `BATCH_SIZE * code_len` bytes
+/// and `dists` at least `n` slots.
 #[inline]
-pub unsafe fn sum_4bit_dist_table_uninit(
+pub fn sum_4bit_dist_table_uninit(
     n: usize,
     code_len: usize,
     codes: &[u8],
     dist_table: &[u8],
     dists: &mut [MaybeUninit<u16>],
 ) {
-    debug_assert!(n.is_multiple_of(BATCH_SIZE));
-    debug_assert!(dists.len() >= n);
-    debug_assert!(codes.len() >= n * code_len);
-    debug_assert!(dist_table.len() >= BATCH_SIZE * code_len);
+    SUM_U16
+        .get()
+        .call(codes, dist_table, code_len, &mut dists[..n]);
+}
 
-    let (has_avx512bw, has_avx2) = x86_dist_table_features();
-    match dist_table_backend(
-        *SIMD_SUPPORT,
-        cfg!(all(
-            kernel_support = "avx512_dist_table",
-            target_arch = "x86_64"
-        )),
-        has_avx512bw,
-        has_avx2,
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(SUM_U16_SCALAR: SumU16Fn)]
+    fn sum_u16_scalar(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u16>],
     ) {
-        #[cfg(all(kernel_support = "avx512_dist_table", target_arch = "x86_64"))]
-        DistTableBackend::Avx512 => {
-            for i in (0..n).step_by(BATCH_SIZE) {
-                let codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
-                unsafe {
-                    sum_4bit_dist_table_32bytes_batch_avx512(
-                        codes.as_ptr(),
-                        codes.len(),
-                        dist_table.as_ptr(),
-                        dists[i..i + BATCH_SIZE].as_mut_ptr().cast::<u16>(),
-                    )
-                }
-            }
-        }
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx2 => unsafe {
-            for i in (0..n).step_by(BATCH_SIZE) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        dists.fill(MaybeUninit::new(0));
+        // SAFETY: Every slot was initialized immediately above.
+        let dists = unsafe { std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<u16>(), n) };
+        sum_4bit_dist_table_scalar(code_len, &codes[..n * code_len], dist_table, dists);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx2")]
+    #[candidate(SUM_U16_AVX2: SumU16Fn)]
+    fn sum_u16_avx2(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u16>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        for i in (0..n).step_by(BATCH_SIZE) {
+            // SAFETY: The bounds asserted above cover every load of the batch.
+            unsafe {
                 sum_dist_table_32bytes_batch_avx2(
                     &codes[i * code_len..(i + BATCH_SIZE) * code_len],
                     dist_table,
                     &mut dists[i..i + BATCH_SIZE],
                 )
             }
-        },
-        #[cfg(target_arch = "aarch64")]
-        DistTableBackend::Neon => unsafe {
-            for i in (0..n).step_by(BATCH_SIZE) {
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f", "avx512bw")]
+    #[candidate(SUM_U16_AVX512: SumU16Fn)]
+    fn sum_u16_avx512(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u16>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            // SAFETY: The asserted input bounds cover both code batches and the table; `dists` has
+            // 64 slots for the two unaligned 32-slot stores.
+            unsafe {
+                let (ret_a, ret_b) = sum_dist_table_chunk_pair_avx512(
+                    &codes[i * code_len..(i + BATCH_SIZE) * code_len],
+                    &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len],
+                    dist_table,
+                );
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, ret_a);
+                _mm512_storeu_si512(out.add(1), ret_b);
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            // SAFETY: The bounds asserted above cover every load of the batch.
+            unsafe {
+                sum_dist_table_32bytes_batch_avx512(
+                    &codes[i * code_len..(i + BATCH_SIZE) * code_len],
+                    dist_table,
+                    &mut dists[i..i + BATCH_SIZE],
+                )
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(SUM_U16_NEON: SumU16Fn)]
+    fn sum_u16_neon(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u16>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            // SAFETY: The bounds asserted above cover every load and store of both batches.
+            unsafe {
+                let (sums_a, sums_b) = sum_dist_table_chunk_pair_neon(
+                    &codes[i * code_len..(i + BATCH_SIZE) * code_len],
+                    &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len],
+                    dist_table,
+                );
+                let out_a = dists.as_mut_ptr().add(i).cast::<u16>();
+                for (group, sum) in sums_a.into_iter().enumerate() {
+                    vst1q_u16(out_a.add(group * 8), sum);
+                }
+                let out_b = dists.as_mut_ptr().add(i + BATCH_SIZE).cast::<u16>();
+                for (group, sum) in sums_b.into_iter().enumerate() {
+                    vst1q_u16(out_b.add(group * 8), sum);
+                }
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            // SAFETY: The bounds asserted above cover every load and store of the batch.
+            unsafe {
                 sum_dist_table_32bytes_batch_neon(
                     &codes[i * code_len..(i + BATCH_SIZE) * code_len],
                     dist_table,
                     &mut dists[i..i + BATCH_SIZE],
                 )
             }
-        },
-        // `Scalar`.
-        _ => {
-            dists[..n].fill(MaybeUninit::new(0));
-            // Every slot was initialized immediately above.
-            let dists =
-                unsafe { std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<u16>(), n) };
-            sum_4bit_dist_table_scalar(code_len, &codes[..n * code_len], dist_table, dists);
         }
     }
 }
@@ -196,6 +298,11 @@ pub fn sum_4bit_dist_table_scalar(
     dist_table: &[u8],
     dists: &mut [u16],
 ) {
+    if code_len == 0 {
+        dists.fill(0);
+        return;
+    }
+
     let num_full_vectors = codes.len() / (BATCH_SIZE * code_len) * BATCH_SIZE;
     dists[..num_full_vectors].fill(0);
 
@@ -235,76 +342,390 @@ pub fn sum_4bit_dist_table_u32(
     dist_table: &[u8],
     dists: &mut [u32],
 ) {
-    assert!(n.is_multiple_of(BATCH_SIZE));
-    assert!(dists.len() >= n);
-    assert!(codes.len() >= n * code_len);
-    assert!(dist_table.len() >= BATCH_SIZE * code_len);
-    // A `u32` slice is also a valid `MaybeUninit<u32>` slice. The chunk loop
-    // overwrites every output slot.
+    // SAFETY: A `u32` slice is also a valid `MaybeUninit<u32>` slice. The
+    // chunk loop overwrites every slot in `dists[..n]`.
     let dists = unsafe {
         std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<MaybeUninit<u32>>(), dists.len())
     };
-    unsafe { sum_4bit_dist_table_u32_uninit(n, code_len, codes, dist_table, dists) };
+    sum_4bit_dist_table_u32_uninit(n, code_len, codes, dist_table, dists);
 }
 
 /// Sum a 4-bit distance table into potentially uninitialized `u32` output.
 ///
 /// Every element in `dists[..n]` is initialized before this function returns.
 ///
-/// # Safety
+/// # Panics
 ///
-/// `n` must be a multiple of [`BATCH_SIZE`], `codes` must contain at least
-/// `n * code_len` bytes, `dist_table` must contain at least
-/// `BATCH_SIZE * code_len` bytes, and `dists` must contain at least `n` slots.
+/// Unless `n` is a multiple of [`BATCH_SIZE`], `codes` holds at least
+/// `n * code_len` bytes, `dist_table` at least `BATCH_SIZE * code_len` bytes
+/// and `dists` at least `n` slots.
 #[inline]
-pub unsafe fn sum_4bit_dist_table_u32_uninit(
+pub fn sum_4bit_dist_table_u32_uninit(
     n: usize,
     code_len: usize,
     codes: &[u8],
     dist_table: &[u8],
     dists: &mut [MaybeUninit<u32>],
 ) {
-    debug_assert!(n.is_multiple_of(BATCH_SIZE));
-    debug_assert!(dists.len() >= n);
-    debug_assert!(codes.len() >= n * code_len);
-    debug_assert!(dist_table.len() >= BATCH_SIZE * code_len);
+    SUM_U32
+        .get()
+        .call(codes, dist_table, code_len, &mut dists[..n]);
+}
 
-    if code_len == 0 {
-        dists[..n].fill(MaybeUninit::new(0));
-        return;
-    }
-
-    for i in (0..n).step_by(BATCH_SIZE) {
-        let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
-        let mut sums = [0u32; BATCH_SIZE];
-        for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
-            let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
-            // Bytes are grouped by sub-vector, so one range slices both arrays.
-            let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
-            let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
-            unsafe {
-                sum_4bit_dist_table_uninit(
-                    BATCH_SIZE,
-                    chunk_end - chunk_start,
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(SUM_U32_SCALAR: SumU32Fn)]
+    fn sum_u32_scalar(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let sum_u16 = SUM_U16.get();
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sums = [0u32; BATCH_SIZE];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
+                sum_u16.call(
                     &batch_codes[bytes.clone()],
                     &dist_table[bytes],
+                    chunk_end - chunk_start,
                     &mut chunk_dists,
                 );
+                // SAFETY: The `SUM_U16` kernel initializes every one of the `BATCH_SIZE` temporary
+                // output slots before this view is created.
+                let chunk_dists = unsafe {
+                    std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u16>(), BATCH_SIZE)
+                };
+                sums.iter_mut()
+                    .zip(chunk_dists.iter())
+                    .for_each(|(sum, chunk_dist)| *sum += *chunk_dist as u32);
             }
-            // The dispatched kernel initialized every chunk output slot.
-            let chunk_dists = unsafe {
-                std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u16>(), BATCH_SIZE)
-            };
-            sums.iter_mut()
-                .zip(chunk_dists.iter())
-                .for_each(|(sum, chunk_dist)| *sum += *chunk_dist as u32);
+            dists[i..i + BATCH_SIZE]
+                .iter_mut()
+                .zip(sums.iter())
+                .for_each(|(dist, sum)| {
+                    dist.write(*sum);
+                });
         }
-        dists[i..i + BATCH_SIZE]
-            .iter_mut()
-            .zip(sums.iter())
-            .for_each(|(dist, sum)| {
-                dist.write(*sum);
-            });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx2")]
+    #[candidate(SUM_U32_AVX2: SumU32Fn)]
+    fn sum_u32_avx2(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sum0 = _mm256_setzero_si256();
+            let mut sum1 = _mm256_setzero_si256();
+            let mut sum2 = _mm256_setzero_si256();
+            let mut sum3 = _mm256_setzero_si256();
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
+                // SAFETY: the chunk slices satisfy the asserted kernel bounds;
+                // the kernel initializes all 32 `u16` slots before the four loads.
+                unsafe {
+                    sum_dist_table_32bytes_batch_avx2(
+                        &batch_codes[bytes.clone()],
+                        &dist_table[bytes],
+                        &mut chunk_dists,
+                    );
+                    let ptr = chunk_dists.as_ptr() as *const __m128i;
+                    sum0 = _mm256_add_epi32(sum0, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr)));
+                    sum1 = _mm256_add_epi32(sum1, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(1))));
+                    sum2 = _mm256_add_epi32(sum2, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(2))));
+                    sum3 = _mm256_add_epi32(sum3, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(3))));
+                }
+            }
+            // SAFETY: `i + BATCH_SIZE <= n`, so the four unaligned stores initialize exactly 32
+            // `u32` output slots.
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m256i;
+                _mm256_storeu_si256(out, sum0);
+                _mm256_storeu_si256(out.add(1), sum1);
+                _mm256_storeu_si256(out.add(2), sum2);
+                _mm256_storeu_si256(out.add(3), sum3);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn sum_dist_table_chunk_pair_avx512(
+    codes_a: &[u8],
+    codes_b: &[u8],
+    dist_table: &[u8],
+) -> (__m512i, __m512i) {
+    let low_mask = _mm512_set1_epi8(0x0f);
+    let mut a0 = _mm512_setzero_si512();
+    let mut a1 = _mm512_setzero_si512();
+    let mut a2 = _mm512_setzero_si512();
+    let mut a3 = _mm512_setzero_si512();
+    let mut b0 = _mm512_setzero_si512();
+    let mut b1 = _mm512_setzero_si512();
+    let mut b2 = _mm512_setzero_si512();
+    let mut b3 = _mm512_setzero_si512();
+
+    let len = codes_a.len();
+    let full64 = len & !63;
+    let mut i = 0;
+    while i < full64 {
+        let lut = _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i);
+        let ca = _mm512_loadu_si512(codes_a.as_ptr().add(i) as *const __m512i);
+        let cb = _mm512_loadu_si512(codes_b.as_ptr().add(i) as *const __m512i);
+
+        let loa = _mm512_and_si512(ca, low_mask);
+        let hia = _mm512_and_si512(_mm512_srli_epi16::<4>(ca), low_mask);
+        let lob = _mm512_and_si512(cb, low_mask);
+        let hib = _mm512_and_si512(_mm512_srli_epi16::<4>(cb), low_mask);
+
+        let r_loa = _mm512_shuffle_epi8(lut, loa);
+        let r_hia = _mm512_shuffle_epi8(lut, hia);
+        let r_lob = _mm512_shuffle_epi8(lut, lob);
+        let r_hib = _mm512_shuffle_epi8(lut, hib);
+
+        a0 = _mm512_add_epi16(a0, r_loa);
+        a1 = _mm512_add_epi16(a1, _mm512_srli_epi16::<8>(r_loa));
+        a2 = _mm512_add_epi16(a2, r_hia);
+        a3 = _mm512_add_epi16(a3, _mm512_srli_epi16::<8>(r_hia));
+
+        b0 = _mm512_add_epi16(b0, r_lob);
+        b1 = _mm512_add_epi16(b1, _mm512_srli_epi16::<8>(r_lob));
+        b2 = _mm512_add_epi16(b2, r_hib);
+        b3 = _mm512_add_epi16(b3, _mm512_srli_epi16::<8>(r_hib));
+
+        i += 64;
+    }
+    if i < len {
+        let load_mask: __mmask64 = (1u64 << (len - i)) - 1;
+        let lut = _mm512_maskz_loadu_epi8(load_mask, dist_table.as_ptr().add(i) as *const i8);
+        let ca = _mm512_maskz_loadu_epi8(load_mask, codes_a.as_ptr().add(i) as *const i8);
+        let cb = _mm512_maskz_loadu_epi8(load_mask, codes_b.as_ptr().add(i) as *const i8);
+
+        let loa = _mm512_and_si512(ca, low_mask);
+        let hia = _mm512_and_si512(_mm512_srli_epi16::<4>(ca), low_mask);
+        let lob = _mm512_and_si512(cb, low_mask);
+        let hib = _mm512_and_si512(_mm512_srli_epi16::<4>(cb), low_mask);
+
+        let r_loa = _mm512_shuffle_epi8(lut, loa);
+        let r_hia = _mm512_shuffle_epi8(lut, hia);
+        let r_lob = _mm512_shuffle_epi8(lut, lob);
+        let r_hib = _mm512_shuffle_epi8(lut, hib);
+
+        a0 = _mm512_add_epi16(a0, r_loa);
+        a1 = _mm512_add_epi16(a1, _mm512_srli_epi16::<8>(r_loa));
+        a2 = _mm512_add_epi16(a2, r_hia);
+        a3 = _mm512_add_epi16(a3, _mm512_srli_epi16::<8>(r_hia));
+
+        b0 = _mm512_add_epi16(b0, r_lob);
+        b1 = _mm512_add_epi16(b1, _mm512_srli_epi16::<8>(r_lob));
+        b2 = _mm512_add_epi16(b2, r_hib);
+        b3 = _mm512_add_epi16(b3, _mm512_srli_epi16::<8>(r_hib));
+    }
+
+    let fold = |x0: __m512i, x1: __m512i, x2: __m512i, x3: __m512i| -> __m512i {
+        let x0 = _mm512_sub_epi16(x0, _mm512_slli_epi16::<8>(x1));
+        let x2 = _mm512_sub_epi16(x2, _mm512_slli_epi16::<8>(x3));
+        let r1 = _mm512_add_epi16(
+            _mm512_mask_blend_epi64(0xF0, x0, x1),
+            _mm512_shuffle_i64x2::<0x4E>(x0, x1),
+        );
+        let r2 = _mm512_add_epi16(
+            _mm512_mask_blend_epi64(0xF0, x2, x3),
+            _mm512_shuffle_i64x2::<0x4E>(x2, x3),
+        );
+        _mm512_add_epi16(
+            _mm512_shuffle_i64x2::<0x88>(r1, r2),
+            _mm512_shuffle_i64x2::<0xDD>(r1, r2),
+        )
+    };
+    (fold(a0, a1, a2, a3), fold(b0, b1, b2, b3))
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f", "avx512bw")]
+    #[candidate(SUM_U32_AVX512: SumU32Fn)]
+    fn sum_u32_avx512(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            let batch_a = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let batch_b = &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len];
+            let mut sum_a_lo = _mm512_setzero_si512();
+            let mut sum_a_hi = _mm512_setzero_si512();
+            let mut sum_b_lo = _mm512_setzero_si512();
+            let mut sum_b_hi = _mm512_setzero_si512();
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                // SAFETY: The chunk slices satisfy the kernel input bounds, and the dispatch
+                // candidate provides its AVX-512 features.
+                let (ret_a, ret_b) = unsafe {
+                    sum_dist_table_chunk_pair_avx512(
+                        &batch_a[bytes.clone()],
+                        &batch_b[bytes.clone()],
+                        &dist_table[bytes],
+                    )
+                };
+                sum_a_lo = _mm512_add_epi32(
+                    sum_a_lo,
+                    _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ret_a)),
+                );
+                sum_a_hi = _mm512_add_epi32(
+                    sum_a_hi,
+                    _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret_a)),
+                );
+                sum_b_lo = _mm512_add_epi32(
+                    sum_b_lo,
+                    _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ret_b)),
+                );
+                sum_b_hi = _mm512_add_epi32(
+                    sum_b_hi,
+                    _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret_b)),
+                );
+            }
+            // SAFETY: The batch loop bounds reserve all output slots written by these unaligned
+            // AVX-512 stores.
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, sum_a_lo);
+                _mm512_storeu_si512(out.add(1), sum_a_hi);
+                _mm512_storeu_si512(out.add(2), sum_b_lo);
+                _mm512_storeu_si512(out.add(3), sum_b_hi);
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sum_lo = _mm512_setzero_si512();
+            let mut sum_hi = _mm512_setzero_si512();
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                // SAFETY: The chunk slices satisfy the kernel input bounds, and the dispatch
+                // candidate provides its AVX-512 features.
+                let ret = unsafe {
+                    sum_dist_table_chunk_avx512(&batch_codes[bytes.clone()], &dist_table[bytes])
+                };
+                let lo = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ret));
+                let hi = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret));
+                sum_lo = _mm512_add_epi32(sum_lo, lo);
+                sum_hi = _mm512_add_epi32(sum_hi, hi);
+            }
+            // SAFETY: The batch loop bounds reserve all output slots written by these unaligned
+            // AVX-512 stores.
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, sum_lo);
+                _mm512_storeu_si512(out.add(1), sum_hi);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(SUM_U32_NEON: SumU32Fn)]
+    fn sum_u32_neon(
+        codes: &[u8],
+        dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            let batch_a = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let batch_b = &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                // SAFETY: The bounds asserted above cover every load and store of both batches.
+                unsafe {
+                    let (chunk_a, chunk_b) = sum_dist_table_chunk_pair_neon(
+                        &batch_a[bytes.clone()],
+                        &batch_b[bytes.clone()],
+                        &dist_table[bytes],
+                    );
+                    if chunk_start == 0 {
+                        write_u16_chunk_as_u32_neon::<false>(chunk_a, &mut dists[i..i + BATCH_SIZE]);
+                        write_u16_chunk_as_u32_neon::<false>(
+                            chunk_b,
+                            &mut dists[i + BATCH_SIZE..i + 2 * BATCH_SIZE],
+                        );
+                    } else {
+                        write_u16_chunk_as_u32_neon::<true>(chunk_a, &mut dists[i..i + BATCH_SIZE]);
+                        write_u16_chunk_as_u32_neon::<true>(
+                            chunk_b,
+                            &mut dists[i + BATCH_SIZE..i + 2 * BATCH_SIZE],
+                        );
+                    }
+                }
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                // SAFETY: The bounds asserted above cover every load and store of the batch.
+                unsafe {
+                    let chunk = sum_dist_table_chunk_neon(
+                        &batch_codes[bytes.clone()],
+                        &dist_table[bytes],
+                    );
+                    if chunk_start == 0 {
+                        write_u16_chunk_as_u32_neon::<false>(chunk, &mut dists[i..i + BATCH_SIZE]);
+                    } else {
+                        write_u16_chunk_as_u32_neon::<true>(chunk, &mut dists[i..i + BATCH_SIZE]);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -355,62 +776,51 @@ pub fn sum_4bit_hacc_dist_table(
     hacc_dist_table: &[u8],
     dists: &mut [u32],
 ) {
-    assert!(n.is_multiple_of(BATCH_SIZE));
-    assert!(dists.len() >= n);
-    assert!(codes.len() >= n * code_len);
-    assert!(hacc_dist_table.len() >= code_len * 64);
-    // A `u32` slice is also a valid `MaybeUninit<u32>` slice. The dispatched
-    // kernels overwrite every output slot.
+    // SAFETY: A `u32` slice is also a valid `MaybeUninit<u32>` slice. The
+    // dispatched kernels overwrite every slot in `dists[..n]`.
     let dists = unsafe {
         std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<MaybeUninit<u32>>(), dists.len())
     };
-    unsafe { sum_4bit_hacc_dist_table_uninit(n, code_len, codes, hacc_dist_table, dists) };
+    sum_4bit_hacc_dist_table_uninit(n, code_len, codes, hacc_dist_table, dists);
 }
 
 /// Sum a high-accuracy 4-bit distance table into uninitialized output storage.
 ///
 /// Every element in `dists[..n]` is initialized before this function returns.
 ///
-/// # Safety
+/// # Panics
 ///
-/// `n` must be a multiple of [`BATCH_SIZE`], `codes` must contain at least
-/// `n * code_len` bytes, `hacc_dist_table` must contain at least
-/// `code_len * 64` bytes, and `dists` must contain at least `n` slots.
+/// Unless `n` is a multiple of [`BATCH_SIZE`], `codes` holds at least
+/// `n * code_len` bytes, `hacc_dist_table` at least `code_len * 64` bytes and
+/// `dists` at least `n` slots.
 #[inline]
-pub unsafe fn sum_4bit_hacc_dist_table_uninit(
+pub fn sum_4bit_hacc_dist_table_uninit(
     n: usize,
     code_len: usize,
     codes: &[u8],
     hacc_dist_table: &[u8],
     dists: &mut [MaybeUninit<u32>],
 ) {
-    debug_assert!(n.is_multiple_of(BATCH_SIZE));
-    debug_assert!(dists.len() >= n);
-    debug_assert!(codes.len() >= n * code_len);
-    debug_assert!(hacc_dist_table.len() >= code_len * 64);
+    SUM_HACC
+        .get()
+        .call(codes, hacc_dist_table, code_len, &mut dists[..n]);
+}
 
-    // `false` for the AVX-512 kernel: this entry point has none, so an AVX-512
-    // host with AVX2 takes AVX2 here. It has no NEON kernel either, and an
-    // aarch64 tier is `Neon` or `None`, so the selector returns `Neon` or
-    // `Scalar` and both land on the scalar `_` arm.
-    let (has_avx512bw, has_avx2) = x86_dist_table_features();
-    match dist_table_backend(*SIMD_SUPPORT, false, has_avx512bw, has_avx2) {
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx2 => {
-            sum_4bit_hacc_dist_table_avx2(n, code_len, codes, hacc_dist_table, dists);
-        }
-        _ => {
-            dists[..n].fill(MaybeUninit::new(0));
-            // Every slot was initialized immediately above.
-            let dists =
-                unsafe { std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<u32>(), n) };
-            sum_4bit_hacc_dist_table_scalar(
-                code_len,
-                &codes[..n * code_len],
-                hacc_dist_table,
-                dists,
-            );
-        }
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(SUM_HACC_SCALAR: SumHaccFn)]
+    fn sum_hacc_scalar(
+        codes: &[u8],
+        hacc_dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, hacc_dist_table, 64);
+        dists.fill(MaybeUninit::new(0));
+        // SAFETY: Every slot was initialized immediately above.
+        let dists = unsafe { std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<u32>(), n) };
+        sum_4bit_hacc_dist_table_scalar(code_len, &codes[..n * code_len], hacc_dist_table, dists);
     }
 }
 
@@ -422,6 +832,11 @@ pub fn sum_4bit_hacc_dist_table_scalar(
     hacc_dist_table: &[u8],
     dists: &mut [u32],
 ) {
+    if code_len == 0 {
+        dists.fill(0);
+        return;
+    }
+
     let num_full_vectors = codes.len() / (BATCH_SIZE * code_len) * BATCH_SIZE;
     dists[..num_full_vectors].fill(0);
 
@@ -462,6 +877,11 @@ pub fn sum_4bit_dist_table_u16_scalar(
     dist_table: &[u16],
     dists: &mut [u32],
 ) {
+    if code_len == 0 {
+        dists.fill(0);
+        return;
+    }
+
     let num_full_vectors = codes.len() / (BATCH_SIZE * code_len) * BATCH_SIZE;
     dists[..num_full_vectors].fill(0);
 
@@ -489,59 +909,192 @@ pub fn sum_4bit_dist_table_u16_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
-fn sum_4bit_hacc_dist_table_avx2(
-    n: usize,
-    code_len: usize,
-    codes: &[u8],
-    hacc_dist_table: &[u8],
-    dists: &mut [MaybeUninit<u32>],
-) {
-    for i in (0..n).step_by(BATCH_SIZE) {
-        let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
-        let batch_dists = &mut dists[i..i + BATCH_SIZE];
-
+lance_core::target_kernel! {
+    #[target_features("avx512f", "avx512bw")]
+    #[candidate(SUM_HACC_AVX512: SumHaccFn)]
+    fn sum_hacc_avx512(
+        codes: &[u8],
+        hacc_dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, hacc_dist_table, 64);
         if code_len == 0 {
-            batch_dists.fill(MaybeUninit::new(0));
-            continue;
+            dists.fill(MaybeUninit::new(0));
+            return;
         }
+        let low_mask = _mm512_set1_epi8(0x0f);
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let mut sum_lo = _mm512_setzero_si512();
+            let mut sum_hi = _mm512_setzero_si512();
+            for code_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let code_end = (code_start + SAFE_U16_CODE_LEN).min(code_len);
+                let mut low_accu0 = _mm512_setzero_si512();
+                let mut low_accu1 = _mm512_setzero_si512();
+                let mut low_accu2 = _mm512_setzero_si512();
+                let mut low_accu3 = _mm512_setzero_si512();
+                let mut high_accu0 = _mm512_setzero_si512();
+                let mut high_accu1 = _mm512_setzero_si512();
+                let mut high_accu2 = _mm512_setzero_si512();
+                let mut high_accu3 = _mm512_setzero_si512();
 
-        for code_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
-            let code_end = (code_start + SAFE_U16_CODE_LEN).min(code_len);
-            let code_range = code_start * BATCH_SIZE..code_end * BATCH_SIZE;
-            let table_range = code_start * 64..code_end * 64;
-            if code_start == 0 {
-                unsafe {
-                    sum_hacc_dist_table_32bytes_batch_avx2(
-                        &batch_codes[code_range],
-                        &hacc_dist_table[table_range],
-                        batch_dists,
-                    );
+                let mut c_idx = code_start;
+                while c_idx + 2 <= code_end {
+                    // SAFETY: The two-column loop and asserted bounds cover the 64-byte code load
+                    // and both 64-byte table loads.
+                    unsafe {
+                        let c = _mm512_loadu_si512(batch_codes.as_ptr().add(c_idx * 32) as *const __m512i);
+                        let lo = _mm512_and_si512(c, low_mask);
+                        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+                        // Table for c_idx has [lo0(32B), hi0(32B)]; c_idx+1 has [lo1(32B), hi1(32B)].
+                        let t0 = _mm512_loadu_si512(hacc_dist_table.as_ptr().add(c_idx * 64) as *const __m512i);
+                        let t1 = _mm512_loadu_si512(hacc_dist_table.as_ptr().add((c_idx + 1) * 64) as *const __m512i);
+                        let lut_low = _mm512_inserti64x4::<1>(t0, _mm512_castsi512_si256(t1));
+                        let lut_high = _mm512_inserti64x4::<0>(t1, _mm512_extracti64x4_epi64::<1>(t0));
+
+                        let r_lo_low = _mm512_shuffle_epi8(lut_low, lo);
+                        let r_hi_low = _mm512_shuffle_epi8(lut_low, hi);
+                        low_accu0 = _mm512_add_epi16(low_accu0, r_lo_low);
+                        low_accu1 = _mm512_add_epi16(low_accu1, _mm512_srli_epi16::<8>(r_lo_low));
+                        low_accu2 = _mm512_add_epi16(low_accu2, r_hi_low);
+                        low_accu3 = _mm512_add_epi16(low_accu3, _mm512_srli_epi16::<8>(r_hi_low));
+
+                        let r_lo_high = _mm512_shuffle_epi8(lut_high, lo);
+                        let r_hi_high = _mm512_shuffle_epi8(lut_high, hi);
+                        high_accu0 = _mm512_add_epi16(high_accu0, r_lo_high);
+                        high_accu1 = _mm512_add_epi16(high_accu1, _mm512_srli_epi16::<8>(r_lo_high));
+                        high_accu2 = _mm512_add_epi16(high_accu2, r_hi_high);
+                        high_accu3 = _mm512_add_epi16(high_accu3, _mm512_srli_epi16::<8>(r_hi_high));
+                    }
+                    c_idx += 2;
                 }
-            } else {
-                let mut chunk_dists = [MaybeUninit::<u32>::uninit(); BATCH_SIZE];
-                unsafe {
-                    sum_hacc_dist_table_32bytes_batch_avx2(
-                        &batch_codes[code_range],
-                        &hacc_dist_table[table_range],
-                        &mut chunk_dists,
-                    );
+                if c_idx < code_end {
+                    // SAFETY: One code column remains, and each masked load reads exactly its
+                    // 32-byte code or table half.
+                    unsafe {
+                        let mask32: __mmask64 = 0x0000_0000_FFFF_FFFF;
+                        let c = _mm512_maskz_loadu_epi8(mask32, batch_codes.as_ptr().add(c_idx * 32) as *const i8);
+                        let lo = _mm512_and_si512(c, low_mask);
+                        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+                        let lut_low = _mm512_maskz_loadu_epi8(mask32, hacc_dist_table.as_ptr().add(c_idx * 64) as *const i8);
+                        let lut_high = _mm512_maskz_loadu_epi8(mask32, hacc_dist_table.as_ptr().add(c_idx * 64 + 32) as *const i8);
+
+                        let r_lo_low = _mm512_shuffle_epi8(lut_low, lo);
+                        let r_hi_low = _mm512_shuffle_epi8(lut_low, hi);
+                        low_accu0 = _mm512_add_epi16(low_accu0, r_lo_low);
+                        low_accu1 = _mm512_add_epi16(low_accu1, _mm512_srli_epi16::<8>(r_lo_low));
+                        low_accu2 = _mm512_add_epi16(low_accu2, r_hi_low);
+                        low_accu3 = _mm512_add_epi16(low_accu3, _mm512_srli_epi16::<8>(r_hi_low));
+
+                        let r_lo_high = _mm512_shuffle_epi8(lut_high, lo);
+                        let r_hi_high = _mm512_shuffle_epi8(lut_high, hi);
+                        high_accu0 = _mm512_add_epi16(high_accu0, r_lo_high);
+                        high_accu1 = _mm512_add_epi16(high_accu1, _mm512_srli_epi16::<8>(r_lo_high));
+                        high_accu2 = _mm512_add_epi16(high_accu2, r_hi_high);
+                        high_accu3 = _mm512_add_epi16(high_accu3, _mm512_srli_epi16::<8>(r_hi_high));
+                    }
                 }
-                // The kernel above initializes every temporary output slot.
-                let chunk_dists = unsafe {
-                    std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u32>(), BATCH_SIZE)
-                };
-                // The first code chunk initialized every output slot.
-                let batch_dists = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        batch_dists.as_mut_ptr().cast::<u32>(),
-                        BATCH_SIZE,
+
+                let fold = |a0: __m512i, a1: __m512i, a2: __m512i, a3: __m512i| -> __m512i {
+                    let a0 = _mm512_sub_epi16(a0, _mm512_slli_epi16::<8>(a1));
+                    let a2 = _mm512_sub_epi16(a2, _mm512_slli_epi16::<8>(a3));
+                    let r1 = _mm512_add_epi16(
+                        _mm512_mask_blend_epi64(0xF0, a0, a1),
+                        _mm512_shuffle_i64x2::<0x4E>(a0, a1),
+                    );
+                    let r2 = _mm512_add_epi16(
+                        _mm512_mask_blend_epi64(0xF0, a2, a3),
+                        _mm512_shuffle_i64x2::<0x4E>(a2, a3),
+                    );
+                    _mm512_add_epi16(
+                        _mm512_shuffle_i64x2::<0x88>(r1, r2),
+                        _mm512_shuffle_i64x2::<0xDD>(r1, r2),
                     )
                 };
-                batch_dists
-                    .iter_mut()
-                    .zip(chunk_dists.iter())
-                    .for_each(|(dist, chunk_dist)| *dist += *chunk_dist);
+                let low_u16 = fold(low_accu0, low_accu1, low_accu2, low_accu3);
+                let high_u16 = fold(high_accu0, high_accu1, high_accu2, high_accu3);
+
+                let low_lo = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(low_u16));
+                let low_hi = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(low_u16));
+                let high_lo = _mm512_slli_epi32::<8>(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(high_u16)));
+                let high_hi = _mm512_slli_epi32::<8>(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(high_u16)));
+                sum_lo = _mm512_add_epi32(sum_lo, _mm512_add_epi32(low_lo, high_lo));
+                sum_hi = _mm512_add_epi32(sum_hi, _mm512_add_epi32(low_hi, high_hi));
+            }
+            // SAFETY: `i + BATCH_SIZE <= n`, so the two unaligned stores
+            // initialize exactly 32 `u32` output slots; AVX-512 is enabled.
+            unsafe {
+                let out = dists.as_mut_ptr().add(i) as *mut __m512i;
+                _mm512_storeu_si512(out, sum_lo);
+                _mm512_storeu_si512(out.add(1), sum_hi);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx2")]
+    #[candidate(SUM_HACC_AVX2: SumHaccFn)]
+    fn sum_hacc_avx2(
+        codes: &[u8],
+        hacc_dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, hacc_dist_table, 64);
+        for i in (0..n).step_by(BATCH_SIZE) {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let batch_dists = &mut dists[i..i + BATCH_SIZE];
+
+            if code_len == 0 {
+                batch_dists.fill(MaybeUninit::new(0));
+                continue;
+            }
+
+            for code_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let code_end = (code_start + SAFE_U16_CODE_LEN).min(code_len);
+                let code_range = code_start * BATCH_SIZE..code_end * BATCH_SIZE;
+                let table_range = code_start * 64..code_end * 64;
+                if code_start == 0 {
+                    // SAFETY: The bounds asserted above cover every load of the chunk.
+                    unsafe {
+                        sum_hacc_dist_table_32bytes_batch_avx2(
+                            &batch_codes[code_range],
+                            &hacc_dist_table[table_range],
+                            batch_dists,
+                        );
+                    }
+                } else {
+                    let mut chunk_dists = [MaybeUninit::<u32>::uninit(); BATCH_SIZE];
+                    // SAFETY: The chunk slices satisfy the asserted kernel bounds, and the kernel
+                    // initializes all 32 temporary output slots.
+                    unsafe {
+                        sum_hacc_dist_table_32bytes_batch_avx2(
+                            &batch_codes[code_range],
+                            &hacc_dist_table[table_range],
+                            &mut chunk_dists,
+                        );
+                    }
+                    // SAFETY: The kernel above initializes every temporary output slot.
+                    let chunk_dists = unsafe {
+                        std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u32>(), BATCH_SIZE)
+                    };
+                    // SAFETY: The first code chunk initialized every output slot.
+                    let batch_dists = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            batch_dists.as_mut_ptr().cast::<u32>(),
+                            BATCH_SIZE,
+                        )
+                    };
+                    batch_dists
+                        .iter_mut()
+                        .zip(chunk_dists.iter())
+                        .for_each(|(dist, chunk_dist)| *dist += *chunk_dist);
+                }
             }
         }
     }
@@ -632,6 +1185,83 @@ unsafe fn sum_hacc_dist_table_32bytes_batch_avx2(
     _mm256_storeu_si256(dists.as_mut_ptr().add(24) as *mut __m256i, res3);
 }
 
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(SUM_HACC_NEON: SumHaccFn)]
+    fn sum_hacc_neon(
+        codes: &[u8],
+        hacc_dist_table: &[u8],
+        code_len: usize,
+        dists: &mut [MaybeUninit<u32>],
+    ) {
+        let n = dists.len();
+        assert_row_major_bounds(n, code_len, codes, hacc_dist_table, 64);
+        if code_len == 0 {
+            dists.fill(MaybeUninit::new(0));
+            return;
+        }
+        let mut i = 0;
+        while i + 2 * BATCH_SIZE <= n {
+            let batch_a = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            let batch_b = &codes[(i + BATCH_SIZE) * code_len..(i + 2 * BATCH_SIZE) * code_len];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let code_range = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let table_range = chunk_start * 64..chunk_end * 64;
+                // SAFETY: The bounds asserted above cover every load and store of both batches.
+                unsafe {
+                    let ((low_a, high_a), (low_b, high_b)) = sum_hacc_chunk_pair_neon(
+                        &batch_a[code_range.clone()],
+                        &batch_b[code_range],
+                        &hacc_dist_table[table_range],
+                    );
+                    if chunk_start == 0 {
+                        write_hacc_chunk_neon::<false>(low_a, high_a, &mut dists[i..i + BATCH_SIZE]);
+                        write_hacc_chunk_neon::<false>(
+                            low_b,
+                            high_b,
+                            &mut dists[i + BATCH_SIZE..i + 2 * BATCH_SIZE],
+                        );
+                    } else {
+                        write_hacc_chunk_neon::<true>(low_a, high_a, &mut dists[i..i + BATCH_SIZE]);
+                        write_hacc_chunk_neon::<true>(
+                            low_b,
+                            high_b,
+                            &mut dists[i + BATCH_SIZE..i + 2 * BATCH_SIZE],
+                        );
+                    }
+                }
+            }
+            i += 2 * BATCH_SIZE;
+        }
+        if i < n {
+            let batch_codes = &codes[i * code_len..(i + BATCH_SIZE) * code_len];
+            for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
+                let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
+                let code_range = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                let table_range = chunk_start * 64..chunk_end * 64;
+                // SAFETY: The bounds asserted above cover every load and store of the batch.
+                unsafe {
+                    let (low, high) = sum_hacc_chunk_neon(
+                        &batch_codes[code_range],
+                        &hacc_dist_table[table_range],
+                    );
+                    if chunk_start == 0 {
+                        write_hacc_chunk_neon::<false>(low, high, &mut dists[i..i + BATCH_SIZE]);
+                    } else {
+                        write_hacc_chunk_neon::<true>(low, high, &mut dists[i..i + BATCH_SIZE]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// # Safety
+///
+/// The host must support `avx2`. `codes.len()` must be a multiple of 32,
+/// `dist_table.len() >= codes.len()` and `dists.len() >= 32`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -710,79 +1340,574 @@ unsafe fn sum_dist_table_32bytes_batch_avx2(
     _mm256_storeu_si256(dists.as_mut_ptr().add(16) as *mut __m256i, dis1);
 }
 
+/// As [`sum_dist_table_32bytes_batch_avx2`], one 64-byte step per iteration,
+/// masking the loads of a final step shorter than 64 bytes.
+///
+/// # Safety
+///
+/// The host must support `avx512f` and `avx512bw`. `codes.len()` must be a
+/// multiple of 32 and `dist_table.len() >= codes.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn sum_dist_table_chunk_avx512(codes: &[u8], dist_table: &[u8]) -> __m512i {
+    let low_mask = _mm512_set1_epi8(0x0f);
+    let mut accu0 = _mm512_setzero_si512();
+    let mut accu1 = _mm512_setzero_si512();
+    let mut accu2 = _mm512_setzero_si512();
+    let mut accu3 = _mm512_setzero_si512();
+
+    let len = codes.len();
+    let full128 = len & !127;
+    let mut i = 0;
+    while i < full128 {
+        let c0 = _mm512_loadu_si512(codes.as_ptr().add(i) as *const __m512i);
+        let lut0 = _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i);
+        let c1 = _mm512_loadu_si512(codes.as_ptr().add(i + 64) as *const __m512i);
+        let lut1 = _mm512_loadu_si512(dist_table.as_ptr().add(i + 64) as *const __m512i);
+
+        let lo0 = _mm512_and_si512(c0, low_mask);
+        let hi0 = _mm512_and_si512(_mm512_srli_epi16::<4>(c0), low_mask);
+        let lo1 = _mm512_and_si512(c1, low_mask);
+        let hi1 = _mm512_and_si512(_mm512_srli_epi16::<4>(c1), low_mask);
+
+        let res_lo0 = _mm512_shuffle_epi8(lut0, lo0);
+        let res_hi0 = _mm512_shuffle_epi8(lut0, hi0);
+        let res_lo1 = _mm512_shuffle_epi8(lut1, lo1);
+        let res_hi1 = _mm512_shuffle_epi8(lut1, hi1);
+
+        accu0 = _mm512_add_epi16(accu0, res_lo0);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo0));
+        accu2 = _mm512_add_epi16(accu2, res_hi0);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi0));
+
+        accu0 = _mm512_add_epi16(accu0, res_lo1);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo1));
+        accu2 = _mm512_add_epi16(accu2, res_hi1);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi1));
+
+        i += 128;
+    }
+    if i + 64 <= len {
+        let c = _mm512_loadu_si512(codes.as_ptr().add(i) as *const __m512i);
+        let lut_vec = _mm512_loadu_si512(dist_table.as_ptr().add(i) as *const __m512i);
+        let lo = _mm512_and_si512(c, low_mask);
+        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+        let res_lo = _mm512_shuffle_epi8(lut_vec, lo);
+        let res_hi = _mm512_shuffle_epi8(lut_vec, hi);
+        accu0 = _mm512_add_epi16(accu0, res_lo);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo));
+        accu2 = _mm512_add_epi16(accu2, res_hi);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi));
+        i += 64;
+    }
+    if i < len {
+        // Only an odd `code_len` reaches here, leaving 32 bytes.
+        let load_mask: __mmask64 = (1u64 << (len - i)) - 1;
+        let c = _mm512_maskz_loadu_epi8(load_mask, codes.as_ptr().add(i) as *const i8);
+        let lut_vec = _mm512_maskz_loadu_epi8(load_mask, dist_table.as_ptr().add(i) as *const i8);
+        let lo = _mm512_and_si512(c, low_mask);
+        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), low_mask);
+        let res_lo = _mm512_shuffle_epi8(lut_vec, lo);
+        let res_hi = _mm512_shuffle_epi8(lut_vec, hi);
+        accu0 = _mm512_add_epi16(accu0, res_lo);
+        accu1 = _mm512_add_epi16(accu1, _mm512_srli_epi16::<8>(res_lo));
+        accu2 = _mm512_add_epi16(accu2, res_hi);
+        accu3 = _mm512_add_epi16(accu3, _mm512_srli_epi16::<8>(res_hi));
+    }
+
+    // merge the low 4 bits
+    accu0 = _mm512_sub_epi16(accu0, _mm512_slli_epi16::<8>(accu1));
+    // merge the high 4 bits
+    accu2 = _mm512_sub_epi16(accu2, _mm512_slli_epi16::<8>(accu3));
+
+    // Fold the four 128-bit lanes, each summing a 16-byte column of the batch,
+    // into the 32 outputs: low nibbles in the low half, high in the high half.
+    let ret1 = _mm512_add_epi16(
+        _mm512_mask_blend_epi64(0xF0, accu0, accu1),
+        _mm512_shuffle_i64x2::<0x4E>(accu0, accu1),
+    );
+    let ret2 = _mm512_add_epi16(
+        _mm512_mask_blend_epi64(0xF0, accu2, accu3),
+        _mm512_shuffle_i64x2::<0x4E>(accu2, accu3),
+    );
+    _mm512_add_epi16(
+        _mm512_shuffle_i64x2::<0x88>(ret1, ret2),
+        _mm512_shuffle_i64x2::<0xDD>(ret1, ret2),
+    )
+}
+
+/// # Safety
+///
+/// The host must support `avx512f` and `avx512bw`. `codes.len()` must be a
+/// multiple of 32, `dist_table.len() >= codes.len()` and `dists.len() >= 32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+unsafe fn sum_dist_table_32bytes_batch_avx512(
+    codes: &[u8],
+    dist_table: &[u8],
+    dists: &mut [MaybeUninit<u16>],
+) {
+    let ret = sum_dist_table_chunk_avx512(codes, dist_table);
+    _mm512_storeu_si512(dists.as_mut_ptr() as *mut __m512i, ret);
+}
+
+/// Sums one 32-vector batch of 4-bit codes into four `uint16x8_t` vectors in
+/// natural vector order (`[0..8, 8..16, 16..24, 24..32]`).
+///
+/// Within each 32-byte block, bytes `0..16` and `16..32` share `PERM0`, so
+/// widening paired lookup results (`vaddl_u8` / `vaddl_high_u8`) accumulates
+/// directly into four `u16` vectors without odd-byte bleed, and `vuzp1q_u16` /
+/// `vuzp2q_u16` undoes `PERM0` once after the loop.
+///
+/// # Safety
+///
+/// `codes.len()` must be a multiple of `BATCH_SIZE` (`32`) and
+/// `dist_table.len() >= codes.len()`.
 #[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sum_dist_table_chunk_neon(codes: &[u8], dist_table: &[u8]) -> [uint16x8_t; 4] {
+    let low_mask = vdupq_n_u8(0x0f);
+    let mut low_first = vdupq_n_u16(0);
+    let mut low_second = vdupq_n_u16(0);
+    let mut high_first = vdupq_n_u16(0);
+    let mut high_second = vdupq_n_u16(0);
+
+    let codes_ptr = codes.as_ptr();
+    let table_ptr = dist_table.as_ptr();
+    for i in (0..codes.len()).step_by(BATCH_SIZE) {
+        let left_codes = vld1q_u8(codes_ptr.add(i));
+        let right_codes = vld1q_u8(codes_ptr.add(i + 16));
+        let left_table = vld1q_u8(table_ptr.add(i));
+        let right_table = vld1q_u8(table_ptr.add(i + 16));
+
+        let left_low = vqtbl1q_u8(left_table, vandq_u8(left_codes, low_mask));
+        let right_low = vqtbl1q_u8(right_table, vandq_u8(right_codes, low_mask));
+        low_first = vaddq_u16(
+            low_first,
+            vaddl_u8(vget_low_u8(left_low), vget_low_u8(right_low)),
+        );
+        low_second = vaddq_u16(low_second, vaddl_high_u8(left_low, right_low));
+
+        let left_high = vqtbl1q_u8(left_table, vshrq_n_u8::<4>(left_codes));
+        let right_high = vqtbl1q_u8(right_table, vshrq_n_u8::<4>(right_codes));
+        high_first = vaddq_u16(
+            high_first,
+            vaddl_u8(vget_low_u8(left_high), vget_low_u8(right_high)),
+        );
+        high_second = vaddq_u16(high_second, vaddl_high_u8(left_high, right_high));
+    }
+
+    [
+        vuzp1q_u16(low_first, low_second),
+        vuzp2q_u16(low_first, low_second),
+        vuzp1q_u16(high_first, high_second),
+        vuzp2q_u16(high_first, high_second),
+    ]
+}
+
+/// As [`sum_dist_table_chunk_neon`], processing two 32-vector batches together
+/// so each 32-byte LUT block is loaded once per 64 vectors.
+///
+/// # Safety
+///
+/// `codes_a.len() == codes_b.len()`, must be a multiple of `BATCH_SIZE` (`32`),
+/// and `dist_table.len() >= codes_a.len()`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sum_dist_table_chunk_pair_neon(
+    codes_a: &[u8],
+    codes_b: &[u8],
+    dist_table: &[u8],
+) -> ([uint16x8_t; 4], [uint16x8_t; 4]) {
+    let low_mask = vdupq_n_u8(0x0f);
+    let mut a_low_first = vdupq_n_u16(0);
+    let mut a_low_second = vdupq_n_u16(0);
+    let mut a_high_first = vdupq_n_u16(0);
+    let mut a_high_second = vdupq_n_u16(0);
+    let mut b_low_first = vdupq_n_u16(0);
+    let mut b_low_second = vdupq_n_u16(0);
+    let mut b_high_first = vdupq_n_u16(0);
+    let mut b_high_second = vdupq_n_u16(0);
+
+    let a_ptr = codes_a.as_ptr();
+    let b_ptr = codes_b.as_ptr();
+    let table_ptr = dist_table.as_ptr();
+    for i in (0..codes_a.len()).step_by(BATCH_SIZE) {
+        let left_table = vld1q_u8(table_ptr.add(i));
+        let right_table = vld1q_u8(table_ptr.add(i + 16));
+
+        let a_left = vld1q_u8(a_ptr.add(i));
+        let a_right = vld1q_u8(a_ptr.add(i + 16));
+        let a_ll = vqtbl1q_u8(left_table, vandq_u8(a_left, low_mask));
+        let a_rl = vqtbl1q_u8(right_table, vandq_u8(a_right, low_mask));
+        a_low_first = vaddq_u16(a_low_first, vaddl_u8(vget_low_u8(a_ll), vget_low_u8(a_rl)));
+        a_low_second = vaddq_u16(a_low_second, vaddl_high_u8(a_ll, a_rl));
+        let a_lh = vqtbl1q_u8(left_table, vshrq_n_u8::<4>(a_left));
+        let a_rh = vqtbl1q_u8(right_table, vshrq_n_u8::<4>(a_right));
+        a_high_first = vaddq_u16(a_high_first, vaddl_u8(vget_low_u8(a_lh), vget_low_u8(a_rh)));
+        a_high_second = vaddq_u16(a_high_second, vaddl_high_u8(a_lh, a_rh));
+
+        let b_left = vld1q_u8(b_ptr.add(i));
+        let b_right = vld1q_u8(b_ptr.add(i + 16));
+        let b_ll = vqtbl1q_u8(left_table, vandq_u8(b_left, low_mask));
+        let b_rl = vqtbl1q_u8(right_table, vandq_u8(b_right, low_mask));
+        b_low_first = vaddq_u16(b_low_first, vaddl_u8(vget_low_u8(b_ll), vget_low_u8(b_rl)));
+        b_low_second = vaddq_u16(b_low_second, vaddl_high_u8(b_ll, b_rl));
+        let b_lh = vqtbl1q_u8(left_table, vshrq_n_u8::<4>(b_left));
+        let b_rh = vqtbl1q_u8(right_table, vshrq_n_u8::<4>(b_right));
+        b_high_first = vaddq_u16(b_high_first, vaddl_u8(vget_low_u8(b_lh), vget_low_u8(b_rh)));
+        b_high_second = vaddq_u16(b_high_second, vaddl_high_u8(b_lh, b_rh));
+    }
+
+    (
+        [
+            vuzp1q_u16(a_low_first, a_low_second),
+            vuzp2q_u16(a_low_first, a_low_second),
+            vuzp1q_u16(a_high_first, a_high_second),
+            vuzp2q_u16(a_high_first, a_high_second),
+        ],
+        [
+            vuzp1q_u16(b_low_first, b_low_second),
+            vuzp2q_u16(b_low_first, b_low_second),
+            vuzp1q_u16(b_high_first, b_high_second),
+            vuzp2q_u16(b_high_first, b_high_second),
+        ],
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
 #[inline]
 unsafe fn sum_dist_table_32bytes_batch_neon(
     codes: &[u8],
     dist_table: &[u8],
     dists: &mut [MaybeUninit<u16>],
 ) {
-    let low_mask = vdupq_n_u8(0x0f);
+    let sums = sum_dist_table_chunk_neon(codes, dist_table);
+    let out = dists.as_mut_ptr().cast::<u16>();
+    for (group, sum) in sums.into_iter().enumerate() {
+        vst1q_u16(out.add(group * 8), sum);
+    }
+}
 
-    // 8 accumulators: 4 per 128-bit "lane" (lo = bytes 0..16, hi = bytes 16..32 of each block)
-    let mut accu0_lo = vdupq_n_u16(0);
-    let mut accu1_lo = vdupq_n_u16(0);
-    let mut accu2_lo = vdupq_n_u16(0);
-    let mut accu3_lo = vdupq_n_u16(0);
-    let mut accu0_hi = vdupq_n_u16(0);
-    let mut accu1_hi = vdupq_n_u16(0);
-    let mut accu2_hi = vdupq_n_u16(0);
-    let mut accu3_hi = vdupq_n_u16(0);
+/// Widens one batch's `u16` chunk sums into `u32`, either initializing `dists`
+/// (`ACCUMULATE == false`) or adding into already-initialized `dists`
+/// (`ACCUMULATE == true`).
+///
+/// # Safety
+///
+/// `dists.len() >= BATCH_SIZE`. When `ACCUMULATE` is `true`, the first
+/// `BATCH_SIZE` elements of `dists` must already be initialized.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn write_u16_chunk_as_u32_neon<const ACCUMULATE: bool>(
+    chunk: [uint16x8_t; 4],
+    dists: &mut [MaybeUninit<u32>],
+) {
+    let out = dists.as_mut_ptr().cast::<u32>();
+    for (group, sums) in chunk.into_iter().enumerate() {
+        let base = group * 8;
+        let lo = vmovl_u16(vget_low_u16(sums));
+        let hi = vmovl_high_u16(sums);
+        if ACCUMULATE {
+            let prev_lo = vld1q_u32(out.add(base));
+            let prev_hi = vld1q_u32(out.add(base + 4));
+            vst1q_u32(out.add(base), vaddq_u32(prev_lo, lo));
+            vst1q_u32(out.add(base + 4), vaddq_u32(prev_hi, hi));
+        } else {
+            vst1q_u32(out.add(base), lo);
+            vst1q_u32(out.add(base + 4), hi);
+        }
+    }
+}
+
+/// Sums one `<= SAFE_U16_CODE_LEN` chunk of a single 32-vector batch against a
+/// high-accuracy 4-bit distance table (`64` bytes per code byte), returning
+/// `(low_byte_sums, high_byte_sums)` in natural vector order.
+///
+/// # Safety
+///
+/// `codes.len()` must be a multiple of `BATCH_SIZE` (`32`), at most
+/// `SAFE_U16_CODE_LEN * BATCH_SIZE`, and `hacc_dist_table.len() >= codes.len() * 2`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sum_hacc_chunk_neon(
+    codes: &[u8],
+    hacc_dist_table: &[u8],
+) -> ([uint16x8_t; 4], [uint16x8_t; 4]) {
+    let low_mask = vdupq_n_u8(0x0f);
+    let mut low0_first = vdupq_n_u16(0);
+    let mut low0_second = vdupq_n_u16(0);
+    let mut low1_first = vdupq_n_u16(0);
+    let mut low1_second = vdupq_n_u16(0);
+    let mut high0_first = vdupq_n_u16(0);
+    let mut high0_second = vdupq_n_u16(0);
+    let mut high1_first = vdupq_n_u16(0);
+    let mut high1_second = vdupq_n_u16(0);
 
     let codes_ptr = codes.as_ptr();
-    let dt_ptr = dist_table.as_ptr();
+    let table_ptr = hacc_dist_table.as_ptr();
+    for code_offset in (0..codes.len()).step_by(BATCH_SIZE) {
+        let table_offset = code_offset * 2;
+        let left_codes = vld1q_u8(codes_ptr.add(code_offset));
+        let right_codes = vld1q_u8(codes_ptr.add(code_offset + 16));
 
-    for i in (0..codes.len()).step_by(32) {
-        // Process lo lane: bytes [i..i+16]
-        let c_lo = vld1q_u8(codes_ptr.add(i));
-        let lut_lo = vld1q_u8(dt_ptr.add(i));
+        let left_lo = vandq_u8(left_codes, low_mask);
+        let right_lo = vandq_u8(right_codes, low_mask);
+        let left_hi = vshrq_n_u8::<4>(left_codes);
+        let right_hi = vshrq_n_u8::<4>(right_codes);
 
-        let lo_lo = vandq_u8(c_lo, low_mask);
-        let hi_lo = vshrq_n_u8::<4>(c_lo);
+        let current_low = vld1q_u8(table_ptr.add(table_offset));
+        let next_low = vld1q_u8(table_ptr.add(table_offset + 16));
 
-        let res_lo_lo = vqtbl1q_u8(lut_lo, lo_lo);
-        let res_hi_lo = vqtbl1q_u8(lut_lo, hi_lo);
+        let ll_lo = vqtbl1q_u8(current_low, left_lo);
+        let rl_lo = vqtbl1q_u8(next_low, right_lo);
+        low0_first = vaddq_u16(low0_first, vaddl_u8(vget_low_u8(ll_lo), vget_low_u8(rl_lo)));
+        low0_second = vaddq_u16(low0_second, vaddl_high_u8(ll_lo, rl_lo));
 
-        accu0_lo = vaddq_u16(accu0_lo, vreinterpretq_u16_u8(res_lo_lo));
-        accu1_lo = vaddq_u16(accu1_lo, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_lo_lo)));
-        accu2_lo = vaddq_u16(accu2_lo, vreinterpretq_u16_u8(res_hi_lo));
-        accu3_lo = vaddq_u16(accu3_lo, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_hi_lo)));
+        let ll_hi = vqtbl1q_u8(current_low, left_hi);
+        let rl_hi = vqtbl1q_u8(next_low, right_hi);
+        low1_first = vaddq_u16(low1_first, vaddl_u8(vget_low_u8(ll_hi), vget_low_u8(rl_hi)));
+        low1_second = vaddq_u16(low1_second, vaddl_high_u8(ll_hi, rl_hi));
 
-        // Process hi lane: bytes [i+16..i+32]
-        let c_hi = vld1q_u8(codes_ptr.add(i + 16));
-        let lut_hi = vld1q_u8(dt_ptr.add(i + 16));
+        let current_high = vld1q_u8(table_ptr.add(table_offset + 32));
+        let next_high = vld1q_u8(table_ptr.add(table_offset + 48));
 
-        let lo_hi = vandq_u8(c_hi, low_mask);
-        let hi_hi = vshrq_n_u8::<4>(c_hi);
+        let lh_lo = vqtbl1q_u8(current_high, left_lo);
+        let rh_lo = vqtbl1q_u8(next_high, right_lo);
+        high0_first = vaddq_u16(
+            high0_first,
+            vaddl_u8(vget_low_u8(lh_lo), vget_low_u8(rh_lo)),
+        );
+        high0_second = vaddq_u16(high0_second, vaddl_high_u8(lh_lo, rh_lo));
 
-        let res_lo_hi = vqtbl1q_u8(lut_hi, lo_hi);
-        let res_hi_hi = vqtbl1q_u8(lut_hi, hi_hi);
-
-        accu0_hi = vaddq_u16(accu0_hi, vreinterpretq_u16_u8(res_lo_hi));
-        accu1_hi = vaddq_u16(accu1_hi, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_lo_hi)));
-        accu2_hi = vaddq_u16(accu2_hi, vreinterpretq_u16_u8(res_hi_hi));
-        accu3_hi = vaddq_u16(accu3_hi, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_hi_hi)));
+        let lh_hi = vqtbl1q_u8(current_high, left_hi);
+        let rh_hi = vqtbl1q_u8(next_high, right_hi);
+        high1_first = vaddq_u16(
+            high1_first,
+            vaddl_u8(vget_low_u8(lh_hi), vget_low_u8(rh_hi)),
+        );
+        high1_second = vaddq_u16(high1_second, vaddl_high_u8(lh_hi, rh_hi));
     }
 
-    // Merge: clean even bytes by subtracting the odd-byte bleed
-    accu0_lo = vsubq_u16(accu0_lo, vshlq_n_u16::<8>(accu1_lo));
-    accu0_hi = vsubq_u16(accu0_hi, vshlq_n_u16::<8>(accu1_hi));
+    (
+        [
+            vuzp1q_u16(low0_first, low0_second),
+            vuzp2q_u16(low0_first, low0_second),
+            vuzp1q_u16(low1_first, low1_second),
+            vuzp2q_u16(low1_first, low1_second),
+        ],
+        [
+            vuzp1q_u16(high0_first, high0_second),
+            vuzp2q_u16(high0_first, high0_second),
+            vuzp1q_u16(high1_first, high1_second),
+            vuzp2q_u16(high1_first, high1_second),
+        ],
+    )
+}
 
-    // Cross-lane merge: add lo and hi lane accumulators
-    // This is the NEON equivalent of AVX2's permute2f128 + blend + add
-    let dis0_even = vaddq_u16(accu0_lo, accu0_hi);
-    let dis0_odd = vaddq_u16(accu1_lo, accu1_hi);
-    vst1q_u16(dists.as_mut_ptr().cast::<u16>(), dis0_even);
-    vst1q_u16(dists.as_mut_ptr().add(8).cast::<u16>(), dis0_odd);
+/// As [`sum_hacc_chunk_neon`], processing two 32-vector batches together so
+/// each 64-byte high-accuracy LUT block is loaded once per 64 vectors.
+///
+/// # Safety
+///
+/// `codes_a.len() == codes_b.len()`, must be a multiple of `BATCH_SIZE` (`32`),
+/// at most `SAFE_U16_CODE_LEN * BATCH_SIZE`, and
+/// `hacc_dist_table.len() >= codes_a.len() * 2`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(clippy::type_complexity)]
+unsafe fn sum_hacc_chunk_pair_neon(
+    codes_a: &[u8],
+    codes_b: &[u8],
+    hacc_dist_table: &[u8],
+) -> (
+    ([uint16x8_t; 4], [uint16x8_t; 4]),
+    ([uint16x8_t; 4], [uint16x8_t; 4]),
+) {
+    let low_mask = vdupq_n_u8(0x0f);
+    let mut a_low0_first = vdupq_n_u16(0);
+    let mut a_low0_second = vdupq_n_u16(0);
+    let mut a_low1_first = vdupq_n_u16(0);
+    let mut a_low1_second = vdupq_n_u16(0);
+    let mut a_high0_first = vdupq_n_u16(0);
+    let mut a_high0_second = vdupq_n_u16(0);
+    let mut a_high1_first = vdupq_n_u16(0);
+    let mut a_high1_second = vdupq_n_u16(0);
 
-    // Same for hi-nibble accumulators (vectors 16..31)
-    accu2_lo = vsubq_u16(accu2_lo, vshlq_n_u16::<8>(accu3_lo));
-    accu2_hi = vsubq_u16(accu2_hi, vshlq_n_u16::<8>(accu3_hi));
+    let mut b_low0_first = vdupq_n_u16(0);
+    let mut b_low0_second = vdupq_n_u16(0);
+    let mut b_low1_first = vdupq_n_u16(0);
+    let mut b_low1_second = vdupq_n_u16(0);
+    let mut b_high0_first = vdupq_n_u16(0);
+    let mut b_high0_second = vdupq_n_u16(0);
+    let mut b_high1_first = vdupq_n_u16(0);
+    let mut b_high1_second = vdupq_n_u16(0);
 
-    let dis1_even = vaddq_u16(accu2_lo, accu2_hi);
-    let dis1_odd = vaddq_u16(accu3_lo, accu3_hi);
-    vst1q_u16(dists.as_mut_ptr().add(16).cast::<u16>(), dis1_even);
-    vst1q_u16(dists.as_mut_ptr().add(24).cast::<u16>(), dis1_odd);
+    let a_ptr = codes_a.as_ptr();
+    let b_ptr = codes_b.as_ptr();
+    let table_ptr = hacc_dist_table.as_ptr();
+    for code_offset in (0..codes_a.len()).step_by(BATCH_SIZE) {
+        let table_offset = code_offset * 2;
+        let current_low = vld1q_u8(table_ptr.add(table_offset));
+        let next_low = vld1q_u8(table_ptr.add(table_offset + 16));
+        let current_high = vld1q_u8(table_ptr.add(table_offset + 32));
+        let next_high = vld1q_u8(table_ptr.add(table_offset + 48));
+
+        // Batch A
+        let a_left = vld1q_u8(a_ptr.add(code_offset));
+        let a_right = vld1q_u8(a_ptr.add(code_offset + 16));
+        let a_left_lo = vandq_u8(a_left, low_mask);
+        let a_right_lo = vandq_u8(a_right, low_mask);
+        let a_left_hi = vshrq_n_u8::<4>(a_left);
+        let a_right_hi = vshrq_n_u8::<4>(a_right);
+
+        let a_ll_lo = vqtbl1q_u8(current_low, a_left_lo);
+        let a_rl_lo = vqtbl1q_u8(next_low, a_right_lo);
+        a_low0_first = vaddq_u16(
+            a_low0_first,
+            vaddl_u8(vget_low_u8(a_ll_lo), vget_low_u8(a_rl_lo)),
+        );
+        a_low0_second = vaddq_u16(a_low0_second, vaddl_high_u8(a_ll_lo, a_rl_lo));
+
+        let a_ll_hi = vqtbl1q_u8(current_low, a_left_hi);
+        let a_rl_hi = vqtbl1q_u8(next_low, a_right_hi);
+        a_low1_first = vaddq_u16(
+            a_low1_first,
+            vaddl_u8(vget_low_u8(a_ll_hi), vget_low_u8(a_rl_hi)),
+        );
+        a_low1_second = vaddq_u16(a_low1_second, vaddl_high_u8(a_ll_hi, a_rl_hi));
+
+        let a_lh_lo = vqtbl1q_u8(current_high, a_left_lo);
+        let a_rh_lo = vqtbl1q_u8(next_high, a_right_lo);
+        a_high0_first = vaddq_u16(
+            a_high0_first,
+            vaddl_u8(vget_low_u8(a_lh_lo), vget_low_u8(a_rh_lo)),
+        );
+        a_high0_second = vaddq_u16(a_high0_second, vaddl_high_u8(a_lh_lo, a_rh_lo));
+
+        let a_lh_hi = vqtbl1q_u8(current_high, a_left_hi);
+        let a_rh_hi = vqtbl1q_u8(next_high, a_right_hi);
+        a_high1_first = vaddq_u16(
+            a_high1_first,
+            vaddl_u8(vget_low_u8(a_lh_hi), vget_low_u8(a_rh_hi)),
+        );
+        a_high1_second = vaddq_u16(a_high1_second, vaddl_high_u8(a_lh_hi, a_rh_hi));
+
+        // Batch B
+        let b_left = vld1q_u8(b_ptr.add(code_offset));
+        let b_right = vld1q_u8(b_ptr.add(code_offset + 16));
+        let b_left_lo = vandq_u8(b_left, low_mask);
+        let b_right_lo = vandq_u8(b_right, low_mask);
+        let b_left_hi = vshrq_n_u8::<4>(b_left);
+        let b_right_hi = vshrq_n_u8::<4>(b_right);
+
+        let b_ll_lo = vqtbl1q_u8(current_low, b_left_lo);
+        let b_rl_lo = vqtbl1q_u8(next_low, b_right_lo);
+        b_low0_first = vaddq_u16(
+            b_low0_first,
+            vaddl_u8(vget_low_u8(b_ll_lo), vget_low_u8(b_rl_lo)),
+        );
+        b_low0_second = vaddq_u16(b_low0_second, vaddl_high_u8(b_ll_lo, b_rl_lo));
+
+        let b_ll_hi = vqtbl1q_u8(current_low, b_left_hi);
+        let b_rl_hi = vqtbl1q_u8(next_low, b_right_hi);
+        b_low1_first = vaddq_u16(
+            b_low1_first,
+            vaddl_u8(vget_low_u8(b_ll_hi), vget_low_u8(b_rl_hi)),
+        );
+        b_low1_second = vaddq_u16(b_low1_second, vaddl_high_u8(b_ll_hi, b_rl_hi));
+
+        let b_lh_lo = vqtbl1q_u8(current_high, b_left_lo);
+        let b_rh_lo = vqtbl1q_u8(next_high, b_right_lo);
+        b_high0_first = vaddq_u16(
+            b_high0_first,
+            vaddl_u8(vget_low_u8(b_lh_lo), vget_low_u8(b_rh_lo)),
+        );
+        b_high0_second = vaddq_u16(b_high0_second, vaddl_high_u8(b_lh_lo, b_rh_lo));
+
+        let b_lh_hi = vqtbl1q_u8(current_high, b_left_hi);
+        let b_rh_hi = vqtbl1q_u8(next_high, b_right_hi);
+        b_high1_first = vaddq_u16(
+            b_high1_first,
+            vaddl_u8(vget_low_u8(b_lh_hi), vget_low_u8(b_rh_hi)),
+        );
+        b_high1_second = vaddq_u16(b_high1_second, vaddl_high_u8(b_lh_hi, b_rh_hi));
+    }
+
+    (
+        (
+            [
+                vuzp1q_u16(a_low0_first, a_low0_second),
+                vuzp2q_u16(a_low0_first, a_low0_second),
+                vuzp1q_u16(a_low1_first, a_low1_second),
+                vuzp2q_u16(a_low1_first, a_low1_second),
+            ],
+            [
+                vuzp1q_u16(a_high0_first, a_high0_second),
+                vuzp2q_u16(a_high0_first, a_high0_second),
+                vuzp1q_u16(a_high1_first, a_high1_second),
+                vuzp2q_u16(a_high1_first, a_high1_second),
+            ],
+        ),
+        (
+            [
+                vuzp1q_u16(b_low0_first, b_low0_second),
+                vuzp2q_u16(b_low0_first, b_low0_second),
+                vuzp1q_u16(b_low1_first, b_low1_second),
+                vuzp2q_u16(b_low1_first, b_low1_second),
+            ],
+            [
+                vuzp1q_u16(b_high0_first, b_high0_second),
+                vuzp2q_u16(b_high0_first, b_high0_second),
+                vuzp1q_u16(b_high1_first, b_high1_second),
+                vuzp2q_u16(b_high1_first, b_high1_second),
+            ],
+        ),
+    )
+}
+
+/// Widens one batch's `(low_u16, high_u16)` chunk sums into `u32`
+/// (`low + (high << 8)`), either initializing `dists` (`ACCUMULATE == false`)
+/// or adding into already-initialized `dists` (`ACCUMULATE == true`).
+///
+/// # Safety
+///
+/// `dists.len() >= BATCH_SIZE`. When `ACCUMULATE` is `true`, the first
+/// `BATCH_SIZE` elements of `dists` must already be initialized.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn write_hacc_chunk_neon<const ACCUMULATE: bool>(
+    low: [uint16x8_t; 4],
+    high: [uint16x8_t; 4],
+    dists: &mut [MaybeUninit<u32>],
+) {
+    let out = dists.as_mut_ptr().cast::<u32>();
+    for (group, (l, h)) in low.into_iter().zip(high).enumerate() {
+        let base = group * 8;
+        let lo = vaddq_u32(
+            vmovl_u16(vget_low_u16(l)),
+            vshll_n_u16::<8>(vget_low_u16(h)),
+        );
+        let hi = vaddq_u32(vmovl_high_u16(l), vshll_high_n_u16::<8>(h));
+        if ACCUMULATE {
+            let prev_lo = vld1q_u32(out.add(base));
+            let prev_hi = vld1q_u32(out.add(base + 4));
+            vst1q_u32(out.add(base), vaddq_u32(prev_lo, lo));
+            vst1q_u32(out.add(base + 4), vaddq_u32(prev_hi, hi));
+        } else {
+            vst1q_u32(out.add(base), lo);
+            vst1q_u32(out.add(base + 4), hi);
+        }
+    }
 }
 
 /// Sum a quantized 4-bit PQ distance table over column-major codes.
@@ -801,55 +1926,142 @@ pub fn sum_4bit_dist_table_transposed(
     dist_table: &[u8],
     dists: &mut [u16],
 ) {
-    // Checked products: a wrapped one would let short slices past the
-    // unchecked pointer arithmetic of the kernels.
+    let dist_table = column_tables(dist_table, code_len);
+    SUM_TRANSPOSED.get().call(codes, dist_table, n, dists);
+}
+
+/// Sums `n` rows of column-major 4-bit codes into `u16`s: `(codes,
+/// dist_table, n, dists)`, with one column per 32 entries of `dist_table`.
+type SumTransposedFn = unsafe fn(&[u8], &[u8], usize, &mut [u16]);
+
+lance_core::dispatch! {
+    static SUM_TRANSPOSED: Dispatch<SumTransposedFn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[SUM_TRANSPOSED_AVX512, SUM_TRANSPOSED_AVX2, SUM_TRANSPOSED_SCALAR]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[SUM_TRANSPOSED_NEON, SUM_TRANSPOSED_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[SUM_TRANSPOSED_SCALAR]
+        }
+    };
+}
+
+/// The first `32 * code_len` entries of `dist_table`: one low and one high
+/// table of 16 entries per code column.
+///
+/// # Panics
+///
+/// If `dist_table` has fewer entries.
+#[inline]
+fn column_tables<T>(dist_table: &[T], code_len: usize) -> &[T] {
+    let table_len = code_len.checked_mul(32);
+    assert!(
+        table_len.is_some_and(|needed| dist_table.len() >= needed),
+        "dist_table has {} entries, fewer than 32 * code_len = 32 * {code_len}",
+        dist_table.len()
+    );
+    &dist_table[..32 * code_len]
+}
+
+/// The number of code columns `dist_table` has tables for, after checking
+/// that `codes` holds `n` rows of each. The product is checked: a wrapped one
+/// would let short slices past the unchecked pointer arithmetic of the SIMD
+/// kernels.
+#[inline]
+fn transposed_code_len<T>(n: usize, codes: &[u8], dist_table: &[T]) -> usize {
+    let code_len = dist_table.len() / 32;
     assert!(
         n.checked_mul(code_len)
             .is_some_and(|needed| codes.len() >= needed),
         "codes has {} bytes, fewer than n * code_len = {n} * {code_len}",
         codes.len()
     );
-    assert!(
-        code_len
-            .checked_mul(32)
-            .is_some_and(|needed| dist_table.len() >= needed),
-        "dist_table has {} entries, fewer than 32 * code_len = 32 * {code_len}",
-        dist_table.len()
-    );
-    assert!(dists.len() >= n);
-    // The SIMD kernels offset the code pointer by the first row before the
-    // column loop, which with no columns would point past empty `codes`.
-    if code_len == 0 {
-        dists[..n].fill(0);
-        return;
-    }
+    code_len
+}
 
-    let (has_avx512bw, has_avx2) = x86_dist_table_features();
-    let simd_len = match dist_table_backend(
-        *SIMD_SUPPORT,
-        cfg!(target_arch = "x86_64"),
-        has_avx512bw,
-        has_avx2,
-    ) {
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx512 => {
-            // The asserts above bound every full-width access; the tail is masked.
-            unsafe { sum_transposed_avx512(n, code_len, codes, dist_table, dists) };
-            n
+/// The `n` slots of `dists` the transposed kernels store to. The SIMD kernels
+/// store through raw pointers, so this check is what keeps them in bounds.
+#[inline]
+fn transposed_dists<T>(dists: &mut [T], n: usize) -> &mut [T] {
+    assert!(
+        dists.len() >= n,
+        "dists has {} slots, fewer than n = {n}",
+        dists.len()
+    );
+    &mut dists[..n]
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(SUM_TRANSPOSED_SCALAR: SumTransposedFn)]
+    fn sum_transposed_scalar(codes: &[u8], dist_table: &[u8], n: usize, dists: &mut [u16]) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        let dists = transposed_dists(dists, n);
+        sum_4bit_dist_table_transposed_scalar(0, n, code_len, codes, dist_table, dists);
+    }
+}
+
+// The SIMD kernels offset the code pointer by the first row before the column
+// loop, which with no columns would point past empty `codes`, so they leave
+// that case to scalar code.
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f", "avx512bw")]
+    #[candidate(SUM_TRANSPOSED_AVX512: SumTransposedFn)]
+    fn sum_transposed_avx512(codes: &[u8], dist_table: &[u8], n: usize, dists: &mut [u16]) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        let dists = transposed_dists(dists, n);
+        if code_len == 0 {
+            dists.fill(0);
+            return;
         }
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx2 => sum_transposed_in_batches(n, |start| {
-            // The asserts above bound every load and store of the batch.
-            unsafe { sum_transposed_batch_avx2(start, n, code_len, codes, dist_table, dists) }
-        }),
-        #[cfg(target_arch = "aarch64")]
-        DistTableBackend::Neon => sum_transposed_in_batches(n, |start| {
-            // The asserts above bound every load and store of the batch.
-            unsafe { sum_transposed_batch_neon(start, n, code_len, codes, dist_table, dists) }
-        }),
-        _ => 0,
-    };
-    sum_4bit_dist_table_transposed_scalar(simd_len, n, code_len, codes, dist_table, dists);
+        // SAFETY: The checks above bound every full-width access; the tail is masked.
+        unsafe { sum_transposed_all_avx512(n, code_len, codes, dist_table, dists) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx2")]
+    #[candidate(SUM_TRANSPOSED_AVX2: SumTransposedFn)]
+    fn sum_transposed_avx2(codes: &[u8], dist_table: &[u8], n: usize, dists: &mut [u16]) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        let dists = transposed_dists(dists, n);
+        let simd_len = if code_len == 0 {
+            0
+        } else {
+            sum_transposed_in_batches(n, |start| {
+                // SAFETY: The checks above bound every load and store of the batch.
+                unsafe { sum_transposed_batch_avx2(start, n, code_len, codes, dist_table, dists) }
+            })
+        };
+        sum_4bit_dist_table_transposed_scalar(simd_len, n, code_len, codes, dist_table, dists);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(SUM_TRANSPOSED_NEON: SumTransposedFn)]
+    fn sum_transposed_neon(codes: &[u8], dist_table: &[u8], n: usize, dists: &mut [u16]) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        let dists = transposed_dists(dists, n);
+        let simd_len = if code_len == 0 {
+            0
+        } else {
+            sum_transposed_in_batches(n, |start| {
+                // SAFETY: The checks above bound every load and store of the batch.
+                unsafe { sum_transposed_batch_neon(start, n, code_len, codes, dist_table, dists) }
+            })
+        };
+        sum_4bit_dist_table_transposed_scalar(simd_len, n, code_len, codes, dist_table, dists);
+    }
 }
 
 /// Rows summed per SIMD batch by [`sum_4bit_dist_table_transposed`], and rows
@@ -950,86 +2162,129 @@ pub fn filter_4bit_dist_table_transposed(
     threshold: u16,
     mut on_batch: impl FnMut(usize, u64, &[u16; TRANSPOSED_BATCH_SIZE]) -> u16,
 ) {
-    let (has_avx512bw, has_avx2) = x86_dist_table_features();
-    let backend = dist_table_backend(
-        *SIMD_SUPPORT,
-        cfg!(target_arch = "x86_64"),
-        has_avx512bw,
-        has_avx2,
-    );
-    // `Avx512` needs `avx512bw`, which implies the `avx512f` its kernel also
-    // uses, and `Avx2` needs `avx2`.
-    unsafe {
-        filter_transposed_with_backend(
-            backend,
-            n,
-            code_len,
-            codes,
-            dist_table,
-            threshold,
-            &mut on_batch,
-        )
+    let dist_table = column_tables(dist_table, code_len);
+    // `call` cannot take `&mut OnBatch<'_>`: the trait object's lifetime is
+    // its own, so no `Kernel::call` signature matches it.
+    let kernel = FILTER_TRANSPOSED.get().as_fn();
+    // SAFETY: `get` returns only a kernel the host supports, and every
+    // `FILTER_TRANSPOSED` candidate is a safe `target_kernel!` function that
+    // checks its own bounds, so the target features are its only precondition.
+    unsafe { kernel(codes, dist_table, n, threshold, &mut on_batch) };
+}
+
+/// The callback of [`filter_4bit_dist_table_transposed`].
+type OnBatch<'a> = dyn FnMut(usize, u64, &[u16; TRANSPOSED_BATCH_SIZE]) -> u16 + 'a;
+
+/// [`filter_4bit_dist_table_transposed`] over `n` rows: `(codes, dist_table, n,
+/// threshold, on_batch)`, with one column per 32 entries of `dist_table`. The
+/// callback is a trait object because a candidate is a function pointer.
+type FilterTransposedFn = unsafe fn(&[u8], &[u8], usize, u16, &mut OnBatch<'_>);
+
+lance_core::dispatch! {
+    static FILTER_TRANSPOSED: Dispatch<FilterTransposedFn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[FILTER_TRANSPOSED_AVX512, FILTER_TRANSPOSED_AVX2, FILTER_TRANSPOSED_SCALAR]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[FILTER_TRANSPOSED_NEON, FILTER_TRANSPOSED_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[FILTER_TRANSPOSED_SCALAR]
+        }
     };
 }
 
-/// [`filter_4bit_dist_table_transposed`] on `backend`; a backend without a
-/// kernel here, or fewer than 64 rows for the AVX2 and NEON batches, runs the
-/// scalar path.
-///
-/// # Safety
-///
-/// The host must support `avx512f` and `avx512bw` when `backend` is `Avx512`
-/// and `avx2` when it is `Avx2`.
-unsafe fn filter_transposed_with_backend(
-    backend: DistTableBackend,
-    n: usize,
-    code_len: usize,
-    codes: &[u8],
-    dist_table: &[u8],
-    threshold: u16,
-    on_batch: &mut impl FnMut(usize, u64, &[u16; TRANSPOSED_BATCH_SIZE]) -> u16,
-) {
-    // Checked products: a wrapped one would let short slices past the
-    // unchecked pointer arithmetic of the kernels.
-    assert!(
-        n.checked_mul(code_len)
-            .is_some_and(|needed| codes.len() >= needed),
-        "codes has {} bytes, fewer than n * code_len = {n} * {code_len}",
-        codes.len()
-    );
-    assert!(
-        code_len
-            .checked_mul(32)
-            .is_some_and(|needed| dist_table.len() >= needed),
-        "dist_table has {} entries, fewer than 32 * code_len = 32 * {code_len}",
-        dist_table.len()
-    );
-    match backend {
-        // The SIMD kernels offset the code pointer by the first row before the
-        // column loop, which with no columns would point past empty `codes`.
-        // Every row then sums to 0, which the scalar path reports.
-        _ if code_len == 0 => {
-            filter_transposed_scalar(n, code_len, codes, dist_table, threshold, on_batch)
+// As in the sum kernels, the SIMD paths leave `code_len == 0` to scalar code,
+// which reports every row with its sum of 0.
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(FILTER_TRANSPOSED_SCALAR: FilterTransposedFn)]
+    fn filter_transposed_scalar(
+        codes: &[u8],
+        dist_table: &[u8],
+        n: usize,
+        threshold: u16,
+        on_batch: &mut OnBatch<'_>,
+    ) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        filter_transposed_rows_scalar(n, code_len, codes, dist_table, threshold, on_batch);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f", "avx512bw")]
+    #[candidate(FILTER_TRANSPOSED_AVX512: FilterTransposedFn)]
+    fn filter_transposed_avx512(
+        codes: &[u8],
+        dist_table: &[u8],
+        n: usize,
+        threshold: u16,
+        on_batch: &mut OnBatch<'_>,
+    ) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        if code_len == 0 {
+            filter_transposed_rows_scalar(n, code_len, codes, dist_table, threshold, on_batch);
+            return;
         }
-        // The asserts above bound every full-width access; the tail is masked.
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx512 => {
-            filter_transposed_avx512(n, code_len, codes, dist_table, threshold, on_batch)
+        // SAFETY: The check above bounds every full-width access; the tail is masked.
+        unsafe {
+            filter_transposed_all_avx512(n, code_len, codes, dist_table, threshold, on_batch)
+        };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx2")]
+    #[candidate(FILTER_TRANSPOSED_AVX2: FilterTransposedFn)]
+    fn filter_transposed_avx2(
+        codes: &[u8],
+        dist_table: &[u8],
+        n: usize,
+        threshold: u16,
+        on_batch: &mut OnBatch<'_>,
+    ) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        if code_len == 0 || n < TRANSPOSED_BATCH_SIZE {
+            filter_transposed_rows_scalar(n, code_len, codes, dist_table, threshold, on_batch);
+            return;
         }
-        // The asserts above bound every load of a batch within `0..n`.
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx2 if n >= TRANSPOSED_BATCH_SIZE => {
-            filter_transposed_in_batches(n, threshold, on_batch, |start, threshold, sums| {
+        filter_transposed_in_batches(n, threshold, on_batch, |start, threshold, sums| {
+            // SAFETY: The check above bounds every load of a batch within `0..n`.
+            unsafe {
                 filter_transposed_batch_avx2(start, n, code_len, codes, dist_table, threshold, sums)
-            })
+            }
+        })
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(FILTER_TRANSPOSED_NEON: FilterTransposedFn)]
+    fn filter_transposed_neon(
+        codes: &[u8],
+        dist_table: &[u8],
+        n: usize,
+        threshold: u16,
+        on_batch: &mut OnBatch<'_>,
+    ) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        if code_len == 0 || n < TRANSPOSED_BATCH_SIZE {
+            filter_transposed_rows_scalar(n, code_len, codes, dist_table, threshold, on_batch);
+            return;
         }
-        #[cfg(target_arch = "aarch64")]
-        DistTableBackend::Neon if n >= TRANSPOSED_BATCH_SIZE => {
-            filter_transposed_in_batches(n, threshold, on_batch, |start, threshold, sums| {
+        filter_transposed_in_batches(n, threshold, on_batch, |start, threshold, sums| {
+            // SAFETY: The check above bounds every load of a batch within `0..n`.
+            unsafe {
                 filter_transposed_batch_neon(start, n, code_len, codes, dist_table, threshold, sums)
-            })
-        }
-        _ => filter_transposed_scalar(n, code_len, codes, dist_table, threshold, on_batch),
+            }
+        })
     }
 }
 
@@ -1041,7 +2296,7 @@ unsafe fn filter_transposed_with_backend(
 fn filter_transposed_in_batches(
     n: usize,
     mut threshold: u16,
-    on_batch: &mut impl FnMut(usize, u64, &[u16; TRANSPOSED_BATCH_SIZE]) -> u16,
+    on_batch: &mut OnBatch<'_>,
     mut batch: impl FnMut(usize, u16, &mut [u16; TRANSPOSED_BATCH_SIZE]) -> u64,
 ) {
     debug_assert!(n >= TRANSPOSED_BATCH_SIZE);
@@ -1063,13 +2318,13 @@ fn filter_transposed_in_batches(
 }
 
 /// Scalar [`filter_4bit_dist_table_transposed`].
-fn filter_transposed_scalar(
+fn filter_transposed_rows_scalar(
     n: usize,
     code_len: usize,
     codes: &[u8],
     dist_table: &[u8],
     mut threshold: u16,
-    on_batch: &mut impl FnMut(usize, u64, &[u16; TRANSPOSED_BATCH_SIZE]) -> u16,
+    on_batch: &mut OnBatch<'_>,
 ) {
     let mut sums = [0u16; TRANSPOSED_BATCH_SIZE];
     for start in (0..n).step_by(TRANSPOSED_BATCH_SIZE) {
@@ -1228,11 +2483,13 @@ unsafe fn filter_transposed_batch_avx2(
 ///
 /// # Safety
 ///
-/// The host must support `avx512f` and `avx512bw`, and the slices must satisfy
-/// the bounds `sum_4bit_dist_table_transposed` asserts.
+/// The host must support `avx512f` and `avx512bw`.
+/// `codes` and `dist_table` must hold the `n * code_len` bytes and
+/// `32 * code_len` entries [`transposed_code_len`] checks, and `dists` at
+/// least the `n` slots [`transposed_dists`] checks.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn sum_transposed_avx512(
+unsafe fn sum_transposed_all_avx512(
     n: usize,
     code_len: usize,
     codes: &[u8],
@@ -1364,16 +2621,16 @@ unsafe fn transposed_block_sums_avx512<const REGS: usize, const MASKED: bool>(
 /// # Safety
 ///
 /// The host must support `avx512f` and `avx512bw`, and the slices must satisfy
-/// the bounds `filter_4bit_dist_table_transposed` asserts.
+/// the bounds [`transposed_code_len`] checks.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn filter_transposed_avx512(
+unsafe fn filter_transposed_all_avx512(
     n: usize,
     code_len: usize,
     codes: &[u8],
     dist_table: &[u8],
     mut threshold: u16,
-    on_batch: &mut impl FnMut(usize, u64, &[u16; TRANSPOSED_BATCH_SIZE]) -> u16,
+    on_batch: &mut OnBatch<'_>,
 ) {
     let mut sums = [0u16; TRANSPOSED_BATCH_SIZE];
     let mut start = 0;
@@ -1433,7 +2690,7 @@ unsafe fn emit_rows_at_most_avx512(
     row_mask: u64,
     threshold: u16,
     sums: &mut [u16; TRANSPOSED_BATCH_SIZE],
-    on_batch: &mut impl FnMut(usize, u64, &[u16; TRANSPOSED_BATCH_SIZE]) -> u16,
+    on_batch: &mut OnBatch<'_>,
 ) -> u16 {
     let limit = _mm512_set1_epi16(threshold as i16);
     let mask = (u64::from(_mm512_cmple_epu16_mask(first, limit))
@@ -1570,8 +2827,9 @@ pub fn sum_4bit_dist_table_f32_row(
     row: usize,
 ) -> f32 {
     assert!(row < n, "row {row} is out of range for {n} rows");
-    assert_f32_table_bounds(n, code_len, codes, dist_table);
-    f32_row_sum(n, codes, f32_tables(dist_table, code_len), row)
+    let dist_table = column_tables(dist_table, code_len);
+    transposed_code_len(n, codes, dist_table);
+    f32_row_sum(n, codes, f32_tables(dist_table), row)
 }
 
 /// Exact `f32` sums of all `n` rows of a 4-bit PQ distance table over
@@ -1609,11 +2867,8 @@ pub fn sum_4bit_dist_table_f32_transposed(
     dist_table: &[f32],
     dists: &mut [f32],
 ) {
-    let (has_avx512bw, has_avx2) = x86_dist_table_features();
-    let backend = dist_table_backend(*SIMD_SUPPORT, true, has_avx512bw, has_avx2);
-    // `Avx512` needs `avx512bw`, which implies the `avx512f` its kernel uses,
-    // and `Avx2` needs `avx2`.
-    unsafe { sum_f32_transposed_with_backend(backend, n, code_len, codes, dist_table, dists) };
+    let dist_table = column_tables(dist_table, code_len);
+    SUM_F32_TRANSPOSED.get().call(codes, dist_table, n, dists);
 }
 
 /// Exact `f32` sums of the selected `rows`, writing the sum of `rows[i]` to
@@ -1649,10 +2904,48 @@ pub fn sum_4bit_dist_table_f32_rows(
     rows: &[u32],
     dists: &mut [f32],
 ) {
-    let (has_avx512bw, has_avx2) = x86_dist_table_features();
-    let backend = dist_table_backend(*SIMD_SUPPORT, true, has_avx512bw, has_avx2);
-    // Same backend contract as `sum_4bit_dist_table_f32_transposed`.
-    unsafe { sum_f32_rows_with_backend(backend, n, code_len, codes, dist_table, rows, dists) };
+    let dist_table = column_tables(dist_table, code_len);
+    SUM_F32_ROWS.get().call(codes, dist_table, n, rows, dists);
+}
+
+/// Exact `f32` sums of all `n` rows: `(codes, dist_table, n, dists)`, with one
+/// column per 32 entries of `dist_table`.
+type SumF32TransposedFn = unsafe fn(&[u8], &[f32], usize, &mut [f32]);
+
+lance_core::dispatch! {
+    static SUM_F32_TRANSPOSED: Dispatch<SumF32TransposedFn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[SUM_F32_TRANSPOSED_AVX512, SUM_F32_TRANSPOSED_AVX2, SUM_F32_TRANSPOSED_SCALAR]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[SUM_F32_TRANSPOSED_NEON, SUM_F32_TRANSPOSED_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[SUM_F32_TRANSPOSED_SCALAR]
+        }
+    };
+}
+
+/// Exact `f32` sums of selected rows: `(codes, dist_table, n, rows, dists)`.
+type SumF32RowsFn = unsafe fn(&[u8], &[f32], usize, &[u32], &mut [f32]);
+
+lance_core::dispatch! {
+    static SUM_F32_ROWS: Dispatch<SumF32RowsFn> = {
+        // A NEON kernel measured no faster than scalar on Graviton3: per 16
+        // rows it gathers the code bytes and deinterleaves every column's
+        // tables, which costs more than its lookups save.
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[SUM_F32_ROWS_AVX512, SUM_F32_ROWS_AVX2, SUM_F32_ROWS_SCALAR]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[SUM_F32_ROWS_SCALAR]
+        }
+    };
 }
 
 /// Rows per `f32` lane group: one `zmm` register on AVX-512, two `ymm` on AVX2,
@@ -1663,29 +2956,11 @@ const F32_GROUP_ROWS: usize = 16;
 /// building the 256 pairs of a column costs about as much as summing 256 rows.
 const F32_PAIR_TABLE_BLOCK_ROWS: usize = 256;
 
-/// Bounds the unchecked pointer arithmetic of the SIMD kernels, so the products
-/// are checked: a wrapped one would let short slices pass.
-#[inline]
-fn assert_f32_table_bounds(n: usize, code_len: usize, codes: &[u8], dist_table: &[f32]) {
-    let codes_needed = n.checked_mul(code_len);
-    assert!(
-        codes_needed.is_some_and(|needed| codes.len() >= needed),
-        "codes has {} bytes, fewer than n * code_len = {n} * {code_len}",
-        codes.len()
-    );
-    let table_needed = code_len.checked_mul(32);
-    assert!(
-        table_needed.is_some_and(|needed| dist_table.len() >= needed),
-        "dist_table has {} entries, fewer than 32 * code_len = 32 * {code_len}",
-        dist_table.len()
-    );
-}
-
 /// One 32-entry table per code column: 16 entries for the low nibble, then 16
 /// for the high one.
 #[inline]
-fn f32_tables(dist_table: &[f32], code_len: usize) -> &[[f32; 32]] {
-    dist_table[..32 * code_len].as_chunks::<32>().0
+fn f32_tables(dist_table: &[f32]) -> &[[f32; 32]] {
+    dist_table.as_chunks::<32>().0
 }
 
 #[inline]
@@ -1700,67 +2975,81 @@ fn f32_row_sum(n: usize, codes: &[u8], tables: &[[f32; 32]], row: usize) -> f32 
         })
 }
 
-/// [`sum_4bit_dist_table_f32_transposed`] on `backend`; any other backend than
-/// `Avx512`, `Avx2` and `Neon` runs the scalar path.
-///
-/// # Safety
-///
-/// The host must support `avx512f` when `backend` is `Avx512` and `avx2` when
-/// it is `Avx2`.
-unsafe fn sum_f32_transposed_with_backend(
-    backend: DistTableBackend,
-    n: usize,
-    code_len: usize,
-    codes: &[u8],
-    dist_table: &[f32],
-    dists: &mut [f32],
-) {
-    assert_f32_table_bounds(n, code_len, codes, dist_table);
-    assert!(
-        dists.len() >= n,
-        "dists has {} slots, fewer than n = {n}",
-        dists.len()
-    );
-    match backend {
-        // The SIMD kernels offset the code pointer by the first row before the
-        // column loop, which with no columns would point past empty `codes`.
-        // Every sum is then `-0.0`, which the scalar path returns.
-        _ if code_len == 0 => {
-            sum_f32_transposed_scalar(n, codes, f32_tables(dist_table, code_len), dists)
-        }
-        // The asserts above bound every load and store of the kernels, which
-        // need at least one full lane group.
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx512 if n >= F32_GROUP_ROWS => {
-            sum_f32_transposed_avx512(n, code_len, codes, dist_table, dists)
-        }
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx2 if n >= F32_GROUP_ROWS / 2 => {
-            sum_f32_transposed_avx2(n, code_len, codes, dist_table, dists)
-        }
-        #[cfg(target_arch = "aarch64")]
-        DistTableBackend::Neon if n >= F32_GROUP_ROWS => {
-            sum_f32_transposed_neon(n, code_len, codes, dist_table, dists)
-        }
-        _ => sum_f32_transposed_scalar(n, codes, f32_tables(dist_table, code_len), dists),
+// The SIMD kernels offset the code pointer by the first row before the column
+// loop, which with no columns would point past empty `codes`, so they leave
+// that case, where every sum is `-0.0`, to scalar code. They also need at
+// least one full lane group.
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(SUM_F32_TRANSPOSED_SCALAR: SumF32TransposedFn)]
+    fn sum_f32_transposed_scalar(codes: &[u8], dist_table: &[f32], n: usize, dists: &mut [f32]) {
+        transposed_code_len(n, codes, dist_table);
+        let dists = transposed_dists(dists, n);
+        sum_f32_transposed_rows_scalar(n, codes, f32_tables(dist_table), dists);
     }
 }
 
-/// [`sum_4bit_dist_table_f32_rows`] on `backend`.
-///
-/// # Safety
-///
-/// As for [`sum_f32_transposed_with_backend`].
-unsafe fn sum_f32_rows_with_backend(
-    backend: DistTableBackend,
-    n: usize,
-    code_len: usize,
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f")]
+    #[candidate(SUM_F32_TRANSPOSED_AVX512: SumF32TransposedFn)]
+    fn sum_f32_transposed_avx512(codes: &[u8], dist_table: &[f32], n: usize, dists: &mut [f32]) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        let dists = transposed_dists(dists, n);
+        if code_len == 0 || n < F32_GROUP_ROWS {
+            sum_f32_transposed_rows_scalar(n, codes, f32_tables(dist_table), dists);
+            return;
+        }
+        // SAFETY: The checks above bound every load and store of the kernel.
+        unsafe { sum_f32_transposed_all_avx512(n, code_len, codes, dist_table, dists) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx2")]
+    #[candidate(SUM_F32_TRANSPOSED_AVX2: SumF32TransposedFn)]
+    fn sum_f32_transposed_avx2(codes: &[u8], dist_table: &[f32], n: usize, dists: &mut [f32]) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        let dists = transposed_dists(dists, n);
+        if code_len == 0 || n < F32_GROUP_ROWS / 2 {
+            sum_f32_transposed_rows_scalar(n, codes, f32_tables(dist_table), dists);
+            return;
+        }
+        // SAFETY: The checks above bound every load and store of the kernel.
+        unsafe { sum_f32_transposed_all_avx2(n, code_len, codes, dist_table, dists) };
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(SUM_F32_TRANSPOSED_NEON: SumF32TransposedFn)]
+    fn sum_f32_transposed_neon(codes: &[u8], dist_table: &[f32], n: usize, dists: &mut [f32]) {
+        let code_len = transposed_code_len(n, codes, dist_table);
+        let dists = transposed_dists(dists, n);
+        if code_len == 0 || n < F32_GROUP_ROWS {
+            sum_f32_transposed_rows_scalar(n, codes, f32_tables(dist_table), dists);
+            return;
+        }
+        // SAFETY: The checks above bound every load and store of the kernel.
+        unsafe { sum_f32_transposed_all_neon(n, code_len, codes, dist_table, dists) };
+    }
+}
+
+/// Checks the bounds of [`SumF32RowsFn`] and returns the code column count and
+/// the `dists` slots of `rows`. Together these keep every gathered code byte,
+/// table load and store in bounds.
+#[inline]
+fn f32_rows_bounds<'a>(
     codes: &[u8],
     dist_table: &[f32],
+    n: usize,
     rows: &[u32],
-    dists: &mut [f32],
-) {
-    assert_f32_table_bounds(n, code_len, codes, dist_table);
+    dists: &'a mut [f32],
+) -> (usize, &'a mut [f32]) {
+    let code_len = transposed_code_len(n, codes, dist_table);
     assert!(
         dists.len() >= rows.len(),
         "dists has {} slots, fewer than the {} rows",
@@ -1772,25 +3061,60 @@ unsafe fn sum_f32_rows_with_backend(
         max_row.is_none_or(|&row| (row as usize) < n),
         "row {max_row:?} is out of range for {n} rows"
     );
-    let dists = &mut dists[..rows.len()];
-    match backend {
-        // The asserts above keep every gathered code byte, table load and store
-        // in bounds.
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx512 => {
-            sum_f32_rows_avx512(n, code_len, codes, dist_table, rows, dists)
-        }
-        #[cfg(target_arch = "x86_64")]
-        DistTableBackend::Avx2 => sum_f32_rows_avx2(n, code_len, codes, dist_table, rows, dists),
-        // A NEON kernel measured no faster than scalar on Graviton3: per
-        // 16 rows it gathers the code bytes and deinterleaves every column's
-        // tables, which costs more than its lookups save.
-        _ => sum_f32_rows_scalar(n, codes, f32_tables(dist_table, code_len), rows, dists),
+    (code_len, &mut dists[..rows.len()])
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(SUM_F32_ROWS_SCALAR: SumF32RowsFn)]
+    fn sum_f32_rows_scalar(
+        codes: &[u8],
+        dist_table: &[f32],
+        n: usize,
+        rows: &[u32],
+        dists: &mut [f32],
+    ) {
+        let (_, dists) = f32_rows_bounds(codes, dist_table, n, rows, dists);
+        sum_f32_selected_rows_scalar(n, codes, f32_tables(dist_table), rows, dists);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f")]
+    #[candidate(SUM_F32_ROWS_AVX512: SumF32RowsFn)]
+    fn sum_f32_rows_avx512(
+        codes: &[u8],
+        dist_table: &[f32],
+        n: usize,
+        rows: &[u32],
+        dists: &mut [f32],
+    ) {
+        let (code_len, dists) = f32_rows_bounds(codes, dist_table, n, rows, dists);
+        // SAFETY: The checks above bound every access of the kernel.
+        unsafe { sum_f32_selected_rows_avx512(n, code_len, codes, dist_table, rows, dists) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx2")]
+    #[candidate(SUM_F32_ROWS_AVX2: SumF32RowsFn)]
+    fn sum_f32_rows_avx2(
+        codes: &[u8],
+        dist_table: &[f32],
+        n: usize,
+        rows: &[u32],
+        dists: &mut [f32],
+    ) {
+        let (code_len, dists) = f32_rows_bounds(codes, dist_table, n, rows, dists);
+        // SAFETY: The checks above bound every access of the kernel.
+        unsafe { sum_f32_selected_rows_avx2(n, code_len, codes, dist_table, rows, dists) };
     }
 }
 
 /// Scalar [`sum_4bit_dist_table_f32_transposed`].
-fn sum_f32_transposed_scalar(n: usize, codes: &[u8], tables: &[[f32; 32]], dists: &mut [f32]) {
+fn sum_f32_transposed_rows_scalar(n: usize, codes: &[u8], tables: &[[f32; 32]], dists: &mut [f32]) {
     let dists = &mut dists[..n];
     if n < F32_PAIR_TABLE_BLOCK_ROWS {
         for (row, dist) in dists.iter_mut().enumerate() {
@@ -1823,7 +3147,7 @@ fn sum_f32_transposed_scalar(n: usize, codes: &[u8], tables: &[[f32; 32]], dists
 
 /// Scalar [`sum_4bit_dist_table_f32_rows`]. Eight rows at a time overlap their
 /// otherwise serial add chains.
-fn sum_f32_rows_scalar(
+fn sum_f32_selected_rows_scalar(
     n: usize,
     codes: &[u8],
     tables: &[[f32; 32]],
@@ -1902,11 +3226,13 @@ fn lookup_pair_avx512(code: __m512i, low_table: __m512, high_table: __m512) -> _
 ///
 /// # Safety
 ///
-/// The host must support `avx512f`, `n >= 16`, and the slices must satisfy
-/// the bounds `sum_f32_transposed_with_backend` asserts.
+/// The host must support `avx512f` and `n >= 16`.
+/// `codes` and `dist_table` must hold the `n * code_len` bytes and
+/// `32 * code_len` entries [`transposed_code_len`] checks, and `dists` at
+/// least the `n` slots [`transposed_dists`] checks.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn sum_f32_transposed_avx512(
+unsafe fn sum_f32_transposed_all_avx512(
     n: usize,
     code_len: usize,
     codes: &[u8],
@@ -1975,10 +3301,10 @@ unsafe fn sum_f32_transposed_block_avx512<const GROUPS: usize>(
 /// # Safety
 ///
 /// The host must support `avx512f`, and the slices must satisfy the bounds
-/// `sum_f32_rows_with_backend` asserts, with `dists.len() == rows.len()`.
+/// [`f32_rows_bounds`] checks, with `dists.len() == rows.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn sum_f32_rows_avx512(
+unsafe fn sum_f32_selected_rows_avx512(
     n: usize,
     code_len: usize,
     codes: &[u8],
@@ -2053,15 +3379,17 @@ unsafe fn load_tables_avx2(dist_table: *const f32, column: usize) -> ([__m256; 2
 }
 
 /// Sums all `n` rows in 32-row blocks, then 8-row groups, ending with the 8
-/// rows that end at `n` like [`sum_f32_transposed_avx512`].
+/// rows that end at `n` like [`sum_f32_transposed_all_avx512`].
 ///
 /// # Safety
 ///
-/// The host must support `avx2`, `n >= 8`, and the slices must satisfy the
-/// bounds `sum_f32_transposed_with_backend` asserts.
+/// The host must support `avx2` and `n >= 8`.
+/// `codes` and `dist_table` must hold the `n * code_len` bytes and
+/// `32 * code_len` entries [`transposed_code_len`] checks, and `dists` at
+/// least the `n` slots [`transposed_dists`] checks.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sum_f32_transposed_avx2(
+unsafe fn sum_f32_transposed_all_avx2(
     n: usize,
     code_len: usize,
     codes: &[u8],
@@ -2119,10 +3447,10 @@ unsafe fn sum_f32_transposed_block_avx2<const GROUPS: usize>(
 ///
 /// # Safety
 ///
-/// As for [`sum_f32_rows_avx512`], with `avx2` in place of `avx512f`.
+/// As for [`sum_f32_selected_rows_avx512`], with `avx2` in place of `avx512f`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sum_f32_rows_avx2(
+unsafe fn sum_f32_selected_rows_avx2(
     n: usize,
     code_len: usize,
     codes: &[u8],
@@ -2209,11 +3537,13 @@ fn lookup_pair_neon(
 ///
 /// # Safety
 ///
-/// `n >= 16`, and the slices must satisfy the bounds
-/// `sum_f32_transposed_with_backend` asserts.
+/// `n >= 16`.
+/// `codes` and `dist_table` must hold the `n * code_len` bytes and
+/// `32 * code_len` entries [`transposed_code_len`] checks, and `dists` at
+/// least the `n` slots [`transposed_dists`] checks.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn sum_f32_transposed_neon(
+unsafe fn sum_f32_transposed_all_neon(
     n: usize,
     code_len: usize,
     codes: &[u8],
@@ -2279,95 +3609,9 @@ unsafe fn sum_f32_transposed_block_neon<const GROUPS: usize>(
     }
 }
 
-// We implement the AVX512 version in C because AVX512 is not stable yet in Rust,
-// implement it in Rust once we upgrade rust to 1.89.0.
-unsafe extern "C" {
-    #[cfg(all(kernel_support = "avx512_dist_table", target_arch = "x86_64"))]
-    pub fn sum_4bit_dist_table_32bytes_batch_avx512(
-        codes: *const u8,
-        code_length: usize,
-        dist_table: *const u8,
-        dists: *mut u16,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `avx512_kernel` false covers every caller that reaches it: the hacc entry
-    /// point, which has no AVX-512 kernel at all,
-    /// `sum_4bit_dist_table_transposed` on every non-x86_64 build, and
-    /// `sum_4bit_dist_table_uninit` wherever its
-    /// `cfg!(all(kernel_support = "avx512_dist_table", target_arch = "x86_64"))`
-    /// is false, which is every non-x86_64 build as well as an x86_64 one that
-    /// compiled no AVX-512 C.
-    #[rstest::rstest]
-    // An AVX-512 host whose entry point has an AVX-512 kernel and `avx512bw`
-    // present takes it.
-    #[case::avx512_ready(SimdSupport::Avx512, true, true, true, DistTableBackend::Avx512)]
-    #[case::avx512fp16_ready(SimdSupport::Avx512FP16, true, true, true, DistTableBackend::Avx512)]
-    // The two ways an AVX-512 host with AVX2 misses the AVX-512 arm. Both must
-    // reach AVX2 rather than scalar.
-    #[case::avx512_no_bw(SimdSupport::Avx512, true, false, true, DistTableBackend::Avx2)]
-    #[case::avx512_kernel_absent(SimdSupport::Avx512, false, true, true, DistTableBackend::Avx2)]
-    #[case::avx512fp16_no_bw(SimdSupport::Avx512FP16, true, false, true, DistTableBackend::Avx2)]
-    #[case::avx512fp16_kernel_absent(
-        SimdSupport::Avx512FP16,
-        false,
-        true,
-        true,
-        DistTableBackend::Avx2
-    )]
-    #[case::avx2_tier(SimdSupport::Avx2, true, false, true, DistTableBackend::Avx2)]
-    // The tier alone must not authorize the AVX2 kernel: it is
-    // `#[target_feature(enable = "avx2")]`. No host produces this pair, since
-    // `cpu.rs` selects `Avx2` only when the same `avx2` detection returned true,
-    // so this row pins the selector's contract rather than a real configuration.
-    #[case::avx2_tier_without_the_feature(
-        SimdSupport::Avx2,
-        false,
-        false,
-        false,
-        DistTableBackend::Scalar
-    )]
-    // Without AVX2 there is nothing to fall back to; this row pins the selector.
-    #[case::avx512_no_avx2(SimdSupport::Avx512, false, false, false, DistTableBackend::Scalar)]
-    #[case::avx_fma(SimdSupport::AvxFma, false, false, false, DistTableBackend::Scalar)]
-    #[case::avx(SimdSupport::Avx, false, false, false, DistTableBackend::Scalar)]
-    // An `Avx` tier that reports AVX2. `cpu.rs` notes that every shipping AVX2
-    // part has FMA, so no shipping part produces this pair, though a masked or
-    // feature-forced build can: the tier alone leaves it on scalar, even though
-    // the kernel needs no FMA.
-    #[case::avx_tier_with_avx2(SimdSupport::Avx, false, false, true, DistTableBackend::Scalar)]
-    // `Sse` is a variant the x86 ladder never produces, so this row pins the
-    // selector rather than a real host.
-    #[case::sse(SimdSupport::Sse, false, false, false, DistTableBackend::Scalar)]
-    #[case::none(SimdSupport::None, false, false, false, DistTableBackend::Scalar)]
-    #[case::neon(SimdSupport::Neon, false, false, false, DistTableBackend::Neon)]
-    // loongarch64 has LSX and LASX kernels elsewhere in this crate but none for
-    // this table, so both tiers belong on the scalar route.
-    #[case::lsx(SimdSupport::Lsx, false, false, false, DistTableBackend::Scalar)]
-    #[case::lasx(SimdSupport::Lasx, false, false, false, DistTableBackend::Scalar)]
-    // The exact `f32` entry points pass `avx512_kernel = true` on every build,
-    // so a non-AVX-512 tier must ignore it and pick what it would without it.
-    #[case::f32_entry_neon(SimdSupport::Neon, true, false, false, DistTableBackend::Neon)]
-    #[case::f32_entry_avx2(SimdSupport::Avx2, true, false, true, DistTableBackend::Avx2)]
-    #[case::f32_entry_avx_fma(SimdSupport::AvxFma, true, false, false, DistTableBackend::Scalar)]
-    #[case::f32_entry_lasx(SimdSupport::Lasx, true, false, false, DistTableBackend::Scalar)]
-    #[case::f32_entry_none(SimdSupport::None, true, false, false, DistTableBackend::Scalar)]
-    fn dist_table_backend_follows_the_tier_ladder(
-        #[case] support: SimdSupport,
-        #[case] avx512_kernel: bool,
-        #[case] has_avx512bw: bool,
-        #[case] has_avx2: bool,
-        #[case] expected: DistTableBackend,
-    ) {
-        assert_eq!(
-            dist_table_backend(support, avx512_kernel, has_avx512bw, has_avx2),
-            expected
-        );
-    }
 
     #[test]
     fn test_perm0_inverse_matches_perm0() {
@@ -2474,7 +3718,7 @@ mod tests {
         use rand::{Rng, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(99);
 
-        for code_len in [1, 3, 16, 191, 192, 1024] {
+        for code_len in [0, 1, 3, 16, 191, 192, 1024] {
             let n = BATCH_SIZE * 4;
             let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
             let dist_table: Vec<u16> = (0..BATCH_SIZE * code_len)
@@ -2497,100 +3741,169 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_sum_4bit_hacc_dist_table_matches_u16_reference_multi_batch() {
+    /// Every hacc candidate, and the dispatched entry point, sums a full-range
+    /// `u16` table exactly across [`SAFE_U16_CODE_LEN`] chunk boundaries,
+    /// paired/odd batch counts, real `MaybeUninit::uninit()` output, and
+    /// leaves trailing canary slots untouched.
+    #[rstest::rstest]
+    fn test_sum_4bit_hacc_dist_table_candidates_match_u16_reference(
+        #[values(0, 1, 2, 3, 13, 16, 127, 128, 129, 191, 192, 256, 512, 1024)] code_len: usize,
+        #[values(0, 1, 2, 3, 5)] num_batches: usize,
+    ) {
         use rand::{Rng, SeedableRng};
-        let mut rng = rand::rngs::StdRng::seed_from_u64(101);
+        const CANARY: u32 = 0xDEAD_BEEF;
+        let mut rng =
+            rand::rngs::StdRng::seed_from_u64(101 + (code_len as u64) * 31 + num_batches as u64);
+        let n = BATCH_SIZE * num_batches;
+        let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
+        let dist_table: Vec<u16> = (0..BATCH_SIZE * code_len)
+            .map(|_| rng.random::<u16>())
+            .collect();
+        let mut hacc_dist_table = Vec::new();
+        transfer_4bit_dist_table_u16(&dist_table, &mut hacc_dist_table);
 
-        for code_len in [1, 3, 16, 191, 192, 1024] {
-            let n = BATCH_SIZE * 4;
-            let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
-            let dist_table: Vec<u16> = (0..BATCH_SIZE * code_len)
-                .map(|_| rng.random::<u16>())
-                .collect();
+        let mut expected = vec![u32::MAX; n];
+        sum_4bit_dist_table_u16_scalar(code_len, &codes, &dist_table, &mut expected);
 
-            let mut hacc_dist_table = Vec::new();
-            transfer_4bit_dist_table_u16(&dist_table, &mut hacc_dist_table);
-
-            let mut expected = vec![0u32; n];
-            sum_4bit_dist_table_u16_scalar(code_len, &codes, &dist_table, &mut expected);
-
-            let mut actual = vec![u32::MAX; n];
-            sum_4bit_hacc_dist_table(n, code_len, &codes, &hacc_dist_table, &mut actual);
-
+        for candidate in SUM_HACC.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut buf = Vec::<MaybeUninit<u32>>::with_capacity(n + BATCH_SIZE);
+            buf.resize_with(n, MaybeUninit::uninit);
+            buf.resize(n + BATCH_SIZE, MaybeUninit::new(CANARY));
+            kernel.call(&codes, &hacc_dist_table, code_len, &mut buf[..n]);
+            let actual = buf[..n]
+                .iter()
+                .map(|dist| {
+                    // SAFETY: the kernel initializes every output slot in `buf[..n]`.
+                    unsafe { dist.assume_init() }
+                })
+                .collect::<Vec<_>>();
             assert_eq!(
                 actual,
                 expected,
-                "hacc dist-table mismatch for code_len={} (DIM={})",
-                code_len,
-                code_len * 8,
+                "{} at code_len {code_len}, num_batches {num_batches}",
+                candidate.name()
+            );
+            assert!(
+                buf[n..].iter().all(|slot| {
+                    // SAFETY: every trailing canary slot was initialized with `CANARY`.
+                    (unsafe { slot.assume_init() }) == CANARY
+                }),
+                "{} clobbered trailing canary at code_len {code_len}, num_batches {num_batches}",
+                candidate.name()
+            );
+        }
+        let mut actual = vec![CANARY; n + BATCH_SIZE];
+        sum_4bit_hacc_dist_table(n, code_len, &codes, &hacc_dist_table, &mut actual[..n]);
+        assert_eq!(
+            actual[..n],
+            expected,
+            "entry point at code_len {code_len}, num_batches {num_batches}"
+        );
+        assert!(actual[n..].iter().all(|&slot| slot == CANARY));
+    }
+
+    /// Every hacc candidate stays exact under full `u16::MAX` LUT saturation
+    /// across `SAFE_U16_CODE_LEN` chunk boundaries and overwrites poisoned output.
+    #[rstest::rstest]
+    fn test_sum_4bit_hacc_dist_table_saturation(
+        #[values(0, 1, 128, 129, 192, 512)] code_len: usize,
+        #[values(1, 2, 3)] num_batches: usize,
+    ) {
+        const CANARY: u32 = 0xDEAD_BEEF;
+        let n = BATCH_SIZE * num_batches;
+        let codes = vec![0xA5u8; n * code_len];
+        let dist_table = vec![u16::MAX; BATCH_SIZE * code_len];
+        let mut hacc_dist_table = Vec::new();
+        transfer_4bit_dist_table_u16(&dist_table, &mut hacc_dist_table);
+        let expected = 2u32 * (code_len as u32) * (u16::MAX as u32);
+
+        for candidate in SUM_HACC.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut buf = vec![MaybeUninit::new(CANARY); n + BATCH_SIZE];
+            kernel.call(&codes, &hacc_dist_table, code_len, &mut buf[..n]);
+            for (idx, slot) in buf[..n].iter().enumerate() {
+                assert_eq!(
+                    // SAFETY: the kernel initializes every output slot in `buf[..n]`.
+                    unsafe { slot.assume_init() },
+                    expected,
+                    "{} saturation mismatch at row {idx}, code_len {code_len}",
+                    candidate.name()
+                );
+            }
+            assert!(
+                buf[n..].iter().all(|slot| {
+                    // SAFETY: every trailing canary slot was initialized with `CANARY`.
+                    (unsafe { slot.assume_init() }) == CANARY
+                }),
+                "{} clobbered trailing canary",
+                candidate.name()
             );
         }
     }
 
-    /// SIMD against scalar over the range the `u16` entry point is contracted
-    /// for; longer codes belong to [`sum_4bit_dist_table_u32`].
-    #[test]
-    fn test_simd_matches_scalar_varied_dimensions() {
+    /// Every candidate, and the dispatched entry point, matches scalar within
+    /// the `u16` contract: a full-range table up to [`SAFE_U16_CODE_LEN`], and
+    /// past it a table capped so no sum overflows, as the ex-code FastScan LUT
+    /// does. Multiple batch counts check paired and odd batches plus canary safety.
+    #[rstest::rstest]
+    fn test_sum_4bit_dist_table_candidates_match_scalar(
+        #[values(0, 1, 2, 3, 16, 95, 96, 128, 191, 192, 1024, 8192)] code_len: usize,
+        #[values(0, 1, 2, 3)] num_batches: usize,
+    ) {
         use rand::{Rng, SeedableRng};
-        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        const CANARY: u16 = 0xBEEF;
+        let mut rng = rand::rngs::StdRng::seed_from_u64((code_len * 100 + num_batches) as u64);
+        let n = BATCH_SIZE * num_batches;
+        let max_entry = (u16::MAX as usize / (2 * code_len).max(1)).min(u8::MAX as usize) as u8;
+        let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
+        let dist_table: Vec<u8> = (0..BATCH_SIZE * code_len)
+            .map(|_| rng.random_range(0..=max_entry))
+            .collect();
 
-        // code_len = dim / 8 for 1-bit quantization; 128 is DIM=1024.
-        for code_len in [1, 2, 3, 16, 95, 96, 128] {
-            let n = BATCH_SIZE;
+        let mut expected = vec![u16::MAX; n];
+        sum_4bit_dist_table_scalar(code_len, &codes, &dist_table, &mut expected);
 
-            let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
-            // `quantize_dist_table_into` spans the whole u8 range, so must this.
-            let dist_table: Vec<u8> = (0..BATCH_SIZE * code_len)
-                .map(|_| rng.random::<u8>())
-                .collect();
-
-            let mut expected = vec![0u16; n];
-            sum_4bit_dist_table_scalar(code_len, &codes, &dist_table, &mut expected);
-
-            let mut actual = vec![0u16; n];
-            sum_4bit_dist_table(n, code_len, &codes, &dist_table, &mut actual);
-
+        for candidate in SUM_U16.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut buf = Vec::<MaybeUninit<u16>>::with_capacity(n + BATCH_SIZE);
+            buf.resize_with(n, MaybeUninit::uninit);
+            buf.resize(n + BATCH_SIZE, MaybeUninit::new(CANARY));
+            kernel.call(&codes, &dist_table, code_len, &mut buf[..n]);
+            let actual = buf[..n]
+                .iter()
+                .map(|dist| {
+                    // SAFETY: the kernel initializes every output slot in `buf[..n]`.
+                    unsafe { dist.assume_init() }
+                })
+                .collect::<Vec<_>>();
             assert_eq!(
                 actual,
                 expected,
-                "SIMD and scalar mismatch for code_len={} (DIM={})",
-                code_len,
-                code_len * 8,
+                "{} at code_len {code_len}, num_batches {num_batches}",
+                candidate.name()
+            );
+            assert!(
+                buf[n..].iter().all(|slot| {
+                    // SAFETY: every trailing canary slot was initialized with `CANARY`.
+                    (unsafe { slot.assume_init() }) == CANARY
+                }),
+                "{} clobbered trailing canary at code_len {code_len}",
+                candidate.name()
             );
         }
+        let mut actual = vec![CANARY; n + BATCH_SIZE];
+        sum_4bit_dist_table(n, code_len, &codes, &dist_table, &mut actual[..n]);
+        assert_eq!(actual[..n], expected, "entry point at code_len {code_len}");
+        assert!(actual[n..].iter().all(|&slot| slot == CANARY));
     }
 
-    /// Test with multiple batches to verify accumulation across batch boundaries.
-    #[test]
-    fn test_simd_matches_scalar_multi_batch() {
-        use rand::{Rng, SeedableRng};
-        let mut rng = rand::rngs::StdRng::seed_from_u64(123);
-
-        for code_len in [1, 3, 16, 95, 96, 128] {
-            let n = BATCH_SIZE * 10; // 320 vectors = 10 batches
-
-            let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
-            let dist_table: Vec<u8> = (0..BATCH_SIZE * code_len)
-                .map(|_| rng.random::<u8>())
-                .collect();
-
-            let mut expected = vec![0u16; n];
-            sum_4bit_dist_table_scalar(code_len, &codes, &dist_table, &mut expected);
-
-            let mut actual = vec![0u16; n];
-            sum_4bit_dist_table(n, code_len, &codes, &dist_table, &mut actual);
-
-            assert_eq!(
-                actual,
-                expected,
-                "SIMD and scalar mismatch for multi-batch code_len={} (DIM={}, n={})",
-                code_len,
-                code_len * 8,
-                n,
-            );
-        }
-    }
     /// Exact reference: the `u16`-table scalar kernel already sums into `u32`.
     fn reference_u32_sums(n: usize, code_len: usize, codes: &[u8], dist_table: &[u8]) -> Vec<u32> {
         let dist_table: Vec<u16> = dist_table.iter().map(|value| *value as u16).collect();
@@ -2608,6 +3921,66 @@ mod tests {
     fn test_safe_u16_code_len_is_the_overflow_bound() {
         assert!(2 * SAFE_U16_CODE_LEN * u8::MAX as usize <= u16::MAX as usize);
         assert!(2 * (SAFE_U16_CODE_LEN + 1) * u8::MAX as usize > u16::MAX as usize);
+    }
+
+    /// Every `SUM_U32` candidate matches the exact reference across chunk
+    /// boundaries, paired/odd batch counts, real `MaybeUninit::uninit()`, and
+    /// preserves trailing canary slots.
+    #[rstest::rstest]
+    fn test_sum_4bit_dist_table_u32_candidates_match_reference(
+        #[values(0, 1, 2, 3, 16, 127, 128, 129, 191, 192, 300, 512, 1024)] code_len: usize,
+        #[values(0, 1, 2, 3, 5)] num_batches: usize,
+    ) {
+        use rand::{Rng, SeedableRng};
+        const CANARY: u32 = 0xDEAD_BEEF;
+        let mut rng =
+            rand::rngs::StdRng::seed_from_u64(7157 + (code_len as u64) * 17 + num_batches as u64);
+        let n = BATCH_SIZE * num_batches;
+        let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
+        let dist_table: Vec<u8> = (0..BATCH_SIZE * code_len)
+            .map(|_| rng.random::<u8>())
+            .collect();
+
+        let expected = reference_u32_sums(n, code_len, &codes, &dist_table);
+
+        for candidate in SUM_U32.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut buf = Vec::<MaybeUninit<u32>>::with_capacity(n + BATCH_SIZE);
+            buf.resize_with(n, MaybeUninit::uninit);
+            buf.resize(n + BATCH_SIZE, MaybeUninit::new(CANARY));
+            kernel.call(&codes, &dist_table, code_len, &mut buf[..n]);
+            let actual = buf[..n]
+                .iter()
+                .map(|dist| {
+                    // SAFETY: the kernel initializes every output slot in `buf[..n]`.
+                    unsafe { dist.assume_init() }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                expected,
+                "{} at code_len {code_len}, num_batches {num_batches}",
+                candidate.name()
+            );
+            assert!(
+                buf[n..].iter().all(|slot| {
+                    // SAFETY: every trailing canary slot was initialized with `CANARY`.
+                    (unsafe { slot.assume_init() }) == CANARY
+                }),
+                "{} clobbered trailing canary at code_len {code_len}",
+                candidate.name()
+            );
+        }
+        let mut actual = vec![CANARY; n + BATCH_SIZE];
+        sum_4bit_dist_table_u32(n, code_len, &codes, &dist_table, &mut actual[..n]);
+        assert_eq!(
+            actual[..n],
+            expected,
+            "u32 entry point mismatch at code_len {code_len}, num_batches {num_batches}"
+        );
+        assert!(actual[n..].iter().all(|&slot| slot == CANARY));
     }
 
     #[test]
@@ -2653,40 +4026,6 @@ mod tests {
         assert!(wide.iter().all(|dist| *dist == expected));
     }
 
-    /// The ex-code FastScan LUT runs codes far longer than
-    /// [`SAFE_U16_CODE_LEN`] through the `u16` kernels, staying in range by
-    /// capping the table instead. Model that cap so those lengths keep coverage.
-    #[test]
-    fn test_simd_matches_scalar_capped_table_long_code_len() {
-        use rand::{Rng, SeedableRng};
-        let mut rng = rand::rngs::StdRng::seed_from_u64(8192);
-
-        for code_len in [191, 192, 512, 1024, 8192] {
-            let n = BATCH_SIZE;
-            let max_val = (u16::MAX as usize / (2 * code_len)).min(u8::MAX as usize) as u8;
-            assert!(2 * code_len * max_val as usize <= u16::MAX as usize);
-
-            let codes: Vec<u8> = (0..n * code_len).map(|_| rng.random::<u8>()).collect();
-            let dist_table: Vec<u8> = (0..BATCH_SIZE * code_len)
-                .map(|_| rng.random_range(0..=max_val))
-                .collect();
-
-            let mut expected = vec![0u16; n];
-            sum_4bit_dist_table_scalar(code_len, &codes, &dist_table, &mut expected);
-
-            let mut actual = vec![0u16; n];
-            sum_4bit_dist_table(n, code_len, &codes, &dist_table, &mut actual);
-
-            assert_eq!(
-                actual,
-                expected,
-                "SIMD and scalar mismatch for capped code_len={} (DIM={})",
-                code_len,
-                code_len * 8,
-            );
-        }
-    }
-
     #[test]
     fn test_sum_4bit_dist_table_u32_zero_code_len() {
         let n = BATCH_SIZE;
@@ -2694,27 +4033,6 @@ mod tests {
         sum_4bit_dist_table_u32(n, 0, &[], &[], &mut dists);
         assert!(dists.iter().all(|dist| *dist == 0));
     }
-    /// Whether this host can run `backend`'s column-major kernels.
-    fn transposed_backend_available(backend: DistTableBackend) -> bool {
-        match backend {
-            #[cfg(target_arch = "x86_64")]
-            DistTableBackend::Avx512 => is_x86_feature_detected!("avx512bw"),
-            #[cfg(target_arch = "x86_64")]
-            DistTableBackend::Avx2 => is_x86_feature_detected!("avx2"),
-            #[cfg(target_arch = "aarch64")]
-            DistTableBackend::Neon => true,
-            DistTableBackend::Scalar => true,
-            _ => false,
-        }
-    }
-
-    const TRANSPOSED_BACKENDS: [DistTableBackend; 4] = [
-        DistTableBackend::Scalar,
-        DistTableBackend::Avx2,
-        DistTableBackend::Avx512,
-        DistTableBackend::Neon,
-    ];
-
     /// Random column-major codes, a full-range `u8` table and an `f32` table.
     fn transposed_case(n: usize, code_len: usize) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
         use rand::{Rng, SeedableRng};
@@ -2727,11 +4045,11 @@ mod tests {
         (codes, u8_table, f32_table)
     }
 
-    /// Every backend of the `u16` store and filter kernels sums like the
+    /// Every candidate of the `u16` store and filter kernels sums like the
     /// reference, and the filter reports exactly the rows at most its threshold.
     #[rstest::rstest]
     fn test_sum_4bit_dist_table_transposed_matches_reference(
-        #[values(0, 65, 1000)] n: usize,
+        #[values(0, 17, 65, 128, 1000)] n: usize,
         #[values(0, 3, 48)] code_len: usize,
     ) {
         let (codes, table, _) = transposed_case(n, code_len);
@@ -2746,9 +4064,17 @@ mod tests {
                     .sum::<u16>()
             })
             .collect::<Vec<_>>();
+        for candidate in SUM_TRANSPOSED.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut actual = vec![u16::MAX; n];
+            kernel.call(&codes, &table, n, &mut actual);
+            assert_eq!(actual, expected, "{}", candidate.name());
+        }
         let mut actual = vec![u16::MAX; n];
         sum_4bit_dist_table_transposed(n, code_len, &codes, &table, &mut actual);
-        assert_eq!(actual, expected);
+        assert_eq!(actual, expected, "entry point");
 
         let mut sorted = expected.clone();
         sorted.sort_unstable();
@@ -2759,39 +4085,32 @@ mod tests {
             .filter(|(_, sum)| **sum <= threshold)
             .map(|(row, sum)| (row, *sum))
             .collect::<Vec<_>>();
-        for backend in TRANSPOSED_BACKENDS {
-            if !transposed_backend_available(backend) {
+        for candidate in FILTER_TRANSPOSED.candidates() {
+            let Some(kernel) = candidate.kernel() else {
                 continue;
-            }
-            let mut found = Vec::new();
-            // The host supports `backend`, checked just above.
-            unsafe {
-                filter_transposed_with_backend(
-                    backend,
-                    n,
-                    code_len,
-                    &codes,
-                    &table,
-                    threshold,
-                    &mut |start, mut mask, sums: &[u16; TRANSPOSED_BATCH_SIZE]| {
-                        while mask != 0 {
-                            let i = mask.trailing_zeros() as usize;
-                            found.push((start + i, sums[i]));
-                            mask &= mask - 1;
-                        }
-                        threshold
-                    },
-                )
             };
-            assert_eq!(found, wanted, "{backend:?}");
+            let mut found = Vec::new();
+            let mut on_batch = |start, mut mask: u64, sums: &[u16; TRANSPOSED_BATCH_SIZE]| {
+                while mask != 0 {
+                    let i = mask.trailing_zeros() as usize;
+                    found.push((start + i, sums[i]));
+                    mask &= mask - 1;
+                }
+                threshold
+            };
+            // `as_fn` because no `call` signature takes `&mut OnBatch<'_>`.
+            // SAFETY: `kernel` exists only because the host supports it, and
+            // the candidate checks its own bounds.
+            unsafe { kernel.as_fn()(&codes, &table, n, threshold, &mut on_batch) };
+            assert_eq!(found, wanted, "{}", candidate.name());
         }
     }
 
-    /// Every backend of the exact `f32` kernels matches the per-row fold bit
+    /// Every candidate of the exact `f32` kernels matches the per-row fold bit
     /// for bit, over all rows and over selected rows.
     #[rstest::rstest]
     fn test_sum_4bit_dist_table_f32_matches_fold(
-        #[values(0, 17, 1000)] n: usize,
+        #[values(0, 7, 17, 1000)] n: usize,
         #[values(0, 3, 48)] code_len: usize,
     ) {
         let (codes, _, table) = transposed_case(n, code_len);
@@ -2812,27 +4131,251 @@ mod tests {
             .map(|&row| fold(row as usize))
             .collect::<Vec<_>>();
         let bits = |dists: &[f32]| dists.iter().map(|d| d.to_bits()).collect::<Vec<_>>();
-        for backend in TRANSPOSED_BACKENDS {
-            if !transposed_backend_available(backend) {
+        for candidate in SUM_F32_TRANSPOSED.candidates() {
+            let Some(kernel) = candidate.kernel() else {
                 continue;
-            }
+            };
             let mut dists = vec![f32::NAN; n];
+            kernel.call(&codes, &table, n, &mut dists);
+            assert_eq!(bits(&dists), expected, "{}", candidate.name());
+        }
+        for candidate in SUM_F32_ROWS.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
             let mut row_dists = vec![f32::NAN; rows.len()];
-            // The host supports `backend`, checked just above.
-            unsafe {
-                sum_f32_transposed_with_backend(backend, n, code_len, &codes, &table, &mut dists);
-                sum_f32_rows_with_backend(
-                    backend,
-                    n,
-                    code_len,
-                    &codes,
-                    &table,
-                    &rows,
-                    &mut row_dists,
-                );
-            }
-            assert_eq!(bits(&dists), expected, "{backend:?}");
-            assert_eq!(bits(&row_dists), expected_rows, "{backend:?}");
+            kernel.call(&codes, &table, n, &rows, &mut row_dists);
+            assert_eq!(bits(&row_dists), expected_rows, "{}", candidate.name());
+        }
+    }
+
+    /// Runs `f`, which must panic, and returns its panic message.
+    fn panic_message(f: impl FnOnce()) -> String {
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .expect_err("expected a panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|message| message.to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every row-major candidate rejects inputs its SIMD loads would overrun,
+    /// including an `n * code_len` that wraps to zero and `n == 0` with a short table.
+    #[rstest::rstest]
+    #[case::n_not_a_batch_multiple(33, 1, 33, 1, "is not a multiple of")]
+    #[case::short_codes(32, 2, 63, 2, "codes has")]
+    #[case::short_dist_table(32, 2, 64, 1, "dist_table has")]
+    #[case::zero_n_short_dist_table(0, 2, 0, 1, "dist_table has")]
+    #[case::wrapping_codes_product(32, usize::MAX / 32 + 1, 0, 0, "codes has")]
+    fn test_row_major_candidates_check_bounds(
+        #[case] n: usize,
+        #[case] code_len: usize,
+        #[case] codes_len: usize,
+        #[case] table_codes: usize,
+        #[case] expected: &str,
+    ) {
+        let codes = vec![0u8; codes_len];
+        let table = vec![0u8; table_codes * BATCH_SIZE];
+        for candidate in SUM_U16.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut dists = vec![MaybeUninit::<u16>::uninit(); n];
+            let message = panic_message(|| kernel.call(&codes, &table, code_len, &mut dists));
+            assert!(
+                message.contains(expected),
+                "{}: {message}",
+                candidate.name()
+            );
+        }
+        for candidate in SUM_U32.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut dists = vec![MaybeUninit::<u32>::uninit(); n];
+            let message = panic_message(|| kernel.call(&codes, &table, code_len, &mut dists));
+            assert!(
+                message.contains(expected),
+                "{}: {message}",
+                candidate.name()
+            );
+        }
+        let hacc_table = vec![0u8; table_codes * 64];
+        for candidate in SUM_HACC.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut dists = vec![MaybeUninit::<u32>::uninit(); n];
+            let message = panic_message(|| kernel.call(&codes, &hacc_table, code_len, &mut dists));
+            assert!(
+                message.contains(expected),
+                "{}: {message}",
+                candidate.name()
+            );
+        }
+    }
+
+    /// The `u32` entry point checks the whole input, not just each chunk.
+    #[rstest::rstest]
+    #[case::n_not_a_batch_multiple(33, 1, 64, 1, "is not a multiple of")]
+    #[case::short_codes(32, 2, 63, 2, "codes has")]
+    #[case::short_dist_table(32, 2, 64, 1, "dist_table has")]
+    fn test_sum_4bit_dist_table_u32_checks_bounds(
+        #[case] n: usize,
+        #[case] code_len: usize,
+        #[case] codes_len: usize,
+        #[case] table_codes: usize,
+        #[case] expected: &str,
+    ) {
+        let codes = vec![0u8; codes_len];
+        let table = vec![0u8; table_codes * BATCH_SIZE];
+        let mut dists = vec![0u32; 64];
+        let message =
+            panic_message(|| sum_4bit_dist_table_u32(n, code_len, &codes, &table, &mut dists));
+        assert!(message.contains(expected), "{message}");
+    }
+
+    /// Every transposed candidate rejects inputs its SIMD loads or stores would
+    /// overrun, including an `n * code_len` that wraps to zero.
+    #[rstest::rstest]
+    #[case::short_codes(65, 2, 129, 65, "codes has")]
+    #[case::wrapping_codes_product(usize::MAX / 2 + 1, 2, 0, 0, "codes has")]
+    #[case::short_dists(65, 2, 130, 64, "dists has")]
+    fn test_transposed_candidates_check_bounds(
+        #[case] n: usize,
+        #[case] code_len: usize,
+        #[case] codes_len: usize,
+        #[case] dists_len: usize,
+        #[case] expected: &str,
+    ) {
+        let codes = vec![0u8; codes_len];
+        let u8_table = vec![0u8; 32 * code_len];
+        let f32_table = vec![0.0f32; 32 * code_len];
+        for candidate in SUM_TRANSPOSED.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut dists = vec![0u16; dists_len];
+            let message = panic_message(|| kernel.call(&codes, &u8_table, n, &mut dists));
+            assert!(
+                message.contains(expected),
+                "{}: {message}",
+                candidate.name()
+            );
+        }
+        for candidate in SUM_F32_TRANSPOSED.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut dists = vec![0.0f32; dists_len];
+            let message = panic_message(|| kernel.call(&codes, &f32_table, n, &mut dists));
+            assert!(
+                message.contains(expected),
+                "{}: {message}",
+                candidate.name()
+            );
+        }
+        // The filter stores no sums, so only the `codes` bound applies to it.
+        if expected != "codes has" {
+            return;
+        }
+        for candidate in FILTER_TRANSPOSED.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut on_batch = |_, _, _: &[u16; TRANSPOSED_BATCH_SIZE]| u16::MAX;
+            let message = panic_message(|| {
+                // SAFETY: `kernel` exists only because the host supports it,
+                // and the candidate checks its own bounds.
+                unsafe { kernel.as_fn()(&codes, &u8_table, n, u16::MAX, &mut on_batch) }
+            });
+            assert!(
+                message.contains(expected),
+                "{}: {message}",
+                candidate.name()
+            );
+        }
+    }
+
+    /// Every selected-rows candidate rejects a row past `n` and short slices.
+    #[rstest::rstest]
+    #[case::row_out_of_range(&[0, 4], 2, 4, "out of range")]
+    #[case::short_dists(&[0, 1], 1, 4, "dists has")]
+    #[case::short_codes(&[0], 1, 3, "codes has")]
+    fn test_f32_rows_candidates_check_bounds(
+        #[case] rows: &[u32],
+        #[case] dists_len: usize,
+        #[case] codes_len: usize,
+        #[case] expected: &str,
+    ) {
+        let n = 4;
+        let codes = vec![0u8; codes_len];
+        let table = vec![0.0f32; 32];
+        for candidate in SUM_F32_ROWS.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut dists = vec![0.0f32; dists_len];
+            let message = panic_message(|| kernel.call(&codes, &table, n, rows, &mut dists));
+            assert!(
+                message.contains(expected),
+                "{}: {message}",
+                candidate.name()
+            );
+        }
+    }
+
+    /// The transposed entry points reject a short table before dispatching,
+    /// including a `32 * code_len` that wraps to zero.
+    #[rstest::rstest]
+    #[case::short_dist_table(1, 2, 63)]
+    #[case::wrapping_table_product(0, usize::MAX / 32 + 1, 0)]
+    fn test_transposed_entry_points_check_dist_table(
+        #[case] n: usize,
+        #[case] code_len: usize,
+        #[case] table_len: usize,
+    ) {
+        let codes = [0u8; 2];
+        let message = panic_message(|| {
+            sum_4bit_dist_table_transposed(n, code_len, &codes, &vec![0; table_len], &mut [0; 1])
+        });
+        assert!(message.contains("dist_table has"), "{message}");
+        let message = panic_message(|| {
+            sum_4bit_dist_table_f32_transposed(
+                n,
+                code_len,
+                &codes,
+                &vec![0.0; table_len],
+                &mut [0.0; 1],
+            )
+        });
+        assert!(message.contains("dist_table has"), "{message}");
+    }
+
+    /// Each entry point's best candidate on x86_64 and aarch64 is a SIMD one,
+    /// so a host with the features never falls through to scalar.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_every_entry_point_has_a_simd_candidate() {
+        let firsts = [
+            SUM_U16.candidates()[0].features(),
+            SUM_U32.candidates()[0].features(),
+            SUM_HACC.candidates()[0].features(),
+            SUM_TRANSPOSED.candidates()[0].features(),
+            FILTER_TRANSPOSED.candidates()[0].features(),
+            SUM_F32_TRANSPOSED.candidates()[0].features(),
+        ];
+        for features in firsts {
+            assert!(!features.is_empty());
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert!(!SUM_F32_ROWS.candidates()[0].features().is_empty());
         }
     }
 }

@@ -11,13 +11,16 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, SchemaRef};
 use arrow_select::take::take;
+use datafusion::catalog::Session;
 use datafusion::common::{
     Column, DFSchema, DataFusionError, Result as DFResult, TableReference,
-    tree_node::{Transformed, TransformedResult, TreeNode},
+    tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
 };
-use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
+    apply_expression_roots,
     metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet},
     stream::RecordBatchStreamAdapter,
 };
@@ -72,7 +75,7 @@ impl MergeConditionExec {
         dataset: Arc<Dataset>,
         update_if: Option<Expr>,
         delete_if: Option<Expr>,
-        session: &SessionState,
+        session: &dyn Session,
     ) -> DFResult<Self> {
         let physical_schema = input.schema();
         let physical_names = physical_schema.fields().iter().map(|f| f.name());
@@ -148,7 +151,7 @@ impl MergeConditionExec {
                     (qualifier.cloned(), field.clone())
                 })
                 .collect(),
-            Default::default(),
+            std::collections::HashMap::new(),
         )?;
         let eval_df_schema = match &take {
             Some(take) => read.join(&DFSchema::try_from_qualified_schema(
@@ -158,7 +161,19 @@ impl MergeConditionExec {
             None => read,
         };
         let eval_schema: SchemaRef = Arc::new(eval_df_schema.as_arrow().clone());
+        // `create_physical_expr` only coerces, and some functions, such as
+        // `coalesce`, cannot be executed before they are simplified.
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(Arc::new(eval_df_schema.clone()))
+                .with_config_options(Arc::new(session.config_options().clone()))
+                .with_query_execution_start_time(
+                    session.execution_props().query_execution_start_time,
+                )
+                .build(),
+        );
         let physical = |condition: Expr, clause: &str| -> DFResult<Arc<dyn PhysicalExpr>> {
+            let condition = simplifier.simplify(simplifier.coerce(condition, &eval_df_schema)?)?;
             let condition = session.create_physical_expr(condition, &eval_df_schema)?;
             let data_type = condition.data_type(eval_schema.as_ref())?;
             if data_type != DataType::Boolean {
@@ -405,6 +420,18 @@ impl ExecutionPlan for MergeConditionExec {
         vec![false]
     }
 
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DFResult<TreeNodeRecursion>,
+    ) -> DFResult<TreeNodeRecursion> {
+        apply_expression_roots(
+            self.evaluator
+                .update_if
+                .iter()
+                .chain(self.evaluator.delete_if.iter()),
+            f,
+        )
+    }
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,

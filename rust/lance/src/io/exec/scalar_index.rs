@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter};
 use crate::{
     Dataset,
-    dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids},
+    dataset::{
+        fragment::FileFragment,
+        rowids::{
+            load_row_id_sequences, translate_addr_treemap_to_row_ids,
+            translate_row_id_mask_to_row_addrs, translate_row_id_plain_mask_to_row_addrs,
+        },
+    },
     index::{
         prefilter::DatasetPreFilter,
         scalar_logical::{
@@ -17,8 +23,9 @@ use crate::{
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
 use arrow_schema::{Schema, SchemaRef};
-use async_recursion::async_recursion;
 use async_trait::async_trait;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::{
     execution::memory_pool::{MemoryConsumer, MemoryReservation},
     physical_plan::{
@@ -30,24 +37,36 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use datafusion_physical_expr::EquivalenceProperties;
-use futures::{StreamExt, TryFutureExt, TryStreamExt, stream::BoxStream};
-use lance_core::{Error, ROW_ID_FIELD, Result, deepsize::DeepSizeOf, utils::address::RowAddress};
+use futures::{
+    FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::BoxFuture, stream::BoxStream,
+};
+use lance_core::{
+    Error, ROW_ADDR_FIELD, ROW_ID_FIELD, Result,
+    deepsize::DeepSizeOf,
+    utils::{address::RowAddress, deletion::DeletionVector},
+};
 use lance_datafusion::{
     chunker::break_stream,
+    signed_zero::zero_encodings,
     utils::{
-        ExecutionPlanMetricsSetExt, SCALAR_INDEX_SEARCH_TIME_METRIC, SCALAR_INDEX_SER_TIME_METRIC,
+        ExecutionPlanMetricsSetExt, SCALAR_INDEX_MAX_ALLOWED_METRIC,
+        SCALAR_INDEX_MAX_BLOCKED_METRIC, SCALAR_INDEX_MIN_ALLOWED_METRIC,
+        SCALAR_INDEX_MIN_BLOCKED_METRIC, SCALAR_INDEX_SEARCH_TIME_METRIC,
+        SCALAR_INDEX_SER_TIME_METRIC,
     },
 };
 use lance_index::{
+    Index, IndexType,
     metrics::MetricsCollector,
     scalar::{
-        SargableQuery, ScalarIndex,
+        AnyQuery, CreatedIndex, IndexStore, OldIndexDataFilter, SargableQuery, ScalarIndex,
+        ScalarIndexParams, SearchOptions, SearchResult, UpdateCriteria,
         expression::{ScalarIndexExpr, ScalarIndexLoader, ScalarIndexSearch},
     },
 };
 use lance_select::{
-    IndexExprResult, NullableIndexExprResult, NullableRowAddrMask, NullableRowAddrSet, RowAddrMask,
-    RowAddrTreeMap, RowSetOps, result::IndexExprResultWireFormat,
+    IndexExprResult, MaskDomain, NullableIndexExprResult, NullableRowAddrSet, RowAddrMask,
+    RowAddrSelection, RowAddrTreeMap, RowSetOps, result::IndexExprResultWireFormat,
 };
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
@@ -64,27 +83,192 @@ impl ScalarIndexLoader for Dataset {
         open_named_scalar_index(self, column, index_name, metrics).await
     }
 
-    async fn row_addr_result_to_row_ids(
+    async fn row_id_result_to_row_addrs(
         &self,
         result: NullableIndexExprResult,
     ) -> Result<NullableIndexExprResult> {
         // Addresses and row ids only diverge under stable row ids; otherwise the
-        // address is the row id and there is nothing to translate.
+        // id is the address and there is nothing to translate.
         if !self.manifest.uses_stable_row_ids() {
-            return Ok(result);
+            return Ok(result.with_domain(MaskDomain::RowAddress));
         }
 
-        let NullableIndexExprResult { lower, upper, .. } = result;
-        let lower = translate_addr_mask_to_row_ids(self, lower).await?;
-        let upper = translate_addr_mask_to_row_ids(self, upper).await?;
-        Ok(NullableIndexExprResult::new(lower, upper))
+        result
+            .try_map(|mask| translate_row_id_mask_to_row_addrs(self, mask))
+            .await
+            .map(|r| r.with_domain(MaskDomain::RowAddress))
     }
 }
 
-struct ScopedScalarIndexLoader<'a> {
+fn restrict_treemap_to_fragments(rows: &mut RowAddrTreeMap, fragments: &RoaringBitmap) {
+    let covered = rows
+        .iter()
+        .map(|(fragment, _)| *fragment)
+        .filter(|fragment| fragments.contains(*fragment))
+        .collect::<Vec<_>>();
+    rows.retain_fragments(covered);
+}
+
+fn restrict_search_result_to_fragments(
+    result: SearchResult,
+    fragments: &RoaringBitmap,
+) -> SearchResult {
+    let restrict = |set: NullableRowAddrSet| {
+        if set.selected_rows().is_empty() && set.null_rows().is_empty() {
+            return set;
+        }
+        let (mut selected, mut nulls) = set.into_parts();
+        restrict_treemap_to_fragments(&mut selected, fragments);
+        restrict_treemap_to_fragments(&mut nulls, fragments);
+        NullableRowAddrSet::new(selected, nulls)
+    };
+    match result {
+        SearchResult::Exact(set) => SearchResult::Exact(restrict(set)),
+        SearchResult::AtMost(set) => SearchResult::AtMost(restrict(set)),
+        SearchResult::AtLeast(set) => SearchResult::AtLeast(restrict(set)),
+    }
+}
+
+/// Query-time wrapper that restricts physical-address [`SearchResult`] hits to
+/// a scan's `fragment_scope` while preserving the inner index's native row domain.
+#[derive(Debug)]
+struct FragmentScopedScalarIndex {
+    inner: Arc<dyn ScalarIndex>,
+    fragments: RoaringBitmap,
+}
+
+impl DeepSizeOf for FragmentScopedScalarIndex {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context) + self.fragments.serialized_size()
+    }
+}
+
+#[async_trait]
+impl Index for FragmentScopedScalarIndex {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_index(self: Arc<Self>) -> Arc<dyn Index> {
+        self
+    }
+
+    fn statistics(&self) -> Result<serde_json::Value> {
+        self.inner.statistics()
+    }
+
+    async fn prewarm(&self) -> Result<()> {
+        self.inner.prewarm().await
+    }
+
+    fn index_type(&self) -> IndexType {
+        self.inner.index_type()
+    }
+
+    async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+        self.inner.calculate_included_frags().await
+    }
+}
+
+#[async_trait]
+impl ScalarIndex for FragmentScopedScalarIndex {
+    async fn search(
+        &self,
+        query: &dyn AnyQuery,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<SearchResult> {
+        self.search_with_options(query, SearchOptions::default(), metrics)
+            .await
+    }
+
+    async fn search_with_options(
+        &self,
+        query: &dyn AnyQuery,
+        options: SearchOptions,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<SearchResult> {
+        let result = self
+            .inner
+            .search_with_options(query, options, metrics)
+            .await?;
+        Ok(restrict_search_result_to_fragments(result, &self.fragments))
+    }
+
+    fn results_are_row_addresses(&self) -> bool {
+        self.inner.results_are_row_addresses()
+    }
+
+    async fn remap(
+        &self,
+        _mapping: &lance_core::utils::row_addr_remap::RowAddrRemap,
+        _dest_store: &dyn IndexStore,
+    ) -> Result<CreatedIndex> {
+        Err(Error::not_supported(
+            "FragmentScopedScalarIndex is a query-time wrapper and does not support remap",
+        ))
+    }
+
+    async fn update(
+        &self,
+        _new_data: datafusion::physical_plan::SendableRecordBatchStream,
+        _dest_store: &dyn IndexStore,
+        _old_data_filter: Option<OldIndexDataFilter>,
+    ) -> Result<CreatedIndex> {
+        Err(Error::not_supported(
+            "FragmentScopedScalarIndex is a query-time wrapper and does not support update",
+        ))
+    }
+
+    fn update_criteria(&self) -> UpdateCriteria {
+        self.inner.update_criteria()
+    }
+
+    fn derive_index_params(&self) -> Result<ScalarIndexParams> {
+        self.inner.derive_index_params()
+    }
+}
+
+pub(crate) struct ScopedScalarIndexLoader<'a> {
     dataset: &'a Dataset,
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
+    leaf_fragments: Option<&'a RoaringBitmap>,
+}
+
+impl<'a> ScopedScalarIndexLoader<'a> {
+    pub(crate) fn for_expr(
+        expr: &ScalarIndexExpr,
+        dataset: &'a Dataset,
+        fragments: Option<&'a RoaringBitmap>,
+        segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
+    ) -> Self {
+        let leaf_fragments = fragments.filter(|scope| {
+            *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
+        });
+        Self {
+            dataset,
+            fragments,
+            segment_uuids,
+            leaf_fragments,
+        }
+    }
+
+    // NOT can turn leaf hits into exclusions outside the fragment scope.
+    // Sibling leaves can also affect those exclusions, e.g. (NOT a) OR b.
+    fn contains_negation(expr: &ScalarIndexExpr) -> bool {
+        let mut pending = vec![expr];
+        while let Some(node) = pending.pop() {
+            match node {
+                ScalarIndexExpr::Not(_) => return true,
+                ScalarIndexExpr::And(lhs, rhs) | ScalarIndexExpr::Or(lhs, rhs) => {
+                    pending.push(lhs);
+                    pending.push(rhs);
+                }
+                ScalarIndexExpr::Query(_) => {}
+            }
+        }
+        false
+    }
 }
 
 #[async_trait]
@@ -95,7 +279,7 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         index_name: &str,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        open_scalar_index_segments(
+        let index = open_scalar_index_segments(
             self.dataset,
             column,
             index_name,
@@ -103,50 +287,109 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
             self.segment_uuids,
             metrics,
         )
-        .await
+        .await?;
+        // Without stable row IDs, native row IDs can be scoped as addresses.
+        if let Some(fragments) = self.leaf_fragments
+            && (index.results_are_row_addresses() || !self.dataset.manifest.uses_stable_row_ids())
+        {
+            return Ok(Arc::new(FragmentScopedScalarIndex {
+                inner: index,
+                fragments: fragments.clone(),
+            }));
+        }
+        Ok(index)
     }
 
-    async fn row_addr_result_to_row_ids(
+    async fn row_id_result_to_row_addrs(
         &self,
         result: NullableIndexExprResult,
     ) -> Result<NullableIndexExprResult> {
-        self.dataset.row_addr_result_to_row_ids(result).await
+        self.dataset.row_id_result_to_row_addrs(result).await
     }
 }
 
-/// Translate an address-domain [`NullableRowAddrMask`] into the row-id domain
+/// Finalize an [`IndexExprResult`] to row-address domain, converting via the
+/// dataset's fragment lookups if it is currently row-id domain (e.g. a lone
+/// Inverted/NGram/MinHashLSH predicate, or a legacy pre-migration BTree/Bitmap
+/// segment, with no address-domain sibling to force conversion during `And`/
+/// `Or` combination — see `ScalarIndexExpr::evaluate_with_options`). A no-op
+/// when already row-address domain, which is the common case.
+pub(crate) async fn finalize_to_row_addrs(
+    dataset: &Dataset,
+    result: IndexExprResult,
+) -> Result<IndexExprResult> {
+    if result.domain == MaskDomain::RowAddress {
+        return Ok(result);
+    }
+    result
+        .try_map(|mask| translate_row_id_plain_mask_to_row_addrs(dataset, mask))
+        .await
+        .map(|r| r.with_domain(MaskDomain::RowAddress))
+}
+
+/// Finalize an [`IndexExprResult`] to row-id domain, converting via the
+/// dataset's per-fragment row-id sequences if it is currently row-address
+/// domain. A no-op when already row-id domain (including every
+/// non-stable-row-id dataset, where address and id coincide).
 ///
-/// Address-domain index results are always positive allow-lists (`AtMost`), so
-/// a block-list here would mean a boolean op was applied before translation,
-/// which is unsupported.
-async fn translate_addr_mask_to_row_ids(
+/// This loads the touched fragments' row-id sequences for [`MaterializeIndexExec`],
+/// whose take-by-id contract genuinely needs row ids, and for
+/// [`super::prefilter_union::PrefilterUnionExec`], whose `missing` branch is
+/// pinned to row-id domain (see that module); the fast path to
+/// [`super::filtered_read::FilteredReadExec`] never calls this.
+pub(crate) async fn finalize_to_row_ids(
     dataset: &Dataset,
-    mask: NullableRowAddrMask,
-) -> Result<NullableRowAddrMask> {
+    result: IndexExprResult,
+) -> Result<IndexExprResult> {
+    if result.domain == MaskDomain::RowId || !dataset.manifest.uses_stable_row_ids() {
+        return Ok(result.with_domain(MaskDomain::RowId));
+    }
+    result
+        .try_map(|mask| translate_physical_mask_to_row_ids(dataset, mask))
+        .await
+        .map(|r| r.with_domain(MaskDomain::RowId))
+}
+
+// Translate only the named rows and preserve the polarity of the mask.
+async fn translate_physical_mask_to_row_ids(
+    dataset: &Dataset,
+    mask: RowAddrMask,
+) -> Result<RowAddrMask> {
     match mask {
-        NullableRowAddrMask::AllowList(set) => Ok(NullableRowAddrMask::AllowList(
-            translate_addr_set_to_row_ids(dataset, set).await?,
+        RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
+            translate_addr_treemap_to_row_ids(dataset, &set).await?,
         )),
-        NullableRowAddrMask::BlockList(_) => Err(Error::internal(
-            "cannot translate a block-list address mask to the row-id domain",
+        RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
+            translate_addr_treemap_to_row_ids(dataset, &set).await?,
         )),
     }
 }
 
-async fn translate_addr_set_to_row_ids(
+/// Convert a physical-address upper bound to the row IDs used by vector indices.
+/// A shared scalar index segment can list addresses outside its query coverage;
+/// drop those allow-list entries before opening their row-id or deletion files.
+/// Keep all exclusions: removing a block-list entry would admit that row.
+pub(crate) async fn prefilter_upper_to_row_ids(
     dataset: &Dataset,
-    set: NullableRowAddrSet,
-) -> Result<NullableRowAddrSet> {
-    let selected = translate_addr_treemap_to_row_ids(dataset, set.selected_rows()).await?;
-    let nulls = translate_addr_treemap_to_row_ids(dataset, set.null_rows()).await?;
-    Ok(NullableRowAddrSet::new(selected, nulls))
+    mut upper: RowAddrMask,
+    fragments_covered: &RoaringBitmap,
+) -> Result<RowAddrMask> {
+    if let RowAddrMask::AllowList(set) = &mut upper {
+        set.retain_fragments(fragments_covered.iter());
+    }
+    if dataset.manifest.uses_stable_row_ids() {
+        translate_physical_mask_to_row_ids(dataset, upper).await
+    } else {
+        Ok(upper)
+    }
 }
 
 /// An execution node that performs a scalar index search
 ///
 /// This does not actually scan any data.  We only look through the index to determine
-/// the row ids that match the query.  The output of this node is a row id mask (serialized
-/// into a record batch)
+/// the rows that match the query.  The output of this node is a row-address mask
+/// (serialized into a record batch), finalized to that domain internally before
+/// serializing.
 ///
 /// If the actual IDs are needed then use MaterializeIndexExec instead
 #[derive(Debug)]
@@ -198,15 +441,38 @@ impl ScalarIndexExec {
 
     /// Restrict which physical scalar index segments are loaded.
     ///
-    /// This does not restrict the result mask. The consumer remains responsible for applying
-    /// the exact fragment scope, deletion mask, and any required data-level recheck.
-    pub(crate) fn with_fragment_scope(mut self, fragments: RoaringBitmap) -> Self {
+    /// For expressions without negation, physical-address leaf hits are also
+    /// bounded to `fragments`. Expressions with negation preserve hits from
+    /// shared segments so block lists retain their exclusions. Native stable
+    /// row IDs can also name rows in other fragments. The consumer applies the
+    /// exact fragment scope, deletion mask, and any data-level recheck.
+    /// Codecs can inspect this setting with [`Self::fragment_scope`].
+    ///
+    /// ```
+    /// # use lance::io::exec::scalar_index::ScalarIndexExec;
+    /// # fn scoped(exec: ScalarIndexExec) {
+    /// let exec = exec.with_fragment_scope([1].into_iter().collect());
+    /// assert!(exec.fragment_scope().unwrap().contains(1));
+    /// # }
+    /// ```
+    pub fn with_fragment_scope(mut self, fragments: RoaringBitmap) -> Self {
         self.fragment_scope = Some(Arc::new(fragments));
         self
     }
 
     /// Restrict index loading to these physical scalar index segments.
-    pub(crate) fn with_segment_uuids(mut self, segment_uuids: Arc<HashSet<uuid::Uuid>>) -> Self {
+    /// Codecs can inspect this setting with [`Self::segment_uuids`].
+    ///
+    /// ```
+    /// # use std::{collections::HashSet, sync::Arc};
+    /// # use lance::io::exec::scalar_index::ScalarIndexExec;
+    /// # use uuid::Uuid;
+    /// # fn selected(exec: ScalarIndexExec, uuid: Uuid) {
+    /// let exec = exec.with_segment_uuids(Arc::new(HashSet::from([uuid])));
+    /// assert!(exec.segment_uuids().unwrap().contains(&uuid));
+    /// # }
+    /// ```
+    pub fn with_segment_uuids(mut self, segment_uuids: Arc<HashSet<uuid::Uuid>>) -> Self {
         self.segment_uuids = Some(segment_uuids);
         self
     }
@@ -226,34 +492,130 @@ impl ScalarIndexExec {
         self.result_format
     }
 
-    #[async_recursion]
+    /// Fragment scope used for index loading and reported coverage. `None`
+    /// searches every selected segment. See [`Self::with_fragment_scope`] for
+    /// how the scope affects leaf results.
+    pub fn fragment_scope(&self) -> Option<&RoaringBitmap> {
+        self.fragment_scope.as_deref()
+    }
+
+    /// Explicit scalar segment selection to preserve across a codec round trip.
+    /// `None` searches all committed segments whose coverage intersects the scope.
+    /// See [`Self::with_segment_uuids`] for an example.
+    pub fn segment_uuids(&self) -> Option<&Arc<HashSet<uuid::Uuid>>> {
+        self.segment_uuids.as_ref()
+    }
+
+    fn unique_index_keys(index_expr: &ScalarIndexExpr) -> Vec<(&str, &str)> {
+        let mut stack = vec![index_expr];
+        let mut seen = HashSet::new();
+        let mut indices = Vec::new();
+        while let Some(node) = stack.pop() {
+            match node {
+                ScalarIndexExpr::And(lhs, rhs) | ScalarIndexExpr::Or(lhs, rhs) => {
+                    // Push rhs first so lhs is visited first.
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                ScalarIndexExpr::Not(inner) => stack.push(inner),
+                ScalarIndexExpr::Query(search_key) => {
+                    let key = (search_key.column.as_str(), search_key.index_name.as_str());
+                    if seen.insert(key) {
+                        indices.push(key);
+                    }
+                }
+            }
+        }
+        indices
+    }
+
+    /// Evaluate the same row-id upper bound consumed by a selection-vector prefilter.
+    ///
+    /// This is only used when the physical prefilter input is this node itself.
+    /// Wrapped or data-rechecked inputs must still execute their complete stream.
+    pub(crate) fn prefilter_mask_future(&self) -> BoxFuture<'static, Result<RowAddrMask>> {
+        let expr = self.expr.clone();
+        let dataset = self.dataset.clone();
+        let plan_metrics = self.metrics.clone();
+        let fragment_scope = self.fragment_scope.clone();
+        let segment_uuids = self.segment_uuids.clone();
+        async move {
+            let metrics = IndexMetrics::new(&plan_metrics, 0);
+            let (mask, domain) = {
+                let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
+                let _timer = search_time.timer();
+                match (fragment_scope.as_deref(), segment_uuids.as_deref()) {
+                    (Some(fragments), _) if fragments.is_empty() => {
+                        (RowAddrMask::allow_nothing(), MaskDomain::RowAddress)
+                    }
+                    (None, None) => expr.evaluate_prefilter(dataset.as_ref(), &metrics).await?,
+                    (fragments, segment_uuids) => {
+                        let loader = ScopedScalarIndexLoader::for_expr(
+                            &expr,
+                            dataset.as_ref(),
+                            fragments,
+                            segment_uuids,
+                        );
+                        expr.evaluate_prefilter(&loader, &metrics).await?
+                    }
+                }
+            };
+            // Match ScalarIndexExec's wire contract even if the leaf index uses
+            // stable row IDs: the coverage bitmap is in physical fragments.
+            let mask = if domain == MaskDomain::RowId {
+                translate_row_id_plain_mask_to_row_addrs(dataset.as_ref(), mask).await?
+            } else {
+                mask
+            };
+            // This consumer only owns the candidate bound. Record that bound,
+            // rather than inventing a lower-bound count or rebuilding it for metrics.
+            record_bound(
+                &mask,
+                SCALAR_INDEX_MAX_ALLOWED_METRIC,
+                SCALAR_INDEX_MAX_BLOCKED_METRIC,
+                &plan_metrics,
+            );
+            let covered =
+                Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
+            prefilter_upper_to_row_ids(dataset.as_ref(), mask, &covered).await
+        }
+        .boxed()
+    }
+
     pub async fn fragments_covered_by_index_query(
         index_expr: &ScalarIndexExpr,
         dataset: &Dataset,
     ) -> Result<RoaringBitmap> {
-        match index_expr {
-            ScalarIndexExpr::And(lhs, rhs) => {
-                Ok(Self::fragments_covered_by_index_query(lhs, dataset).await?
-                    & Self::fragments_covered_by_index_query(rhs, dataset).await?)
-            }
-            ScalarIndexExpr::Or(lhs, rhs) => {
-                Ok(Self::fragments_covered_by_index_query(lhs, dataset).await?
-                    & Self::fragments_covered_by_index_query(rhs, dataset).await?)
-            }
-            ScalarIndexExpr::Not(expr) => {
-                Self::fragments_covered_by_index_query(expr, dataset).await
-            }
-            ScalarIndexExpr::Query(search_key) => {
-                scalar_index_fragment_bitmap(dataset, &search_key.column, &search_key.index_name)
-                    .await?
-                    .ok_or_else(|| {
-                        Error::internal(format!(
-                            "Index not found even though it must have been found earlier: {}",
-                            search_key.index_name
-                        ))
-                    })
-            }
+        let indices = Self::unique_index_keys(index_expr);
+        let mut covered: Option<RoaringBitmap> = None;
+        for (column, index_name) in indices {
+            let bitmap = scalar_index_fragment_bitmap(dataset, column, index_name)
+                .await?
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "Index not found even though it must have been found earlier: {}",
+                        index_name
+                    ))
+                })?;
+            covered = Some(match covered {
+                None => bitmap,
+                Some(acc) => acc & bitmap,
+            });
         }
+        covered
+            .ok_or_else(|| Error::internal("ScalarIndexExpr must contain at least one Query leaf"))
+    }
+
+    async fn result_coverage(
+        expr: &ScalarIndexExpr,
+        dataset: &Dataset,
+        fragment_scope: Option<&RoaringBitmap>,
+    ) -> Result<RoaringBitmap> {
+        let mut covered = Self::fragments_covered_by_index_query(expr, dataset).await?;
+        if let Some(fragment_scope) = fragment_scope {
+            covered &= fragment_scope;
+        }
+        Ok(covered)
     }
 
     async fn do_execute(
@@ -272,41 +634,60 @@ impl ScalarIndexExec {
                 (Some(fragments), _) if fragments.is_empty() => {
                     IndexExprResult::exact(RowAddrMask::allow_nothing())
                 }
-                (Some(fragments), segment_uuids) => {
-                    expr.evaluate(
-                        &ScopedScalarIndexLoader {
-                            dataset: dataset.as_ref(),
-                            fragments: Some(fragments),
-                            segment_uuids,
-                        },
-                        &metrics,
-                    )
-                    .await?
-                }
-                (None, Some(segment_uuids)) => {
-                    expr.evaluate(
-                        &ScopedScalarIndexLoader {
-                            dataset: dataset.as_ref(),
-                            fragments: None,
-                            segment_uuids: Some(segment_uuids),
-                        },
-                        &metrics,
-                    )
-                    .await?
-                }
                 (None, None) => expr.evaluate(dataset.as_ref(), &metrics).await?,
+                (fragments, segment_uuids) => {
+                    let loader = ScopedScalarIndexLoader::for_expr(
+                        &expr,
+                        dataset.as_ref(),
+                        fragments,
+                        segment_uuids,
+                    );
+                    expr.evaluate(&loader, &metrics).await?
+                }
             }
         };
-        let mut fragments_covered_by_result =
-            Self::fragments_covered_by_index_query(&expr, dataset.as_ref()).await?;
-        if let Some(fragment_scope) = fragment_scope {
-            fragments_covered_by_result &= fragment_scope.as_ref();
-        }
+        // This node's output contract is a row-address mask (the wire format
+        // carries no domain bit, so every producer must agree): finalize here
+        // rather than inside `evaluate` so a subtree that's entirely
+        // address-domain already (the common, and now fast, case) never pays
+        // a conversion.
+        let query_result = finalize_to_row_addrs(dataset.as_ref(), query_result).await?;
+        Self::record_match_bounds(&query_result, &plan_metrics);
+        let fragments_covered_by_result =
+            Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
         {
             let ser_time = plan_metrics.new_time(SCALAR_INDEX_SER_TIME_METRIC, 0);
             let _timer = ser_time.timer();
             query_result.serialize(&fragments_covered_by_result, result_format)
         }
+    }
+
+    /// Record how many rows each bound of the index result covers
+    ///
+    /// The node serializes the result into a two-row batch regardless of how
+    /// selective the query was, so `output_rows` is always 2.  These metrics
+    /// describe the two bounds instead: `min_*` sizes the lower bound (rows
+    /// guaranteed to match) and `max_*` the upper bound (rows that may match).
+    ///
+    /// Each bound is a mask that either allows or blocks the rows it names, and
+    /// the metric is suffixed to match, so exactly two of the four are
+    /// reported.  A block list is not converted into a number of matching rows
+    /// because that needs the count of rows the scan will actually consider,
+    /// which is more than this node can know; deletions are only one of the
+    /// things that take rows out of a scan.
+    fn record_match_bounds(result: &IndexExprResult, plan_metrics: &ExecutionPlanMetricsSet) {
+        record_bound(
+            &result.lower,
+            SCALAR_INDEX_MIN_ALLOWED_METRIC,
+            SCALAR_INDEX_MIN_BLOCKED_METRIC,
+            plan_metrics,
+        );
+        record_bound(
+            &result.upper,
+            SCALAR_INDEX_MAX_ALLOWED_METRIC,
+            SCALAR_INDEX_MAX_BLOCKED_METRIC,
+            plan_metrics,
+        );
     }
 }
 
@@ -321,6 +702,13 @@ impl ExecutionPlan for ScalarIndexExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>,
+    ) -> datafusion::error::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -384,8 +772,30 @@ impl ExecutionPlan for ScalarIndexExec {
     }
 }
 
+/// Record the size of one bound under the metric matching how it selects rows
+///
+/// A mask that selects whole fragments does not know how many rows it names, in
+/// which case nothing is recorded rather than a guess.
+fn record_bound(
+    mask: &RowAddrMask,
+    allowed_metric: &'static str,
+    blocked_metric: &'static str,
+    plan_metrics: &ExecutionPlanMetricsSet,
+) {
+    let (metric, rows) = match mask {
+        RowAddrMask::AllowList(allowed) => (allowed_metric, allowed.len()),
+        RowAddrMask::BlockList(blocked) => (blocked_metric, blocked.len()),
+    };
+    if let Some(rows) = rows {
+        plan_metrics.new_count(metric, 0).add(rows as usize);
+    }
+}
+
 pub static INDEX_LOOKUP_SCHEMA: LazyLock<SchemaRef> =
     LazyLock::new(|| Arc::new(Schema::new(vec![ROW_ID_FIELD.clone()])));
+
+static INDEX_LOOKUP_ROW_ADDR_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| Arc::new(Schema::new(vec![ROW_ADDR_FIELD.clone()])));
 
 /// A single scalar-index lookup used by [`MapIndexExec`].
 ///
@@ -483,6 +893,275 @@ impl IndexLookup {
     }
 }
 
+type FragmentFilterEntry = (u64, Option<Arc<DeletionVector>>);
+
+#[derive(Debug)]
+struct AddressFilterState {
+    dataset: Arc<Dataset>,
+    fragment_bitmap: RoaringBitmap,
+    /// Live manifest fragments keyed by fragment_id (last descriptor wins).
+    live_fragments: HashMap<u32, Fragment>,
+    /// Lazily loaded `(trusted_physical_rows, deletion_vector)` per touched
+    /// fragment, reused across batches within one `MapIndexExec` stream.
+    fragment_cache: tokio::sync::Mutex<HashMap<u32, FragmentFilterEntry>>,
+    overlay_block: Option<RowAddrMask>,
+}
+
+impl AddressFilterState {
+    fn new(
+        dataset: Arc<Dataset>,
+        fragment_bitmap: RoaringBitmap,
+        overlay_block: Option<RowAddrMask>,
+    ) -> Self {
+        let live_fragments = dataset
+            .fragments()
+            .iter()
+            .map(|frag| (frag.id as u32, frag.clone()))
+            .collect();
+        Self {
+            dataset,
+            fragment_bitmap,
+            live_fragments,
+            fragment_cache: tokio::sync::Mutex::new(HashMap::new()),
+            overlay_block,
+        }
+    }
+
+    async fn load_fragments(
+        &self,
+        fragment_ids: &[u32],
+    ) -> Result<HashMap<u32, FragmentFilterEntry>> {
+        let mut resolved = HashMap::with_capacity(fragment_ids.len());
+        let mut missing = Vec::new();
+        {
+            let cache = self.fragment_cache.lock().await;
+            for &frag_id in fragment_ids {
+                if let Some(entry) = cache.get(&frag_id) {
+                    resolved.insert(frag_id, entry.clone());
+                } else if self.live_fragments.contains_key(&frag_id) {
+                    missing.push(frag_id);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(resolved);
+        }
+        let has_writer_version = self.dataset.manifest.writer_version.is_some();
+        let io_parallelism = self.dataset.table_state.object_store.io_parallelism();
+        let loaded: Vec<(u32, u64, Option<Arc<DeletionVector>>)> = futures::stream::iter(missing)
+            .map(|frag_id| {
+                let dataset = self.dataset.clone();
+                let frag = self.live_fragments[&frag_id].clone();
+                async move {
+                    let file_fragment = FileFragment::new(dataset, frag.clone());
+                    let physical_rows = match (has_writer_version, frag.physical_rows) {
+                        (true, Some(n)) => n as u64,
+                        _ => file_fragment.physical_rows().await? as u64,
+                    };
+                    let deletion_vector = if frag.deletion_file.is_some() {
+                        file_fragment.get_deletion_vector().await?
+                    } else {
+                        None
+                    };
+                    Ok::<_, Error>((frag_id, physical_rows, deletion_vector))
+                }
+            })
+            .buffer_unordered(io_parallelism)
+            .try_collect()
+            .await?;
+
+        let mut cache = self.fragment_cache.lock().await;
+        for (frag_id, physical_rows, deletion_vector) in loaded {
+            let entry = (physical_rows, deletion_vector);
+            cache.insert(frag_id, entry.clone());
+            resolved.insert(frag_id, entry);
+        }
+        Ok(resolved)
+    }
+
+    fn subtract_deletion_vector(offsets: &mut RoaringBitmap, dv: &DeletionVector) {
+        match dv {
+            DeletionVector::NoDeletions => {}
+            DeletionVector::Bitmap(bm) => {
+                *offsets -= bm;
+            }
+            DeletionVector::Set(set) => {
+                if (offsets.len() as usize) <= set.len() {
+                    let to_remove: Vec<u32> =
+                        offsets.iter().filter(|off| set.contains(off)).collect();
+                    for off in to_remove {
+                        offsets.remove(off);
+                    }
+                } else {
+                    for &off in set {
+                        offsets.remove(off);
+                    }
+                }
+            }
+        }
+    }
+
+    fn validate_offsets_in_bounds(
+        frag_id: u32,
+        offsets: &RoaringBitmap,
+        physical_rows: u64,
+    ) -> Result<()> {
+        if let Some(max_off) = offsets.max()
+            && u64::from(max_off) >= physical_rows
+        {
+            let first_oob = u32::try_from(physical_rows)
+                .ok()
+                .and_then(|start| offsets.range(start..).next())
+                .unwrap_or(max_off);
+            return Err(Error::internal(format!(
+                "fragment_id={frag_id} index hit physical_offset={first_oob} \
+                 exceeds physical_rows={physical_rows}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn apply_overlay_to_fragment(&self, frag_id: u32, offsets: &mut RoaringBitmap) {
+        let Some(overlay) = self.overlay_block.as_ref() else {
+            return;
+        };
+        match overlay {
+            RowAddrMask::BlockList(blocked) => match blocked.get(&frag_id) {
+                Some(RowAddrSelection::Full) => offsets.clear(),
+                Some(RowAddrSelection::Partial(bm)) => *offsets -= bm,
+                None => {}
+            },
+            RowAddrMask::AllowList(allowed) => match allowed.get(&frag_id) {
+                Some(RowAddrSelection::Full) => {}
+                Some(RowAddrSelection::Partial(bm)) => *offsets &= bm,
+                None => offsets.clear(),
+            },
+        }
+    }
+
+    async fn filter_mask(&self, mask: RowAddrMask) -> Result<RowAddrTreeMap> {
+        let can_fast_path = match &mask {
+            RowAddrMask::AllowList(rows) => !rows.iter().any(|(frag_id, sel)| {
+                self.fragment_bitmap.contains(*frag_id)
+                    && self.live_fragments.contains_key(frag_id)
+                    && matches!(sel, RowAddrSelection::Full)
+            }),
+            RowAddrMask::BlockList(_) => false,
+        };
+
+        if can_fast_path {
+            let RowAddrMask::AllowList(mut rows) = mask else {
+                unreachable!("fast path checked AllowList above")
+            };
+            let kept: Vec<u32> = rows
+                .iter()
+                .map(|(&frag_id, _)| frag_id)
+                .filter(|frag_id| {
+                    self.fragment_bitmap.contains(*frag_id)
+                        && self.live_fragments.contains_key(frag_id)
+                })
+                .collect();
+            rows.retain_fragments(kept);
+            if let Some(overlay) = self.overlay_block.as_ref() {
+                rows.mask(overlay);
+            }
+            let touched: Vec<u32> = rows.iter().map(|(&frag_id, _)| frag_id).collect();
+            if touched.is_empty() {
+                return Ok(RowAddrTreeMap::new());
+            }
+            let states = self.load_fragments(&touched).await?;
+            let mut filtered = RowAddrTreeMap::new();
+            for (&frag_id, sel) in rows.iter() {
+                let Some((physical_rows, dv)) = states.get(&frag_id) else {
+                    continue;
+                };
+                let RowAddrSelection::Partial(offsets) = sel else {
+                    unreachable!("fast path verified no Full entries remain")
+                };
+                let mut surviving = offsets.clone();
+                if let Some(dv) = dv.as_deref() {
+                    Self::subtract_deletion_vector(&mut surviving, dv);
+                }
+                Self::validate_offsets_in_bounds(frag_id, &surviving, *physical_rows)?;
+                if !surviving.is_empty() {
+                    filtered.insert_bitmap(frag_id, surviving);
+                }
+            }
+            return Ok(filtered);
+        }
+
+        // Self-contained fallback for `BlockList` or `AllowList` with `Full`
+        // entries: expand over covered live fragments using trusted physical
+        // row bounds so the output is always a finite enumerable `AllowList`.
+        let covered_live: Vec<u32> = self
+            .fragment_bitmap
+            .iter()
+            .filter(|frag_id| self.live_fragments.contains_key(frag_id))
+            .collect();
+        if covered_live.is_empty() {
+            return Ok(RowAddrTreeMap::new());
+        }
+        let states = self.load_fragments(&covered_live).await?;
+        let mut filtered = RowAddrTreeMap::new();
+        for frag_id in covered_live {
+            let Some((physical_rows, dv)) = states.get(&frag_id) else {
+                continue;
+            };
+            let physical_end = u32::try_from(*physical_rows).map_err(|_| {
+                Error::internal(format!(
+                    "fragment_id={frag_id} physical_rows={physical_rows} exceeds u32::MAX"
+                ))
+            })?;
+            let mut offsets = match &mask {
+                RowAddrMask::AllowList(allow) => match allow.get(&frag_id) {
+                    None => continue,
+                    Some(RowAddrSelection::Full) => {
+                        let mut bm = RoaringBitmap::new();
+                        bm.insert_range(0..physical_end);
+                        bm
+                    }
+                    Some(RowAddrSelection::Partial(p)) => p.clone(),
+                },
+                RowAddrMask::BlockList(block) => match block.get(&frag_id) {
+                    Some(RowAddrSelection::Full) => continue,
+                    None => {
+                        let mut bm = RoaringBitmap::new();
+                        bm.insert_range(0..physical_end);
+                        bm
+                    }
+                    Some(RowAddrSelection::Partial(b)) => {
+                        let mut bm = RoaringBitmap::new();
+                        bm.insert_range(0..physical_end);
+                        bm -= b;
+                        bm
+                    }
+                },
+            };
+            self.apply_overlay_to_fragment(frag_id, &mut offsets);
+            if let Some(dv) = dv.as_deref() {
+                Self::subtract_deletion_vector(&mut offsets, dv);
+            }
+            if matches!(&mask, RowAddrMask::AllowList(allow) if matches!(allow.get(&frag_id), Some(RowAddrSelection::Partial(_))))
+            {
+                Self::validate_offsets_in_bounds(frag_id, &offsets, *physical_rows)?;
+            }
+            if !offsets.is_empty() {
+                filtered.insert_bitmap(frag_id, offsets);
+            }
+        }
+        Ok(filtered)
+    }
+}
+
+#[derive(Clone)]
+enum MapIndexFilterState {
+    RowId {
+        deletion_mask: Option<Arc<RowAddrMask>>,
+        overlay_block: Option<RowAddrMask>,
+    },
+    RowAddress(Arc<AddressFilterState>),
+}
+
 /// An execution node that translates index values into row addresses
 ///
 /// This can be combined with TakeExec to perform an "indexed take".
@@ -501,6 +1180,8 @@ pub struct MapIndexExec {
     dataset: Arc<Dataset>,
     lookups: Vec<IndexLookup>,
     input: Arc<dyn ExecutionPlan>,
+    output_domain: MaskDomain,
+    overlay_block: Option<RowAddrMask>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -542,6 +1223,13 @@ impl MapIndexExec {
         )
     }
 
+    fn output_schema(domain: MaskDomain) -> SchemaRef {
+        match domain {
+            MaskDomain::RowId => INDEX_LOOKUP_SCHEMA.clone(),
+            MaskDomain::RowAddress => INDEX_LOOKUP_ROW_ADDR_SCHEMA.clone(),
+        }
+    }
+
     /// Build a `MapIndexExec` that probes one or more scalar indices and emits
     /// an upper bound on the row addresses matching every one of them (see the
     /// type docs). `lookups` must be non-empty and `input` must produce one
@@ -555,8 +1243,9 @@ impl MapIndexExec {
             !lookups.is_empty(),
             "MapIndexExec requires at least one index lookup"
         );
+        let output_domain = MaskDomain::RowId;
         let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(INDEX_LOOKUP_SCHEMA.clone()),
+            EquivalenceProperties::new(Self::output_schema(output_domain)),
             Partitioning::RoundRobinBatch(1),
             EmissionType::Incremental,
             Boundedness::Bounded,
@@ -565,16 +1254,40 @@ impl MapIndexExec {
             dataset,
             lookups,
             input,
+            output_domain,
+            overlay_block: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 
+    /// Emit physical `_rowaddr` values directly instead of translating to
+    /// `_rowid`, avoiding row-id round trips when feeding `FilteredReadExec`.
+    pub(crate) fn with_row_addr_output(mut self) -> Self {
+        self.output_domain = MaskDomain::RowAddress;
+        self.properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Self::output_schema(self.output_domain)),
+            Partitioning::RoundRobinBatch(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        self
+    }
+
+    /// Block overlay-stale rows in this node's output domain.
+    pub(crate) fn with_overlay_block(mut self, block: RowAddrMask) -> Self {
+        self.overlay_block = Some(block);
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn build_stream(
         input: datafusion::physical_plan::SendableRecordBatchStream,
         partition: usize,
         dataset: Arc<Dataset>,
         lookups: Vec<IndexLookup>,
+        output_domain: MaskDomain,
+        overlay_block: Option<RowAddrMask>,
         index_metrics: Arc<IndexMetrics>,
         metrics_set: ExecutionPlanMetricsSet,
         candidate_reservation: MemoryReservation,
@@ -608,20 +1321,36 @@ impl MapIndexExec {
             });
         }
         let fragment_bitmap = fragment_bitmap.expect("MapIndexExec built with no lookups");
-        let deletion_mask_fut =
-            DatasetPreFilter::create_restricted_deletion_mask(dataset.clone(), fragment_bitmap);
-        let deletion_mask = if let Some(fut) = deletion_mask_fut {
-            Some(fut.await?)
-        } else {
-            None
+        let output_schema = Self::output_schema(output_domain);
+        let filter_state = match output_domain {
+            MaskDomain::RowId => {
+                let deletion_mask_fut = DatasetPreFilter::create_restricted_deletion_mask(
+                    dataset.clone(),
+                    fragment_bitmap,
+                );
+                let deletion_mask = if let Some(fut) = deletion_mask_fut {
+                    Some(fut.await?)
+                } else {
+                    None
+                };
+                MapIndexFilterState::RowId {
+                    deletion_mask,
+                    overlay_block,
+                }
+            }
+            MaskDomain::RowAddress => MapIndexFilterState::RowAddress(Arc::new(
+                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block),
+            )),
         };
 
         let baseline = BaselineMetrics::new(&metrics_set, partition);
         let elapsed_compute = baseline.elapsed_compute().clone();
+        let map_output_schema = output_schema.clone();
         let stream = input.then(move |batch_result| {
             let lookups = lookups.clone();
             let dataset = dataset.clone();
-            let deletion_mask = deletion_mask.clone();
+            let filter_state = filter_state.clone();
+            let output_schema = map_output_schema.clone();
             let metrics = index_metrics.clone();
             let elapsed_compute = elapsed_compute.clone();
             async move {
@@ -630,10 +1359,20 @@ impl MapIndexExec {
                 // the per-batch sargable index evaluation, which is the work
                 // we want attributed here.
                 let _t = elapsed_compute.timer();
-                Self::map_batch(lookups, dataset, deletion_mask, batch, metrics).await
+                Self::map_batch(
+                    lookups,
+                    dataset,
+                    output_domain,
+                    filter_state,
+                    output_schema,
+                    batch,
+                    metrics,
+                )
+                .await
             }
         });
         let mut distinct_row_addrs = DistinctRowAddrs::new(candidate_reservation);
+        let dedup_schema = output_schema.clone();
         let stream = stream.and_then(move |batch| {
             // Each batch's index result is already a set. Retain first
             // occurrences here to make the complete candidate stream a set too.
@@ -641,7 +1380,7 @@ impl MapIndexExec {
             let result = distinct_row_addrs
                 .retain_unseen(row_addrs)
                 .and_then(|unseen| {
-                    RecordBatch::try_new(INDEX_LOOKUP_SCHEMA.clone(), vec![Arc::new(unseen)])
+                    RecordBatch::try_new(dedup_schema.clone(), vec![Arc::new(unseen)])
                         .map_err(datafusion::error::DataFusionError::from)
                 });
             futures::future::ready(result)
@@ -654,7 +1393,7 @@ impl MapIndexExec {
             }
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            INDEX_LOOKUP_SCHEMA.clone(),
+            output_schema,
             stream,
         )))
     }
@@ -669,24 +1408,57 @@ impl MapIndexExec {
     ///
     /// One NULL survives dedupe on purpose: an index reads a NULL in the list
     /// as "also match null rows", which is a flag rather than a count.
-    fn key_values(column: &ArrayRef, dedupe: bool) -> datafusion::error::Result<Vec<ScalarValue>> {
+    ///
+    /// A float zero is looked up under both encodings. The index compares keys
+    /// by encoding, but the hash join downstream matches `-0.0` and `+0.0` per
+    /// IEEE 754, so probing one encoding would miss rows the join would match.
+    fn key_values(column: &ArrayRef, dedupe: bool) -> datafusion::error::Result<ArrayRef> {
+        if column.is_empty() {
+            return Ok(Arc::clone(column));
+        }
+        if !column.data_type().is_floating() {
+            if !dedupe {
+                return Ok(Arc::clone(column));
+            }
+            let mut seen = HashSet::with_capacity(column.len());
+            let mut rows = Vec::with_capacity(column.len());
+            for row in 0..column.len() {
+                if seen.insert(ScalarValue::try_from_array(column, row)?) {
+                    rows.push(row as u64);
+                }
+            }
+            if rows.len() == column.len() {
+                return Ok(Arc::clone(column));
+            }
+            // Taking rows preserves dictionary keys even when the row count exceeds
+            // the dictionary key type's range.
+            return Ok(arrow::compute::take(
+                column,
+                &UInt64Array::from(rows),
+                None,
+            )?);
+        }
         let mut values = Vec::with_capacity(column.len());
         let mut seen = HashSet::with_capacity(if dedupe { column.len() } else { 0 });
+        let mut push = |value: ScalarValue| {
+            if !dedupe || seen.insert(value.clone()) {
+                values.push(value);
+            }
+        };
         for row in 0..column.len() {
             let value = ScalarValue::try_from_array(column, row)?;
-            if dedupe {
-                if seen.contains(&value) {
-                    continue;
-                }
-                seen.insert(value.clone());
+            if let Some((negative, positive)) = zero_encodings(&value) {
+                push(negative);
+                push(positive);
+            } else {
+                push(value);
             }
-            values.push(value);
         }
-        Ok(values)
+        ScalarValue::iter_to_array(values)
     }
 
     /// Build the `IsIn` query for one join key against its matching index.
-    fn build_key_query(lookup: &IndexLookup, values: Vec<ScalarValue>) -> ScalarIndexExpr {
+    fn build_key_query(lookup: &IndexLookup, values: ArrayRef) -> ScalarIndexExpr {
         ScalarIndexExpr::Query(ScalarIndexSearch {
             column: lookup.column.clone(),
             index_name: lookup.index_name.clone(),
@@ -701,7 +1473,9 @@ impl MapIndexExec {
     async fn map_batch(
         lookups: Vec<IndexLookup>,
         dataset: Arc<Dataset>,
-        deletion_mask: Option<Arc<RowAddrMask>>,
+        output_domain: MaskDomain,
+        filter_state: MapIndexFilterState,
+        output_schema: SchemaRef,
         batch: RecordBatch,
         metrics: Arc<IndexMetrics>,
     ) -> datafusion::error::Result<RecordBatch> {
@@ -727,9 +1501,9 @@ impl MapIndexExec {
         // With one key there is nothing to order and nothing a second probe
         // could intersect away, so that path stays exactly as it was.
         let several_keys = lookups.len() > 1;
-        let mut values_per_key = Vec::with_capacity(lookups.len());
-        for column in batch.columns() {
-            values_per_key.push(Self::key_values(column, several_keys)?);
+        let mut probes = Vec::with_capacity(lookups.len());
+        for (lookup, column) in lookups.iter().zip(batch.columns()) {
+            probes.push((lookup, Self::key_values(column, several_keys)?));
         }
 
         // Probe the most selective key first. The key with the most distinct
@@ -745,10 +1519,9 @@ impl MapIndexExec {
         // can therefore be ordered worse than the caller wrote it. The floor is
         // the old behaviour's probe set — run sequentially, see below — because
         // the break only ever removes probes.
-        let mut probe_order: Vec<usize> = (0..lookups.len()).collect();
         if several_keys {
             // Stable, so keys with equally distinct values keep `on` order.
-            probe_order.sort_by_key(|&idx| std::cmp::Reverse(values_per_key[idx].len()));
+            probes.sort_by_key(|(_, values)| std::cmp::Reverse(values.len()));
         }
 
         // Stop once the candidate set is no larger than the source batch. A
@@ -773,34 +1546,73 @@ impl MapIndexExec {
         // `all_rows()` is the identity for `intersect`, so the first probe
         // needs no special case.
         let mut row_addr_mask = RowAddrMask::all_rows();
-        for idx in probe_order {
+        for (lookup, values) in probes {
             if row_addr_mask
                 .max_len()
                 .is_some_and(|len| len <= source_rows)
             {
                 break;
             }
-            let values = std::mem::take(&mut values_per_key[idx]);
-            let query = Self::build_key_query(&lookups[idx], values);
+            let query = Self::build_key_query(lookup, values);
             let query_result = query.evaluate(dataset.as_ref(), metrics.as_ref()).await?;
+            // Finalize to this node's output domain: `_rowaddr` stays in the
+            // index's native physical domain (zero-cost for BTree v1+), while
+            // legacy `_rowid` mode converts for `TakeExec`.
+            let query_result = match output_domain {
+                MaskDomain::RowId => finalize_to_row_ids(&dataset, query_result).await?,
+                MaskDomain::RowAddress => finalize_to_row_addrs(&dataset, query_result).await?,
+            };
             if !query_result.is_exact() {
                 todo!("Support for non-exact query results as input for merge_insert")
             }
             row_addr_mask = row_addr_mask.intersect(query_result.upper);
         }
 
-        if let Some(deletion_mask) = deletion_mask.as_ref() {
-            row_addr_mask = row_addr_mask & deletion_mask.as_ref().clone();
-        }
-
-        let row_id_iter = row_addr_mask
-            .iter_addrs()
-            .ok_or(datafusion::error::DataFusionError::Internal(
-                "IndexedLookupExec: Cannot iterate over row addresses (BlockList or contains full fragments)".to_string(),
-            ))?;
-        let allow_list: UInt64Array = row_id_iter.map(u64::from).collect();
+        let allow_list: UInt64Array = match filter_state {
+            MapIndexFilterState::RowId {
+                deletion_mask,
+                overlay_block,
+            } => {
+                if let Some(deletion_mask) = deletion_mask.as_ref() {
+                    // The deletion mask is shared by every batch of the stream, so apply
+                    // it to an allow-list probe in place instead of copying it per batch.
+                    // Other probes keep the by-value intersection.
+                    row_addr_mask = match row_addr_mask {
+                        RowAddrMask::AllowList(mut rows) => {
+                            rows.mask(deletion_mask);
+                            RowAddrMask::AllowList(rows)
+                        }
+                        probe => probe & deletion_mask.as_ref().clone(),
+                    };
+                }
+                if let Some(overlay_block) = overlay_block.as_ref() {
+                    row_addr_mask = match row_addr_mask {
+                        RowAddrMask::AllowList(mut rows) => {
+                            rows.mask(overlay_block);
+                            RowAddrMask::AllowList(rows)
+                        }
+                        probe => probe & overlay_block.clone(),
+                    };
+                }
+                let row_id_iter = row_addr_mask.iter_addrs().ok_or(
+                    datafusion::error::DataFusionError::Internal(
+                        "IndexedLookupExec: Cannot iterate over row addresses (BlockList or contains full fragments)".to_string(),
+                    ),
+                )?;
+                row_id_iter.map(u64::from).collect()
+            }
+            MapIndexFilterState::RowAddress(state) => {
+                let filtered = state.filter_mask(row_addr_mask).await?;
+                let row_addr_iter = filtered.row_addrs().ok_or(
+                    datafusion::error::DataFusionError::Internal(
+                        "IndexedLookupExec: filtered row-address map unexpectedly contained a full fragment".to_string(),
+                    ),
+                )?;
+                row_addr_iter.map(u64::from).collect()
+            }
+        };
         Ok(RecordBatch::try_new(
-            INDEX_LOOKUP_SCHEMA.clone(),
+            output_schema,
             vec![Arc::new(allow_list)],
         )?)
     }
@@ -812,11 +1624,18 @@ impl ExecutionPlan for MapIndexExec {
     }
 
     fn schema(&self) -> SchemaRef {
-        INDEX_LOOKUP_SCHEMA.clone()
+        Self::output_schema(self.output_domain)
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>,
+    ) -> datafusion::error::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -828,11 +1647,18 @@ impl ExecutionPlan for MapIndexExec {
                 "MapIndexExec requires exactly one child".to_string(),
             ))
         } else {
-            Ok(Arc::new(Self::new_multi(
+            let mut exec = Self::new_multi(
                 self.dataset.clone(),
                 self.lookups.clone(),
                 children.into_iter().next().unwrap(),
-            )))
+            );
+            if self.output_domain == MaskDomain::RowAddress {
+                exec = exec.with_row_addr_output();
+            }
+            if let Some(block) = self.overlay_block.clone() {
+                exec = exec.with_overlay_block(block);
+            }
+            Ok(Arc::new(exec))
         }
     }
 
@@ -845,25 +1671,39 @@ impl ExecutionPlan for MapIndexExec {
         // stream ends, so this state is not covered by per-batch reservations.
         let candidate_reservation = MemoryConsumer::new(MAP_INDEX_CANDIDATES_MEMORY_CONSUMER)
             .register(context.memory_pool());
+        let mut metrics = IndexMetrics::new(&self.metrics, partition);
+        if let Some(scope) = context
+            .session_config()
+            .get_extension::<crate::dataset::write::merge_insert::analysis::AnalysisScope>(
+        ) {
+            metrics = metrics.with_segment_tracking(scope.segments.clone());
+        }
         let input = self.input.execute(partition, context)?;
+        let output_schema = Self::output_schema(self.output_domain);
         let stream_fut = Self::build_stream(
             input,
             partition,
             self.dataset.clone(),
             self.lookups.clone(),
-            Arc::new(IndexMetrics::new(&self.metrics, partition)),
+            self.output_domain,
+            self.overlay_block.clone(),
+            Arc::new(metrics),
             self.metrics.clone(),
             candidate_reservation,
         );
         let stream = futures::stream::once(stream_fut).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            INDEX_LOOKUP_SCHEMA.clone(),
+            output_schema,
             stream,
         )))
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
     }
 
     fn supports_limit_pushdown(&self) -> bool {
@@ -992,12 +1832,24 @@ impl MaterializeIndexExec {
     ) -> Result<RecordBatch> {
         // Legacy storage materializes index hits here. UUID selection has to be applied at load
         // time; evaluating against the dataset opens every segment of the logical index.
-        let loader = ScopedScalarIndexLoader {
-            dataset: dataset.as_ref(),
-            fragments: None,
-            segment_uuids: segment_uuids.as_deref(),
+        let loader = ScopedScalarIndexLoader::for_expr(
+            &expr,
+            dataset.as_ref(),
+            None,
+            segment_uuids.as_deref(),
+        );
+        let needs_recheck = expr.needs_recheck();
+        // This node's contract is a list of row ids (`row_ids_for_mask` below
+        // treats the combined mask's values as such), matching `prefilter`'s
+        // domain (`DatasetPreFilter::create_deletion_mask` already produces a
+        // row-id-domain mask for a stable-row-id dataset). Finalize here,
+        // before combining, rather than inside `evaluate` — a subtree that's
+        // already row-id domain (e.g. built on legacy/FTS leaves only) never
+        // pays a conversion.
+        let expr_result = async {
+            let result = expr.evaluate(&loader, metrics.as_ref()).await?;
+            finalize_to_row_ids(&dataset, result).await
         };
-        let expr_result = expr.evaluate(&loader, metrics.as_ref());
         let span = debug_span!("create_prefilter");
         let prefilter = span.in_scope(|| {
             let fragment_bitmap =
@@ -1015,9 +1867,10 @@ impl MaterializeIndexExec {
         // runs on the materialized batches via the scan plan, so any
         // non-matching candidates in `upper` are dropped before they
         // reach the user). `AtLeast` carries an unbounded upper, so the
-        // candidate set is the whole row space — not actionable here.
+        // candidate set is the whole row space, which is only usable when
+        // every row is rechecked.
         let take_upper = |result: IndexExprResult| -> Result<RowAddrMask> {
-            if result.is_at_least() && !result.is_exact() {
+            if result.is_at_least() && !result.is_exact() && !needs_recheck {
                 todo!("Support AtLeast in MaterializeIndexExec")
             }
             Ok(result.upper)
@@ -1085,8 +1938,11 @@ async fn row_ids_for_mask(
                     .try_collect::<Vec<_>>()
                     .await?;
 
-                let mut capacity = sequences.iter().map(|seq| seq.len() as usize).sum();
-                capacity -= block_list.len().expect("unknown block list len") as usize;
+                let capacity: usize = sequences.iter().map(|seq| seq.len() as usize).sum();
+                // The block list comes from the whole index, so it can name more
+                // rows than `fragments` holds when the scan covers a subset.
+                let capacity = capacity
+                    .saturating_sub(block_list.len().expect("unknown block list len") as usize);
                 let mut row_ids = Vec::with_capacity(capacity);
                 for sequence in sequences {
                     row_ids.extend(
@@ -1137,6 +1993,13 @@ impl ExecutionPlan for MaterializeIndexExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>,
+    ) -> datafusion::error::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -1198,13 +2061,18 @@ impl ExecutionPlan for MaterializeIndexExec {
 
 #[cfg(test)]
 mod tests {
-    use std::{ops::Bound, sync::Arc};
+    use datafusion::physical_plan::StatisticsArgs;
+    use datafusion::physical_plan::StatisticsContext;
+    use std::{collections::HashSet, ops::Bound, sync::Arc};
 
     use crate::index::DatasetIndexExt;
-    use arrow::datatypes::UInt64Type;
+    use arrow::datatypes::{Float64Type, Int32Type, UInt64Type};
     use arrow::record_batch::RecordBatchIterator;
-    use arrow_array::{ArrayRef, Int32Array, RecordBatch, UInt64Array};
+    use arrow_array::{
+        ArrayRef, Int32Array, RecordBatch, UInt64Array, cast::AsArray, record_batch,
+    };
     use arrow_schema::Schema;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::{
         error::DataFusionError,
         execution::{
@@ -1217,29 +2085,50 @@ mod tests {
     };
     use futures::TryStreamExt;
     use lance_core::{
+        ROW_ID,
         deepsize::DeepSizeOf,
         utils::{address::RowAddress, tempfile::TempStrDir},
+    };
+    use lance_datafusion::exec::OneShotExec;
+    use lance_datafusion::utils::{
+        INDICES_LOADED_METRIC, MetricsExt, SCALAR_INDEX_EVALUATIONS_METRIC,
+        SCALAR_INDEX_MAX_ALLOWED_METRIC, SCALAR_INDEX_MAX_BLOCKED_METRIC,
+        SCALAR_INDEX_MIN_ALLOWED_METRIC, SCALAR_INDEX_MIN_BLOCKED_METRIC,
     };
     use lance_datagen::gen_batch;
     use lance_index::{
         IndexType,
+        metrics::NoOpMetricsCollector,
         scalar::{
-            SargableQuery, ScalarIndexParams,
-            expression::{ScalarIndexExpr, ScalarIndexSearch},
+            BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchResult,
+            expression::{ScalarIndexExpr, ScalarIndexLoader, ScalarIndexSearch},
+            zonemap::ZoneMapIndexBuilderParams,
         },
     };
-    use lance_select::{RowAddrTreeMap, RowSetOps, result::IndexExprResultWireFormat};
+    use lance_select::{
+        IndexExprResult, MaskDomain, NullableIndexExprResult, NullableRowAddrMask,
+        NullableRowAddrSet, RowAddrMask, RowAddrTreeMap, RowSetOps,
+        result::IndexExprResultWireFormat,
+    };
+    use roaring::RoaringBitmap;
+    use rstest::rstest;
 
     use crate::{
         Dataset,
-        dataset::WriteParams,
+        dataset::{
+            WriteParams,
+            optimize::{CompactionOptions, compact_files},
+        },
         io::exec::scalar_index::MaterializeIndexExec,
-        utils::test::{DatagenExt, FragmentCount, FragmentRowCount, NoContextTestFixture},
+        utils::test::{
+            DatagenExt, FragmentCount, FragmentRowCount, NoContextTestFixture,
+            copy_test_data_to_tmp,
+        },
     };
 
     use super::{
         DistinctRowAddrs, MAP_INDEX_CANDIDATES_MEMORY_CONSUMER, MapIndexExec,
-        ROW_ADDR_INSERT_RESERVATION_BYTES, ScalarIndexExec,
+        ROW_ADDR_INSERT_RESERVATION_BYTES, ScalarIndexExec, ScopedScalarIndexLoader,
     };
 
     struct TestFixture {
@@ -1276,6 +2165,67 @@ mod tests {
             dataset: Arc::new(dataset),
             _tmp_dir_guard: test_dir,
         }
+    }
+
+    #[test]
+    fn key_values_probes_both_zero_encodings() {
+        fn bits(values: &[f64]) -> Vec<u64> {
+            values.iter().map(|v| v.to_bits()).collect()
+        }
+
+        let floats: ArrayRef = Arc::new(arrow_array::Float64Array::from(vec![
+            1.0,
+            0.0,
+            1.0,
+            f64::NAN,
+        ]));
+
+        // A zero row yields both encodings, so without dedupe there are more
+        // values than rows. The values only build an `IsIn` set, so nothing
+        // depends on them lining up with input rows.
+        let values = MapIndexExec::key_values(&floats, false).unwrap();
+        assert_eq!(
+            bits(values.as_primitive::<Float64Type>().values()),
+            bits(&[1.0, -0.0, 0.0, 1.0, f64::NAN])
+        );
+
+        let deduped = MapIndexExec::key_values(&floats, true).unwrap();
+        assert_eq!(
+            bits(deduped.as_primitive::<Float64Type>().values()),
+            bits(&[1.0, -0.0, 0.0, f64::NAN])
+        );
+
+        // Integer zero has a single encoding and is not expanded.
+        let ints: ArrayRef = Arc::new(Int32Array::from(vec![Some(0), None, Some(0), None]));
+        let unchanged = MapIndexExec::key_values(&ints, false).unwrap();
+        assert!(Arc::ptr_eq(&unchanged, &ints));
+        let deduped = MapIndexExec::key_values(&ints, true).unwrap();
+        assert_eq!(
+            deduped.as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![Some(0), None])
+        );
+
+        let empty = floats.slice(1, 0);
+        assert!(Arc::ptr_eq(
+            &MapIndexExec::key_values(&empty, true).unwrap(),
+            &empty
+        ));
+    }
+
+    #[test]
+    fn key_values_preserves_full_dictionary_with_null() {
+        use arrow_array::{DictionaryArray, Int8Array, StringArray, types::Int8Type};
+
+        let keys = Int8Array::from_iter(
+            std::iter::once(None)
+                .chain((0..=i8::MAX).map(Some))
+                .chain([Some(0)]),
+        );
+        let dictionary = StringArray::from_iter_values((0..=i8::MAX).map(|key| key.to_string()));
+        let column: ArrayRef =
+            Arc::new(DictionaryArray::<Int8Type>::new(keys, Arc::new(dictionary)));
+        let distinct = MapIndexExec::key_values(&column, true).unwrap();
+        assert_eq!(distinct.as_ref(), column.slice(0, 129).as_ref());
     }
 
     #[test]
@@ -1390,7 +2340,7 @@ mod tests {
             max_rows_per_file: 5,
             ..Default::default()
         };
-        let dataset = Dataset::write(reader, test_dir.as_str(), Some(write_params))
+        let mut dataset = Dataset::write(reader, test_dir.as_str(), Some(write_params))
             .await
             .unwrap();
         let fragment_id = dataset.get_fragments()[1].id() as u32;
@@ -1419,6 +2369,313 @@ mod tests {
             .iter()
             .collect::<Vec<_>>();
         assert_eq!(row_ids, vec![6, 8]);
+
+        // The opposite direction: row-id -> row-address, via
+        // `Dataset::row_id_result_to_row_addrs` using fragment lookups.
+        // Round-trips the ids just obtained above
+        // ([6, 8], at offsets 1 and 3 of `fragment_id`) back to their
+        // addresses.
+        let addr_1 = u64::from(RowAddress::new_from_parts(fragment_id, 1));
+        let addr_3 = u64::from(RowAddress::new_from_parts(fragment_id, 3));
+
+        let id_mask = NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+            RowAddrTreeMap::from_iter([6, 8]),
+            RowAddrTreeMap::from_iter([8]),
+        ));
+        let exact = dataset
+            .row_id_result_to_row_addrs(
+                NullableIndexExprResult::exact(id_mask.clone()).with_domain(MaskDomain::RowId),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.domain, MaskDomain::RowAddress);
+        assert!(exact.is_exact());
+        assert!(exact.lower.selected(addr_1));
+        assert!(!exact.lower.selected(addr_3));
+        let NullableRowAddrMask::AllowList(set) = &exact.lower else {
+            unreachable!()
+        };
+        assert!(set.null_rows().contains(addr_3));
+
+        let interval = dataset
+            .row_id_result_to_row_addrs(
+                NullableIndexExprResult::at_most(id_mask).with_domain(MaskDomain::RowId),
+            )
+            .await
+            .unwrap();
+        assert_eq!(interval.domain, MaskDomain::RowAddress);
+        assert!(!interval.is_exact());
+        assert!(!interval.lower.selected(addr_1));
+        assert!(interval.upper.selected(addr_1));
+
+        // Unlike the address -> id direction, a BlockList converts cleanly:
+        // only the listed ids need a lookup, not the full id universe.
+        let block_mask = NullableRowAddrMask::BlockList(NullableRowAddrSet::new(
+            RowAddrTreeMap::from_iter([6]),
+            RowAddrTreeMap::new(),
+        ));
+        let blocked = dataset
+            .row_id_result_to_row_addrs(
+                NullableIndexExprResult::exact(block_mask).with_domain(MaskDomain::RowId),
+            )
+            .await
+            .unwrap();
+        let NullableRowAddrMask::BlockList(set) = &blocked.lower else {
+            unreachable!()
+        };
+        assert!(set.selected_rows().contains(addr_1));
+
+        // `ScopedScalarIndexLoader` just delegates for this direction — no
+        // fragment pre-scoping, since a row id has no reliable fragment
+        // component and resolution must find its current fragment.
+        let scope = [0].into_iter().collect();
+        let loader = ScopedScalarIndexLoader {
+            dataset: &dataset,
+            fragments: Some(&scope),
+            segment_uuids: None,
+            leaf_fragments: Some(&scope),
+        };
+        let id_mask = NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+            RowAddrTreeMap::from_iter([6]),
+            RowAddrTreeMap::new(),
+        ));
+        let scoped = loader
+            .row_id_result_to_row_addrs(
+                NullableIndexExprResult::exact(id_mask).with_domain(MaskDomain::RowId),
+            )
+            .await
+            .unwrap();
+        assert!(scoped.is_exact());
+        assert!(scoped.lower.selected(addr_1));
+
+        dataset.delete("id = 7").await.unwrap();
+        let all_offsets = (0..5)
+            .map(|offset| u64::from(RowAddress::new_from_parts(fragment_id, offset)))
+            .collect::<RowAddrTreeMap>();
+        for selection in [&full_fragment, &all_offsets] {
+            let live_ids = super::translate_addr_treemap_to_row_ids(&dataset, selection)
+                .await
+                .unwrap();
+            assert_eq!(live_ids, [5, 6, 8, 9].into_iter().collect());
+        }
+    }
+
+    #[rstest]
+    #[case::deleted(false)]
+    #[case::compacted(true)]
+    #[tokio::test]
+    async fn nullable_prefilter_preserves_sql_semantics(#[case] compact: bool) {
+        let zone: Vec<Option<i32>> = (0..24).map(|id| (id % 6 >= 3).then_some(id / 6)).collect();
+        let batch = record_batch!(
+            ("id", Int32, (0..24).collect::<Vec<_>>()),
+            ("zone", Int32, zone.clone())
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 6,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("id IN (1, 9)").await.unwrap();
+        if compact {
+            compact_files(&mut dataset, CompactionOptions::default(), None)
+                .await
+                .unwrap();
+            assert_eq!(dataset.fragments().len(), 1);
+        }
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+            .with_params(&serde_json::to_value(ZoneMapIndexBuilderParams::new(3)).unwrap());
+        dataset
+            .create_index(&["zone"], IndexType::ZoneMap, None, &params, true)
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        type Predicate = fn(i32, Option<i32>) -> bool;
+        let cases: &[(&str, Predicate)] = &[
+            ("zone IS NULL", |_, value| value.is_none()),
+            ("zone IS NOT NULL", |_, value| value.is_some()),
+            ("zone = 1", |_, value| value == Some(1)),
+            ("zone = 99", |_, value| value == Some(99)),
+            ("zone >= 0 OR zone IS NULL", |_, _| true),
+            (
+                "(zone IS NULL AND id >= 8) OR (zone > 1 AND id < 20)",
+                |id, value| {
+                    (value.is_none() && id >= 8) || (value.is_some_and(|v| v > 1) && id < 20)
+                },
+            ),
+            ("NOT (zone = 1 OR id < 4)", |id, value| {
+                value.is_some_and(|v| v != 1) && id >= 4
+            }),
+        ];
+        for (filter, predicate) in cases {
+            let expected: Vec<i32> = (0..24)
+                .filter(|id| ![1, 9].contains(id) && predicate(*id, zone[*id as usize]))
+                .collect();
+            let mut scanner = dataset.scan();
+            scanner.project(&["id"]).unwrap().filter(filter).unwrap();
+            let plan = scanner.explain_plan(false).await.unwrap();
+            assert!(plan.contains("ScalarIndex"), "{filter}: {plan}");
+            let batch = scanner.try_into_batch().await.unwrap();
+            let mut actual = batch["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .to_vec();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{filter}, compact={compact}");
+        }
+    }
+
+    #[rstest]
+    #[case::point("value = 9", vec![Some(9)])]
+    #[case::deleted("value = 10", vec![])]
+    #[case::nulls("value IS NULL", vec![None, None])]
+    #[case::exclusion("value != 9", (1..8).chain(11..16).map(Some).collect())]
+    #[tokio::test]
+    async fn legacy_btree_translation_uses_fragment_lookups(
+        #[case] filter: &str,
+        #[case] expected: Vec<Option<i32>>,
+        #[values(true, false)] has_etag: bool,
+    ) {
+        let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
+        let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        dataset.delete("value = 10").await.unwrap();
+        // A fresh session keeps maintenance above from warming the translation cache.
+        let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        assert!(dataset.table_state.manifest_location.e_tag.is_some());
+        if !has_etag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
+        assert_eq!(dataset.fragments().len(), 2);
+        let index =
+            ScalarIndexLoader::load_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                .await
+                .unwrap();
+        assert!(!index.results_are_row_addresses());
+
+        let mut scanner = dataset.scan();
+        scanner.project(&["value"]).unwrap().filter(filter).unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{filter}: {plan}");
+        let batch = scanner.try_into_batch().await.unwrap();
+        let mut actual = batch["value"]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{filter}");
+
+        let (cache, e_tag) = dataset
+            .table_state
+            .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+        assert!(
+            cache
+                .get_with_key(&crate::session::index_caches::RowIdIndexKey {
+                    version: dataset.manifest.version,
+                    with_deletions: true,
+                    e_tag,
+                })
+                .await
+                .is_none(),
+            "{filter}: translating legacy index matches must not build the whole-table row id index"
+        );
+    }
+
+    #[tokio::test]
+    async fn nullable_prefilter_combines_address_and_row_id_indices() {
+        let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
+        let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+            .with_params(&serde_json::to_value(ZoneMapIndexBuilderParams::new(1)).unwrap());
+        dataset
+            .create_index(
+                &["value"],
+                IndexType::ZoneMap,
+                Some("value_zonemap".into()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        let old =
+            ScalarIndexLoader::load_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                .await
+                .unwrap();
+        let current = ScalarIndexLoader::load_index(
+            &dataset,
+            "value",
+            "value_zonemap",
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        assert!(!old.results_are_row_addresses());
+        assert!(current.results_are_row_addresses());
+        let query = |name: &str, index_type: &str, query: SargableQuery| {
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "value".into(),
+                index_name: name.into(),
+                index_type: index_type.into(),
+                query: Arc::new(query),
+                needs_recheck: false,
+                fragment_bitmap: None,
+            })
+        };
+        let range = query(
+            "value_idx",
+            "BTree",
+            SargableQuery::Range(
+                Bound::Included(ScalarValue::Int32(Some(9))),
+                Bound::Excluded(ScalarValue::Int32(Some(12))),
+            ),
+        );
+        let nulls = query("value_zonemap", "ZoneMap", SargableQuery::IsNull());
+        let expression = ScalarIndexExpr::Or(Box::new(range), Box::new(nulls));
+        let result = expression
+            .evaluate_nullable(&dataset, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(result.is_exact());
+        // The row-id-domain BTree leaf gets converted to row-address domain to
+        // combine with the address-domain ZoneMap leaf (never the reverse, see
+        // `reconcile_domains`), so the combined result is address-domain —
+        // translate the expected stable ids to their current addresses to check it.
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        let addrs =
+            crate::dataset::rowids::row_ids_to_row_addrs(&dataset, &(0..16).collect::<Vec<_>>())
+                .await
+                .unwrap();
+        for (id, addr) in (0..16).zip(addrs) {
+            let addr = addr.expect("id should resolve to a live address");
+            assert_eq!(result.lower.selected(addr), [0, 8, 9, 10, 11].contains(&id));
+            assert_eq!(result.upper.selected(addr), [0, 8, 9, 10, 11].contains(&id));
+        }
+        // The typed boundary must convert the combined physical mask back
+        // to stable row IDs for vector consumers.
+        let plan = ScalarIndexExec::new(
+            Arc::new(dataset),
+            expression,
+            IndexExprResultWireFormat::TwoMask,
+        );
+        assert_eq!(
+            plan.prefilter_mask_future().await.unwrap(),
+            RowAddrMask::from_allowed([0, 8, 9, 10, 11].into_iter().collect()),
+        );
     }
 
     /// `ScalarIndexExec::schema()` (and the stream it emits) must advertise
@@ -1449,18 +2706,26 @@ mod tests {
         let verify = async |plan: ScalarIndexExec, schema: Arc<Schema>| {
             assert_eq!(plan.schema(), schema);
             assert_eq!(
-                plan.partition_statistics(None)
+                StatisticsContext::new()
+                    .compute(&plan, &StatisticsArgs::new())
                     .unwrap()
                     .column_statistics
                     .len(),
                 schema.fields().len(),
             );
 
+            let typed = plan.prefilter_mask_future().await.unwrap();
             let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
             assert_eq!(stream.schema(), schema);
             let batches = stream.try_collect::<Vec<_>>().await.unwrap();
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].schema(), schema);
+            let (decoded, fragments) = IndexExprResult::deserialize(&batches[0]).unwrap();
+            let streamed =
+                super::prefilter_upper_to_row_ids(&plan.dataset, decoded.upper, &fragments)
+                    .await
+                    .unwrap();
+            assert_eq!(typed, streamed);
         };
 
         let plan = ScalarIndexExec::new(
@@ -1472,10 +2737,253 @@ mod tests {
 
         verify(plan, schema).await;
 
-        let plan = ScalarIndexExec::new(dataset, query, IndexExprResultWireFormat::TwoMask);
+        let plan = ScalarIndexExec::new(
+            dataset.clone(),
+            query.clone(),
+            IndexExprResultWireFormat::TwoMask,
+        );
         let schema = IndexExprResultWireFormat::TwoMask.schema().clone();
 
         verify(plan, schema).await;
+
+        let segment_uuids: Arc<HashSet<_>> = Arc::new(
+            dataset
+                .load_indices_by_name("ordered_idx")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|segment| segment.uuid)
+                .collect(),
+        );
+        let plan = ScalarIndexExec::new(
+            dataset.clone(),
+            query.clone(),
+            IndexExprResultWireFormat::TwoMask,
+        )
+        .with_segment_uuids(segment_uuids.clone());
+        verify(plan, IndexExprResultWireFormat::TwoMask.schema().clone()).await;
+
+        let plan = ScalarIndexExec::new(
+            dataset.clone(),
+            query.clone(),
+            IndexExprResultWireFormat::TwoMask,
+        )
+        .with_fragment_scope(RoaringBitmap::from_iter([0]))
+        .with_segment_uuids(segment_uuids);
+        verify(plan, IndexExprResultWireFormat::TwoMask.schema().clone()).await;
+
+        let plan = ScalarIndexExec::new(
+            dataset.clone(),
+            query.clone(),
+            IndexExprResultWireFormat::TwoMask,
+        )
+        .with_fragment_scope(RoaringBitmap::new());
+        verify(plan, IndexExprResultWireFormat::TwoMask.schema().clone()).await;
+
+        // Selecting no index segments must fail in both paths, not silently
+        // fall back to an unrestricted scalar index search.
+        let plan = ScalarIndexExec::new(dataset, query, IndexExprResultWireFormat::TwoMask)
+            .with_segment_uuids(Arc::new(HashSet::new()));
+        let typed_error = plan.prefilter_mask_future().await.unwrap_err();
+        assert!(matches!(typed_error, lance_core::Error::Internal { .. }));
+        assert!(typed_error.to_string().contains("no usable index"));
+        let wire_error = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(wire_error.to_string().contains("no usable index"));
+    }
+
+    /// The node always emits a two-row batch, so `output_rows` says nothing
+    /// about selectivity.  The `min_` / `max_` metrics size the two bounds of
+    /// the result instead, under the name matching how each bound selects rows.
+    #[tokio::test]
+    async fn test_scalar_index_exec_reports_match_bounds() {
+        let TestFixture {
+            dataset,
+            _tmp_dir_guard,
+        } = test_fixture().await;
+
+        // 100 rows, of which 47 match
+        let less_than_47 = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".to_string(),
+            index_name: "ordered_idx".to_string(),
+            index_type: "BTree".to_string(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Unbounded,
+                Bound::Excluded(ScalarValue::UInt64(Some(47))),
+            )),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+
+        let run = async |expr: ScalarIndexExpr| {
+            let plan =
+                ScalarIndexExec::new(dataset.clone(), expr, IndexExprResultWireFormat::default());
+            let batches = plan
+                .execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            // The output batch shape is fixed no matter how many rows matched
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+            let metrics = plan.metrics().unwrap();
+            let bound = |name| metrics.find_count(name).map(|count| count.value());
+            [
+                bound(SCALAR_INDEX_MIN_ALLOWED_METRIC),
+                bound(SCALAR_INDEX_MIN_BLOCKED_METRIC),
+                bound(SCALAR_INDEX_MAX_ALLOWED_METRIC),
+                bound(SCALAR_INDEX_MAX_BLOCKED_METRIC),
+            ]
+        };
+
+        // An exact result allows the matching rows at both bounds
+        let bounds = run(less_than_47.clone()).await;
+        assert_eq!(bounds, [Some(47), None, Some(47), None]);
+
+        // Negating it turns both bounds into block lists of the same rows
+        let bounds = run(ScalarIndexExpr::Not(Box::new(less_than_47.clone()))).await;
+        assert_eq!(bounds, [None, Some(47), None, Some(47)]);
+
+        // A typed prefilter consumes only the upper bound. Keep its count,
+        // without claiming a lower bound or a serialized output it never built.
+        let typed = ScalarIndexExec::new(dataset, less_than_47, IndexExprResultWireFormat::TwoMask);
+        typed.prefilter_mask_future().await.unwrap();
+        let metrics = typed.metrics().unwrap();
+        assert_eq!(
+            metrics
+                .find_count(SCALAR_INDEX_MAX_ALLOWED_METRIC)
+                .unwrap()
+                .value(),
+            47,
+        );
+        assert!(
+            metrics
+                .find_count(SCALAR_INDEX_MIN_ALLOWED_METRIC)
+                .is_none()
+        );
+        assert!(
+            metrics
+                .find_count(SCALAR_INDEX_MIN_BLOCKED_METRIC)
+                .is_none()
+        );
+        assert!(!metrics.iter_times().any(|(name, _)| {
+            name.as_ref() == lance_datafusion::utils::SCALAR_INDEX_SER_TIME_METRIC
+        }));
+    }
+
+    /// A cache-served search counts although it loads no index, while an empty
+    /// fragment scope is answered without a search.
+    #[rstest]
+    #[case::unscoped(None, 1)]
+    #[case::scoped(Some(RoaringBitmap::from_iter([3_u32])), 1)]
+    #[case::empty_scope(Some(RoaringBitmap::new()), 0)]
+    #[tokio::test]
+    async fn test_scalar_index_exec_counts_evaluations_apart_from_loads(
+        #[case] scope: Option<RoaringBitmap>,
+        #[case] expected_evaluations: usize,
+    ) {
+        let TestFixture {
+            dataset,
+            _tmp_dir_guard,
+        } = test_fixture().await;
+        let expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".to_string(),
+            index_name: "ordered_idx".to_string(),
+            index_type: "BTree".to_string(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::UInt64(Some(35)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+
+        let run = async || {
+            let mut plan = ScalarIndexExec::new(
+                dataset.clone(),
+                expr.clone(),
+                IndexExprResultWireFormat::default(),
+            );
+            if let Some(scope) = scope.clone() {
+                plan = plan.with_fragment_scope(scope);
+            }
+            plan.execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let metrics = plan.metrics().unwrap();
+            let count = |name| metrics.find_count(name).map(|count| count.value());
+            (
+                count(SCALAR_INDEX_EVALUATIONS_METRIC),
+                count(INDICES_LOADED_METRIC),
+            )
+        };
+
+        let evaluations = (expected_evaluations > 0).then_some(expected_evaluations);
+        let (cold_evaluations, cold_loads) = run().await;
+        let (warm_evaluations, warm_loads) = run().await;
+        assert_eq!(cold_evaluations, evaluations);
+        assert_eq!(cold_loads, Some(expected_evaluations));
+        assert_eq!(warm_evaluations, evaluations);
+        assert_eq!(warm_loads, Some(0));
+    }
+
+    /// Every batch of the stream applies the shared deletion mask: deleted
+    /// keys in any batch produce no candidates.
+    #[tokio::test]
+    async fn test_map_index_exec_drops_deleted_rows_in_every_batch() {
+        let mut dataset = gen_batch()
+            .col("key", lance_datagen::array::step::<UInt64Type>())
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(100))
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        dataset.delete("key % 2 = 0").await.unwrap();
+
+        let batches = [vec![0_u64, 1, 2, 3], vec![10, 11, 12, 13]]
+            .map(|keys| Ok(record_batch!(("key", UInt64, keys)).unwrap()));
+        let schema = batches[0].as_ref().unwrap().schema();
+        let input = Arc::new(OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(batches),
+        ))));
+        let plan = MapIndexExec::new(
+            Arc::new(dataset),
+            "key".to_string(),
+            "key_idx".to_string(),
+            input,
+        );
+        let batches = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut row_ids = batches
+            .iter()
+            .flat_map(|batch| batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
+            .collect::<Vec<_>>();
+        row_ids.sort_unstable();
+        assert_eq!(row_ids, vec![1, 3, 11, 13]);
+        let metrics = plan.metrics().unwrap();
+        assert_eq!(
+            metrics
+                .find_count(SCALAR_INDEX_EVALUATIONS_METRIC)
+                .unwrap()
+                .value(),
+            2
+        );
     }
 
     #[test]
@@ -1518,5 +3026,703 @@ mod tests {
         let plan =
             MaterializeIndexExec::new(arc_dasaset.clone(), query, arc_dasaset.fragments().clone());
         plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+    }
+
+    fn btree_eq_expr(column: &str, index_name: &str, value: ScalarValue) -> ScalarIndexExpr {
+        ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: column.to_string(),
+            index_name: index_name.to_string(),
+            index_type: "BTree".to_string(),
+            query: Arc::new(SargableQuery::Equals(value)),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        })
+    }
+
+    fn assert_treemap_only_contains_target_rows(map: &RowAddrTreeMap, target_rows: &[u64]) {
+        for addr in map.row_addrs().unwrap() {
+            let row = u64::from(addr);
+            assert!(
+                target_rows.contains(&row),
+                "unexpected out-of-scope row {row} (expected subset of {target_rows:?})"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::physical_row_addr(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_scoped_loader_restricts_shared_index_to_fragment_scope(
+        #[case] enable_stable_row_ids: bool,
+    ) {
+        let batch = record_batch!(
+            ("id", Int32, (0..12).collect::<Vec<_>>()),
+            (
+                "col",
+                Utf8,
+                vec![
+                    // Fragment 0
+                    Some("other_only"),
+                    Some("shared"),
+                    None,
+                    Some("other_extra"),
+                    // Fragment 1 (target fragment)
+                    Some("target_only"),
+                    Some("shared"),
+                    None,
+                    Some("keep"),
+                    // Fragment 2
+                    Some("other_only"),
+                    None,
+                    Some("shared"),
+                    Some("keep"),
+                ]
+            ),
+            (
+                "other",
+                Int32,
+                vec![
+                    // Fragment 0
+                    Some(1),
+                    Some(2),
+                    Some(1),
+                    None,
+                    // Fragment 1 (target fragment)
+                    Some(1),
+                    Some(2),
+                    Some(1),
+                    None,
+                    // Fragment 2
+                    Some(1),
+                    Some(2),
+                    Some(1),
+                    None,
+                ]
+            ),
+            (
+                "zm",
+                Int32,
+                vec![
+                    // Fragment 0
+                    Some(10),
+                    Some(10),
+                    None,
+                    Some(10),
+                    // Fragment 1 (target fragment)
+                    Some(20),
+                    Some(20),
+                    None,
+                    Some(25),
+                    // Fragment 2
+                    Some(30),
+                    Some(30),
+                    None,
+                    Some(30),
+                ]
+            )
+        )
+        .unwrap();
+
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 3);
+
+        dataset
+            .create_index(
+                &["col"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["other"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let zm_params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+            .with_params(&serde_json::to_value(ZoneMapIndexBuilderParams::new(4)).unwrap());
+        dataset
+            .create_index(&["zm"], IndexType::ZoneMap, None, &zm_params, true)
+            .await
+            .unwrap();
+
+        for idx_name in ["col_idx", "other_idx", "zm_idx"] {
+            let indices = dataset.load_indices_by_name(idx_name).await.unwrap();
+            assert_eq!(indices.len(), 1);
+            assert_eq!(
+                indices[0].fragment_bitmap.as_ref().unwrap(),
+                &RoaringBitmap::from_iter([0u32, 1, 2])
+            );
+        }
+
+        let target_frag = dataset.fragments()[1].clone();
+        let target_frag_id = target_frag.id as u32;
+        assert_eq!(target_frag_id, 1);
+        let scope = RoaringBitmap::from_iter([target_frag_id]);
+        let target_row =
+            |offset: u32| u64::from(RowAddress::new_from_parts(target_frag_id, offset));
+        let target_rows = [target_row(0), target_row(1), target_row(2), target_row(3)];
+
+        let zm_eq = |val: i32| {
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "zm".to_string(),
+                index_name: "zm_idx".to_string(),
+                index_type: "ZoneMap".to_string(),
+                query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(val)))),
+                needs_recheck: true,
+                fragment_bitmap: None,
+            })
+        };
+        let full_scope_loader = ScopedScalarIndexLoader::for_expr(
+            &zm_eq(20),
+            &dataset,
+            Some(dataset.fragment_bitmap().as_ref()),
+            None,
+        );
+        let full_loaded = full_scope_loader
+            .load_index("zm", "zm_idx", &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(
+            full_loaded
+                .as_any()
+                .downcast_ref::<super::FragmentScopedScalarIndex>()
+                .is_none()
+        );
+
+        // Exercise a loader configured to clip leaf masks to the target fragment.
+        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None);
+        let scoped_loaded = loader
+            .load_index("zm", "zm_idx", &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(
+            scoped_loaded
+                .as_any()
+                .downcast_ref::<super::FragmentScopedScalarIndex>()
+                .is_some()
+        );
+
+        // ZoneMap always emits physical row addresses regardless of `enable_stable_row_ids`.
+        // Verify address-domain leaves collapse out-of-fragment hits on BOTH modes.
+        let col_eq =
+            |val: &str| btree_eq_expr("col", "col_idx", ScalarValue::Utf8(Some(val.to_string())));
+        let other_eq =
+            |val: i32| btree_eq_expr("other", "other_idx", ScalarValue::Int32(Some(val)));
+
+        let zm_out_of_scope_and =
+            ScalarIndexExpr::And(Box::new(zm_eq(30)), Box::new(col_eq("shared")));
+        let res = zm_out_of_scope_and
+            .evaluate(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(!res.is_exact());
+        assert!(res.is_at_most());
+        assert_eq!(res.upper, RowAddrMask::allow_nothing());
+
+        // ZoneMap does not populate `null_rows()` on value predicates (`zm = 30`), while
+        // Fragment 1 has `zm = NULL` at `target_row(2)`: out-of-scope `AtMost` must stay
+        // non-exact so `Not(zm = 30)` never falsely claims all rows are exact matches.
+        let not_zm_out_of_scope = ScalarIndexExpr::Not(Box::new(zm_eq(30)));
+        let not_zm_res = not_zm_out_of_scope
+            .evaluate(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(!not_zm_res.is_exact());
+
+        let zm_is_null = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "zm".to_string(),
+            index_name: "zm_idx".to_string(),
+            index_type: "ZoneMap".to_string(),
+            query: Arc::new(SargableQuery::IsNull()),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let zm_is_not_null = ScalarIndexExpr::Not(Box::new(zm_is_null));
+        let res = zm_is_not_null
+            .evaluate(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(res.is_exact());
+        assert_eq!(res.domain, MaskDomain::RowAddress);
+        assert_eq!(
+            res.lower,
+            RowAddrMask::from_block(RowAddrTreeMap::from_iter([target_row(2)]))
+        );
+
+        let zm_pos_or = ScalarIndexExpr::Or(Box::new(zm_eq(20)), Box::new(zm_eq(30)));
+        let res = zm_pos_or
+            .evaluate(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(res.domain, MaskDomain::RowAddress);
+        assert_eq!(
+            res.upper,
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(target_rows))
+        );
+
+        // Directly verify `restrict_search_result_to_fragments` restricts both `selected` and
+        // `nulls`, preserving Kleene 3VL under `!` and retaining `AtMost` / `AtLeast` bounds.
+        let mixed_selected = RowAddrTreeMap::from_iter([
+            u64::from(RowAddress::new_from_parts(0, 1)),
+            u64::from(RowAddress::new_from_parts(1, 0)),
+            u64::from(RowAddress::new_from_parts(2, 3)),
+        ]);
+        let mixed_nulls = RowAddrTreeMap::from_iter([
+            u64::from(RowAddress::new_from_parts(0, 2)),
+            u64::from(RowAddress::new_from_parts(1, 2)),
+            u64::from(RowAddress::new_from_parts(2, 1)),
+        ]);
+        let SearchResult::Exact(restricted_set) = super::restrict_search_result_to_fragments(
+            SearchResult::Exact(NullableRowAddrSet::new(
+                mixed_selected.clone(),
+                mixed_nulls.clone(),
+            )),
+            &scope,
+        ) else {
+            panic!("expected Exact search result");
+        };
+        let restricted =
+            NullableIndexExprResult::exact(NullableRowAddrMask::AllowList(restricted_set));
+        assert!(restricted.is_exact());
+        assert_eq!(
+            restricted.lower,
+            NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+                RowAddrTreeMap::from_iter([target_row(0)]),
+                RowAddrTreeMap::from_iter([target_row(2)]),
+            ))
+        );
+        let negated = !restricted;
+        let NullableRowAddrMask::BlockList(neg_set) = &negated.lower else {
+            panic!("expected BlockList, got {:?}", negated.lower);
+        };
+        assert_eq!(
+            neg_set.null_rows(),
+            &RowAddrTreeMap::from_iter([target_row(2)])
+        );
+        assert_treemap_only_contains_target_rows(neg_set.selected_rows(), &target_rows);
+        assert!(!negated.lower.selected(target_row(0)));
+        assert!(negated.lower.selected(target_row(1)));
+        assert!(!negated.lower.selected(target_row(2)));
+        assert!(negated.lower.selected(target_row(3)));
+
+        let other_frag_addrs = RowAddrTreeMap::from_iter([
+            u64::from(RowAddress::new_from_parts(0, 0)),
+            u64::from(RowAddress::new_from_parts(2, 1)),
+        ]);
+        let restricted_at_most = super::restrict_search_result_to_fragments(
+            SearchResult::AtMost(NullableRowAddrSet::new(
+                other_frag_addrs,
+                RowAddrTreeMap::new(),
+            )),
+            &scope,
+        );
+        assert!(matches!(
+            restricted_at_most,
+            SearchResult::AtMost(set) if set.selected_rows().is_empty() && set.null_rows().is_empty()
+        ));
+
+        let SearchResult::AtLeast(at_least_set) = super::restrict_search_result_to_fragments(
+            SearchResult::AtLeast(NullableRowAddrSet::new(mixed_selected, mixed_nulls)),
+            &scope,
+        ) else {
+            panic!("expected AtLeast search result");
+        };
+        let neg_at_least =
+            !NullableIndexExprResult::at_least(NullableRowAddrMask::AllowList(at_least_set));
+        assert!(!neg_at_least.is_exact());
+        assert_eq!(neg_at_least.lower, NullableRowAddrMask::allow_nothing());
+        assert!(!neg_at_least.upper.selected(target_row(0)));
+        assert!(neg_at_least.upper.selected(target_row(1)));
+        assert!(neg_at_least.upper.selected(target_row(3)));
+
+        // On non-stable datasets BTree uses native row-ID domain (v0, where row IDs are physical
+        // addresses), and on stable-row-ID datasets it uses native row-address domain (v1).
+        // Verify BOTH modes bound physical-address hits to `scope` while preserving native domain!
+        let expected_btree_domain = if enable_stable_row_ids {
+            MaskDomain::RowAddress
+        } else {
+            MaskDomain::RowId
+        };
+
+        let pos_and = ScalarIndexExpr::And(Box::new(col_eq("shared")), Box::new(other_eq(2)));
+        let res = pos_and
+            .evaluate(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(res.is_exact());
+        assert_eq!(res.domain, expected_btree_domain);
+        assert_eq!(
+            res.lower,
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([target_row(1)]))
+        );
+
+        let out_of_scope_and =
+            ScalarIndexExpr::And(Box::new(col_eq("other_only")), Box::new(other_eq(1)));
+        let res = out_of_scope_and
+            .evaluate(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(res.is_exact());
+        assert_eq!(res.domain, expected_btree_domain);
+        assert_eq!(res.lower, RowAddrMask::allow_nothing());
+
+        let pos_or = ScalarIndexExpr::Or(
+            Box::new(col_eq("target_only")),
+            Box::new(col_eq("other_only")),
+        );
+        let res = pos_or
+            .evaluate(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(res.is_exact());
+        assert_eq!(res.domain, expected_btree_domain);
+        assert_eq!(
+            res.lower,
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([target_row(0)]))
+        );
+
+        let not_other = ScalarIndexExpr::Not(Box::new(col_eq("other_only")));
+        let nullable_not_other = not_other
+            .evaluate_nullable(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(nullable_not_other.is_exact());
+        assert_eq!(nullable_not_other.domain, expected_btree_domain);
+        let NullableRowAddrMask::BlockList(set) = &nullable_not_other.lower else {
+            panic!("expected BlockList, got {:?}", nullable_not_other.lower);
+        };
+        assert_eq!(set.null_rows(), &RowAddrTreeMap::from_iter([target_row(2)]));
+        assert_treemap_only_contains_target_rows(set.selected_rows(), &target_rows);
+        assert!(nullable_not_other.lower.selected(target_row(0)));
+        assert!(nullable_not_other.lower.selected(target_row(1)));
+        assert!(!nullable_not_other.lower.selected(target_row(2)));
+        assert!(nullable_not_other.lower.selected(target_row(3)));
+
+        let dropped_not_other = not_other
+            .evaluate(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(dropped_not_other.is_exact());
+        assert_eq!(dropped_not_other.domain, expected_btree_domain);
+        assert_eq!(
+            dropped_not_other.lower,
+            RowAddrMask::from_block(RowAddrTreeMap::from_iter([target_row(2)]))
+        );
+
+        let not_target = ScalarIndexExpr::Not(Box::new(col_eq("target_only")));
+        let nullable_not_target = not_target
+            .evaluate_nullable(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(nullable_not_target.is_exact());
+        assert_eq!(nullable_not_target.domain, expected_btree_domain);
+        let NullableRowAddrMask::BlockList(set) = &nullable_not_target.lower else {
+            panic!("expected BlockList, got {:?}", nullable_not_target.lower);
+        };
+        assert_eq!(set.null_rows(), &RowAddrTreeMap::from_iter([target_row(2)]));
+        assert_treemap_only_contains_target_rows(set.selected_rows(), &target_rows);
+        assert!(!nullable_not_target.lower.selected(target_row(0)));
+        assert!(nullable_not_target.lower.selected(target_row(1)));
+        assert!(!nullable_not_target.lower.selected(target_row(2)));
+        assert!(nullable_not_target.lower.selected(target_row(3)));
+
+        let compound_not = ScalarIndexExpr::Not(Box::new(ScalarIndexExpr::And(
+            Box::new(col_eq("target_only")),
+            Box::new(other_eq(1)),
+        )));
+        let nullable_compound = compound_not
+            .evaluate_nullable(&loader, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(nullable_compound.is_exact());
+        assert_eq!(nullable_compound.domain, expected_btree_domain);
+        let NullableRowAddrMask::BlockList(set) = &nullable_compound.lower else {
+            panic!("expected BlockList, got {:?}", nullable_compound.lower);
+        };
+        assert_eq!(set.null_rows(), &RowAddrTreeMap::from_iter([target_row(2)]));
+        assert_treemap_only_contains_target_rows(set.selected_rows(), &target_rows);
+        assert!(!nullable_compound.lower.selected(target_row(0)));
+        assert!(nullable_compound.lower.selected(target_row(1)));
+        assert!(!nullable_compound.lower.selected(target_row(2)));
+        assert!(nullable_compound.lower.selected(target_row(3)));
+
+        // ScalarIndexExec with_fragment_scope restricts address-domain ZoneMap output on BOTH modes.
+        let exec = ScalarIndexExec::new(
+            Arc::new(dataset.clone()),
+            ScalarIndexExpr::Or(
+                Box::new(ScalarIndexExpr::And(
+                    Box::new(zm_eq(20)),
+                    Box::new(zm_eq(20)),
+                )),
+                Box::new(zm_eq(30)),
+            ),
+            IndexExprResultWireFormat::TwoMask,
+        )
+        .with_fragment_scope(scope.clone());
+        let exec_batches = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let (exec_result, covered_frags) = IndexExprResult::deserialize(&exec_batches[0]).unwrap();
+        assert_eq!(covered_frags, scope);
+        assert_eq!(
+            exec_result.upper,
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(target_rows))
+        );
+
+        // End-to-end fragment-scoped scan verifying SQL 3VL results on both BTree and ZoneMap.
+        let scan_cases: &[(&str, &[i32])] = &[
+            ("col = 'shared' AND other = 2", &[5]),
+            ("col = 'other_only' AND other = 1", &[]),
+            ("col = 'target_only' OR col = 'other_only'", &[4]),
+            ("NOT (col = 'other_only')", &[4, 5, 7]),
+            ("NOT (col = 'target_only')", &[5, 7]),
+            ("NOT (col = 'other_only') AND other = 1", &[4]),
+            ("NOT (col = 'target_only' AND other = 1)", &[5, 7]),
+            ("zm = 20 AND other = 1", &[4]),
+            ("zm = 30 AND other = 1", &[]),
+            ("zm = 20 OR zm = 30", &[4, 5]),
+            ("zm IS NULL", &[6]),
+            ("zm IS NOT NULL", &[4, 5, 7]),
+        ];
+        for (filter, expected_ids) in scan_cases {
+            let mut scanner = dataset.scan();
+            scanner
+                .with_fragments(vec![target_frag.clone()])
+                .project(&["id"])
+                .unwrap()
+                .filter(filter)
+                .unwrap();
+            let plan = scanner.explain_plan(false).await.unwrap();
+            assert!(plan.contains("ScalarIndex"), "{filter}: {plan}");
+            let batch = scanner.try_into_batch().await.unwrap();
+            let mut actual = batch["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .to_vec();
+            actual.sort_unstable();
+            assert_eq!(
+                actual, *expected_ids,
+                "filter={filter}, enable_stable_row_ids={enable_stable_row_ids}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fragments_covered_by_index_query_deduplicates_repeated_leaves() {
+        let batch = record_batch!(
+            ("a", Int32, (0..12).collect::<Vec<_>>()),
+            ("b", Int32, (0..12).collect::<Vec<_>>()),
+            ("c", Int32, (0..12).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 3);
+
+        let params = ScalarIndexParams::default();
+        dataset
+            .create_index_builder(&["a"], IndexType::BTree, &params)
+            .fragments(vec![0, 1])
+            .await
+            .unwrap();
+        dataset
+            .create_index_builder(&["b"], IndexType::BTree, &params)
+            .fragments(vec![1, 2])
+            .await
+            .unwrap();
+        dataset
+            .create_index(&["c"], IndexType::BTree, None, &params, true)
+            .await
+            .unwrap();
+
+        let make_branch = |i: i32| {
+            let a = btree_eq_expr("a", "a_idx", ScalarValue::Int32(Some(i)));
+            let b = btree_eq_expr("b", "b_idx", ScalarValue::Int32(Some(i)));
+            let c = btree_eq_expr("c", "c_idx", ScalarValue::Int32(Some(i)));
+            ScalarIndexExpr::And(
+                Box::new(a),
+                Box::new(ScalarIndexExpr::Or(
+                    Box::new(ScalarIndexExpr::Not(Box::new(b))),
+                    Box::new(c),
+                )),
+            )
+        };
+
+        let mut expr = make_branch(0);
+        for i in 1..256 {
+            expr = ScalarIndexExpr::Or(Box::new(expr), Box::new(make_branch(i)));
+        }
+
+        // 256 branches * 3 leaves = 768 leaves, deduplicated to 3 unique keys in first-seen order.
+        assert_eq!(
+            ScalarIndexExec::unique_index_keys(&expr),
+            vec![("a", "a_idx"), ("b", "b_idx"), ("c", "c_idx")]
+        );
+        let covered = ScalarIndexExec::fragments_covered_by_index_query(&expr, &dataset)
+            .await
+            .unwrap();
+        assert_eq!(covered, RoaringBitmap::from_iter([1u32]));
+
+        // Missing index must still report an error even after repeated valid leaves.
+        let missing = ScalarIndexExpr::And(
+            Box::new(expr),
+            Box::new(btree_eq_expr(
+                "a",
+                "missing_idx",
+                ScalarValue::Int32(Some(0)),
+            )),
+        );
+        let err = ScalarIndexExec::fragments_covered_by_index_query(&missing, &dataset)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing_idx"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn map_index_address_filter_handles_full_blocklist_and_oob_fail_closed() {
+        use crate::dataset::WriteParams;
+
+        let tmp = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .into_dataset_with_params(
+                tmp.as_str(),
+                FragmentCount::from(3),
+                FragmentRowCount::from(4),
+                Some(WriteParams {
+                    max_rows_per_file: 4,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dataset.delete("id IN (1, 5)").await.unwrap();
+        let dataset = Arc::new(dataset);
+        // Only fragments 0 and 1 are covered; fragment 2 is unindexed.
+        let fragment_bitmap: RoaringBitmap = [0u32, 1].into_iter().collect();
+        let mut overlay = RowAddrTreeMap::new();
+        overlay.insert(u64::from(RowAddress::new_from_parts(0, 2)));
+        let state = super::AddressFilterState::new(
+            dataset.clone(),
+            fragment_bitmap,
+            Some(RowAddrMask::from_block(overlay)),
+        );
+
+        // 1. AllowList with `Full` entry (fragment 0) + `Partial` (fragment 1)
+        // + out-of-scope fragment 2 + retired fragment 99.
+        let mut allow = RowAddrTreeMap::new();
+        allow.insert_fragment(0);
+        allow.insert(u64::from(RowAddress::new_from_parts(1, 0)));
+        allow.insert(u64::from(RowAddress::new_from_parts(1, 1))); // deleted
+        allow.insert(u64::from(RowAddress::new_from_parts(2, 0))); // unindexed
+        allow.insert(u64::from(RowAddress::new_from_parts(99, 0))); // retired
+        let filtered = state
+            .filter_mask(RowAddrMask::AllowList(allow))
+            .await
+            .unwrap();
+        let got: Vec<u64> = filtered.row_addrs().unwrap().map(u64::from).collect();
+        assert_eq!(
+            got,
+            vec![
+                u64::from(RowAddress::new_from_parts(0, 0)),
+                // (0, 1) deleted, (0, 2) overlay-blocked
+                u64::from(RowAddress::new_from_parts(0, 3)),
+                u64::from(RowAddress::new_from_parts(1, 0)),
+            ]
+        );
+
+        // 2. BlockList fallback: block (0, 3) and full fragment 1.
+        let mut block = RowAddrTreeMap::new();
+        block.insert(u64::from(RowAddress::new_from_parts(0, 3)));
+        block.insert_fragment(1);
+        let filtered_block = state
+            .filter_mask(RowAddrMask::BlockList(block))
+            .await
+            .unwrap();
+        let got_block: Vec<u64> = filtered_block.row_addrs().unwrap().map(u64::from).collect();
+        assert_eq!(got_block, vec![u64::from(RowAddress::new_from_parts(0, 0))]);
+
+        // 3. Fail-closed OOB hit on a covered live fragment must return Err
+        // (both in the fast Partial path and in the Full fallback path).
+        let mut oob_fast = RowAddrTreeMap::new();
+        oob_fast.insert(u64::from(RowAddress::new_from_parts(0, 99)));
+        let err = state
+            .filter_mask(RowAddrMask::AllowList(oob_fast))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("physical_offset=99"),
+            "expected fail-closed OOB error, got: {err}"
+        );
+
+        let mut oob_fallback = RowAddrTreeMap::new();
+        oob_fallback.insert_fragment(0);
+        oob_fallback.insert(u64::from(RowAddress::new_from_parts(1, 77)));
+        let err = state
+            .filter_mask(RowAddrMask::AllowList(oob_fallback))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("physical_offset=77"),
+            "expected fail-closed OOB error in fallback path, got: {err}"
+        );
+
+        // 4. `with_new_children` preserves RowAddress output schema and overlay block.
+        let dummy = Arc::new(lance_datafusion::exec::OneShotExec::from_batch(
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![arrow_schema::Field::new(
+                    "id",
+                    arrow_schema::DataType::Int32,
+                    false,
+                )])),
+                vec![Arc::new(arrow_array::Int32Array::from(vec![0]))],
+            )
+            .unwrap(),
+        ));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            MapIndexExec::new(dataset, "id".into(), "id_idx".into(), dummy.clone())
+                .with_row_addr_output(),
+        );
+        assert_eq!(plan.schema().field(0).name(), lance_core::ROW_ADDR);
+        let rebuilt = plan
+            .replace_children(
+                vec![dummy],
+                datafusion::physical_plan::ReplaceChildrenOptions::new(
+                    datafusion::physical_plan::ChildrenPropertiesMode::Recompute,
+                ),
+            )
+            .unwrap();
+        assert_eq!(rebuilt.schema().field(0).name(), lance_core::ROW_ADDR);
     }
 }

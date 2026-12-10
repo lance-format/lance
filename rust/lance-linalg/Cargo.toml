@@ -10,7 +10,9 @@ keywords = { workspace = true }
 categories = { workspace = true }
 
 [dependencies]
+argminmax = { workspace = true }
 arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 half = { workspace = true }
 lance-arrow = { workspace = true }
@@ -20,7 +22,7 @@ rayon = { workspace = true }
 
 [dev-dependencies]
 approx = { workspace = true }
-arrow-buffer = { workspace = true }
+arrow-data = { workspace = true }
 criterion = { workspace = true }
 lance-testing = { workspace = true }
 proptest.workspace = true
@@ -62,6 +64,10 @@ harness = false
 
 [[bench]]
 name = "batch_distance"
+harness = false
+
+[[bench]]
+name = "hamming"
 harness = false
 
 [lints]

@@ -23,7 +23,7 @@ use crate::{
     constants::PACKED_STRUCT_META_KEY,
     decoder::PageEncoding,
     encoder::{EncodeTask, EncodedColumn, EncodedPage, FieldEncoder, OutOfLineBuffers},
-    format::ProtobufUtils21,
+    format::EncodingUtils,
     repdef::{DefinitionInterpretation, RepDefBuilder},
 };
 use lance_core::datatypes::BlobKind;
@@ -87,11 +87,11 @@ impl BlobStructuralEncoder {
                         ));
                     };
 
-                    let wrapped = ProtobufUtils21::blob_layout(inner_layout, &def_meaning);
+                    let wrapped = EncodingUtils::blob_layout(*inner_layout, &def_meaning);
                     Ok(EncodedPage {
                         column_idx: encoded_page.column_idx,
                         data: encoded_page.data,
-                        description: PageEncoding::Structural(wrapped),
+                        description: PageEncoding::from(wrapped),
                         num_rows: encoded_page.num_rows,
                         row_number: encoded_page.row_number,
                     })
@@ -333,7 +333,10 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                 .is_null(i)
                 || kind_col.is_null(i)
             {
-                (BlobKind::Inline as u8, 0, 0, 0, "".to_string())
+                // Arrow requires concrete values for the non-nullable descriptor children even on
+                // null rows. Use neutral zero placeholders here; struct/ancestor validity masks
+                // these slots and Lance 2.3 adaptive packed-struct sampling ignores them.
+                (0_u8, 0_u64, 0_u64, 0_u32, "")
             } else {
                 let kind_val = BlobKind::try_from(kind_col.value(i))?;
                 match kind_val {
@@ -360,7 +363,7 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                             } else {
                                 0
                             },
-                            uri.to_string(),
+                            uri,
                         )
                     }
                     BlobKind::Dedicated => (
@@ -368,10 +371,10 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                         0,
                         blob_size_col.value(i),
                         blob_id_col.value(i),
-                        "".to_string(),
+                        "",
                     ),
                     BlobKind::External => {
-                        let uri = uri_col.value(i).to_string();
+                        let uri = uri_col.value(i);
                         let position = if packed_position_col.is_null(i) {
                             0
                         } else {
@@ -400,7 +403,7 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                         packed_position_col.value(i),
                         blob_size_col.value(i),
                         blob_id_col.value(i),
-                        "".to_string(),
+                        "",
                     ),
                     BlobKind::Inline => {
                         let data_val = data_col.value(i);
@@ -408,13 +411,7 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                         let position =
                             external_buffers.add_buffer(LanceBuffer::from(Buffer::from(data_val)));
 
-                        (
-                            BlobKind::Inline as u8,
-                            position,
-                            blob_len,
-                            0,
-                            "".to_string(),
-                        )
+                        (BlobKind::Inline as u8, position, blob_len, 0, "")
                     }
                 }
             };
@@ -640,7 +637,16 @@ mod tests {
             Some(empty),
         ]));
 
-        check_round_trip_encoding_of_data(vec![array], &TestCases::default(), blob_metadata).await;
+        check_round_trip_encoding_of_data(
+            vec![array],
+            &TestCases::default().with_encodings([
+                TestEncoding::Array,
+                TestEncoding::StructuralU16,
+                TestEncoding::StructuralU32,
+            ]),
+            blob_metadata,
+        )
+        .await;
     }
 
     #[tokio::test]

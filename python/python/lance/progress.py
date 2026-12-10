@@ -17,6 +17,38 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class MemorySnapshot:
+    """Memory of the whole process and its cgroup, in bytes.
+
+    Unavailable readings are ``None``. These readings exclude heap estimates
+    and component accounting and do not require OpenTelemetry instrumentation.
+
+    Parameters
+    ----------
+    rss_bytes : int, optional
+        Current resident set size of the process.
+    cgroup_bytes : int, optional
+        Memory charged to the cgroup that sets the tightest limit.
+    cgroup_limit_bytes : int, optional
+        The cgroup's memory limit, when finite and available.
+    peak_bytes : int, optional
+        Peak process RSS during the completed stage. Only ``complete`` events
+        populate this field. It is a lower bound: spikes between samples are
+        missed unless they raise the kernel's all-time process RSS peak.
+
+    Examples
+    --------
+    >>> MemorySnapshot(rss_bytes=1024).rss_bytes
+    1024
+    """
+
+    rss_bytes: Optional[int] = None
+    cgroup_bytes: Optional[int] = None
+    cgroup_limit_bytes: Optional[int] = None
+    peak_bytes: Optional[int] = None
+
+
+@dataclass(frozen=True)
 class IndexProgress:
     """Progress event emitted while creating or merging an index.
 
@@ -32,6 +64,15 @@ class IndexProgress:
         The total amount of work for the stage, if known.
     unit : str
         The unit of work for ``completed`` / ``total``.
+    memory : MemorySnapshot, optional
+        Process memory during index training or merging when observation is
+        enabled on Linux. Creating an index definition without training leaves
+        this field set to ``None``, as does running with observation disabled
+        or on other platforms.
+        ``start`` and ``complete`` take fresh readings at the stage boundary.
+        ``progress`` shares readings cached for up to 100 ms across callbacks.
+        Only ``complete`` includes the stage's peak RSS. Completing a stage
+        does not mean the index has been committed.
     """
 
     event: Literal["start", "progress", "complete"]
@@ -39,6 +80,7 @@ class IndexProgress:
     completed: Optional[int] = None
     total: Optional[int] = None
     unit: str = ""
+    memory: Optional[MemorySnapshot] = None
 
     @property
     def fraction(self) -> Optional[float]:
@@ -53,6 +95,10 @@ class IndexProgress:
 
 class FragmentWriteProgress(ABC):
     """Progress tracking for Writing a Dataset or Fragment.
+
+    An exception raised by a hook fails the write. The hooks run on the async
+    runtime of the write, so Lance calls that block on it, such as
+    ``lance.dataset()``, panic when made from a hook.
 
     Warns
     -----
@@ -74,7 +120,8 @@ class FragmentWriteProgress(ABC):
         ----------
         fragment : FragmentMetadata
             The fragment that is open to write to. The fragment id might not
-            yet be assigned at this point.
+            yet be assigned at this point, and its data files might not be
+            listed yet.
         kwargs: dict, optional
             Extra keyword arguments to pass to the implementation.
 
@@ -95,10 +142,14 @@ class FragmentWriteProgress(ABC):
     def complete(self, fragment: "FragmentMetadata", **kwargs) -> None:
         """Callback when a fragment is completely written.
 
+        Its data file is closed, but a later failure of the write can still
+        remove it, so this does not mean the fragment will be committed.
+
         Parameters
         ----------
         fragment : FragmentMetadata
-            The fragment that is open to write to.
+            The fragment that was written. The fragment id might not yet be
+            assigned at this point.
         kwargs: dict, optional
             Extra keyword arguments to pass to the implementation.
         """
@@ -128,7 +179,13 @@ class FileSystemFragmentWriteProgress(FragmentWriteProgress):
     This implementation writes a JSON file to track in-progress state
     to the filesystem for each fragment.
 
-
+    The files are named after the fragment id. ``write_dataset`` and
+    ``write_fragments`` report id 0 for every fragment, as does
+    ``LanceFragment.create`` without a ``fragment_id``, so those fragments share
+    one pair of files and ``fragment_0.json`` holds only the last fragment begun.
+    Writers sharing a directory and a fragment id also share the marker, which can
+    then disappear while one of them is still writing or after one has crashed, so
+    give such writers their own directories.
     """
 
     PROGRESS_EXT: str = ".in_progress"
@@ -183,4 +240,8 @@ class FileSystemFragmentWriteProgress(FragmentWriteProgress):
 
     def complete(self, fragment: "FragmentMetadata", **kwargs):
         """Called when a fragment is completed"""
-        self._fs.delete_file(self._in_progress_path(fragment))
+        try:
+            self._fs.delete_file(self._in_progress_path(fragment))
+        except FileNotFoundError:
+            # Another writer sharing this directory removed the marker first.
+            pass

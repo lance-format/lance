@@ -16,7 +16,8 @@ use tls::{ReloadableClient, TlsConfig};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::Method;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 
 use crate::context::{DynamicContextProvider, OperationInfo};
 
@@ -26,10 +27,12 @@ use lance_namespace::models::{
     AlterTableAlterColumnsResponse, AlterTableBackfillColumnsRequest,
     AlterTableBackfillColumnsResponse, AlterTableDropColumnsRequest, AlterTableDropColumnsResponse,
     AlterTransactionRequest, AlterTransactionResponse, AnalyzeTableQueryPlanRequest,
-    BatchDeleteTableVersionsRequest, BatchDeleteTableVersionsResponse, CountTableRowsRequest,
-    CreateMaterializedViewRequest, CreateMaterializedViewResponse, CreateNamespaceRequest,
-    CreateNamespaceResponse, CreateTableBranchRequest, CreateTableBranchResponse,
-    CreateTableIndexRequest, CreateTableIndexResponse, CreateTableRequest, CreateTableResponse,
+    BatchCommitTablesRequest, BatchCommitTablesResponse, BatchCreateTableVersionsRequest,
+    BatchCreateTableVersionsResponse, BatchDeleteTableVersionsRequest,
+    BatchDeleteTableVersionsResponse, CountTableRowsRequest, CreateMaterializedViewRequest,
+    CreateMaterializedViewResponse, CreateNamespaceRequest, CreateNamespaceResponse,
+    CreateTableBranchRequest, CreateTableBranchResponse, CreateTableIndexRequest,
+    CreateTableIndexResponse, CreateTableRequest, CreateTableResponse,
     CreateTableScalarIndexResponse, CreateTableTagRequest, CreateTableTagResponse,
     CreateTableVersionRequest, CreateTableVersionResponse, DeclareTableRequest,
     DeclareTableResponse, DeleteFromTableRequest, DeleteFromTableResponse,
@@ -49,9 +52,10 @@ use lance_namespace::models::{
     MergeInsertIntoTableRequest, MergeInsertIntoTableResponse, NamespaceExistsRequest,
     QueryTableRequest, RefreshMaterializedViewRequest, RefreshMaterializedViewResponse,
     RegisterTableRequest, RegisterTableResponse, RenameTableRequest, RenameTableResponse,
-    RestoreTableRequest, RestoreTableResponse, TableExistsRequest, UpdateTableRequest,
-    UpdateTableResponse, UpdateTableSchemaMetadataRequest, UpdateTableSchemaMetadataResponse,
-    UpdateTableTagRequest, UpdateTableTagResponse,
+    RestoreTableRequest, RestoreTableResponse, TableExistsRequest, UpdateFieldMetadataRequest,
+    UpdateFieldMetadataResponse, UpdateTableRequest, UpdateTableResponse,
+    UpdateTableSchemaMetadataRequest, UpdateTableSchemaMetadataResponse, UpdateTableTagRequest,
+    UpdateTableTagResponse,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -59,7 +63,7 @@ use lance_core::utils::parse::str_to_bool;
 use lance_core::{Error, Result};
 
 use lance_namespace::LanceNamespace;
-use lance_namespace::error::NamespaceError;
+use lance_namespace::error::{ErrorCode, NamespaceError};
 
 /// HTTP client wrapper that supports per-request header injection.
 ///
@@ -132,14 +136,18 @@ impl RestClient {
     /// Execute a request with dynamic headers applied.
     ///
     /// This method builds the request, applies headers, and executes it.
+    /// `request_headers` come from the operation request and win over the
+    /// configured headers.
     async fn execute(
         &self,
         req_builder: reqwest::RequestBuilder,
+        request_headers: HeaderMap,
         operation: &str,
         object_id: &str,
     ) -> std::result::Result<reqwest::Response, reqwest::Error> {
         let mut request = req_builder.build()?;
         self.apply_headers(&mut request, operation, object_id);
+        request.headers_mut().extend(request_headers);
         self.client().execute(request).await
     }
 
@@ -251,7 +259,8 @@ impl RestNamespaceBuilder {
     /// - `tls.cert_file`: Path to client certificate file (optional)
     /// - `tls.key_file`: Path to client private key file (optional)
     /// - `tls.ssl_ca_cert`: Path to CA certificate file (optional)
-    /// - `tls.assert_hostname`: Whether to verify hostname (optional, defaults to true)
+    /// - `tls.assert_hostname`: Whether to verify hostname (optional, defaults to true). Setting
+    ///   it to `false` requires `tls.ssl_ca_cert` and trusts only that CA
     /// - `tls.reload_interval_seconds`: How often the TLS files above are checked for rotation
     ///   (optional, defaults to 300, `0` disables reloading)
     ///
@@ -316,6 +325,17 @@ impl RestNamespaceBuilder {
             .get("tls.assert_hostname")
             .and_then(|v| str_to_bool(v))
             .unwrap_or(true);
+        // reqwest only allows skipping hostname verification when the supplied CA is the sole
+        // trust root, so the option is meaningless without one.
+        if !assert_hostname && ssl_ca_cert.is_none() {
+            return Err(NamespaceError::InvalidInput {
+                message: "'tls.assert_hostname=false' requires 'tls.ssl_ca_cert': it trusts only \
+                          the given CA and disables the system roots. Provide a CA certificate \
+                          or leave hostname verification enabled"
+                    .to_string(),
+            }
+            .into());
+        }
         let reload_interval_seconds = match properties.get("tls.reload_interval_seconds") {
             Some(value) => value.parse::<u64>().map_err(|e| {
                 lance_core::Error::from(NamespaceError::InvalidInput {
@@ -508,6 +528,98 @@ fn object_id_str(id: &Option<Vec<String>>, delimiter: &str) -> Result<String> {
     }
 }
 
+/// Percent-encode `segment` for use as a single URL path segment.
+///
+/// `urlencode` applies form encoding, which writes a space as `+`. In a path a
+/// `+` is a literal plus sign, so servers would decode `my table` as
+/// `my+table`. A literal `+` is already escaped as `%2B`, so every `+` left in
+/// the output stands for a space.
+fn encode_path_segment(segment: &str) -> String {
+    urlencode(segment).replace('+', "%20")
+}
+
+const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
+
+/// The HTTP body of a request.
+enum Body {
+    Empty,
+    /// The operation request, as JSON.
+    Request,
+    Json(serde_json::Value),
+    Arrow(Bytes),
+}
+
+/// The headers the REST spec maps from a request: `identity` becomes
+/// `x-api-key` and a bearer `Authorization`, and each `header.<name>` context
+/// entry becomes a `<name>` header.
+fn request_headers(request: &serde_json::Value) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let mut insert = |name: &str, value: &str| {
+        if let (Ok(name), Ok(value)) = (HeaderName::from_str(name), HeaderValue::from_str(value)) {
+            headers.insert(name, value);
+        }
+    };
+    if let Some(api_key) = request["identity"]["api_key"].as_str() {
+        insert("x-api-key", api_key);
+    }
+    if let Some(token) = request["identity"]["auth_token"].as_str() {
+        insert("authorization", &format!("Bearer {}", token));
+    }
+    for (key, value) in request["context"].as_object().into_iter().flatten() {
+        if let (Some(name), Some(value)) = (key.strip_prefix("header."), value.as_str()) {
+            insert(name, value);
+        }
+    }
+    headers
+}
+
+/// The context the REST spec maps from response headers: each header becomes
+/// a `header.<name>` entry.
+fn response_context(headers: &HeaderMap) -> HashMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| Some((format!("header.{}", name), value.to_str().ok()?.into())))
+        .collect()
+}
+
+fn parse_error(e: serde_json::Error) -> Error {
+    NamespaceError::Internal {
+        message: format!("Failed to parse response: {:?}", e),
+    }
+    .into()
+}
+
+/// Parses the `Retry-After` response header into a duration.
+///
+/// Only the delay-seconds form defined by RFC 9110 is supported. The
+/// HTTP-date form is ignored, since callers cannot act on an absolute
+/// timestamp without trusting the server's clock.
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+/// Parses a JSON response. Every object response is a model with a context
+/// field, which we fill from the response headers.
+fn parse_response<R: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<R> {
+    let mut response: serde_json::Value = serde_json::from_slice(body).map_err(parse_error)?;
+    if let Some(response) = response.as_object_mut() {
+        let context = response.entry("context").or_insert(serde_json::Value::Null);
+        if context.is_null() {
+            *context = serde_json::json!({});
+        }
+        if let Some(context) = context.as_object_mut() {
+            for (key, value) in response_context(headers) {
+                context.entry(key).or_insert(value.into());
+            }
+        }
+    }
+    serde_json::from_value(response).map_err(parse_error)
+}
+
 /// REST implementation of Lance Namespace
 ///
 /// # Examples
@@ -593,12 +705,26 @@ impl RestNamespace {
     /// Deserializes the response as an `ErrorResponse` model (the spec-defined
     /// flat JSON format with a required numeric `code` field). The error code is
     /// the sole source of truth for error classification. When deserialization
-    /// fails, returns Internal with the raw response as context.
-    fn parse_error_response(status: reqwest::StatusCode, content: &str) -> lance_core::Error {
+    /// fails, returns Internal with the raw response as context. Throttling
+    /// errors additionally carry the normalized `Retry-After` header, when the
+    /// server sent one.
+    fn parse_error_response(
+        status: reqwest::StatusCode,
+        headers: &HeaderMap,
+        content: &str,
+    ) -> lance_core::Error {
         match serde_json::from_str::<ErrorResponse>(content) {
             Ok(err_resp) => {
                 let message = err_resp.error.as_deref().unwrap_or(content);
-                NamespaceError::from_code(err_resp.code as u32, message).into()
+                if err_resp.code == ErrorCode::Throttling.as_u32() as i32 {
+                    NamespaceError::Throttling {
+                        message: message.to_string(),
+                        retry_after: parse_retry_after(headers),
+                    }
+                    .into()
+                } else {
+                    NamespaceError::from_code(err_resp.code as u32, message).into()
+                }
             }
             Err(e) => NamespaceError::Internal {
                 message: format!(
@@ -610,145 +736,174 @@ impl RestNamespace {
         }
     }
 
-    /// Execute a GET request and parse JSON response.
-    async fn get_json<T: DeserializeOwned>(
+    /// Sends a request for `operation` and returns the response headers and
+    /// body, or the error the response carries.
+    #[allow(clippy::too_many_arguments)]
+    async fn send<T: Serialize>(
         &self,
+        method: Method,
         path: &str,
         query: &[(&str, &str)],
+        request: &T,
+        body: Body,
         operation: &str,
         object_id: &str,
-    ) -> Result<T> {
+    ) -> Result<(HeaderMap, Bytes)> {
+        let request = serde_json::to_value(request).map_err(|e| {
+            Error::from(NamespaceError::Internal {
+                message: format!("Failed to serialize request: {:?}", e),
+            })
+        })?;
         let url = format!("{}{}", self.rest_client.base_path(), path);
-        let req_builder = self.rest_client.client().get(&url).query(query);
+        let req_builder = self.rest_client.client().request(method, &url).query(query);
+        let req_builder = match body {
+            Body::Empty => req_builder,
+            Body::Request => req_builder.json(&request),
+            Body::Json(body) => req_builder.json(&body),
+            Body::Arrow(data) => req_builder.header(CONTENT_TYPE, ARROW_STREAM).body(data),
+        };
 
         let resp = self
             .rest_client
-            .execute(req_builder, operation, object_id)
+            .execute(req_builder, request_headers(&request), operation, object_id)
             .await
             .map_err(Self::request_error)?;
 
         let status = resp.status();
-        let content = resp.text().await.map_err(|e| {
+        let headers = resp.headers().clone();
+        let content = resp.bytes().await.map_err(|e| {
             Error::from(NamespaceError::Internal {
                 message: format!("Failed to read response body: {:?}", e),
             })
         })?;
-
         if status.is_success() {
-            serde_json::from_str(&content).map_err(|e| {
-                NamespaceError::Internal {
-                    message: format!("Failed to parse response: {:?}", e),
-                }
-                .into()
-            })
+            Ok((headers, content))
         } else {
-            Err(Self::parse_error_response(status, &content))
+            Err(Self::parse_error_response(
+                status,
+                &headers,
+                &String::from_utf8_lossy(&content),
+            ))
         }
     }
 
-    /// Execute a POST request with JSON body and parse JSON response.
+    /// Execute a GET request and parse JSON response.
+    async fn get_json<T: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        request: &T,
+        operation: &str,
+        object_id: &str,
+    ) -> Result<R> {
+        let (headers, content) = self
+            .send(
+                Method::GET,
+                path,
+                query,
+                request,
+                Body::Empty,
+                operation,
+                object_id,
+            )
+            .await?;
+        parse_response(&headers, &content)
+    }
+
+    /// Execute a POST request with the request as the JSON body and parse
+    /// JSON response.
     async fn post_json<T: Serialize, R: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, &str)],
-        body: &T,
+        request: &T,
         operation: &str,
         object_id: &str,
     ) -> Result<R> {
-        let url = format!("{}{}", self.rest_client.base_path(), path);
-        let req_builder = self.rest_client.client().post(&url).query(query).json(body);
-
-        let resp = self
-            .rest_client
-            .execute(req_builder, operation, object_id)
-            .await
-            .map_err(Self::request_error)?;
-
-        let status = resp.status();
-        let content = resp.text().await.map_err(|e| {
-            Error::from(NamespaceError::Internal {
-                message: format!("Failed to read response body: {:?}", e),
-            })
-        })?;
-
-        if status.is_success() {
-            serde_json::from_str(&content).map_err(|e| {
-                NamespaceError::Internal {
-                    message: format!("Failed to parse response: {:?}", e),
-                }
-                .into()
-            })
-        } else {
-            Err(Self::parse_error_response(status, &content))
-        }
+        let (headers, content) = self
+            .send(
+                Method::POST,
+                path,
+                query,
+                request,
+                Body::Request,
+                operation,
+                object_id,
+            )
+            .await?;
+        parse_response(&headers, &content)
     }
 
-    /// Execute a POST request that returns nothing (204 No Content expected).
+    /// Execute a POST request without a body and parse JSON response. The
+    /// request travels in the path and query.
+    async fn post_json_no_body<T: Serialize, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        request: &T,
+        operation: &str,
+        object_id: &str,
+    ) -> Result<R> {
+        let (headers, content) = self
+            .send(
+                Method::POST,
+                path,
+                query,
+                request,
+                Body::Empty,
+                operation,
+                object_id,
+            )
+            .await?;
+        parse_response(&headers, &content)
+    }
+
+    /// Execute a POST request that returns no body.
     async fn post_json_no_content<T: Serialize>(
         &self,
         path: &str,
         query: &[(&str, &str)],
-        body: &T,
+        request: &T,
         operation: &str,
         object_id: &str,
     ) -> Result<()> {
-        let url = format!("{}{}", self.rest_client.base_path(), path);
-        let req_builder = self.rest_client.client().post(&url).query(query).json(body);
-
-        let resp = self
-            .rest_client
-            .execute(req_builder, operation, object_id)
-            .await
-            .map_err(Self::request_error)?;
-
-        let status = resp.status();
-        if status.is_success() {
-            Ok(())
-        } else {
-            let content = resp.text().await.map_err(|e| {
-                Error::from(NamespaceError::Internal {
-                    message: format!("Failed to read response body: {:?}", e),
-                })
-            })?;
-            Err(Self::parse_error_response(status, &content))
-        }
+        self.send(
+            Method::POST,
+            path,
+            query,
+            request,
+            Body::Request,
+            operation,
+            object_id,
+        )
+        .await?;
+        Ok(())
     }
 
-    /// Execute a POST request with binary body and parse JSON response.
-    async fn post_binary_json<R: DeserializeOwned>(
+    /// Execute a POST request with an Arrow IPC stream body and parse JSON
+    /// response.
+    async fn post_binary_json<T: Serialize, R: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, &str)],
-        body: Vec<u8>,
+        request: &T,
+        data: Bytes,
         operation: &str,
         object_id: &str,
     ) -> Result<R> {
-        let url = format!("{}{}", self.rest_client.base_path(), path);
-        let req_builder = self.rest_client.client().post(&url).query(query).body(body);
-
-        let resp = self
-            .rest_client
-            .execute(req_builder, operation, object_id)
-            .await
-            .map_err(Self::request_error)?;
-
-        let status = resp.status();
-        let content = resp.text().await.map_err(|e| {
-            Error::from(NamespaceError::Internal {
-                message: format!("Failed to read response body: {:?}", e),
-            })
-        })?;
-
-        if status.is_success() {
-            serde_json::from_str(&content).map_err(|e| {
-                NamespaceError::Internal {
-                    message: format!("Failed to parse response: {:?}", e),
-                }
-                .into()
-            })
-        } else {
-            Err(Self::parse_error_response(status, &content))
-        }
+        let body = Body::Arrow(data);
+        let (headers, content) = self
+            .send(
+                Method::POST,
+                path,
+                query,
+                request,
+                body,
+                operation,
+                object_id,
+            )
+            .await?;
+        parse_response(&headers, &content)
     }
 
     /// Get the base endpoint URL for this namespace
@@ -784,6 +939,81 @@ impl RestNamespace {
             metrics.increment(operation);
         }
     }
+
+    /// Merge `extra` scalar entries into `request`'s JSON serialization,
+    /// without clobbering any field the typed request already sets. Returns
+    /// the plain typed request when `extra` is empty, so the common case
+    /// pays no serialization cost.
+    fn merge_extra_options<T: Serialize>(
+        request: &T,
+        extra: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let mut body = serde_json::to_value(request).map_err(|e| {
+            Error::from(NamespaceError::Internal {
+                message: format!("Failed to serialize request: {:?}", e),
+            })
+        })?;
+        if let serde_json::Value::Object(map) = &mut body {
+            for (key, value) in extra {
+                map.entry(key).or_insert(value);
+            }
+        }
+        Ok(body)
+    }
+
+    /// Like [`LanceNamespace::alter_table_backfill_columns`], but also
+    /// forwards `extra` -- opaque scalar options the generated
+    /// `AlterTableBackfillColumnsRequest` doesn't declare a field for.
+    ///
+    /// The generated request model only knows the fields that existed in
+    /// the `lance-namespace` spec when it was last regenerated, so a caller
+    /// building a request from a dynamically-typed source (e.g. a language
+    /// binding depythonizing a caller-supplied object) can hold a knob the
+    /// model has no slot for. Merging it into the JSON body here forwards it
+    /// anyway, the same way Phalanx's REST handler already accepts an
+    /// opaque `options` bag on the receiving end -- so a knob doesn't need a
+    /// schema bump on both sides just to reach the server.
+    pub async fn alter_table_backfill_columns_with_extra(
+        &self,
+        request: AlterTableBackfillColumnsRequest,
+        extra: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<AlterTableBackfillColumnsResponse> {
+        self.record_op("alter_table_backfill_columns");
+        let id = object_id_str(&request.id, &self.delimiter)?;
+        let encoded_id = encode_path_segment(&id);
+        let path = format!("/v1/table/{}/backfill_column", encoded_id);
+        let query = [("delimiter", self.delimiter.as_str())];
+        if extra.is_empty() {
+            return self
+                .post_json(&path, &query, &request, "alter_table_backfill_columns", &id)
+                .await;
+        }
+        let body = Self::merge_extra_options(&request, extra)?;
+        self.post_json(&path, &query, &body, "alter_table_backfill_columns", &id)
+            .await
+    }
+
+    /// See [`Self::alter_table_backfill_columns_with_extra`] -- same idea,
+    /// for `refresh_materialized_view`.
+    pub async fn refresh_materialized_view_with_extra(
+        &self,
+        request: RefreshMaterializedViewRequest,
+        extra: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<RefreshMaterializedViewResponse> {
+        self.record_op("refresh_materialized_view");
+        let id = object_id_str(&request.id, &self.delimiter)?;
+        let encoded_id = encode_path_segment(&id);
+        let path = format!("/v1/materialized_view/{}/refresh", encoded_id);
+        let query = [("delimiter", self.delimiter.as_str())];
+        if extra.is_empty() {
+            return self
+                .post_json(&path, &query, &request, "refresh_materialized_view", &id)
+                .await;
+        }
+        let body = Self::merge_extra_options(&request, extra)?;
+        self.post_json(&path, &query, &body, "refresh_materialized_view", &id)
+            .await
+    }
 }
 
 #[async_trait]
@@ -794,7 +1024,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListNamespacesResponse> {
         self.record_op("list_namespaces");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -807,7 +1037,8 @@ impl LanceNamespace for RestNamespace {
             limit_str = limit.to_string();
             query.push(("limit", limit_str.as_str()));
         }
-        self.get_json(&path, &query, "list_namespaces", &id).await
+        self.get_json(&path, &query, &request, "list_namespaces", &id)
+            .await
     }
 
     async fn describe_namespace(
@@ -816,7 +1047,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DescribeNamespaceResponse> {
         self.record_op("describe_namespace");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/describe", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "describe_namespace", &id)
@@ -829,7 +1060,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateNamespaceResponse> {
         self.record_op("create_namespace");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_namespace", &id)
@@ -839,7 +1070,7 @@ impl LanceNamespace for RestNamespace {
     async fn drop_namespace(&self, request: DropNamespaceRequest) -> Result<DropNamespaceResponse> {
         self.record_op("drop_namespace");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/drop", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "drop_namespace", &id)
@@ -849,7 +1080,7 @@ impl LanceNamespace for RestNamespace {
     async fn namespace_exists(&self, request: NamespaceExistsRequest) -> Result<()> {
         self.record_op("namespace_exists");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/exists", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json_no_content(&path, &query, &request, "namespace_exists", &id)
@@ -859,7 +1090,7 @@ impl LanceNamespace for RestNamespace {
     async fn list_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse> {
         self.record_op("list_tables");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/namespace/{}/table/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -877,13 +1108,14 @@ impl LanceNamespace for RestNamespace {
             include_declared_str = include_declared.to_string();
             query.push(("include_declared", include_declared_str.as_str()));
         }
-        self.get_json(&path, &query, "list_tables", &id).await
+        self.get_json(&path, &query, &request, "list_tables", &id)
+            .await
     }
 
     async fn describe_table(&self, request: DescribeTableRequest) -> Result<DescribeTableResponse> {
         self.record_op("describe_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/describe", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let with_uri_str;
@@ -908,7 +1140,7 @@ impl LanceNamespace for RestNamespace {
     async fn register_table(&self, request: RegisterTableRequest) -> Result<RegisterTableResponse> {
         self.record_op("register_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/register", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "register_table", &id)
@@ -918,7 +1150,7 @@ impl LanceNamespace for RestNamespace {
     async fn table_exists(&self, request: TableExistsRequest) -> Result<()> {
         self.record_op("table_exists");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/exists", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json_no_content(&path, &query, &request, "table_exists", &id)
@@ -928,10 +1160,10 @@ impl LanceNamespace for RestNamespace {
     async fn drop_table(&self, request: DropTableRequest) -> Result<DropTableResponse> {
         self.record_op("drop_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/drop", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
-        self.post_json(&path, &query, &request, "drop_table", &id)
+        self.post_json_no_body(&path, &query, &request, "drop_table", &id)
             .await
     }
 
@@ -941,7 +1173,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DeregisterTableResponse> {
         self.record_op("deregister_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/deregister", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "deregister_table", &id)
@@ -951,10 +1183,11 @@ impl LanceNamespace for RestNamespace {
     async fn count_table_rows(&self, request: CountTableRowsRequest) -> Result<i64> {
         self.record_op("count_table_rows");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/count_rows", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
-        self.get_json(&path, &query, "count_table_rows", &id).await
+        self.post_json(&path, &query, &request, "count_table_rows", &id)
+            .await
     }
 
     async fn create_table(
@@ -964,7 +1197,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableResponse> {
         self.record_op("create_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/create", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let mode_str;
@@ -998,14 +1231,14 @@ impl LanceNamespace for RestNamespace {
             })?;
             query.push(("storage_options", storage_options_str.as_str()));
         }
-        self.post_binary_json(&path, &query, request_data.to_vec(), "create_table", &id)
+        self.post_binary_json(&path, &query, &request, request_data, "create_table", &id)
             .await
     }
 
     async fn declare_table(&self, request: DeclareTableRequest) -> Result<DeclareTableResponse> {
         self.record_op("declare_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/declare", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "declare_table", &id)
@@ -1019,18 +1252,20 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<InsertIntoTableResponse> {
         self.record_op("insert_into_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/insert", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
-        let mode_str;
+        if let Some(ref branch) = request.branch {
+            query.push(("branch", branch.as_str()));
+        }
         if let Some(ref mode) = request.mode {
-            mode_str = mode.clone();
-            query.push(("mode", mode_str.as_str()));
+            query.push(("mode", mode.as_str()));
         }
         self.post_binary_json(
             &path,
             &query,
-            request_data.to_vec(),
+            &request,
+            request_data,
             "insert_into_table",
             &id,
         )
@@ -1044,7 +1279,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<MergeInsertIntoTableResponse> {
         self.record_op("merge_insert_into_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
 
         let on = merge_insert_on_columns(request.on.as_deref(), "merge_insert_into_table")?;
 
@@ -1053,6 +1288,9 @@ impl LanceNamespace for RestNamespace {
         // repeats the parameter once per column.
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         query.extend(on.iter().map(|column| ("on", column.as_str())));
+        if let Some(ref branch) = request.branch {
+            query.push(("branch", branch.as_str()));
+        }
 
         let when_matched_update_all_str;
         if let Some(v) = request.when_matched_update_all {
@@ -1096,7 +1334,8 @@ impl LanceNamespace for RestNamespace {
         self.post_binary_json(
             &path,
             &query,
-            request_data.to_vec(),
+            &request,
+            request_data,
             "merge_insert_into_table",
             &id,
         )
@@ -1106,7 +1345,7 @@ impl LanceNamespace for RestNamespace {
     async fn update_table(&self, request: UpdateTableRequest) -> Result<UpdateTableResponse> {
         self.record_op("update_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/update", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "update_table", &id)
@@ -1119,7 +1358,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DeleteFromTableResponse> {
         self.record_op("delete_from_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/delete", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "delete_from_table", &id)
@@ -1129,40 +1368,21 @@ impl LanceNamespace for RestNamespace {
     async fn query_table(&self, request: QueryTableRequest) -> Result<Bytes> {
         self.record_op("query_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/query", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
-        let operation = "query_table";
-
-        let url = format!("{}{}", self.rest_client.base_path(), path);
-        let req_builder = self
-            .rest_client
-            .client()
-            .post(&url)
-            .query(&query)
-            .json(&request);
-
-        let resp = self
-            .rest_client
-            .execute(req_builder, operation, &id)
-            .await
-            .map_err(Self::request_error)?;
-
-        let status = resp.status();
-        if status.is_success() {
-            resp.bytes().await.map_err(|e| {
-                Error::from(NamespaceError::Internal {
-                    message: format!("Failed to read response bytes: {:?}", e),
-                })
-            })
-        } else {
-            let content = resp.text().await.map_err(|e| {
-                Error::from(NamespaceError::Internal {
-                    message: format!("Failed to read response body: {:?}", e),
-                })
-            })?;
-            Err(Self::parse_error_response(status, &content))
-        }
+        let (_, content) = self
+            .send(
+                Method::POST,
+                &path,
+                &query,
+                &request,
+                Body::Request,
+                "query_table",
+                &id,
+            )
+            .await?;
+        Ok(content)
     }
 
     async fn create_table_index(
@@ -1171,7 +1391,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableIndexResponse> {
         self.record_op("create_table_index");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/create_index", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_index", &id)
@@ -1184,7 +1404,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListTableIndicesResponse> {
         self.record_op("list_table_indices");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/index/list", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "list_table_indices", &id)
@@ -1197,12 +1417,12 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DescribeTableIndexStatsResponse> {
         self.record_op("describe_table_index_stats");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let index_name = request.index_name.as_deref().unwrap_or("");
         let path = format!(
             "/v1/table/{}/index/{}/stats",
             encoded_id,
-            urlencode(index_name)
+            encode_path_segment(index_name)
         );
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "describe_table_index_stats", &id)
@@ -1215,7 +1435,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DescribeTransactionResponse> {
         self.record_op("describe_transaction");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/transaction/{}/describe", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "describe_transaction", &id)
@@ -1228,7 +1448,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<AlterTransactionResponse> {
         self.record_op("alter_transaction");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/transaction/{}/alter", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "alter_transaction", &id)
@@ -1241,7 +1461,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableScalarIndexResponse> {
         self.record_op("create_table_scalar_index");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/create_scalar_index", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_scalar_index", &id)
@@ -1254,15 +1474,18 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DropTableIndexResponse> {
         self.record_op("drop_table_index");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let index_name = request.index_name.as_deref().unwrap_or("");
         let path = format!(
             "/v1/table/{}/index/{}/drop",
             encoded_id,
-            urlencode(index_name)
+            encode_path_segment(index_name)
         );
-        let query = [("delimiter", self.delimiter.as_str())];
-        self.post_json(&path, &query, &request, "drop_table_index", &id)
+        let mut query = vec![("delimiter", self.delimiter.as_str())];
+        if let Some(ref branch) = request.branch {
+            query.push(("branch", branch.as_str()));
+        }
+        self.post_json_no_body(&path, &query, &request, "drop_table_index", &id)
             .await
     }
 
@@ -1285,13 +1508,14 @@ impl LanceNamespace for RestNamespace {
             include_declared_str = include_declared.to_string();
             query.push(("include_declared", include_declared_str.as_str()));
         }
-        self.get_json(path, &query, "list_all_tables", "").await
+        self.get_json(path, &query, &request, "list_all_tables", "")
+            .await
     }
 
     async fn restore_table(&self, request: RestoreTableRequest) -> Result<RestoreTableResponse> {
         self.record_op("restore_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/restore", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "restore_table", &id)
@@ -1301,7 +1525,7 @@ impl LanceNamespace for RestNamespace {
     async fn rename_table(&self, request: RenameTableRequest) -> Result<RenameTableResponse> {
         self.record_op("rename_table");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/rename", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "rename_table", &id)
@@ -1314,7 +1538,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListTableVersionsResponse> {
         self.record_op("list_table_versions");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/version/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -1339,7 +1563,7 @@ impl LanceNamespace for RestNamespace {
             branch_str = branch.clone();
             query.push(("branch", branch_str.as_str()));
         }
-        self.post_json(&path, &query, &(), "list_table_versions", &id)
+        self.post_json_no_body(&path, &query, &request, "list_table_versions", &id)
             .await
     }
 
@@ -1349,7 +1573,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableVersionResponse> {
         self.record_op("create_table_version");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/version/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_version", &id)
@@ -1362,7 +1586,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DescribeTableVersionResponse> {
         self.record_op("describe_table_version");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/version/describe", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "describe_table_version", &id)
@@ -1375,10 +1599,32 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<BatchDeleteTableVersionsResponse> {
         self.record_op("batch_delete_table_versions");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/version/delete", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "batch_delete_table_versions", &id)
+            .await
+    }
+
+    async fn batch_create_table_versions(
+        &self,
+        request: BatchCreateTableVersionsRequest,
+    ) -> Result<BatchCreateTableVersionsResponse> {
+        self.record_op("batch_create_table_versions");
+        let path = "/v1/table/version/batch-create";
+        let query = [("delimiter", self.delimiter.as_str())];
+        self.post_json(path, &query, &request, "batch_create_table_versions", "")
+            .await
+    }
+
+    async fn batch_commit_tables(
+        &self,
+        request: BatchCommitTablesRequest,
+    ) -> Result<BatchCommitTablesResponse> {
+        self.record_op("batch_commit_tables");
+        let path = "/v1/table/batch-commit";
+        let query = [("delimiter", self.delimiter.as_str())];
+        self.post_json(path, &query, &request, "batch_commit_tables", "")
             .await
     }
 
@@ -1388,23 +1634,39 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<UpdateTableSchemaMetadataResponse> {
         self.record_op("update_table_schema_metadata");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/schema_metadata/update", encoded_id);
-        let query = [("delimiter", self.delimiter.as_str())];
-        let metadata = request.metadata.unwrap_or_default();
-        let result: HashMap<String, String> = self
-            .post_json(
-                &path,
-                &query,
-                &metadata,
-                "update_table_schema_metadata",
-                &id,
-            )
+        let mut query = vec![("delimiter", self.delimiter.as_str())];
+        if let Some(ref branch) = request.branch {
+            query.push(("branch", branch.as_str()));
+        }
+        // The REST spec sends and returns the bare metadata map.
+        let body = Body::Json(serde_json::json!(
+            request.metadata.clone().unwrap_or_default()
+        ));
+        let operation = "update_table_schema_metadata";
+        let (headers, content) = self
+            .send(Method::POST, &path, &query, &request, body, operation, &id)
             .await?;
+        let metadata = serde_json::from_slice(&content).map_err(parse_error)?;
         Ok(UpdateTableSchemaMetadataResponse {
-            metadata: Some(result),
+            metadata: Some(metadata),
+            context: Some(response_context(&headers)),
             ..Default::default()
         })
+    }
+
+    async fn update_field_metadata(
+        &self,
+        request: UpdateFieldMetadataRequest,
+    ) -> Result<UpdateFieldMetadataResponse> {
+        self.record_op("update_field_metadata");
+        let id = object_id_str(&request.id, &self.delimiter)?;
+        let encoded_id = encode_path_segment(&id);
+        let path = format!("/v1/table/{}/update_field_metadata", encoded_id);
+        let query = [("delimiter", self.delimiter.as_str())];
+        self.post_json(&path, &query, &request, "update_field_metadata", &id)
+            .await
     }
 
     async fn get_table_stats(
@@ -1413,7 +1675,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<GetTableStatsResponse> {
         self.record_op("get_table_stats");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/stats", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "get_table_stats", &id)
@@ -1426,7 +1688,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<String> {
         self.record_op("explain_table_query_plan");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/explain_plan", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "explain_table_query_plan", &id)
@@ -1439,7 +1701,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<String> {
         self.record_op("analyze_table_query_plan");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/analyze_plan", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "analyze_table_query_plan", &id)
@@ -1452,7 +1714,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<AlterTableAddColumnsResponse> {
         self.record_op("alter_table_add_columns");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/add_columns", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "alter_table_add_columns", &id)
@@ -1465,7 +1727,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<AlterTableAlterColumnsResponse> {
         self.record_op("alter_table_alter_columns");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/alter_columns", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "alter_table_alter_columns", &id)
@@ -1478,7 +1740,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<AlterTableDropColumnsResponse> {
         self.record_op("alter_table_drop_columns");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/drop_columns", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "alter_table_drop_columns", &id)
@@ -1489,12 +1751,7 @@ impl LanceNamespace for RestNamespace {
         &self,
         request: AlterTableBackfillColumnsRequest,
     ) -> Result<AlterTableBackfillColumnsResponse> {
-        self.record_op("alter_table_backfill_columns");
-        let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
-        let path = format!("/v1/table/{}/backfill_column", encoded_id);
-        let query = [("delimiter", self.delimiter.as_str())];
-        self.post_json(&path, &query, &request, "alter_table_backfill_columns", &id)
+        self.alter_table_backfill_columns_with_extra(request, serde_json::Map::new())
             .await
     }
 
@@ -1502,12 +1759,7 @@ impl LanceNamespace for RestNamespace {
         &self,
         request: RefreshMaterializedViewRequest,
     ) -> Result<RefreshMaterializedViewResponse> {
-        self.record_op("refresh_materialized_view");
-        let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
-        let path = format!("/v1/materialized_view/{}/refresh", encoded_id);
-        let query = [("delimiter", self.delimiter.as_str())];
-        self.post_json(&path, &query, &request, "refresh_materialized_view", &id)
+        self.refresh_materialized_view_with_extra(request, serde_json::Map::new())
             .await
     }
 
@@ -1517,7 +1769,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateMaterializedViewResponse> {
         self.record_op("create_materialized_view");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/materialized_view/{}/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_materialized_view", &id)
@@ -1530,7 +1782,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListTableTagsResponse> {
         self.record_op("list_table_tags");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -1543,7 +1795,8 @@ impl LanceNamespace for RestNamespace {
             limit_str = limit.to_string();
             query.push(("limit", limit_str.as_str()));
         }
-        self.get_json(&path, &query, "list_table_tags", &id).await
+        self.post_json_no_body(&path, &query, &request, "list_table_tags", &id)
+            .await
     }
 
     async fn get_table_tag_version(
@@ -1552,7 +1805,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<GetTableTagVersionResponse> {
         self.record_op("get_table_tag_version");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/version", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "get_table_tag_version", &id)
@@ -1565,7 +1818,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableTagResponse> {
         self.record_op("create_table_tag");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_tag", &id)
@@ -1578,7 +1831,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DeleteTableTagResponse> {
         self.record_op("delete_table_tag");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/delete", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "delete_table_tag", &id)
@@ -1591,7 +1844,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<UpdateTableTagResponse> {
         self.record_op("update_table_tag");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/tags/update", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "update_table_tag", &id)
@@ -1604,7 +1857,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<CreateTableBranchResponse> {
         self.record_op("create_table_branch");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/branches/create", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "create_table_branch", &id)
@@ -1617,7 +1870,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<ListTableBranchesResponse> {
         self.record_op("list_table_branches");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/branches/list", encoded_id);
         let mut query = vec![("delimiter", self.delimiter.as_str())];
         let page_token_str;
@@ -1630,7 +1883,7 @@ impl LanceNamespace for RestNamespace {
             limit_str = limit.to_string();
             query.push(("limit", limit_str.as_str()));
         }
-        self.post_json(&path, &query, &request, "list_table_branches", &id)
+        self.post_json_no_body(&path, &query, &request, "list_table_branches", &id)
             .await
     }
 
@@ -1640,7 +1893,7 @@ impl LanceNamespace for RestNamespace {
     ) -> Result<DeleteTableBranchResponse> {
         self.record_op("delete_table_branch");
         let id = object_id_str(&request.id, &self.delimiter)?;
-        let encoded_id = urlencode(&id);
+        let encoded_id = encode_path_segment(&id);
         let path = format!("/v1/table/{}/branches/delete", encoded_id);
         let query = [("delimiter", self.delimiter.as_str())];
         self.post_json(&path, &query, &request, "delete_table_branch", &id)
@@ -1872,11 +2125,24 @@ mod tests {
         properties.insert("uri".to_string(), "https://api.example.com".to_string());
         properties.insert("tls.cert_file".to_string(), "/path/to/cert.pem".to_string());
         properties.insert("tls.key_file".to_string(), "/path/to/key.pem".to_string());
+        properties.insert("tls.ssl_ca_cert".to_string(), "/path/to/ca.pem".to_string());
         properties.insert("tls.assert_hostname".to_string(), "false".to_string());
 
         let builder = RestNamespaceBuilder::from_properties(properties)
             .expect("Failed to create namespace builder");
         assert!(!builder.assert_hostname);
+    }
+
+    #[test]
+    fn test_disable_hostname_verification_requires_ca_cert() {
+        let mut properties = HashMap::new();
+        properties.insert("uri".to_string(), "https://api.example.com".to_string());
+        properties.insert("tls.assert_hostname".to_string(), "false".to_string());
+
+        let error = RestNamespaceBuilder::from_properties(properties)
+            .expect_err("hostname opt-out without a CA should be rejected")
+            .to_string();
+        assert!(error.contains("tls.ssl_ca_cert"), "{error}");
     }
 
     #[test]
@@ -1968,6 +2234,58 @@ mod tests {
 
         // Should return an error
         assert!(result.is_err());
+    }
+
+    async fn throttling_error_with_retry_after(retry_after: Option<&str>) -> lance_core::Error {
+        let mock_server = MockServer::start().await;
+        let mut response = ResponseTemplate::new(429).set_body_json(serde_json::json!({
+            "code": 21,
+            "error": "Too many requests",
+        }));
+        if let Some(retry_after) = retry_after {
+            response = response.insert_header("Retry-After", retry_after);
+        }
+        Mock::given(method("GET"))
+            .and(path("/v1/namespace/test/list"))
+            .respond_with(response)
+            .mount(&mock_server)
+            .await;
+
+        let namespace = RestNamespaceBuilder::new(mock_server.uri()).build();
+        let request = ListNamespacesRequest {
+            id: Some(vec!["test".to_string()]),
+            ..Default::default()
+        };
+        namespace
+            .list_namespaces(request)
+            .await
+            .expect_err("throttling response should fail")
+    }
+
+    #[tokio::test]
+    async fn test_throttling_error_preserves_retry_after() {
+        let err = throttling_error_with_retry_after(Some("2")).await;
+        let Error::Namespace { source, .. } = err else {
+            panic!("expected namespace error, got {err:?}");
+        };
+        let ns_err = source
+            .downcast_ref::<NamespaceError>()
+            .expect("expected NamespaceError source");
+        assert_eq!(ns_err.code(), ErrorCode::Throttling);
+        assert_eq!(ns_err.retry_after(), Some(Duration::from_secs(2)));
+    }
+
+    #[tokio::test]
+    async fn test_throttling_error_without_retry_after() {
+        let err = throttling_error_with_retry_after(None).await;
+        let Error::Namespace { source, .. } = err else {
+            panic!("expected namespace error, got {err:?}");
+        };
+        let ns_err = source
+            .downcast_ref::<NamespaceError>()
+            .expect("expected NamespaceError source");
+        assert_eq!(ns_err.code(), ErrorCode::Throttling);
+        assert_eq!(ns_err.retry_after(), None);
     }
 
     #[tokio::test]
@@ -2321,5 +2639,124 @@ mod tests {
 
         let result = namespace.list_namespaces(request).await;
         assert!(result.is_ok(), "Failed: {:?}", result.err());
+    }
+
+    #[tokio::test]
+    async fn test_alter_table_backfill_columns_with_extra_forwards_unknown_fields() {
+        let mock_server = MockServer::start().await;
+
+        let path_str = "/v1/table/test$namespace$table/backfill_column".replace("$", "%24");
+        Mock::given(method("POST"))
+            .and(path(path_str.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "job_id": "job-123"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let namespace = RestNamespaceBuilder::new(mock_server.uri()).build();
+
+        let request = AlterTableBackfillColumnsRequest {
+            id: Some(vec![
+                "test".to_string(),
+                "namespace".to_string(),
+                "table".to_string(),
+            ]),
+            column: "embedding".to_string(),
+            concurrency: Some(Some(4)),
+            ..Default::default()
+        };
+        let mut extra = serde_json::Map::new();
+        extra.insert("use_cpu_only_pool".to_string(), serde_json::json!(true));
+        extra.insert("task_size".to_string(), serde_json::json!(65536));
+
+        let result = namespace
+            .alter_table_backfill_columns_with_extra(request, extra)
+            .await;
+        assert!(result.is_ok(), "Failed: {:?}", result.err());
+        assert_eq!(result.unwrap().job_id, "job-123");
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+
+        // Fields the typed request declares are still there, untouched.
+        assert_eq!(body["column"], serde_json::json!("embedding"));
+        assert_eq!(body["concurrency"], serde_json::json!(4));
+        // Fields the typed request has no slot for made it through anyway.
+        assert_eq!(body["use_cpu_only_pool"], serde_json::json!(true));
+        assert_eq!(body["task_size"], serde_json::json!(65536));
+    }
+
+    #[tokio::test]
+    async fn test_alter_table_backfill_columns_with_extra_empty_matches_plain_request() {
+        // With no extras, the two call styles should be indistinguishable.
+        let mock_server = MockServer::start().await;
+
+        let path_str = "/v1/table/test$namespace$table/backfill_column".replace("$", "%24");
+        Mock::given(method("POST"))
+            .and(path(path_str.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "job_id": "job-456"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let namespace = RestNamespaceBuilder::new(mock_server.uri()).build();
+
+        let request = AlterTableBackfillColumnsRequest {
+            id: Some(vec![
+                "test".to_string(),
+                "namespace".to_string(),
+                "table".to_string(),
+            ]),
+            column: "embedding".to_string(),
+            ..Default::default()
+        };
+
+        let result = namespace.alter_table_backfill_columns(request).await;
+        assert!(result.is_ok(), "Failed: {:?}", result.err());
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        assert!(body.get("use_cpu_only_pool").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_refresh_materialized_view_with_extra_forwards_unknown_fields() {
+        let mock_server = MockServer::start().await;
+
+        let path_str = "/v1/materialized_view/test$namespace$view/refresh".replace("$", "%24");
+        Mock::given(method("POST"))
+            .and(path(path_str.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "job_id": "job-789"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let namespace = RestNamespaceBuilder::new(mock_server.uri()).build();
+
+        let request = RefreshMaterializedViewRequest {
+            id: Some(vec![
+                "test".to_string(),
+                "namespace".to_string(),
+                "view".to_string(),
+            ]),
+            ..Default::default()
+        };
+        let mut extra = serde_json::Map::new();
+        extra.insert("max_rows_per_fragment".to_string(), serde_json::json!(1000));
+
+        let result = namespace
+            .refresh_materialized_view_with_extra(request, extra)
+            .await;
+        assert!(result.is_ok(), "Failed: {:?}", result.err());
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        assert_eq!(body["max_rows_per_fragment"], serde_json::json!(1000));
     }
 }

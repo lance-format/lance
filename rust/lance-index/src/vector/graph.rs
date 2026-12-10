@@ -183,13 +183,21 @@ pub struct Visited<'a> {
 
 impl Visited<'_> {
     pub fn insert(&mut self, node_id: u32) {
+        self.insert_if_new(node_id);
+    }
+
+    #[inline]
+    fn insert_if_new(&mut self, node_id: u32) -> bool {
         let node_id_usize = node_id as usize;
         let word_index = node_id_usize / WORD_BITS;
         let mask = 1usize << (node_id_usize % WORD_BITS);
-        if self.visited[word_index] & mask == 0 {
-            self.visited[word_index] |= mask;
-            self.recently_visited.push(node_id);
+        let word = &mut self.visited[word_index];
+        if *word & mask != 0 {
+            return false;
         }
+        *word |= mask;
+        self.recently_visited.push(node_id);
+        true
     }
 
     pub fn contains(&self, node_id: u32) -> bool {
@@ -278,6 +286,50 @@ fn process_neighbors_with_look_ahead<F>(
     }
 }
 
+fn process_unvisited_neighbors(
+    neighbors: &[u32],
+    visited: &mut Visited,
+    mut process_neighbor: impl FnMut(u32),
+    look_ahead: Option<usize>,
+    dist_calc: &impl DistCalculator,
+) {
+    if look_ahead != Some(2) {
+        process_neighbors_with_look_ahead(
+            neighbors,
+            |id| {
+                if visited.insert_if_new(id) {
+                    process_neighbor(id);
+                }
+            },
+            look_ahead,
+            dist_calc,
+        );
+        return;
+    }
+
+    // Hold the next two unvisited IDs in registers. The adjacency list often
+    // points back into the explored graph, especially late in the beam.
+    let mut unseen = neighbors
+        .iter()
+        .copied()
+        .filter(|&id| visited.insert_if_new(id));
+    let Some(mut first) = unseen.next() else {
+        return;
+    };
+    let Some(mut second) = unseen.next() else {
+        process_neighbor(first);
+        return;
+    };
+    for next in unseen {
+        dist_calc.prefetch(next);
+        process_neighbor(first);
+        first = second;
+        second = next;
+    }
+    process_neighbor(first);
+    process_neighbor(second);
+}
+
 #[inline]
 fn furthest_distance(results: &BinaryHeap<OrderedNode>) -> OrderedFloat {
     results
@@ -300,33 +352,28 @@ macro_rules! beam_search_loop {
     (
         $candidates:ident,
         $results:ident,
-        $visited:ident,
         $k:expr,
         $dist_calc:expr,
         $accepts_result:expr,
+        $comparisons:ident,
         |$current:ident, $process_neighbor:ident| $visit_neighbors:block
     ) => {{
-        while !$candidates.is_empty() {
-            let $current = $candidates.pop().expect("candidates is empty").0;
-            let furthest = furthest_distance(&$results);
-
+        let mut furthest = furthest_distance(&$results);
+        let mut is_full = $results.len() >= $k;
+        while let Some(Reverse($current)) = $candidates.pop() {
             if $current.dist > furthest && $results.len() == $k {
                 break;
             }
 
             let $process_neighbor = |neighbor: u32| {
-                if $visited.contains(neighbor) {
-                    return;
-                }
-                $visited.insert(neighbor);
                 let dist: OrderedFloat = $dist_calc.distance(neighbor).into();
-                // Algorithm 2 refreshes the furthest result after every
-                // update to W, including updates made by an earlier neighbor
-                // of this same expanded node.
-                let furthest = furthest_distance(&$results);
-                if dist <= furthest || $results.len() < $k {
+                $comparisons += 1;
+                if !is_full || dist <= furthest {
                     if $accepts_result(neighbor, dist) {
                         push_result(&mut $results, (dist, neighbor).into(), $k);
+                        // A later neighbor of this same node must see the new bound.
+                        furthest = furthest_distance(&$results);
+                        is_full = $results.len() >= $k;
                     }
                     $candidates.push(Reverse((dist, neighbor).into()));
                 }
@@ -341,12 +388,14 @@ macro_rules! greedy_search_loop {
         $current:ident,
         $closest_dist:ident,
         $dist_calc:expr,
+        $comparisons:ident,
         |$process_neighbor:ident| $visit_neighbors:block
     ) => {{
         loop {
             let mut next = None;
             let $process_neighbor = |neighbor: u32| {
                 let dist = $dist_calc.distance(neighbor);
+                $comparisons += 1;
                 if dist < $closest_dist {
                     $closest_dist = dist;
                     next = Some(neighbor);
@@ -382,7 +431,8 @@ macro_rules! greedy_search_loop {
 ///
 /// Returns
 /// -------
-/// A descending sorted list of ``(dist, node_id)`` pairs.
+/// A descending sorted list of ``(dist, node_id)`` pairs, and the number of
+/// distances computed while producing it.
 ///
 /// WARNING: Internal API,  API stability is not guaranteed
 ///
@@ -395,13 +445,14 @@ pub fn beam_search(
     bitset: Option<&Visited>,
     prefetch_distance: Option<usize>,
     visited: &mut Visited,
-) -> Vec<OrderedNode> {
+) -> (Vec<OrderedNode>, usize) {
     let k = params.ef;
     let mut candidates = BinaryHeap::with_capacity(k);
     visited.insert(ep.id);
     candidates.push(Reverse(ep.clone()));
 
     let mut results = BinaryHeap::with_capacity(k);
+    let mut comparisons = 0;
     let no_filter =
         bitset.is_none() && params.lower_bound.is_none() && params.upper_bound.is_none();
 
@@ -411,21 +462,22 @@ pub fn beam_search(
         beam_search_loop!(
             candidates,
             results,
-            visited,
             k,
             dist_calc,
             accepts_result,
+            comparisons,
             |current, process_neighbor| {
                 let neighbors = graph.neighbors(current.id);
-                process_neighbors_with_look_ahead(
+                process_unvisited_neighbors(
                     &neighbors,
+                    visited,
                     process_neighbor,
                     prefetch_distance,
                     dist_calc,
                 );
             }
         );
-        return results.into_sorted_vec();
+        return (results.into_sorted_vec(), comparisons);
     }
 
     // add range search support
@@ -449,23 +501,43 @@ pub fn beam_search(
     beam_search_loop!(
         candidates,
         results,
-        visited,
         k,
         dist_calc,
         accepts_result,
+        comparisons,
         |current, process_neighbor| {
             let neighbors = graph.neighbors(current.id);
-            process_neighbors_with_look_ahead(
+            process_unvisited_neighbors(
                 &neighbors,
+                visited,
                 process_neighbor,
                 prefetch_distance,
                 dist_calc,
             );
         }
     );
-    results.into_sorted_vec()
+    (results.into_sorted_vec(), comparisons)
 }
 
+/// Accepts `[lower_bound, upper_bound)`, judged by [`DistCalculator::in_range`] when bounded.
+pub(crate) fn range_filter<'a, C: DistCalculator>(
+    params: &HnswQueryParams,
+    dist_calc: &'a C,
+) -> impl Fn(u32, OrderedFloat) -> bool + use<'a, C> {
+    let bounded = params.lower_bound.is_some() || params.upper_bound.is_some();
+    let lower_bound = params.lower_bound.unwrap_or(f32::MIN);
+    let upper_bound = params.upper_bound.unwrap_or(f32::MAX);
+    move |node_id, dist| {
+        if bounded {
+            dist_calc.in_range(node_id, dist.0, lower_bound, upper_bound)
+        } else {
+            dist.0 >= lower_bound && dist.0 < upper_bound
+        }
+    }
+}
+
+/// Like [beam_search] but over a [BorrowingGraph]. Also returns the number of
+/// distances computed.
 pub fn beam_search_borrowed(
     graph: &impl BorrowingGraph,
     ep: &OrderedNode,
@@ -474,13 +546,14 @@ pub fn beam_search_borrowed(
     bitset: Option<&Visited>,
     prefetch_distance: Option<usize>,
     visited: &mut Visited,
-) -> Vec<OrderedNode> {
+) -> (Vec<OrderedNode>, usize) {
     let k = params.ef;
     let mut candidates = BinaryHeap::with_capacity(k);
     visited.insert(ep.id);
     candidates.push(Reverse(ep.clone()));
 
     let mut results = BinaryHeap::with_capacity(k);
+    let mut comparisons = 0;
     let no_filter =
         bitset.is_none() && params.lower_bound.is_none() && params.upper_bound.is_none();
 
@@ -490,30 +563,27 @@ pub fn beam_search_borrowed(
         beam_search_loop!(
             candidates,
             results,
-            visited,
             k,
             dist_calc,
             accepts_result,
+            comparisons,
             |current, process_neighbor| {
                 let neighbors = graph.neighbors(current.id);
-                process_neighbors_with_look_ahead(
+                process_unvisited_neighbors(
                     neighbors,
+                    visited,
                     process_neighbor,
                     prefetch_distance,
                     dist_calc,
                 );
             }
         );
-        return results.into_sorted_vec();
+        return (results.into_sorted_vec(), comparisons);
     }
 
-    let lower_bound: OrderedFloat = params.lower_bound.unwrap_or(f32::MIN).into();
-    let upper_bound: OrderedFloat = params.upper_bound.unwrap_or(f32::MAX).into();
+    let in_range = range_filter(params, dist_calc);
 
-    if bitset.map(|bitset| bitset.contains(ep.id)).unwrap_or(true)
-        && ep.dist >= lower_bound
-        && ep.dist < upper_bound
-    {
+    if bitset.map(|bitset| bitset.contains(ep.id)).unwrap_or(true) && in_range(ep.id, ep.dist) {
         results.push(ep.clone());
     }
 
@@ -521,27 +591,27 @@ pub fn beam_search_borrowed(
         bitset
             .map(|bitset| bitset.contains(node_id))
             .unwrap_or(true)
-            && dist >= lower_bound
-            && dist < upper_bound
+            && in_range(node_id, dist)
     };
     beam_search_loop!(
         candidates,
         results,
-        visited,
         k,
         dist_calc,
         accepts_result,
+        comparisons,
         |current, process_neighbor| {
             let neighbors = graph.neighbors(current.id);
-            process_neighbors_with_look_ahead(
+            process_unvisited_neighbors(
                 neighbors,
+                visited,
                 process_neighbor,
                 prefetch_distance,
                 dist_calc,
             );
         }
     );
-    results.into_sorted_vec()
+    (results.into_sorted_vec(), comparisons)
 }
 
 /// Number of mask-passing nodes used to seed [beam_search_acorn]'s frontier.
@@ -556,9 +626,10 @@ const ACORN_BRIDGE_BUDGET_FACTOR: usize = 4;
 /// Only nodes in `bitset` get distances. A filtered-out neighbor contributes
 /// its own neighbors instead, expanded once via `expanded`. Deeper masked
 /// chains are crossed through unscored waypoints under a budget. The frontier
-/// starts from the entry point plus mask-sampled seeds. May return fewer than
-/// `min(ef, passing)` results if the budget runs out, so callers needing a
-/// guarantee must check the count.
+/// starts from the entry point plus mask-sampled seeds. If the mask disconnects
+/// the frontier, an unbounded search continues from unseen passing nodes.
+///
+/// Also returns the number of distances computed.
 #[allow(clippy::too_many_arguments)]
 pub fn beam_search_acorn(
     graph: &impl BorrowingGraph,
@@ -569,10 +640,9 @@ pub fn beam_search_acorn(
     prefetch_distance: Option<usize>,
     visited: &mut Visited,
     expanded: &mut Visited,
-) -> Vec<OrderedNode> {
+) -> (Vec<OrderedNode>, usize) {
     let ef = params.ef;
-    let lower_bound: OrderedFloat = params.lower_bound.unwrap_or(f32::MIN).into();
-    let upper_bound: OrderedFloat = params.upper_bound.unwrap_or(f32::MAX).into();
+    let in_range = range_filter(params, dist_calc);
     let passing_total = bitset.count_ones();
     let mut candidates = BinaryHeap::with_capacity(ef);
     let mut results = BinaryHeap::with_capacity(ef);
@@ -582,24 +652,27 @@ pub fn beam_search_acorn(
     // masked nodes seen two hops out, expandable if the frontier starves,
     // deduped against `expanded` at pop rather than at push
     let mut waypoints: VecDeque<u32> = VecDeque::new();
-    let mut bridge_budget = ACORN_BRIDGE_BUDGET_FACTOR * ef;
+    let mut bridge_budget = ef.saturating_mul(ACORN_BRIDGE_BUDGET_FACTOR);
+    let mut remaining_seeds = bitset.iter_ones().map(|id| id as u32);
+    let bounded = params.lower_bound.is_some() || params.upper_bound.is_some();
+    let mut comparisons = 0;
 
     // the entry point seeds the traversal even if it fails the mask
     visited.insert(ep.id);
     candidates.push(Reverse(ep.clone()));
-    if bitset.contains(ep.id) && ep.dist >= lower_bound && ep.dist < upper_bound {
+    if bitset.contains(ep.id) && in_range(ep.id, ep.dist) {
         results.push(ep.clone());
     }
 
     let stride = (passing_total / ACORN_SEED_COUNT).max(1);
     for seed in bitset.iter_ones().step_by(stride).take(ACORN_SEED_COUNT) {
         let seed = seed as u32;
-        if visited.contains(seed) {
+        if !visited.insert_if_new(seed) {
             continue;
         }
-        visited.insert(seed);
         let dist: OrderedFloat = dist_calc.distance(seed).into();
-        if dist >= lower_bound && dist < upper_bound {
+        comparisons += 1;
+        if in_range(seed, dist) {
             push_result(&mut results, (dist, seed).into(), ef);
         }
         candidates.push(Reverse((dist, seed).into()));
@@ -615,6 +688,7 @@ pub fn beam_search_acorn(
             let mut found = false;
             while let Some(waypoint) = waypoints.pop_front() {
                 if bridge_budget == 0 {
+                    waypoints.clear();
                     break;
                 }
                 if expanded.contains(waypoint) {
@@ -624,16 +698,16 @@ pub fn beam_search_acorn(
                 bridge_budget -= 1;
                 for &neighbor in graph.neighbors(waypoint) {
                     if bitset.contains(neighbor) {
-                        if !visited.contains(neighbor) {
-                            visited.insert(neighbor);
+                        if visited.insert_if_new(neighbor) {
                             let dist: OrderedFloat = dist_calc.distance(neighbor).into();
-                            if dist >= lower_bound && dist < upper_bound {
+                            comparisons += 1;
+                            if in_range(neighbor, dist) {
                                 push_result(&mut results, (dist, neighbor).into(), ef);
                             }
                             candidates.push(Reverse((dist, neighbor).into()));
                             found = true;
                         }
-                    } else if !expanded.contains(neighbor) {
+                    } else if bridge_budget != 0 && !expanded.contains(neighbor) {
                         waypoints.push_back(neighbor);
                     }
                 }
@@ -642,7 +716,22 @@ pub fn beam_search_acorn(
                 }
             }
             if !found {
-                break;
+                // A bounded search can legitimately be short. For ordinary
+                // top-k, continue in another component while preserving both
+                // the scored nodes and the mask-crossing work already done.
+                if bounded {
+                    break;
+                }
+                let Some(seed) = remaining_seeds.find(|&id| !visited.contains(id)) else {
+                    break;
+                };
+                visited.insert(seed);
+                let dist = dist_calc.distance(seed).into();
+                comparisons += 1;
+                if in_range(seed, dist) {
+                    push_result(&mut results, (dist, seed).into(), ef);
+                }
+                candidates.push(Reverse((dist, seed).into()));
             }
             continue;
         };
@@ -653,19 +742,17 @@ pub fn beam_search_acorn(
         passing.clear();
         for &neighbor in graph.neighbors(current.id) {
             if bitset.contains(neighbor) {
-                if !visited.contains(neighbor) {
-                    visited.insert(neighbor);
+                if visited.insert_if_new(neighbor) {
                     passing.push(neighbor);
                 }
             } else if !expanded.contains(neighbor) {
                 expanded.insert(neighbor);
                 for &second_hop in graph.neighbors(neighbor) {
                     if bitset.contains(second_hop) {
-                        if !visited.contains(second_hop) {
-                            visited.insert(second_hop);
+                        if visited.insert_if_new(second_hop) {
                             passing.push(second_hop);
                         }
-                    } else if !expanded.contains(second_hop) {
+                    } else if bridge_budget != 0 && !expanded.contains(second_hop) {
                         waypoints.push_back(second_hop);
                     }
                 }
@@ -676,8 +763,9 @@ pub fn beam_search_acorn(
             &passing,
             |node| {
                 let dist: OrderedFloat = dist_calc.distance(node).into();
+                comparisons += 1;
                 if dist <= furthest_distance(&results) || results.len() < ef {
-                    if dist >= lower_bound && dist < upper_bound {
+                    if in_range(node, dist) {
                         push_result(&mut results, (dist, node).into(), ef);
                     }
                     candidates.push(Reverse((dist, node).into()));
@@ -687,7 +775,7 @@ pub fn beam_search_acorn(
             dist_calc,
         );
     }
-    results.into_sorted_vec()
+    (results.into_sorted_vec(), comparisons)
 }
 
 /// Greedy search over a graph
@@ -705,7 +793,7 @@ pub fn beam_search_acorn(
 ///
 /// Returns
 /// -------
-/// A ``(dist, node_id)`` pair.
+/// A ``(dist, node_id)`` pair, and the number of distances computed.
 ///
 /// WARNING: Internal API,  API stability is not guaranteed
 pub fn greedy_search(
@@ -713,39 +801,55 @@ pub fn greedy_search(
     start: OrderedNode,
     dist_calc: &impl DistCalculator,
     prefetch_distance: Option<usize>,
-) -> OrderedNode {
+) -> (OrderedNode, usize) {
     let mut current = start.id;
     let mut closest_dist = start.dist.0;
-    greedy_search_loop!(current, closest_dist, dist_calc, |process_neighbor| {
-        let neighbors = graph.neighbors(current);
-        process_neighbors_with_look_ahead(
-            &neighbors,
-            process_neighbor,
-            prefetch_distance,
-            dist_calc,
-        );
-    });
-    OrderedNode::new(current, closest_dist.into())
+    let mut comparisons = 0;
+    greedy_search_loop!(
+        current,
+        closest_dist,
+        dist_calc,
+        comparisons,
+        |process_neighbor| {
+            let neighbors = graph.neighbors(current);
+            process_neighbors_with_look_ahead(
+                &neighbors,
+                process_neighbor,
+                prefetch_distance,
+                dist_calc,
+            );
+        }
+    );
+    (OrderedNode::new(current, closest_dist.into()), comparisons)
 }
 
+/// Like [greedy_search] but over a [BorrowingGraph]. Also returns the number
+/// of distances computed.
 pub fn greedy_search_borrowed(
     graph: &impl BorrowingGraph,
     start: OrderedNode,
     dist_calc: &impl DistCalculator,
     prefetch_distance: Option<usize>,
-) -> OrderedNode {
+) -> (OrderedNode, usize) {
     let mut current = start.id;
     let mut closest_dist = start.dist.0;
-    greedy_search_loop!(current, closest_dist, dist_calc, |process_neighbor| {
-        let neighbors = graph.neighbors(current);
-        process_neighbors_with_look_ahead(
-            neighbors,
-            process_neighbor,
-            prefetch_distance,
-            dist_calc,
-        );
-    });
-    OrderedNode::new(current, closest_dist.into())
+    let mut comparisons = 0;
+    greedy_search_loop!(
+        current,
+        closest_dist,
+        dist_calc,
+        comparisons,
+        |process_neighbor| {
+            let neighbors = graph.neighbors(current);
+            process_neighbors_with_look_ahead(
+                neighbors,
+                process_neighbor,
+                prefetch_distance,
+                dist_calc,
+            );
+        }
+    );
+    (OrderedNode::new(current, closest_dist.into()), comparisons)
 }
 
 #[cfg(test)]
@@ -783,6 +887,7 @@ mod tests {
     struct CountingDistCalculator<'a> {
         distances: &'a [f32],
         computations: Cell<usize>,
+        prefetched: Cell<Option<u32>>,
     }
 
     impl DistCalculator for CountingDistCalculator<'_> {
@@ -794,6 +899,10 @@ mod tests {
         fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
             self.distances.to_vec()
         }
+
+        fn prefetch(&self, id: u32) {
+            assert_eq!(self.prefetched.replace(Some(id)), None);
+        }
     }
 
     #[test]
@@ -803,12 +912,13 @@ mod tests {
         // next neighbor must be compared with that new bound so it can enter
         // the candidate queue and lead the search to node 4.
         let graph = ChainGraph {
-            neighbors: vec![vec![1, 2, 3], vec![], vec![], vec![4], vec![]],
+            neighbors: vec![vec![1, 0, 1, 2, 3, 2], vec![], vec![], vec![4], vec![]],
         };
         let distances = [1.0, 10.0, 9.0, 8.0, 7.0];
         let dist_calc = CountingDistCalculator {
             distances: &distances,
             computations: Cell::new(0),
+            prefetched: Cell::new(None),
         };
         let params = HnswQueryParams {
             ef: 3,
@@ -816,17 +926,18 @@ mod tests {
             upper_bound: None,
             dist_q_c: 0.0,
             use_acorn: false,
+            rq_graph_scoring: Default::default(),
         };
         let entry = OrderedNode::new(0, distances[0].into());
         let mut visited_generator = VisitedGenerator::new(graph.len());
 
-        let results = beam_search_borrowed(
+        let (results, comparisons) = beam_search_borrowed(
             &graph,
             &entry,
             &params,
             &dist_calc,
             None,
-            None,
+            Some(2),
             &mut visited_generator.generate(graph.len()),
         );
 
@@ -835,6 +946,8 @@ mod tests {
             vec![0, 4, 3]
         );
         assert_eq!(dist_calc.computations.get(), 4);
+        assert_eq!(comparisons, 4);
+        assert_eq!(dist_calc.prefetched.get(), Some(3));
     }
 
     /// Passing components joined only through chains of two masked nodes
@@ -863,6 +976,7 @@ mod tests {
             upper_bound: None,
             dist_q_c: 0.0,
             use_acorn: false,
+            rq_graph_scoring: Default::default(),
         };
         let entry = OrderedNode::new(0, 0.0.into());
 
@@ -874,7 +988,7 @@ mod tests {
 
         let mut acorn_visited_generator = VisitedGenerator::new(graph.len());
         let mut acorn_expanded_generator = VisitedGenerator::new(graph.len());
-        let acorn_results = beam_search_acorn(
+        let (acorn_results, _) = beam_search_acorn(
             &graph,
             &entry,
             &params,
@@ -886,7 +1000,7 @@ mod tests {
         );
 
         let mut basic_visited_generator = VisitedGenerator::new(graph.len());
-        let basic_results = beam_search_borrowed(
+        let (basic_results, _) = beam_search_borrowed(
             &graph,
             &entry,
             &params,

@@ -7,17 +7,20 @@ use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, streaming::StreamingTable},
+    common::tree_node::TreeNode,
     dataframe::DataFrame,
     datasource::TableProvider,
-    error::DataFusionError,
     execution::{TaskContext, context::SessionContext},
     logical_expr::{Expr, TableProviderFilterPushDown, TableType},
     physical_plan::{ExecutionPlan, SendableRecordBatchStream, streaming::PartitionStream},
 };
 use lance_arrow::SchemaExt;
-use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD};
+use lance_core::datatypes::{Field, Projection};
+use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD};
 
 use crate::Dataset;
+use crate::dataset::scanner::Scanner;
+use crate::io::exec::{arrow_descriptor_fields, with_field_metadata};
 
 /// A [TableProvider] for Lance datasets.
 ///
@@ -38,7 +41,9 @@ pub struct LanceTableProvider {
     full_schema: Arc<Schema>,
     row_id_idx: Option<usize>,
     row_addr_idx: Option<usize>,
+    row_created_at_idx: Option<usize>,
     ordered: bool,
+    has_blob_v2: bool,
     blob_handling: Option<lance_core::datatypes::BlobHandling>,
     batch_size: Option<usize>,
     batch_size_bytes: Option<u64>,
@@ -55,7 +60,27 @@ impl LanceTableProvider {
         with_row_addr: bool,
         ordered: bool,
     ) -> Self {
-        let mut full_schema = Schema::from(dataset.schema());
+        // A default scan returns Blob v2 descriptors. DataFusion plans aggregates
+        // against this schema before it asks the scanner for its physical plan.
+        fn prepare_sql_field(field: &mut Field) -> bool {
+            if field.is_blob_v2() {
+                let annotations = field.metadata.clone();
+                field.unload();
+                field.metadata.extend(annotations);
+                return true;
+            }
+            let mut has_blob = false;
+            for child in &mut field.children {
+                has_blob |= prepare_sql_field(child);
+            }
+            has_blob
+        }
+        let mut scan_schema = dataset.schema().clone();
+        let mut has_blob_v2 = false;
+        for field in &mut scan_schema.fields {
+            has_blob_v2 |= prepare_sql_field(field);
+        }
+        let mut full_schema = Schema::from(&scan_schema);
         let mut row_id_idx = None;
         let mut row_addr_idx = None;
         if with_row_id {
@@ -71,32 +96,56 @@ impl LanceTableProvider {
             full_schema: Arc::new(full_schema),
             row_id_idx,
             row_addr_idx,
+            row_created_at_idx: None,
             ordered,
+            has_blob_v2,
             blob_handling: None,
             batch_size: None,
             batch_size_bytes: None,
         }
     }
 
+    /// Use Arrow-compatible descriptor annotations when exposing this provider to
+    /// an external engine. The descriptor cannot be imported as a logical Blob
+    /// extension array because it has a different storage type.
+    ///
+    /// ```
+    /// # use lance::{Dataset, datafusion::LanceTableProvider};
+    /// # use std::sync::Arc;
+    /// # fn provider(dataset: Arc<Dataset>) -> LanceTableProvider {
+    /// LanceTableProvider::new(dataset, false, false).with_arrow_output()
+    /// # }
+    /// ```
+    pub fn with_arrow_output(mut self) -> Self {
+        if let Some(fields) = arrow_descriptor_fields(self.full_schema.fields()) {
+            self.full_schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                self.full_schema.metadata().clone(),
+            ));
+        }
+        self
+    }
+
     /// Overrides how blob columns are read during [`TableProvider::scan`].
     /// When unset, the underlying dataset scan uses its default
     /// [`BlobHandling`](lance_core::datatypes::BlobHandling) policy.
     pub fn with_blob_handling(mut self, handling: lance_core::datatypes::BlobHandling) -> Self {
-        let converted = self
-            .dataset
-            .full_projection()
-            .with_blob_handling(handling.clone())
-            .to_bare_schema();
-        let mut full_schema = Schema::from(&converted);
-        if self.row_id_idx.is_some() {
-            full_schema = full_schema.try_with_column(ROW_ID_FIELD.clone()).unwrap();
-        }
-        if self.row_addr_idx.is_some() {
-            full_schema = full_schema.try_with_column(ROW_ADDR_FIELD.clone()).unwrap();
-        }
-        self.full_schema = Arc::new(full_schema);
         self.blob_handling = Some(handling);
+        self.full_schema = Arc::new(Schema::from(&self.dataset_projection().to_schema()));
         self
+    }
+
+    /// Exposes the target rows' creation versions for rewrite operations that
+    /// carry their lineage into new fragments.
+    pub(crate) fn with_row_created_at_version(mut self) -> crate::Result<Self> {
+        if self.row_created_at_idx.is_none() {
+            let schema = self
+                .full_schema
+                .try_with_column(ROW_CREATED_AT_VERSION_FIELD.clone())?;
+            self.row_created_at_idx = Some(schema.fields.len() - 1);
+            self.full_schema = Arc::new(schema);
+        }
+        Ok(self)
     }
 
     /// Overrides the maximum number of rows produced by each dataset scan batch.
@@ -117,6 +166,28 @@ impl LanceTableProvider {
     pub fn dataset(&self) -> Arc<Dataset> {
         self.dataset.clone()
     }
+
+    pub(crate) fn dataset_projection(&self) -> Projection {
+        let mut projection = self
+            .dataset
+            .full_projection()
+            .with_blob_handling(self.blob_handling.clone().unwrap_or_default());
+        projection.with_row_id = self.row_id_idx.is_some();
+        projection.with_row_addr = self.row_addr_idx.is_some();
+        projection.with_row_created_at_version = self.row_created_at_idx.is_some();
+        projection
+    }
+
+    pub(crate) fn dataset_scanner(&self) -> Scanner {
+        let mut scan = self.dataset.scan();
+        if let Some(batch_size) = self.batch_size {
+            scan.batch_size(batch_size);
+        }
+        if let Some(batch_size_bytes) = self.batch_size_bytes {
+            scan.batch_size_bytes(batch_size_bytes);
+        }
+        scan
+    }
 }
 
 #[async_trait]
@@ -136,18 +207,28 @@ impl TableProvider for LanceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let mut scan = self.dataset.scan();
+        let mut scan = self.dataset_scanner();
         if let Some(handling) = self.blob_handling.clone() {
             scan.blob_handling(handling);
         }
-        if let Some(batch_size) = self.batch_size {
-            scan.batch_size(batch_size);
-        }
-        if let Some(batch_size_bytes) = self.batch_size_bytes {
-            scan.batch_size_bytes(batch_size_bytes);
-        }
-
-        if let Some(projection) = projection {
+        if self.row_created_at_idx.is_some() {
+            // Project all system columns by name to preserve DataFusion's
+            // requested order. The legacy row-id/address setters move those
+            // columns to the end, past the creation versions appended here.
+            let columns = match projection {
+                Some(indices) => indices
+                    .iter()
+                    .map(|i| self.full_schema.field(*i).name())
+                    .collect::<Vec<_>>(),
+                None => self
+                    .full_schema
+                    .fields
+                    .iter()
+                    .map(|field| field.name())
+                    .collect(),
+            };
+            scan.project(&columns)?;
+        } else if let Some(projection) = projection {
             let mut columns = Vec::with_capacity(projection.len());
             for field_idx in projection {
                 if Some(*field_idx) == self.row_id_idx {
@@ -178,22 +259,33 @@ impl TableProvider for LanceTableProvider {
         scan.limit(limit.map(|l| l as i64), None)?;
         scan.scan_in_order(self.ordered);
 
-        scan.create_plan_with_session(state)
-            .await
-            .map_err(DataFusionError::from)
+        let plan = scan.create_plan_with_session(state).await?;
+        if self.blob_handling.is_none() && self.has_blob_v2 {
+            with_field_metadata(plan, &self.full_schema)
+        } else {
+            Ok(plan)
+        }
     }
 
-    // Since we are using datafusion itself to apply the filters it should
-    // be safe to assume that we can exactly apply any of the given pushdown
-    // filters.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        Ok(filters
+        filters
             .iter()
-            .map(|_| TableProviderFilterPushDown::Exact)
-            .collect())
+            .map(|filter| {
+                // A pushed predicate sees the scanner's field metadata before the
+                // provider restores the annotations exposed to SQL.
+                let uses_field_metadata = filter.exists(|expr| {
+                    Ok(matches!(expr, Expr::ScalarFunction(func) if func.name() == "arrow_metadata"))
+                })?;
+                Ok(if uses_field_metadata {
+                    TableProviderFilterPushDown::Unsupported
+                } else {
+                    TableProviderFilterPushDown::Exact
+                })
+            })
+            .collect()
     }
 }
 
@@ -282,16 +374,74 @@ mod tests {
 
     use arrow::{
         array::AsArray,
-        datatypes::{Int32Type, Int64Type},
+        datatypes::{Int32Type, Int64Type, UInt64Type},
     };
+    use arrow_array::record_batch;
+    use datafusion::datasource::TableProvider;
+    use datafusion::physical_plan::collect;
     use datafusion::prelude::SessionContext;
+    use lance_core::datatypes::BlobHandling;
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
     use lance_datagen::array;
+    use rstest::rstest;
 
     use crate::{
         datafusion::LanceTableProvider,
+        dataset::write::{InsertBuilder, WriteParams},
         utils::test::{DatagenExt, FragmentCount, FragmentRowCount},
     };
+
+    #[rstest]
+    #[case::all(None)]
+    #[case::schema_order(Some(vec![0, 1, 2, 3]))]
+    #[case::permuted(Some(vec![3, 1, 0, 2]))]
+    #[case::lineage_only(Some(vec![1, 3]))]
+    #[tokio::test]
+    async fn table_provider_created_at_projection_preserves_order(
+        #[case] projection: Option<Vec<usize>>,
+    ) {
+        let batch = record_batch!(("key", UInt32, [10, 11])).unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 1,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let provider = LanceTableProvider::new(Arc::new(dataset), true, true)
+            .with_row_created_at_version()
+            .unwrap()
+            .with_blob_handling(BlobHandling::default());
+        let context = SessionContext::new();
+        let plan = provider
+            .scan(&context.state(), projection.as_ref(), &[], None)
+            .await
+            .unwrap();
+        let expected_schema = match &projection {
+            Some(projection) => provider.schema().project(projection).unwrap(),
+            None => provider.schema().as_ref().clone(),
+        };
+        assert_eq!(plan.schema().fields(), expected_schema.fields());
+        let batches = collect(plan, context.task_ctx()).await.unwrap();
+        let batch =
+            arrow_select::concat::concat_batches(&Arc::new(expected_schema), &batches).unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        for (name, expected) in [
+            (ROW_ID, vec![0, 1]),
+            (ROW_ADDR, vec![0, 1_u64 << 32]),
+            (ROW_CREATED_AT_VERSION, vec![1, 1]),
+        ] {
+            if let Some(column) = batch.column_by_name(name) {
+                assert_eq!(
+                    column.as_primitive::<UInt64Type>().values().as_ref(),
+                    expected
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     pub async fn test_table_provider() {

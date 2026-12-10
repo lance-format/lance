@@ -5,6 +5,9 @@ extend-ignore-re = [
     "(?s)-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----",
 ]
 
+[default.extend-identifiers]
+UDOTs = "UDOTs"
+
 [default.extend-words]
 DNE = "DNE"
 arange = "arange"
@@ -29,5 +32,6 @@ extend-exclude = [
     "*_THIRD_PARTY_LICENSES.*",
     "rust/lance-file/test_data/exact_versions/*.lance",
     "rust/lance-tokenizer/src/stop_word_filter/stopwords.rs",
+    "rust/lance-tokenizer/src/stop_word_filter/latin.rs",
 ]
 # If a line ends with # or // and has spellchecker:disable-line, ignore it

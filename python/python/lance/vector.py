@@ -30,12 +30,20 @@ if TYPE_CHECKING:
 
 def _normalize_vectors(vectors, ndim):
     if ndim is None:
-        ndim = len(next(iter(vectors)))
+        if isinstance(vectors, np.ndarray) and vectors.ndim == 2 and len(vectors) == 0:
+            ndim = vectors.shape[1]
+        else:
+            ndim = len(next(iter(vectors)))
     values = np.array(vectors, dtype="float32").ravel()
     return pa.FixedSizeListArray.from_arrays(values, list_size=ndim)
 
 
 def _validate_ndim(values, ndim):
+    if type(values) is np.ndarray and values.ndim == 2:
+        # All rows of a rectangular matrix have the same width.
+        if ndim is None:
+            return values.shape[1]
+        values = values[:1]
     for v in values:
         if ndim is None:
             ndim = len(v)
@@ -71,10 +79,10 @@ def vec_to_table(
     vector: [[[1.7640524,0.4001572,0.978738,2.2408931,1.867558,-0.9772779,0.95008844,\
 -0.1513572,-0.10321885,0.41059852],[0.14404356,1.4542735,0.7610377,\
 0.121675014,0.44386324,0.33367434,1.4940791,-0.20515826,0.3130677,-0.85409576]]]
-    >>> vec_to_table(dd).to_pandas()
+    >>> vec_to_table(dd).to_pandas()  # doctest: +ELLIPSIS
             id                                             vector
-    0  vector0  [1.7640524, 0.4001572, 0.978738, 2.2408931, 1....
-    1  vector1  [0.14404356, 1.4542735, 0.7610377, 0.121675014...
+    0  vector0  [1.7640..., 0.4001..., 0.9787..., 2.2408...
+    1  vector1  [0.1440..., 1.4542..., 0.7610..., 0.1216...
 
     Parameters
     ----------
@@ -181,7 +189,12 @@ def train_pq_codebook_on_accelerator(
         kmeans_local = KMeans(
             256,
             max_iters=50,
-            metric=metric_type,
+            # For cosine the residuals are computed from normalized vectors, and
+            # the index treats the PQ codebook as an L2 codebook over them.
+            # Training it with cosine would normalize the codewords and drop
+            # the residual norms. For dot the index trains an L2 codebook over
+            # the raw vectors (no residuals), so train L2 here as well.
+            metric="l2" if metric_type in ("cosine", "dot") else metric_type,
             device=accelerator,
             centroids=init_centroids_slice,
         )
@@ -458,6 +471,7 @@ def compute_partitions(
     str
         The absolute path of the partition dataset.
     """
+    from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
     torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
@@ -511,19 +525,14 @@ def compute_partitions(
         progress.set_description("Assigning partitions")
 
     def _partition_assignment() -> Iterable[pa.RecordBatch]:
-        id_offset = 0
         with torch.no_grad():
             for batch in loader:
-                if sample_size is None:
-                    vecs = batch[column]
-                    ids = batch["_rowid"].reshape(-1)
-                else:
-                    # No row ids with sampling
-                    vecs = batch
-                    ids = torch.arange(id_offset, id_offset + vecs.size(0))
-                    id_offset += vecs.size(0)
+                vecs = batch[column]
+                ids = batch["_rowid"].reshape(-1)
 
-                vecs = vecs.to(kmeans.device).reshape(-1, kmeans.centroids.shape[1])
+                vecs = _to_device(vecs, kmeans.device).reshape(
+                    -1, kmeans.centroids.shape[1]
+                )
 
                 partitions = kmeans.transform(vecs)
 
@@ -540,7 +549,13 @@ def compute_partitions(
 
                 split_columns = []
                 if num_sub_vectors is not None:
-                    residual_vecs = vecs[mask_gpu] - kmeans.centroids[partitions]
+                    residual_vecs = vecs[mask_gpu]
+                    if kmeans.metric == "cosine":
+                        # Match the index build: normalize before the residual.
+                        residual_vecs = torch.nn.functional.normalize(residual_vecs)
+                    if kmeans.metric != "dot":
+                        # The index only uses residuals for l2 and cosine.
+                        residual_vecs = residual_vecs - kmeans.centroids[partitions]
                     for i in range(num_sub_vectors):
                         subvector_tensor = residual_vecs[
                             :, i * subvector_size : (i + 1) * subvector_size
@@ -651,6 +666,7 @@ def one_pass_assign_ivf_pq_on_accelerator(
     str
         The absolute path of the ivfpq codes dataset, as precomputed partition buffers.
     """
+    from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
     torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
@@ -696,10 +712,8 @@ def one_pass_assign_ivf_pq_on_accelerator(
         with torch.no_grad():
             first_iter = True
             for batch in loader:
-                vecs = (
-                    batch[column]
-                    .to(ivf_kmeans.device)
-                    .reshape(-1, ivf_kmeans.centroids.shape[1])
+                vecs = _to_device(batch[column], ivf_kmeans.device).reshape(
+                    -1, ivf_kmeans.centroids.shape[1]
                 )
 
                 partitions = ivf_kmeans.transform(vecs)
@@ -713,8 +727,15 @@ def one_pass_assign_ivf_pq_on_accelerator(
                 ids = ids.to(ivf_kmeans.device)[mask_gpu].cpu().reshape(-1)
                 partitions = partitions[mask_gpu].cpu()
                 vecs = vecs[mask_gpu]
+                if ivf_kmeans.metric == "cosine":
+                    # Match the index build: normalize before the residual.
+                    vecs = torch.nn.functional.normalize(vecs)
 
-                residual_vecs = vecs - ivf_kmeans.centroids[partitions]
+                if ivf_kmeans.metric == "dot":
+                    # The index only uses residuals for l2 and cosine.
+                    residual_vecs = vecs
+                else:
+                    residual_vecs = vecs - ivf_kmeans.centroids[partitions]
                 # cast centroids to the same dtype as vecs
                 if first_iter:
                     first_iter = False

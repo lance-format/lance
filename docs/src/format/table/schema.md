@@ -45,8 +45,8 @@ Data types are represented as strings in the schema and can be grouped into seve
 
 | Logical Type | Arrow Type | Description |
 |---|---|---|
-| `string` | `Utf8` | Variable-length UTF-8 encoded string |
-| `binary` | `Binary` | Variable-length binary data |
+| `string` | `Utf8`, `Utf8View` | Variable-length UTF-8 encoded string |
+| `binary` | `Binary`, `BinaryView` | Variable-length binary data |
 | `large_string` | `LargeUtf8` | Variable-length UTF-8 string (supports large offsets) |
 | `large_binary` | `LargeBinary` | Variable-length binary data (supports large offsets) |
 
@@ -56,11 +56,41 @@ Decimal types support arbitrary-precision numeric values. The format is: `decima
 
 | Logical Type | Arrow Type | Precision | Example |
 |---|---|---|---|
+| `decimal:32:P:S` | `Decimal32` | Up to 9 digits | `decimal:32:9:2` |
+| `decimal:64:P:S` | `Decimal64` | Up to 18 digits | `decimal:64:18:4` |
 | `decimal:128:P:S` | `Decimal128` | Up to 38 digits | `decimal:128:10:2` (10 total digits, 2 after decimal) |
 | `decimal:256:P:S` | `Decimal256` | Up to 76 digits | `decimal:256:20:5` |
 
-- **Precision (P)**: Total number of digits (1-38 for Decimal128, up to 76 for Decimal256)
-- **Scale (S)**: Number of digits after the decimal point (0 ≤ S ≤ P)
+- **Precision (P)**: Total number of digits (1-9 for Decimal32, 1-18 for Decimal64, 1-38 for Decimal128, up to 76 for Decimal256)
+- **Scale (S)**: Number of digits after the decimal point. For `decimal:32` and `decimal:64`,
+  0 ≤ S ≤ P, so an Arrow `Decimal32` or `Decimal64` with a negative scale has no Lance logical type
+  and writers reject it. For `decimal:128` and `decimal:256`, -128 ≤ S ≤ P; a negative scale is
+  allowed, as in Arrow, and implementations must round-trip it.
+
+#### Decimal32 and Decimal64
+
+`decimal:32` and `decimal:64` require format version 2.3 or later. The rules below apply to any
+field, at any nesting depth, whose logical type is one of them or is a `fixed_size_list`, possibly
+nested, whose element type is one of them:
+
+- A Lance file whose schema contains such a field, including an index file, must use file version
+  2.3 or later.
+- A table whose schema contains such a field must have data storage version
+  (`Manifest.data_format.version`) 2.3 or later and must set `FLAG_DECIMAL32_AND_DECIMAL64` (`2^23`)
+  in both `reader_feature_flags` and `writer_feature_flags`; see
+  [Feature Flags](versioning.md#feature-flags). A writer sets both bits in every commit whose schema
+  contains such a field. Once set, dropping the field, overwriting the table, or restoring an older
+  version does not clear them, and a clone of a version that sets them also sets them.
+
+Readers reject as invalid a `decimal:32` or `decimal:64` type whose precision or scale is out of
+range, a file below version 2.3 whose schema contains such a field, and a manifest whose schema
+contains such a field but has a data storage version below 2.3 or does not set both bits.
+
+Lance releases that predate these logical types cannot parse them. A data storage version of 2.3
+alone does not tell a client whether it can read the table, and older releases do not reject a
+commit on that basis. The feature flag does both: a client that does not implement these types
+refuses to read or write a table that sets it, including an append that would leave the new fields
+null. This guarantee covers only clients that enforce feature flags.
 
 ### Date and Time Types
 
@@ -178,6 +208,11 @@ Lance supports custom extension types that provide semantic meaning on top of Ar
 
 #### Blob Type
 
+Blob v2 uses the `lance.blob.v2` Arrow extension marker on a struct field.
+Its accepted logical schemas and stored descriptor are defined in the
+[Blob v2 Specification](blob.md). The `blob` logical type below describes the
+earlier binary blob representation.
+
 Represents large binary data stored externally.
 
 | Logical Type | Description |
@@ -199,8 +234,23 @@ They are essential for robust schema evolution, as they allow fields to be renam
 
 ### Field ID Assignment
 
-**Initial assignment (depth-first order):**
-When a table is created, field IDs are assigned to all fields in depth-first order, starting from 0.
+**Initial assignment:**
+When a table is created, a writer either assigns every field an ID in depth-first order, starting
+from 0, or takes the IDs supplied with the input schema, such as the Arrow field metadata
+`lance:field_id`. When the input supplies IDs, a field without one receives an ID greater than the
+largest supplied ID, in depth-first order.
+
+A negative supplied ID counts as no ID. Supplied IDs must be unique across all fields including
+nested fields, and every field ID of the new table must be less than 2^30 (1073741824), which
+leaves room for about a billion fields added later. A writer that takes supplied IDs rejects input
+that breaks these rules instead of renumbering it. It cannot tell where they came from: a schema
+copied from another table carries that table's IDs, so a caller that does not intend them must not
+supply them. The limit covers IDs a caller supplies. A MemWAL generation keeps its base table's IDs,
+which can be larger because an existing table may assign IDs past the limit.
+
+These rules apply only when a table is created. A field added to an existing table receives its ID
+as described under "New field assignment", and an Overwrite assigns IDs as described in
+[Schema Evolution](#schema-evolution).
 
 Nested fields are linked via the `parent_id` field in the protobuf message. For example, if field "c" (id: 2) is a struct containing fields "x", "y", "z", those child fields will have `parent_id: 2`. Top-level fields have `parent_id: -1`.
 
@@ -231,9 +281,10 @@ Note: A `parent_id` of -1 indicates a top-level field. For nested fields, `paren
   an ID greater than `max_allocated_field_id`. It does not reuse an ID dropped or replaced after
   activation.
 
-For non-reusable field IDs, a caller cannot choose the ID of a new field. An Arrow schema may carry
-field-ID metadata, but the writer discards that metadata for new fields and assigns the IDs. The IDs
-do not have to be consecutive, which leaves room for a future reservation mechanism.
+For non-reusable field IDs, a caller cannot choose the ID of a field added to an existing table. An
+Arrow schema may carry field-ID metadata, but the writer discards that metadata for new fields and
+assigns the IDs. The IDs do not have to be consecutive, which leaves room for a future reservation
+mechanism.
 
 The first manifest that sets `max_allocated_field_id` initializes it to the largest field ID of 0
 or greater in the manifest schema, base data files, and overlay files. Earlier versions keep the
@@ -525,10 +576,12 @@ When converting between logical types and Arrow types, Lance uses the following 
 | `Arrow::Float16` | `halffloat` |
 | `Arrow::Float32` | `float` |
 | `Arrow::Float64` | `double` |
-| `Arrow::Utf8` | `string` |
+| `Arrow::Utf8`, `Arrow::Utf8View` | `string` |
 | `Arrow::LargeUtf8` | `large_string` |
-| `Arrow::Binary` | `binary` |
+| `Arrow::Binary`, `Arrow::BinaryView` | `binary` |
 | `Arrow::LargeBinary` | `large_binary` |
+| `Arrow::Decimal32(p, s)` | `decimal:32:p:s` |
+| `Arrow::Decimal64(p, s)` | `decimal:64:p:s` |
 | `Arrow::Decimal128(p, s)` | `decimal:128:p:s` |
 | `Arrow::Decimal256(p, s)` | `decimal:256:p:s` |
 | `Arrow::Date32` | `date32:day` |

@@ -18,12 +18,13 @@ use lance_index::pb::VectorIndexDetails;
 use lance_index::pb::VectorMetricType;
 use lance_index::pb::index::Implementation;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
-use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, pb};
+use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType, pb};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Reader;
 use lance_io::utils::{CachedFileSize, read_last_block, read_version};
 use lance_linalg::distance::DistanceType;
 use lance_table::format::IndexMetadata;
+use prost::Message;
 use serde::Serialize;
 
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
@@ -34,7 +35,7 @@ use lance_index::vector::sq::builder::SQBuildParams;
 
 use super::{StageParams, VectorIndexParams};
 use crate::dataset::Dataset;
-use crate::index::open_index_proto;
+use crate::index::loading::open_index_proto;
 use crate::{Error, Result};
 
 // Private structs for JSON serialization of VectorIndexDetails.
@@ -83,7 +84,14 @@ enum CompressionDetailsJson {
 }
 
 /// Build a `VectorIndexDetails` proto from build params at index creation time.
-pub fn vector_index_details(params: &VectorIndexParams) -> prost_types::Any {
+///
+/// `built_target` is the vectors per partition the build settled on, which
+/// `params` may not carry: an index built from a partition count or centroids
+/// records the size they gave. A target in `params` wins.
+pub fn vector_index_details(
+    params: &VectorIndexParams,
+    built_target: Option<usize>,
+) -> prost_types::Any {
     let metric_type = match params.metric_type {
         lance_linalg::distance::DistanceType::L2 => VectorMetricType::L2,
         lance_linalg::distance::DistanceType::Cosine => VectorMetricType::Cosine,
@@ -99,7 +107,7 @@ pub fn vector_index_details(params: &VectorIndexParams) -> prost_types::Any {
     for stage in &params.stages {
         match stage {
             StageParams::Ivf(ivf) => {
-                if let Some(tps) = ivf.target_partition_size {
+                if let Some(tps) = ivf.target_partition_size.or(built_target) {
                     target_partition_size = tps as u64;
                 }
                 runtime_hints.insert("lance.ivf.max_iters".to_string(), ivf.max_iters.to_string());
@@ -178,7 +186,6 @@ pub fn vector_index_details_default() -> prost_types::Any {
 /// also silently ignored — the stage keeps its existing default.
 // TODO: wire into a general `Dataset::rebuild_index` method so users can
 // regenerate an index from its stored details (e.g. after file corruption).
-#[allow(dead_code)]
 pub fn apply_runtime_hints(hints: &HashMap<String, String>, params: &mut VectorIndexParams) {
     fn parse<T: FromStr>(hints: &HashMap<String, String>, key: &str) -> Option<T> {
         hints.get(key)?.parse().ok()
@@ -239,21 +246,17 @@ pub fn apply_runtime_hints(hints: &HashMap<String, String>, params: &mut VectorI
 /// Returns `None` for legacy indices (empty details) or if the proto is malformed.
 /// The rows-per-partition target the index was created with, if it was recorded.
 pub fn target_partition_size_from_details(details: &prost_types::Any) -> Option<usize> {
-    let details = details.to_msg::<VectorIndexDetails>().ok()?;
+    let details = decode_vector_details(details).ok().flatten()?;
     (details.target_partition_size > 0).then_some(details.target_partition_size as usize)
 }
 
 /// Runtime hints are applied on top of the reconstructed spec.
 // TODO: wire into a general `Dataset::rebuild_index` method so users can
 // regenerate an index from its stored details (e.g. after file corruption).
-#[allow(dead_code)]
 pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIndexParams> {
-    if details.value.is_empty() {
-        return None;
-    }
-    let d = details.to_msg::<VectorIndexDetails>().ok()?;
+    let d = decode_vector_details(details).ok().flatten()?;
 
-    let metric = DistanceType::from(VectorMetricType::try_from(d.metric_type).ok()?);
+    let metric = recorded_vector_metric(&d)?;
 
     let mut ivf = IvfBuildParams::default();
     if d.target_partition_size > 0 {
@@ -285,17 +288,17 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
                 ..Default::default()
             },
         ),
-        (None, Some(Compression::Rq(rq))) => {
+        (hnsw, Some(Compression::Rq(rq))) => {
             let rotation_type =
                 match rabit_quantization::RotationType::try_from(rq.rotation_type).ok()? {
                     rabit_quantization::RotationType::Matrix => RQRotationType::Matrix,
                     rabit_quantization::RotationType::Fast => RQRotationType::Fast,
                 };
-            VectorIndexParams::with_ivf_rq_params(
-                metric,
-                ivf,
-                RQBuildParams::with_rotation_type(rq.num_bits as u8, rotation_type),
-            )
+            let rq = RQBuildParams::with_rotation_type(rq.num_bits as u8, rotation_type);
+            match hnsw {
+                Some(hnsw) => VectorIndexParams::with_ivf_hnsw_rq_params(metric, ivf, hnsw, rq),
+                None => VectorIndexParams::with_ivf_rq_params(metric, ivf, rq),
+            }
         }
         (Some(hnsw), Some(Compression::Pq(pq))) => VectorIndexParams::with_ivf_hnsw_pq_params(
             metric,
@@ -336,25 +339,52 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
 /// * `Some(DistanceType)` if details are present and valid
 /// * `None` if details are absent or empty (legacy index without details)
 pub fn metric_type_from_index_metadata(index: &IndexMetadata) -> Option<DistanceType> {
-    let index_details = index.index_details.as_ref()?;
-
-    // Empty value bytes indicates legacy index that needs to be opened for details
-    if index_details.value.is_empty() {
-        return None;
-    }
-
-    let details = index_details.to_msg::<VectorIndexDetails>().ok()?;
-
-    // Try to convert the metric_type field. This works even if metric_type is 0 (L2),
-    // since L2 is a valid metric type.
-    let metric_enum = VectorMetricType::try_from(details.metric_type).ok()?;
-    Some(DistanceType::from(metric_enum))
+    let details = decode_vector_details(index.index_details.as_ref()?)
+        .ok()
+        .flatten()?;
+    recorded_vector_metric(&details)
 }
 
-/// Returns true if the proto value represents a "truly empty" VectorIndexDetails
-/// (i.e., a legacy index that was created before we populated this field).
-fn is_empty_vector_details(details: &prost_types::Any) -> bool {
-    details.value.is_empty()
+pub(in crate::index) fn recorded_vector_metric(
+    details: &VectorIndexDetails,
+) -> Option<DistanceType> {
+    // Zero is the recorded L2 metric in a populated payload.
+    VectorMetricType::try_from(details.metric_type)
+        .ok()
+        .map(DistanceType::from)
+}
+
+pub(in crate::index) fn is_vector_details_type(type_url: &str) -> bool {
+    type_url.rsplit_once('/').is_some_and(|(_, name)| {
+        name.eq_ignore_ascii_case("lance.index.pb.VectorIndexDetails")
+            // MemWAL flush briefly used this pre-pb package name.
+            || name.eq_ignore_ascii_case("lance.index.VectorIndexDetails")
+    }) || is_legacy_vector_details_marker(type_url)
+}
+
+fn is_legacy_vector_details_marker(type_url: &str) -> bool {
+    type_url
+        .rsplit_once('/')
+        .is_some_and(|(_, name)| name.eq_ignore_ascii_case("lance.table.VectorIndexDetails"))
+}
+
+pub(in crate::index) fn decode_vector_details(
+    details: &prost_types::Any,
+) -> Result<Option<VectorIndexDetails>> {
+    if !is_vector_details_type(&details.type_url) {
+        return Err(Error::index(format!(
+            "Unrecognized vector details type {}",
+            details.type_url
+        )));
+    }
+    // The released table message had no fields. Its URL identifies the
+    // family, while the index files supply the physical configuration.
+    if is_legacy_vector_details_marker(&details.type_url) || details.value.is_empty() {
+        return Ok(None);
+    }
+    VectorIndexDetails::decode(details.value.as_slice())
+        .map(Some)
+        .map_err(|error| Error::index(format!("Failed to deserialize VectorIndexDetails: {error}")))
 }
 
 /// Returns true if this is a vector index whose details need to be inferred from disk.
@@ -369,7 +399,10 @@ pub fn needs_vector_details_inference(
     schema: &lance_core::datatypes::Schema,
 ) -> bool {
     match &index.index_details {
-        Some(d) => d.type_url.ends_with("VectorIndexDetails") && d.value.is_empty(),
+        Some(d) => {
+            is_legacy_vector_details_marker(&d.type_url)
+                || (is_vector_details_type(&d.type_url) && d.value.is_empty())
+        }
         None => index.fields.first().is_some_and(|&field_id| {
             schema
                 .field_by_id(field_id)
@@ -382,7 +415,7 @@ pub fn needs_vector_details_inference(
 /// Infer missing vector index details for all indices that need it.
 ///
 /// Runs inference once per unique index name, concurrently across names.
-/// Applies the inferred details back to all matching indices in the slice.
+/// Applies the inferred details to matching segments with missing details.
 pub async fn infer_missing_vector_details(dataset: &Dataset, indices: &mut [IndexMetadata]) {
     let schema = dataset.schema();
     let needs_inference: HashMap<&str, &IndexMetadata> = indices
@@ -411,7 +444,9 @@ pub async fn infer_missing_vector_details(dataset: &Dataset, indices: &mut [Inde
         })
         .collect();
     for index in indices.iter_mut() {
-        if let Some(details) = inferred.get(&index.name) {
+        if needs_vector_details_inference(index, schema)
+            && let Some(details) = inferred.get(&index.name)
+        {
             index.index_details = Some(details.clone());
         }
     }
@@ -419,13 +454,13 @@ pub async fn infer_missing_vector_details(dataset: &Dataset, indices: &mut [Inde
 
 /// Derive a human-readable index type string from VectorIndexDetails.
 pub fn derive_vector_index_type(details: &prost_types::Any) -> String {
-    if is_empty_vector_details(details) {
-        return "Vector".to_string();
-    }
-
-    let Ok(d) = details.to_msg::<VectorIndexDetails>() else {
+    let Ok(Some(details)) = decode_vector_details(details) else {
         return "Vector".to_string();
     };
+    decoded_vector_index_type(&details)
+}
+
+pub(in crate::index) fn decoded_vector_index_type(d: &VectorIndexDetails) -> String {
     let mut index_type = "IVF_".to_string();
     if d.hnsw_index_config.is_some() {
         index_type.push_str("HNSW_");
@@ -439,16 +474,67 @@ pub fn derive_vector_index_type(details: &prost_types::Any) -> String {
     index_type
 }
 
-/// Serialize VectorIndexDetails as a JSON string.
-pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
-    if is_empty_vector_details(details) {
-        return Ok("{}".to_string());
+/// The scale from exact distances to ANN bounds and the scale from ANN
+/// scores to the unrefined query output.
+pub fn vector_index_distance_scales<'a>(
+    metric: DistanceType,
+    index_types: impl IntoIterator<Item = IndexType>,
+    segments: impl IntoIterator<Item = &'a IndexMetadata>,
+) -> (f32, f32) {
+    if metric != DistanceType::Cosine {
+        return (1.0, 1.0);
     }
 
-    let d = details
-        .to_msg::<VectorIndexDetails>()
-        .map_err(|e| Error::index(format!("Failed to deserialize VectorIndexDetails: {}", e)))?;
+    let mut has_ivf_flat = false;
+    for index_type in index_types {
+        match index_type {
+            // RaBitQ scores use squared L2 on unit vectors.
+            IndexType::IvfRq => return (2.0, 0.5),
+            IndexType::IvfFlat => has_ivf_flat = true,
+            _ => {}
+        }
+    }
+    // Raw commits can declare a different type from the physical index.
+    if has_ivf_flat {
+        return (1.0, 1.0);
+    }
 
+    let quantized_as_l2 = segments.into_iter().any(|segment| {
+        let Some(details) = &segment.index_details else {
+            return false;
+        };
+        matches!(
+            decode_vector_details(details),
+            Ok(Some(VectorIndexDetails {
+                compression: Some(Compression::Pq(_) | Compression::Sq(_) | Compression::Rq(_)),
+                ..
+            }))
+        )
+    });
+    if quantized_as_l2 {
+        (2.0, 1.0)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+/// Serialize VectorIndexDetails as a JSON string.
+pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
+    let Some(details) = decode_vector_details(details)? else {
+        return Ok("{}".to_string());
+    };
+    serde_json::to_string(&vector_details_json(details))
+        .map_err(|error| Error::index(format!("Failed to serialize: {error}")))
+}
+
+pub(in crate::index) fn vector_details_value(
+    details: VectorIndexDetails,
+) -> Result<serde_json::Value> {
+    serde_json::to_value(vector_details_json(details))
+        .map_err(|error| Error::index(format!("Failed to serialize: {error}")))
+}
+
+fn vector_details_json(d: VectorIndexDetails) -> VectorDetailsJson {
     let metric_type = match VectorMetricType::try_from(d.metric_type) {
         Ok(VectorMetricType::L2) => "L2",
         Ok(VectorMetricType::Cosine) => "COSINE",
@@ -484,7 +570,7 @@ pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
         }
     });
 
-    let json = VectorDetailsJson {
+    VectorDetailsJson {
         metric_type,
         target_partition_size: if d.target_partition_size > 0 {
             Some(d.target_partition_size)
@@ -494,9 +580,7 @@ pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
         hnsw,
         compression,
         runtime_hints: d.runtime_hints,
-    };
-
-    serde_json::to_string(&json).map_err(|e| Error::index(format!("Failed to serialize: {}", e)))
+    }
 }
 
 /// Infer VectorIndexDetails from index files on disk.
@@ -511,7 +595,7 @@ pub async fn infer_vector_index_details(
     let index_file = file_dir.clone().join(INDEX_FILE_NAME);
     let file_sizes = index.file_size_map();
     let reader: Arc<dyn Reader> = super::open_index_file(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         &index_file,
         INDEX_FILE_NAME,
         &file_sizes,
@@ -525,7 +609,7 @@ pub async fn infer_vector_index_details(
     match (major_version, minor_version) {
         (0, 1) | (0, 0) => {
             // Legacy v0.1: read pb::Index, extract VectorIndex stages
-            let proto = open_index_proto(reader.as_ref()).await?;
+            let (proto, _) = open_index_proto(reader.as_ref()).await?;
             convert_legacy_proto_to_details(&proto)
         }
         _ => {
@@ -619,6 +703,7 @@ async fn convert_v3_metadata_to_details(
         SupportedIvfIndexType::IvfHnswFlat => (true, CompressionKind::Flat),
         SupportedIvfIndexType::IvfHnswPq => (true, CompressionKind::Pq),
         SupportedIvfIndexType::IvfHnswSq => (true, CompressionKind::Sq),
+        SupportedIvfIndexType::IvfHnswRq => (true, CompressionKind::Rq),
     };
 
     let hnsw_index_config = if has_hnsw {
@@ -719,8 +804,8 @@ async fn open_lance_file(
     path: &object_store::path::Path,
 ) -> Result<lance_file::reader::FileReader> {
     let scheduler = ScanScheduler::new(
-        dataset.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.object_store),
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
     );
     let file = scheduler
         .open_file(path, &CachedFileSize::unknown())
@@ -729,7 +814,7 @@ async fn open_lance_file(
         file,
         None,
         Default::default(),
-        &dataset.metadata_cache.file_metadata_cache(path),
+        &dataset.table_state.metadata_cache.file_metadata_cache(path),
         FileReaderOptions::default(),
     )
     .await
@@ -941,6 +1026,8 @@ mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            clustering_id: None,
+            metadata: Default::default(),
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -964,6 +1051,8 @@ mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            clustering_id: None,
+            metadata: Default::default(),
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -985,6 +1074,8 @@ mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            clustering_id: None,
+            metadata: Default::default(),
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1023,7 +1114,43 @@ mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            clustering_id: None,
+            metadata: Default::default(),
         }
+    }
+
+    #[rstest::rstest]
+    #[case::flat_beats_declared_pq(DistanceType::Cosine, &[IndexType::IvfFlat], false, (1.0, 1.0))]
+    #[case::rq_beats_flat(DistanceType::Cosine, &[IndexType::IvfFlat, IndexType::IvfRq], false, (2.0, 0.5))]
+    #[case::declared_pq(DistanceType::Cosine, &[IndexType::IvfPq], false, (2.0, 1.0))]
+    #[case::declared_sq(DistanceType::Cosine, &[IndexType::IvfSq], true, (2.0, 1.0))]
+    #[case::l2(DistanceType::L2, &[IndexType::IvfRq], false, (1.0, 1.0))]
+    fn test_vector_index_distance_scales(
+        #[case] metric: DistanceType,
+        #[case] index_types: &[IndexType],
+        #[case] declare_sq: bool,
+        #[case] expected: (f32, f32),
+    ) {
+        let compression = if declare_sq {
+            Compression::Sq(ScalarQuantization { num_bits: 8 })
+        } else {
+            Compression::Pq(ProductQuantization {
+                num_bits: 8,
+                num_sub_vectors: 16,
+            })
+        };
+        let metadata = index_over_field(
+            0,
+            Some(make_details(
+                VectorMetricType::Cosine,
+                None,
+                Some(compression),
+            )),
+        );
+        assert_eq!(
+            vector_index_distance_scales(metric, index_types.iter().copied(), [&metadata]),
+            expected
+        );
     }
 
     #[test]
@@ -1110,6 +1237,8 @@ mod tests {
                 created_at: None,
                 base_id: None,
                 files: None,
+                clustering_id: None,
+                metadata: Default::default(),
             };
 
             let metric = metric_type_from_index_metadata(&index);
@@ -1144,7 +1273,7 @@ mod tests {
             },
         );
 
-        let any = vector_index_details(&params);
+        let any = vector_index_details(&params, None);
         let details = any.to_msg::<VectorIndexDetails>().unwrap();
         assert_eq!(
             details
@@ -1260,7 +1389,7 @@ mod tests {
         );
         params.skip_transpose = true;
 
-        let any = vector_index_details(&params);
+        let any = vector_index_details(&params, None);
         let details = any.to_msg::<VectorIndexDetails>().unwrap();
         assert_eq!(
             details.runtime_hints.get("lance.hnsw.prefetch_distance"),
@@ -1313,7 +1442,7 @@ mod tests {
         };
         let params = VectorIndexParams::ivf_hnsw(DistanceType::L2, IvfBuildParams::default(), hnsw);
 
-        let any = vector_index_details(&params);
+        let any = vector_index_details(&params, None);
         let details = any.to_msg::<VectorIndexDetails>().unwrap();
         assert_eq!(
             details.runtime_hints.get("lance.hnsw.prefetch_distance"),
@@ -1351,7 +1480,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let any = vector_index_details(&params);
+        let any = vector_index_details(&params, None);
         let json = vector_details_as_json(&any).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["runtime_hints"]["lance.ivf.max_iters"], "100");
@@ -1369,6 +1498,7 @@ mod tests {
         IvfHnswFlat,
         IvfHnswPq,
         IvfHnswSq,
+        IvfHnswRq,
     }
 
     fn build_roundtrip_params(combo: Combo, metric: DistanceType) -> VectorIndexParams {
@@ -1425,6 +1555,12 @@ mod tests {
             Combo::IvfHnswFlat => VectorIndexParams::ivf_hnsw(metric, ivf, hnsw),
             Combo::IvfHnswPq => VectorIndexParams::with_ivf_hnsw_pq_params(metric, ivf, hnsw, pq),
             Combo::IvfHnswSq => VectorIndexParams::with_ivf_hnsw_sq_params(metric, ivf, hnsw, sq),
+            Combo::IvfHnswRq => VectorIndexParams::with_ivf_hnsw_rq_params(
+                metric,
+                ivf,
+                hnsw,
+                RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
+            ),
         }
     }
 
@@ -1437,6 +1573,7 @@ mod tests {
     #[case::ivf_hnsw_flat(Combo::IvfHnswFlat)]
     #[case::ivf_hnsw_pq(Combo::IvfHnswPq)]
     #[case::ivf_hnsw_sq(Combo::IvfHnswSq)]
+    #[case::ivf_hnsw_rq(Combo::IvfHnswRq)]
     fn test_vector_index_details_roundtrip(
         #[case] combo: Combo,
         #[values(DistanceType::L2, DistanceType::Cosine)] metric: DistanceType,
@@ -1446,7 +1583,7 @@ mod tests {
 
         let params = build_roundtrip_params(combo, metric);
 
-        let any = vector_index_details(&params);
+        let any = vector_index_details(&params, None);
         let restored = vector_params_from_details(&any)
             .expect("non-empty details should round-trip to params");
 
@@ -1527,6 +1664,14 @@ mod tests {
                     panic!("expected SQ stage");
                 };
                 assert_eq!(sq.num_bits, 8);
+            }
+            Combo::IvfHnswRq => {
+                let [_, StageParams::Hnsw(hnsw), StageParams::RQ(rq)] = restored.stages.as_slice()
+                else {
+                    panic!("expected IVF, HNSW and RQ stages");
+                };
+                assert_eq!((hnsw.m, hnsw.ef_construction, hnsw.max_level), (30, 200, 5));
+                assert_eq!((rq.num_bits, rq.rotation_type), (5, RQRotationType::Fast));
             }
         }
     }

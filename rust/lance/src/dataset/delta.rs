@@ -12,7 +12,7 @@ use crate::dataset::scanner::{
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::Schema as ArrowSchema;
 use arrow_schema::SortOptions;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use datafusion::common::NullEquality;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::JoinType;
@@ -97,6 +97,11 @@ pub struct DatasetDeltaBuilder {
     end_version: Option<u64>,
     begin_timestamp: Option<DateTime<Utc>>,
     end_timestamp: Option<DateTime<Utc>>,
+    /// Caller bounds from a microsecond-precision binding, before that binding
+    /// expands the bucket. Chronology uses these. The scan uses
+    /// [`Self::begin_timestamp`] and [`Self::end_timestamp`].
+    caller_begin_timestamp: Option<DateTime<Utc>>,
+    caller_end_timestamp: Option<DateTime<Utc>>,
 }
 
 impl DatasetDeltaBuilder {
@@ -109,12 +114,14 @@ impl DatasetDeltaBuilder {
             end_version: None,
             begin_timestamp: None,
             end_timestamp: None,
+            caller_begin_timestamp: None,
+            caller_end_timestamp: None,
         }
     }
 
     /// Compare the current dataset version against the specified version.
     ///
-    /// The delta will automatically order the versions so that `begin_version` < `end_version`.
+    /// The delta automatically orders the versions so that `begin_version` <= `end_version`.
     /// Cannot be used together with explicit `with_begin_version` and `with_end_version`.
     pub fn compared_against_version(mut self, version: u64) -> Self {
         self.compared_against_version = Some(version);
@@ -141,6 +148,10 @@ impl DatasetDeltaBuilder {
 
     /// Set the beginning timestamp for the delta (exclusive).
     ///
+    /// The boundary is the latest version whose commit time is strictly before
+    /// `timestamp`. Comparison uses the full [`DateTime<Utc>`], including
+    /// sub-microsecond digits stored on the manifest.
+    ///
     /// Must be used together with `with_end_date`.
     /// Cannot be used together with `compared_against_version` or explicit version range.
     pub fn with_begin_date(mut self, timestamp: DateTime<Utc>) -> Self {
@@ -150,10 +161,35 @@ impl DatasetDeltaBuilder {
 
     /// Set the ending timestamp for the delta (inclusive).
     ///
+    /// The boundary is the latest version whose commit time is at or before
+    /// `timestamp`, compared at full [`DateTime<Utc>`] precision.
+    ///
     /// Must be used together with `with_begin_date`.
     /// Cannot be used together with `compared_against_version` or explicit version range.
     pub fn with_end_date(mut self, timestamp: DateTime<Utc>) -> Self {
         self.end_timestamp = Some(timestamp);
+        self
+    }
+
+    /// Record the caller's begin date, before a binding expands it.
+    ///
+    /// Python datetimes are microseconds. The binding stores the expanded
+    /// cutoff with [`Self::with_begin_date`] and the original instant here, so
+    /// [`DatasetDelta`] can reject a reversed window on the caller's values.
+    /// Equal dates stay ordered: expanding them first would make the exclusive
+    /// begin one nanosecond past the inclusive end.
+    #[doc(hidden)]
+    pub fn with_caller_begin_date(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.caller_begin_timestamp = Some(timestamp);
+        self
+    }
+
+    /// Record the caller's end date, before a binding expands it.
+    ///
+    /// Pair with [`Self::with_caller_begin_date`].
+    #[doc(hidden)]
+    pub fn with_caller_end_date(mut self, timestamp: DateTime<Utc>) -> Self {
+        self.caller_end_timestamp = Some(timestamp);
         self
     }
 
@@ -227,11 +263,48 @@ impl DatasetDeltaBuilder {
             base_dataset: self.dataset,
             begin_timestamp: begin_ts,
             end_timestamp: end_ts,
+            caller_begin_timestamp: self.caller_begin_timestamp,
+            caller_end_timestamp: self.caller_end_timestamp,
         })
     }
 }
 
+/// Floor to the microsecond a Python `datetime` can store.
+fn floor_to_microsecond(ts: DateTime<Utc>) -> DateTime<Utc> {
+    let remainder_ns = i64::from(ts.timestamp_subsec_nanos() % 1_000);
+    ts - TimeDelta::nanoseconds(remainder_ns)
+}
+
+/// Exclusive-begin bound for a microsecond-precision caller.
+///
+/// [`DatasetDelta`] compares full nanosecond timestamps and does not call this.
+/// Python `datetime` only has microseconds, and `versions()` / `get_version()`
+/// floor the manifest time to that. One microsecond past the floored value is
+/// strictly after every commit in the bucket, so the resolver's strictly-before
+/// comparison selects the later of those commits and the exclusive start drops
+/// the whole bucket.
+#[doc(hidden)]
+pub fn exclusive_begin_for_microsecond(timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    floor_to_microsecond(timestamp)
+        .checked_add_signed(TimeDelta::microseconds(1))
+        .expect("microsecond bucket stays inside DateTime<Utc>")
+}
+
+/// Inclusive-end bound for a microsecond-precision caller.
+///
+/// [`DatasetDelta`] compares full nanosecond timestamps and does not call this.
+/// One nanosecond before the next microsecond includes every commit in this
+/// one and excludes a commit that lands on the following microsecond.
+#[doc(hidden)]
+pub fn inclusive_end_for_microsecond(timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    exclusive_begin_for_microsecond(timestamp)
+        .checked_sub_signed(TimeDelta::nanoseconds(1))
+        .expect("one nanosecond before the next microsecond stays in range")
+}
+
 /// APIs for exploring changes between two versions of a dataset.
+///
+/// Accessors reject reversed version or date ranges.
 pub struct DatasetDelta {
     /// The base version number for comparison.
     pub(crate) begin_version: u64,
@@ -241,6 +314,8 @@ pub struct DatasetDelta {
     pub(crate) base_dataset: Dataset,
     pub(crate) begin_timestamp: Option<DateTime<Utc>>,
     pub(crate) end_timestamp: Option<DateTime<Utc>>,
+    caller_begin_timestamp: Option<DateTime<Utc>>,
+    caller_end_timestamp: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -254,15 +329,42 @@ impl DatasetDelta {
     /// Resolve the effective version range for this delta.
     ///
     /// If a date window is set (`begin_timestamp` and `end_timestamp` provided), this lazily
-    /// maps timestamps to version ids by scanning dataset versions:
+    /// maps timestamps to version ids by scanning dataset versions. Both comparisons use the
+    /// full timestamp, including sub-microsecond digits. Commit times and a direct
+    /// [`DateTime<Utc>`] bound are not floored here. A binding may record the
+    /// caller's original dates; those are compared for chronology before this
+    /// scan, and the stored cutoffs are not checked again:
     /// - Begin is exclusive: pick the greatest version with `timestamp < begin_timestamp`.
     /// - End is inclusive:  pick the greatest version with `timestamp <= end_timestamp`.
     ///
     /// If no date window is set, returns the explicit `begin_version`/`end_version` stored on
     /// the struct.
     async fn resolve_range(&self) -> Result<(u64, u64)> {
-        if let (Some(begin_ts), Some(end_ts)) = (self.begin_timestamp, self.end_timestamp) {
-            // Load all dataset versions and fold them to a version interval matching the date window
+        // A microsecond binding expands equal caller dates to
+        // (t + 1000ns, t + 999ns). Compare the original pair first so that
+        // window is empty, and so a reversed pair names the caller's dates.
+        if let (Some(begin_ts), Some(end_ts)) =
+            (self.caller_begin_timestamp, self.caller_end_timestamp)
+            && begin_ts > end_ts
+        {
+            return Err(Error::invalid_input(format!(
+                "begin date {begin_ts} is newer than end date {end_ts}"
+            )));
+        }
+        let dates = (self.begin_timestamp, self.end_timestamp);
+        let (begin_version, end_version) = if let (Some(begin_ts), Some(end_ts)) = dates {
+            // Direct `DateTime<Utc>` callers have no pre-expansion pair.
+            // Skip this once caller bounds were accepted: their expanded
+            // cutoffs can be one nanosecond out of order.
+            if self.caller_begin_timestamp.is_none()
+                && self.caller_end_timestamp.is_none()
+                && begin_ts > end_ts
+            {
+                return Err(Error::invalid_input(format!(
+                    "begin date {begin_ts} is newer than end date {end_ts}"
+                )));
+            }
+            // Load all dataset versions and fold them to a version interval matching the date window.
             let versions = self.base_dataset.versions().await?;
             let mut begin_version: u64 = 0;
             let mut end_version: u64 = 0;
@@ -276,8 +378,8 @@ impl DatasetDelta {
                     end_version = v.version;
                 }
             }
-            Ok((begin_version, end_version))
-        } else if let (Some(begin_ts), None) = (self.begin_timestamp, self.end_timestamp) {
+            (begin_version, end_version)
+        } else if let (Some(begin_ts), None) = dates {
             // Open-ended range: use latest version as end
             let versions = self.base_dataset.versions().await?;
             let mut begin_version: u64 = 0;
@@ -287,16 +389,25 @@ impl DatasetDelta {
                 }
             }
             let end_version = self.base_dataset.latest_version_id().await?;
-            Ok((begin_version, end_version))
+            (begin_version, end_version)
         } else {
             // No date window: use the pre-resolved version interval
-            Ok((self.begin_version, self.end_version))
+            (self.begin_version, self.end_version)
+        };
+        if begin_version > end_version {
+            return Err(Error::invalid_input(format!(
+                "begin version {begin_version} is newer than end version {end_version}"
+            )));
         }
+        Ok((begin_version, end_version))
     }
 
     /// Listing the transactions between two versions.
     pub async fn list_transactions(&self) -> Result<Vec<Transaction>> {
         let (begin_version, end_version) = self.resolve_range().await?;
+        if begin_version == end_version {
+            return Ok(Vec::new());
+        }
         stream::iter((begin_version + 1)..=end_version)
             .map(|version| {
                 let base_dataset = self.base_dataset.clone();
@@ -353,13 +464,6 @@ impl DatasetDelta {
     /// ```
     pub async fn get_deleted_row_ids(&self) -> Result<DatasetRecordBatchStream> {
         let (begin_version, end_version) = self.resolve_range().await?;
-        if begin_version > end_version {
-            // A reversed range would report the rows the range added as
-            // deleted.
-            return Err(Error::invalid_input(format!(
-                "begin version {begin_version} is newer than end version {end_version}"
-            )));
-        }
         let schema = Arc::new(ArrowSchema::new(vec![ROW_ID_FIELD.clone()]));
         // Version 0 is the empty snapshot: nothing is live at it, so nothing
         // is deleted relative to it.
@@ -428,8 +532,11 @@ impl DatasetDelta {
 
     /// Get inserted rows between the two versions.
     ///
+    /// Requires stable row ids at both nonzero endpoints; version 0 is the empty snapshot.
+    ///
     /// This returns rows where `_row_created_at_version` is greater than `begin_version`
     /// and less than or equal to `end_version`.
+    /// Rows and their values are read as of the resolved end version.
     /// Available inline row-version metadata is used to prune fragments before reading data files.
     ///
     /// The result always includes:
@@ -464,9 +571,12 @@ impl DatasetDelta {
 
     /// Get updated rows between the two versions.
     ///
+    /// Requires stable row ids at both nonzero endpoints; version 0 is the empty snapshot.
+    ///
     /// This returns rows where `_row_last_updated_at_version` is greater than `begin_version`
     /// and less than or equal to `end_version`, but `_row_created_at_version` is less than
     /// or equal to `begin_version` (to exclude newly inserted rows).
+    /// Rows and their values are read as of the resolved end version.
     /// Available inline row-version metadata is used to prune fragments before reading data files.
     ///
     /// The result always includes:
@@ -501,6 +611,8 @@ impl DatasetDelta {
 
     /// Get upserted rows between the two versions.
     ///
+    /// Requires stable row ids at both nonzero endpoints; version 0 is the empty snapshot.
+    ///
     /// This returns rows meet following conditions:
     /// Condition 1:
     ///     `_row_last_updated_at_version` is greater than `begin_version`
@@ -509,6 +621,7 @@ impl DatasetDelta {
     /// Condition 2:
     ///     This returns rows where `_row_created_at_version` is greater than `begin_version`
     ///     and less than or equal to `end_version`.
+    /// Rows and their values are read as of the resolved end version.
     /// Available inline row-version metadata is used to prune fragments before reading data files.
     ///
     /// The result always includes:
@@ -543,6 +656,29 @@ impl DatasetDelta {
 
     async fn scan_rows(&self, change: RowChange) -> Result<DatasetRecordBatchStream> {
         let (begin_version, end_version) = self.resolve_range().await?;
+        // Version 0 is the empty snapshot and has no manifest to check out.
+        let dataset = if end_version == 0 || end_version == self.base_dataset.version().version {
+            self.base_dataset.clone()
+        } else {
+            self.base_dataset.checkout_version(end_version).await?
+        };
+        if begin_version != 0 && begin_version != end_version {
+            let begin = if begin_version == self.base_dataset.version().version {
+                self.base_dataset.clone()
+            } else {
+                self.base_dataset.checkout_version(begin_version).await?
+            };
+            if !begin.manifest.uses_stable_row_ids() {
+                return Err(Error::invalid_input(format!(
+                    "row changes require stable row ids, version {begin_version} does not use them"
+                )));
+            }
+        }
+        if end_version != 0 && !dataset.manifest.uses_stable_row_ids() {
+            return Err(Error::invalid_input(format!(
+                "row changes require stable row ids, version {end_version} does not use them"
+            )));
+        }
         let inserted_filter = || {
             format!(
                 "{ROW_CREATED_AT_VERSION} > {begin_version} AND {ROW_CREATED_AT_VERSION} <= {end_version}"
@@ -559,7 +695,7 @@ impl DatasetDelta {
             RowChange::Upserted => format!("({}) OR ({})", inserted_filter(), updated_filter()),
         };
 
-        let fragments = pruned_fragments(&self.base_dataset.manifest.fragments, |fragment| {
+        let fragments = pruned_fragments(&dataset.manifest.fragments, |fragment| {
             let in_range = |version| version > begin_version && version <= end_version;
             let may_have_inserts = || {
                 version_meta_may_match(
@@ -589,7 +725,7 @@ impl DatasetDelta {
             }
         });
 
-        let mut scanner = self.base_dataset.scan();
+        let mut scanner = dataset.scan();
         if let Some(fragments) = fragments {
             scanner.with_fragments(fragments);
         }
@@ -1020,6 +1156,8 @@ mod tests {
     use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, WILDCARD};
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_io::stream::RecordBatchStream;
+    use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+    use lance_table::io::commit::write_manifest_file_to_path;
     use lance_table::rowids::version::{
         RowDatasetVersionMeta, RowDatasetVersionRun, RowDatasetVersionSequence,
     };
@@ -1228,7 +1366,7 @@ mod tests {
     #[case::inserted(
         RowChange::Inserted,
         "_row_created_at_version > 1 AND _row_created_at_version <= 3",
-        vec![13, 14, 15]
+        vec![12, 13, 14, 15]
     )]
     #[case::updated(
         RowChange::Updated,
@@ -1238,7 +1376,7 @@ mod tests {
     #[case::upserted(
         RowChange::Upserted,
         "(_row_created_at_version > 1 AND _row_created_at_version <= 3) OR (_row_created_at_version <= 1 AND _row_last_updated_at_version > 1 AND _row_last_updated_at_version <= 3)",
-        vec![1, 13, 14, 15]
+        vec![1, 12, 13, 14, 15]
     )]
     #[tokio::test]
     async fn test_delta_prunes_version_fragments(
@@ -1272,8 +1410,6 @@ mod tests {
         let updated_file = dataset.manifest.fragments.last().unwrap().files[0]
             .path
             .clone();
-        dataset = write_dataset_temp(&dir, 16, 4, 1, "later", true, true).await;
-        dataset.delete("key = 12").await.unwrap();
 
         let columns = &[
             WILDCARD,
@@ -1285,7 +1421,7 @@ mod tests {
             let delta = dataset
                 .delta()
                 .with_begin_version(1)
-                .with_end_version(3)
+                .with_end_version(dataset.version().version)
                 .build()
                 .unwrap();
             let stream = match change {
@@ -1298,6 +1434,7 @@ mod tests {
         };
         let take_read_data_files = |dataset: &Dataset| -> BTreeSet<String> {
             dataset
+                .table_state
                 .object_store
                 .io_stats_incremental()
                 .requests
@@ -1308,7 +1445,7 @@ mod tests {
                 .collect()
         };
         dataset.session().file_metadata_cache().clear().await;
-        dataset.object_store.io_stats_incremental();
+        dataset.table_state.object_store.io_stats_incremental();
         let expected = scan_project_filter(&dataset, columns, Some(filter)).await;
         let full_scan_files = take_read_data_files(&dataset);
         assert_eq!(full_scan_files.len(), dataset.get_fragments().len());
@@ -1371,19 +1508,27 @@ mod tests {
     }
 
     #[rstest]
+    #[case::empty_snapshot(0, 0)]
     #[case::same_version(1, 1)]
-    #[case::future_range(4, 5)]
-    #[case::reversed_range(3, 1)]
+    #[case::unchanged_range(2, 3)]
     #[tokio::test]
     async fn test_delta_pruning_empty(#[case] begin: u64, #[case] end: u64) {
-        let dataset = create_test_dataset(4, 1, "value", true).await;
-        dataset.object_store.io_stats_incremental();
+        let mut dataset = create_test_dataset(4, 1, "value", true).await;
+        for _ in 0..2 {
+            dataset.delete("false").await.unwrap();
+        }
+        dataset.table_state.object_store.io_stats_incremental();
         let delta = dataset
             .delta()
             .with_begin_version(begin)
             .with_end_version(end)
             .build()
             .unwrap();
+        assert_eq!(
+            delta.list_transactions().await.unwrap().len() as u64,
+            end - begin
+        );
+        assert!(collect_deleted(&delta).await.is_empty());
         for stream in [
             delta.get_inserted_rows().await.unwrap(),
             delta.get_updated_rows().await.unwrap(),
@@ -1401,7 +1546,43 @@ mod tests {
                 assert!(batch.column_by_name(column).is_some());
             }
         }
-        assert_eq!(dataset.object_store.io_stats_incremental().read_iops, 0);
+        // Endpoint validation can read manifests, but pruning must avoid data files.
+        assert!(
+            dataset
+                .table_state
+                .object_store
+                .io_stats_incremental()
+                .requests
+                .iter()
+                .all(|request| !request
+                    .path
+                    .filename()
+                    .is_some_and(|filename| filename.ends_with(".lance")))
+        );
+    }
+
+    #[rstest]
+    #[case::inserted(RowChange::Inserted)]
+    #[case::updated(RowChange::Updated)]
+    #[case::upserted(RowChange::Upserted)]
+    #[tokio::test]
+    async fn test_delta_rows_missing_end_version(#[case] change: RowChange) {
+        let dataset = create_test_dataset(4, 1, "value", true).await;
+        let delta = dataset
+            .delta()
+            .with_begin_version(4)
+            .with_end_version(5)
+            .build()
+            .unwrap();
+        let error = match change {
+            RowChange::Inserted => delta.get_inserted_rows().await,
+            RowChange::Updated => delta.get_updated_rows().await,
+            RowChange::Upserted => delta.get_upserted_rows().await,
+        }
+        .err()
+        .unwrap();
+        assert!(matches!(error, lance_core::Error::DatasetNotFound { .. }));
+        assert!(error.to_string().contains("_versions/5.manifest"));
     }
 
     #[tokio::test]
@@ -1441,10 +1622,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_no_transaction() {
-        let ds = create_test_dataset(1_000, 10, "value", false).await;
+        let ds = create_test_dataset(2, 1, "value", false).await;
         let delta = ds.delta().compared_against_version(1).build().unwrap();
-        let result = delta.list_transactions().await;
-        assert_eq!(result.unwrap().len(), 0);
+        assert!(delta.list_transactions().await.unwrap().is_empty());
+
+        let delta = ds
+            .delta()
+            .with_begin_version(u64::MAX)
+            .with_end_version(u64::MAX)
+            .build()
+            .unwrap();
+        assert!(delta.list_transactions().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1516,7 +1704,7 @@ mod tests {
             Err(lance_core::Error::VersionNotFound { message }) => {
                 assert!(message.contains("Can not find version"));
             }
-            _ => panic!("Expected VersionNotFound error."),
+            other => panic!("Expected VersionNotFound error, got {other:?}"),
         }
     }
 
@@ -2176,6 +2364,77 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::inserted(RowChange::Inserted, vec![(4, "inserted", 2, 2, 4)])]
+    #[case::updated(RowChange::Updated, vec![(0, "updated", 1, 3, 0)])]
+    #[case::upserted(RowChange::Upserted, vec![(0, "updated", 1, 3, 0), (4, "inserted", 2, 2, 4)])]
+    #[tokio::test]
+    async fn test_delta_rows_at_end_version(
+        #[case] change: RowChange,
+        #[case] expected: Vec<(i32, &str, u64, u64, u64)>,
+        #[values(1, 3, 5)] handle_version: u64,
+    ) {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        MockClock::set_system_time(std::time::Duration::from_secs(10));
+        let dataset = write_dataset_temp(&dir, 0, 2, 2, "initial", true, false).await;
+        assert_eq!(dataset.version().version, 1);
+        MockClock::set_system_time(std::time::Duration::from_secs(20));
+        let dataset = write_dataset_temp(&dir, 4, 1, 1, "inserted", true, true).await;
+        assert_eq!(dataset.get_fragments().len(), 2);
+        MockClock::set_system_time(std::time::Duration::from_secs(30));
+        let dataset = update_where(dataset, "key = 0", "updated").await;
+        MockClock::set_system_time(std::time::Duration::from_secs(40));
+        let mut dataset = update_where(dataset, "key = 0", "later").await;
+        MockClock::set_system_time(std::time::Duration::from_secs(50));
+        dataset.delete("key = 4").await.unwrap();
+        assert_eq!(dataset.version().version, 5);
+        let dataset = dataset.checkout_version(handle_version).await.unwrap();
+
+        let mut builders = vec![
+            dataset.delta().with_begin_version(1).with_end_version(3),
+            dataset
+                .delta()
+                .with_begin_date(chrono::DateTime::from_timestamp(15, 0).unwrap())
+                .with_end_date(chrono::DateTime::from_timestamp(35, 0).unwrap()),
+        ];
+        if handle_version == 1 {
+            builders.push(dataset.delta().compared_against_version(3));
+        } else if handle_version == 3 {
+            builders.push(dataset.delta().compared_against_version(1));
+        }
+
+        for builder in builders {
+            let delta = builder.build().unwrap();
+            assert_eq!(delta.list_transactions().await.unwrap().len(), 2);
+            let stream = match change {
+                RowChange::Inserted => delta.get_inserted_rows().await,
+                RowChange::Updated => delta.get_updated_rows().await,
+                RowChange::Upserted => delta.get_upserted_rows().await,
+            }
+            .unwrap();
+            let batch = collect_stream(stream).await;
+            let keys = batch["key"].as_primitive::<Int32Type>();
+            let values = batch["value"].as_string::<i32>();
+            let created = batch[ROW_CREATED_AT_VERSION].as_primitive::<UInt64Type>();
+            let updated = batch[ROW_LAST_UPDATED_AT_VERSION].as_primitive::<UInt64Type>();
+            let ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+            let mut actual = (0..batch.num_rows())
+                .map(|i| {
+                    (
+                        keys.value(i),
+                        values.value(i),
+                        created.value(i),
+                        updated.value(i),
+                        ids.value(i),
+                    )
+                })
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{change:?} on version {handle_version}");
+        }
+        assert_eq!(dataset.version().version, handle_version);
+    }
+
     #[tokio::test]
     async fn test_get_inserted_rows() {
         // Create initial dataset (version 1)
@@ -2359,20 +2618,99 @@ mod tests {
         }
     }
 
-    /// A range spanning the stable-id migration has a bare begin endpoint
-    /// and is rejected, naming the offending version.
+    #[rstest]
     #[tokio::test]
-    async fn test_mixed_stable_id_endpoints_are_rejected() {
+    async fn test_row_changes_require_stable_row_ids(
+        #[values(RowChange::Inserted, RowChange::Updated, RowChange::Upserted)] change: RowChange,
+        #[values(0, 1, 2)] begin_version: u64,
+    ) {
         let dir = lance_core::utils::tempfile::TempStrDir::default();
-        let mut dataset = write_dataset_temp(&dir, 0, 10, 1, "v1", false, false).await;
-        dataset.migrate_to_stable_row_ids().await.unwrap();
+        write_dataset_temp(&dir, 0, 1, 1, "v1", false, false).await;
+        let dataset = write_dataset_temp(&dir, 1, 1, 1, "v2", false, true).await;
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let delta = dataset
+            .delta()
+            .with_begin_version(begin_version)
+            .with_end_version(2)
+            .build()
+            .unwrap();
 
-        let delta = dataset.delta().compared_against_version(1).build().unwrap();
-        let err = delta.get_deleted_row_ids().await.err().unwrap();
+        assert_eq!(
+            delta.list_transactions().await.unwrap().len() as u64,
+            2 - begin_version
+        );
+        let err = delta.scan_rows(change).await.err().unwrap();
+        assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+        let unsupported_version = if begin_version == 0 { 2 } else { begin_version };
         assert!(
-            err.to_string().contains("stable row ids") && err.to_string().contains("version 1"),
+            err.to_string().contains("require stable row ids")
+                && err
+                    .to_string()
+                    .contains(&format!("version {unsupported_version} does not use them")),
             "{err}"
         );
+    }
+
+    /// Both endpoint manifests must advertise stable row ids.
+    #[rstest]
+    #[case::begin(false)]
+    #[case::end(true)]
+    #[tokio::test]
+    async fn test_mixed_stable_id_endpoints_are_rejected(
+        #[case] has_unsupported_end: bool,
+        #[values(false, true)] has_historical_handle: bool,
+    ) {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = write_dataset_temp(&dir, 0, 2, 1, "v1", false, false).await;
+        dataset.migrate_to_stable_row_ids().await.unwrap();
+
+        let (begin_version, unsupported_version) = if has_unsupported_end {
+            let stable_version = dataset.manifest.version;
+            dataset.delete("false").await.unwrap();
+            // Current writers forbid disabling stable ids. Persist the test flag so
+            // endpoint checkouts also see it when the commit handler reloads the manifest.
+            let manifest = Arc::make_mut(&mut dataset.manifest);
+            manifest.reader_feature_flags &= !FLAG_STABLE_ROW_IDS;
+            write_manifest_file_to_path(
+                dataset.table_state.object_store.as_ref(),
+                manifest,
+                None,
+                &dataset.table_state.manifest_location.path,
+                None,
+            )
+            .await
+            .unwrap();
+            dataset = Dataset::open(&dir).await.unwrap();
+            (stable_version, dataset.manifest.version)
+        } else {
+            (1, 1)
+        };
+        let end_version = dataset.manifest.version;
+        if has_historical_handle {
+            dataset = dataset.checkout_version(1).await.unwrap();
+        }
+        let delta = dataset
+            .delta()
+            .with_begin_version(begin_version)
+            .with_end_version(end_version)
+            .build()
+            .unwrap();
+        for result in [
+            delta.get_deleted_row_ids().await,
+            delta.get_inserted_rows().await,
+            delta.get_updated_rows().await,
+            delta.get_upserted_rows().await,
+        ] {
+            let err = result.err().unwrap();
+            assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+            assert!(
+                err.to_string().contains("require stable row ids")
+                    && err
+                        .to_string()
+                        .contains(&format!("version {unsupported_version} does not use them")),
+                "{err}"
+            );
+        }
     }
 
     /// One deletion per fragment across many fragments.
@@ -2594,22 +2932,80 @@ mod tests {
         );
     }
 
-    /// A reversed range would report the rows the range added as deleted.
+    #[rstest]
+    #[case::versions(false, "begin version 2 is newer than end version 1")]
+    #[case::dates(
+        true,
+        "begin date 1970-01-01 00:00:15 UTC is newer than end date 1970-01-01 00:00:14 UTC"
+    )]
     #[tokio::test]
-    async fn test_deleted_row_ids_rejects_a_reversed_range() {
+    async fn test_delta_rejects_reversed_ranges(#[case] by_date: bool, #[case] message: &str) {
         let dir = lance_core::utils::tempfile::TempStrDir::default();
-        write_dataset_temp(&dir, 0, 10, 1, "v1", true, false).await;
-        let ds = write_dataset_temp(&dir, 10, 10, 1, "v2", true, true).await;
-        let delta = ds
+        MockClock::set_system_time(std::time::Duration::from_secs(10));
+        write_dataset_temp(&dir, 0, 2, 1, "v1", true, false).await;
+        MockClock::set_system_time(std::time::Duration::from_secs(20));
+        let ds = write_dataset_temp(&dir, 2, 2, 1, "v2", true, true).await;
+        let builder = if by_date {
+            // Both timestamps map to v1. The date order still matters.
+            ds.delta()
+                .with_begin_date(chrono::DateTime::from_timestamp(15, 0).unwrap())
+                .with_end_date(chrono::DateTime::from_timestamp(14, 0).unwrap())
+        } else {
+            ds.delta().with_begin_version(2).with_end_version(1)
+        };
+        let delta = builder.build().unwrap();
+        for result in [
+            delta.list_transactions().await.map(drop),
+            delta.get_inserted_rows().await.map(drop),
+            delta.get_updated_rows().await.map(drop),
+            delta.get_upserted_rows().await.map(drop),
+            delta.get_deleted_row_ids().await.map(drop),
+        ] {
+            let err = result.expect_err("a reversed range must be rejected");
+            assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    /// Equal Python dates expand to a one-nanosecond reversal. Chronology uses
+    /// the original pair, so the window is empty and `build` does not fail.
+    #[tokio::test]
+    async fn test_equal_caller_dates_are_empty_after_microsecond_expansion() {
+        let dataset = create_test_dataset(1, 1, "v1", true).await;
+        let caller = chrono::DateTime::<chrono::Utc>::from_timestamp(10, 0).unwrap();
+        let expanded_begin = super::exclusive_begin_for_microsecond(caller);
+        let expanded_end = super::inclusive_end_for_microsecond(caller);
+        assert!(expanded_begin > expanded_end);
+
+        let delta = dataset
             .delta()
-            .with_begin_version(2)
-            .with_end_version(1)
+            .with_caller_begin_date(caller)
+            .with_caller_end_date(caller)
+            .with_begin_date(expanded_begin)
+            .with_end_date(expanded_end)
             .build()
             .unwrap();
-        let Err(err) = delta.get_deleted_row_ids().await else {
-            panic!("a reversed range must be rejected")
-        };
-        assert!(err.to_string().contains("newer than end version"), "{err}");
+        assert!(delta.list_transactions().await.unwrap().is_empty());
+        let upserted = collect_stream(delta.get_upserted_rows().await.unwrap()).await;
+        assert_eq!(upserted.num_rows(), 0);
+        assert!(collect_deleted(&delta).await.is_empty());
+
+        let begin = caller + chrono::Duration::microseconds(1);
+        let reversed = dataset
+            .delta()
+            .with_caller_begin_date(begin)
+            .with_caller_end_date(caller)
+            .with_begin_date(super::exclusive_begin_for_microsecond(begin))
+            .with_end_date(expanded_end)
+            .build()
+            .unwrap();
+        let err = reversed.list_transactions().await.unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "begin date {begin} is newer than end date {caller}"
+            )),
+            "{err}"
+        );
     }
 
     /// A window opening before v1 resolves begin to the version-0 sentinel:
@@ -2634,6 +3030,165 @@ mod tests {
         );
     }
 
+    /// Full-precision bounds follow the manifest timestamp, nanoseconds
+    /// included. An exclusive begin at v2's own timestamp selects v1, and an
+    /// inclusive end at v3's own timestamp keeps the delete. Version 4 stays
+    /// past that end. 187ns and 297ns are remainders a floored comparison
+    /// would have discarded.
+    #[tokio::test]
+    async fn test_full_precision_timestamp_bounds_select_the_version_range() {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        MockClock::set_system_time(std::time::Duration::new(1_700_000_000, 187));
+        let data = lance_datagen::gen_batch()
+            .col("key", array::cycle::<Int32Type>(vec![1, 9]))
+            .col("value", array::fill_utf8("v1".to_string()))
+            .into_reader_rows(RowCount::from(2), BatchCount::from(1));
+        let ds = Dataset::write(
+            data,
+            &dir,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.version().version, 1);
+
+        MockClock::set_system_time(std::time::Duration::new(1_700_000_001, 297));
+        let mut ds = write_dataset_temp(&dir, 2, 1, 1, "v2", true, true).await;
+        assert_eq!(ds.version().version, 2);
+        let live = ds.scan().with_row_id().try_into_batch().await.unwrap();
+        let keys = live["key"].as_primitive::<Int32Type>().values();
+        let row_ids = live[ROW_ID].as_primitive::<UInt64Type>().values();
+        let row_of_9 = keys
+            .iter()
+            .zip(row_ids)
+            .find(|(key, _)| **key == 9)
+            .map(|(_, row_id)| *row_id);
+        // Rows are written as key 1 then key 9, so the deleted key is row id 1.
+        assert_eq!(row_of_9, Some(1));
+
+        MockClock::set_system_time(std::time::Duration::new(1_700_000_002, 50));
+        ds.delete("key = 9").await.unwrap();
+        assert_eq!(ds.version().version, 3);
+
+        // A commit after the inclusive end. Its key must not leak through.
+        MockClock::set_system_time(std::time::Duration::new(1_700_000_003, 10));
+        let ds = write_dataset_temp(&dir, 3, 1, 1, "v4", true, true).await;
+        assert_eq!(ds.version().version, 4);
+
+        let versions = ds.versions().await.unwrap();
+        assert_eq!(versions[0].timestamp.timestamp_subsec_nanos(), 187);
+        assert_eq!(versions[1].timestamp.timestamp_subsec_nanos(), 297);
+        assert_eq!(versions[2].timestamp.timestamp_subsec_nanos(), 50);
+        // v2's own timestamp is strictly after v1, so the exclusive start is v1.
+        let begin = versions[1].timestamp;
+        let end = versions[2].timestamp;
+
+        let delta = ds
+            .delta()
+            .with_begin_date(begin)
+            .with_end_date(end)
+            .build()
+            .unwrap();
+        assert_eq!(delta.list_transactions().await.unwrap().len(), 2);
+        let inserted = collect_stream(delta.get_inserted_rows().await.unwrap()).await;
+        assert_eq!(
+            inserted["key"].as_primitive::<Int32Type>().values(),
+            &[2],
+            "version 1 must not leak, and version 4 must stay past the end"
+        );
+        assert_eq!(
+            collect_deleted(&delta).await,
+            vec![1],
+            "version 1 is the exclusive start, so its deleted row is reported"
+        );
+    }
+
+    /// v1 at 10s+100ns and v2 at 10s+900ns share a microsecond. A full
+    /// `DateTime<Utc>` bound between them splits the commits. The microsecond
+    /// bucket Python passes still groups them.
+    #[tokio::test]
+    async fn test_submicrosecond_midpoint_splits_commits_python_groups() {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        MockClock::set_system_time(std::time::Duration::new(10, 100));
+        let _v1 = write_dataset_temp(&dir, 1, 1, 1, "v1", true, false).await;
+        MockClock::set_system_time(std::time::Duration::new(10, 900));
+        let _v2 = write_dataset_temp(&dir, 2, 1, 1, "v2", true, true).await;
+        MockClock::set_system_time(std::time::Duration::new(11, 0));
+        let ds = write_dataset_temp(&dir, 3, 1, 1, "v3", true, true).await;
+        assert_eq!(ds.version().version, 3);
+
+        let versions = ds.versions().await.unwrap();
+        assert_eq!(versions[0].timestamp.timestamp_subsec_nanos(), 100);
+        assert_eq!(versions[1].timestamp.timestamp_subsec_nanos(), 900);
+        assert_eq!(versions[2].timestamp.timestamp_subsec_nanos(), 0);
+
+        let keys_of = |delta: super::DatasetDelta| async move {
+            let batch = collect_stream(delta.get_inserted_rows().await.unwrap()).await;
+            let mut keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();
+            keys.sort_unstable();
+            keys
+        };
+
+        let before = chrono::DateTime::<chrono::Utc>::from_timestamp(9, 0).unwrap();
+        let midpoint = chrono::DateTime::<chrono::Utc>::from_timestamp(10, 500).unwrap();
+        let v2_at = versions[1].timestamp;
+
+        // Inclusive end at 10s+500ns is after v1 and before v2.
+        let ended = ds
+            .delta()
+            .with_begin_date(before)
+            .with_end_date(midpoint)
+            .build()
+            .unwrap();
+        assert_eq!(
+            keys_of(ended).await,
+            vec![1],
+            "inclusive end at 10s+500ns returns only v1"
+        );
+
+        // Exclusive start at 10s+500ns is after v1, so v2 stays in the window.
+        let started = ds
+            .delta()
+            .with_begin_date(midpoint)
+            .with_end_date(v2_at)
+            .build()
+            .unwrap();
+        assert_eq!(
+            keys_of(started).await,
+            vec![2],
+            "exclusive start at 10s+500ns includes v2"
+        );
+
+        // The datetime Python would pass for this shared microsecond.
+        let shared = chrono::DateTime::<chrono::Utc>::from_timestamp(10, 0).unwrap();
+        let after = chrono::DateTime::<chrono::Utc>::from_timestamp(11, 0).unwrap();
+        let skipped = ds
+            .delta()
+            .with_begin_date(super::exclusive_begin_for_microsecond(shared))
+            .with_end_date(super::inclusive_end_for_microsecond(after))
+            .build()
+            .unwrap();
+        assert_eq!(
+            keys_of(skipped).await,
+            vec![3],
+            "a microsecond begin skips both commits in that microsecond"
+        );
+        let kept = ds
+            .delta()
+            .with_begin_date(super::exclusive_begin_for_microsecond(before))
+            .with_end_date(super::inclusive_end_for_microsecond(shared))
+            .build()
+            .unwrap();
+        assert_eq!(
+            keys_of(kept).await,
+            vec![1, 2],
+            "a microsecond end keeps both commits in that microsecond"
+        );
+    }
+
     /// Unchanged shared fragments appear nowhere; changed ones on both
     /// sides; vanished as candidates; added as probed.
     #[test]
@@ -2646,6 +3201,8 @@ mod tests {
             file_type: DeletionFileType::Bitmap,
             num_deleted_rows: Some(1),
             base_id: None,
+            path: None,
+            inline: None,
         };
         let dv_version = |f: &Fragment| f.deletion_file.as_ref().unwrap().read_version;
         let unchanged = Fragment::new(1);
@@ -2830,10 +3387,8 @@ mod tests {
         let stream = delta.get_updated_rows().await.unwrap();
         let result = collect_stream(stream).await;
 
-        // Should have 20 rows (keys 0-9 and 20-29)
-        // Note: keys 10-19 were updated in v2 but then updated again in v4,
-        // so they have _row_last_updated_at_version = 4, not 2
-        assert_eq!(result.num_rows(), 20);
+        // All 30 rows are returned as of version 2, including those updated again in version 4.
+        assert_eq!(result.num_rows(), 30);
         assert!(result.column_by_name(ROW_ID).is_some());
         assert!(result.column_by_name(ROW_CREATED_AT_VERSION).is_some());
         assert!(result.column_by_name(ROW_LAST_UPDATED_AT_VERSION).is_some());
@@ -2849,9 +3404,7 @@ mod tests {
         for i in 0..result.num_rows() {
             assert_eq!(created_at[i], 1); // Created at version 1
             assert_eq!(updated_at[i], 2); // Updated at version 2
-            // Keys should be in range [0, 30) but excluding [10, 20)
             assert!(keys[i] < 30);
-            assert!(keys[i] < 10 || keys[i] >= 20);
         }
 
         // Test 2: Get updated rows between version 2 and 3
@@ -2955,7 +3508,7 @@ mod tests {
                 // Inserted rows from version 2
                 assert!((50..70).contains(&key));
                 assert_eq!(created_at[i], 2);
-                assert_eq!(updated_at[i], if key == 50 { 4 } else { 2 });
+                assert_eq!(updated_at[i], 2);
             }
         }
     }
@@ -3045,10 +3598,35 @@ mod tests {
 
         let begin_ts = chrono::DateTime::<chrono::Utc>::from_timestamp(15, 0).unwrap();
 
+        let ds = ds.checkout_version(1).await.unwrap();
         let delta = ds.delta().with_begin_date(begin_ts).build().unwrap();
 
         let txs = delta.list_transactions().await.unwrap();
         // Should include transactions at v2 and v3
         assert_eq!(txs.len(), 2);
+        let batch = collect_stream(delta.get_updated_rows().await.unwrap()).await;
+        let mut keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();
+        keys.sort_unstable();
+        assert_eq!(keys, (0..10).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn test_open_ended_date_delta_reads_other_writers_rows() {
+        MockClock::set_system_time(std::time::Duration::from_secs(10));
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let original = write_dataset_temp(&dir, 0, 1, 1, "v1", true, false).await;
+        assert_eq!(original.version().version, 1);
+
+        MockClock::set_system_time(std::time::Duration::from_secs(20));
+        let begin_ts = chrono::DateTime::<chrono::Utc>::from_timestamp(15, 0).unwrap();
+        let writer = write_dataset_temp(&dir, 100, 1, 1, "v2", true, true).await;
+        assert_eq!(writer.version().version, 2);
+        assert_eq!(original.version().version, 1);
+
+        let delta = original.delta().with_begin_date(begin_ts).build().unwrap();
+        assert_eq!(delta.list_transactions().await.unwrap().len(), 1);
+        let batch = collect_stream(delta.get_upserted_rows().await.unwrap()).await;
+        let keys = batch["key"].as_primitive::<Int32Type>().values().to_vec();
+        assert_eq!(keys, vec![100]);
     }
 }

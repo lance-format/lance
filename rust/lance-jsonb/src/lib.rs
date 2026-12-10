@@ -3,6 +3,8 @@
 // SPDX-FileCopyrightText: Copyright 2023 Datafuse Labs
 // Adapted from databendlabs/jsonb at commit fba895c5ebe77ce2539e187f9c652f51cbf195c3.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 //! JSONB encoding for Lance JSON columns.
 //!
 //! Lance stores `lance.json` columns as JSONB values in `LargeBinary` arrays.
@@ -73,7 +75,7 @@
 //! 0x76          string encoding value ("v")
 //! ```
 
-mod constants;
+pub mod constants;
 mod core;
 mod error;
 mod extension;
@@ -91,6 +93,7 @@ pub use extension::Date;
 pub use extension::Interval;
 pub use extension::Timestamp;
 pub use extension::TimestampTz;
+pub use functions::ArrayElementIterator;
 pub use number::Decimal64;
 pub use number::Decimal128;
 pub use number::Decimal256;

@@ -83,6 +83,7 @@ def test_duplicate_pairs_flat(tmp_path, metric, index_type):
         ("IVF_SQ", 8),
         ("IVF_HNSW_PQ", 4),
         ("IVF_HNSW_SQ", 8),
+        ("IVF_HNSW_RQ", 5),
         ("IVF_RQ", 1),
         ("IVF_RQ", 5),
         ("IVF_RQ", 9),
@@ -593,6 +594,22 @@ def test_ndarray():
     with pytest.raises(ValueError):
         _, vectors = _create_bad_dims()
         vec_to_table(np.array(vectors))
+
+
+def test_ndarray_explicit_width():
+    vectors = np.arange(12, dtype=np.float32).reshape(3, 4).T
+    table = vec_to_table(vectors, ndim=3)
+    assert table["vector"].to_pylist() == vectors.tolist()
+    with pytest.raises(ValueError, match="Expected 2 dimensions but got 3"):
+        vec_to_table(vectors, ndim=2)
+
+
+@pytest.mark.parametrize("check_ndim", [True, False])
+def test_empty_ndarray(check_ndim):
+    vectors = np.empty((0, 3), dtype=np.float32)
+    table = vec_to_table(vectors, check_ndim=check_ndim)
+    assert table.num_rows == 0
+    assert table.schema == pa.schema([("vector", pa.list_(pa.float32(), 3))])
 
 
 def assert_table(tbl, expected_arrays, names=None):

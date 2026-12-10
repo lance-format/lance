@@ -17,10 +17,13 @@ import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
+import org.lance.FragmentOperation;
 import org.lance.ReadOptions;
 import org.lance.Ref;
+import org.lance.Session;
 import org.lance.Transaction;
 import org.lance.WriteParams;
+import org.lance.expire.ExpireVersionsPolicy;
 import org.lance.namespace.errors.ErrorCode;
 import org.lance.namespace.errors.LanceNamespaceException;
 import org.lance.namespace.model.CountTableRowsRequest;
@@ -61,35 +64,47 @@ import org.lance.namespace.model.RegisterTableRequest;
 import org.lance.namespace.model.RegisterTableResponse;
 import org.lance.namespace.model.TableExistsRequest;
 import org.lance.operation.Append;
+import org.lance.schema.SqlExpressions;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowFileReader;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.ByteArrayReadableSeekableByteChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -138,7 +153,7 @@ public class DirectoryNamespaceTest {
     }
   }
 
-  private byte[] createTestTableData() throws Exception {
+  protected byte[] createTestTableData() throws Exception {
     Schema schema =
         new Schema(
             Arrays.asList(
@@ -216,6 +231,126 @@ public class DirectoryNamespaceTest {
     assertTrue(
         versionRejectingNamespace.getDescribeTableCallCount() > 0,
         "Expected describeTable to be called when opening through namespace");
+  }
+
+  @Test
+  void testReadsProceedWhileStorageOptionsRefreshIsInFlight() throws Exception {
+    // Vended storage options expire 1 ms after they are issued, so every
+    // getLatestStorageOptions() call refreshes them through describeTable.
+    DirectoryNamespace vendingNamespace = new DirectoryNamespace();
+    Map<String, String> config = new HashMap<>();
+    config.put("root", tempDir.resolve("vending").toString());
+    config.put("storage.refresh_offset_millis", "1000");
+    config.put("vend_input_storage_options", "true");
+    config.put("vend_input_storage_options_refresh_interval_millis", "1");
+    vendingNamespace.initialize(config, allocator);
+    BlockingDescribeNamespace blockingNamespace = new BlockingDescribeNamespace(vendingNamespace);
+    List<String> tableId = Arrays.asList("refresh_in_flight");
+    blockingNamespace.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    ExecutorService executor = Executors.newCachedThreadPool();
+    try (Dataset dataset =
+        Dataset.open()
+            .allocator(allocator)
+            .namespaceClient(blockingNamespace)
+            .tableId(tableId)
+            .build()) {
+      dataset.tags().create("v1", 1);
+      // Exercise representative reads affected by the clone-before-I/O change. Their
+      // progress while the refresh is parked shows that they do not wait for it; it does
+      // not prove that every read entry point releases the native field guard.
+      Map<String, Callable<Object>> reads = new LinkedHashMap<>();
+      reads.put("countRows", dataset::countRows);
+      reads.put("take", () -> countBatchRows(dataset.take(Arrays.asList(0L), Arrays.asList("id"))));
+      reads.put(
+          "takeRows",
+          () -> countBatchRows(dataset.takeRows(Arrays.asList(0L), Arrays.asList("id"))));
+      reads.put("sample", () -> countBatchRows(dataset.sample(1, Arrays.asList("id"))));
+      reads.put("getVersionCount", dataset::getVersionCount);
+      reads.put("latestVersion", dataset::latestVersion);
+      reads.put("listVersions", dataset::listVersions);
+      reads.put("calculateDataSize", dataset::calculateDataSize);
+      reads.put("listIndexes", dataset::listIndexes);
+      reads.put("getIndexes", dataset::getIndexes);
+      reads.put("describeIndices", dataset::describeIndices);
+      reads.put("getTableMetadata", dataset::getTableMetadata);
+      reads.put(
+          "explainExpireVersions",
+          () ->
+              dataset.explainExpireVersions(
+                  ExpireVersionsPolicy.builder().withBeforeVersion(1).build()));
+      reads.put("tags.list", () -> dataset.tags().list());
+      reads.put("tags.getVersion", () -> dataset.tags().getVersion("v1"));
+      reads.put("branches.list", () -> dataset.branches().list());
+      reads.put("Fragment.countRows", () -> dataset.getFragments().get(0).countRows());
+
+      blockingNamespace.blockNextDescribe();
+      Future<Map<String, String>> refresh = executor.submit(dataset::getLatestStorageOptions);
+      try {
+        assertTrue(
+            blockingNamespace.awaitBlocked(10, TimeUnit.SECONDS),
+            "Expected the storage options refresh to call describeTable");
+        // The refresh is parked inside native code. Reads on the same Dataset must not
+        // wait for it.
+        Map<String, Future<Object>> inFlight = new LinkedHashMap<>();
+        reads.forEach((name, read) -> inFlight.put(name, executor.submit(read)));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        List<String> waited = new ArrayList<>();
+        for (Map.Entry<String, Future<Object>> entry : inFlight.entrySet()) {
+          try {
+            entry.getValue().get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+          } catch (TimeoutException e) {
+            waited.add(entry.getKey());
+          }
+        }
+        assertEquals(
+            Collections.emptyList(), waited, "Reads waited for the in-flight refresh: " + waited);
+      } finally {
+        blockingNamespace.release();
+      }
+      refresh.get(10, TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  private static long countBatchRows(ArrowReader reader) throws IOException {
+    try (ArrowReader batches = reader) {
+      long rows = 0;
+      while (batches.loadNextBatch()) {
+        rows += batches.getVectorSchemaRoot().getRowCount();
+      }
+      return rows;
+    }
+  }
+
+  @Test
+  void testRepeatedOpensShareReadOptionsSession() throws Exception {
+    List<String> tableId = Arrays.asList("shared_session");
+    namespaceClient.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    try (Session session = Session.builder().build()) {
+      ReadOptions options = new ReadOptions.Builder().setSession(session).build();
+      long previousHits = 0;
+      for (int i = 0; i < 2; i++) {
+        try (Dataset dataset =
+            Dataset.open()
+                .allocator(allocator)
+                .namespaceClient(namespaceClient)
+                .tableId(tableId)
+                .readOptions(options)
+                .build()) {
+          assertTrue(dataset.session().isSameAs(session));
+          assertEquals(3, dataset.countRows());
+        }
+        assertFalse(session.isClosed());
+        long hits = session.metadataCacheStats().getHits();
+        if (i > 0) {
+          assertTrue(hits > previousHits, "Repeated opens should reuse the metadata cache");
+        }
+        previousHits = hits;
+      }
+    }
   }
 
   @Test
@@ -474,7 +609,7 @@ public class DirectoryNamespaceTest {
    * @param root The root path for the namespace
    * @return A DirectoryNamespace with table_version_tracking_enabled and ops_metrics_enabled
    */
-  private DirectoryNamespace createManagedVersioningNamespace(Path root) {
+  protected DirectoryNamespace createManagedVersioningNamespace(Path root) {
     Map<String, String> dirProps = new HashMap<>();
     dirProps.put("root", root.toString());
     dirProps.put("table_version_tracking_enabled", "true");
@@ -1280,6 +1415,104 @@ public class DirectoryNamespaceTest {
     assertTrue(resultBytes.length > 0);
   }
 
+  /**
+   * Arrow Java has no 32 or 64-bit decimal vector, so query results widen Decimal32 to Decimal128
+   * and Decimal32 IPC data from Java is rejected.
+   */
+  @Test
+  void testDecimal32CrossesTheNamespaceBoundaryAsDecimal128() throws Exception {
+    // Directory mode keeps a table at <root>/<name>.lance; write it as 2.3 there.
+    Schema idSchema =
+        new Schema(
+            Collections.singletonList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null)));
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(idSchema, allocator)) {
+      IntVector ids = (IntVector) root.getVector("id");
+      ids.allocateNew(3);
+      for (int i = 0; i < 3; i++) {
+        ids.set(i, i + 1);
+      }
+      ids.setValueCount(3);
+      root.setRowCount(3);
+      Dataset.create(
+              allocator,
+              tempDir.resolve("decimals.lance").toString(),
+              idSchema,
+              new WriteParams.Builder().withDataStorageVersion("next").build())
+          .close();
+      List<FragmentMetadata> fragments =
+          Fragment.create(
+              tempDir.resolve("decimals.lance").toString(),
+              allocator,
+              root,
+              new WriteParams.Builder()
+                  .withMode(WriteParams.WriteMode.APPEND)
+                  .withDataStorageVersion("next")
+                  .build());
+      Dataset.commit(
+              allocator,
+              tempDir.resolve("decimals.lance").toString(),
+              new FragmentOperation.Append(fragments),
+              Optional.of(1L))
+          .close();
+    }
+    try (Dataset dataset = Dataset.open(tempDir.resolve("decimals.lance").toString(), allocator)) {
+      dataset.addColumns(
+          new SqlExpressions.Builder()
+              .withExpression("d", "arrow_cast(id, 'Decimal32(9, 2)')")
+              .build(),
+          Optional.empty());
+    }
+
+    byte[] result =
+        namespaceClient
+            .queryTable(
+                new QueryTableRequest()
+                    .id(Arrays.asList("decimals"))
+                    .k(10)
+                    .vector(new QueryTableRequestVector()))
+            .getData();
+    List<BigDecimal> values = new ArrayList<>();
+    try (ArrowFileReader reader =
+        new ArrowFileReader(new ByteArrayReadableSeekableByteChannel(result), allocator)) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        assertEquals(new ArrowType.Decimal(9, 2, 128), root.getSchema().findField("d").getType());
+        DecimalVector d = (DecimalVector) root.getVector("d");
+        for (int i = 0; i < d.getValueCount(); i++) {
+          values.add(d.getObject(i));
+        }
+      }
+    }
+    values.sort(null);
+    assertEquals(
+        Arrays.asList(new BigDecimal("1.00"), new BigDecimal("2.00"), new BigDecimal("3.00")),
+        values);
+
+    Schema decimal32Schema =
+        new Schema(
+            Collections.singletonList(
+                new Field("d", FieldType.nullable(new ArrowType.Decimal(9, 2, 32)), null)));
+    byte[] decimal32Data;
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(decimal32Schema, allocator)) {
+      root.allocateNew();
+      root.setRowCount(0);
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        writer.writeBatch();
+      }
+      decimal32Data = out.toByteArray();
+    }
+    UnsupportedOperationException error =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                namespaceClient.insertIntoTable(
+                    new InsertIntoTableRequest().id(Arrays.asList("decimals")), decimal32Data));
+    assertTrue(error.getMessage().contains("Column 'd'"), error.getMessage());
+    assertTrue(error.getMessage().contains("Decimal128"), error.getMessage());
+  }
+
   @Test
   void testListTableVersions() throws Exception {
     // Create parent namespace
@@ -1506,6 +1739,43 @@ public class DirectoryNamespaceTest {
         writer.writeBatch();
       }
       return out.toByteArray();
+    }
+  }
+
+  /** Holds one describeTable call until released, keeping a storage options refresh in flight. */
+  private static class BlockingDescribeNamespace extends CustomNamespace {
+    private final AtomicBoolean blockNext = new AtomicBoolean();
+    private final CountDownLatch blocked = new CountDownLatch(1);
+    private final CountDownLatch released = new CountDownLatch(1);
+
+    BlockingDescribeNamespace(DirectoryNamespace inner) {
+      super(inner);
+    }
+
+    void blockNextDescribe() {
+      blockNext.set(true);
+    }
+
+    boolean awaitBlocked(long timeout, TimeUnit unit) throws InterruptedException {
+      return blocked.await(timeout, unit);
+    }
+
+    void release() {
+      released.countDown();
+    }
+
+    @Override
+    public DescribeTableResponse describeTable(DescribeTableRequest request) {
+      if (blockNext.compareAndSet(true, false)) {
+        blocked.countDown();
+        try {
+          released.await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException("Interrupted while blocking describeTable", e);
+        }
+      }
+      return super.describeTable(request);
     }
   }
 

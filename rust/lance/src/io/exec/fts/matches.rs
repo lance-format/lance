@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Shared match preparation and scored-document batch representations.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use arrow::array::{AsArray, ListBuilder, UInt32Builder};
+use arrow::datatypes::{Float32Type, UInt32Type, UInt64Type};
+use arrow_array::{Array, Float32Array, ListArray, PrimitiveArray, RecordBatch, UInt64Array};
+use arrow_buffer::{ArrowNativeType, Buffer, OffsetBuffer, ScalarBuffer};
+use arrow_schema::{DataType, Field, SchemaRef};
+use datafusion::error::DataFusionError;
+use lance_core::{Error, ROW_ADDR, Result};
+use lance_index::scalar::inverted::builder::ScoredDoc;
+use lance_index::scalar::inverted::query::{
+    FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
+};
+use lance_index::scalar::inverted::{
+    DOC_INDEX_COL, FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, InvertedIndex,
+    MemBM25Scorer, PreparedBm25Query, SCORE_COL, prepare_bm25_query_with_operator,
+};
+
+use super::selection::FtsIndexMetrics;
+
+#[derive(Clone)]
+pub struct PreparedMatch {
+    pub query: Arc<PreparedBm25Query>,
+    pub params: Arc<FtsSearchParams>,
+    pub operator: Operator,
+}
+
+impl PreparedMatch {
+    pub(super) async fn new(
+        indices: &[Arc<InvertedIndex>],
+        tokens: Tokens,
+        params: FtsSearchParams,
+        operator: Operator,
+        metrics: &FtsIndexMetrics,
+        base_scorer: Option<Arc<MemBM25Scorer>>,
+    ) -> Result<Self> {
+        let query = Arc::new(
+            prepare_bm25_query_with_operator(
+                indices,
+                tokens,
+                &params,
+                operator,
+                Some(metrics),
+                base_scorer,
+            )
+            .await?,
+        );
+        Ok(Self {
+            query,
+            params: Arc::new(params),
+            operator,
+        })
+    }
+}
+
+/// Complete cutoff ties in `(score DESC, _rowaddr ASC)` order before applying
+/// the requested limit. Equal hits within one row keep their input order,
+/// including distinct `ListElement` hits.
+pub fn rerank_scored_documents(documents: &mut Vec<ScoredDoc>, rerank: bool, limit: Option<usize>) {
+    if rerank {
+        documents.sort_by(compare_ranked_documents);
+        if let Some(limit) = limit {
+            documents.truncate(limit);
+        }
+    }
+}
+
+/// The `(identity, score)` batch an FTS node emits, in
+/// [`FTS_SCHEMA`](lance_index::scalar::inverted::FTS_SCHEMA)'s `_rowaddr`
+/// domain.
+///
+/// `rerank` is [`fts_completes_cutoff_ties`](super::segments::fts_completes_cutoff_ties)'
+/// answer for the query: when it is set the search ran wide enough to hold a
+/// tie group at the cutoff whole, and the survivors are put into the plan's own
+/// `(score DESC, _rowaddr ASC)` order before `limit` is applied. Otherwise the
+/// documents are emitted in the order selection ranked them.
+pub(super) fn scored_documents_batch(
+    schema: SchemaRef,
+    mut documents: Vec<ScoredDoc>,
+    rerank: bool,
+    limit: Option<usize>,
+) -> Result<RecordBatch> {
+    rerank_scored_documents(&mut documents, rerank, limit);
+    build_scored_documents_batch(schema, documents.iter())
+}
+
+fn compare_ranked_documents(left: &ScoredDoc, right: &ScoredDoc) -> Ordering {
+    right
+        .score
+        .0
+        .partial_cmp(&left.score.0)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| left.row_id.cmp(&right.row_id))
+}
+
+fn build_scored_documents_batch<'a>(
+    schema: SchemaRef,
+    documents: impl Iterator<Item = &'a ScoredDoc> + Clone,
+) -> Result<RecordBatch> {
+    let row_ids = UInt64Array::from_iter_values(documents.clone().map(|document| document.row_id));
+    let scores = Float32Array::from_iter_values(documents.clone().map(|document| document.score.0));
+    let mut columns = vec![Arc::new(row_ids) as Arc<dyn Array>];
+    if schema.field_with_name(DOC_INDEX_COL).is_ok() {
+        let mut builder = ListBuilder::new(UInt32Builder::new()).with_field(Field::new(
+            "item",
+            DataType::UInt32,
+            false,
+        ));
+        for document in documents {
+            builder.values().append_slice(&document.doc_index);
+            builder.append(true);
+        }
+        columns.push(Arc::new(builder.finish()));
+    }
+    columns.push(Arc::new(scores));
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+pub(super) fn native_scored_documents_batch(
+    schema: SchemaRef,
+    documents: FtsSearchResults<ScoredDoc>,
+    rerank: bool,
+    limit: Option<usize>,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<RecordBatch> {
+    let Some(memory) = memory else {
+        return scored_documents_batch(schema, documents.rows, rerank, limit);
+    };
+    let documents = &documents.rows;
+    if rerank {
+        // Sort indices with the input ordinal as the final key to preserve
+        // stable output order and let the task pool account for sort scratch.
+        let mut order = FtsSearchResults::collect(0..documents.len(), Some(memory))?;
+        order.rows.sort_unstable_by(|&left, &right| {
+            compare_ranked_documents(&documents[left], &documents[right]).then(left.cmp(&right))
+        });
+        if let Some(limit) = limit {
+            order.rows.truncate(limit);
+        }
+        build_reserved_documents_batch(schema, order.iter().map(|&index| &documents[index]), memory)
+    } else {
+        build_reserved_documents_batch(schema, documents.iter(), memory)
+    }
+}
+
+fn build_reserved_documents_batch<'a>(
+    schema: SchemaRef,
+    documents: impl ExactSizeIterator<Item = &'a ScoredDoc> + Clone,
+    memory: &FtsSearchMemory,
+) -> Result<RecordBatch> {
+    let addresses =
+        FtsSearchResults::collect(documents.clone().map(|doc| doc.row_id), Some(memory))?;
+    let scores = FtsSearchResults::collect(documents.clone().map(|doc| doc.score.0), Some(memory))?;
+    let mut columns =
+        vec![Arc::new(UInt64Array::new(reserved_scalar_buffer(addresses), None)) as Arc<dyn Array>];
+    if let Ok(field) = schema.field_with_name(DOC_INDEX_COL) {
+        let DataType::List(item) = field.data_type() else {
+            return Err(Error::internal(format!(
+                "FTS {DOC_INDEX_COL} field must contain a List of UInt32 coordinates"
+            )));
+        };
+        let mut offsets = FtsSearchResults::with_capacity(documents.len() + 1, Some(memory))?;
+        offsets.rows.push(0_i32);
+        let mut offset = 0_i32;
+        for doc in documents.clone() {
+            offset = i32::try_from(doc.doc_index.len())
+                .ok()
+                .and_then(|len| offset.checked_add(len))
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "FTS {DOC_INDEX_COL} coordinate count exceeds the Arrow List offset range"
+                    ))
+                })?;
+            offsets.rows.push(offset);
+        }
+        let mut coordinates = FtsSearchResults::with_capacity(offset as usize, Some(memory))?;
+        for doc in documents {
+            coordinates.rows.extend_from_slice(&doc.doc_index);
+        }
+        let values = Arc::new(PrimitiveArray::<UInt32Type>::new(
+            reserved_scalar_buffer(coordinates),
+            None,
+        ));
+        columns.push(Arc::new(ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::new(reserved_scalar_buffer(offsets)),
+            values,
+            None,
+        )?));
+    }
+    columns.push(Arc::new(Float32Array::new(
+        reserved_scalar_buffer(scores),
+        None,
+    )));
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+struct ReservedOutputBuffer {
+    buffer: Buffer,
+    _memory: FtsSearchResultMemory,
+}
+
+impl AsRef<[u8]> for ReservedOutputBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.buffer.as_slice()
+    }
+}
+
+// Each output allocation was reserved before materializing the values. Arrow
+// slices and clones keep that individual reservation with the same backing.
+fn reserved_scalar_buffer<T: ArrowNativeType>(values: FtsSearchResults<T>) -> ScalarBuffer<T> {
+    let (values, memory) = values.into_parts();
+    if values.capacity() == 0 {
+        return ScalarBuffer::from(values);
+    }
+    let len = values.len();
+    let buffer = Buffer::from_vec(values);
+    let buffer = Buffer::from(bytes::Bytes::from_owner(ReservedOutputBuffer {
+        buffer,
+        _memory: memory,
+    }));
+    ScalarBuffer::new(buffer, 0, len)
+}
+
+pub(super) fn native_search_error(error: Error) -> DataFusionError {
+    match error {
+        Error::External { source } => match source.downcast::<DataFusionError>() {
+            Ok(error) if matches!(*error, DataFusionError::ResourcesExhausted(_)) => *error,
+            Ok(error) => Error::External { source: error }.into(),
+            Err(source) => Error::External { source }.into(),
+        },
+        other => other.into(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct DocumentKey {
+    row_id: u64,
+    doc_index: Vec<u32>,
+}
+
+pub(super) fn batch_document_keys(batch: &RecordBatch) -> Result<Vec<DocumentKey>> {
+    let row_ids = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+    let doc_indices = batch
+        .column_by_name(DOC_INDEX_COL)
+        .map(|column| column.as_list::<i32>());
+    (0..batch.num_rows())
+        .map(|row| {
+            let doc_index = if let Some(doc_indices) = doc_indices {
+                if doc_indices.is_null(row) {
+                    return Err(Error::internal(
+                        "element-document FTS produced a null document coordinate".to_string(),
+                    ));
+                }
+                doc_indices
+                    .value(row)
+                    .as_primitive::<arrow::datatypes::UInt32Type>()
+                    .values()
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(DocumentKey {
+                row_id: row_ids.value(row),
+                doc_index,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn batch_scored_document_keys(batch: &RecordBatch) -> Result<Vec<(DocumentKey, f32)>> {
+    let keys = batch_document_keys(batch)?;
+    let scores = batch[SCORE_COL].as_primitive::<Float32Type>();
+    Ok(keys
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| (key, scores.value(index)))
+        .collect())
+}
+
+pub(super) fn batch_scored_document_keys_sum_scores(
+    batch: &RecordBatch,
+) -> Result<Vec<(DocumentKey, f32)>> {
+    let keys = batch_document_keys(batch)?;
+    let schema = batch.schema();
+    let score_columns = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.name() == SCORE_COL)
+        .map(|(index, _)| batch.column(index).as_primitive::<Float32Type>())
+        .collect::<Vec<_>>();
+    if score_columns.is_empty() {
+        return Err(Error::internal(format!(
+            "Boolean MUST result is missing required {SCORE_COL} columns"
+        )));
+    }
+    keys.into_iter()
+        .enumerate()
+        .map(|(row, key)| {
+            let score: f32 = score_columns.iter().map(|scores| scores.value(row)).sum();
+            if !score.is_finite() {
+                return Err(Error::internal(format!(
+                    "Boolean MUST score sum must be finite, got {score} for row_id={}",
+                    key.row_id
+                )));
+            }
+            Ok((key, score))
+        })
+        .collect()
+}
+
+/// `values` are already in the caller's chosen order and already cut to its
+/// limit (the boolean and multi-match fusers sort and truncate themselves), so
+/// this neither re-ranks nor truncates.
+pub(super) fn document_key_scores_batch(
+    schema: SchemaRef,
+    values: impl IntoIterator<Item = (DocumentKey, f32)>,
+) -> Result<RecordBatch> {
+    scored_documents_batch(
+        schema,
+        values
+            .into_iter()
+            .map(|(key, score)| ScoredDoc::with_doc_index(key.row_id, key.doc_index, score))
+            .collect(),
+        /*rerank=*/ false,
+        /*limit=*/ None,
+    )
+}
+
+pub(super) fn compare_scored_documents(
+    (left_key, left_score): &(DocumentKey, f32),
+    (right_key, right_score): &(DocumentKey, f32),
+) -> Ordering {
+    right_score
+        .total_cmp(left_score)
+        .then_with(|| left_key.cmp(right_key))
+}
+
+pub(super) fn count_fts_leaves(query: &FtsQuery) -> usize {
+    match query {
+        FtsQuery::Match(_) | FtsQuery::Phrase(_) => 1,
+        FtsQuery::Boost(query) => {
+            count_fts_leaves(&query.positive) + count_fts_leaves(&query.negative)
+        }
+        FtsQuery::MultiMatch(query) => query.match_queries.len(),
+        // Unreachable while `supports_compound_scorer` rejects BM25F. Counted as
+        // the per-column posting scans anyway, so the arm stays honest if that
+        // changes.
+        FtsQuery::CombinedFields(query) => query.column_names().count(),
+        FtsQuery::Boolean(query) => query
+            .should
+            .iter()
+            .chain(&query.must)
+            .chain(&query.must_not)
+            .map(count_fts_leaves)
+            .sum(),
+    }
+}
+
+/// Return every leaf column, including prohibited Boolean leaves.
+///
+/// The repeated, ordered list is useful beyond the distinct set returned by
+/// `FtsQueryNode::columns`: each leaf contributes its own posting-partition
+/// work and must use the tokenizer and statistics of its field.
+pub(super) fn compound_leaf_columns(query: &FtsQuery) -> Result<Vec<&str>> {
+    fn visit<'a>(query: &'a FtsQuery, columns: &mut Vec<&'a str>) -> Result<()> {
+        let required_column = |column: &'a Option<String>, kind: &str| {
+            column.as_deref().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "cross-column compound FTS {kind} leaf is missing its resolved column"
+                ))
+            })
+        };
+
+        match query {
+            FtsQuery::Match(query) => columns.push(required_column(&query.column, "Match")?),
+            FtsQuery::Phrase(query) => columns.push(required_column(&query.column, "Phrase")?),
+            FtsQuery::Boost(query) => {
+                visit(&query.positive, columns)?;
+                visit(&query.negative, columns)?;
+            }
+            FtsQuery::MultiMatch(query) => {
+                for query in &query.match_queries {
+                    columns.push(required_column(&query.column, "MultiMatch")?);
+                }
+            }
+            FtsQuery::Boolean(query) => {
+                for query in query
+                    .should
+                    .iter()
+                    .chain(&query.must)
+                    .chain(&query.must_not)
+                {
+                    visit(query, columns)?;
+                }
+            }
+            // Unreachable while `supports_compound_scorer` rejects BM25F: a
+            // combined_fields leaf blends statistics across its columns, so it
+            // cannot name one column per leaf the way this list requires.
+            FtsQuery::CombinedFields(_) => {
+                return Err(Error::invalid_input(
+                    "cross-column compound FTS cannot take a combined_fields leaf".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    let mut columns = Vec::with_capacity(count_fts_leaves(query));
+    visit(query, &mut columns)?;
+    Ok(columns)
+}
+
+pub(super) fn compound_query_uses_fuzzy_expansion(query: &FtsQuery) -> bool {
+    match query {
+        FtsQuery::Match(query) => uses_fuzzy_expansion(query.fuzziness),
+        // combined_fields matches terms exactly; it has no fuzziness setting.
+        FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => false,
+        FtsQuery::Boost(query) => {
+            compound_query_uses_fuzzy_expansion(&query.positive)
+                || compound_query_uses_fuzzy_expansion(&query.negative)
+        }
+        FtsQuery::MultiMatch(query) => query
+            .match_queries
+            .iter()
+            .any(|query| uses_fuzzy_expansion(query.fuzziness)),
+        FtsQuery::Boolean(query) => query
+            .should
+            .iter()
+            .chain(&query.must)
+            .chain(&query.must_not)
+            .any(compound_query_uses_fuzzy_expansion),
+    }
+}
+
+#[cfg(test)]
+mod memory_tests;

@@ -25,6 +25,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          # full history (without file contents) for the contributor cards
+          fetch-depth: 0
+          filter: blob:none
       - name: Checkout lance-spark
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -67,6 +71,11 @@ jobs:
         with:
           repository: lance-format/lance-context
           path: lance-context
+      - name: Checkout lance-flink
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: lance-format/lance-flink
+          path: lance-flink
       - name: Configure Git Credentials
         run: |
           git config user.name github-actions[bot]
@@ -89,8 +98,27 @@ jobs:
           LANCE_DUCKDB_REPO: ${{ github.workspace }}/lance-duckdb
           LANCE_HUGGINGFACE_REPO: ${{ github.workspace }}/lance-huggingface
           LANCE_CONTEXT_REPO: ${{ github.workspace }}/lance-context
+          LANCE_FLINK_REPO: ${{ github.workspace }}/lance-flink
         run: |
           docs/make-full-website.sh
+      # GitHub logins and the drawn card link previews (docs/.cache/contributor-og)
+      - name: Cache contributor data
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: docs/.cache
+          key: contributor-logins-${{ github.run_id }}
+          restore-keys: contributor-logins-
+      - name: Build contributor cards
+        working-directory: docs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: uv run python scripts/contributor_cards.py
+      - name: Install Chromium for the contributor card previews
+        working-directory: docs
+        run: uv run playwright install --with-deps chromium
       - name: Deploy
         working-directory: docs
+        env:
+          # draw the card link previews (docs/hooks/contributor_pages.py); fail if they can't be
+          LANCE_DOCS_CARD_PREVIEWS: "1"
         run: uv run mkdocs gh-deploy --force

@@ -23,13 +23,27 @@ fn required<'a, T>(value: Option<&'a T>, label: &str) -> Result<&'a T> {
     })
 }
 
+/// The shared decoders read 128-bit bitpacking, but only Lance v2.3 writes it.
+fn reject_wide_bitpacking(uncompressed_bits_per_value: u64) -> Result<()> {
+    if uncompressed_bits_per_value > 64 {
+        return Err(Error::invalid_input_source(
+            format!(
+                "Lance v2.2 bitpacks at most 64-bit values, got {uncompressed_bits_per_value}-bit bitpacking"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_compressive_encoding(encoding: &pb21::CompressiveEncoding) -> Result<()> {
     use pb21::compressive_encoding::Compression;
 
     match encoding.compression.as_ref() {
-        Some(Compression::Flat(_))
-        | Some(Compression::InlineBitpacking(_))
-        | Some(Compression::Constant(_)) => Ok(()),
+        Some(Compression::Flat(_)) | Some(Compression::Constant(_)) => Ok(()),
+        Some(Compression::InlineBitpacking(bitpacking)) => {
+            reject_wide_bitpacking(bitpacking.uncompressed_bits_per_value)
+        }
         Some(Compression::Variable(variable)) => {
             let offsets = required(variable.offsets.as_deref(), "variable offsets")?;
             validate_compressive_encoding(offsets)?;
@@ -41,6 +55,7 @@ fn validate_compressive_encoding(encoding: &pb21::CompressiveEncoding) -> Result
             Ok(())
         }
         Some(Compression::OutOfLineBitpacking(bitpacking)) => {
+            reject_wide_bitpacking(bitpacking.uncompressed_bits_per_value)?;
             validate_compressive_encoding(required(
                 bitpacking.values.as_deref(),
                 "out-of-line bitpacking values",
@@ -88,10 +103,7 @@ fn validate_compressive_encoding(encoding: &pb21::CompressiveEncoding) -> Result
             general.values.as_deref(),
             "general-compression values",
         )?),
-        Some(Compression::FixedSizeList(list)) => validate_compressive_encoding(required(
-            list.values.as_deref(),
-            "fixed-size-list values",
-        )?),
+        Some(Compression::FixedSizeList(list)) => structural::validate_stable_fsl(list),
         Some(Compression::PackedStruct(packed)) => validate_compressive_encoding(required(
             packed.values.as_deref(),
             "packed-struct values",
@@ -105,9 +117,6 @@ fn validate_compressive_encoding(encoding: &pb21::CompressiveEncoding) -> Result
             }
             Ok(())
         }
-        Some(Compression::Range(_) | Compression::Delta(_)) => Err(Error::invalid_input_source(
-            "Range and delta compression are not part of the Lance v2.2 grammar".into(),
-        )),
         None => Err(Error::invalid_input_source(
             "Lance v2.2 compressive encoding is missing its compression variant".into(),
         )),
@@ -160,9 +169,6 @@ fn validate_page_layout(layout: &pb21::PageLayout) -> Result<()> {
             })?;
             validate_page_layout(inner)
         }
-        Some(Layout::SparseLayout(_)) => Err(Error::invalid_input_source(
-            "Sparse page layout is not part of the Lance v2.2 grammar".into(),
-        )),
         None => Err(Error::invalid_input_source(
             "Lance v2.2 page is missing its page layout".into(),
         )),
@@ -315,31 +321,57 @@ mod grammar_tests {
         );
     }
 
-    #[test]
-    fn rejects_range_and_delta() {
-        let range = CompressiveEncoding {
-            compression: Some(Compression::Range(pb21::Range {
-                uncompressed_bits_per_value: 64,
-                start: 0,
-                step: 1,
-            })),
+    #[rstest::rstest]
+    #[case::inline(Compression::InlineBitpacking(pb21::InlineBitpacking {
+        uncompressed_bits_per_value: 128,
+        values: None,
+    }))]
+    #[case::out_of_line(Compression::OutOfLineBitpacking(Box::new(pb21::OutOfLineBitpacking {
+        uncompressed_bits_per_value: 128,
+        values: Some(Box::new(flat(24))),
+    })))]
+    fn rejects_128_bit_bitpacking(#[case] compression: Compression) {
+        let encoding = CompressiveEncoding {
+            compression: Some(compression),
         };
-        let delta = CompressiveEncoding {
-            compression: Some(Compression::Delta(Box::new(pb21::Delta {
-                uncompressed_bits_per_value: 64,
-                base: 0,
-                deltas: Some(Box::new(range.clone())),
-            }))),
-        };
+        let error = validate_compressive_encoding(&encoding).unwrap_err();
+        assert!(matches!(&error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Lance v2.2 bitpacks at most 64-bit values, got 128-bit"),
+            "{error}"
+        );
+    }
 
-        for encoding in [&range, &delta] {
-            let error = validate_compressive_encoding(encoding).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("not part of the Lance v2.2 grammar")
-            );
-        }
+    #[rstest::rstest]
+    #[case::inline(Compression::InlineBitpacking(pb21::InlineBitpacking {
+        uncompressed_bits_per_value: 64,
+        values: None,
+    }))]
+    #[case::out_of_line(Compression::OutOfLineBitpacking(Box::new(pb21::OutOfLineBitpacking {
+        uncompressed_bits_per_value: 64,
+        values: Some(Box::new(flat(24))),
+    })))]
+    fn accepts_64_bit_bitpacking(#[case] compression: Compression) {
+        let encoding = CompressiveEncoding {
+            compression: Some(compression),
+        };
+        validate_compressive_encoding(&encoding).unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::unknown_14(&[0x72, 0x00])]
+    #[case::unknown_15(&[0x7a, 0x00])]
+    fn rejects_unknown_compression(#[case] bytes: &[u8]) {
+        use prost::Message;
+        let encoding = CompressiveEncoding::decode(bytes).unwrap();
+        let error = validate_compressive_encoding(&encoding).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing its compression variant")
+        );
     }
     #[rstest::rstest]
     #[case::constant(Compression::Constant(pb21::Constant {

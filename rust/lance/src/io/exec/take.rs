@@ -7,13 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use arrow::array::AsArray;
-use arrow::compute::{TakeOptions, concat_batches};
+use arrow::compute::TakeOptions;
 use arrow::datatypes::UInt64Type;
 use arrow_array::{Array, BooleanArray, UInt32Array};
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{Schema as ArrowSchema, SchemaRef};
 use datafusion::common::Statistics;
+use datafusion::common::runtime::SpawnedTask;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::ChildStats;
+use datafusion::physical_plan::StatisticsArgs;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricValue, MetricsSet,
 };
@@ -30,18 +35,31 @@ use lance_core::datatypes::{Field, OnMissing, Projection};
 use lance_core::error::{DataFusionResult, LanceOptionExt};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::futures::FinallyStreamExt;
-use lance_core::utils::tokio::get_num_compute_intensive_cpus;
+use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{ROW_ADDR, ROW_ID};
+use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, READ_BUDGET_WAIT_TIME_METRIC};
+use lance_file::reader::ReadEstimates;
+use lance_io::read_budget::QueryId;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_select::bitmap_to_ranges;
+use roaring::RoaringBitmap;
 use tracing::error;
 
 use crate::dataset::Dataset;
+use crate::dataset::blob::{
+    BlobMaterializationContext, MaterializedBlobBatch,
+    materialize_blob_v2_binary_batch_with_admission,
+};
 use crate::dataset::fragment::{FragReadConfig, FragmentReader};
 use crate::dataset::rowids::get_row_id_index;
 use crate::datatypes::Schema;
 use crate::index::prefilter::DatasetPreFilter;
 
+use super::column_width::MeasuredWidths;
+use super::read_budget::{ScanBudget, UnitAdmission};
 use super::utils::{IoMetrics, estimated_bytes_per_row, estimated_total_byte_size};
+
+pub mod batch;
 
 #[derive(Debug, Clone)]
 struct TakeStreamMetrics {
@@ -79,6 +97,9 @@ struct TakeStream {
     /// Scanner-level byte budget for output batches. Applied after blob v2
     /// payloads are materialized so that the final batch size is capped.
     batch_size_bytes: Option<u64>,
+    /// Safety limit applied before concatenation and duplicate expansion. Kept
+    /// separate from the scanner's output budget so tests can lower it.
+    max_batch_bytes: usize,
     /// The output schema, needed for us to merge the new columns
     /// into the input data in the correct order
     output_schema: SchemaRef,
@@ -88,11 +109,14 @@ struct TakeStream {
     readers_cache: Arc<Mutex<HashMap<u32, Arc<FragmentReader>>>>,
     /// The scan scheduler to use for reading fragments
     scan_scheduler: Arc<ScanScheduler>,
+    /// Bounds the memory of batches being taken, if the session has a budget.
+    scan_budget: Option<ScanBudget>,
     /// The metrics for the stream
     metrics: TakeStreamMetrics,
 }
 
 impl TakeStream {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         dataset: Arc<Dataset>,
         fields_to_take: Arc<Schema>,
@@ -101,6 +125,7 @@ impl TakeStream {
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
         batch_size_bytes: Option<u64>,
+        scan_budget: Option<ScanBudget>,
     ) -> Self {
         let materialize_blob_v2_binary =
             crate::dataset::blob::schema_has_blob_v2_binary_view(fields_to_take.as_ref());
@@ -117,9 +142,11 @@ impl TakeStream {
             read_fields,
             materialize_blob_v2_binary,
             batch_size_bytes,
+            max_batch_bytes: i32::MAX as usize,
             output_schema,
             readers_cache: Arc::new(Mutex::new(HashMap::new())),
             scan_scheduler,
+            scan_budget,
             metrics: TakeStreamMetrics::new(metrics, partition),
         }
     }
@@ -245,7 +272,8 @@ impl TakeStream {
         self: Arc<Self>,
         batch: RecordBatch,
         batch_number: u32,
-    ) -> DataFusionResult<Vec<RecordBatch>> {
+        admission: Option<UnitAdmission>,
+    ) -> DataFusionResult<Vec<MaterializedBlobBatch>> {
         let compute_timer = self.metrics.baseline_metrics.elapsed_compute().timer();
         let (row_addrs_arr, validity_mask) = self.get_row_addrs(&batch).await?;
 
@@ -318,36 +346,71 @@ impl TakeStream {
             }
         };
 
-        let mut futures = FuturesOrdered::new();
-        let mut current_offsets = Vec::new();
-        let mut current_fragment_id = None;
-
+        // Group the addresses by fragment, keeping their (sorted) order.
+        let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
         for row_addr in unique_addrs.iter() {
             let addr = RowAddress::new_from_u64(*row_addr);
-
-            if Some(addr.fragment_id()) != current_fragment_id {
-                // Start a new group
-                if let Some(fragment_id) = current_fragment_id {
-                    let reader = self.open_reader(fragment_id).await?;
-                    let offsets = std::mem::take(&mut current_offsets);
-                    futures.push_back(
-                        async move { reader.take_as_batch(&offsets, Some(batch_number)).await }
-                            .boxed(),
-                    );
+            match groups.last_mut() {
+                Some((fragment_id, offsets)) if *fragment_id == addr.fragment_id() => {
+                    offsets.push(addr.row_offset())
                 }
-                current_fragment_id = Some(addr.fragment_id());
+                _ => groups.push((addr.fragment_id(), vec![addr.row_offset()])),
             }
-
-            current_offsets.push(addr.row_offset());
         }
+        let io_parallelism = self
+            .dataset
+            .object_store(None)
+            .await?
+            .io_parallelism()
+            .clamp(1, 16);
+        let fragment_ids: Vec<u32> = groups.iter().map(|(fid, _)| *fid).collect();
+        let readers: Vec<_> = futures::stream::iter(fragment_ids)
+            .map(|fragment_id| self.open_reader(fragment_id))
+            .buffered(io_parallelism)
+            .try_collect()
+            .await?;
 
-        // Handle the last group
-        if let Some(fragment_id) = current_fragment_id {
-            let reader = self.open_reader(fragment_id).await?;
+        // The whole batch is taken and collected at once, so it is one unit of
+        // the read budget.
+        let unit_reservation = match admission {
+            Some(admission) => {
+                let mut estimate = ReadEstimates::default();
+                for ((_, offsets), reader) in groups.iter().zip(&readers) {
+                    let fragment_estimate = reader
+                        .estimate_read_for_budget(
+                            bitmap_to_ranges(&offsets.iter().copied().collect::<RoaringBitmap>())
+                                .into(),
+                        )
+                        .await?;
+                    estimate = estimate.try_add(fragment_estimate)?;
+                }
+                let rows = unique_addrs.len() as u64;
+                Some(admission.reserve(rows, estimate).await)
+            }
+            None => None,
+        };
+
+        let mut futures = FuturesOrdered::new();
+        for ((_, offsets), reader) in groups.into_iter().zip(readers) {
+            let unit_reservation = unit_reservation.clone();
+            // The take records its requests so its reservation covers what it
+            // loads.
+            let reader = match &unit_reservation {
+                Some(unit_reservation) => Arc::new(reader.with_io_stats(unit_reservation.clone())),
+                None => reader,
+            };
             futures.push_back(
                 async move {
                     reader
-                        .take_as_batch(&current_offsets, Some(batch_number))
+                        .take(&offsets, u32::MAX, Some(batch_number))
+                        .await?
+                        .buffered(get_num_compute_intensive_cpus())
+                        .inspect_ok(move |batch| {
+                            if let Some(unit_reservation) = &unit_reservation {
+                                unit_reservation.observe_decoded(batch);
+                            }
+                        })
+                        .try_collect::<Vec<_>>()
                         .await
                 }
                 .boxed(),
@@ -357,63 +420,114 @@ impl TakeStream {
         // Stop the compute timer, don't count I/O time
         drop(compute_timer);
 
-        let batches = futures.try_collect::<Vec<_>>().await?;
+        // Keep decoder batches separate: even a single fragment can return
+        // more variable-width data than one Arrow array can represent.
+        let batches = futures
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
 
         if batches.is_empty() {
-            return Ok(vec![RecordBatch::new_empty(self.output_schema.clone())]);
+            return Ok(vec![MaterializedBlobBatch::unreserved(
+                RecordBatch::new_empty(self.output_schema.clone()),
+            )]);
         }
 
         let _compute_timer = self.metrics.baseline_metrics.elapsed_compute().timer();
-        let schema = batches.first().expect_ok()?.schema();
-        let mut new_data = concat_batches(&schema, batches.iter())?;
-
         // Expand deduplicated rows and restore original order.
         // When both are needed, combine into a single take to avoid two passes.
-        match (sorted_to_unique, permutation) {
+        let indices = match (sorted_to_unique, permutation) {
             (Some(expand_map), Some(inv_perm)) => {
                 // Compose: for each original position, look up its sorted position
                 // via the inverse permutation, then map through the dedup expand.
-                let combined = UInt32Array::from(
+                Some(UInt32Array::from(
                     inv_perm
                         .values()
                         .iter()
                         .map(|&p| expand_map[p as usize] as u32)
                         .collect::<Vec<_>>(),
-                );
-                new_data = arrow_select::take::take_record_batch(&new_data, &combined).unwrap();
+                ))
             }
-            (None, Some(inv_perm)) => {
-                new_data = arrow_select::take::take_record_batch(&new_data, &inv_perm).unwrap();
-            }
+            (None, Some(inv_perm)) => Some(inv_perm),
             (Some(expand_map), None) => {
                 // Sorted and unique was false but no permutation — shouldn't happen,
                 // but handle defensively.
-                let expand_indices =
-                    UInt32Array::from(expand_map.iter().map(|&i| i as u32).collect::<Vec<_>>());
-                new_data =
-                    arrow_select::take::take_record_batch(&new_data, &expand_indices).unwrap();
+                Some(UInt32Array::from(
+                    expand_map.iter().map(|&i| i as u32).collect::<Vec<_>>(),
+                ))
             }
-            (None, None) => {}
-        }
+            (None, None) => None,
+        };
 
-        if self.materialize_blob_v2_binary {
-            new_data = crate::dataset::blob::materialize_blob_v2_binary_batch(
-                &self.dataset,
-                self.fields_to_take.as_ref(),
-                new_data,
-            )
-            .await?;
+        let taken = batch::take_batches(&batches, indices.as_ref(), self.max_batch_bytes)?;
+        let taken_rows = taken.iter().map(RecordBatch::num_rows).sum::<usize>();
+        if taken_rows != batch.num_rows() {
+            return Err(DataFusionError::Execution(format!(
+                "Take returned {taken_rows} rows for an input batch with {} rows",
+                batch.num_rows()
+            )));
         }
+        // The taken data keeps its share until emitted; the rest is released
+        // when this returns. Blob payloads are admitted before they are read.
+        let mut reservations: Vec<Arc<dyn Send + Sync>> = Vec::new();
+        if let Some(unit_reservation) = &unit_reservation {
+            let bytes = taken
+                .iter()
+                .map(RecordBatch::get_array_memory_size)
+                .sum::<usize>();
+            reservations.push(Arc::new(unit_reservation.charge_output(bytes as u64)));
+        }
+        let mut output = Vec::with_capacity(taken.len());
+        let mut offset = 0;
+        let blob_context = self
+            .materialize_blob_v2_binary
+            .then(|| BlobMaterializationContext::new(None, None));
+        for mut new_data in taken {
+            if let Some(context) = &blob_context {
+                // Each part's payloads wait on their own reader, so a part never
+                // waits for the payloads of an earlier one it still holds.
+                let payloads = unit_reservation
+                    .as_ref()
+                    .map(|unit_reservation| unit_reservation.payload_reader().admission());
+                let (materialized, payload_reservations) =
+                    materialize_blob_v2_binary_batch_with_admission(
+                        &self.dataset,
+                        self.fields_to_take.as_ref(),
+                        new_data,
+                        context,
+                        context.admission(payloads),
+                    )
+                    .await?
+                    .into_parts();
+                new_data = materialized;
+                reservations.extend(payload_reservations);
+            }
 
-        let merged = batch.merge_with_schema(&new_data, self.output_schema.as_ref())?;
-        if let Some(budget) = self.batch_size_bytes {
-            Ok(crate::dataset::blob::split_batch_by_bytes(
-                merged,
-                (budget * 2) as usize,
-            )?)
-        } else {
-            Ok(vec![merged])
+            let input = batch.slice(offset, new_data.num_rows());
+            offset += new_data.num_rows();
+            let merged = input.merge_with_schema(&new_data, self.output_schema.as_ref())?;
+            if let Some(budget) = self.batch_size_bytes {
+                output.extend(crate::dataset::blob::split_batch_by_bytes(
+                    merged,
+                    (budget * 2) as usize,
+                )?);
+            } else {
+                output.push(merged);
+            }
         }
+        // Every output batch keeps the input batch's charges, so they are
+        // released once the last of them is emitted.
+        Ok(output
+            .into_iter()
+            .map(|batch| {
+                reservations.iter().cloned().fold(
+                    MaterializedBlobBatch::unreserved(batch),
+                    MaterializedBlobBatch::with_reservation,
+                )
+            })
+            .collect())
     }
 
     fn apply<S: Stream<Item = Result<RecordBatch>> + Send + 'static>(
@@ -429,15 +543,21 @@ impl TakeStream {
             .map(move |(batch_index, batch)| {
                 let batch = batch?;
                 let this = self.clone();
+                // Taken in input order, the order the batches are emitted in.
+                let admission = this.scan_budget.as_ref().map(ScanBudget::admission);
                 Ok(
-                    tokio::task::spawn(this.map_batch(batch, batch_index as u32))
-                        .map(|res| res.unwrap()),
+                    SpawnedTask::spawn(capture_compute_concurrency(this.map_batch(
+                        batch,
+                        batch_index as u32,
+                        admission,
+                    )))
+                    .map(|res| res.unwrap()),
                 )
             })
             .boxed();
         batches
             .try_buffered(get_num_compute_intensive_cpus())
-            .map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)))
+            .map_ok(|taken| futures::stream::iter(taken).map(|batch| Ok(batch.into_batch())))
             .try_flatten()
             .map(move |result| {
                 if result.is_ok() {
@@ -459,6 +579,11 @@ impl TakeStream {
     }
 }
 
+/// Deprecation: This node is replaced by a FilteredReadExec with a RowSelector.
+/// It remains in use for legacy reads and dedicated modern query paths such as
+/// MemWAL and top-k late materialization.
+///
+/// Prefer targeted correctness fixes over general optimization or refactoring.
 #[derive(Debug)]
 pub struct TakeExec {
     // The dataset to take from
@@ -591,7 +716,11 @@ impl TakeExec {
         );
 
         let schema_to_take = projection.into_schema_ref();
-        let bytes_per_row = estimated_bytes_per_row(output_arrow.as_ref(), dataset.schema());
+        let bytes_per_row = estimated_bytes_per_row(
+            output_arrow.as_ref(),
+            dataset.schema(),
+            &MeasuredWidths::default(),
+        );
 
         Ok(Some(Self {
             dataset,
@@ -708,6 +837,13 @@ impl ExecutionPlan for TakeExec {
         vec![false]
     }
 
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
     /// This preserves the output schema.
     fn with_new_children(
         self: Arc<Self>,
@@ -741,6 +877,15 @@ impl ExecutionPlan for TakeExec {
         partition: usize,
         context: Arc<datafusion::execution::context::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let scan_budget = self.dataset.session.read_budget().map(|budget| {
+            ScanBudget::new(
+                budget.reader(QueryId::of(&context)),
+                super::budget_wait_time(
+                    self.metrics
+                        .new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                ),
+            )
+        });
         let input_stream = self.input.execute(partition, context)?;
         let dataset = self.dataset.clone();
         let schema_to_take = self.schema_to_take.clone();
@@ -752,7 +897,7 @@ impl ExecutionPlan for TakeExec {
         // We aren't allowed to do work in `execute` and so we defer creation of the
         // TakeStream until the stream is polled.
         let lazy_take_stream = futures::stream::once(async move {
-            let obj_store = dataset.object_store.clone();
+            let obj_store = dataset.table_state.object_store.clone();
             let scheduler_config = SchedulerConfig::max_bandwidth(&obj_store);
             // unwrap is safe since SchedulerConfig::max_bandwidth is always valid
             let scan_scheduler = ScanScheduler::new(obj_store, scheduler_config);
@@ -765,6 +910,7 @@ impl ExecutionPlan for TakeExec {
                 &metrics,
                 partition,
                 batch_size_bytes,
+                scan_budget,
             ));
             take_stream.apply(input_stream)
         });
@@ -779,13 +925,18 @@ impl ExecutionPlan for TakeExec {
         Some(self.metrics.clone_inner())
     }
 
-    fn partition_statistics(
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
         &self,
-        partition: Option<usize>,
-    ) -> Result<Arc<datafusion::physical_plan::Statistics>> {
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
         // Include fetched columns as well as carried columns when costing the
         // output of a late-materialized plan.
-        let num_rows = self.input.partition_statistics(partition)?.num_rows;
+        let num_rows = input_stats[0].num_rows;
         Ok(Arc::new(Statistics {
             num_rows,
             total_byte_size: estimated_total_byte_size(num_rows, self.bytes_per_row),
@@ -805,24 +956,34 @@ impl ExecutionPlan for TakeExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::physical_plan::ChildrenPropertiesMode;
+    use datafusion::physical_plan::ReplaceChildrenOptions;
+    use datafusion::physical_plan::StatisticsArgs;
+    use datafusion::physical_plan::StatisticsContext;
     use lance_core::datatypes::BlobHandling;
 
     use arrow_array::{
         ArrayRef, Float32Array, Int32Array, RecordBatchIterator, StringArray, StructArray,
+        record_batch,
     };
     use arrow_schema::{DataType, Field, Fields};
+    use arrow_select::concat::concat_batches;
     use datafusion::execution::TaskContext;
     use lance_arrow::SchemaExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_ID, datatypes::OnMissing};
     use lance_datafusion::{datagen::DatafusionDatagenExt, exec::OneShotExec, utils::MetricsExt};
     use lance_datagen::{BatchCount, RowCount};
+    use lance_file::version::LanceFileVersion;
+    use lance_index::IndexType;
+    use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use rstest::rstest;
 
     use crate::{
-        dataset::WriteParams,
+        dataset::{UpdateBuilder, WriteParams},
+        index::DatasetIndexExt,
         io::exec::{LanceScanConfig, LanceScanExec},
-        utils::test::NoContextTestFixture,
+        utils::test::{NoContextTestFixture, copy_test_data_to_tmp},
     };
 
     struct TestFixture {
@@ -907,7 +1068,9 @@ mod tests {
             scan_schema,
             config,
         ));
-        let input_stats = input.partition_statistics(None).unwrap();
+        let input_stats = StatisticsContext::new()
+            .compute(input.as_ref(), &StatisticsArgs::new())
+            .unwrap();
         // 30 rows of a non-null int32 plus the nullable row id: 12.125 bytes a row.
         assert_eq!(input_stats.num_rows, Precision::Exact(30));
         assert_eq!(input_stats.total_byte_size, Precision::Inexact(364));
@@ -921,7 +1084,9 @@ mod tests {
         let take_exec = TakeExec::try_new(dataset.clone(), input.clone(), widened)
             .unwrap()
             .unwrap();
-        let stats = take_exec.partition_statistics(None).unwrap();
+        let stats = StatisticsContext::new()
+            .compute(&take_exec, &StatisticsArgs::new())
+            .unwrap();
         assert_eq!(stats.num_rows, input_stats.num_rows);
         assert_eq!(stats.total_byte_size, Precision::Inexact(484));
         // A variable-width column is seeded from the decoder's estimate rather than
@@ -931,7 +1096,9 @@ mod tests {
             .union_column("s", OnMissing::Error)
             .unwrap();
         let take_exec = TakeExec::try_new(dataset, input, seeded).unwrap().unwrap();
-        let stats = take_exec.partition_statistics(None).unwrap();
+        let stats = StatisticsContext::new()
+            .compute(&take_exec, &StatisticsArgs::new())
+            .unwrap();
         assert_eq!(stats.num_rows, input_stats.num_rows);
         assert_eq!(stats.total_byte_size, Precision::Inexact(2404));
     }
@@ -1000,7 +1167,10 @@ mod tests {
             },
         ));
         assert_eq!(
-            input.partition_statistics(None).unwrap().total_byte_size,
+            StatisticsContext::new()
+                .compute(input.as_ref(), &StatisticsArgs::new())
+                .unwrap()
+                .total_byte_size,
             Precision::Absent,
             "the scan must not bill the payload it materialized"
         );
@@ -1017,7 +1187,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let stats = take_exec.partition_statistics(None).unwrap();
+        let stats = StatisticsContext::new()
+            .compute(&take_exec, &StatisticsArgs::new())
+            .unwrap();
         assert_eq!(stats.num_rows, Precision::Exact(3));
         assert_eq!(
             stats.total_byte_size,
@@ -1181,6 +1353,164 @@ mod tests {
             result["s"].as_any().downcast_ref::<StringArray>().unwrap(),
             &StringArray::from(vec!["str-0", "str-2"])
         );
+    }
+
+    #[tokio::test]
+    async fn test_take_byte_limit_preserves_legacy_row_alignment() {
+        let directory = copy_test_data_to_tmp("v0.7.5/with_deletions").unwrap();
+        let dataset = Arc::new(Dataset::open(&directory.path_str()).await.unwrap());
+        assert_eq!(dataset.get_fragments().len(), 1);
+        let data = dataset
+            .scan()
+            .with_row_address()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let indices = UInt32Array::from(vec![11, 0, 11, 1]);
+        let expected = arrow_select::take::take_record_batch(&data, &indices).unwrap();
+        let input = record_batch!(("score", Int32, [10, 11, 12, 13]))
+            .unwrap()
+            .try_with_column(
+                expected.schema().field_with_name(ROW_ADDR).unwrap().clone(),
+                expected[ROW_ADDR].clone(),
+            )
+            .unwrap();
+        let input_stream = Box::pin(RecordBatchStreamAdapter::new(
+            input.schema(),
+            futures::stream::iter([Ok(input.clone())]),
+        ));
+        let projection = dataset
+            .empty_projection()
+            .union_column("x", OnMissing::Error)
+            .unwrap();
+        let plan = TakeExec::try_new(
+            dataset.clone(),
+            Arc::new(OneShotExec::new(input_stream)),
+            projection,
+        )
+        .unwrap()
+        .unwrap();
+        let scheduler = ScanScheduler::new(
+            dataset.table_state.object_store.clone(),
+            SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        );
+        let mut stream = TakeStream::new(
+            dataset,
+            plan.schema_to_take.clone(),
+            plan.schema(),
+            scheduler,
+            &ExecutionPlanMetricsSet::new(),
+            0,
+            None,
+            None,
+        );
+        // Exercise the production pre-concat limit without GiB allocations.
+        stream.max_batch_bytes = 8;
+        let output = Arc::new(stream)
+            .map_batch(input.clone(), 0, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(MaterializedBlobBatch::into_batch)
+            .collect::<Vec<_>>();
+        assert_eq!(output.len(), 4);
+        for (row, batch) in output.iter().enumerate() {
+            assert_eq!(batch.num_rows(), 1);
+            assert_eq!(
+                batch["score"].as_ref(),
+                input.slice(row, 1)["score"].as_ref()
+            );
+            assert_eq!(
+                batch[ROW_ADDR].as_ref(),
+                expected.slice(row, 1)[ROW_ADDR].as_ref()
+            );
+            assert_eq!(batch["x"].as_ref(), expected.slice(row, 1)["x"].as_ref());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_legacy_take_row_groups_and_indexed_update() {
+        let data = record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            ("s", Utf8, ["a", "b", "c", "d", "e", "f", "g", "h"])
+        )
+        .unwrap();
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            max_rows_per_file: 4,
+            max_rows_per_group: 2,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+            "memory://",
+            Some(params),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        for fragment in dataset.get_fragments() {
+            let reader = fragment
+                .open(dataset.schema(), FragReadConfig::default())
+                .await
+                .unwrap();
+            let batches = reader
+                .take(&[0, 1, 2, 3], u32::MAX, None)
+                .await
+                .unwrap()
+                .buffered(2)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                batches
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .collect::<Vec<_>>(),
+                [2, 2]
+            );
+        }
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                true,
+            )
+            .await
+            .unwrap();
+        let filter = "id IN (0, 2, 4, 6)";
+        let plan = dataset
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .explain_plan(false)
+            .await
+            .unwrap();
+        assert!(plan.contains("Take"), "{plan}");
+        assert!(plan.contains("MaterializeIndex"), "{plan}");
+        assert!(plan.contains("@id_idx(BTree)"), "{plan}");
+        let result = UpdateBuilder::new(Arc::new(dataset))
+            .update_where(filter)
+            .unwrap()
+            .set("s", "upper(s)")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 4);
+        let actual = result.new_dataset.scan().try_into_batch().await.unwrap();
+        let order = arrow::compute::sort_to_indices(&actual["id"], None, None).unwrap();
+        let actual = arrow_select::take::take_record_batch(&actual, &order).unwrap();
+        let expected = record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            ("s", Utf8, ["A", "b", "C", "d", "E", "f", "G", "h"])
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1539,8 +1869,11 @@ mod tests {
             vec!["i", ROW_ID, "s", "f"],
         );
 
-        // with_new_children should preserve the output schema.
-        let edited = outer_take.with_new_children(vec![input])?;
+        // Replacing the children should preserve the output schema.
+        let edited = outer_take.replace_children(
+            vec![input],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
         assert_eq!(edited.schema().field_names(), vec!["i", ROW_ID, "f", "s"],);
         Ok(())
     }
@@ -1569,5 +1902,124 @@ mod tests {
         .unwrap();
 
         take.execute(0, Arc::new(TaskContext::default())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_take_cross_fragment_out_of_order_and_duplicates() -> Result<()> {
+        // Multi-fragment dataset (4 fragments x 10 rows = 40 rows).
+        let dir = lance_core::utils::tempfile::TempStdDir::default();
+        let uri = dir.to_str().unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let mut batches = Vec::new();
+        for frag in 0..4i32 {
+            let ids: Vec<i32> = (0..10).map(|i| frag * 10 + i).collect();
+            let vals: Vec<String> = ids.iter().map(|id| format!("row-{id}")).collect();
+            batches.push(Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(arrow_array::StringArray::from(vals)),
+                ],
+            )?));
+        }
+        let ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(batches, schema),
+                uri,
+                Some(WriteParams {
+                    max_rows_per_file: 10,
+                    ..Default::default()
+                }),
+            )
+            .await?,
+        );
+        assert_eq!(ds.get_fragments().len(), 4);
+
+        // Construct out-of-order + duplicate row addresses spanning all 4 fragments.
+        let requested_pairs: Vec<(u32, u32, i32)> = vec![
+            (3, 7, 37),
+            (0, 2, 2),
+            (2, 9, 29),
+            (3, 7, 37), // duplicate
+            (1, 0, 10),
+            (0, 2, 2), // duplicate
+            (2, 1, 21),
+            (1, 5, 15),
+        ];
+        let row_addrs: Vec<u64> = requested_pairs
+            .iter()
+            .map(|&(fid, off, _)| ((fid as u64) << 32) | (off as u64))
+            .collect();
+        let input_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            ROW_ADDR,
+            DataType::UInt64,
+            true,
+        )]));
+        let input_batch = RecordBatch::try_new(
+            input_schema.clone(),
+            vec![Arc::new(UInt64Array::from(row_addrs))],
+        )?;
+        let input_stream = Box::pin(RecordBatchStreamAdapter::new(
+            input_schema,
+            futures::stream::once(async move { Ok(input_batch) }),
+        ));
+        let input = Arc::new(OneShotExec::new(input_stream));
+        let projection = ds
+            .empty_projection()
+            .union_columns(["id", "val"], OnMissing::Error)?;
+        let take_exec = TakeExec::try_new(ds.clone(), input, projection)?.unwrap();
+        let out_batches: Vec<RecordBatch> = take_exec
+            .execute(0, Arc::new(TaskContext::default()))?
+            .try_collect()
+            .await?;
+        let combined = arrow_select::concat::concat_batches(&take_exec.schema(), &out_batches)?;
+        let got_ids = combined
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let got_vals = combined
+            .column_by_name("val")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+        let expected_ids: Vec<i32> = requested_pairs.iter().map(|&(_, _, id)| id).collect();
+        assert_eq!(got_ids.values().as_ref(), expected_ids.as_slice());
+        for (idx, &expected_id) in expected_ids.iter().enumerate() {
+            assert_eq!(got_vals.value(idx), format!("row-{expected_id}"));
+        }
+
+        // Open error on a nonexistent fragment ID must propagate cleanly.
+        let bad_addr = 999u64 << 32;
+        let bad_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            ROW_ADDR,
+            DataType::UInt64,
+            true,
+        )]));
+        let bad_batch = RecordBatch::try_new(
+            bad_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![0u64, bad_addr]))],
+        )?;
+        let bad_stream = Box::pin(RecordBatchStreamAdapter::new(
+            bad_schema,
+            futures::stream::once(async move { Ok(bad_batch) }),
+        ));
+        let bad_input = Arc::new(OneShotExec::new(bad_stream));
+        let bad_proj = ds.empty_projection().union_column("id", OnMissing::Error)?;
+        let bad_take = TakeExec::try_new(ds, bad_input, bad_proj)?.unwrap();
+        let err_res: Result<Vec<RecordBatch>> = bad_take
+            .execute(0, Arc::new(TaskContext::default()))?
+            .try_collect()
+            .await;
+        assert!(
+            err_res.is_err(),
+            "nonexistent fragment open must return error"
+        );
+        Ok(())
     }
 }

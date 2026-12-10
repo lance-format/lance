@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::arrow_compat::widen_stream_for_java;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
 use crate::ffi::JNIEnvExt;
-use crate::transaction::convert_to_java_transaction;
+use crate::transaction::{CommitMetadata, convert_to_java_transaction};
 use crate::{RT, block_on};
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use jni::JNIEnv;
@@ -95,11 +96,17 @@ fn inner_native_build<'local>(
         let dataset_guard =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(&java_dataset, NATIVE_DATASET)? };
 
+        // Forward every field as set: `build` rejects conflicting or half-set
+        // selections, which filtering here would hide.
         let mut builder = dataset_guard.inner.delta();
         if let Some(compared) = compared_against {
             builder = builder.compared_against_version(compared);
-        } else if let (Some(begin), Some(end)) = (begin_version, end_version) {
-            builder = builder.with_begin_version(begin).with_end_version(end);
+        }
+        if let Some(begin) = begin_version {
+            builder = builder.with_begin_version(begin);
+        }
+        if let Some(end) = end_version {
+            builder = builder.with_end_version(end);
         }
         builder.build()?
     };
@@ -128,7 +135,7 @@ fn inner_list_transactions<'local>(
 
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
     for tx in txs.into_iter() {
-        let jtx = convert_to_java_transaction(env, tx)?;
+        let jtx = convert_to_java_transaction(env, tx, CommitMetadata::default())?;
         env.call_method(
             &array_list,
             "add",
@@ -157,7 +164,7 @@ fn inner_get_inserted_rows<'local>(
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
     let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_inserted_rows())?;
-    let ffi_stream = to_ffi_arrow_array_stream(stream, RT.handle().clone())?;
+    let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
@@ -181,7 +188,7 @@ fn inner_get_updated_rows<'local>(
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
     let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_updated_rows())?;
-    let ffi_stream = to_ffi_arrow_array_stream(stream, RT.handle().clone())?;
+    let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
@@ -208,7 +215,7 @@ fn inner_get_deleted_row_ids<'local>(
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
     let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_deleted_row_ids())?;
-    let ffi_stream = to_ffi_arrow_array_stream(stream, RT.handle().clone())?;
+    let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())

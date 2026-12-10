@@ -18,15 +18,60 @@ from typing import (
 
 import pyarrow as pa
 
-from .dependencies import _check_for_numpy, _check_for_pandas
+from .dependencies import _PANDAS_AVAILABLE, _check_for_numpy, _check_for_pandas
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .lance import _Hnsw, _KMeans
 
 if TYPE_CHECKING:
-    ts_types = Union[datetime, pd.Timestamp, str]
+    from pandas.api.typing import NaTType
+
+    # ``pd.Timestamp`` is a ``datetime``, but pandas types its constructor as
+    # ``Timestamp | NaTType``; ``sanitize_ts`` rejects ``NaT`` at runtime.
+    ts_types = Union[datetime, NaTType, str]
 
 MetricType = Literal["l2", "euclidean", "dot", "cosine"]
+
+
+def _check_take_indices(indices, name: str = "indices") -> None:
+    """Reject negative or null take indices before they reach the bindings."""
+    if isinstance(indices, (pa.Array, pa.ChunkedArray)):
+        if indices.null_count:
+            raise ValueError(f"{name} must not contain nulls")
+        if pa.types.is_signed_integer(indices.type) and indices.null_count < len(
+            indices
+        ):
+            import pyarrow.compute as pc
+
+            smallest = pc.call_function("min", [indices]).as_py()
+            if smallest < 0:
+                raise ValueError(
+                    f"{name} must be non-negative integers, got {smallest}"
+                )
+        return
+    if _check_for_numpy(indices) and isinstance(indices, np.ndarray):
+        if np.issubdtype(indices.dtype, np.signedinteger) and indices.size:
+            smallest = indices.min()
+            if smallest < 0:
+                raise ValueError(
+                    f"{name} must be non-negative integers, got {smallest}"
+                )
+        return
+    if isinstance(indices, range):
+        # A range is monotonic, so its smallest value is its first or last.
+        if len(indices) and min(indices[0], indices[-1]) < 0:
+            smallest = min(indices[0], indices[-1])
+            raise ValueError(f"{name} must be non-negative integers, got {smallest}")
+        return
+    if isinstance(indices, (list, tuple)):
+        for i in indices:
+            if i is None:
+                raise ValueError(f"{name} must not contain nulls")
+            is_integer = isinstance(i, int) or (
+                _check_for_numpy(i) and isinstance(i, np.integer)
+            )
+            if is_integer and i < 0:
+                raise ValueError(f"{name} must be non-negative integers, got {i}")
 
 
 def _normalize_metric_type(metric_type: str) -> MetricType:
@@ -40,20 +85,24 @@ def _normalize_metric_type(metric_type: str) -> MetricType:
 
 def sanitize_ts(ts: ts_types) -> datetime:
     """Returns a python datetime object from various timestamp input types."""
-    if _check_for_pandas(ts) and isinstance(ts, str):
-        ts = pd.to_datetime(ts).to_pydatetime()
-    elif isinstance(ts, str):
-        try:
-            ts = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            raise ValueError(
-                f"Failed to parse timestamp string {ts}. Try installing Pandas."
-            )
-    elif _check_for_pandas(ts) and isinstance(ts, pd.Timestamp):
-        ts = ts.to_pydatetime()
-    elif not isinstance(ts, datetime):
-        raise TypeError(f"Unrecognized version timestamp {ts} of type {type(ts)}")
-    return ts
+    if isinstance(ts, str):
+        if not _PANDAS_AVAILABLE:
+            try:
+                return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                raise ValueError(
+                    f"Failed to parse timestamp string {ts}. Try installing Pandas."
+                ) from None
+        ts = pd.to_datetime(ts)
+    if _check_for_pandas(ts):
+        # ``NaT`` subclasses ``datetime`` but compares false against every version.
+        if ts is pd.NaT:
+            raise ValueError("NaT is not a valid version timestamp")
+        if isinstance(ts, pd.Timestamp):
+            ts = ts.to_pydatetime()
+    if isinstance(ts, datetime):
+        return ts
+    raise TypeError(f"Unrecognized version timestamp {ts} of type {type(ts)}")
 
 
 def td_to_micros(td: timedelta) -> int:
@@ -123,7 +172,9 @@ class KMeans:
             The number of clusters to create.
         metric_type: str, default="l2"
             The metric to use for calculating distances between vectors.
-            Supported distance metrics: "l2", "cosine", "dot"
+            Supported distance metrics: "l2", "cosine", "dot". "cosine"
+            normalizes the vectors to unit length and clusters them with "l2",
+            so ``predict`` normalizes its input the same way.
         max_iters: int
             The maximum number of iterations to run the KMeans algorithm. Default: 50.
         centroids (pyarrow.FixedSizeListArray, optional.) – Provide existing centroids.

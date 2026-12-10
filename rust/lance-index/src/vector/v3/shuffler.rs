@@ -38,6 +38,42 @@ use crate::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN};
 /// Target decoded size for a contiguous shuffle partition window.
 pub const DEFAULT_PARTITION_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 
+const DEFAULT_SHUFFLE_READ_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const MIN_CONSTRAINED_SHUFFLE_READ_BATCH_BYTES: usize = 1024 * 1024;
+const DEFAULT_SHUFFLE_READ_AHEAD: u32 = 4;
+
+/// Compute byte-bounded `(batch_rows, batch_readahead)` for streaming a shuffle
+/// partition before decoder allocation.
+///
+/// Under constrained cgroups (`< 2 GiB`), targets `(limit / 64).clamp(1 MiB, 8 MiB)`
+/// with `readahead = 1`. On larger or uncapped hosts, targets `8 MiB` per
+/// decoded batch with `readahead = 4` so streaming singletons never demand a
+/// whole-partition Arrow allocation.
+#[doc(hidden)]
+pub fn shuffle_read_batch_rows_and_readahead(
+    row_bytes: usize,
+    memory_limit: Option<u64>,
+) -> (u32, u32) {
+    let (target_bytes, readahead) =
+        match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+            Some(limit) => (
+                (limit / 64).clamp(
+                    MIN_CONSTRAINED_SHUFFLE_READ_BATCH_BYTES as u64,
+                    DEFAULT_SHUFFLE_READ_BATCH_BYTES as u64,
+                ) as usize,
+                1,
+            ),
+            None => (DEFAULT_SHUFFLE_READ_BATCH_BYTES, DEFAULT_SHUFFLE_READ_AHEAD),
+        };
+    let raw_rows = (target_bytes / row_bytes.max(1)).max(1);
+    let rows = if raw_rows >= 32 {
+        (raw_rows / 32) * 32
+    } else {
+        raw_rows
+    };
+    (u32::try_from(rows).unwrap_or(u32::MAX), readahead)
+}
+
 /// One partition returned by [`ShuffleReader::read_partition_window`].
 pub struct ShufflePartition {
     /// Zero-based IVF partition identifier.
@@ -161,22 +197,74 @@ pub trait Shuffler: Send + Sync {
     ) -> Result<Box<dyn ShuffleReader>>;
 }
 
+/// Where a shuffler writes its partition files, and who removes them afterwards.
+///
+/// The owning variant pairs the directory with its guard in one place so the two
+/// cannot drift apart: a shuffler cannot be handed a guard for some directory
+/// other than the one it writes into.
+enum ScratchDir {
+    /// The caller owns `output_dir` and cleans it up, e.g. a subdirectory of a
+    /// larger staging area.
+    CallerOwned(Path),
+    /// The shuffler owns the directory. It is removed once the shuffler and every
+    /// reader that still needs it are dropped.
+    ShufflerOwned {
+        output_dir: Path,
+        guard: Arc<tempfile::TempDir>,
+    },
+}
+
+impl ScratchDir {
+    /// Take ownership of `scratch`, deriving the output path from it.
+    fn owning(scratch: Arc<tempfile::TempDir>) -> Result<Self> {
+        Ok(Self::ShufflerOwned {
+            output_dir: Path::from_filesystem_path(scratch.path())?,
+            guard: scratch,
+        })
+    }
+
+    fn output_dir(&self) -> &Path {
+        match self {
+            Self::CallerOwned(output_dir) => output_dir,
+            Self::ShufflerOwned { output_dir, .. } => output_dir,
+        }
+    }
+
+    /// The guard to keep alive, or `None` when the caller owns cleanup.
+    fn guard(&self) -> Option<Arc<tempfile::TempDir>> {
+        match self {
+            Self::CallerOwned(_) => None,
+            Self::ShufflerOwned { guard, .. } => Some(guard.clone()),
+        }
+    }
+}
+
 pub struct IvfShuffler {
     object_store: Arc<ObjectStore>,
     output_dir: Path,
     num_partitions: usize,
     format_version: ConcreteFileVersion,
 
+    /// `Some` when this shuffler owns the directory `output_dir` points at: it is
+    /// removed once this shuffler and every reader it produced are dropped.
+    /// `None` when the caller owns the directory and its cleanup.
+    owned_scratch_dir: Option<Arc<tempfile::TempDir>>,
+
     progress: Arc<dyn crate::progress::IndexBuildProgress>,
 }
 
 impl IvfShuffler {
     pub fn new(output_dir: Path, num_partitions: usize) -> Self {
+        Self::new_in(ScratchDir::CallerOwned(output_dir), num_partitions)
+    }
+
+    fn new_in(scratch: ScratchDir, num_partitions: usize) -> Self {
         Self {
             object_store: Arc::new(ObjectStore::local()),
-            output_dir,
+            output_dir: scratch.output_dir().clone(),
             num_partitions,
             format_version: ConcreteFileVersion::V2_0,
+            owned_scratch_dir: scratch.guard(),
             progress: crate::progress::noop_progress(),
         }
     }
@@ -302,7 +390,8 @@ impl Shuffler for IvfShuffler {
                 partition_sizes,
                 total_loss,
             )
-            .with_estimated_row_bytes(estimated_row_bytes),
+            .with_estimated_row_bytes(estimated_row_bytes)
+            .with_scratch_dir_guard(self.owned_scratch_dir.clone()),
         ))
     }
 }
@@ -313,6 +402,13 @@ pub struct IvfShufflerReader {
     partition_sizes: Vec<usize>,
     estimated_row_bytes: Option<usize>,
     loss: f64,
+    /// Keeps an owned scratch directory alive for as long as this reader can read
+    /// from it. `None` when the directory is owned elsewhere.
+    ///
+    /// No field of this reader holds an open handle inside the directory: the
+    /// partition handles live in the streams `read_partition` returns. On Windows
+    /// those streams have to be dropped as well before the directory can go.
+    _scratch_dir_guard: Option<Arc<tempfile::TempDir>>,
 }
 
 impl IvfShufflerReader {
@@ -330,7 +426,15 @@ impl IvfShufflerReader {
             partition_sizes,
             estimated_row_bytes: None,
             loss,
+            _scratch_dir_guard: None,
         }
+    }
+
+    /// Tie the lifetime of an owned scratch directory to this reader. Pass `None`
+    /// when the directory is owned elsewhere.
+    fn with_scratch_dir_guard(mut self, guard: Option<Arc<tempfile::TempDir>>) -> Self {
+        self._scratch_dir_guard = guard;
+        self
     }
 
     fn with_estimated_row_bytes(mut self, estimated_row_bytes: usize) -> Self {
@@ -365,11 +469,18 @@ impl ShuffleReader for IvfShufflerReader {
         )
         .await?;
         let schema: Schema = reader.schema().as_ref().into();
+        let row_bytes = self
+            .estimated_row_bytes
+            .unwrap_or(estimate_decoded_row_bytes(&schema)?);
+        let (batch_rows, batch_readahead) = shuffle_read_batch_rows_and_readahead(
+            row_bytes,
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        );
         let stream = reader
             .read_stream(
                 lance_io::ReadBatchParams::RangeFull,
-                u32::MAX,
-                16,
+                batch_rows,
+                batch_readahead,
                 FilterExpression::no_filter(),
             )
             .await?;
@@ -457,18 +568,61 @@ pub fn create_ivf_shuffler(
     format_version: ConcreteFileVersion,
     progress: Option<Arc<dyn crate::progress::IndexBuildProgress>>,
 ) -> Box<dyn Shuffler> {
+    create_shuffler(
+        ScratchDir::CallerOwned(output_dir),
+        num_partitions,
+        format_version,
+        progress,
+    )
+}
+
+/// Create a shuffler that owns the scratch directory it shuffles into.
+///
+/// The directory is created here, and the returned shuffler writes into it, so the
+/// two cannot disagree. It is removed once the shuffler and every reader that still
+/// needs it are dropped, which means callers do not have to hold a guard for the
+/// build.
+///
+/// Use [`create_ivf_shuffler`] instead when the caller already owns the directory,
+/// for example a subdirectory of a larger staging area it cleans up itself.
+pub fn create_owned_ivf_shuffler(
+    num_partitions: usize,
+    format_version: ConcreteFileVersion,
+    progress: Option<Arc<dyn crate::progress::IndexBuildProgress>>,
+) -> Result<Box<dyn Shuffler>> {
+    let scratch_dir = tempfile::TempDir::new().map_err(|e| {
+        Error::io(format!(
+            "failed to create a shuffle scratch directory under {}: {}",
+            std::env::temp_dir().display(),
+            e
+        ))
+    })?;
+    Ok(create_shuffler(
+        ScratchDir::owning(Arc::new(scratch_dir))?,
+        num_partitions,
+        format_version,
+        progress,
+    ))
+}
+
+fn create_shuffler(
+    scratch: ScratchDir,
+    num_partitions: usize,
+    format_version: ConcreteFileVersion,
+    progress: Option<Arc<dyn crate::progress::IndexBuildProgress>>,
+) -> Box<dyn Shuffler> {
     let use_legacy = std::env::var("LANCE_LEGACY_SHUFFLER")
         .map(|v| str_is_truthy(&v))
         .unwrap_or(false);
     if use_legacy {
         let mut shuffler =
-            IvfShuffler::new(output_dir, num_partitions).with_format_version(format_version);
+            IvfShuffler::new_in(scratch, num_partitions).with_format_version(format_version);
         if let Some(progress) = progress {
             shuffler = shuffler.with_progress(progress);
         }
         Box::new(shuffler)
     } else {
-        let mut shuffler = TwoFileShuffler::new(output_dir, num_partitions);
+        let mut shuffler = TwoFileShuffler::new_in(scratch, num_partitions);
         if let Some(progress) = progress {
             shuffler = shuffler.with_progress(progress);
         }
@@ -486,6 +640,7 @@ static OFFSETS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 });
 
 const DEFAULT_SHUFFLE_BATCH_BYTES: usize = 128 * 1024 * 1024;
+const MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES: usize = 1024 * 1024;
 
 /// Maximum resident size of the preloaded offsets table.
 ///
@@ -494,9 +649,44 @@ const DEFAULT_SHUFFLE_BATCH_BYTES: usize = 128 * 1024 * 1024;
 /// a stream and then read on demand.
 const DEFAULT_MAX_PRELOADED_OFFSETS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PRELOADED_OFFSETS_BYTES_ENV: &str = "LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES";
+const DEFAULT_SHUFFLE_READ_BATCH_READAHEAD: u32 = 16;
+
+fn default_shuffle_read_batch_readahead_for_limit(memory_limit: Option<u64>) -> u32 {
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(_) => 1,
+        None => DEFAULT_SHUFFLE_READ_BATCH_READAHEAD,
+    }
+}
+
+fn default_shuffle_batch_bytes_for_limit(memory_limit: Option<u64>) -> usize {
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => (limit / 16).clamp(
+            MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES as u64,
+            DEFAULT_SHUFFLE_BATCH_BYTES as u64,
+        ) as usize,
+        None => DEFAULT_SHUFFLE_BATCH_BYTES,
+    }
+}
+
+fn default_max_preloaded_offsets_bytes_for_limit(memory_limit: Option<u64>) -> usize {
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => (limit / 32).min(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES as u64) as usize,
+        None => DEFAULT_MAX_PRELOADED_OFFSETS_BYTES,
+    }
+}
 
 fn parse_max_preloaded_offsets_bytes(
     value: std::result::Result<String, VarError>,
+) -> Result<usize> {
+    parse_max_preloaded_offsets_bytes_for_limit(
+        value,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
+}
+
+fn parse_max_preloaded_offsets_bytes_for_limit(
+    value: std::result::Result<String, VarError>,
+    memory_limit: Option<u64>,
 ) -> Result<usize> {
     match value {
         Ok(value) => value.trim().parse::<usize>().map_err(|error| {
@@ -505,7 +695,9 @@ fn parse_max_preloaded_offsets_bytes(
                  (0 disables preloading), got {value:?}: {error}"
             ))
         }),
-        Err(VarError::NotPresent) => Ok(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES),
+        Err(VarError::NotPresent) => {
+            Ok(default_max_preloaded_offsets_bytes_for_limit(memory_limit))
+        }
         Err(VarError::NotUnicode(value)) => Err(Error::invalid_input(format!(
             "{MAX_PRELOADED_OFFSETS_BYTES_ENV} must contain a UTF-8 integer number of bytes, got {value:?}"
         ))),
@@ -524,16 +716,18 @@ const SHUFFLE_WRITE_CHUNK_ROWS: usize = 8 * 1024;
 ///
 /// This default is likely to be fine for most use cases.
 fn shuffle_batch_bytes() -> usize {
+    let default_bytes =
+        default_shuffle_batch_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes());
     let batch_size = std::env::var("LANCE_SHUFFLE_BATCH_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_SHUFFLE_BATCH_BYTES);
+        .unwrap_or(default_bytes);
     if batch_size == 0 {
         log::warn!(
             "LANCE_SHUFFLE_BATCH_BYTES is 0, using default of {}",
-            DEFAULT_SHUFFLE_BATCH_BYTES
+            default_bytes
         );
-        DEFAULT_SHUFFLE_BATCH_BYTES
+        default_bytes
     } else {
         batch_size
     }
@@ -557,16 +751,26 @@ pub struct TwoFileShuffler {
     num_partitions: usize,
     batch_size_bytes: usize,
 
+    /// `Some` when this shuffler owns the directory `output_dir` points at: it is
+    /// removed once this shuffler and every reader it produced are dropped.
+    /// `None` when the caller owns the directory and its cleanup.
+    owned_scratch_dir: Option<Arc<tempfile::TempDir>>,
+
     progress: Arc<dyn crate::progress::IndexBuildProgress>,
 }
 
 impl TwoFileShuffler {
     pub fn new(output_dir: Path, num_partitions: usize) -> Self {
+        Self::new_in(ScratchDir::CallerOwned(output_dir), num_partitions)
+    }
+
+    fn new_in(scratch: ScratchDir, num_partitions: usize) -> Self {
         Self {
             object_store: Arc::new(ObjectStore::local()),
-            output_dir,
+            output_dir: scratch.output_dir().clone(),
             num_partitions,
             batch_size_bytes: shuffle_batch_bytes(),
+            owned_scratch_dir: scratch.guard(),
             progress: crate::progress::noop_progress(),
         }
     }
@@ -767,6 +971,7 @@ impl Shuffler for TwoFileShuffler {
             num_batches,
             partition_counts,
             total_loss,
+            self.owned_scratch_dir.clone(),
             max_preloaded_offsets_bytes,
             written_offsets.into_offsets(),
         )
@@ -863,6 +1068,14 @@ pub struct TwoFileShuffleReader {
     partition_counts: Vec<u64>,
     estimated_row_bytes: usize,
     total_loss: f64,
+    /// Keeps an owned scratch directory alive for as long as this reader can read
+    /// from it. `None` when the directory is owned elsewhere.
+    ///
+    /// Keep this the last field: fields drop in declaration order, so this reader's
+    /// own file handles close before the directory is removed, which is what Windows
+    /// needs. Streams returned by `read_partition` hold a clone of the same handle,
+    /// so the caller has to drop those too.
+    _scratch_dir_guard: Option<Arc<tempfile::TempDir>>,
 }
 
 enum ShuffleOffsets {
@@ -920,6 +1133,7 @@ impl TwoFileShuffleReader {
         num_batches: u64,
         partition_counts: Vec<u64>,
         total_loss: f64,
+        scratch_dir_guard: Option<Arc<tempfile::TempDir>>,
     ) -> Result<Box<dyn ShuffleReader>> {
         Self::try_new_with_preload_limit(
             object_store,
@@ -928,12 +1142,16 @@ impl TwoFileShuffleReader {
             num_batches,
             partition_counts,
             total_loss,
+            scratch_dir_guard,
             parse_max_preloaded_offsets_bytes(std::env::var(MAX_PRELOADED_OFFSETS_BYTES_ENV))?,
             OffsetPreloadSource::Sidecar,
         )
         .await
     }
 
+    // The scratch-dir guard has to be a parameter rather than a `with_` setter:
+    // this constructor can return `EmptyReader` instead of `Self`, so there is no
+    // instance to attach it to afterwards the way `IvfShufflerReader` does.
     #[allow(clippy::too_many_arguments)]
     async fn try_new_with_preload_limit(
         object_store: Arc<ObjectStore>,
@@ -942,6 +1160,7 @@ impl TwoFileShuffleReader {
         num_batches: u64,
         partition_counts: Vec<u64>,
         total_loss: f64,
+        scratch_dir_guard: Option<Arc<tempfile::TempDir>>,
         max_preloaded_offsets_bytes: usize,
         offset_source: OffsetPreloadSource,
     ) -> Result<Box<dyn ShuffleReader>> {
@@ -1077,6 +1296,7 @@ impl TwoFileShuffleReader {
             partition_counts,
             estimated_row_bytes,
             total_loss,
+            _scratch_dir_guard: scratch_dir_guard,
         }))
     }
 
@@ -1107,16 +1327,22 @@ impl TwoFileShuffleReader {
         offsets_reader: &FileReader,
         partition_id: usize,
     ) -> Result<Vec<Range<u64>>> {
-        let max_offset_values = self.num_batches.checked_mul(2).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "num_batches={} overflows on-demand offset count",
-                self.num_batches
-            ))
-        })?;
-        let mut offset_ranges = Vec::with_capacity(max_offset_values);
+        let expected_values = if self.num_partitions == 1 {
+            self.num_batches
+        } else {
+            self.num_batches.checked_mul(2).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "num_batches={} overflows on-demand offset count",
+                    self.num_batches
+                ))
+            })? - usize::from(partition_id == 0)
+        };
+        let mut offset_ranges = Vec::with_capacity(expected_values);
         for batch_idx in 0..self.num_batches {
             let end_index = batch_idx * self.num_partitions + partition_id;
-            if end_index != 0 {
+            // With one partition, each group's end is the next group's start.
+            // Read that shared offset only once to keep the ranges disjoint.
+            if self.num_partitions > 1 && end_index != 0 {
                 let start_index = u64::try_from(end_index - 1).map_err(|_| {
                     Error::invalid_input(format!(
                         "offset index {} cannot be represented as u64",
@@ -1142,7 +1368,6 @@ impl TwoFileShuffleReader {
                 FilterExpression::no_filter(),
             )
             .await?;
-        let expected_values = max_offset_values - usize::from(partition_id == 0);
         let mut offsets = Vec::with_capacity(expected_values);
         while let Some(batch) = offsets_stream.try_next().await? {
             let offset_column = batch
@@ -1170,9 +1395,10 @@ impl TwoFileShuffleReader {
 
         let mut offsets = offsets.into_iter();
         let mut ranges = Vec::with_capacity(self.num_batches);
+        let mut previous_end = 0;
         for batch_idx in 0..self.num_batches {
-            let start = if batch_idx == 0 && partition_id == 0 {
-                0
+            let start = if self.num_partitions == 1 || (batch_idx == 0 && partition_id == 0) {
+                previous_end
             } else {
                 offsets.next().ok_or_else(|| {
                     Error::corrupt_file_named(
@@ -1187,6 +1413,7 @@ impl TwoFileShuffleReader {
                     format!("missing end offset for partition {}", partition_id),
                 )
             })?;
+            previous_end = end;
             // Same as the preloaded path: skip the groups this partition has no
             // rows in rather than passing empty ranges to the reader.
             if start < end {
@@ -1850,12 +2077,16 @@ impl ShuffleReader for TwoFileShuffleReader {
         }
 
         let schema: Schema = self.file_reader.schema().as_ref().into();
+        let (batch_rows, batch_readahead) = shuffle_read_batch_rows_and_readahead(
+            self.estimated_row_bytes,
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        );
         let stream = self
             .file_reader
             .read_stream(
                 ReadBatchParams::Ranges(ranges.into()),
-                u32::MAX,
-                16,
+                batch_rows,
+                batch_readahead,
                 FilterExpression::no_filter(),
             )
             .await?;
@@ -1948,12 +2179,22 @@ impl ShuffleReader for TwoFileShuffleReader {
         let (partition_batches, materialized_decoded_bytes) = if ranges.is_empty() {
             (vec![Vec::new(); partition_range.len()], 0)
         } else {
+            let memory_limit = lance_core::memory::cgroup_memory_limit_bytes();
+            let (batch_rows, batch_readahead) =
+                if lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some() {
+                    shuffle_read_batch_rows_and_readahead(self.estimated_row_bytes, memory_limit)
+                } else {
+                    (
+                        u32::MAX,
+                        default_shuffle_read_batch_readahead_for_limit(memory_limit),
+                    )
+                };
             let stream = self
                 .file_reader
                 .read_stream(
                     ReadBatchParams::Ranges(ranges.into()),
-                    u32::MAX,
-                    16,
+                    batch_rows,
+                    batch_readahead,
                     FilterExpression::no_filter(),
                 )
                 .await?;
@@ -2008,6 +2249,7 @@ mod tests {
     use lance_arrow::RecordBatchExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_io::stream::RecordBatchStreamAdapter;
+    use rstest::rstest;
 
     use crate::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN};
 
@@ -2062,6 +2304,55 @@ mod tests {
             values.extend_from_slice(batch_values.values());
         }
         values
+    }
+
+    /// A shuffler that owns its scratch directory has to keep it alive for the
+    /// reader it produced, not just for itself: `IvfIndexBuilder` declares
+    /// `shuffler` before `shuffle_reader`, so on drop the reader outlives the
+    /// shuffler, and it hands reader clones to its sub-builders.
+    ///
+    /// Both shufflers are covered because `create_shuffler` picks between them on
+    /// `LANCE_LEGACY_SHUFFLER`, which no test sets; what this pins is that either
+    /// shuffler, once it owns a directory, hands the guard to its reader.
+    #[rstest]
+    #[case::two_file(false)]
+    #[case::legacy(true)]
+    #[tokio::test]
+    async fn test_owned_scratch_dir_outlives_the_shuffler(#[case] use_legacy: bool) {
+        let scratch_dir = Arc::new(tempfile::TempDir::new().unwrap());
+        let scratch_path = scratch_dir.path().to_path_buf();
+        let scratch = ScratchDir::owning(scratch_dir).unwrap();
+
+        let shuffler: Box<dyn Shuffler> = if use_legacy {
+            Box::new(IvfShuffler::new_in(scratch, 2))
+        } else {
+            Box::new(TwoFileShuffler::new_in(scratch, 2))
+        };
+        let reader = shuffler
+            .shuffle(batches_to_stream(vec![make_batch(
+                &[0, 1, 0],
+                &[10, 20, 30],
+                None,
+            )]))
+            .await
+            .unwrap();
+
+        drop(shuffler);
+        assert!(
+            scratch_path.is_dir(),
+            "dropping the shuffler removed the directory the reader still reads from: {scratch_path:?}"
+        );
+        let partition = collect_partition(reader.as_ref(), 0).await.unwrap();
+        let vals: &Int32Array = partition.column_by_name("val").unwrap().as_primitive();
+        let mut values: Vec<i32> = vals.iter().map(|x| x.unwrap()).collect();
+        values.sort();
+        assert_eq!(values, vec![10, 30]);
+
+        drop(reader);
+        assert!(
+            !scratch_path.exists(),
+            "the scratch directory outlived the last reader holding it: {scratch_path:?}"
+        );
     }
 
     #[tokio::test]
@@ -2322,6 +2613,7 @@ mod tests {
             4,
             vec![2, 1, 1, 3, 0],
             0.0,
+            None,
             0,
             OffsetPreloadSource::Sidecar,
         )
@@ -2399,6 +2691,55 @@ mod tests {
         assert_eq!(window_values[5], Vec::<i32>::new());
     }
 
+    #[rstest]
+    #[case::forced(
+        OffsetPreloadSource::ForcedOnDemand,
+        DEFAULT_MAX_PRELOADED_OFFSETS_BYTES
+    )]
+    #[case::zero_cap(OffsetPreloadSource::Sidecar, 0)]
+    #[tokio::test]
+    async fn test_on_demand_offsets_single_partition(
+        #[case] offset_source: OffsetPreloadSource,
+        #[case] max_preloaded_offsets_bytes: usize,
+        #[values(1, 3)] num_batches: usize,
+    ) {
+        let dir = TempStrDir::default();
+        let output_dir = Path::from(dir.as_ref());
+        let expected_values: Vec<i32> = (1..=num_batches as i32 * 2).map(|v| v * 10).collect();
+        let batches = expected_values
+            .chunks(2)
+            .map(|values| make_batch(&[0, 0], values, None))
+            .collect();
+        let reader = TwoFileShuffler::new(output_dir.clone(), 1)
+            .with_batch_size_bytes(1)
+            .shuffle(batches_to_stream(batches))
+            .await
+            .unwrap();
+
+        let preloaded = collect_partition(reader.as_ref(), 0).await.unwrap();
+        let values: &Int32Array = preloaded["val"].as_primitive();
+        assert_eq!(values.values(), &expected_values);
+        drop(reader);
+
+        let on_demand = TwoFileShuffleReader::try_new_with_preload_limit(
+            Arc::new(ObjectStore::local()),
+            output_dir,
+            1,
+            num_batches as u64,
+            vec![expected_values.len() as u64],
+            0.0,
+            None,
+            max_preloaded_offsets_bytes,
+            offset_source,
+        )
+        .await
+        .unwrap();
+        assert_eq!(on_demand.partition_size(0).unwrap(), expected_values.len());
+        let partition = collect_partition(on_demand.as_ref(), 0).await.unwrap();
+        let values: &Int32Array = partition["val"].as_primitive();
+        assert_eq!(values.values(), &expected_values);
+    }
+
     #[tokio::test]
     async fn test_on_demand_offsets_window_falls_back_to_singleton() {
         let dir = TempStrDir::default();
@@ -2420,6 +2761,7 @@ mod tests {
             2,
             vec![1, 2, 1],
             0.0,
+            None,
             0,
             OffsetPreloadSource::Sidecar,
         )
@@ -2442,6 +2784,7 @@ mod tests {
             2,
             vec![1, 2, 1],
             0.0,
+            None,
             0,
             OffsetPreloadSource::Writer(vec![1, 2, 2, 2, 3, 4]),
         )
@@ -2457,6 +2800,46 @@ mod tests {
             .unwrap();
         let values: &Int32Array = partition["val"].as_primitive();
         assert_eq!(values.values(), &[20, 30]);
+    }
+
+    #[test]
+    fn test_shuffle_cgroup_defaults_and_env_precedence() {
+        assert_eq!(
+            default_shuffle_batch_bytes_for_limit(Some(256 * 1024 * 1024)),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            default_shuffle_batch_bytes_for_limit(Some(2 * 1024 * 1024 * 1024)),
+            DEFAULT_SHUFFLE_BATCH_BYTES
+        );
+        assert_eq!(
+            default_shuffle_batch_bytes_for_limit(None),
+            DEFAULT_SHUFFLE_BATCH_BYTES
+        );
+        assert_eq!(
+            parse_max_preloaded_offsets_bytes_for_limit(
+                Err(VarError::NotPresent),
+                Some(256 * 1024 * 1024)
+            )
+            .unwrap(),
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_max_preloaded_offsets_bytes_for_limit(
+                Err(VarError::NotPresent),
+                Some(2 * 1024 * 1024 * 1024)
+            )
+            .unwrap(),
+            DEFAULT_MAX_PRELOADED_OFFSETS_BYTES
+        );
+        assert_eq!(
+            parse_max_preloaded_offsets_bytes_for_limit(
+                Ok("12345".to_string()),
+                Some(256 * 1024 * 1024)
+            )
+            .unwrap(),
+            12345
+        );
     }
 
     #[rstest::rstest]
@@ -2520,6 +2903,7 @@ mod tests {
             2,
             vec![1, 2, 1],
             0.0,
+            None,
         )
         .await
         .unwrap();
@@ -2586,6 +2970,7 @@ mod tests {
             2,
             vec![1, 2, 1],
             0.0,
+            None,
             DEFAULT_MAX_PRELOADED_OFFSETS_BYTES,
             OffsetPreloadSource::ForcedOnDemand,
         )
@@ -2607,6 +2992,7 @@ mod tests {
             2,
             vec![1, 2, 1],
             0.0,
+            None,
             DEFAULT_MAX_PRELOADED_OFFSETS_BYTES,
             OffsetPreloadSource::Sidecar,
         )
@@ -3062,6 +3448,92 @@ mod tests {
         assert!(
             err.to_string().contains("null partition ID"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_default_shuffle_read_batch_readahead_for_limit() {
+        const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+        assert_eq!(default_shuffle_read_batch_readahead_for_limit(None), 16);
+        assert_eq!(default_shuffle_read_batch_readahead_for_limit(Some(0)), 1);
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(384 * 1024 * 1024)),
+            1
+        );
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(TWO_GIB - 1)),
+            1
+        );
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(TWO_GIB)),
+            16
+        );
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(8 * 1024 * 1024 * 1024)),
+            16
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ivf_shuffler_reader_respects_byte_bounded_batch_cap() {
+        use arrow_array::{FixedSizeListArray, UInt8Array};
+        use lance_arrow::FixedSizeListArrayExt;
+
+        // Verify byte-derived cap calculation under 384 MiB cgroup vs uncapped.
+        let (rows_384m, ra_384m) =
+            shuffle_read_batch_rows_and_readahead(520, Some(384 * 1024 * 1024));
+        assert_eq!(ra_384m, 1);
+        assert!(rows_384m <= 12_096 && rows_384m % 32 == 0);
+        let (rows_uncapped, ra_uncapped) = shuffle_read_batch_rows_and_readahead(520, None);
+        assert_eq!(ra_uncapped, 4);
+        assert!(rows_uncapped <= 16_128 && rows_uncapped % 32 == 0);
+
+        // Write a wide 512B code partition with more rows than one byte-bounded batch
+        // and verify IvfShufflerReader::read_partition never emits a full-partition batch.
+        let dir = TempStrDir::default();
+        let output_dir = Path::from(dir.as_ref());
+        let code_width = 512usize;
+        let num_rows = 20_000usize;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(PART_ID_COLUMN, DataType::UInt32, false),
+            Field::new(
+                "codes",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::UInt8, true)),
+                    code_width as i32,
+                ),
+                true,
+            ),
+        ]));
+        let part_ids = UInt32Array::from(vec![0u32; num_rows]);
+        let codes = FixedSizeListArray::try_new_from_values(
+            UInt8Array::from(vec![7u8; num_rows * code_width]),
+            code_width as i32,
+        )
+        .unwrap();
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(part_ids), Arc::new(codes)]).unwrap();
+
+        let shuffler = IvfShuffler::new(output_dir, 1);
+        let reader = shuffler
+            .shuffle(batches_to_stream(vec![batch]))
+            .await
+            .unwrap();
+        let mut stream = reader.read_partition(0).await.unwrap().unwrap();
+        let mut max_batch_rows = 0usize;
+        let mut total_rows = 0usize;
+        while let Some(b) = stream.try_next().await.unwrap() {
+            max_batch_rows = max_batch_rows.max(b.num_rows());
+            total_rows += b.num_rows();
+        }
+        assert_eq!(total_rows, num_rows);
+        let (expected_cap, _) = shuffle_read_batch_rows_and_readahead(
+            code_width,
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        );
+        assert!(
+            max_batch_rows <= expected_cap as usize,
+            "IvfShufflerReader emitted {max_batch_rows} rows, exceeding cap {expected_cap}"
         );
     }
 }

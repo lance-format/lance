@@ -16,16 +16,20 @@ package org.lance.ipc;
 import org.lance.Dataset;
 import org.lance.DocumentGranularity;
 import org.lance.WriteParams;
+import org.lance.index.Index;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.InvertedIndexParams;
+import org.lance.index.scalar.NGramIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
 
+import com.google.protobuf.CodedInputStream;
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -35,14 +39,23 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -50,11 +63,255 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class LanceScannerFullTextSearchTest {
 
   @Test
+  void testNamedFtsOptionsCopyAndReset() {
+    FullTextQuery query = FullTextQuery.match("hello", "doc");
+    FtsQueryOptions options = FtsQueryOptions.builder().indexName("raw_idx").build();
+    ScanOptions named = new ScanOptions.Builder().fullTextQuery(query, options).build();
+    ScanOptions.Builder copy = new ScanOptions.Builder(named);
+    assertEquals(Optional.of("raw_idx"), copy.build().getFullTextIndexName());
+    assertEquals(Optional.of(query), copy.build().getFullTextQuery());
+    assertTrue(copy.fullTextQuery(query).build().getFullTextIndexName().isEmpty());
+    assertTrue(
+        FtsQueryOptions.builder()
+            .indexName("raw_idx")
+            .indexName(null)
+            .build()
+            .getIndexName()
+            .isEmpty());
+    assertThrows(NullPointerException.class, () -> copy.fullTextQuery(query, null));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"full", "partial", "empty"})
+  void testNamedFtsSelection(String coverage) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, coverage)) {
+      FullTextQuery query =
+          FullTextQuery.match(
+              "hello", "doc", 1.0f, Optional.of(0), 50, FullTextQuery.Operator.OR, 0);
+      ScanOptions unnamed = new ScanOptions.Builder().fullTextQuery(query).build();
+      try (LanceScanner scanner = dataset.newScan(unnamed);
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(Arrays.asList(0, 2, 3), readIds(reader));
+      }
+
+      FtsQueryOptions options = FtsQueryOptions.builder().indexName("raw_idx").build();
+      ScanOptions named = new ScanOptions.Builder().fullTextQuery(query, options).build();
+      try (LanceScanner scanner = dataset.newScan(named);
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(Collections.singletonList(2), readIds(reader));
+      }
+      try (AsyncScanner scanner = AsyncScanner.create(dataset, named, allocator);
+          ArrowReader reader = scanner.scanBatchesAsync().get(10, TimeUnit.SECONDS)) {
+        assertEquals(Collections.singletonList(2), readIds(reader));
+      }
+
+      byte[] statistics = dataset.getFtsGlobalStatistics(query, options).toBytes();
+      assertEquals("raw_idx", statisticsIndexName(statistics));
+      assertArrayEquals(statistics, dataset.getFtsGlobalStatistics(query, options).toBytes());
+      assertArrayEquals(statistics, FtsGlobalStatistics.fromBytes(statistics).toBytes());
+      assertEquals(
+          "simple_idx", statisticsIndexName(dataset.getFtsGlobalStatistics(query).toBytes()));
+    }
+  }
+
+  @ParameterizedTest
+  @MethodSource("invalidNamedQueries")
+  void testInvalidNamedFtsSelection(FullTextQuery query, String indexName) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full")) {
+      if (indexName.equals("ngram_idx")) {
+        dataset.createIndex(
+            IndexOptions.builder(
+                    Collections.singletonList("doc"),
+                    IndexType.NGRAM,
+                    IndexParams.builder()
+                        .setScalarIndexParams(NGramIndexParams.builder().build())
+                        .build())
+                .withIndexName(indexName)
+                .build());
+      }
+      FtsQueryOptions options = FtsQueryOptions.builder().indexName(indexName).build();
+      RuntimeException error =
+          assertThrows(
+              RuntimeException.class,
+              () -> {
+                try (LanceScanner scanner =
+                        dataset.newScan(
+                            new ScanOptions.Builder().fullTextQuery(query, options).build());
+                    ArrowReader reader = scanner.scanBatches()) {
+                  reader.loadNextBatch();
+                }
+              });
+      assertTrue(
+          error.getMessage().contains(indexName.isEmpty() ? "index_name" : indexName),
+          error.getMessage());
+      if (query != null) {
+        RuntimeException statisticsError =
+            assertThrows(
+                RuntimeException.class, () -> dataset.getFtsGlobalStatistics(query, options));
+        assertTrue(
+            statisticsError.getMessage().contains(indexName.isEmpty() ? "index_name" : indexName),
+            statisticsError.getMessage());
+      }
+    }
+  }
+
+  static Stream<Arguments> invalidNamedQueries() {
+    return Stream.of(
+        Arguments.of(FullTextQuery.match("hello", "doc"), "missing_idx"),
+        Arguments.of(FullTextQuery.match("hello", "doc"), "ngram_idx"),
+        Arguments.of(FullTextQuery.match("hello", "doc"), ""),
+        Arguments.of(FullTextQuery.match("hello", "title"), "raw_idx"),
+        Arguments.of(
+            FullTextQuery.match("hello", "doc", DocumentGranularity.LIST_ELEMENT), "raw_idx"),
+        Arguments.of(FullTextQuery.multiMatch("hello", Arrays.asList("doc", "title")), "raw_idx"),
+        Arguments.of(null, "raw_idx"));
+  }
+
+  private static Dataset createNamedFtsDataset(BufferAllocator allocator, String coverage)
+      throws Exception {
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                Field.nullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("doc", ArrowType.Utf8.INSTANCE),
+                Field.nullable("title", ArrowType.Utf8.INSTANCE)));
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      IntVector ids = (IntVector) root.getVector("id");
+      VarCharVector docs = (VarCharVector) root.getVector("doc");
+      VarCharVector titles = (VarCharVector) root.getVector("title");
+      List<String> documents = Arrays.asList("hello world", null, "hello", "hello world");
+      for (int i = 0; i < documents.size(); i++) {
+        ids.setSafe(i, i);
+        if (documents.get(i) == null) {
+          docs.setNull(i);
+        } else {
+          docs.setSafe(i, documents.get(i).getBytes(StandardCharsets.UTF_8));
+        }
+        titles.setSafe(i, "hello".getBytes(StandardCharsets.UTF_8));
+      }
+      root.setRowCount(documents.size());
+      try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        writer.start();
+        writer.writeBatch();
+        writer.end();
+      }
+    }
+    Dataset dataset;
+    try (ArrowStreamReader reader =
+        new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator)) {
+      dataset =
+          Dataset.write()
+              .allocator(allocator)
+              .reader(reader)
+              .uri("memory://")
+              .maxRowsPerFile(2)
+              .execute();
+    }
+    try {
+      assertEquals(2, dataset.getFragments().size());
+      for (String tokenizer : Arrays.asList("simple", "raw")) {
+        IndexParams params =
+            IndexParams.builder()
+                .setScalarIndexParams(
+                    InvertedIndexParams.builder()
+                        .baseTokenizer(tokenizer)
+                        .stem(false)
+                        .removeStopWords(false)
+                        .withPosition(true)
+                        .build())
+                .build();
+        String name = tokenizer + "_idx";
+        IndexOptions.Builder builder =
+            IndexOptions.builder(Collections.singletonList("doc"), IndexType.INVERTED, params)
+                .withIndexName(name);
+        boolean partial = tokenizer.equals("raw") && coverage.equals("partial");
+        if (partial) {
+          builder.withFragmentIds(Collections.singletonList(dataset.getFragments().get(0).getId()));
+        } else if (tokenizer.equals("raw") && coverage.equals("empty")) {
+          builder.train(false);
+        }
+        Index index = dataset.createIndex(builder.build());
+        if (partial) {
+          dataset.commitExistingIndexSegments(name, "doc", Collections.singletonList(index));
+        }
+      }
+      return dataset;
+    } catch (Throwable error) {
+      dataset.close();
+      throw error;
+    }
+  }
+
+  private static List<Integer> readIds(ArrowReader reader) throws Exception {
+    List<Integer> ids = new ArrayList<>();
+    while (reader.loadNextBatch()) {
+      IntVector vector = (IntVector) reader.getVectorSchemaRoot().getVector("id");
+      for (int i = 0; i < vector.getValueCount(); i++) {
+        ids.add(vector.get(i));
+      }
+    }
+    Collections.sort(ids);
+    return ids;
+  }
+
+  private static String statisticsIndexName(byte[] statistics) throws Exception {
+    CodedInputStream payload = CodedInputStream.newInstance(statistics);
+    for (int tag; (tag = payload.readTag()) != 0; ) {
+      // FtsGlobalStatisticsProto.corpora = 4; FtsCorpusStatisticsProto.index_name = 1.
+      if (tag == 34) {
+        CodedInputStream corpus = CodedInputStream.newInstance(payload.readByteArray());
+        for (int corpusTag; (corpusTag = corpus.readTag()) != 0; ) {
+          if (corpusTag == 10) {
+            return corpus.readStringRequireUtf8();
+          }
+          corpus.skipField(corpusTag);
+        }
+      } else {
+        payload.skipField(tag);
+      }
+    }
+    throw new AssertionError("FTS statistics must identify their logical index");
+  }
+
+  @Test
   void testMatchQuery() throws Exception {
     runFtsQuery(
         "memory://fts_java_match",
         FullTextQuery.match("hello", "doc", DocumentGranularity.ROW),
         2L);
+  }
+
+  @ParameterizedTest
+  @MethodSource("globalStatisticsQueries")
+  void testGetFtsGlobalStatistics(FullTextQuery query, long expectedTotal) throws Exception {
+    runFtsQuery("memory://", query, expectedTotal, true);
+  }
+
+  static Stream<Arguments> globalStatisticsQueries() {
+    return Stream.of(
+        Arguments.of(FullTextQuery.match("hello", "doc", DocumentGranularity.ROW), 2L),
+        Arguments.of(FullTextQuery.phrase("hello world", "doc", 0), 1L),
+        Arguments.of(
+            FullTextQuery.boost(
+                FullTextQuery.match("hello", "doc"), FullTextQuery.match("world", "doc"), 0.3f),
+            2L));
+  }
+
+  @Test
+  void testFtsGlobalStatisticsTransport() {
+    byte[] original = {1, 2, 3};
+    FtsGlobalStatistics statistics = FtsGlobalStatistics.fromBytes(original);
+    original[0] = 9;
+    assertArrayEquals(new byte[] {1, 2, 3}, statistics.toBytes());
+    byte[] exported = statistics.toBytes();
+    exported[1] = 9;
+    assertArrayEquals(new byte[] {1, 2, 3}, statistics.toBytes());
+    assertThrows(NullPointerException.class, () -> FtsGlobalStatistics.fromBytes(null));
+    assertThrows(IllegalArgumentException.class, () -> FtsGlobalStatistics.fromBytes(new byte[0]));
   }
 
   @Test
@@ -181,6 +438,12 @@ class LanceScannerFullTextSearchTest {
   }
 
   private void runFtsQuery(String uri, FullTextQuery query, long expectedTotal) throws Exception {
+    runFtsQuery(uri, query, expectedTotal, false);
+  }
+
+  private void runFtsQuery(
+      String uri, FullTextQuery query, long expectedTotal, boolean verifyGlobalStatistics)
+      throws Exception {
     ScalarIndexParams indexParams =
         ScalarIndexParams.create(
             "inverted",
@@ -190,7 +453,8 @@ class LanceScannerFullTextSearchTest {
         query,
         expectedTotal,
         Arrays.asList("hello world", "hello lance", "other text"),
-        indexParams);
+        indexParams,
+        verifyGlobalStatistics);
   }
 
   private void runFtsQuery(
@@ -199,6 +463,17 @@ class LanceScannerFullTextSearchTest {
       long expectedTotal,
       List<String> documents,
       ScalarIndexParams scalarParams)
+      throws Exception {
+    runFtsQuery(uri, query, expectedTotal, documents, scalarParams, false);
+  }
+
+  private void runFtsQuery(
+      String uri,
+      FullTextQuery query,
+      long expectedTotal,
+      List<String> documents,
+      ScalarIndexParams scalarParams,
+      boolean verifyGlobalStatistics)
       throws Exception {
 
     Schema schema =
@@ -253,6 +528,24 @@ class LanceScannerFullTextSearchTest {
                         Collections.singletonList("title"), IndexType.INVERTED, indexParams)
                     .withIndexName("title_idx")
                     .build());
+
+            if (verifyGlobalStatistics) {
+              FtsGlobalStatistics statistics = dataset.getFtsGlobalStatistics(query);
+              byte[] encoded = statistics.toBytes();
+              assertTrue(encoded.length > 0);
+              assertArrayEquals(encoded, FtsGlobalStatistics.fromBytes(encoded).toBytes());
+              assertArrayEquals(encoded, dataset.getFtsGlobalStatistics(query).toBytes());
+              RuntimeException error =
+                  assertThrows(
+                      RuntimeException.class,
+                      () ->
+                          dataset.getFtsGlobalStatistics(
+                              FullTextQuery.multiMatch("hello", Arrays.asList("doc", "title"))));
+              assertTrue(
+                  error.getMessage().contains("requires exactly one indexed column"),
+                  error.getMessage());
+              assertThrows(NullPointerException.class, () -> dataset.getFtsGlobalStatistics(null));
+            }
 
             ScanOptions scanOptions = new ScanOptions.Builder().fullTextQuery(query).build();
 
