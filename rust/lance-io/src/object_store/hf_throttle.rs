@@ -14,6 +14,17 @@ use std::fmt::{Display, Formatter};
 /// Wraps the source of a Hugging Face rate-limit error so the retry loops can
 /// recognize it without parsing the error message.
 #[derive(Debug)]
+#[cfg(any(
+    test,
+    feature = "aws",
+    feature = "gcp",
+    feature = "azure",
+    feature = "oss",
+    feature = "tencent",
+    feature = "huggingface",
+    feature = "tos",
+    feature = "goosefs",
+))]
 pub struct HuggingFaceRateLimited {
     source: Box<dyn StdError + Send + Sync>,
 }
