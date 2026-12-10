@@ -126,11 +126,16 @@ mod tests {
 
     #[tokio::test]
     async fn read_table_deletion_file_separates_rebound_base_ids() {
-        let base_table = crate::test_util::test_commit_table(4, 1).await;
-        let dir_a = tempfile::tempdir().unwrap();
-        let dir_b = tempfile::tempdir().unwrap();
-        let uri_a = dir_a.path().to_str().unwrap().to_string();
-        let uri_b = dir_b.path().to_str().unwrap().to_string();
+        let root_dir = tempfile::tempdir().unwrap();
+        let dir_a = root_dir.path().join("base_a");
+        let dir_b = root_dir.path().join("base_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let base_table =
+            crate::test_util::test_commit_table_at_uri(root_dir.path().to_str().unwrap(), 4, 1)
+                .await;
+        let uri_a = dir_a.to_str().unwrap().to_string();
+        let uri_b = dir_b.to_str().unwrap().to_string();
 
         let file = DeletionFile {
             read_version: 1,
