@@ -242,14 +242,25 @@ impl AddDataFile {
     }
 
     /// Whether the file changes the values its fields hold.
-    pub fn is_data_change(&self) -> bool {
+    pub(super) fn is_data_change(&self) -> bool {
         self.data_change
+    }
+
+    /// Stop binding the fields `dropped` names, if the file can be adapted to
+    /// a drop (see [`Self::footprint`]). Returns whether the file still binds
+    /// any field.
+    pub(super) fn forget_dropped(&mut self, dropped: impl Fn(&FieldRef) -> bool) -> bool {
+        if !self.adapts_to_drops() {
+            return true;
+        }
+        let fields: Vec<FieldRef> = self.field_ids.iter().copied().filter(dropped).collect();
+        fields.into_iter().all(|field| self.forget_field(field))
     }
 
     /// Stop binding `field`, leaving its column in the file unread, the way a
     /// drop leaves the column of a fragment it finds already committed.
     /// Returns whether the file still binds any field.
-    pub(super) fn forget_field(&mut self, field: FieldRef) -> bool {
+    fn forget_field(&mut self, field: FieldRef) -> bool {
         let kept = |position: usize| self.field_ids.get(position) != Some(&field);
         // Columns past the field list are bound by no field, and stay. An
         // empty list is a v1 file, which binds columns by field id rather
@@ -279,7 +290,7 @@ impl AddDataFile {
     /// New values also supersede the field's overlays in a committed fragment;
     /// see [`Footprint::supersede_overlays`].
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        if self.fragment.committed().is_none() && self.is_v1() {
+        if self.fragment.committed().is_none() && !self.adapts_to_drops() {
             for field in self.field_ids.iter().copied() {
                 footprint.require_field(field);
             }
@@ -294,13 +305,15 @@ impl AddDataFile {
         }
     }
 
-    /// Whether the file is in the legacy V1 format, taking a version that
-    /// does not parse as one, since that is the stricter treatment.
-    pub(super) fn is_v1(&self) -> bool {
-        matches!(
-            self.file.file_version(),
-            Ok(ConcreteFileVersion::V1) | Err(_)
-        )
+    /// Whether a drop landing first can be adapted to by leaving the field
+    /// out: only in a fragment this set mints, and not in a legacy V1 file,
+    /// taking a version that does not parse as one.
+    fn adapts_to_drops(&self) -> bool {
+        self.fragment.committed().is_none()
+            && !matches!(
+                self.file.file_version(),
+                Ok(ConcreteFileVersion::V1) | Err(_)
+            )
     }
 }
 
