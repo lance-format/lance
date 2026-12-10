@@ -1412,6 +1412,7 @@ fn by_footprints(ours: &Operation, theirs: &Operation) -> Outcome {
 /// as it is to a plain drop, whichever form the cast and the write take.
 #[rstest]
 #[case::an_action_append_over_a_legacy_cast(append(), legacy_cast_c(), Conflicts)]
+#[case::an_action_append_over_a_legacy_cast_and_rename(append(), legacy_cast_c_to("d"), Conflicts)]
 #[case::an_action_append_over_an_action_cast(append(), action_cast_c(), Conflicts)]
 #[case::a_named_append_over_an_action_cast(named_append(), action_cast_c(), Conflicts)]
 #[case::an_action_append_over_a_drop(append(), drop_c(), Lands)]
@@ -1426,9 +1427,17 @@ fn test_a_write_into_a_new_fragment_over_a_cast(
 /// `c` replaced by a nullable field of the same name and a new id, as a
 /// legacy merge casting it installs.
 fn legacy_cast_c() -> Operation {
+    legacy_cast_c_to("c")
+}
+
+/// `c` replaced by a nullable field named `name` with a new id, as a legacy
+/// merge casting and renaming it installs.
+fn legacy_cast_c_to(name: &str) -> Operation {
     let read = table();
     let mut schema = read.schema.clone();
-    schema.mut_field_by_id(C).unwrap().id = read.schema.max_field_id().unwrap() + 1;
+    let field = schema.mut_field_by_id(C).unwrap();
+    field.id = read.schema.max_field_id().unwrap() + 1;
+    field.name = name.to_string();
     let fragments = read
         .fragments
         .iter()
