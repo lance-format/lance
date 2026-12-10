@@ -59,6 +59,7 @@ use crate::{
 mod binary_slices;
 pub(crate) mod chunked_read;
 mod decode_dispatch;
+mod decode_tasks;
 mod error_context;
 mod observed_tail;
 mod read_estimate;
@@ -2439,57 +2440,6 @@ impl DecodeEngine {
         let plan = self.build_plan(original, prepared, read_len, output_schema)?;
         self.store_cached_plan(is_base, plan.clone());
         Ok(plan)
-    }
-
-    async fn read_plan_tasks(
-        &self,
-        plan: &CachedProjectionPlan,
-        params: ReadBatchParams,
-        batch_size: u32,
-        filter: FilterExpression,
-    ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
-        self.read_plan_tasks_with_resources(plan, params, batch_size, filter, None)
-            .await
-    }
-
-    async fn read_plan_tasks_with_resources(
-        &self,
-        plan: &CachedProjectionPlan,
-        params: ReadBatchParams,
-        batch_size: u32,
-        filter: FilterExpression,
-        resources: Option<DecodeResources>,
-    ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
-        let tasks = if let Some(scheduler) = &plan.scheduler {
-            let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
-            let filter = if matches!(params, ReadBatchParams::Indices(_)) {
-                FilterExpression::no_filter()
-            } else {
-                filter
-            };
-            scheduler
-                .schedule_and_decode_with_resources(
-                    requested_rows,
-                    filter,
-                    batch_size,
-                    self.options.batch_size_bytes,
-                    self.scheduler.clone(),
-                    resources,
-                )
-                .await
-        } else {
-            self.read_prepared_tasks(
-                params,
-                batch_size,
-                plan.prepared.clone(),
-                plan.read_len,
-                filter,
-                resources,
-            )
-            .await
-        }
-        .map_err(|e| with_file_context(&self.path, e))?;
-        Ok(error_context::map_tasks(tasks, plan, self.path.clone()))
     }
 
     async fn read_stream_for_projection(
