@@ -48,7 +48,7 @@ use super::query_tokens::{
 use super::segments::{
     fts_completes_cutoff_ties, fts_segments_are_address_domain, matching_segments,
     open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
-    translate_legacy_row_ids,
+    translate_legacy_hits, translate_legacy_row_ids,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -843,10 +843,10 @@ impl ExecutionPlan for MatchQueryExec {
                     &segments,
                     pre_filter.as_ref(),
                     address_domain,
-                    &metrics,
                     |position, _| position,
                 )
                 .await;
+                metrics.record_segments_skipped(indices.len() - positions.len());
                 let memory = positions
                     .iter()
                     .any(|&i| !indices[i].is_legacy())
@@ -874,10 +874,8 @@ impl ExecutionPlan for MatchQueryExec {
                 .await
                 .map_err(native_search_error)?;
                 if !address_domain {
-                    translate_legacy_row_ids(&ds_for_scope, &mut hits.rows, |hit| {
-                        &mut hit.document
-                    })
-                    .await?;
+                    translate_legacy_hits(&ds_for_scope, &mut hits.rows, |hit| &mut hit.document)
+                        .await?;
                 }
                 located_documents_batch(
                     hits,
@@ -926,7 +924,7 @@ impl ExecutionPlan for MatchQueryExec {
                     document.score.0 *= query.boost;
                 }
                 if !address_domain {
-                    translate_legacy_row_ids(&ds_for_scope, &mut documents.rows, |doc| doc).await?;
+                    translate_legacy_row_ids(&ds_for_scope, &mut documents.rows).await?;
                 }
                 native_scored_documents_batch(
                     schema,

@@ -745,7 +745,7 @@ impl ExecutionPlan for PhraseQueryExec {
                 }
             }
             if !address_domain {
-                translate_legacy_row_ids(&ds_for_scope, &mut documents.rows, |doc| doc).await?;
+                translate_legacy_row_ids(&ds_for_scope, &mut documents.rows).await?;
             }
             metrics.baseline_metrics.record_output(documents.len());
             let batch = native_scored_documents_batch(

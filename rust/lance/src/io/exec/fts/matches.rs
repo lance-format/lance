@@ -26,10 +26,10 @@ use super::segments::{cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for
 use super::selection::FtsIndexMetrics;
 
 #[derive(Clone)]
-pub(super) struct PreparedMatch {
-    pub(super) query: Arc<PreparedBm25Query>,
-    pub(super) params: Arc<FtsSearchParams>,
-    pub(super) operator: Operator,
+pub struct PreparedMatch {
+    pub query: Arc<PreparedBm25Query>,
+    pub params: Arc<FtsSearchParams>,
+    pub operator: Operator,
 }
 
 impl PreparedMatch {
@@ -122,6 +122,13 @@ pub(super) fn finalize_scored_documents<D>(
     }
 }
 
+/// Complete cutoff ties in `(score DESC, _rowaddr ASC)` order before applying
+/// the requested limit. Equal hits within one row keep their input order,
+/// including distinct `ListElement` hits.
+pub fn rerank_scored_documents(documents: &mut Vec<ScoredDoc>, rerank: bool, limit: Option<usize>) {
+    finalize_scored_documents(documents, rerank, limit, |doc| doc);
+}
+
 /// The `(identity, score)` batch an FTS node emits, in
 /// [`FTS_SCHEMA`](lance_index::scalar::inverted::FTS_SCHEMA)'s `_rowaddr`
 /// domain.
@@ -137,7 +144,7 @@ pub(super) fn scored_documents_batch(
     rerank: bool,
     limit: Option<usize>,
 ) -> Result<RecordBatch> {
-    finalize_scored_documents(&mut documents, rerank, limit, |doc| doc);
+    rerank_scored_documents(&mut documents, rerank, limit);
     build_scored_documents_batch(schema, documents.iter())
 }
 

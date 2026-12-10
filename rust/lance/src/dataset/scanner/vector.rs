@@ -35,7 +35,6 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
 use lance_core::{ROW_ADDR, ROW_ID};
-use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
 use lance_index::scalar::expression::ScalarIndexExpr;
@@ -51,6 +50,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
+use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
     validate_distance_type_for,
@@ -76,17 +76,6 @@ use super::{DEFAULT_XTR_OVERFETCH, FilterPlan, PlannedFilteredScan, Scanner};
 /// Estimated vector bytes above which an unindexed nearest query warns about brute-force
 /// search. Matches the flat FTS warning threshold (`BYTES_ACCUMULATED_WARNING_THRESHOLD`).
 const FLAT_SEARCH_WARN_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Preserve the existing candidate scale for other quantized cosine indexes.
-fn declared_cosine_index_scale(segments: &[IndexMetadata]) -> f32 {
-    let quantized_as_l2 = segments.iter().any(|segment| {
-        segment.index_details.as_ref().is_some_and(|details| {
-            let index_type = crate::index::vector::details::derive_vector_index_type(details);
-            index_type.ends_with("PQ") || index_type.ends_with("SQ") || index_type.ends_with("RQ")
-        })
-    });
-    if quantized_as_l2 { 2.0 } else { 1.0 }
-}
 
 #[derive(Clone)]
 pub(super) struct VectorRefinement {
@@ -829,23 +818,14 @@ impl Scanner {
         query: &Query,
         segments: &[IndexMetadata],
     ) -> Result<(f32, f32)> {
-        if query.metric_type != Some(MetricType::Cosine) {
+        let Some(metric @ MetricType::Cosine) = query.metric_type else {
             return Ok((1.0, 1.0));
-        }
+        };
         let types = self
             .dataset
             .vector_index_types_for_segments(&query.column, segments)
             .await?;
-        if types.contains(&IndexType::IvfRq) {
-            // RaBitQ scores use squared L2 on unit vectors. The ANN node,
-            // including remote consumers, continues to use those units.
-            Ok((2.0, 0.5))
-        } else if types.contains(&IndexType::IvfFlat) {
-            // A raw commit can declare a different type from the physical index.
-            Ok((1.0, 1.0))
-        } else {
-            Ok((declared_cosine_index_scale(segments), 1.0))
-        }
+        Ok(vector_index_distance_scales(metric, types, segments))
     }
 
     async fn batch_indexed_vector_search(

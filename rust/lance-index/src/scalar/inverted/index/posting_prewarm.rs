@@ -1259,7 +1259,8 @@ impl PostingListReader {
                 PositionsLayout::LegacyPerDoc => {
                     let batch = self
                         .reader
-                        .get().await?
+                        .for_query(Some(metrics))
+                        .await?
                         .read_range(self.posting_list_range(token_id), Some(&[POSITION_COL]))
                         .await
                         .map_err(|e| match e {
@@ -1271,17 +1272,15 @@ impl PostingListReader {
                     )
                 }
                 PositionsLayout::SharedStream(codec) => {
-                    if whole_positions::enabled() && !self.is_legacy_layout() {
-                        let reader = self.reader.get().await?;
-                        if let Some(stream) = whole_positions::try_read(
-                            reader.as_ref(), token_id, codec,
-                        ).await? {
-                            return Ok(Positions::new(CompressedPositionStorage::SharedStream(stream)));
-                        }
+                    let reader = self.reader.for_query(Some(metrics)).await?;
+                    if whole_positions::enabled()
+                        && !self.is_legacy_layout()
+                        && let Some(stream) =
+                            whole_positions::try_read(reader.as_ref(), token_id, codec).await?
+                    {
+                        return Ok(Positions::new(CompressedPositionStorage::SharedStream(stream)));
                     }
-                    let batch = self
-                        .reader
-                        .get().await?
+                    let batch = reader
                         .read_range(
                             self.posting_list_range(token_id),
                             Some(&[COMPRESSED_POSITION_COL, POSITION_BLOCK_OFFSET_COL]),

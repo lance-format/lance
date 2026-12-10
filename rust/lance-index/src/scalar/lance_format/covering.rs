@@ -5,6 +5,7 @@ use std::{ops::Range, sync::Arc};
 
 use bytes::Bytes;
 use futures::{FutureExt, future::BoxFuture};
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result, cache::LanceCache, deepsize::DeepSizeOf};
 use lance_encoding::{
     EncodingsIo,
@@ -189,7 +190,8 @@ impl CoveringFile {
             .bytes
             .saturating_add(ranges.capacity() * size_of::<(u64, Bytes)>());
         let io = Arc::new(ColumnIo {
-            ranges,
+            ranges: Arc::new(ranges),
+            io_stats: None,
             // A small-file reader may already own the entire object. Keep only
             // the scheduler so that an unrelated column cannot stay resident.
             scheduler: self.scheduler.clone(),
@@ -205,15 +207,23 @@ impl CoveringFile {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ColumnIo {
-    ranges: Vec<(u64, Bytes)>,
+    ranges: Arc<Vec<(u64, Bytes)>>,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
     scheduler: Arc<ScanScheduler>,
     path: Path,
     file_size: u64,
 }
 
 impl EncodingsIo for ColumnIo {
+    fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Option<Arc<dyn EncodingsIo>> {
+        Some(Arc::new(Self {
+            io_stats: Some(stats),
+            ..self.clone()
+        }))
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,
@@ -252,8 +262,13 @@ impl EncodingsIo for ColumnIo {
         }
         let scheduler = self.scheduler.clone();
         let path = self.path.clone();
+        let io_stats = self.io_stats.clone();
         async move {
             let file = scheduler.open_file_for_ranges(&path).await?;
+            let file = match io_stats {
+                Some(stats) => file.with_io_stats(stats),
+                None => file,
+            };
             let values = LanceEncodingsIo::new(file)
                 .submit_request(missing, priority)
                 .await?;

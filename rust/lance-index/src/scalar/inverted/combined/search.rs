@@ -86,6 +86,7 @@ pub async fn combined_fields_search(
     // then assemble `loaded` and `length_sources` in canonical
     // column → index → partition order so `dl'` and `tf'` float sums remain
     // bit-identical to the sequential load order.
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let mut partition_tasks = Vec::new();
     for column in columns {
         let weight = column.weight;
@@ -94,6 +95,7 @@ pub async fn combined_fields_search(
             for partition in &index.partitions {
                 let mask_part = mask_seg.clone();
                 let partition = partition.clone();
+                let io_stats = io_stats.clone();
                 let is_legacy = partition.is_legacy();
                 let term_token_ids: Vec<(usize, u32)> = terms
                     .iter()
@@ -114,7 +116,7 @@ pub async fn combined_fields_search(
                         }
                     });
                     let (docs, postings) = tokio::try_join!(
-                        partition.docs.address_keyed(),
+                        partition.docs.address_keyed_with_io_stats(io_stats),
                         try_join_all(posting_futs),
                     )?;
                     Result::Ok((weight, docs, is_legacy, mask_part, postings))

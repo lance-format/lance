@@ -66,7 +66,9 @@ impl FileFragment {
             .await
     }
 
-    pub(crate) async fn open_with_io_stats(
+    /// Open the fragment and attribute current-format data-file I/O to `io_stats`.
+    #[doc(hidden)]
+    pub async fn open_with_io_stats(
         &self,
         projection: &Schema,
         read_config: FragReadConfig,
