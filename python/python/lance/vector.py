@@ -34,7 +34,7 @@ def _normalize_vectors(vectors, ndim):
             ndim = vectors.shape[1]
         else:
             ndim = len(next(iter(vectors)))
-    values = np.array(vectors, dtype="float32").ravel()
+    values = np.array(vectors, dtype="float32", order="C").ravel()
     return pa.FixedSizeListArray.from_arrays(values, list_size=ndim)
 
 
