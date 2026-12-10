@@ -19,7 +19,7 @@ use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
-use lance_table::format::Fragment;
+use lance_table::format::{DataFile, Fragment};
 use object_store::path::Path;
 use tracing::info;
 
@@ -96,6 +96,7 @@ fn balanced_row_counts(total_rows: usize, max_rows_per_file: usize) -> VecDeque<
 
 #[allow(clippy::too_many_arguments)]
 async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
+    version: ConcreteFileVersion,
     dataset: Option<&Table>,
     object_store: Arc<ObjectStore>,
     base_dir: &Path,
@@ -115,6 +116,10 @@ where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
     OpenWriterFuture: Future<Output = Result<Box<dyn GenericWriter>>> + Send,
 {
+    // A reserved name can be shared by retries; neither its final file nor
+    // its sidecars are exclusively owned by this attempt.
+    let has_exclusive_file_ownership = preassigned_data_file_name.is_none();
+    let mut cleanup_fragment = Fragment::new(0);
     let options = WriterOptions {
         source_store_registry: dataset
             .map(|ds| ds.session().store_registry())
@@ -209,6 +214,14 @@ where
 
                     if writer.is_none() {
                         let (new_writer, new_fragment) = writer_generator.new_writer().await?;
+                        if has_exclusive_file_ownership {
+                            // Dedicated sidecars can finish during `write`, before
+                            // `finish` adds this file to the returned fragments.
+                            let (path, base_id) = new_writer.data_file_path();
+                            let mut data_file = DataFile::new_unstarted(path, version);
+                            data_file.base_id = base_id;
+                            cleanup_fragment.files.push(data_file);
+                        }
                         params.progress.begin(&new_fragment).await?;
                         writer = Some(new_writer);
                         fragments.push(new_fragment);
@@ -342,8 +355,7 @@ where
                     })?;
                     last_fragment.physical_rows = Some(num_rows as usize);
                     last_fragment.files.push(data_file);
-                    // Notify after pushing the data file so it's tracked for cleanup
-                    // if the callback fails.
+                    // Progress observers only see complete data-file metadata.
                     let completed_fragment = fragments.last().ok_or_else(|| {
                         Error::internal("Writer completed a file without a fragment")
                     })?;
@@ -381,7 +393,7 @@ where
             &object_store,
             base_dir,
             cleanup_bases.as_deref(),
-            &fragments,
+            std::slice::from_ref(&cleanup_fragment),
         )
         .await;
         return Err(e);
@@ -395,7 +407,7 @@ where
                 &object_store,
                 base_dir,
                 cleanup_bases.as_deref(),
-                &fragments,
+                std::slice::from_ref(&cleanup_fragment),
             )
             .await;
             return Err(e);
@@ -409,14 +421,13 @@ where
                 let last_fragment = fragments.last_mut().unwrap();
                 last_fragment.physical_rows = Some(num_rows as usize);
                 last_fragment.files.push(data_file);
-                // Notify after pushing the data file so it's tracked for cleanup
-                // if the callback fails.
+                // Progress observers only see complete data-file metadata.
                 if let Err(e) = params.progress.complete(last_fragment).await {
                     cleanup_data_fragments(
                         &object_store,
                         base_dir,
                         cleanup_bases.as_deref(),
-                        &fragments,
+                        std::slice::from_ref(&cleanup_fragment),
                     )
                     .await;
                     return Err(e);
@@ -435,7 +446,7 @@ where
                     &object_store,
                     base_dir,
                     cleanup_bases.as_deref(),
-                    &fragments,
+                    std::slice::from_ref(&cleanup_fragment),
                 )
                 .await;
                 return Err(e);
@@ -792,6 +803,7 @@ pub async fn write_fragments_direct(
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => None,
     };
     do_write_fragments_impl(
+        version,
         dataset,
         object_store,
         base_dir,
@@ -831,10 +843,12 @@ fn validate_external_blob_write_params(params: &WriteParams) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::Mutex;
 
     use super::super::{WriteProgressFn, file::open_current_writer};
     use super::*;
+    use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
     use lance_core::cache::LanceCache;
     use lance_encoding::{
         constants::{
@@ -849,7 +863,160 @@ mod tests {
         stream::RecordBatchStreamAdapter,
         utils::CachedFileSize,
     };
-    use lance_table::format::DataFile;
+
+    #[rstest::rstest]
+    #[case::active_writer(1, None, false)]
+    #[case::completed_and_active_writers(3, None, false)]
+    #[case::routed_dataset_root(3, Some(true), false)]
+    #[case::routed_data_directory(3, Some(false), false)]
+    #[case::reserved_file(1, None, true)]
+    #[tokio::test]
+    async fn failed_fragment_write_reclaims_blob_sidecars(
+        #[case] batch_count: usize,
+        #[case] target_is_dataset_root: Option<bool>,
+        #[case] has_reserved_file: bool,
+    ) {
+        let field = blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default()
+                .with_inline_size_threshold(4)
+                .with_dedicated_size_threshold(NonZeroUsize::new(16).unwrap()),
+        );
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![field]));
+        let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        let mut blobs = BlobArrayBuilder::new(1);
+        blobs.push_bytes([7; 32]).unwrap();
+        let batch =
+            RecordBatch::try_new(arrow_schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+        let store = Arc::new(ObjectStore::memory());
+        let base = Path::from("table");
+        let target_store = Arc::new(ObjectStore::memory());
+        let target_base = Path::from("target");
+        let target_bases = target_is_dataset_root.map(|is_dataset_root| {
+            vec![TargetBaseInfo {
+                base_id: 1,
+                object_store: target_store.clone(),
+                base_dir: target_base.clone(),
+                is_dataset_root,
+            }]
+        });
+        let (payload_store, data_dir) = match target_is_dataset_root {
+            Some(is_dataset_root) => (
+                target_store,
+                if is_dataset_root {
+                    target_base.join(DATA_DIR)
+                } else {
+                    target_base
+                },
+            ),
+            None => (store.clone(), base.clone().join(DATA_DIR)),
+        };
+        let preassigned_data_file_name =
+            has_reserved_file.then(|| Arc::new("reserved.lance".into()));
+
+        // Keep a successful write's data and sidecar in the same directory.
+        write_fragments(
+            ConcreteFileVersion::V2_3,
+            None,
+            store.clone(),
+            &base,
+            schema.clone(),
+            Box::pin(RecordBatchStreamAdapter::new(
+                arrow_schema.clone(),
+                futures::stream::iter([Ok(batch.clone())]),
+            )),
+            WriteParams::default(),
+            FragmentWriteOptions {
+                target_bases_info: target_bases.clone(),
+                preassigned_data_file_name: preassigned_data_file_name.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let before = payload_store
+            .inner
+            .list(Some(&data_dir))
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(before.len(), 2);
+        let mut retained_bytes = Vec::with_capacity(before.len());
+        for path in &before {
+            retained_bytes.push(payload_store.read_one_all(path).await.unwrap());
+        }
+
+        let batches = futures::stream::iter((0..batch_count).map(move |_| Ok(batch.clone())));
+        let failing_store = payload_store.clone();
+        let failing_dir = data_dir.clone();
+        let failure = futures::stream::once(async move {
+            let objects = failing_store
+                .inner
+                .list(Some(&failing_dir))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                objects
+                    .iter()
+                    .filter(|meta| meta.location.as_ref().ends_with(".blob"))
+                    .count(),
+                if has_reserved_file {
+                    1
+                } else {
+                    batch_count + 1
+                },
+                "dedicated sidecars must exist before the input fails"
+            );
+            Err(Error::External {
+                source: "injected stream failure".into(),
+            })
+        });
+        let error = write_fragments(
+            ConcreteFileVersion::V2_3,
+            None,
+            store,
+            &base,
+            schema,
+            Box::pin(RecordBatchStreamAdapter::new(
+                arrow_schema,
+                batches.chain(failure),
+            )),
+            WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            },
+            FragmentWriteOptions {
+                target_bases_info: target_bases,
+                preassigned_data_file_name,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::External { .. }), "{error}");
+        assert!(error.to_string().contains("injected stream failure"));
+        let after = payload_store
+            .inner
+            .list(Some(&data_dir))
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            after, before,
+            "only the failed write's objects are reclaimed"
+        );
+        for (path, expected) in before.iter().zip(retained_bytes) {
+            assert_eq!(
+                payload_store.read_one_all(path).await.unwrap(),
+                expected,
+                "a successful write's contents must survive"
+            );
+        }
+    }
 
     #[rstest::rstest]
     #[case::chunked_at_limit(false, 128, &[3, 3])]
