@@ -838,7 +838,13 @@ most 150, otherwise a lookup in the table). With <code>SQL_RUNTIME_FILTERS</code
 default) the join hands that filter to the Lance scans below its other
 input, which apply it before the rows go further: comparisons with constants
 and lists of keys join the scan's own Lance filter, so Lance decodes the
-scan's other columns only for the rows that pass. The rest (lookups in the
+scan's other columns only for the rows that pass. Bounds over floating-point
+keys are the exception: Lance's ZoneMap index orders NaN unlike DataFusion,
+which puts -NaN before and NaN after every other value, so it could skip
+rows they keep. They are evaluated on the scan's batches instead, and for
+the same reason a query's own ranges over floating-point columns (<code>&lt;</code>, <code>&lt;=</code>,
+<code>&gt;</code>, <code>&gt;=</code>, <code>BETWEEN</code>) run above the scan rather than in Lance. Equality and
+lists of floating-point keys still run in Lance. The rest (lookups in the
 join's table) is evaluated on each batch the scan returns, one filter at a
 time on the rows the ones before it kept, and only while it pays. A scan
 judges a filter on each 65,536 rows it evaluates: if the rows it removed
@@ -1420,8 +1426,11 @@ are ready, and for metadata statements. A query whose scans do not all know
 their stored size and rows is not estimated: <code>auto</code> uses the fallback mode,
 <code>single</code>. An explicitly requested mode is never replaced; when the estimates
 expect it to run out of memory or spill space, or to pass its deadline, the
-decision carries warnings instead. <code>streaming</code> always distributes (on a node
-with a pool). The response's <code>execution</code> reports the decision: its reason,
+decision carries warnings instead. <code>streaming</code> always distributes on a node
+with a pool and at least two ready members. With fewer, an explicitly
+requested <code>streaming</code> or <code>scales</code> keeps its mode and runs as one task on its
+owner, and the decision (and <code>EXPLAIN</code>) warns that the mode needs at least two
+ready members. The response's <code>execution</code> reports the decision: its reason,
 the estimate with its range, breakdown and memory, every candidate with its
 estimate and feasibility, warnings and, for distributed modes, the stages and
 their task counts.</p>
