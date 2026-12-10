@@ -163,8 +163,11 @@ async fn test_single_binary_sort_keeps_specialized_merge() {
     assert_eq!(scan.try_into_batch().await.unwrap(), expected);
 }
 
+#[rstest]
+#[case::single(false)]
+#[case::prefix(true)]
 #[tokio::test]
-async fn test_byte_key_ordering_served_by_btree() {
+async fn test_byte_key_ordering_served_by_btree(#[case] prefix: bool) {
     let batch = record_batch!(
         ("id", Int32, [0, 1, 2, 3, 4]),
         ("key", Utf8, ["cat", "a long sort key", "z", "b", "d"])
@@ -192,9 +195,13 @@ async fn test_byte_key_ordering_served_by_btree() {
         .await
         .unwrap();
 
+    let mut ordering = vec![ColumnOrdering::asc_nulls_last("key".into())];
+    if prefix {
+        ordering.push(ColumnOrdering::desc_nulls_last("id".into()));
+    }
     let mut scan = dataset.scan();
     scan.ordered_index(OrderedIndexMode::Required)
-        .order_by(Some(vec![ColumnOrdering::asc_nulls_last("key".into())]))
+        .order_by(Some(ordering))
         .unwrap()
         .limit(Some(3), None)
         .unwrap();
@@ -204,4 +211,18 @@ async fn test_byte_key_ordering_served_by_btree() {
     let output = scan.try_into_batch().await.unwrap();
     assert_eq!(output.schema(), schema);
     assert_eq!(output, expected);
+    if prefix {
+        assert!(plan.contains("SortExec: TopK(fetch=3)"), "{plan}");
+        assert!(plan.contains("sort_prefix=[key@0 ASC"), "{plan}");
+        assert_eq!(
+            sort_key_types(&scan.create_plan().await.unwrap()),
+            Some(vec![DataType::Utf8, DataType::Int32])
+        );
+        scan.ordered_index(OrderedIndexMode::Off);
+        assert_eq!(
+            sort_key_types(&scan.create_plan().await.unwrap()),
+            Some(vec![DataType::Utf8View, DataType::Int32])
+        );
+        assert_eq!(scan.try_into_batch().await.unwrap(), expected);
+    }
 }
