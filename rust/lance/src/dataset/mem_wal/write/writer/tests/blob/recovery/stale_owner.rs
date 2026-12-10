@@ -66,10 +66,11 @@ enum Base {
 async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case] retry: bool) {
     let mut fixture = Fixture::new(blob_row(90, b"base")).await;
     let root_uri = fixture.uri.clone();
+    let branch_name = "ingest";
     if matches!(base, Base::Branch) {
         fixture.dataset = fixture
             .dataset
-            .create_branch("ingest", 1, None)
+            .create_branch(branch_name, 1, None)
             .await
             .unwrap();
         fixture.uri = fixture.dataset.uri().to_string();
@@ -119,7 +120,9 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
                 .is_none()
         );
         assert!(
-            Dataset::open(&fixture.uri)
+            DatasetBuilder::from_uri(&root_uri)
+                .with_branch(branch_name, None)
+                .load()
                 .await
                 .unwrap()
                 .schema()
