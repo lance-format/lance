@@ -25,9 +25,11 @@ use lance_file::version::ConcreteFileVersion;
 use lance_index::is_system_index;
 use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_io::object_store::ObjectStore;
 use lance_table::format::IndexMetadata;
 use lance_table::transaction::RewriteGroup;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::optimize::{IndexRemapper, IndexRemapperOptions};
@@ -416,19 +418,55 @@ impl LanceIndexStoreExt for LanceIndexStore {
     }
 
     async fn from_dataset_for_existing(dataset: &Dataset, index: &IndexMetadata) -> Result<Self> {
-        let index_dir = dataset
-            .indice_files_dir(index)?
-            .join(index.uuid.to_string());
-        let cache = dataset
+        open_index_store(dataset, index, None).await
+    }
+}
+
+/// The read schedulers shared by the segments of a single pruning predicate.
+#[derive(Default)]
+pub(crate) struct IndexReadSchedulers {
+    stores: Mutex<Vec<(Arc<ObjectStore>, LanceIndexStore)>>,
+}
+
+pub(crate) async fn open_index_store(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    let index_dir = dataset
+        .indice_files_dir(index)?
+        .join(index.uuid.to_string());
+    let cache = Arc::new(
+        dataset
             .table_state
             .metadata_cache
-            .file_metadata_cache(&index_dir);
-        let format_version = dataset_format_version(dataset);
-        let object_store = dataset.object_store_for_index(index).await?;
-        let store =
-            Self::with_format_version(object_store, index_dir, Arc::new(cache), format_version);
-        Ok(store.with_file_sizes(index.file_size_map()))
-    }
+            .file_metadata_cache(&index_dir),
+    );
+    let format_version = dataset_format_version(dataset);
+    let object_store = dataset.object_store_for_index(index).await?;
+    let store = if let Some(shared) = shared {
+        // Base IDs can resolve to the same store. Compare the resolved bindings so
+        // separately configured stores each keep their own I/O settings.
+        let mut stores = shared.stores.lock().await;
+        if let Some((_, index_store)) = stores
+            .iter()
+            .find(|(store, _)| Arc::ptr_eq(store, &object_store))
+        {
+            index_store.for_index_dir(index_dir, cache)
+        } else {
+            let index_store = LanceIndexStore::with_format_version(
+                object_store.clone(),
+                index_dir,
+                cache,
+                format_version,
+            );
+            stores.push((object_store, index_store.clone()));
+            index_store
+        }
+    } else {
+        LanceIndexStore::with_format_version(object_store, index_dir, cache, format_version)
+    };
+    Ok(store.with_file_sizes(index.file_size_map()))
 }
 
 #[cfg(test)]

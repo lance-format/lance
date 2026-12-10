@@ -22,12 +22,12 @@
 //! terms of a lock. The trait [CommitLock] can be implemented as a simpler
 //! alternative to [CommitHandler].
 
+use std::fmt::Debug;
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::{fmt::Debug, fs::DirEntry};
 
 use super::manifest::write_manifest;
 use bytes::{Bytes, BytesMut};
@@ -355,6 +355,30 @@ async fn current_manifest_path(
     if object_store.has_direct_local_paths() {
         if let Ok(Some(location)) = current_manifest_local(base) {
             return Ok(location);
+        }
+    } else if let Some(filenames) = object_store
+        .scoped_local_file_names(&base.clone().join(VERSIONS_DIR))
+        .await?
+    {
+        if let Ok(Some((version, _, naming_scheme))) =
+            latest_local_manifest(filenames.into_iter().map(Ok))
+        {
+            let path = naming_scheme.manifest_path(base, version);
+            match object_store.stat(&path).await {
+                Ok(meta) => {
+                    return Ok(ManifestLocation {
+                        version,
+                        path,
+                        size: Some(meta.size),
+                        naming_scheme,
+                        e_tag: meta.e_tag,
+                        identity: None,
+                        last_modified: None,
+                    });
+                }
+                Err(ObjectStoreError::NotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     } else if uses_version_hint(object_store)
         && let Some(location) = read_version_hint_and_probe(object_store, base).await
@@ -686,17 +710,30 @@ async fn resolve_version_from_listing(
 // method only gets the metadata for the found latest manifest.
 fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocation>> {
     let path = lance_io::local::to_local_path(&base.clone().join(VERSIONS_DIR));
-    let entries = std::fs::read_dir(path)?;
+    let filenames = std::fs::read_dir(&path)?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()));
+    let Some((version, filename, naming_scheme)) = latest_local_manifest(filenames)? else {
+        return Ok(None);
+    };
+    let metadata = std::fs::symlink_metadata(std::path::Path::new(&path).join(filename))?;
+    Ok(Some(ManifestLocation {
+        version,
+        path: naming_scheme.manifest_path(base, version),
+        size: Some(metadata.len()),
+        naming_scheme,
+        e_tag: Some(get_etag(&metadata)),
+        identity: None,
+        last_modified: None,
+    }))
+}
 
-    let mut latest_entry: Option<(u64, DirEntry, ManifestNamingScheme)> = None;
-
-    let mut scheme: Option<ManifestNamingScheme> = None;
-
-    for entry in entries {
-        let entry = entry?;
-        let filename_raw = entry.file_name();
-        let filename = filename_raw.to_string_lossy();
-
+fn latest_local_manifest(
+    filenames: impl Iterator<Item = io::Result<String>>,
+) -> io::Result<Option<(u64, String, ManifestNamingScheme)>> {
+    let mut latest: Option<(u64, String, ManifestNamingScheme)> = None;
+    let mut scheme = None;
+    for filename in filenames {
+        let filename = filename?;
         let Some(entry_scheme) = ManifestNamingScheme::detect_scheme(&filename) else {
             // Need to ignore temporary files, such as
             // .tmp_7.manifest_9c100374-3298-4537-afc6-f5ee7913666d
@@ -721,29 +758,14 @@ fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocatio
             continue;
         };
 
-        if let Some((latest_version, _, _)) = &latest_entry {
-            if version > *latest_version {
-                latest_entry = Some((version, entry, entry_scheme));
-            }
-        } else {
-            latest_entry = Some((version, entry, entry_scheme));
+        if latest
+            .as_ref()
+            .is_none_or(|(latest, _, _)| version > *latest)
+        {
+            latest = Some((version, filename, entry_scheme));
         }
     }
-
-    if let Some((version, entry, naming_scheme)) = latest_entry {
-        let metadata = entry.metadata()?;
-        Ok(Some(ManifestLocation {
-            version,
-            path: naming_scheme.manifest_path(base, version),
-            size: Some(metadata.len()),
-            naming_scheme,
-            e_tag: Some(get_etag(&metadata)),
-            identity: None,
-            last_modified: None,
-        }))
-    } else {
-        Ok(None)
-    }
+    Ok(latest)
 }
 
 fn list_manifests<'a>(

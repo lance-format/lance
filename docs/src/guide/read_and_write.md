@@ -546,6 +546,92 @@ for batch in ds.to_batches(columns=["image"], filter="label = 10"):
 Unsurprisingly, `lance.LanceDataset.to_batches` takes the same parameters
 as `lance.LanceDataset.to_table` function.
 
+#### Read a nested field in Python
+
+Pass the dotted path of a struct field in `columns`. The list form uses the
+full path as the output column name. To choose an alias, pass a dictionary
+from output names to SQL expressions. A null struct yields a null field value.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import lance
+import pyarrow as pa
+
+data = pa.table(
+    {
+        "metadata": [
+            {"quality_score": 90, "source": "web"},
+            None,
+            {"quality_score": 70, "source": "file"},
+        ]
+    }
+)
+
+with TemporaryDirectory() as directory:
+    dataset = lance.write_dataset(data, Path(directory) / "items.lance")
+
+    batches = dataset.to_batches(columns=["metadata.quality_score"])
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'metadata.quality_score': [90, None, 70]}
+
+    batches = dataset.to_batches(columns={"quality_score": "metadata.quality_score"})
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'quality_score': [90, None, 70]}
+```
+
+### Read fragment slices
+
+To split a large fragment across workers, give each scan a range of physical
+row offsets. Offsets are physical: a deleted row keeps its offset and is
+omitted from the output unless `include_deleted_rows=True`. Use the slices
+with the dataset version they were planned against.
+
+=== "Python"
+
+    ```python
+    from lance import FragmentSlice
+
+    fragment_id = ds.get_fragments()[0].fragment_id
+    table = ds.to_table(
+        filter="label = 2",
+        fragment_slices=[FragmentSlice(fragment_id, row_offset=0, row_count=1000)],
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::FragmentSlice;
+
+    let mut scan = ds.scan();
+    scan.filter("label = 2")?;
+    scan.with_fragment_slices(&[FragmentSlice {
+        fragment_id: 0,
+        row_offset: 0,
+        row_count: 1000,
+    }])
+    .await?;
+    let batch = scan.try_into_batch().await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.FragmentSlice;
+
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .filter("label = 2")
+            .fragmentSlices(Collections.singletonList(new FragmentSlice(0, 0, 1000)))
+            .build();
+    ```
+
+Overlapping slices return each row once, and rows follow scan order rather
+than slice order. A fragment scope is intersected with the slices. Vector,
+full-text and MinHash searches are not supported, nor is legacy storage.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
@@ -611,6 +697,11 @@ For example, the following filter string is acceptable:
 ((label IN [10, 20]) AND (note['email'] IS NOT NULL))
     OR NOT note['created']
 ```
+
+A filter is one expression, optionally followed by `;`. Anything after it, such
+as `LIMIT 1`, `ORDER BY a` or a second expression, is rejected with an error. To
+bound the result, use the scan's `limit` and `offset` options, as shown in
+[Reading Lance Dataset](#reading-lance-dataset).
 
 Nested fields can be accessed using the subscripts. Struct fields can be
 subscripted using field names, while list fields can be subscripted using

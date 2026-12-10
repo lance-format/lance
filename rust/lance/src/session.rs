@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicUsize};
 
 use datafusion::execution::context::SessionContext;
 
@@ -88,6 +88,10 @@ pub struct Session {
     /// that is also in the key prefix. This prevents collisions between different
     /// datasets and indices.
     pub(crate) index_cache: GlobalIndexCache,
+
+    /// Speculative document column reads across all FTS queries sharing this session.
+    /// Resident payloads are charged separately to the existing index cache.
+    pub(crate) fts_covering_fill_bytes: Arc<AtomicUsize>,
 
     pub(crate) table_session: Arc<TableSession>,
 
@@ -537,6 +541,7 @@ impl Session {
         }
         Self {
             index_cache,
+            fts_covering_fill_bytes: Arc::default(),
             table_session: Arc::new(table_session),
             row_id_fragment_registry: Default::default(),
             index_extensions: HashMap::new(),

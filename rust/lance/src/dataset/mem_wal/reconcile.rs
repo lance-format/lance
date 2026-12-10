@@ -115,6 +115,43 @@ pub(super) fn without_field_ids(schema: &ArrowSchema) -> ArrowSchema {
     ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
 }
 
+/// Allow a temporary comparison batch to carry nulls for dropped struct
+/// children. The final projection applies the latest schema's nullability.
+pub(super) fn relax_struct_children(schema: &ArrowSchema) -> ArrowSchema {
+    fn relax(field: &ArrowField, is_map_entry: bool) -> ArrowField {
+        let data_type = field.data_type();
+        if blob_v2_layout(field) == Some(BlobV2Layout::Prepared) {
+            return field.clone();
+        }
+        let Some(children) = children_of(data_type) else {
+            return field.clone();
+        };
+        let relax_members = matches!(data_type, DataType::Struct(_)) && !is_map_entry;
+        let children_are_map_entries = matches!(data_type, DataType::Map(_, _));
+        let children = children
+            .iter()
+            .map(|child| {
+                let child = relax(child, children_are_map_entries);
+                Arc::new(if relax_members {
+                    child.with_nullable(true)
+                } else {
+                    child
+                })
+            })
+            .collect();
+        field
+            .clone()
+            .with_data_type(with_children(data_type, children))
+    }
+
+    let fields: Vec<ArrowField> = schema
+        .fields()
+        .iter()
+        .map(|field| relax(field, false))
+        .collect();
+    ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
+}
+
 /// Where one target column's values come from.
 #[derive(Debug, Clone)]
 enum Source {
@@ -396,6 +433,15 @@ fn resolve_children(source: &ArrowField, field: &ArrowField) -> Result<Vec<Sourc
             field.data_type()
         )));
     };
+    // Prepared Blob children have fixed roles and order. The complete
+    // input layout has a position field id that the generation's logical
+    // layout does not retain. Align the prepared values by role while
+    // rebuilding the array with the target's field metadata.
+    if blob_v2_layout(source) == Some(BlobV2Layout::Prepared)
+        && blob_v2_layout(field) == Some(BlobV2Layout::Prepared)
+    {
+        return Ok((0..target_children.len()).map(Source::Take).collect());
+    }
     let claimed = claimed_by_id(&source_children, &target_children);
     target_children
         .iter()

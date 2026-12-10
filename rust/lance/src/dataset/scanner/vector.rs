@@ -51,6 +51,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
+use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
     validate_distance_type_for,
@@ -76,17 +77,6 @@ use super::{DEFAULT_XTR_OVERFETCH, FilterPlan, PlannedFilteredScan, Scanner};
 /// Estimated vector bytes above which an unindexed nearest query warns about brute-force
 /// search. Matches the flat FTS warning threshold (`BYTES_ACCUMULATED_WARNING_THRESHOLD`).
 const FLAT_SEARCH_WARN_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Preserve the existing candidate scale for other quantized cosine indexes.
-fn declared_cosine_index_scale(segments: &[IndexMetadata]) -> f32 {
-    let quantized_as_l2 = segments.iter().any(|segment| {
-        segment.index_details.as_ref().is_some_and(|details| {
-            let index_type = crate::index::vector::details::derive_vector_index_type(details);
-            index_type.ends_with("PQ") || index_type.ends_with("SQ") || index_type.ends_with("RQ")
-        })
-    });
-    if quantized_as_l2 { 2.0 } else { 1.0 }
-}
 
 #[derive(Clone)]
 pub(super) struct VectorRefinement {
@@ -737,13 +727,8 @@ impl Scanner {
         if self.external_row_mask.is_some() {
             return Ok(false);
         }
-        // Decide from the index metadata (no I/O) rather than opening the index
-        // to call `supports_batch_partition_search()`: this is a planning-time
-        // gate and the single-query path likewise avoids opening the index here.
-        // An IVF index with a flat-style sub-index (i.e. not HNSW) is exactly the
-        // set for which `supports_batch_partition_search()` is true; adaptive RQ
-        // compatibility further restricts eligibility below. The exec re-checks
-        // the trait as a defensive invariant. Legacy segments without details fall back.
+        // Use the manifest as a cheap rejection before inspecting physical
+        // cosine segments. The exec also checks the reader's capability.
         let all_support_batch_search = index_segments.iter().all(|index| {
             index
                 .index_details
@@ -764,6 +749,22 @@ impl Scanner {
         });
         if !all_support_batch_search {
             return Ok(false);
+        }
+        if q.metric_type == Some(MetricType::Cosine) {
+            // Legacy IVF_PQ may have recovered flat-style metadata while its
+            // reader cannot share a partition scan. Raw commits can also declare
+            // a flat sub-index over a physical graph. The same cached lookup
+            // supplies the physical types used for cosine distance conversion.
+            let capabilities = self
+                .dataset
+                .vector_index_capabilities_for_segments(&q.column, index_segments)
+                .await?;
+            let adaptive = q.maximum_nprobes != Some(q.minimum_nprobes);
+            if capabilities.into_iter().any(|(index_type, supported)| {
+                !supported || (adaptive && index_type == IndexType::IvfRq)
+            }) {
+                return Ok(false);
+            }
         }
         // The batch node searches only the index's own entries; unlike the
         // single-query path it does not reconcile data overlays (which block
@@ -829,23 +830,14 @@ impl Scanner {
         query: &Query,
         segments: &[IndexMetadata],
     ) -> Result<(f32, f32)> {
-        if query.metric_type != Some(MetricType::Cosine) {
+        let Some(metric @ MetricType::Cosine) = query.metric_type else {
             return Ok((1.0, 1.0));
-        }
+        };
         let types = self
             .dataset
             .vector_index_types_for_segments(&query.column, segments)
             .await?;
-        if types.contains(&IndexType::IvfRq) {
-            // RaBitQ scores use squared L2 on unit vectors. The ANN node,
-            // including remote consumers, continues to use those units.
-            Ok((2.0, 0.5))
-        } else if types.contains(&IndexType::IvfFlat) {
-            // A raw commit can declare a different type from the physical index.
-            Ok((1.0, 1.0))
-        } else {
-            Ok((declared_cosine_index_scale(segments), 1.0))
-        }
+        Ok(vector_index_distance_scales(metric, types, segments))
     }
 
     async fn batch_indexed_vector_search(
@@ -1020,7 +1012,7 @@ impl Scanner {
             self.quantized_refine_factor.is_some() && q.refine_factor.is_none();
 
         // Retained ANN scores and flat scores must use one scale before merging.
-        // The IVF_RQ cosine plan already reports on the exact metric's scale.
+        // Normalized cosine plans already report on the exact metric's scale.
         let flat_distance_scale = if keep_quantized_distances {
             ann_distance_scale
         } else {

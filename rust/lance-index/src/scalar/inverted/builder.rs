@@ -15,8 +15,7 @@ use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::json::JsonTextStream;
 use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
-#[cfg(test)]
-use crate::scalar::lance_format::LanceIndexStore;
+use crate::scalar::lance_format::{FtsDocumentColumns, LanceIndexStore};
 use crate::scalar::{CreatedIndex, IndexFile, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
 use crate::{pbold, progress::IndexBuildProgress, progress::noop_progress};
@@ -505,7 +504,7 @@ impl InvertedIndexBuilder {
         } else {
             policy.worker_memory_limit_bytes
         };
-        let dest_store = bounded_write_store(dest_store, policy.write_buffer_bytes)?;
+        let dest_store = bounded_write_store(dest_store, &policy)?;
         let read_chunk_target_bytes =
             constrained_posting_read_chunk_target_bytes(policy.constrained_cgroup_limit);
         let write_target = self.partition_write_target();
@@ -563,6 +562,25 @@ impl InvertedIndexBuilder {
                         let mut copied_files = Vec::with_capacity(PARTITION_FILE_SUFFIXES.len());
                         let mut copy_not_supported = false;
                         for suffix in PARTITION_FILE_SUFFIXES {
+                            // Unchanged postings can be copied. Covering values are
+                            // gathered against the pinned merge snapshot.
+                            if suffix == DOCS_FILE
+                                && let Some(columns) = document_columns(dest_store.as_ref())
+                            {
+                                let reader =
+                                    source_store.open_index_file(&doc_file_path(old_id)).await?;
+                                copied_files.push(
+                                    refresh_covering_documents(
+                                        reader.as_ref(),
+                                        partition.docs.identity_column(),
+                                        columns,
+                                        dest_store.as_ref(),
+                                        &write_target.doc_path(new_id),
+                                    )
+                                    .await?,
+                                );
+                                continue;
+                            }
                             match source_store
                                 .copy_index_file_to_with_observer(
                                     &partition_file_path(old_id, suffix),
@@ -851,13 +869,19 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         pipeline_config: Option<pipeline::Config>,
     ) -> Result<Vec<IndexFile>> {
+        let num_workers = resolve_num_workers(&self.params);
+        let policy = resolve_build_memory_policy(&self.params, num_workers);
         if let Some(config) = pipeline_config {
-            let output = pipeline::build(self, stream, dest_store, config).await?;
+            let budget = (config.run_memory_limit_bytes / 4).max(1).min(
+                policy
+                    .covering_read_bytes
+                    .unwrap_or(POSTING_BATCH_BYTES as u64),
+            );
+            let store = memory::with_covering_read_budget(dest_store.clone_arc(), Some(budget));
+            let output = pipeline::build(self, stream, store.as_ref(), config).await?;
             self.new_partitions.extend(output.partitions);
             return Ok(output.files);
         }
-        let num_workers = resolve_num_workers(&self.params);
-        let policy = resolve_build_memory_policy(&self.params, num_workers);
         let tokenizer = self.params.build()?;
         let with_position = self.params.with_position;
         let worker_memory_limit_bytes = policy.worker_memory_limit_bytes;
@@ -880,7 +904,7 @@ impl InvertedIndexBuilder {
         let id_alloc = self.partition_id_allocator();
         let tokenized_count = Arc::new(AtomicU64::new(0));
         let (sender, receiver) = async_channel::bounded(num_workers);
-        let dest_store = bounded_write_store(dest_store, policy.write_buffer_bytes)?;
+        let dest_store = bounded_write_store(dest_store, &policy)?;
         let mut index_tasks = JoinSet::new();
         let stop = pipeline::Stop::default();
         for _ in 0..num_workers {
@@ -1094,7 +1118,8 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
-        self.remap_with(mapping.into(), src_store, dest_store).await
+        self.remap_with(mapping.into(), src_store, dest_store, &[])
+            .await
     }
 
     /// Remap through a translator whose payload may need reads, one
@@ -1105,7 +1130,7 @@ impl InvertedIndexBuilder {
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
     ) -> Result<Vec<IndexFile>> {
-        self.remap_with(mapping.as_ref(), src_store, dest_store)
+        self.remap_with(mapping.as_ref(), src_store, dest_store, &[])
             .await
     }
 
@@ -1114,6 +1139,7 @@ impl InvertedIndexBuilder {
         mapping: RowAddrTranslatorRef<'_>,
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
+        covered: &[i32],
     ) -> Result<Vec<IndexFile>> {
         validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let target = self.partition_write_target();
@@ -1124,11 +1150,23 @@ impl InvertedIndexBuilder {
         );
         let can_copy = target == PartitionWriteTarget::Staged
             || !src_store.is_same_storage_binding(dest_store);
+        let covering_read_bytes = if covered.is_empty() {
+            None
+        } else {
+            resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params))
+                .covering_read_bytes
+        };
         let mut files = Vec::new();
         // A deletion requires a full posting builder. Finish writing each
         // partition before loading the next so only one builder stays resident.
         for &part_id in &self.partitions {
             let reader = src_store.open_index_file(&doc_file_path(part_id)).await?;
+            let carried = (!covered.is_empty()).then(|| RemappedColumns {
+                reader: reader.clone(),
+                fields: covered,
+                removed: &[],
+                batch_bytes: covering_read_bytes,
+            });
             let mut docs = DocSet::load(reader, false, None).await?;
             let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
             if can_copy && docs.remap(&resolved).is_empty() {
@@ -1153,6 +1191,8 @@ impl InvertedIndexBuilder {
                             dest_store,
                             &docs,
                             &doc_dst,
+                            carried,
+                            None,
                         ),
                     )?;
                     files.extend([posting_file, token_file, doc_file]);
@@ -1171,9 +1211,29 @@ impl InvertedIndexBuilder {
             .await?;
             let format_version = part.remap_format(self.format_version, self.params.block_size)?;
             let mut builder = part.into_builder_for_format(format_version).await?;
-            builder.remap(&resolved).await?;
+            let removed = builder.remap_with(resolved.as_ref().into()).await?;
             drop(resolved);
-            files.extend(builder.write_to(dest_store, target).await?);
+            let schema = inverted_list_schema_for_version_with_block_size(
+                builder.with_position,
+                builder.format_version,
+                builder.block_size,
+            );
+            let carried = carried.map(|columns| RemappedColumns {
+                removed: &removed,
+                ..columns
+            });
+            files.extend(
+                builder
+                    .write_to_with_schema_and_options(
+                        dest_store,
+                        target,
+                        schema,
+                        PartitionWriteOptions::default(),
+                        carried,
+                        None,
+                    )
+                    .await?,
+            );
         }
         if self.fragment_mask.is_none() {
             files.push(self.write_metadata(dest_store, &self.partitions).await?);
@@ -1595,7 +1655,7 @@ impl InvertedIndexBuilder {
                     }
                 }
             }
-            let destination = bounded_write_store(dest_store, policy.write_buffer_bytes)?;
+            let destination = bounded_write_store(dest_store, &policy)?;
             let consolidate_memory_limit_bytes = if policy.constrained_cgroup_limit.is_some()
                 && self.params.memory_limit_mb.is_none()
             {
@@ -1807,15 +1867,18 @@ impl InnerBuilder {
 
     /// Remap through an in-memory mapping (the legacy entry point).
     pub async fn remap(&mut self, mapping: &RowAddrRemap) -> Result<()> {
-        self.remap_with(mapping.into()).await
+        self.remap_with(mapping.into()).await.map(|_| ())
     }
 
     /// Remap through a translator whose payload may need reads.
     pub async fn remap_streaming(&mut self, mapping: &RowAddrTranslator) -> Result<()> {
-        self.remap_with(mapping.as_ref()).await
+        self.remap_with(mapping.as_ref()).await.map(|_| ())
     }
 
-    pub(crate) async fn remap_with(&mut self, mapping: RowAddrTranslatorRef<'_>) -> Result<()> {
+    pub(crate) async fn remap_with(
+        &mut self,
+        mapping: RowAddrTranslatorRef<'_>,
+    ) -> Result<Vec<u32>> {
         // One partition's documents are the unit of translation.
         let mapping = mapping.resolve(self.docs.row_ids().iter().copied()).await?;
         // for the docs, we need to remove the rows that are removed from the doc set,
@@ -1840,7 +1903,7 @@ impl InnerBuilder {
         // for the tokens, remap the token ids if any posting list is empty
         self.tokens.remap(&removed_token_ids);
 
-        Ok(())
+        Ok(removed)
     }
 
     async fn filter_old_data(&mut self, filter: &OldIndexDataFilter) -> Result<()> {
@@ -2003,23 +2066,8 @@ impl InnerBuilder {
             self.format_version,
             self.block_size,
         );
-        self.write_to_with_schema_and_options(store, target, schema, write_options)
+        self.write_to_with_schema_and_options(store, target, schema, write_options, None, None)
             .await
-    }
-
-    async fn write_to_with_schema(
-        &mut self,
-        store: &dyn IndexStore,
-        target: PartitionWriteTarget,
-        schema: SchemaRef,
-    ) -> Result<Vec<IndexFile>> {
-        self.write_to_with_schema_and_options(
-            store,
-            target,
-            schema,
-            PartitionWriteOptions::default(),
-        )
-        .await
     }
 
     async fn write_to_with_schema_and_options(
@@ -2028,6 +2076,8 @@ impl InnerBuilder {
         target: PartitionWriteTarget,
         schema: SchemaRef,
         write_options: PartitionWriteOptions,
+        carried: Option<RemappedColumns<'_>>,
+        max_covering_row_bytes: Option<&mut u64>,
     ) -> Result<Vec<IndexFile>> {
         let id = self.id;
         let with_position = self.with_position;
@@ -2040,43 +2090,34 @@ impl InnerBuilder {
         let posting_path = target.posting_path(id);
         let token_path = target.token_path(id);
         let doc_path = target.doc_path(id);
+        let postings = Self::write_posting_lists_inner(
+            id,
+            with_position,
+            format_version,
+            posting_lists,
+            store,
+            docs.clone(),
+            &posting_path,
+            schema,
+            write_options,
+        );
+        let tokens = Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path);
+        let documents = Self::write_docs_inner(
+            id,
+            identity_column,
+            store,
+            &docs,
+            &doc_path,
+            carried,
+            max_covering_row_bytes,
+        );
         if write_options.sequential_writes {
-            let posting_file = Self::write_posting_lists_inner(
-                id,
-                with_position,
-                format_version,
-                posting_lists,
-                store,
-                docs.clone(),
-                &posting_path,
-                schema,
-                write_options,
-            )
-            .await?;
-            let token_file =
-                Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path).await?;
-            let doc_file =
-                Self::write_docs_inner(id, identity_column, store, &docs, &doc_path).await?;
-            return Ok(vec![posting_file, token_file, doc_file]);
+            return Ok(vec![postings.await?, tokens.await?, documents.await?]);
         }
         // Keep sibling writes alive through a failure so the caller can safely
         // reclaim the directory after the build returns.
-        let (posting_file, token_file, doc_file) = tokio::join!(
-            Self::write_posting_lists_inner(
-                id,
-                with_position,
-                format_version,
-                posting_lists,
-                store,
-                docs.clone(),
-                &posting_path,
-                schema,
-                write_options,
-            ),
-            Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path),
-            Self::write_docs_inner(id, identity_column, store, &docs, &doc_path),
-        );
-        Ok(vec![posting_file?, token_file?, doc_file?])
+        let (postings, tokens, documents) = tokio::join!(postings, tokens, documents);
+        Ok(vec![postings?, tokens?, documents?])
     }
 
     #[cfg(test)]
@@ -2249,11 +2290,34 @@ impl InnerBuilder {
         store: &dyn IndexStore,
         docs: &DocSet,
         path: &str,
+        carried: Option<RemappedColumns<'_>>,
+        mut max_covering_row_bytes: Option<&mut u64>,
     ) -> Result<IndexFile> {
         log::info!("writing docs of partition {}", id);
         let batch = docs.to_batch(identity_column)?;
-        let mut writer = store.new_index_file(path, batch.schema()).await?;
-        writer.write_record_batch(batch).await?;
+        if let Some(carried) = carried {
+            return write_remapped_docs(store, path, batch, docs.total_tokens_num(), carried).await;
+        }
+        let columns = document_columns(store);
+        let schema = columns
+            .map(|(columns, _)| columns.schema(&batch.schema()))
+            .unwrap_or_else(|| batch.schema());
+        let mut writer = store.new_index_file(path, schema.clone()).await?;
+        if let Some((columns, budget)) = columns {
+            let batch_rows = memory::covering_batch_rows(&schema, budget);
+            for offset in (0..batch.num_rows()).step_by(batch_rows) {
+                let rows = (batch.num_rows() - offset).min(batch_rows);
+                let enriched = columns
+                    .append(batch.slice(offset, rows), schema.clone())
+                    .await?;
+                if let Some(bound) = max_covering_row_bytes.as_deref_mut() {
+                    *bound = (*bound).max(memory::max_covering_row_bytes(&enriched));
+                }
+                writer.write_record_batch(enriched).await?;
+            }
+        } else {
+            writer.write_record_batch(batch).await?;
+        }
         writer
             .finish_with_metadata(HashMap::from([(
                 super::documents::TOTAL_TOKENS_KEY.to_owned(),
@@ -2261,6 +2325,137 @@ impl InnerBuilder {
             )]))
             .await
     }
+}
+
+fn document_columns(store: &dyn IndexStore) -> Option<(&dyn FtsDocumentColumns, Option<u64>)> {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .and_then(|store| store.fts_document_columns())
+}
+
+/// The caller verified that every document keeps its original identity and ordinal.
+async fn refresh_covering_documents(
+    reader: &dyn crate::scalar::IndexReader,
+    identity: &'static str,
+    (columns, budget): (&dyn FtsDocumentColumns, Option<u64>),
+    store: &dyn IndexStore,
+    path: &str,
+) -> Result<IndexFile> {
+    let mut projection = vec![identity, NUM_TOKEN_COL];
+    projection.extend(
+        super::stored_document_coordinates(reader.schema())
+            .iter()
+            .map(|field| field.name.as_str()),
+    );
+    let scoring = Schema::from(&reader.schema().project(&projection)?);
+    // Start with fresh metadata so a previous snapshot cannot be attributed to new values.
+    let schema = columns.schema(&Schema::new(scoring.fields));
+    let mut writer = store.new_index_file(path, schema.clone()).await?;
+    let batch_rows = memory::covering_batch_rows(&schema, budget);
+    for offset in (0..reader.num_rows()).step_by(batch_rows) {
+        let end = (offset + batch_rows).min(reader.num_rows());
+        let batch = reader.read_range(offset..end, Some(&projection)).await?;
+        writer
+            .write_record_batch(columns.append(batch, schema.clone()).await?)
+            .await?;
+    }
+    // Token counts are unchanged. A source without the optional total still supports lazy stats.
+    let total_key = super::documents::TOTAL_TOKENS_KEY;
+    let metadata = reader
+        .schema()
+        .metadata
+        .get(total_key)
+        .map(|total| (total_key.to_owned(), total.clone()))
+        .into_iter()
+        .collect();
+    writer.finish_with_metadata(metadata).await
+}
+
+pub(super) struct RemappedColumns<'a> {
+    reader: Arc<dyn crate::scalar::IndexReader>,
+    removed: &'a [u32],
+    fields: &'a [i32],
+    batch_bytes: Option<u64>,
+}
+
+/// The same removed ordinals that compact the postings compact their values.
+/// Read in bounded source ranges, so gaps never cause a whole payload to load.
+async fn write_remapped_docs(
+    store: &dyn IndexStore,
+    path: &str,
+    docs: RecordBatch,
+    total_tokens: u64,
+    carried: RemappedColumns<'_>,
+) -> Result<IndexFile> {
+    let RemappedColumns {
+        reader,
+        removed,
+        fields,
+        batch_bytes,
+    } = carried;
+    if reader.num_rows() != docs.num_rows() + removed.len() {
+        return Err(Error::index(
+            "FTS remap document and posting populations differ",
+        ));
+    }
+    let declared = super::covering_document_fields(reader.schema(), fields).unwrap_or_default();
+    let mut out_fields = docs.schema().fields.to_vec();
+    let mut present = Vec::new();
+    let mut names = Vec::new();
+    for id in fields {
+        if let Some(&field) = declared.get(id) {
+            out_fields.push(Arc::new(arrow_schema::Field::from(field)));
+            present.push(id.to_string());
+            names.push(field.name.as_str());
+        }
+    }
+    let mut metadata = docs.schema().metadata.clone();
+    if !present.is_empty() {
+        metadata.insert("covering_field_ids".to_string(), present.join(","));
+        if let Some(source) = reader.schema().metadata.get(super::COVERING_SOURCE) {
+            metadata.insert(super::COVERING_SOURCE.into(), source.clone());
+        }
+    }
+    let schema = Arc::new(Schema::new_with_metadata(out_fields, metadata));
+    let mut writer = store.new_index_file(path, schema.clone()).await?;
+    let mut output_offset = 0;
+    let mut discarded = removed.iter().copied().peekable();
+    let batch_rows = memory::covering_batch_rows(&schema, batch_bytes);
+    for start in (0..reader.num_rows()).step_by(batch_rows) {
+        let end = (start + batch_rows).min(reader.num_rows());
+        let keep = arrow_array::BooleanArray::from_iter(
+            (start..end).map(|ordinal| Some(discarded.next_if_eq(&(ordinal as u32)).is_none())),
+        );
+        let count = keep.true_count();
+        if count == 0 {
+            continue;
+        }
+        let mut columns = docs.slice(output_offset, count).columns().to_vec();
+        if !names.is_empty() {
+            let values = reader.read_range(start..end, Some(&names)).await?;
+            for name in &names {
+                let value = values
+                    .column_by_name(name)
+                    .ok_or_else(|| Error::index("FTS remap lost a declared payload field"))?;
+                columns.push(if count == keep.len() {
+                    value.clone()
+                } else {
+                    arrow_select::filter::filter(value.as_ref(), &keep)?
+                });
+            }
+        }
+        writer
+            .write_record_batch(RecordBatch::try_new(schema.clone(), columns)?)
+            .await?;
+        output_offset += count;
+    }
+    writer
+        .finish_with_metadata(HashMap::from([(
+            super::documents::TOTAL_TOKENS_KEY.to_owned(),
+            total_tokens.to_string(),
+        )]))
+        .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3810,7 +4005,7 @@ async fn finalize_staged_partitions(
     let policy = resolve_build_memory_policy(&staged.params, num_workers);
     let memory_limit_bytes = policy.worker_memory_limit_bytes;
     let total_budget_bytes = finalize_budget_bytes(&staged.params, memory_limit_bytes);
-    let dest_bounded = bounded_write_store(dest.as_ref(), policy.write_buffer_bytes)?;
+    let dest_bounded = bounded_write_store(dest.as_ref(), &policy)?;
     let (candidate_max_stored_bytes, group_max_decoded_bytes) =
         consolidation_limits(memory_limit_bytes, total_budget_bytes);
     let consolidate_memory_limit_bytes =

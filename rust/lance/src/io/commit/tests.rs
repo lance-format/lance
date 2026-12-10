@@ -1451,7 +1451,7 @@ async fn test_catch_up_reuses_transaction_after_large_local_manifest_read() {
         .await
         .unwrap();
     let store = &base.table_state.object_store;
-    assert!(store.has_direct_local_paths());
+    assert!(store.range_readers_may_pin_local_files());
     assert!(!Arc::ptr_eq(&writer.session, &base.session));
 
     writer.update_config([("outside", "one")]).await.unwrap();

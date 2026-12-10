@@ -788,10 +788,11 @@ pub fn apply_index_object_metadata_flag(
     manifest: &mut Manifest,
     indices: &[crate::format::IndexMetadata],
 ) {
-    if indices
-        .iter()
-        .any(|index| index.clustering_id.is_some() || !index.metadata.is_empty())
-    {
+    if indices.iter().any(|index| {
+        index.clustering_id.is_some()
+            || !index.metadata.is_empty()
+            || index.stores_fts_fragment_membership()
+    }) {
         manifest.writer_feature_flags |= FLAG_OBJECT_METADATA;
     }
 }
@@ -1416,6 +1417,22 @@ mod tests {
         apply_feature_flags(&mut manifest, false, false).unwrap();
         assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
         assert_eq!(manifest.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+    }
+
+    #[test]
+    fn covering_fts_membership_sets_the_object_metadata_flag() {
+        let mut index = crate::transaction::test_support::sample_index_metadata("fts");
+        index.index_details = Some(std::sync::Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.InvertedIndexDetails".into(),
+            value: vec![],
+        }));
+        index.index_version = 4;
+        let mut manifest = empty_manifest();
+        apply_index_object_metadata_flag(&mut manifest, std::slice::from_ref(&index));
+        assert_eq!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+        index.covering_fields.push(1);
+        apply_index_object_metadata_flag(&mut manifest, &[index]);
+        assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
     }
 
     #[test]

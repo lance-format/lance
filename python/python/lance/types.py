@@ -267,11 +267,12 @@ def _list_source(data_obj: list[object], schema=None) -> _WriteSource:
     if data_obj and _is_pydantic_base_model(data_obj[0]):
         model_class = type(data_obj[0])
         _validate_pydantic_list(data_obj, model_class)
-        if schema is None:
+        infer_schema = schema is None
+        if infer_schema:
             from .pydantic import pydantic_to_schema
 
             schema = pydantic_to_schema(model_class)
-        dicts = [model_to_dict(item) for item in data_obj]
+        dicts = [model_to_dict(item, use_field_names=infer_schema) for item in data_obj]
         batch = pa.RecordBatch.from_pylist(dicts, schema=schema)
         return _WriteSource.from_reader(
             pa.RecordBatchReader.from_batches(batch.schema, [batch])
@@ -351,3 +352,735 @@ def _coerce_reader(
     data_obj: ReaderLike, schema: Optional[pa.Schema] = None
 ) -> pa.RecordBatchReader:
     return _coerce_source(data_obj, schema).open_reader()
+
+
+_MERGE_PARQUET_TARGET_BATCH_BYTES = 16 * 1024 * 1024
+_MERGE_PARQUET_READ_BUFFER_SIZE = 65536
+_MERGE_PARQUET_MAX_FIXED_ROWS = 16_384
+_MERGE_PARQUET_MAX_VARWIDTH_ROWS = 1024
+_MERGE_PARQUET_MAX_DICT_VARWIDTH_ROWS = 16
+_MERGE_PARQUET_SAFE_PLAIN_ENCODINGS = frozenset({"PLAIN", "RLE", "BIT_PACKED"})
+_MERGE_PARQUET_SCAN_OPTION_ATTRS = (
+    "arrow_extensions_enabled",
+    "decryption_properties",
+    "page_checksum_verification",
+    "parquet_decryption_config",
+    "thrift_container_size_limit",
+    "thrift_string_size_limit",
+)
+_MERGE_PARQUET_READ_OPTION_ATTRS = (
+    "binary_type",
+    "dictionary_columns",
+    "list_type",
+)
+
+
+_PA_IS_BINARY_VIEW = getattr(pa.types, "is_binary_view", None)
+_PA_IS_STRING_VIEW = getattr(pa.types, "is_string_view", None)
+_PA_IS_LIST_VIEW = getattr(pa.types, "is_list_view", None)
+_PA_IS_LARGE_LIST_VIEW = getattr(pa.types, "is_large_list_view", None)
+
+
+def _decoded_row_width_info(dt: pa.DataType) -> tuple[int, bool, bool]:
+    """Return `(min_slot_bytes_per_row, has_varwidth, has_repeated_nested)`.
+
+    - `min_slot_bytes_per_row`: physical Arrow bytes allocated per row even for a
+      NULL slot (including primitive widths, `FixedSizeBinary`, recursive
+      `FixedSizeList` child slot widths + child null bitmap, and variable-width
+      offset/view slots).
+    - `has_varwidth`: whether variable-length data buffers can exist.
+    - `has_repeated_nested`: whether Parquet stores variable/repeated child
+      values (`List`, `LargeList`, `ListView`, `LargeListView`, `Map`, `Union`,
+      `RunEndEncoded`, or `FixedSizeList` of variable/repeated children) whose
+      decoded row size can expand via `num_values` / RLE levels / repeated dict
+      entries.
+    """
+    if isinstance(dt, pa.ExtensionType):
+        return _decoded_row_width_info(dt.storage_type)
+    if pa.types.is_dictionary(dt):
+        val_min, val_var, val_rep = _decoded_row_width_info(dt.value_type)
+        idx_bits = getattr(dt.index_type, "bit_width", None)
+        idx_bytes = (
+            max(1, (idx_bits + 7) // 8)
+            if isinstance(idx_bits, int) and idx_bits > 0
+            else 4
+        )
+        # `ParquetFile.iter_batches` decodes dictionary columns to flat arrays
+        # while `pa.nulls` / partition repeat allocates index slots; take max.
+        return (max(idx_bytes, val_min), val_var, val_rep)
+    if pa.types.is_null(dt):
+        return (0, False, False)
+    if pa.types.is_boolean(dt):
+        return (1, False, False)
+    if pa.types.is_fixed_size_binary(dt):
+        return (max(1, int(dt.byte_width)), False, False)
+    if pa.types.is_fixed_size_list(dt):
+        child_min, child_var, child_rep = _decoded_row_width_info(dt.value_type)
+        list_size = max(0, int(dt.list_size))
+        # Include child validity bitmap (1 bit per element) plus outer validity.
+        child_null_bitmap = (list_size + 7) // 8
+        return (
+            child_min * list_size + child_null_bitmap + 1,
+            child_var,
+            child_rep or child_var,
+        )
+    if pa.types.is_struct(dt):
+        min_total = 1
+        has_var = False
+        has_rep = False
+        for idx in range(dt.num_fields):
+            c_min, c_var, c_rep = _decoded_row_width_info(dt.field(idx).type)
+            min_total += c_min
+            has_var = has_var or c_var
+            has_rep = has_rep or c_rep
+        return (min_total, has_var, has_rep)
+    if pa.types.is_primitive(dt) or pa.types.is_decimal(dt):
+        bit_width = getattr(dt, "bit_width", None)
+        if isinstance(bit_width, int) and bit_width > 0:
+            return (max(1, (bit_width + 7) // 8), False, False)
+        return (16, False, False)
+    if pa.types.is_binary(dt) or pa.types.is_string(dt):
+        return (4, True, False)
+    if pa.types.is_large_binary(dt) or pa.types.is_large_string(dt):
+        return (8, True, False)
+    if (_PA_IS_BINARY_VIEW is not None and _PA_IS_BINARY_VIEW(dt)) or (
+        _PA_IS_STRING_VIEW is not None and _PA_IS_STRING_VIEW(dt)
+    ):
+        return (16, True, False)
+    if pa.types.is_list(dt) or pa.types.is_map(dt):
+        return (4, True, True)
+    if pa.types.is_large_list(dt):
+        return (8, True, True)
+    if _PA_IS_LIST_VIEW is not None and _PA_IS_LIST_VIEW(dt):
+        return (8, True, True)
+    if _PA_IS_LARGE_LIST_VIEW is not None and _PA_IS_LARGE_LIST_VIEW(dt):
+        return (16, True, True)
+    return (16, True, True)
+
+
+def _parquet_leaf_count(dt: pa.DataType) -> Optional[int]:
+    """Return exact Parquet leaf column count for an Arrow type, or `None`."""
+    if isinstance(dt, pa.ExtensionType):
+        return _parquet_leaf_count(dt.storage_type)
+    if pa.types.is_dictionary(dt):
+        return _parquet_leaf_count(dt.value_type)
+    if (
+        pa.types.is_list(dt)
+        or pa.types.is_large_list(dt)
+        or pa.types.is_fixed_size_list(dt)
+        or (_PA_IS_LIST_VIEW is not None and _PA_IS_LIST_VIEW(dt))
+        or (_PA_IS_LARGE_LIST_VIEW is not None and _PA_IS_LARGE_LIST_VIEW(dt))
+    ):
+        return _parquet_leaf_count(dt.value_type)
+    if pa.types.is_map(dt):
+        k_cnt = _parquet_leaf_count(dt.key_type)
+        v_cnt = _parquet_leaf_count(dt.item_type)
+        return None if (k_cnt is None or v_cnt is None) else k_cnt + v_cnt
+    if pa.types.is_struct(dt):
+        total = 0
+        for idx in range(dt.num_fields):
+            c_cnt = _parquet_leaf_count(dt.field(idx).type)
+            if c_cnt is None:
+                return None
+            total += c_cnt
+        return total
+    if pa.types.is_union(dt):
+        return None
+    return 1
+
+
+def _map_parquet_leaves_to_fields(
+    rg_meta: Any,
+    physical_schema: pa.Schema,
+    projected: set[str],
+) -> tuple[dict[str, list[Any]], bool]:
+    """Map Parquet row-group leaf column metadata to top-level field names.
+
+    Uses exact pre-order leaf counts when they match `rg_meta.num_columns`
+    (avoiding dot-splitting bugs on top-level column names containing `.`, such
+    as `"event.key"`), and otherwise falls back to exact-name / prefix matching.
+    Returns `(col_leaves_by_name, all_expected_mapped)`.
+    """
+    col_leaves: dict[str, list[Any]] = {name: [] for name in projected}
+    expected_counts: dict[str, Optional[int]] = {}
+    ordered_counts: list[tuple[str, int]] = []
+    exact_layout = True
+
+    for field in physical_schema:
+        cnt = _parquet_leaf_count(field.type)
+        if field.name in projected:
+            expected_counts[field.name] = cnt
+        if cnt is None:
+            exact_layout = False
+        else:
+            ordered_counts.append((field.name, cnt))
+
+    num_rg_cols = int(rg_meta.num_columns)
+    if exact_layout and sum(cnt for _, cnt in ordered_counts) == num_rg_cols:
+        leaf_idx = 0
+        owned_leaf_indices: set[int] = set()
+        for name, cnt in ordered_counts:
+            if name in col_leaves:
+                for offset in range(cnt):
+                    idx = leaf_idx + offset
+                    owned_leaf_indices.add(idx)
+                    col_leaves[name].append(rg_meta.column(idx))
+            leaf_idx += cnt
+        # PyArrow's name-based `ParquetFile.iter_batches(columns=...)` can also
+        # decode an unprojected nested leaf whose `path_in_schema` collides with
+        # a projected dotted top-level field (e.g. literal `"event.key"` alongside
+        # struct `event { key }`). Signal uncounted selection so the caller falls
+        # back to single-row decoding.
+        for col_idx in range(num_rg_cols):
+            if col_idx in owned_leaf_indices:
+                continue
+            path = rg_meta.column(col_idx).path_in_schema
+            if path in projected or any(
+                path.startswith(name + ".") for name in projected
+            ):
+                return (col_leaves, False)
+        return (col_leaves, True)
+
+    # Fallback when physical Parquet leaf count does not match Arrow leaf count.
+    for col_idx in range(num_rg_cols):
+        col_meta = rg_meta.column(col_idx)
+        path = col_meta.path_in_schema
+        if path in col_leaves:
+            col_leaves[path].append(col_meta)
+        for name in projected:
+            if path != name and path.startswith(name + "."):
+                col_leaves[name].append(col_meta)
+
+    all_mapped = True
+    for name in projected:
+        if expected_counts.get(name, 1) != 0 and not col_leaves[name]:
+            all_mapped = False
+            break
+    return (col_leaves, all_mapped)
+
+
+def _has_child_scan_filter(ds: pa.dataset.Dataset) -> bool:
+    if isinstance(ds, pa.dataset.UnionDataset):
+        for child in ds.children:
+            opts = getattr(child, "_scan_options", None)
+            if isinstance(opts, dict) and opts.get("filter") is not None:
+                return True
+            if _has_child_scan_filter(child):
+                return True
+    return False
+
+
+def _parquet_fragment_coerce_int96_unit(
+    frag: Any,
+    default_read_opts: Any,
+    default_scan_opts: Any,
+) -> Optional[str]:
+    """Return `coerce_int96_timestamp_unit` if the fragment can be opened via
+    `pq.ParquetFile` with exact option parity, or `None` to fall back to Scanner.
+    """
+    fmt = getattr(frag, "format", None)
+    if fmt is None:
+        return None
+    read_opts = getattr(fmt, "read_options", None)
+    scan_opts = getattr(fmt, "default_fragment_scan_options", None)
+    if read_opts is None or scan_opts is None:
+        return None
+
+    for attr in _MERGE_PARQUET_READ_OPTION_ATTRS:
+        if getattr(read_opts, attr, None) != getattr(default_read_opts, attr, None):
+            return None
+
+    for attr in _MERGE_PARQUET_SCAN_OPTION_ATTRS:
+        if getattr(scan_opts, attr, None) != getattr(default_scan_opts, attr, None):
+            return None
+
+    coerce_unit = getattr(read_opts, "coerce_int96_timestamp_unit", "ns")
+    if coerce_unit is None:
+        return "ns"
+    return str(coerce_unit)
+
+
+def _repeat_partition_scalar(value: Any, dt: pa.DataType, num_rows: int) -> pa.Array:
+    return pa.repeat(pa.scalar(value, type=dt), num_rows)
+
+
+def _synthesized_row_bytes(
+    dataset_schema: pa.Schema,
+    physical_cols: list[str],
+    partition_keys: dict[str, Any],
+) -> int:
+    """Estimate per-row memory allocated for partition and missing-column arrays."""
+    physical_set = set(physical_cols)
+    total = 0
+    for f in dataset_schema:
+        if f.name in physical_set:
+            continue
+        min_slot_bytes, has_var, _ = _decoded_row_width_info(f.type)
+        if f.name in partition_keys:
+            val = partition_keys[f.name]
+            extra = 0
+            if has_var and val is not None:
+                if isinstance(val, str):
+                    extra = len(val.encode("utf-8"))
+                elif isinstance(val, (bytes, bytearray, memoryview)):
+                    extra = len(val)
+                else:
+                    extra = 16
+            total += max(1, min_slot_bytes + extra)
+        else:
+            # Missing schema-evolution columns are materialized via `pa.nulls`,
+            # which allocates full fixed/offset/bitmap child slots recursively.
+            total += max(1, min_slot_bytes)
+    return total
+
+
+def _is_flat_fixed_list(dt: pa.DataType) -> bool:
+    """Return True only for a single-level list of flat fixed-width elements."""
+    if isinstance(dt, pa.ExtensionType):
+        return _is_flat_fixed_list(dt.storage_type)
+    if not (pa.types.is_list(dt) or pa.types.is_large_list(dt)):
+        return False
+    val_type = dt.value_type
+    if isinstance(val_type, pa.ExtensionType):
+        val_type = val_type.storage_type
+    if pa.types.is_dictionary(val_type):
+        val_type = val_type.value_type
+    return bool(
+        pa.types.is_boolean(val_type)
+        or pa.types.is_primitive(val_type)
+        or pa.types.is_decimal(val_type)
+        or pa.types.is_fixed_size_binary(val_type)
+    )
+
+
+def _max_nested_element_slot_bytes(dt: pa.DataType) -> int:
+    """Return max physical per-element slot bytes of any child/leaf inside `dt`."""
+    if isinstance(dt, pa.ExtensionType):
+        return _max_nested_element_slot_bytes(dt.storage_type)
+    if pa.types.is_dictionary(dt):
+        return _max_nested_element_slot_bytes(dt.value_type)
+    if (
+        pa.types.is_list(dt)
+        or pa.types.is_large_list(dt)
+        or (_PA_IS_LIST_VIEW is not None and _PA_IS_LIST_VIEW(dt))
+        or (_PA_IS_LARGE_LIST_VIEW is not None and _PA_IS_LARGE_LIST_VIEW(dt))
+    ):
+        child_min, _, _ = _decoded_row_width_info(dt.value_type)
+        return max(16, child_min, _max_nested_element_slot_bytes(dt.value_type))
+    if pa.types.is_fixed_size_list(dt):
+        slot_min, _, _ = _decoded_row_width_info(dt)
+        return max(16, slot_min, _max_nested_element_slot_bytes(dt.value_type))
+    if pa.types.is_map(dt):
+        return max(
+            16,
+            _decoded_row_width_info(dt.key_type)[0],
+            _decoded_row_width_info(dt.item_type)[0],
+            _max_nested_element_slot_bytes(dt.key_type),
+            _max_nested_element_slot_bytes(dt.item_type),
+        )
+    if pa.types.is_struct(dt):
+        best = 16
+        for idx in range(dt.num_fields):
+            ft = dt.field(idx).type
+            best = max(
+                best,
+                _decoded_row_width_info(ft)[0],
+                _max_nested_element_slot_bytes(ft),
+            )
+        return best
+    return max(16, _decoded_row_width_info(dt)[0] + 1)
+
+
+def _nested_leaf_row_group_upper_bound(
+    col_meta: Any,
+    is_plain_only: bool,
+    elem_slot_bytes: int,
+    allow_fixed_slot_shortcut: bool,
+) -> int:
+    """Conservative whole-row-group decoded byte upper bound for one nested leaf."""
+    uncompressed = max(0, int(col_meta.total_uncompressed_size))
+    num_values = max(0, int(col_meta.num_values))
+    # Every leaf element can occupy up to `elem_slot_bytes` (at least 16 B for
+    # offsets/views/validity, or wider for FixedSizeBinary/FixedSizeList items)
+    # even when RLE-encoded as NULL in a tiny Parquet column chunk.
+    slot_bound = num_values * max(16, elem_slot_bytes)
+    if allow_fixed_slot_shortcut:
+        # Flat single-level lists of fixed-width elements (e.g. list<int32>)
+        # have no inner list offsets and decode to at most `elem_slot_bytes` per
+        # element regardless of dictionary encoding.
+        return slot_bound
+    if is_plain_only:
+        return uncompressed + slot_bound
+    # Deeper nesting or variable-width leaves under dictionary / DELTA_BYTE_ARRAY
+    # / unknown encodings can expand both inner offsets and payloads per element.
+    return max(1, num_values) * max(1, uncompressed) + slot_bound
+
+
+def _parquet_row_group_batch_size(
+    rg_meta: Any,
+    physical_cols: list[str],
+    physical_schema: pa.Schema,
+    dataset_schema: pa.Schema,
+    synthesized_row_bytes: int = 0,
+) -> int:
+    """Compute a decoded-byte-bounded row batch size for one Parquet row group."""
+    num_rows = max(1, int(rg_meta.num_rows))
+    col_info: dict[str, tuple[int, bool, bool]] = {}
+
+    for col_name in physical_cols:
+        field_idx = physical_schema.get_field_index(col_name)
+        if field_idx < 0:
+            continue
+        phys_min, phys_var, phys_rep = _decoded_row_width_info(
+            physical_schema.field(field_idx).type
+        )
+        ds_idx = dataset_schema.get_field_index(col_name)
+        if ds_idx >= 0:
+            ds_min, ds_var, ds_rep = _decoded_row_width_info(
+                dataset_schema.field(ds_idx).type
+            )
+            col_info[col_name] = (
+                max(phys_min, ds_min),
+                phys_var or ds_var,
+                phys_rep or ds_rep,
+            )
+        else:
+            col_info[col_name] = (phys_min, phys_var, phys_rep)
+
+    col_leaves, all_mapped = _map_parquet_leaves_to_fields(
+        rg_meta, physical_schema, set(col_info.keys())
+    )
+    if not all_mapped:
+        # Unable to map one or more projected columns to Parquet leaf metadata;
+        # fall back to single-row decoding so wide unmapped columns cannot spike.
+        return 1
+
+    has_varwidth_or_nested = False
+    has_non_plain_varwidth = False
+    per_row_bytes = synthesized_row_bytes
+    total_reserved_rg_bytes = 0
+
+    for col_name, (
+        min_slot_bytes,
+        has_varwidth,
+        has_repeated_nested,
+    ) in col_info.items():
+        leaves = col_leaves.get(col_name, ())
+        col_uncompressed = 0
+        col_plain_only = True
+        for col_meta in leaves:
+            col_uncompressed += max(0, int(col_meta.total_uncompressed_size))
+            encodings = set(col_meta.encodings or ())
+            leaf_plain_only = (
+                not bool(col_meta.has_dictionary_page)
+                and bool(encodings)
+                and "PLAIN" in encodings
+                and encodings <= _MERGE_PARQUET_SAFE_PLAIN_ENCODINGS
+            )
+            if not leaf_plain_only:
+                col_plain_only = False
+
+        if has_repeated_nested:
+            has_varwidth_or_nested = True
+            per_row_bytes += min_slot_bytes
+            field_idx = physical_schema.get_field_index(col_name)
+            elem_slot_bytes = (
+                _max_nested_element_slot_bytes(physical_schema.field(field_idx).type)
+                if field_idx >= 0
+                else 16
+            )
+            allow_fixed_slot_shortcut = (
+                _is_flat_fixed_list(physical_schema.field(field_idx).type)
+                if field_idx >= 0
+                else False
+            )
+            ds_idx = dataset_schema.get_field_index(col_name)
+            if ds_idx >= 0:
+                ds_dt = dataset_schema.field(ds_idx).type
+                elem_slot_bytes = max(
+                    elem_slot_bytes,
+                    _max_nested_element_slot_bytes(ds_dt),
+                )
+                allow_fixed_slot_shortcut = (
+                    allow_fixed_slot_shortcut and _is_flat_fixed_list(ds_dt)
+                )
+            for col_meta in leaves:
+                encodings = set(col_meta.encodings or ())
+                leaf_plain_only = (
+                    not bool(col_meta.has_dictionary_page)
+                    and bool(encodings)
+                    and "PLAIN" in encodings
+                    and encodings <= _MERGE_PARQUET_SAFE_PLAIN_ENCODINGS
+                )
+                total_reserved_rg_bytes += _nested_leaf_row_group_upper_bound(
+                    col_meta,
+                    leaf_plain_only,
+                    elem_slot_bytes,
+                    allow_fixed_slot_shortcut,
+                )
+            continue
+
+        if not has_varwidth:
+            # Fixed-width columns (including dictionary-encoded FixedSizeBinary and
+            # FixedSizeList) decode to `min_slot_bytes` per row regardless of
+            # compression.
+            per_row_bytes += max(1, min_slot_bytes, col_uncompressed // num_rows)
+            continue
+
+        has_varwidth_or_nested = True
+        per_row_bytes += min_slot_bytes
+        if not col_plain_only:
+            has_non_plain_varwidth = True
+            # Dictionary, DELTA_BYTE_ARRAY, or unknown encodings can expand up to
+            # `col_uncompressed` bytes per decoded row, so charge full chunk per row.
+            per_row_bytes += max(1, col_uncompressed)
+        else:
+            total_reserved_rg_bytes += col_uncompressed
+
+    if total_reserved_rg_bytes > _MERGE_PARQUET_TARGET_BATCH_BYTES:
+        # Whole-row-group upper bound for PLAIN variable-width or repeated nested
+        # columns exceeds 16 MiB (clustering, repeated dict elements, or RLE-null
+        # child arrays have no safe multi-row bound), so decode one row at a time.
+        return 1
+
+    if has_non_plain_varwidth:
+        max_rows = _MERGE_PARQUET_MAX_DICT_VARWIDTH_ROWS
+    elif has_varwidth_or_nested:
+        max_rows = _MERGE_PARQUET_MAX_VARWIDTH_ROWS
+    else:
+        max_rows = _MERGE_PARQUET_MAX_FIXED_ROWS
+
+    # Reserve the entire <=16 MiB variable/nested upper bound up front so even 100%
+    # clustered rows plus fixed/synthesized columns cannot exceed the batch target.
+    remaining_budget = _MERGE_PARQUET_TARGET_BATCH_BYTES - total_reserved_rg_bytes
+    return max(
+        1,
+        min(
+            max_rows,
+            remaining_budget // max(1, per_row_bytes),
+        ),
+    )
+
+
+def _coerce_merge_scanner_fallback(
+    data_obj: pa.dataset.Dataset, schema: Optional[pa.Schema]
+) -> pa.RecordBatchReader:
+    scanner = pa.dataset.Scanner.from_dataset(
+        data_obj,
+        batch_readahead=1,
+        fragment_readahead=1,
+    )
+    return _coerce_reader(scanner, schema)
+
+
+def _coerce_merge_reader(
+    data_obj: ReaderLike, schema: Optional[pa.Schema] = None
+) -> pa.RecordBatchReader:
+    """Coerce a merge right-hand input while decoding Parquet datasets incrementally.
+
+    PyArrow's `Scanner.from_dataset` materializes an entire Parquet row group into a
+    Table before slicing to `batch_size`. For native PyArrow `FileSystemDataset` and
+    `UnionDataset` Parquet inputs (strictly excluding `LanceDataset`), read each
+    fragment incrementally via `pq.ParquetFile` (`pre_buffer=False`,
+    `buffer_size=65536`) while preserving original fragment objects, buffer sources,
+    supported Parquet read options, row-group selections, per-fragment filesystems,
+    partition value precedence, filters, empty-batch semantics, and schema casting.
+    """
+    if type(data_obj) not in (
+        pa.dataset.FileSystemDataset,
+        pa.dataset.UnionDataset,
+    ):
+        return _coerce_reader(data_obj, schema)
+
+    if _has_child_scan_filter(data_obj):
+        return _coerce_merge_scanner_fallback(data_obj, schema)
+
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    filter_expr = None
+    try:
+        raw_fragments = list(data_obj.get_fragments())
+    except ValueError:
+        scan_options = getattr(data_obj, "_scan_options", None)
+        filter_expr = (
+            scan_options.get("filter") if isinstance(scan_options, dict) else None
+        )
+        get_frags = getattr(data_obj, "_get_fragments", None)
+        if isinstance(filter_expr, pc.Expression) and callable(get_frags):
+            raw_fragments = list(get_frags(filter_expr))
+        else:
+            return _coerce_merge_scanner_fallback(data_obj, schema)
+
+    dataset_schema = data_obj.schema
+    default_parquet_fmt = pa.dataset.ParquetFileFormat()
+    default_read_opts = default_parquet_fmt.read_options
+    default_scan_opts = default_parquet_fmt.default_fragment_scan_options
+    had_raw_fragments = len(raw_fragments) > 0
+
+    fragment_plans: list[
+        tuple[Any, list[int], list[str], dict[str, Any], str, int]
+    ] = []
+    for frag in raw_fragments:
+        if not isinstance(frag, pa.dataset.ParquetFileFragment):
+            return _coerce_merge_scanner_fallback(data_obj, schema)
+        coerce_int96_unit = _parquet_fragment_coerce_int96_unit(
+            frag, default_read_opts, default_scan_opts
+        )
+        if coerce_int96_unit is None:
+            return _coerce_merge_scanner_fallback(data_obj, schema)
+        # File-like fragments (e.g. `io.BytesIO`, `pa.BufferReader`) report
+        # `buffer=None` and `filesystem=None` with `path="<Buffer>"`; use Scanner
+        # fallback so all PyArrow versions (>=14) read them safely.
+        if frag.buffer is None and (frag.filesystem is None or not frag.path):
+            return _coerce_merge_scanner_fallback(data_obj, schema)
+        if filter_expr is not None:
+            frag = frag.subset(filter=filter_expr, schema=dataset_schema)
+        rg_ids = [rg.id for rg in frag.row_groups]
+        if not rg_ids:
+            continue
+        physical_schema = frag.physical_schema
+        physical_names = set(physical_schema.names)
+        partition_keys = pa.dataset.get_partition_keys(frag.partition_expression)
+        physical_cols: list[str] = []
+        for field in dataset_schema:
+            # Partition constants take precedence over physical columns of the same
+            # name, matching `pa.dataset.Scanner` semantics.
+            if field.name in partition_keys:
+                continue
+            elif field.name in physical_names:
+                physical_cols.append(field.name)
+            elif not field.nullable:
+                return _coerce_merge_scanner_fallback(data_obj, schema)
+        synth_bytes = _synthesized_row_bytes(
+            dataset_schema, physical_cols, partition_keys
+        )
+        fragment_plans.append(
+            (
+                frag,
+                rg_ids,
+                physical_cols,
+                partition_keys,
+                coerce_int96_unit,
+                synth_bytes,
+            )
+        )
+
+    def _iter_parquet_batches() -> Iterable[pa.RecordBatch]:
+        yielded_any = False
+        try:
+            for (
+                frag,
+                rg_ids,
+                physical_cols,
+                partition_keys,
+                coerce_int96_unit,
+                synth_bytes,
+            ) in fragment_plans:
+                if not physical_cols:
+                    total_rows = sum(rg.num_rows for rg in frag.row_groups)
+                    chunk_cap = max(
+                        1,
+                        min(
+                            _MERGE_PARQUET_MAX_FIXED_ROWS,
+                            _MERGE_PARQUET_TARGET_BATCH_BYTES // max(1, synth_bytes),
+                        ),
+                    )
+                    remaining = total_rows
+                    while remaining > 0:
+                        chunk = min(remaining, chunk_cap)
+                        arrays = [
+                            _repeat_partition_scalar(
+                                partition_keys[f.name], f.type, chunk
+                            )
+                            if f.name in partition_keys
+                            else pa.nulls(chunk, type=f.type)
+                            for f in dataset_schema
+                        ]
+                        batch = pa.RecordBatch.from_arrays(
+                            arrays, schema=dataset_schema
+                        )
+                        if filter_expr is not None:
+                            filtered = pa.Table.from_batches(
+                                [batch], schema=dataset_schema
+                            ).filter(filter_expr)
+                            for fb in filtered.to_batches():
+                                if fb.num_rows > 0:
+                                    yielded_any = True
+                                    yield fb
+                        else:
+                            yielded_any = True
+                            yield batch
+                        remaining -= chunk
+                    continue
+
+                if frag.buffer is not None:
+                    pf_source: Any = pa.BufferReader(frag.buffer)
+                    pf_fs: Any = None
+                else:
+                    pf_source = frag.path
+                    pf_fs = frag.filesystem
+
+                with pq.ParquetFile(
+                    pf_source,
+                    filesystem=pf_fs,
+                    pre_buffer=False,
+                    buffer_size=_MERGE_PARQUET_READ_BUFFER_SIZE,
+                    coerce_int96_timestamp_unit=coerce_int96_unit,
+                ) as pf:
+                    physical_schema = frag.physical_schema
+                    physical_name_set = set(physical_cols)
+                    for rg_id in rg_ids:
+                        rg_meta = pf.metadata.row_group(rg_id)
+                        rg_batch_size = _parquet_row_group_batch_size(
+                            rg_meta,
+                            physical_cols,
+                            physical_schema,
+                            dataset_schema,
+                            synthesized_row_bytes=synth_bytes,
+                        )
+                        for raw_batch in pf.iter_batches(
+                            batch_size=rg_batch_size,
+                            row_groups=[rg_id],
+                            columns=physical_cols,
+                            use_threads=False,
+                        ):
+                            num_rows = raw_batch.num_rows
+                            arrays = []
+                            for f in dataset_schema:
+                                if f.name in partition_keys:
+                                    arr = _repeat_partition_scalar(
+                                        partition_keys[f.name], f.type, num_rows
+                                    )
+                                elif f.name in physical_name_set:
+                                    arr = raw_batch.column(f.name)
+                                    if arr.type != f.type:
+                                        arr = arr.cast(f.type)
+                                else:
+                                    arr = pa.nulls(num_rows, type=f.type)
+                                arrays.append(arr)
+                            batch = pa.RecordBatch.from_arrays(
+                                arrays, schema=dataset_schema
+                            )
+                            if filter_expr is not None:
+                                filtered = pa.Table.from_batches(
+                                    [batch], schema=dataset_schema
+                                ).filter(filter_expr)
+                                for fb in filtered.to_batches():
+                                    if fb.num_rows > 0:
+                                        yielded_any = True
+                                        yield fb
+                            else:
+                                yielded_any = True
+                                yield batch
+            if had_raw_fragments and not yielded_any:
+                # Match `pa.dataset.Scanner` semantics: when fragments exist but
+                # contain zero matching rows (empty file or fully filtered RHS),
+                # emit one typed empty batch so nullable schema extension succeeds.
+                empty_arrays = [pa.array([], type=f.type) for f in dataset_schema]
+                yield pa.RecordBatch.from_arrays(empty_arrays, schema=dataset_schema)
+        finally:
+            pa.default_memory_pool().release_unused()
+
+    reader = pa.RecordBatchReader.from_batches(dataset_schema, _iter_parquet_batches())
+    return _coerce_reader(reader, schema)

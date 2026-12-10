@@ -415,18 +415,18 @@ uppercase environment variable. The categories are `read` (GET and HEAD), `write
 
 | Controller setting | Generic storage option          | Generic environment variable    | Default |
 | ------------------ | ------------------------------- | ------------------------------- | ------- |
-| Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000    |
+| Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000 (5000 for native S3 Express reads) |
 | Min rate           | `lance_aimd_min_rate`           | `LANCE_AIMD_MIN_RATE`           | 1       |
-| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (20000 for native S3 reads) |
+| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (20000 for native S3 and S3 Express reads) |
 | Decrease factor    | `lance_aimd_decrease_factor`    | `LANCE_AIMD_DECREASE_FACTOR`    | 0.5     |
-| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300 (600 for native S3 reads) |
+| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300 (600 for native S3 reads; 2000 for native S3 Express reads) |
 
 Burst capacity and retry settings are shared across categories. Each takes its
 generic storage option first, then its uppercase environment variable, then its default.
 
 | Shared setting       | Storage option              | Environment variable       | Default |
 | -------------------- | --------------------------- | -------------------------- | ------- |
-| Burst capacity       | `lance_aimd_burst_capacity` | `LANCE_AIMD_BURST_CAPACITY` | 100     |
+| Burst capacity       | `lance_aimd_burst_capacity` | `LANCE_AIMD_BURST_CAPACITY` | 100 (250 for native S3 Express reads) |
 | Max retries          | `lance_aimd_max_retries`    | `LANCE_AIMD_MAX_RETRIES`    | 3       |
 | Min backoff (ms)     | `lance_aimd_min_backoff_ms` | `LANCE_AIMD_MIN_BACKOFF_MS` | 100     |
 | Max backoff (ms)     | `lance_aimd_max_backoff_ms` | `LANCE_AIMD_MAX_BACKOFF_MS` | 300     |
@@ -458,16 +458,31 @@ and store parameters share each category's budget within a process.
 
 For GET and HEAD on general purpose buckets using the built-in S3 client and
 the default AWS endpoint, the read rate grows by 600 requests/s per successful
-window, up to 20,000 requests/s. S3 Express, custom endpoints, OpenDAL, GCS,
-and Azure use the general defaults of 300 and 10,000 requests/s.
+window, up to 20,000 requests/s.
 
-AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix.
-Each process has its own controller for a given bucket and store configuration.
-Several processes reading the same prefix can therefore exceed a single
-controller's ceiling. To use the previous read settings, set
-`lance_aimd_read_additive_increment=300` and `lance_aimd_read_max_rate=11000`
-in the storage options. SDK retries can issue additional HTTP attempts under
-the same READ permit.
+For GET and HEAD on S3 Express One Zone directory buckets using the built-in S3
+client and the default AWS endpoint, the read burst capacity defaults to 250
+and the read rate starts at 5,000 requests/s, growing by 2,000 requests/s per
+successful one-second window up to 20,000 requests/s. Write, delete, and list
+operations keep the conservative defaults (burst capacity 100, initial rate
+2,000, increment 300, max rate 10,000). Setting `lance_aimd_burst_capacity` (or
+`LANCE_AIMD_BURST_CAPACITY`) overrides burst capacity for all four categories.
+To restore the previous S3 Express read settings, set
+`lance_aimd_burst_capacity=100`, `lance_aimd_read_initial_rate=2000`,
+`lance_aimd_read_additive_increment=300`, and `lance_aimd_read_max_rate=10000`.
+Custom endpoints, OpenDAL, GCS, and Azure use the general defaults of 100
+burst, 2,000 initial, 300 increment, and 10,000 requests/s max rate.
+
+AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix on
+general purpose buckets and up to 200,000 GET/HEAD requests/s per S3 Express
+One Zone directory bucket. Each process has its own controller for a given
+bucket and store configuration (and distinct store options create separate
+controllers), so multiple processes or store configurations sharing a bucket
+can exceed a single controller's ceiling. To use the previous general-purpose
+S3 read settings, set `lance_aimd_read_additive_increment=300` and
+`lance_aimd_read_max_rate=11000` in the storage options. Read AIMD observes
+outcomes after native SDK retries at one-second window boundaries, so SDK
+retries can issue additional HTTP attempts under the same READ permit.
 See [the AWS S3 announcement](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/).
 
 ## Fragment Sizing

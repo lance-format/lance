@@ -206,8 +206,18 @@ pub(super) async fn build_index_metadata_from_segments(
         covered_fragments |= segment.fragment_bitmap().clone();
     }
 
-    prune_stale_segment_coverage(dataset, &mut segments, false, &RoaringBitmap::new(), false)
-        .await?;
+    let covered_fts = segments.first().is_some_and(|segment| {
+        !segment.covering_fields().is_empty()
+            && is_inverted_details_type(&segment.index_details().type_url)
+    });
+    prune_stale_segment_coverage(
+        dataset,
+        &mut segments,
+        covered_fts,
+        &RoaringBitmap::new(),
+        covered_fts,
+    )
+    .await?;
 
     let new_indices = futures::stream::iter(segments.into_iter().map(|segment| async move {
         let clustering_id = segment.clustering_id();
@@ -261,6 +271,9 @@ pub(super) async fn build_index_metadata_from_segments(
         }
         if is_inverted_index {
             retain_committed_inverted_files(&mut files);
+            if !covering_fields.is_empty() {
+                files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            }
         }
         Ok::<_, Error>(IndexMetadata {
             uuid,
@@ -442,7 +455,8 @@ impl Dataset {
             .zip(&staged_coverage)
             .any(|(segment, staged)| &segment.fragment_bitmap != staged);
 
-        if all_rtree {
+        let covered_fts = all_inverted && !expected_covering_fields.is_empty();
+        if all_rtree || covered_fts {
             let mut source_coverage = source_segments
                 .iter()
                 .cloned()
@@ -456,11 +470,28 @@ impl Dataset {
             }
         }
 
-        let merged_dataset_version = if all_rtree || has_remapped_source_coverage {
+        let merged_dataset_version = if all_rtree || covered_fts || has_remapped_source_coverage {
             self.manifest.version
         } else {
             source_dataset_version
         };
+
+        let covered_rebuild = covered_fts
+            && source_segments
+                .iter()
+                .any(|s| super::fts_covering::needs_rescan(self, s));
+        // For withdrawn source populations, copying or merging stored postings can
+        // admit the withdrawn rows. Reconstruct only the selected live fragments.
+        if covered_rebuild {
+            let reference = &source_segments[0];
+            let fragments = source_segments
+                .iter()
+                .filter_map(|s| s.fragment_bitmap.as_ref())
+                .fold(RoaringBitmap::new(), |acc, b| acc | b)
+                & self.fragment_bitmap().as_ref();
+            return super::fts_covering::rebuild_segment(self, reference, fragments, progress)
+                .await;
+        }
 
         let staged = staged.as_ref();
         let mut merged_segment = if all_json {
@@ -523,6 +554,7 @@ impl Dataset {
             merged_segment.dataset_version = merged_dataset_version;
         }
         if !source_ids.contains(&merged_segment.uuid) {
+            super::fts_covering::record_population(&mut merged_segment, self);
             record_written_coverage(self, &merged_segment).await?;
         }
         Ok(merged_segment)
@@ -1818,6 +1850,11 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+        // A cached listing still belongs to the branch incarnation that
+        // supplied it. Validate the registration before serving a cache hit.
+        self.table_view()
+            .ensure_branch_exists_for_index_read()
+            .await?;
         let derive = || async {
             let indices = load_all_indices(self).await?;
             // Best-effort inference and unreadable format markers must be
@@ -2178,6 +2215,7 @@ impl DatasetIndexExt for Dataset {
             for task in &plan.tasks {
                 built.extend(
                     task.execute_with_progress(self, options.progress.clone())
+                        .boxed()
                         .await?,
                 );
             }
@@ -2189,6 +2227,7 @@ impl DatasetIndexExt for Dataset {
                 merged.extend(
                     merge
                         .execute_with_progress(self, &built, options.progress.clone())
+                        .boxed()
                         .await?,
                 );
             }

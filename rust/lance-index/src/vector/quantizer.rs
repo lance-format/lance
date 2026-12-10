@@ -47,6 +47,18 @@ pub trait Quantization:
         distance_type: DistanceType,
         params: &Self::BuildParams,
     ) -> Result<Self>;
+
+    /// Load a supplied artifact using the indexed column's shape and original distance metric.
+    /// The empty array has the type expected after preprocessing. By default artifacts
+    /// are built with the L2 metric used for IVF quantizer training.
+    fn build_precomputed(
+        data: &dyn Array,
+        _input_distance_type: DistanceType,
+        params: &Self::BuildParams,
+    ) -> Result<Self> {
+        Self::build(data, DistanceType::L2, params)
+    }
+
     fn retrain(&mut self, data: &dyn Array) -> Result<()>;
     fn code_dim(&self) -> usize;
     fn column(&self) -> &'static str;
@@ -137,8 +149,7 @@ pub trait QuantizerBuildParams: Send + Sync {
 
     /// Whether these params already carry a precomputed quantizer artifact
     /// (e.g. a PQ codebook trained elsewhere). When true, callers building a
-    /// quantizer can skip sampling training data: [`Quantization::build`] does
-    /// not use it.
+    /// quantizer can call [`Quantization::build_precomputed`] without sampling data.
     fn is_precomputed(&self) -> bool {
         false
     }

@@ -29,20 +29,26 @@ use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FtsIdentityDomain, MemBM25Scorer, PreparedBm25Query, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, MemBM25Scorer, PreparedBm25Query,
+    fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
 
 use super::corpus::SharedFtsScorer;
-use super::matches::{PreparedMatch, scored_documents_batch};
+use super::covering::{
+    FTS_DOC_LOCATION, located_documents_batch, location_schema, search_with_locations,
+};
+use super::matches::{
+    PreparedMatch, native_scored_documents_batch, native_search_error, search_with_tie_completion,
+};
 use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
-    fts_segments_are_address_domain, open_fts_segments_with_partitions, search_prepared_segments,
-    segments_the_prefilter_may_match, translate_legacy_row_ids, widen_limit_for_tie_rerank,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, matching_segments,
+    open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
+    translate_legacy_hits, translate_legacy_row_ids,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -98,7 +104,7 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// # Ok(rebuilt)
 /// # }
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MatchQueryExec {
     dataset: Arc<Dataset>,
     query: MatchQuery,
@@ -160,6 +166,20 @@ impl DisplayAs for MatchQueryExec {
 }
 
 impl MatchQueryExec {
+    pub(super) fn with_doc_locations(&self) -> Self {
+        let schema = location_schema();
+        let properties = self
+            .properties
+            .as_ref()
+            .clone()
+            .with_eq_properties(EquivalenceProperties::new(schema.clone()));
+        Self {
+            schema,
+            properties: Arc::new(properties),
+            ..self.clone()
+        }
+    }
+
     /// Pin the logical FTS index without changing the explicit segment scope.
     ///
     /// UUID selections are checked against this name when the stream is polled.
@@ -814,90 +834,108 @@ impl ExecutionPlan for MatchQueryExec {
             };
 
             pre_filter.wait_for_ready().await?;
-            let indices = segments_the_prefilter_may_match(
-                &ds_for_scope,
-                &indices,
-                &segments,
-                pre_filter.as_ref(),
-                address_domain,
-                &metrics,
-            )
-            .await;
-            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
-            // Selection cuts a tie on the posting doc id, which is not the
-            // `_rowaddr` the plan sorts on, so a tie at the cutoff has to
-            // survive the search intact to be re-ranked; see
-            // `fts_completes_cutoff_ties`.
             let requested_limit = prepared.params.limit;
-            let prepared = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
-                widened if widened != requested_limit => {
-                    let mut widened_params = prepared.params.as_ref().clone();
-                    widened_params.limit = widened;
-                    Arc::new(PreparedMatch {
-                        query: prepared.query.clone(),
-                        params: Arc::new(widened_params),
-                        operator: prepared.operator,
-                    })
-                }
-                _ => prepared,
-            };
-            let mut documents = search_prepared_segments(
-                &indices,
-                prepared.clone(),
-                pre_filter.clone(),
-                metrics.clone(),
-                None,
-                unordered_results,
-            )
-            .await?;
-            // A tie larger than the widened cap cannot be ordered from what came
-            // back, so complete it exactly rather than cutting it at an
-            // arbitrary address.
-            //
-            // Gated on the count-only half of the test first: an unbounded
-            // search has no cutoff to tie at, and is also where the match set
-            // is largest, so it must not pay to materialize scores it cannot
-            // use. Inside the gate the scores are sorted rather than taken in
-            // search order, because `unordered_results` lets a leaf skip its
-            // final sort when nothing downstream needs the order, and
-            // `cutoff_tie_unresolved` reads them positionally.
-            // (`scored_documents_batch` sorts the surviving documents itself
-            // whenever it re-ranks, which is exactly when this runs.)
-            if cutoff_may_be_tied(documents.len(), requested_limit, prepared.params.limit) {
-                let mut scores = documents
+            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
+            let batch = if schema.column_with_name(FTS_DOC_LOCATION).is_some() {
+                let positions = matching_segments(
+                    &ds_for_scope,
+                    &indices,
+                    &segments,
+                    pre_filter.as_ref(),
+                    address_domain,
+                    |position, _| position,
+                )
+                .await;
+                metrics.record_segments_skipped(indices.len() - positions.len());
+                let memory = positions
                     .iter()
-                    .map(|document| document.score.0 * query.boost)
-                    .collect::<Vec<_>>();
-                scores.sort_unstable_by(|left, right| right.total_cmp(left));
-                if cutoff_tie_unresolved(&scores, requested_limit, prepared.params.limit) {
-                    let mut exact_params = prepared.params.as_ref().clone();
-                    exact_params.limit = None;
-                    let exact = Arc::new(PreparedMatch {
-                        query: prepared.query.clone(),
-                        params: Arc::new(exact_params),
-                        operator: prepared.operator,
-                    });
-                    documents = search_prepared_segments(
-                        &indices,
-                        exact,
-                        pre_filter,
-                        metrics.clone(),
-                        None,
-                        unordered_results,
-                    )
-                    .await?;
+                    .any(|&i| !indices[i].is_legacy())
+                    .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                    .flatten();
+                let mut hits = search_with_tie_completion(
+                    prepared,
+                    completing_ties,
+                    query.boost,
+                    memory.as_deref(),
+                    |prepared| {
+                        search_with_locations(
+                            &indices,
+                            &segments,
+                            &positions,
+                            prepared,
+                            pre_filter.clone(),
+                            metrics.clone(),
+                            unordered_results,
+                            memory.clone(),
+                        )
+                    },
+                    |hit| &hit.document,
+                )
+                .await
+                .map_err(native_search_error)?;
+                if !address_domain {
+                    translate_legacy_hits(&ds_for_scope, &mut hits.rows, |hit| &mut hit.document)
+                        .await?;
                 }
-            }
-            documents.iter_mut().for_each(|document| {
-                document.score.0 *= query.boost;
-            });
-            if !address_domain {
-                translate_legacy_row_ids(&ds_for_scope, &mut documents).await?;
-            }
-            metrics.baseline_metrics.record_output(documents.len());
-
-            let batch =
-                scored_documents_batch(schema, documents, completing_ties, requested_limit)?;
+                located_documents_batch(
+                    hits,
+                    query.boost,
+                    completing_ties,
+                    requested_limit,
+                    memory.as_deref(),
+                )
+                .map_err(native_search_error)?
+            } else {
+                let indices = segments_the_prefilter_may_match(
+                    &ds_for_scope,
+                    &indices,
+                    &segments,
+                    pre_filter.as_ref(),
+                    address_domain,
+                    &metrics,
+                )
+                .await;
+                let memory = indices
+                    .iter()
+                    .any(|index| !index.is_legacy())
+                    .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                    .flatten();
+                let mut documents = search_with_tie_completion(
+                    prepared,
+                    completing_ties,
+                    query.boost,
+                    memory.as_deref(),
+                    |prepared| {
+                        search_prepared_segments(
+                            &indices,
+                            prepared,
+                            pre_filter.clone(),
+                            metrics.clone(),
+                            None,
+                            unordered_results,
+                            memory.clone(),
+                        )
+                    },
+                    |document| document,
+                )
+                .await
+                .map_err(native_search_error)?;
+                for document in &mut documents.rows {
+                    document.score.0 *= query.boost;
+                }
+                if !address_domain {
+                    translate_legacy_row_ids(&ds_for_scope, &mut documents.rows).await?;
+                }
+                native_scored_documents_batch(
+                    schema,
+                    documents,
+                    completing_ties,
+                    requested_limit,
+                    memory.as_deref(),
+                )
+                .map_err(native_search_error)?
+            };
+            metrics.baseline_metrics.record_output(batch.num_rows());
             Ok::<_, DataFusionError>(batch)
         });
 
@@ -1002,6 +1040,64 @@ mod tests {
             metric_value(&exact_resolved, FTS_SEGMENT_BIND_DURATION_METRIC),
             0
         );
+
+        // Read the physical docs row identified by each winner, including across
+        // independently built segments with overlapping partition-local ordinals.
+        {
+            use crate::dataset::index::LanceIndexStoreExt;
+            use crate::io::exec::fts::fts_doc_location;
+            use arrow_array::{UInt64Array, cast::AsArray, types::UInt64Type};
+            use futures::TryStreamExt;
+            use lance_core::ROW_ADDR;
+            use lance_index::scalar::inverted::InvertedIndexPlugin;
+            use lance_index::scalar::{IndexStore, lance_format::LanceIndexStore};
+
+            assert!(
+                all_committed
+                    .schema()
+                    .column_with_name(FTS_DOC_LOCATION)
+                    .is_none()
+            );
+            let plan = exact_resolved.with_doc_locations();
+            let batches: Vec<_> = plan
+                .execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let mut addresses = Vec::new();
+            for batch in batches {
+                let rows: &UInt64Array = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+                for (i, &address) in rows.values().iter().enumerate() {
+                    let (uuid, part, ordinal) = fts_doc_location(&batch, i).unwrap().unwrap();
+                    let segment = segments.iter().find(|s| s.uuid == uuid).unwrap();
+                    let store = LanceIndexStore::from_dataset_for_existing(&dataset, segment)
+                        .await
+                        .unwrap();
+                    let file = store
+                        .open_index_file(&format!("part_{part}_docs.lance"))
+                        .await
+                        .unwrap();
+                    let ordinal = ordinal as usize;
+                    // Without stable row IDs the file can store the same address
+                    // under the legacy identity column for reader compatibility.
+                    let identity = InvertedIndexPlugin::identity_column_for_version(
+                        segment.index_version.try_into().unwrap(),
+                    );
+                    let backref = file
+                        .read_range(ordinal..ordinal + 1, Some(&[identity]))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        backref[identity].as_primitive::<UInt64Type>().value(0),
+                        address
+                    );
+                    addresses.push(address);
+                }
+            }
+            addresses.sort_unstable();
+            assert_eq!(addresses, expected_row_ids(&fragment_ids));
+        }
 
         let mismatched_granularity = MatchQueryExec::new_with_segments_and_document_granularity(
             dataset.clone(),

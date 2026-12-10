@@ -1486,8 +1486,10 @@ impl ExecutionPlan for CompoundQueryExec {
                         metrics.clone(),
                         None,
                         false,
+                        None,
                     )
-                    .await?;
+                    .await?
+                    .rows;
                     documents.iter_mut().for_each(|document| {
                         document.score.0 *= match_query.boost;
                     });
@@ -1534,8 +1536,10 @@ impl ExecutionPlan for CompoundQueryExec {
                                     metrics.clone(),
                                     raw_score_floor,
                                     false,
+                                    None,
                                 )
-                                .await?;
+                                .await?
+                                .rows;
                                 completion.iter_mut().for_each(|document| {
                                     document.score.0 *= match_query.boost;
                                 });
