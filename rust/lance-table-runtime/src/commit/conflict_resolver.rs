@@ -401,7 +401,7 @@ impl<'a> TransactionRebase<'a> {
 /// The physical offsets a group's overlays cover, unioned across every overlay
 /// and every field. This is the set of cells whose values the overlay supplies,
 /// used to test whether a concurrent row-moving Update actually invalidates the
-/// overlay.
+/// overlay, and whether a concurrent Delete removes a row the overlay changed.
 fn overlay_group_coverage(group: &DataOverlayGroup) -> RoaringBitmap {
     let mut union = RoaringBitmap::new();
     for overlay in &group.overlays {
