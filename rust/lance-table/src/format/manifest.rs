@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::prelude::*;
 use lance_core::deepsize::DeepSizeOf;
+use lance_derive::async_trait;
 use lance_file::datatypes::{Fields, FieldsWithMeta};
 use lance_file::version::{ConcreteFileVersion, stable_file_version};
 use lance_file::versions::v1::{

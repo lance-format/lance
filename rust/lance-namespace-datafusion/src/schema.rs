@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use dashmap::DashMap;
 use datafusion::catalog::SchemaProvider;
 use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
+use lance_derive::async_trait;
 
 use crate::error::to_datafusion_error;
 use crate::namespace_level::NamespaceLevel;

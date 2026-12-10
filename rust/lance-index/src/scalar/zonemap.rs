@@ -59,10 +59,10 @@ use std::{collections::HashMap, sync::Arc};
 use super::{AnyQuery, IndexStore, MetricsCollector, ScalarIndex, SearchResult};
 use crate::scalar::RowIdRemapper;
 use crate::{Index, IndexType};
-use async_trait::async_trait;
 use lance_core::Error;
 use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
+use lance_derive::async_trait;
 use roaring::RoaringBitmap;
 
 use super::zoned::{

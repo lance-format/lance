@@ -314,7 +314,7 @@ impl From<u32> for FragmentRowCount {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait DatagenExt {
     async fn into_dataset(
         self,
@@ -372,7 +372,7 @@ pub trait DatagenExt {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl DatagenExt for BatchGeneratorBuilder {
     async fn into_dataset_with_params(
         self,
@@ -991,7 +991,7 @@ impl AmbiguousCommitHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for AmbiguousCommitHandler {
     fn is_manifest_write_once(&self) -> bool {
         ConditionalPutCommitHandler.is_manifest_write_once()

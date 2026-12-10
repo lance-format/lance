@@ -42,7 +42,6 @@ use arrow_array::{
 };
 use arrow_buffer::MutableBuffer;
 use arrow_schema::{DataType, Schema};
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::TryFutureExt;
 use futures::{
@@ -58,6 +57,7 @@ use lance_core::{
     utils::parse::parse_env_as_bool,
     utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS},
 };
+use lance_derive::async_trait;
 use lance_encoding::decoder::FilterExpression;
 use lance_file::{
     format::MAGIC,
@@ -6293,7 +6293,7 @@ mod tests {
         release_callback: Arc<Notify>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl lance_index::progress::IndexBuildProgress for BlockingFailingProgress {
         async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
             Ok(())
@@ -8133,7 +8133,7 @@ mod tests {
             progress_calls: AtomicU64,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for CountingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())
@@ -10600,7 +10600,7 @@ mod tests {
             calls: Arc<Mutex<Vec<(String, u64)>>>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for RecordingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())

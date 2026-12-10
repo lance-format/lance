@@ -19,7 +19,6 @@ use arrow_array::{
     StringViewArray, UInt32Array, UInt64Array, cast::AsArray, types::UInt64Type,
 };
 use arrow_schema::{DataType, Field, Schema};
-use async_trait::async_trait;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_common::ScalarValue;
 use futures::stream;
@@ -27,6 +26,7 @@ use lance_core::cache::LanceCache;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempObjDir;
 use lance_core::{ROW_ADDR, Result};
+use lance_derive::async_trait;
 use lance_index_core::remapping::BatchRowIdRemapper;
 use lance_io::object_store::ObjectStore;
 use lance_select::{RowAddrTreeMap, RowSetOps};

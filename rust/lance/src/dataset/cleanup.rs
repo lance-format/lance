@@ -3766,7 +3766,7 @@ mod tests {
         latency: Duration,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl object_store::ObjectStore for BulkDeleteStore {
         async fn put_opts(
             &self,
@@ -8671,7 +8671,7 @@ mod tests {
         answers_before_finalizing: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ExternalManifestStore for IdentifiedStore {
         async fn get(&self, _base_uri: &str, version: u64) -> Result<String> {
             self.rows

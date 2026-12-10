@@ -4212,7 +4212,7 @@ impl Dataset {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl DatasetTakeRows for Dataset {
     fn schema(&self) -> &Schema {
         Self::schema(self)

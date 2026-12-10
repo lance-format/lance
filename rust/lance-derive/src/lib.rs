@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod async_trait;
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, parse_macro_input};
@@ -143,4 +145,11 @@ fn generate_struct_body(fields: &Fields, context_ident: &syn::Ident) -> proc_mac
             quote! { 0 }
         }
     }
+}
+
+/// A drop-in `#[async_trait]` for `impl Trait for Type` blocks that compiles faster; see
+/// the `async_trait` module. Anything it does not rewrite goes to `async_trait` unchanged.
+#[proc_macro_attribute]
+pub fn async_trait(args: TokenStream, input: TokenStream) -> TokenStream {
+    async_trait::expand_attribute(args.into(), input.into()).into()
 }

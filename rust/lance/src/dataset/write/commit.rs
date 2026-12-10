@@ -678,7 +678,7 @@ mod tests {
     #[derive(Debug)]
     struct SlowConflictingCommitHandler;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitHandler for SlowConflictingCommitHandler {
         fn is_version_not_found_definitive(&self) -> bool {
             true
@@ -1178,7 +1178,7 @@ mod tests {
         conflicted: std::sync::atomic::AtomicBool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitHandler for ConflictOnceCommitHandler {
         fn is_version_not_found_definitive(&self) -> bool {
             self.inner.is_version_not_found_definitive()

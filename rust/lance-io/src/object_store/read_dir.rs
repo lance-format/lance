@@ -396,7 +396,7 @@ mod tests {
         requests: Arc<Mutex<Vec<ListRequest>>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl PaginatedListStore for FakeListStore {
         async fn list_paginated(
             &self,

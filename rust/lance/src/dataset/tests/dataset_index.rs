@@ -7781,7 +7781,7 @@ impl SingleScalarContainerCacheBackend {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CacheBackend for SingleScalarContainerCacheBackend {
     async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
         self.inner.get(key, codec).await

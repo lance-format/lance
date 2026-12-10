@@ -430,7 +430,7 @@ impl Debug for ShardMemory {
 /// [`ShardMemory`] is self-sufficient, a replacement that also wants the
 /// built-in per-shard behaviour can call [`LocalBackpressureController`] from
 /// inside its own implementation rather than reimplementing it.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait BackpressureController: Send + Sync + Debug {
     /// Decide whether to admit a write into a shard currently holding `shard`.
     ///
@@ -518,7 +518,7 @@ impl LocalBackpressureController {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl BackpressureController for LocalBackpressureController {
     fn stats_snapshot(&self) -> BackpressureStatsSnapshot {
         self.stats.snapshot()

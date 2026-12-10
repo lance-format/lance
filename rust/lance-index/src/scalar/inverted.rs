@@ -162,7 +162,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use arrow_schema::{DataType, Field};
-use async_trait::async_trait;
 pub use builder::InvertedIndexBuilder;
 pub use combined::{
     CombinedCorpusStats, CombinedFieldColumn, FlatFieldStats, build_combined_bm25_scorer,
@@ -183,6 +182,7 @@ use datafusion_execution::SendableRecordBatchStream;
 use documents::DocumentRemapping;
 pub use index::*;
 use lance_core::{ROW_ADDR, ROW_ID, Result, cache::LanceCache};
+use lance_derive::async_trait;
 pub use lance_tokenizer::Language;
 pub use query::{FtsSearchAfter, RowIdToAddrFn, normalize_fts_score};
 pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};

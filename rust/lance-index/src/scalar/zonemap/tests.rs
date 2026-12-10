@@ -7692,7 +7692,7 @@ async fn test_fixed_size_binary_zonemap_prunes() {
 #[derive(Debug)]
 struct UnchangedFragments(RoaringBitmap);
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_index_core::remapping::BatchRowIdRemapper for UnchangedFragments {
     async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
         Ok(row_ids.iter().copied().map(Some).collect())
@@ -7708,7 +7708,7 @@ impl lance_index_core::remapping::BatchRowIdRemapper for UnchangedFragments {
 #[derive(Debug)]
 struct DefaultAnswer;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_index_core::remapping::BatchRowIdRemapper for DefaultAnswer {
     async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
         Ok(row_ids.iter().copied().map(Some).collect())

@@ -1672,7 +1672,7 @@ impl std::fmt::Display for SlowReads {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for SlowReads {
     async fn put_opts(
         &self,

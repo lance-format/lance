@@ -14,7 +14,6 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
 use arrow_select::take::take_record_batch;
-use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -46,6 +45,7 @@ use lance::{BlobArrayBuilder, Dataset, blob_field};
 use lance_core::datatypes::BlobHandling;
 use lance_datafusion::utils::{BYTES_READ_METRIC, MetricsExt};
 use lance_datagen::{BatchCount, ByteCount, RowCount, array, gen_batch};
+use lance_derive::async_trait;
 use lance_select::RowAddrTreeMap;
 use rstest::rstest;
 

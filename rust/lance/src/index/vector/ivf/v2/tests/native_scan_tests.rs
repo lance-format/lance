@@ -13,12 +13,12 @@ use crate::index::loading::IvfIndexStateCacheKey;
 use crate::index::vector::ivf::v2::rabit_scan::{RabitCacheLayout, RabitScanScope};
 use crate::session::Session;
 use crate::utils::test::serializing_cache::SerializingCacheBackend;
-use async_trait::async_trait;
 use datafusion::error::DataFusionError;
 use datafusion::physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 use futures::{FutureExt, StreamExt};
 use lance_core::Error;
 use lance_core::cache::QuickCacheBackend;
+use lance_derive::async_trait;
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::storage::{StagePruneCounts, select_full_survivors};
 use lance_index::vector::storage::{

@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow_array::{ArrayRef, Int32Array, NullArray, RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
@@ -19,6 +18,7 @@ use lance_core::cache::LanceCache;
 use lance_core::deepsize::{Context as DeepSizeContext, DeepSizeOf};
 use lance_core::utils::tempfile::TempObjDir;
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_derive::async_trait;
 use lance_index_core::remapping::BatchRowIdRemapper;
 use lance_io::object_store::ObjectStore;
 use lance_select::{RowAddrTreeMap, RowSetOps};

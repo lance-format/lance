@@ -350,7 +350,7 @@ impl FlushOutcome {
 ///
 /// Inserts are serialized, but every other call may run alongside them, so an
 /// implementation synchronizes itself. A failed insert stops the writer.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait MemIndex: Send + Sync + std::fmt::Debug + Any {
     /// The columns this index covers, in the order the base-table index names
     /// them.
@@ -433,7 +433,7 @@ pub trait PrimaryKeyIndex: Send + Sync {
 /// A writer tells kinds apart by their Rust type and [`version`](Self::version),
 /// so whatever else decides how an index is built belongs in the params
 /// [`resolve`](Self::resolve) returns.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait MemIndexPlugin: Send + Sync + std::fmt::Debug + Any {
     /// A short name for plans and errors, for example `BTree`.
     fn name(&self) -> &str;

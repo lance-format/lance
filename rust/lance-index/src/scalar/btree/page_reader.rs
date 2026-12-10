@@ -5,10 +5,10 @@ use std::{collections::HashMap, fmt::Debug, pin::Pin, sync::Arc};
 
 use arrow_array::{RecordBatch, cast::AsArray, types::UInt64Type};
 use arrow_schema::Schema;
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::stream::RecordBatchStream;
 use rangemap::RangeInclusiveMap;
 use tokio::sync::{Mutex, OnceCell};

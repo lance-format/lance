@@ -45,9 +45,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use async_trait::async_trait;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_index::mem_wal::{MEM_WAL_INDEX_NAME, MemWalIndexDetails, ShardingField, ShardingSpec};
 use lance_index::metrics::NoOpMetricsCollector;
 use tracing::warn;
@@ -2488,7 +2488,7 @@ mod tests {
     #[derive(Debug)]
     struct UnclaimedKindAsBTree(Option<&'static str>);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl super::super::index::MemIndexPlugin for UnclaimedKindAsBTree {
         fn name(&self) -> &str {
             "UnclaimedKindAsBTree"

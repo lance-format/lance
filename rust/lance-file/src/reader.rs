@@ -13,12 +13,12 @@ use std::{
 
 use arrow_array::{RecordBatchIterator, RecordBatchReader};
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use async_trait::async_trait;
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt, stream::BoxStream};
 use lance_arrow::RecordBatchExt;
 use lance_core::deepsize::{Context, DeepSizeOf};
+use lance_derive::async_trait;
 pub use lance_encoding::decoder::FilterExpression;
 use lance_encoding::{
     EncodingsIo,

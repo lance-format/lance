@@ -14,8 +14,8 @@ use crate::OpsMetrics;
 use crate::merge_insert_on_columns;
 use tls::{ReloadableClient, TlsConfig};
 
-use async_trait::async_trait;
 use bytes::Bytes;
+use lance_derive::async_trait;
 use reqwest::Method;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 

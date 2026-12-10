@@ -133,7 +133,7 @@ impl fmt::Display for DynamicOpenDalStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for DynamicOpenDalStore {
     async fn put_opts(
         &self,
@@ -259,7 +259,7 @@ mod tests {
     };
     use std::time::Duration;
 
-    use async_trait::async_trait;
+    use lance_derive::async_trait;
     use object_store::ObjectStoreExt as _;
     use opendal::{Operator, services::Memory};
 

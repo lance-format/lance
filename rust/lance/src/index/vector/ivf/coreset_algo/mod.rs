@@ -7,8 +7,8 @@ mod float_coreset;
 mod hamming_coreset;
 
 use arrow_array::FixedSizeListArray;
-use async_trait::async_trait;
 use lance_core::Result;
+use lance_derive::async_trait;
 use lance_linalg::distance::MetricType;
 
 use crate::dataset::Dataset;

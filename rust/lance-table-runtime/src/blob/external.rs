@@ -407,12 +407,12 @@ mod tests {
     use arrow_array::types::{UInt8Type, UInt32Type};
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::Schema;
-    use async_trait::async_trait;
     use lance_core::{
         ROW_ADDR,
         datatypes::{BlobHandling, BlobKind, OnMissing, Projection},
         utils::tempfile::TempDir,
     };
+    use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
     use lance_io::object_store::ObjectStoreProvider;
     #[cfg(feature = "azure")]

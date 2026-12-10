@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};

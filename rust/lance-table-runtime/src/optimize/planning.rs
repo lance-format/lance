@@ -955,7 +955,7 @@ impl CompactionPlan {
 ///
 /// This trait allows users to define their own compaction strategies by implementing
 /// the `plan` method. The default implementation is provided by [`DefaultCompactionPlanner`].
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait CompactionPlanner: Send + Sync {
     /// Build compaction plan.
     ///
@@ -1644,7 +1644,7 @@ impl DefaultCompactionPlanner {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CompactionPlanner for DefaultCompactionPlanner {
     async fn plan(&self, dataset: &Table) -> Result<CompactionPlan> {
         Ok(self.plan_with_budget(dataset).await?.plan)
