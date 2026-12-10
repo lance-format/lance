@@ -160,8 +160,9 @@ impl<'a> TransactionRebase<'a> {
         let Some(&(latest_version, _)) = committed.last() else {
             return Ok(());
         };
-        // Of a committed footprint only what it did is read, which does not
-        // depend on the manifest it read, so `since` stands in for it.
+        // Of a committed footprint only what it did is read. `since` stands
+        // in for the manifest it read; the check allows for the fields an
+        // earlier commit removed, which a legacy schema no longer shows.
         let footprints = committed
             .iter()
             .enumerate()
