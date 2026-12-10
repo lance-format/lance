@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, future, stream::BoxStream};
+use futures::{StreamExt, stream::BoxStream};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -26,7 +26,8 @@ use crate::object_store::hf_throttle::mark_huggingface_rate_limited;
 /// percent-encodes reserved characters. Lance builds dataset base paths with
 /// [`Path::from_url_path`], so mismatched listed locations must be decoded.
 /// Locations that already match the requested prefix retain their spelling to
-/// preserve paths containing literal percent escapes.
+/// preserve paths containing literal percent escapes. The default
+/// [`OSObjectStore::list_with_offset`] compares these normalized locations.
 #[derive(Debug, Clone)]
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
@@ -231,34 +232,6 @@ impl OSObjectStore for OpendalStore {
                     .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
             })
             .boxed()
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        if self.inner.info().capability().list_with_start_after() {
-            let listed = self.inner.list_with_offset(prefix, offset);
-            let prefix = prefix.cloned();
-            let is_huggingface = self.is_huggingface;
-            listed
-                .map(move |result| {
-                    result
-                        .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-                        .and_then(|meta| {
-                            normalize_object_meta(meta, prefix.as_ref(), is_huggingface)
-                        })
-                })
-                .boxed()
-        } else {
-            // The bridge's fallback compares its encoded output with the raw
-            // offset. Filter normalized locations so both sides use one form.
-            let offset = offset.clone();
-            self.list(prefix)
-                .try_filter(move |meta| future::ready(meta.location > offset))
-                .boxed()
-        }
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
