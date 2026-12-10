@@ -15,33 +15,10 @@ impl TableView<'_> {
         fragment_id: u64,
         deletion_file: &DeletionFile,
     ) -> lance_core::Result<Arc<DeletionVector>> {
-        let key = DeletionFileKey {
-            fragment_id,
-            deletion_file,
-            base_path: None,
-        };
+        let key = DeletionFileKey::try_new(fragment_id, deletion_file, &self.manifest.base_paths)?;
 
-        // Scope external `base_id` deletion files by their resolved base path so
-        // distinct manifest views sharing a session cache stay isolated.
-        let scoped_cache;
-        let cache = if deletion_file.inline.is_none()
-            && let Some(base_id) = deletion_file.base_id
-        {
-            let Some(base_path) = self.manifest.base_paths.get(&base_id) else {
-                // Preserve dataset_dir_for_deletion's unknown-base error.
-                let _ = self.dataset_dir_for_deletion(deletion_file)?;
-                unreachable!("dataset_dir_for_deletion must reject unknown base_id");
-            };
-            scoped_cache = self.state.metadata_cache.with_key_prefix(&format!(
-                "base_path/{base_id}/{}/{}",
-                base_path.is_dataset_root as u8, base_path.path
-            ));
-            &scoped_cache
-        } else {
-            self.state.metadata_cache.as_ref()
-        };
-
-        cache
+        self.state
+            .metadata_cache
             .get_or_insert_with_key(key, || async {
                 // Resolve the store inside the loader so cache hits skip it.
                 let dataset_dir = self.dataset_dir_for_deletion(deletion_file)?;

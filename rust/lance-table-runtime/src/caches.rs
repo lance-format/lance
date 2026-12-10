@@ -10,7 +10,7 @@
 //!     │    │
 //!     └────┴──► FileMetadataCache (prefixed by file path)
 
-use std::{borrow::Cow, ops::Deref};
+use std::{borrow::Cow, collections::HashMap, ops::Deref};
 
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{
@@ -23,7 +23,7 @@ use lance_table::io::commit::ManifestLocation;
 use lance_table::system_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
 use lance_table::{
     format::{
-        DataFile, DeletionFile, DeletionFileType, IndexMetadata, Manifest,
+        BasePath, DataFile, DeletionFile, DeletionFileType, IndexMetadata, Manifest,
         RowDatasetVersionSequence, RowIdMeta,
     },
     io::deletion::relative_deletion_file_path,
@@ -182,9 +182,41 @@ impl CacheKey for ManifestTransactionKey<'_> {
 
 #[derive(Debug)]
 pub struct DeletionFileKey<'a> {
-    pub fragment_id: u64,
-    pub deletion_file: &'a DeletionFile,
-    pub base_path: Option<&'a str>,
+    fragment_id: u64,
+    deletion_file: &'a DeletionFile,
+    base_path: Option<&'a str>,
+}
+
+impl<'a> DeletionFileKey<'a> {
+    pub fn try_new(
+        fragment_id: u64,
+        deletion_file: &'a DeletionFile,
+        base_paths: &'a HashMap<u32, BasePath>,
+    ) -> lance_core::Result<Self> {
+        let base_path = match deletion_file.base_id {
+            Some(base_id) if deletion_file.inline.is_none() => {
+                let base = base_paths.get(&base_id).ok_or_else(|| {
+                    lance_core::Error::invalid_input(format!(
+                        "base_path id {} not found for deletion_file {:?}",
+                        base_id, deletion_file
+                    ))
+                })?;
+                if !base.is_dataset_root {
+                    return Err(lance_core::Error::internal(format!(
+                        "base_path id {} is not a dataset root for deletion_file {:?}",
+                        base_id, deletion_file
+                    )));
+                }
+                Some(base.path.as_str())
+            }
+            _ => None,
+        };
+        Ok(Self {
+            fragment_id,
+            deletion_file,
+            base_path,
+        })
+    }
 }
 
 impl CacheKey for DeletionFileKey<'_> {
@@ -927,5 +959,43 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_deletion_file_key_try_new_validates_base_paths() {
+        let external = DeletionFile {
+            read_version: 1,
+            id: 7,
+            num_deleted_rows: Some(1),
+            file_type: DeletionFileType::Array,
+            base_id: Some(7),
+            path: Some("_deletions/custom.arrow".to_string()),
+            inline: None,
+        };
+        let root_a =
+            HashMap::from([(7, BasePath::new(7, "s3://bucket/a".to_string(), None, true))]);
+        let root_b =
+            HashMap::from([(7, BasePath::new(7, "s3://bucket/b".to_string(), None, true))]);
+
+        let key_a = DeletionFileKey::try_new(0, &external, &root_a).unwrap();
+        let key_b = DeletionFileKey::try_new(0, &external, &root_b).unwrap();
+        assert_ne!(key_a.key(), key_b.key());
+
+        let missing = HashMap::new();
+        assert!(DeletionFileKey::try_new(0, &external, &missing).is_err());
+
+        let non_root = HashMap::from([(
+            7,
+            BasePath::new(7, "s3://bucket/a".to_string(), None, false),
+        )]);
+        assert!(DeletionFileKey::try_new(0, &external, &non_root).is_err());
+
+        let inline = DeletionFile {
+            inline: Some(vec![1, 2, 3].into()),
+            ..external
+        };
+        let inline_a = DeletionFileKey::try_new(0, &inline, &missing).unwrap();
+        let inline_b = DeletionFileKey::try_new(0, &inline, &root_a).unwrap();
+        assert_eq!(inline_a.key(), inline_b.key());
     }
 }
