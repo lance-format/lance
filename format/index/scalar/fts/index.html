@@ -687,6 +687,85 @@ when the key is absent, they compute the sum from <code>_num_tokens</code>. Writ
 the key from the same document table in the same file commit. A present value
 that cannot be parsed, or that differs when <code>_num_tokens</code> is subsequently
 loaded, is file corruption.</p>
+<h3 id="optional-covering-columns">Optional covering columns<a class="headerlink" href="#optional-covering-columns" title="Permanent link">&para;</a></h3>
+<p>An FTS segment that indexes each dataset row as a single document
+(<code>InvertedIndexDetails.document_granularity = ROW</code>) can carry additional columns.
+The segment declares their dataset field IDs in <code>IndexMetadata.covering_fields</code>.
+The manifest must use <a href="../../#activating-independent-declarations">independent covering declarations</a>.</p>
+<p>Eligible fields are top-level Arrow numeric and temporal primitives, Boolean,
+Utf8, LargeUtf8, Binary, LargeBinary and FixedSizeBinary. Writers must exclude
+blob fields and readers must take their values from the table.</p>
+<p>In <code>part_&lt;id&gt;_docs.lance</code>, the document address and token count remain the
+first two columns. Each trailing column has the same data type as its dataset
+field and one value per document ordinal. A merge may retain an ordinal for a
+document deleted since indexing. Its carried value may be null even when the
+dataset field is non-nullable. Readers must apply the queried version's
+<a href="../../#handling-deleted-and-invalidated-rows">fragment and deletion metadata</a>
+before serving values. For every visible document, a stored null must be the
+field's actual value.</p>
+<p>The schema metadata key <code>covering_field_ids</code> is present exactly when the file
+holds carried columns. It lists one distinct dataset field ID per trailing
+column, in physical column order, separated by single commas. Each ID is a
+nonnegative signed 32-bit integer in decimal, with no sign, leading zeros
+or whitespace (<code>0</code> represents zero). Eligible fields have no child IDs.</p>
+<p>Each physical column name must be unique. The reserved names in this file are
+<code>_rowid</code>, <code>_rowaddr</code>, <code>_rowoffset</code>, <code>_row_created_at_version</code>,
+<code>_row_last_updated_at_version</code>, <code>_num_tokens</code>, <code>_score</code>, <code>_doc_index</code> and
+every name starting with <code>_doc_index_</code>.</p>
+<p>If a dataset field has a reserved name, the writer gives the physical column
+an alias and records its original field ID. For example, the following document
+file carries field 3 (<code>id</code>) and field 7 (a dataset field named <code>_doc_index_0</code>).</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">pa</span><span class="o">.</span><span class="n">schema</span><span class="p">(</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>    <span class="p">[</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>        <span class="n">pa</span><span class="o">.</span><span class="n">field</span><span class="p">(</span><span class="s2">"_rowid"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">uint64</span><span class="p">(),</span> <span class="n">nullable</span><span class="o">=</span><span class="kc">False</span><span class="p">),</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>        <span class="n">pa</span><span class="o">.</span><span class="n">field</span><span class="p">(</span><span class="s2">"_num_tokens"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">uint32</span><span class="p">(),</span> <span class="n">nullable</span><span class="o">=</span><span class="kc">False</span><span class="p">),</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>        <span class="n">pa</span><span class="o">.</span><span class="n">field</span><span class="p">(</span><span class="s2">"id"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">string</span><span class="p">()),</span>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>        <span class="n">pa</span><span class="o">.</span><span class="n">field</span><span class="p">(</span><span class="s2">"__covering_7"</span><span class="p">,</span> <span class="n">pa</span><span class="o">.</span><span class="n">uint32</span><span class="p">()),</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="p">],</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    <span class="n">metadata</span><span class="o">=</span><span class="p">{</span><span class="s2">"covering_field_ids"</span><span class="p">:</span> <span class="s2">"3,7"</span><span class="p">},</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="p">)</span>
+</span></code></pre></div>
+<p>Scoring and row-ID retrieval must project only the required system columns.
+A reader uses the hit's document ordinal as the row number in its segment's
+partition file. Before serving a carried value, it must verify the two system
+columns and the file's complete mapping. Every ID must occur in the segment's
+<code>covering_fields</code>, and every trailing column must have a distinct, nonreserved
+name. If any check fails, all carried columns in that file are unavailable.
+This includes a missing or malformed list, a wrong ID count, duplicate IDs
+or names, an undeclared ID and a reserved payload name. Ordinary FTS reads
+still follow the document file rules above, including the corruption checks
+for <code>total_tokens</code>.</p>
+<p>For the requested field, the reader must verify that the ID still identifies
+the same eligible field in the queried version and that its data type matches,
+including type parameters. The physical name and top-level nullability may
+differ from the dataset field's. A rename preserves field identity.
+On a table that permits <a href="../../../table/schema/#field-ids">field ID reuse</a>,
+matching the current ID and type alone cannot establish identity. From the
+snapshot that supplied the values to the queried snapshot, the reader may
+rely on non-reusable IDs in effect throughout that lineage or verify that the
+field survived every intervening schema change. Copying the column to a new
+file does not establish a new source snapshot. If the reader cannot establish
+the binding, it must take the value from the queried snapshot. Values for
+unindexed hits also come from that snapshot. The combined hits must retain
+their rank order.</p>
+<p>A writer merging partitions must align each carried value with the output
+ordinal used in its document's postings. For each visible document it must
+either copy an input value whose binding is valid for that row and field in
+the snapshot being indexed, or read the value from that snapshot's table
+using the document's verified row identity.
+If neither source supplies a value for a visible document, the writer must
+omit that column and its ID from the output file. When compaction removes a
+document, it must remove the corresponding value from every retained column.
+A change of row address alone preserves the document's values.</p>
+<p>A manifest that removes or replaces a declared field must drop the affected
+FTS segment in the same commit, even if a replacement has the same ID and
+type. A writer may instead reject the schema change. Before publishing,
+rebasing or reusing staged files, a writer must establish that each dependency
+still identifies the field it did at build time. If it cannot, it must rebuild
+the affected data or discard it. A restore must pair the index section with
+the schema of the restored version. For updates, overlays and withdrawal of
+physical columns, the <a href="../../#serving-carried-columns">common serving rules</a>
+apply. A withdrawn field may remain in <code>covering_fields</code>.</p>
 <h3 id="fts-list-file-schema">FTS List File Schema<a class="headerlink" href="#fts-list-file-schema" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -959,10 +1038,10 @@ loaded, is file corruption.</p>
 <li><strong>Models</strong>: Must be downloaded and placed in the Lance home directory under <code>jieba/</code></li>
 <li><strong>Usage</strong>: Specify as <code>jieba/&lt;model_name&gt;</code> or just <code>jieba</code> for the default model</li>
 <li><strong>Config Structure</strong>:
-  <div class="language-json highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="p">{</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">  </span><span class="nt">"main"</span><span class="p">:</span><span class="w"> </span><span class="s2">"path/to/main/dictionary"</span><span class="p">,</span>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span><span class="nt">"users"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"path/to/user/dict1"</span><span class="p">,</span><span class="w"> </span><span class="s2">"path/to/user/dict2"</span><span class="p">]</span>
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="p">}</span>
+  <div class="language-json highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="p">{</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span><span class="nt">"main"</span><span class="p">:</span><span class="w"> </span><span class="s2">"path/to/main/dictionary"</span><span class="p">,</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span><span class="nt">"users"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"path/to/user/dict1"</span><span class="p">,</span><span class="w"> </span><span class="s2">"path/to/user/dict2"</span><span class="p">]</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="p">}</span>
 </span></code></pre></div></li>
 <li><strong>Features</strong>:</li>
 <li>Accurate word segmentation for Simplified and Traditional Chinese</li>
@@ -1032,14 +1111,14 @@ parse tokens in different format.</p>
 <h3 id="text-type">Text Type<a class="headerlink" href="#text-type" title="Permanent link">&para;</a></h3>
 <p>Text type includes text and list of text. Tokens are generated by base_tokenizer.</p>
 <p>The example below shows how text document is parsed into tokens. 
-<div class="language-text highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>Tom lives in San Francisco.
+<div class="language-text highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>Tom lives in San Francisco.
 </span></code></pre></div></p>
 <p>The tokens are below.
-<div class="language-text highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>Tom
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>lives
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>in
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>San
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>Francisco
+<div class="language-text highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>Tom
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>lives
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>in
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>San
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>Francisco
 </span></code></pre></div></p>
 <h3 id="json-type">Json Type<a class="headerlink" href="#json-type" title="Permanent link">&para;</a></h3>
 <p>Json is a nested structure, lance breaks down json document into tokens in triplet format <code>path,type,value</code>. The valid
@@ -1049,27 +1128,27 @@ resulting in multiple triplet tokens.</p>
 <p>During querying, the Json Tokenizer uses the triplet format instead of the json format, which simplifies the query
 syntax.</p>
 <p>The example below shows how the json document is tokenized. Assume we have the following json document:
-<div class="language-json highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="p">{</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Lance"</span><span class="p">,</span>
-</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span><span class="nt">"legal.age"</span><span class="p">:</span><span class="w"> </span><span class="mi">30</span><span class="p">,</span>
-</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="w">  </span><span class="nt">"address"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="w">    </span><span class="nt">"city"</span><span class="p">:</span><span class="w"> </span><span class="s2">"San Francisco"</span><span class="p">,</span>
-</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="w">    </span><span class="nt">"zip:us"</span><span class="p">:</span><span class="w"> </span><span class="mi">94102</span>
-</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="w">  </span><span class="p">}</span>
-</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="p">}</span>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="p">{</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">  </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Lance"</span><span class="p">,</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span><span class="nt">"legal.age"</span><span class="p">:</span><span class="w"> </span><span class="mi">30</span><span class="p">,</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="w">  </span><span class="nt">"address"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="w">    </span><span class="nt">"city"</span><span class="p">:</span><span class="w"> </span><span class="s2">"San Francisco"</span><span class="p">,</span>
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="w">    </span><span class="nt">"zip:us"</span><span class="p">:</span><span class="w"> </span><span class="mi">94102</span>
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="w">  </span><span class="p">}</span>
+</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="p">}</span>
 </span></code></pre></div></p>
 <p>After parsing, the document will be tokenized into the following tokens:
-<div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>name,str,Lance
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>legal.age,number,30
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>address.city,str,San
-</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>address.city,str,Francisco
-</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>address.zip:us,number,94102
+<div class="language-text highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>name,str,Lance
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>legal.age,number,30
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>address.city,str,San
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>address.city,str,Francisco
+</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>address.zip:us,number,94102
 </span></code></pre></div></p>
 <p>Then we do full text search in triplet format. To search for "San Francisco," we can search with one of the triplets
 below:
-<div class="language-text highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>address.city:San Francisco
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>address.city:San
-</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>address.city:Francisco
+<div class="language-text highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>address.city:San Francisco
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>address.city:San
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>address.city:Francisco
 </span></code></pre></div></p>
 <h2 id="training-process">Training Process<a class="headerlink" href="#training-process" title="Permanent link">&para;</a></h2>
 <p>Building an FTS index is a multi-phase pipeline: the source column is scanned, documents are tokenized in parallel, intermediate results are spilled to part files on disk, and the part files are merged into final output partitions.</p>
@@ -1202,6 +1281,7 @@ Here are the query types enabled by the FTS index:</p>
       <a class="ld-toc__h2" href="#storage-layout">Storage Layout</a>
       <a class="ld-toc__h3" href="#token-dictionary-file-schema">Token Dictionary File Schema</a>
       <a class="ld-toc__h3" href="#document-file-schema">Document File Schema</a>
+      <a class="ld-toc__h3" href="#optional-covering-columns">Optional covering columns</a>
       <a class="ld-toc__h3" href="#fts-list-file-schema">FTS List File Schema</a>
       <a class="ld-toc__h3" href="#metadata-file-schema">Metadata File Schema</a>
       <a class="ld-toc__h2" href="#tokenizers">Tokenizers</a>

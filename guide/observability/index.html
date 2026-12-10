@@ -224,6 +224,55 @@ HNSW graph/codebook lookups remain outside the existing cache counters. Physical
 bitmap batch <code>output_rows</code> is not a logical candidate count. Search-specific
 comparisons retain their producer-specific meaning; no per-document FTS counters
 are added.</p>
+<h3 id="fts-covering-projection">FTS covering projection<a class="headerlink" href="#fts-covering-projection" title="Permanent link">&para;</a></h3>
+<p>Each <code>FtsCoveringExec</code> in <code>analyze_plan</code> reports one projected field across
+all partitions of that node. An indexed row can use a cached document column or
+a point read. An unindexed winner can require a table Take.</p>
+<table>
+<thead>
+<tr>
+<th>Measurement</th>
+<th>Unit</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>covering_column_fills</code>, <code>covering_column_fill_bytes</code></td>
+<td>columns, encoded bytes</td>
+<td>Successful reads of the selected column's encoded buffers by the cache loader. Cache hits and concurrent waiters contribute zero. The count excludes file metadata.</td>
+</tr>
+<tr>
+<td><code>covering_demand_rows</code>, <code>covering_take_rows</code></td>
+<td>rows</td>
+<td>Rows returned by uncached index point reads and table Takes, respectively. The reader coalesces duplicate document ordinals within each partition and input batch.</td>
+</tr>
+<tr>
+<td><code>covering_session_fill_peak_bytes</code></td>
+<td>bytes</td>
+<td>Largest simultaneous session fill reservation observed when this node acquired a fill. Includes concurrent fills in the same session. A node that acquired none reports zero.</td>
+</tr>
+<tr>
+<td><code>covering_encoded_borrowed_bytes</code>, <code>covering_encoded_borrowed_peak_bytes</code></td>
+<td>bytes</td>
+<td>Current and peak encoded column bytes referenced by active readers. Each reader counts its borrow, including while issued I/O drains after cache eviction.</td>
+</tr>
+<tr>
+<td><code>covering_output_peak_bytes</code></td>
+<td>bytes</td>
+<td>Peak combined DataFusion reservations for this node's point reads, decoded winners and output reordering. The consumer takes ownership of each emitted batch.</td>
+</tr>
+</tbody>
+</table>
+<p>Session clones share the in-flight fill budget. Independent sessions configured
+with the same index cache backend share resident entries and evictions, but each
+session admits fills up to one eighth of the backend capacity. With two such
+sessions, simultaneous fill reservations can reach one quarter of that capacity
+if their DataFusion pools allow it. A fill uses one reservation against both
+limits. Shrinking the cache evicts entries while readers already using those
+buffers retain their references until their reads finish. Multiple readers can
+borrow the same cached buffers. Report borrowed bytes, resident cache weight,
+DataFusion reservations and process RSS separately.</p>
 <h2 id="merge-insert-analysis">Merge-insert analysis<a class="headerlink" href="#merge-insert-analysis" title="Permanent link">&para;</a></h2>
 <p><code>MergeInsertJob::analyze_plan_report</code>, <code>analyze_plan_report_batches</code>, and
 <code>analyze_plan_report_provider</code> return <code>MergeInsertAnalysis</code>. The Python
@@ -1045,6 +1094,7 @@ the total count.</p>
     <aside class="ld-toc" aria-label="On this page">
       <div class="ld-toc__label">On this page</div>
       <a class="ld-toc__h2" href="#execution-diagnostics">Execution diagnostics</a>
+      <a class="ld-toc__h3" href="#fts-covering-projection">FTS covering projection</a>
       <a class="ld-toc__h2" href="#merge-insert-analysis">Merge-insert analysis</a>
       <a class="ld-toc__h2" href="#scratch-spills">Scratch spills</a>
       <a class="ld-toc__h2" href="#object-store-metrics">Object store metrics</a>
