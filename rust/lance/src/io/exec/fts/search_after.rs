@@ -361,32 +361,35 @@ async fn search_segments_after(
         return Ok(results);
     }
 
-    let searches = indices.iter().map(|index| {
-        let index = Arc::clone(index);
-        let prepared = Arc::clone(&prepared);
-        let params = Arc::clone(&params);
-        let pre_filter = Arc::clone(&pre_filter);
-        let metrics = Arc::clone(&metrics);
-        let row_id_to_addr = row_id_to_addr.clone();
-        let memory_pool = memory_pool.clone();
-        let memory = memory.clone();
-        async move {
-            index
-                .bm25_search_prepared_after_with_memory(
-                    prepared,
-                    params,
-                    operator,
-                    pre_filter,
-                    metrics,
-                    after,
-                    boost,
-                    row_id_to_addr,
-                    memory_pool,
-                    memory,
-                )
-                .await
-        }
-    });
+    let searches: Vec<_> = indices
+        .iter()
+        .map(|index| {
+            let index = Arc::clone(index);
+            let prepared = Arc::clone(&prepared);
+            let params = Arc::clone(&params);
+            let pre_filter = Arc::clone(&pre_filter);
+            let metrics = Arc::clone(&metrics);
+            let row_id_to_addr = row_id_to_addr.clone();
+            let memory_pool = memory_pool.clone();
+            let memory = memory.clone();
+            async move {
+                index
+                    .bm25_search_prepared_after_with_memory(
+                        prepared,
+                        params,
+                        operator,
+                        pre_filter,
+                        metrics,
+                        after,
+                        boost,
+                        row_id_to_addr,
+                        memory_pool,
+                        memory,
+                    )
+                    .await
+            }
+        })
+        .collect();
 
     let mut result_stream =
         stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());

@@ -386,9 +386,14 @@ impl Scanner {
     ) -> std::result::Result<QueryResult, MetadataExecutionError> {
         // Route cursor pagination BEFORE the TrackTotalHits::Off shortcut so
         // `next_page_token` is always computed and published at clean EOF.
+        // Box the paginated execution future so its nested FTS/keyset state
+        // machines stay erased behind `BoxFuture`, avoiding stack bloat and
+        // preventing rustc's HRTB `Send is not general enough` failure in
+        // downstream `#[async_trait]` callers (e.g. LanceDB `NativeTable`).
         if let Some(page_req) = &self.pagination {
             return self
                 .execute_paginated_with_metadata(page_req, request)
+                .boxed()
                 .await;
         }
         if request.total_hits == TrackTotalHits::Off {
@@ -931,5 +936,44 @@ mod tests {
             _ => panic!("missing terminal failure"),
         }
         assert!(result.next().await.is_none());
+    }
+
+    #[test]
+    fn try_into_stream_with_metadata_is_general_send_in_async_trait() {
+        #[async_trait::async_trait]
+        trait DownstreamTable: Send + Sync {
+            async fn query_with_metadata(
+                &self,
+                dataset: &Dataset,
+                fields: MetadataRequest,
+            ) -> std::result::Result<QueryResult, MetadataExecutionError>;
+        }
+
+        struct Wrapper;
+
+        #[async_trait::async_trait]
+        impl DownstreamTable for Wrapper {
+            async fn query_with_metadata(
+                &self,
+                dataset: &Dataset,
+                fields: MetadataRequest,
+            ) -> std::result::Result<QueryResult, MetadataExecutionError> {
+                let deadline =
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                let execute_fut = async {
+                    let scanner = dataset.scan();
+                    scanner.try_into_stream_with_metadata(fields).await
+                };
+                match deadline {
+                    Some(instant) => tokio::time::timeout_at(instant, execute_fut).await.unwrap(),
+                    None => execute_fut.await,
+                }
+            }
+        }
+
+        fn assert_impl<T: DownstreamTable>() {
+            let _ = T::query_with_metadata;
+        }
+        assert_impl::<Wrapper>();
     }
 }

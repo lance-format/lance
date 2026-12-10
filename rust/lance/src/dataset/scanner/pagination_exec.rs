@@ -40,7 +40,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream, expressions,
 };
-use futures::{Stream, TryStreamExt, stream};
+use futures::{FutureExt, Stream, TryStreamExt, stream};
 use lance_core::datatypes::{BlobHandling, BlobKind, Field as LanceField};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -1758,6 +1758,7 @@ impl Scanner {
                     options,
                     context,
                 )
+                .boxed()
                 .await;
         }
 
