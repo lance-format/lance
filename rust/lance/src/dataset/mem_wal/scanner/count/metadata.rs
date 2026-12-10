@@ -223,56 +223,25 @@ impl Reader for StagedTail {
 
 #[cfg(test)]
 mod tests {
-    use lance_io::object_store::WrappingObjectStore;
-    use lance_io::testing::MockObjectStore;
-    use object_store::{ObjectStore as Store, ObjectStoreExt, memory::InMemory};
-    use tokio::sync::{Notify, watch};
+    use object_store::ObjectStoreExt;
+    use tokio::sync::watch;
 
     use super::*;
+    use crate::dataset::mem_wal::test_util::failing_memory_store;
     use crate::session::Session;
-
-    #[derive(Debug)]
-    struct TestStore(Arc<MockObjectStore>);
-
-    impl WrappingObjectStore for TestStore {
-        fn wrap(&self, _: &str, _: Arc<dyn Store>) -> Arc<dyn Store> {
-            self.0.clone()
-        }
-    }
 
     #[tokio::test]
     async fn cancelled_count_drains_stat_without_starting_the_footer_read() {
         use datafusion::prelude::{SessionConfig, SessionContext};
 
-        let path = Path::from("count.lance");
-        let original = Arc::new(InMemory::new());
-        original
+        let (store, base, controls) = failing_memory_store().await;
+        let path = base.join("count.lance");
+        store
+            .inner
             .put(&path, Bytes::from_static(&[0; FOOTER_LEN]).into())
             .await
             .unwrap();
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let mut mock = MockObjectStore::new();
-        mock.expect_get_opts()
-            .withf(|_, opts| opts.head)
-            .once()
-            .returning({
-                let entered = entered.clone();
-                let release = release.clone();
-                move |path, opts| {
-                    let path = path.clone();
-                    let original = original.clone();
-                    let entered = entered.clone();
-                    let release = release.clone();
-                    Box::pin(async move {
-                        entered.notify_one();
-                        release.notified().await;
-                        original.get_opts(&path, opts).await
-                    })
-                }
-            });
-        let mut store = ObjectStore::memory();
-        store.apply_wrapper(&TestStore(Arc::new(mock)));
+        let (entered, release) = controls.hold_next_head();
 
         let (caller, cancellation) = watch::channel(());
         let cfg = SessionConfig::new().with_extension(Arc::new(cancellation));
@@ -282,14 +251,15 @@ mod tests {
         let budget = CountBudget::from_session(&session).unwrap();
         let read = tokio::spawn({
             let budget = budget.clone();
-            async move { read_current(Arc::new(store), &path, &budget).await }
+            async move { read_current(store, &path, &budget).await }
         });
-        entered.notified().await;
+        entered.await.unwrap();
         drop(caller);
         assert_eq!(budget.available(), 1024 - 2 * FOOTER_LEN as u64);
-        release.notify_one();
+        release.send(()).unwrap();
         let result = read.await.unwrap();
         assert!(matches!(result, Err(error) if error.to_string().contains("stream closed")));
+        assert_eq!(controls.read_count_under("count.lance"), 1);
         assert_eq!(budget.available(), 1024);
     }
 }

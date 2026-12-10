@@ -19,7 +19,7 @@ use object_store::{
     ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions, Result as OSResult,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
@@ -29,6 +29,12 @@ use lance_io::object_store::{
 pub enum ShardManifestRenameFailure {
     BeforePublish,
     AfterPublish,
+}
+
+#[derive(Debug)]
+struct HeadBarrier {
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
 }
 
 /// Knobs controlling injected write failures, shared with the test.
@@ -58,6 +64,7 @@ pub struct FailControls {
     put_paths: StdMutex<Vec<String>>,
     /// Every location read through this store.
     get_paths: StdMutex<Vec<String>>,
+    next_head: StdMutex<Option<HeadBarrier>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
     /// Hold only writes to the selected object path until released.
@@ -171,11 +178,23 @@ impl FailControls {
 
     /// Did any read land on a path containing `needle`? See [`Self::wrote_under`].
     pub fn read_under(&self, needle: &str) -> bool {
+        self.read_count_under(needle) != 0
+    }
+
+    pub(crate) fn read_count_under(&self, needle: &str) -> usize {
         self.get_paths
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p.contains(needle))
+            .filter(|p| p.contains(needle))
+            .count()
+    }
+
+    pub(crate) fn hold_next_head(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, entered) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.next_head.lock().unwrap() = Some(HeadBarrier { started, resume });
+        (entered, release)
     }
 }
 
@@ -304,6 +323,13 @@ impl OSObjectStore for FailingObjectStore {
             .lock()
             .unwrap()
             .push(location.to_string());
+        if options.head {
+            let barrier = self.controls.next_head.lock().unwrap().take();
+            if let Some(barrier) = barrier {
+                let _ = barrier.started.send(());
+                let _ = barrier.resume.await;
+            }
+        }
         self.inner.get_opts(location, options).await
     }
 
