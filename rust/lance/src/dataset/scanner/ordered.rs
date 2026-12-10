@@ -24,6 +24,7 @@ use roaring::RoaringBitmap;
 use super::{ColumnOrdering, FilterPlan, Scanner};
 use crate::Error;
 use crate::index::DatasetIndexExt;
+use crate::index::provenance::ordered_coverage_matches_build;
 use crate::index::scalar::{IndexDetails, fetch_index_details};
 use crate::index::scalar_logical::load_named_scalar_segments;
 use crate::io::exec::ordered_index_scan::OrderedIndexScanExec;
@@ -270,6 +271,8 @@ impl Scanner {
     /// row. When an exact scalar index filter selects only a few rows, `Auto`
     /// can take and sort those rows without scanning the ordering index. Ordinary
     /// top-k scans can merge sorted rows from fragments outside the index coverage.
+    /// On tables with stable row IDs, this path requires an unfiltered limit scan
+    /// and full coverage by row-address index segments whose build inputs can be verified.
     /// An index named in [`Self::with_ignored_scalar_indices`] never serves the read.
     /// [`OrderedIndexMode::Off`] always sorts. [`OrderedIndexMode::Required`]
     /// skips the sparse take path and fails planning with [`Error::InvalidInput`]
@@ -383,6 +386,18 @@ impl Scanner {
             self.check_ordered_scan_eligibility(column)?;
             None
         };
+        let stable_row_ids = self.dataset.manifest().uses_stable_row_ids();
+        let expr_filter = &filter_plan.expr_filter_plan;
+        if stable_row_ids
+            && (!apply_fetch
+                || expr_filter.full_expr.is_some()
+                || expr_filter.index_query.is_some())
+        {
+            return Err(OrderedIndexDecline::UnsupportedScan {
+                column: column.clone(),
+                reason: "the scan uses stable row ids with a predicate or a cursor".into(),
+            });
+        }
         if apply_fetch
             && self.ordered_index == OrderedIndexMode::Auto
             && let Some(limit) = self.limit.and_then(|l| usize::try_from(l).ok())
@@ -411,7 +426,6 @@ impl Scanner {
             return Err(residual_filter(format!("filter `{expr}`")));
         }
         let fragments = self.dataset.fragments();
-        let expr_filter = &filter_plan.expr_filter_plan;
         // Cursor pagination retains a single same-column search and complete index coverage.
         // An unindexed input would also need to honor the cursor's resume bound.
         let exact_index_query = match (&expr_filter.index_query, &expr_filter.full_expr) {
@@ -502,7 +516,7 @@ impl Scanner {
         }
         let mut best_candidate: Option<CandidatePlan> = None;
 
-        for index in indices.iter() {
+        'candidate: for index in indices.iter() {
             if index.keyed_field() != Some(field.id)
                 || pinned_same_col_index.is_some_and(|name| name != index.name)
                 || !checked.insert(index.name.as_str())
@@ -567,7 +581,7 @@ impl Scanner {
                 .collect();
             if active_segments.is_empty()
                 || usable_fragments == 0
-                || (!apply_fetch && usable_fragments < fragments.len())
+                || ((!apply_fetch || stable_row_ids) && usable_fragments < fragments.len())
             {
                 decline = OrderedIndexDecline::PartialCoverage {
                     column: column.clone(),
@@ -577,6 +591,37 @@ impl Scanner {
                     fragments: fragments.len(),
                 };
                 continue;
+            }
+
+            if stable_row_ids {
+                if active_segments
+                    .iter()
+                    .any(|segment| !segment.results_are_row_addrs())
+                {
+                    decline = OrderedIndexDecline::UnsupportedScan {
+                        column: column.clone(),
+                        reason: format!("index '{}' stores stable row ids", index.name).into(),
+                    };
+                    continue;
+                }
+                for segment in &active_segments {
+                    if let Some(scope) = segment.effective_fragment_bitmap(&usable_bitmap)
+                        && !ordered_coverage_matches_build(&self.dataset, segment, &scope)
+                            .await
+                            .map_err(unreadable)?
+                    {
+                        decline = OrderedIndexDecline::UnsupportedScan {
+                            column: column.clone(),
+                            reason: format!(
+                                "the build inputs for index '{}' cannot be verified on this \
+                                 stable-row-id snapshot",
+                                index.name
+                            )
+                            .into(),
+                        };
+                        continue 'candidate;
+                    }
+                }
             }
 
             let (pruning_query, rem_filter_expr) = match exact_index_query {
@@ -794,15 +839,6 @@ impl Scanner {
                     dataset_fragments.len()
                 )
                 .into(),
-            )
-        } else if self.dataset.manifest().uses_stable_row_ids() {
-            // With stable row ids, an update can add the fragment it writes to the index's
-            // fragment bitmap without indexing its rows (issue 10351), so the bitmap
-            // cannot prove that the index covers every fragment.
-            Some(
-                "the dataset uses stable row ids, so an index's fragment bitmap cannot prove \
-                 that it covers every fragment"
-                    .into(),
             )
         } else if self.include_deleted_rows {
             Some("the scan includes deleted rows".into())
@@ -1180,15 +1216,7 @@ mod tests {
                 .unwrap();
         };
         let node = format!("OrderedIndexScan: index={INDEX}, order=[ts DESC NULLS LAST], fetch=23");
-        let expect = if enable_stable_row_ids {
-            Expect::Sort {
-                reason_prefix: "column 'ts' cannot be read in key order from an index because the dataset uses stable row ids, so an index's fragment \
-                 bitmap cannot prove that it covers every fragment",
-            }
-        } else {
-            Expect::OrderedScan(&node)
-        };
-        let rows = assert_ordered_read(&dataset, configure, expect).await;
+        let rows = assert_ordered_read(&dataset, configure, Expect::OrderedScan(&node)).await;
         assert_eq!(rows.num_rows(), 20);
     }
 
@@ -1741,6 +1769,8 @@ mod tests {
         MissingIndexFiles,
         FullTextSearch { ordered_results: bool },
         StableRowIdsClaimingAnUpdatedFragment,
+        StableRowIdsWithNewerKeyOverlay,
+        StableRowIdsWithUnindexedFragment,
     }
 
     impl IndexShape {
@@ -1771,10 +1801,14 @@ mod tests {
                     "the scan runs a full-text search, which an ordered index read of column 'ts' \
                      cannot serve"
                 }
-                Self::StableRowIdsClaimingAnUpdatedFragment => {
-                    "column 'ts' cannot be read in key order from an index because the dataset \
-                     uses stable row ids, so an index's fragment bitmap cannot prove that it \
-                     covers every fragment"
+                Self::StableRowIdsClaimingAnUpdatedFragment
+                | Self::StableRowIdsWithNewerKeyOverlay => {
+                    "column 'ts' cannot be read in key order \
+                     from an index because the build inputs for index 'ts_idx' cannot be verified \
+                     on this stable-row-id snapshot"
+                }
+                Self::StableRowIdsWithUnindexedFragment => {
+                    "index 'ts_idx' on column 'ts' covers 3 of the dataset's 4 fragments"
                 }
             }
         }
@@ -1838,7 +1872,9 @@ mod tests {
             IndexShape::MissingIndexFiles,
             IndexShape::FullTextSearch { ordered_results: true },
             IndexShape::FullTextSearch { ordered_results: false },
-            IndexShape::StableRowIdsClaimingAnUpdatedFragment
+            IndexShape::StableRowIdsClaimingAnUpdatedFragment,
+            IndexShape::StableRowIdsWithNewerKeyOverlay,
+            IndexShape::StableRowIdsWithUnindexedFragment,
         )]
         shape: IndexShape,
         #[values(false, true)] covered: bool,
@@ -1961,6 +1997,30 @@ mod tests {
             }
             IndexShape::StableRowIdsClaimingAnUpdatedFragment => {
                 claim_updated_fragment(covered).await
+            }
+            IndexShape::StableRowIdsWithNewerKeyOverlay => {
+                let dataset = dataset(WriteParams {
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                })
+                .await;
+                overlay(dataset, "ts", 150, -1).await
+            }
+            IndexShape::StableRowIdsWithUnindexedFragment => {
+                let mut dataset = dataset(WriteParams {
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                })
+                .await;
+                let batch = rows(ROWS..ROWS + 30);
+                dataset
+                    .append(
+                        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                dataset
             }
         };
         if covered && !matches!(shape, IndexShape::StableRowIdsClaimingAnUpdatedFragment) {

@@ -24,6 +24,7 @@ use lance_table::format::overlay::DataOverlayFile;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use lance_table::format::{
     DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, ROW_ID_FIELD_ID, RowIdMeta,
+    is_detached_version,
 };
 use object_store::ObjectStoreExt;
 use roaring::RoaringBitmap;
@@ -716,6 +717,74 @@ async fn indexed_data_differs<T: TableVersion>(
         }
     }
     revives_rows(&before.table, &after.table, then, now).await
+}
+
+/// An older writer could extend an address index's bitmap to fragments it had
+/// rewritten without updating their index entries (#10351). Verify that each
+/// fragment an ordered scan would read still has its indexed build inputs.
+pub(crate) async fn ordered_coverage_matches_build(
+    current: &Dataset,
+    segment: &IndexMetadata,
+    scope: &RoaringBitmap,
+) -> Result<bool> {
+    if segment.base_id.is_some()
+        || current.manifest.branch.is_some()
+        || is_detached_version(current.version_id())
+        || is_detached_version(segment.dataset_version)
+    {
+        // The segment's build version can be relative to a different lineage.
+        return Ok(false);
+    }
+    let Some(publication_version) = segment
+        .dataset_version
+        .checked_add(1)
+        .filter(|version| *version <= current.version_id())
+    else {
+        return Ok(false);
+    };
+    // A merge can inherit the oldest input's build version. Verify that the
+    // next commit actually published these files and covered these fragments.
+    let transaction = match current
+        .read_transaction_by_version(publication_version)
+        .await
+    {
+        Ok(transaction) => transaction,
+        Err(
+            Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
+        ) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    if !transaction.is_some_and(|transaction| {
+        transaction.read_version == segment.dataset_version
+            && matches!(transaction.operation, Operation::CreateIndex { new_indices, .. }
+                if new_indices.iter().any(|original| {
+                    same_index_storage(original, segment)
+                        && original.keyed_fields() == segment.keyed_fields()
+                        && original.fragment_bitmap.as_ref().is_some_and(|coverage| scope.is_subset(coverage))
+                }))
+    }) {
+        return Ok(false);
+    }
+    let built = match current.checkout_version(segment.dataset_version).await {
+        Ok(built) => built,
+        Err(
+            Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
+        ) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let indexed = indexed_field_ids(current.schema(), segment.keyed_fields(), &[])?;
+    let built = Snapshot::new(built);
+    let current = Snapshot::new(current.clone());
+    for fragment in scope {
+        if indexed_data_differs(&built, &current, fragment, &indexed, None).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Live coverage of a staged segment that cannot be verified. A listing can
