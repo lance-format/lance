@@ -22,6 +22,7 @@ use crate::dataset::{
 };
 use crate::datatypes::Schema;
 use crate::io::commit::load_and_sort_new_transactions;
+#[cfg(feature = "substrait")]
 use crate::io::exec::table_identifier::{
     open_dataset_from_table_identifier, resolve_dataset,
     table_identifier_from_dataset_with_manifest,
@@ -2732,58 +2733,61 @@ async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
     let error = opened.checkout_version(1).await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains("base_store_params"), "{error}");
-    let identifier = table_identifier_from_dataset_with_manifest(&opened)
-        .await
-        .unwrap();
-    assert!(identifier.table_root_uri.is_none());
-    assert!(identifier.branch.is_none());
-    let restored = open_dataset_from_table_identifier(&identifier)
-        .await
-        .unwrap();
-    assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
-    assert_eq!(
-        restored.refs.storage_root().path,
-        opened.refs.storage_root().path
-    );
-
-    let rooted = Arc::new(main.checkout_branch("work").await.unwrap());
-    let rooted_identifier = table_identifier_from_dataset_with_manifest(&rooted)
-        .await
-        .unwrap();
-    assert_eq!(rooted_identifier.uri, identifier.uri);
-    assert_eq!(rooted_identifier.version, identifier.version);
-    assert_eq!(
-        rooted_identifier.table_root_uri.as_deref(),
-        Some(main.uri())
-    );
-    assert_eq!(rooted_identifier.branch.as_deref(), Some("work"));
-    for (dataset, table) in [
-        (&rooted, Some(&rooted_identifier)),
-        (&restored, Some(&identifier)),
-        (&rooted, None),
-    ] {
-        let resolved = resolve_dataset(Some(dataset.clone()), table).await.unwrap();
-        assert!(Arc::ptr_eq(dataset, &resolved));
-    }
-
-    let mut missing_branch = rooted_identifier.clone();
-    missing_branch.branch = None;
-    let mut different_root = rooted_identifier.clone();
-    different_root.table_root_uri = Some(opened.uri().to_string());
-    let mut different_branch = rooted_identifier.clone();
-    different_branch.branch = Some("sibling".to_string());
-    for (dataset, table) in [
-        (&rooted, &identifier),
-        (&restored, &rooted_identifier),
-        (&rooted, &missing_branch),
-        (&rooted, &different_root),
-        (&rooted, &different_branch),
-    ] {
-        let error = resolve_dataset(Some(dataset.clone()), Some(table))
+    #[cfg(feature = "substrait")]
+    {
+        let identifier = table_identifier_from_dataset_with_manifest(&opened)
             .await
-            .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(error.to_string().contains("branch scope"), "{error}");
+            .unwrap();
+        assert!(identifier.table_root_uri.is_none());
+        assert!(identifier.branch.is_none());
+        let restored = open_dataset_from_table_identifier(&identifier)
+            .await
+            .unwrap();
+        assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
+        assert_eq!(
+            restored.refs.storage_root().path,
+            opened.refs.storage_root().path
+        );
+
+        let rooted = Arc::new(main.checkout_branch("work").await.unwrap());
+        let rooted_identifier = table_identifier_from_dataset_with_manifest(&rooted)
+            .await
+            .unwrap();
+        assert_eq!(rooted_identifier.uri, identifier.uri);
+        assert_eq!(rooted_identifier.version, identifier.version);
+        assert_eq!(
+            rooted_identifier.table_root_uri.as_deref(),
+            Some(main.uri())
+        );
+        assert_eq!(rooted_identifier.branch.as_deref(), Some("work"));
+        for (dataset, table) in [
+            (&rooted, Some(&rooted_identifier)),
+            (&restored, Some(&identifier)),
+            (&rooted, None),
+        ] {
+            let resolved = resolve_dataset(Some(dataset.clone()), table).await.unwrap();
+            assert!(Arc::ptr_eq(dataset, &resolved));
+        }
+
+        let mut missing_branch = rooted_identifier.clone();
+        missing_branch.branch = None;
+        let mut different_root = rooted_identifier.clone();
+        different_root.table_root_uri = Some(opened.uri().to_string());
+        let mut different_branch = rooted_identifier.clone();
+        different_branch.branch = Some("sibling".to_string());
+        for (dataset, table) in [
+            (&rooted, &identifier),
+            (&restored, &rooted_identifier),
+            (&rooted, &missing_branch),
+            (&rooted, &different_root),
+            (&rooted, &different_branch),
+        ] {
+            let error = resolve_dataset(Some(dataset.clone()), Some(table))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("branch scope"), "{error}");
+        }
     }
 
     for other in ["main", "sibling"] {
