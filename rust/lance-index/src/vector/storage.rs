@@ -37,6 +37,7 @@ use lance_encoding::format::metadata::{
     CompressiveEncoding, RepDefLayer, compressive_encoding::Compression, page_layout::Layout,
 };
 use lance_file::reader::{FileReader, ReaderProjection};
+use lance_index_core::VECTOR_ROW_ADDR_DOMAIN_VERSION;
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_row_ids_async, remap_row_ids_preserving_layout_async,
 };
@@ -1596,15 +1597,33 @@ struct AttachSchemas {
     partition: OnceLock<SchemaRef>,
 }
 
-/// The name a vector index auxiliary file gives its identity column.
+/// The name a vector index auxiliary file gives its identity column at
+/// `index_version`: [`ROW_ADDR`] from
+/// [`VECTOR_ROW_ADDR_DOMAIN_VERSION`] onward, because a row address is what
+/// such a segment holds, and [`ROW_ID`] below it.
 ///
-/// A file written from `VECTOR_ROW_ADDR_DOMAIN_VERSION` onward names it
-/// [`ROW_ADDR`], because a row address is what it holds; one written before
-/// that names it [`ROW_ID`]. Everything above
-/// [`IvfQuantizationStorage`] works in terms of [`ROW_ID`] whichever it is:
-/// the storage presents the file's schema with this column renamed, and every
-/// read it issues goes through that schema, so the batches that come back are
-/// named consistently with it.
+/// This is the single rule both sides go through: a build picks the column
+/// from the version it will be stamped with, and a reader checks what it
+/// found against the version the manifest declares. The numbers inside are
+/// `u64` either way, so without that check a disagreement would be read as
+/// the wrong numbering system rather than reported.
+pub fn identity_column_for_version(index_version: u32) -> &'static str {
+    if index_version >= VECTOR_ROW_ADDR_DOMAIN_VERSION {
+        ROW_ADDR
+    } else {
+        ROW_ID
+    }
+}
+
+/// The name `schema`'s identity column actually carries, which is what the
+/// storage has to project by. It is the observed name, not the authority on
+/// the domain: [`identity_column_for_version`] is, and a file that disagrees
+/// with the version declaring it is refused when the segment is opened.
+///
+/// Everything above [`IvfQuantizationStorage`] works in terms of [`ROW_ID`]
+/// whichever name the file uses: the storage presents the file's schema with
+/// this column renamed, and every read it issues goes through that schema, so
+/// the batches that come back are named consistently with it.
 pub fn file_identity_column(schema: &lance_core::datatypes::Schema) -> &'static str {
     if schema.field(ROW_ADDR).is_some() {
         ROW_ADDR

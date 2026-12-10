@@ -1679,7 +1679,16 @@ pub(super) fn merge_layout<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     writes_row_addr_identity: bool,
 ) -> Result<MergeLayout> {
     let quantization_type = Q::quantization_type();
-    let identity_field = if writes_row_addr_identity {
+    let index_type_name = index_type_string(S::name().try_into()?, quantization_type);
+    // The column name follows from the version this segment will be stamped
+    // with, through the one rule a reader checks it against
+    // (`identity_column_for_version`); nothing picks the name on its own.
+    let index_version = if writes_row_addr_identity {
+        VECTOR_ROW_ADDR_DOMAIN_VERSION
+    } else {
+        IndexType::try_from(index_type_name.as_str())?.row_id_domain_version() as u32
+    };
+    let identity_field = if identity_column_for_version(index_version) == ROW_ADDR {
         ROW_ADDR_FIELD.as_ref().clone()
     } else {
         ROW_ID_FIELD.as_ref().clone()
@@ -1705,7 +1714,7 @@ pub(super) fn merge_layout<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         index_schema: S::schema().as_ref().try_into()?,
         sub_index_metadata_key: S::metadata_key(),
         empty_partition_metadata: S::empty_partition_metadata(sub_index_params).unwrap_or_default(),
-        index_type: index_type_string(S::name().try_into()?, quantization_type),
+        index_type: index_type_name,
         quantizer_metadata: QuantizerMetadataWriter {
             extra_buffer,
             serialize: Box::new(move |buffer_index| {
