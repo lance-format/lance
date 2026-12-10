@@ -122,6 +122,29 @@ def test_polars_input_with_schema(tmp_path: Path):
 
 
 def test_from_pydantic_model(tmp_path: Path):
+
+def test_pydantic_serialization_alias_preserves_field_values(tmp_path: Path):
+    """Regression: serialization aliases must not null out field values on write.
+
+    Schema is inferred from declared field names; model_dump must not use aliases.
+    See https://github.com/lance-format/lance/issues/11911
+    """
+    from pydantic import ConfigDict, Field
+
+    class Reading(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        score: int | None = Field(serialization_alias="points")
+
+    data = [Reading(score=value) for value in (7, None, 9)]
+    uri = str(tmp_path / "reading")
+    ds = lance.write_dataset(data, uri, max_rows_per_file=2)
+    assert ds.to_table()["score"].to_pylist() == [7, None, 9]
+
+    # Also via from_pydantic_model
+    uri2 = str(tmp_path / "reading2")
+    ds2 = lance.LanceDataset.from_pydantic_model(Reading, data, uri=uri2)
+    assert ds2.to_table()["score"].to_pylist() == [7, None, 9]
+
     class UserRecord(BaseModel):
         name: str
         score: float

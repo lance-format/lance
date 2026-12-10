@@ -237,7 +237,7 @@ def _is_pydantic_base_model_class(obj: Any) -> bool:
 
 
 def model_to_dict(obj: Any) -> dict[str, Any]:
-    data = obj.model_dump() if hasattr(obj, "model_dump") else obj.dict()
+    data = obj.model_dump(by_alias=False) if hasattr(obj, "model_dump") else obj.dict(by_alias=False)
     return _enum_values(data)
 
 
