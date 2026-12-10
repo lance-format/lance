@@ -36,7 +36,7 @@ use datafusion_substrait::substrait::proto::{
     expression_reference::ExprType,
     function_argument::ArgType,
     rel::RelType,
-    r#type::{Kind, Struct},
+    r#type::{self, Kind, Struct},
 };
 use lance_core::{Error, Result};
 use prost::Message;
@@ -395,19 +395,25 @@ fn validate_schema_types(substrait_type: &Type) -> Result<()> {
     Ok(())
 }
 
-/// Substrait's deprecated `timestamp`/`timestamp_tz` literals are always microseconds, but
-/// DataFusion takes their unit from `type_variation_reference` and reads the default 0 as
-/// seconds. PyArrow emits exactly that, so filters silently matched the wrong rows.
+/// Substrait's deprecated `timestamp`/`timestamp_tz` literals and types are always
+/// microseconds. DataFusion takes the unit of `timestamp` from `type_variation_reference` and
+/// reads the default 0 as seconds, and it rejects `timestamp_tz`. PyArrow 14.0.2 emits both.
 ///
-/// Rewrite them into the `precision_timestamp` forms, which state the unit.
+/// Return the precision of the `precision_timestamp` form that states the unit.
+fn deprecated_timestamp_precision(type_variation_reference: u32) -> Option<i32> {
+    match type_variation_reference {
+        // 0 is Substrait's default reference (microseconds); 1..=3 are DataFusion's ms/us/ns.
+        0 | 2 => Some(6),
+        1 => Some(3),
+        3 => Some(9),
+        _ => None,
+    }
+}
+
 #[allow(deprecated)]
 fn normalize_deprecated_timestamp_literal(lit: &mut Literal) {
-    let precision = match lit.type_variation_reference {
-        // 0 is Substrait's default reference (microseconds); 1..=3 are DataFusion's ms/us/ns.
-        0 | 2 => 6,
-        1 => 3,
-        3 => 9,
-        _ => return,
+    let Some(precision) = deprecated_timestamp_precision(lit.type_variation_reference) else {
+        return;
     };
     let replacement = match lit.literal_type {
         Some(LiteralType::Timestamp(value)) => {
@@ -420,6 +426,49 @@ fn normalize_deprecated_timestamp_literal(lit: &mut Literal) {
     };
     lit.literal_type = Some(replacement);
     lit.type_variation_reference = 0;
+}
+
+/// A cast target can hold the deprecated types too, also inside list, struct and map types.
+#[allow(deprecated)]
+fn normalize_deprecated_timestamp_type(ty: &mut Type) {
+    match ty.kind.as_mut() {
+        Some(Kind::Timestamp(ts)) => {
+            if let Some(precision) = deprecated_timestamp_precision(ts.type_variation_reference) {
+                ty.kind = Some(Kind::PrecisionTimestamp(r#type::PrecisionTimestamp {
+                    precision,
+                    type_variation_reference: 0,
+                    nullability: ts.nullability,
+                }));
+            }
+        }
+        Some(Kind::TimestampTz(ts)) => {
+            if let Some(precision) = deprecated_timestamp_precision(ts.type_variation_reference) {
+                ty.kind = Some(Kind::PrecisionTimestampTz(r#type::PrecisionTimestampTz {
+                    precision,
+                    type_variation_reference: 0,
+                    nullability: ts.nullability,
+                }));
+            }
+        }
+        Some(Kind::List(list)) => {
+            if let Some(element) = list.r#type.as_deref_mut() {
+                normalize_deprecated_timestamp_type(element);
+            }
+        }
+        Some(Kind::Struct(fields)) => fields
+            .types
+            .iter_mut()
+            .for_each(normalize_deprecated_timestamp_type),
+        Some(Kind::Map(map)) => {
+            for side in [map.key.as_deref_mut(), map.value.as_deref_mut()]
+                .into_iter()
+                .flatten()
+            {
+                normalize_deprecated_timestamp_type(side);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Reject operators we cannot push down, normalize ambiguous literals, and remap field
@@ -556,6 +605,9 @@ fn normalize_expr(expr: &mut Expression, mapping: &HashMap<usize, usize>) -> Res
             Ok(())
         }
         RexType::Cast(cast) => {
+            if let Some(target) = cast.r#type.as_mut() {
+                normalize_deprecated_timestamp_type(target);
+            }
             normalize_expr(
                 cast.input
                     .as_mut()
@@ -1116,7 +1168,8 @@ mod tests {
         Expression, ExpressionReference, ExtendedExpression, FunctionArgument, NamedStruct, Type,
         Version,
         expression::{
-            FieldReference, IfThen, Literal, Nested, ReferenceSegment, RexType, ScalarFunction,
+            Cast, FieldReference, IfThen, Literal, Nested, ReferenceSegment, RexType,
+            ScalarFunction,
             field_reference::{ReferenceType, RootReference, RootType},
             if_then::IfClause,
             literal::LiteralType,
@@ -1129,7 +1182,7 @@ mod tests {
             simple_extension_declaration::{ExtensionFunction, MappingType},
         },
         function_argument::ArgType,
-        r#type::{Boolean, I8, I32, Kind, Nullability, Struct},
+        r#type::{self, Boolean, I8, I32, Kind, Nullability, Struct},
     };
     use prost::Message;
     use rstest::rstest;
@@ -1551,6 +1604,87 @@ mod tests {
                 None
             )
         );
+    }
+
+    /// Cast targets use the same deprecated types, so they read the same unit as the literals.
+    #[rstest]
+    #[case::timestamp(
+        Kind::Timestamp(r#type::Timestamp::default()),
+        DataType::Timestamp(TimeUnit::Microsecond, None)
+    )]
+    #[case::timestamp_tz(
+        Kind::TimestampTz(r#type::TimestampTz::default()),
+        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+    )]
+    #[case::list_element(
+        Kind::List(Box::new(r#type::List {
+            r#type: Some(Box::new(Type {
+                kind: Some(Kind::Timestamp(r#type::Timestamp::default())),
+            })),
+            ..Default::default()
+        })),
+        DataType::new_list(DataType::Timestamp(TimeUnit::Microsecond, None), true)
+    )]
+    #[case::struct_field(
+        Kind::Struct(Struct {
+            types: vec![Type {
+                kind: Some(Kind::Timestamp(r#type::Timestamp {
+                    nullability: Nullability::Required as i32,
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        }),
+        DataType::Struct(Fields::from(vec![Field::new(
+            "c0",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        )]))
+    )]
+    #[case::map_key_and_value(
+        Kind::Map(Box::new(r#type::Map {
+            key: Some(Box::new(Type {
+                kind: Some(Kind::Timestamp(r#type::Timestamp::default())),
+            })),
+            value: Some(Box::new(Type {
+                kind: Some(Kind::TimestampTz(r#type::TimestampTz::default())),
+            })),
+            ..Default::default()
+        })),
+        DataType::Map(
+            Arc::new(Field::new_struct(
+                "entries",
+                vec![
+                    Field::new("key", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+                    Field::new(
+                        "value",
+                        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                        true,
+                    ),
+                ],
+                false,
+            )),
+            false,
+        )
+    )]
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_deprecated_timestamp_cast_target(
+        #[case] target: Kind,
+        #[case] expected: DataType,
+    ) {
+        let expr = parse_unpruned_expr(RexType::Cast(Box::new(Cast {
+            r#type: Some(Type { kind: Some(target) }),
+            input: Some(Box::new(selection(struct_field_path(&[0])))),
+            failure_behavior: 0,
+        })))
+        .await
+        .unwrap();
+
+        let Expr::Cast(cast) = expr else {
+            panic!("expected a cast, got {expr:?}");
+        };
+        assert_eq!(cast.field.data_type(), &expected);
     }
 
     /// Optional message fields that a producer may legitimately omit must not panic the walker.
