@@ -63,7 +63,7 @@ use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 /// index is a legitimate commit on its own, and only a query spanning both
 /// makes the pair wrong. Disagreement is therefore rejected here, at the one
 /// point that sees every index a query reads.
-pub(crate) fn fts_segments_are_address_domain(
+pub fn fts_segments_are_address_domain(
     dataset: &Dataset,
     segments: &[IndexMetadata],
 ) -> Result<bool> {
@@ -152,7 +152,7 @@ fn warn_legacy_row_id_segments(segment: &IndexMetadata) {
 /// A row id with no live address was deleted after the segment was written;
 /// its hit is dropped, as the prefilter would have dropped it had the index
 /// known about the deletion.
-pub(crate) async fn translate_legacy_row_ids(
+pub async fn translate_legacy_row_ids(
     dataset: &Dataset,
     documents: &mut Vec<ScoredDoc>,
 ) -> Result<()> {
@@ -261,7 +261,7 @@ async fn open_fts_segment_with_partitions(
 /// another segment may cover, so the old segment still lists it under its old tokens. The
 /// shared prefilter only knows the union of all segments, so each segment is restricted to
 /// the live rows currently stored in the fragments it covers.
-pub(crate) async fn open_fts_segments(
+pub async fn open_fts_segments(
     dataset: &Dataset,
     column: &str,
     segments: &[IndexMetadata],
@@ -323,10 +323,7 @@ pub(super) const FTS_TIE_RERANK_BUDGET: usize = 128;
 /// The limit a search should actually run with, given the one the query asked
 /// for. Widened only for a query that re-ranks its survivors afterwards (see
 /// [`fts_completes_cutoff_ties`]), so a query that does not pays nothing.
-pub(crate) fn widen_limit_for_tie_rerank(
-    limit: Option<usize>,
-    completing_ties: bool,
-) -> Option<usize> {
+pub fn widen_limit_for_tie_rerank(limit: Option<usize>, completing_ties: bool) -> Option<usize> {
     match limit {
         Some(limit) if completing_ties => Some(limit.saturating_add(FTS_TIE_RERANK_BUDGET)),
         other => other,
@@ -344,7 +341,7 @@ pub(crate) fn widen_limit_for_tie_rerank(
 /// False when the search was unbounded (no cutoff exists), asked for nothing,
 /// ran out of matches before reaching its cap (nothing was cut), or returned
 /// no more than the requested limit (everything it found survives anyway).
-pub(crate) fn cutoff_may_be_tied(
+pub fn cutoff_may_be_tied(
     count: usize,
     requested_limit: Option<usize>,
     searched_limit: Option<usize>,
@@ -367,7 +364,7 @@ pub(crate) fn cutoff_may_be_tied(
 /// [`FTS_TIE_RERANK_BUDGET`] alone silently truncates a larger tie, and equal
 /// scores across many short documents are an ordinary FTS case, not a corner
 /// one.
-pub(crate) fn cutoff_tie_unresolved(
+pub fn cutoff_tie_unresolved(
     scores: &[f32],
     requested_limit: Option<usize>,
     searched_limit: Option<usize>,
@@ -435,7 +432,7 @@ pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
 /// by [`FTS_TIE_RERANK_BUDGET`] candidates for a case that predates this
 /// domain move, so it belongs in its own change rather than being smuggled in
 /// here.
-pub(crate) fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
+pub fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
     dataset.manifest.uses_stable_row_ids()
 }
 
@@ -505,7 +502,7 @@ pub async fn open_fts_segments_without_coverage(
 /// skips candidate search. The prefilter uses the segment's allowed rows when
 /// available, or its resolved fragment coverage for address-domain postings.
 /// A nonempty prefilter keeps segments when both are unavailable.
-pub(crate) async fn filter_segments_for_prefilter(
+pub async fn filter_segments_for_prefilter(
     dataset: &Dataset,
     indices: &[Arc<InvertedIndex>],
     segments: &[IndexMetadata],
@@ -706,7 +703,7 @@ fn merge_segment_hits(
 type SegmentSearch = BoxFuture<'static, Result<(usize, FtsSearchResults<ScoredDoc>)>>;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn search_prepared_segments(
+pub async fn search_prepared_segments(
     indices: &[Arc<InvertedIndex>],
     prepared: Arc<PreparedMatch>,
     pre_filter: Arc<dyn PreFilter>,

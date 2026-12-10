@@ -476,7 +476,7 @@ pub(in crate::index) fn decoded_vector_index_type(d: &VectorIndexDetails) -> Str
 
 /// The scale from exact distances to ANN bounds and the scale from ANN
 /// scores to the unrefined query output.
-pub(crate) fn vector_index_distance_scales<'a>(
+pub fn vector_index_distance_scales<'a>(
     metric: DistanceType,
     index_types: impl IntoIterator<Item = IndexType>,
     segments: impl IntoIterator<Item = &'a IndexMetadata>,

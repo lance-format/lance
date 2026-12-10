@@ -25,10 +25,10 @@ use lance_index::scalar::inverted::{
 use super::selection::FtsIndexMetrics;
 
 #[derive(Clone)]
-pub(crate) struct PreparedMatch {
-    pub(crate) query: Arc<PreparedBm25Query>,
-    pub(crate) params: Arc<FtsSearchParams>,
-    pub(crate) operator: Operator,
+pub struct PreparedMatch {
+    pub query: Arc<PreparedBm25Query>,
+    pub params: Arc<FtsSearchParams>,
+    pub operator: Operator,
 }
 
 impl PreparedMatch {
@@ -62,11 +62,7 @@ impl PreparedMatch {
 /// Complete cutoff ties in `(score DESC, _rowaddr ASC)` order before applying
 /// the requested limit. Equal hits within one row keep their input order,
 /// including distinct `ListElement` hits.
-pub(crate) fn rerank_scored_documents(
-    documents: &mut Vec<ScoredDoc>,
-    rerank: bool,
-    limit: Option<usize>,
-) {
+pub fn rerank_scored_documents(documents: &mut Vec<ScoredDoc>, rerank: bool, limit: Option<usize>) {
     if rerank {
         documents.sort_by(compare_ranked_documents);
         if let Some(limit) = limit {
