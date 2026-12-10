@@ -478,6 +478,13 @@ impl GenericWriter for V2WriterAdapter {
             .collect::<Vec<_>>();
         let write_result = self.finish_file_with_metadata_size().await?;
         let write_summary = write_result.summary();
+        let num_rows = u32::try_from(write_summary.num_rows).map_err(|_| {
+            Error::internal(format!(
+                "data file has {} rows, exceeding the fragment capacity of {} rows",
+                write_summary.num_rows,
+                u32::MAX
+            ))
+        })?;
         let mut data_file = self
             .data_file
             .take()
@@ -486,13 +493,6 @@ impl GenericWriter for V2WriterAdapter {
         data_file.column_indices = column_indices.into();
         data_file.file_size_bytes = NonZero::new(write_summary.size_bytes).into();
         data_file.file_metadata_size_bytes = Some(write_result.metadata_size_bytes());
-        let num_rows = u32::try_from(write_summary.num_rows).map_err(|_| {
-            Error::internal(format!(
-                "data file has {} rows, exceeding the fragment capacity of {} rows",
-                write_summary.num_rows,
-                u32::MAX
-            ))
-        })?;
         Ok((num_rows, data_file))
     }
 
