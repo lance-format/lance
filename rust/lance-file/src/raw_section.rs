@@ -279,11 +279,18 @@ impl RawSectionReader {
             ));
         }
 
-        let unbudgeted_cap = opts.max_unbudgeted_tail_bytes.max(FOOTER_LEN as u64);
-        let max_allowed_tail: u64 = match budget_ref {
-            Some(b) => b.max_single_io() as u64,
-            None => unbudgeted_cap,
+        let (max_allowed_tail, unbudgeted_cap): (u64, Option<u64>) = match budget_ref {
+            Some(b) => (b.max_single_io() as u64, None),
+            None => (
+                opts.max_unbudgeted_tail_bytes,
+                Some(opts.max_unbudgeted_tail_bytes),
+            ),
         };
+        if max_allowed_tail < FOOTER_LEN as u64 {
+            return Err(Error::invalid_input(format!(
+                "Maximum single tail read size ({max_allowed_tail}) is smaller than {FOOTER_LEN}-byte Lance footer"
+            )));
+        }
 
         // Advisory hint guard: ignore invalid or oversized hints rather than clamping to
         // `file_size`, avoiding OOM or false InvalidInput on multi-GiB single-file containers.
@@ -295,12 +302,12 @@ impl RawSectionReader {
             }
             _ => DEFAULT_RAW_TAIL_PROBE_BYTES
                 .min(file_size)
-                .min(max_allowed_tail.max(FOOTER_LEN as u64)),
+                .min(max_allowed_tail),
         };
 
         let tail_offset = file_size - initial_tail_len;
         let mut lease =
-            check_and_acquire_budget(budget_ref, initial_tail_len, Some(unbudgeted_cap)).await?;
+            check_and_acquire_budget(budget_ref, initial_tail_len, unbudgeted_cap).await?;
         let mut tail_bytes = Some(
             read_range_parallel(
                 &store,
@@ -324,13 +331,39 @@ impl RawSectionReader {
         }
         FileReader::validate_footer(&footer, file_size)?;
 
-        // Decode the GBO table. On a short probe, drop the initial buffer and release its lease
-        // BEFORE acquiring a new lease, and fetch ONLY `[global_buff_offsets_start..EOF - 40)`
-        // (never reading column metadata).
+        // Validate that the GBO table lies completely before the 40-byte footer before
+        // slicing or issuing any fallback read (validate_footer only checks <= file_size).
         let gbo_table_end = file_size - FOOTER_LEN as u64;
+        let expected_gbo_bytes = u64::from(footer.num_global_buffers)
+            .checked_mul(16)
+            .ok_or_else(|| {
+                Error::corrupt_file(
+                    path.clone(),
+                    "Global buffer table byte length overflows u64",
+                )
+            })?;
+        let expected_gbo_end = footer
+            .global_buff_offsets_start
+            .checked_add(expected_gbo_bytes)
+            .ok_or_else(|| {
+                Error::corrupt_file(path.clone(), "Global buffer table end offset overflows u64")
+            })?;
+        if footer.global_buff_offsets_start > gbo_table_end || expected_gbo_end > gbo_table_end {
+            return Err(Error::corrupt_file(
+                path,
+                format!(
+                    "Global buffer table {}..{} extends into or past the {}-byte footer (footer_start={})",
+                    footer.global_buff_offsets_start, expected_gbo_end, FOOTER_LEN, gbo_table_end
+                ),
+            ));
+        }
+
+        // Decode the GBO table. On a short probe, drop the initial buffer and release its lease
+        // BEFORE acquiring a new lease, and fetch ONLY `[global_buff_offsets_start..expected_gbo_end)`
+        // (never reading column metadata).
         let gbo_table = if footer.global_buff_offsets_start >= tail_offset {
             let gbo_rel = (footer.global_buff_offsets_start - tail_offset) as usize;
-            let gbo_rel_end = (gbo_table_end - tail_offset) as usize;
+            let gbo_rel_end = (expected_gbo_end - tail_offset) as usize;
             let gbo_bytes = tail_bytes
                 .as_ref()
                 .expect("probe tail present")
@@ -339,12 +372,11 @@ impl RawSectionReader {
             drop(gbo_bytes);
             decoded
         } else {
-            let gbo_range = footer.global_buff_offsets_start..gbo_table_end;
+            let gbo_range = footer.global_buff_offsets_start..expected_gbo_end;
             let gbo_len = gbo_range.end - gbo_range.start;
             tail_bytes = None;
             lease = None;
-            let gbo_lease =
-                check_and_acquire_budget(budget_ref, gbo_len, Some(unbudgeted_cap)).await?;
+            let gbo_lease = check_and_acquire_budget(budget_ref, gbo_len, unbudgeted_cap).await?;
             let gbo_bytes = read_range_parallel(
                 &store,
                 &path,
@@ -367,6 +399,15 @@ impl RawSectionReader {
         }
 
         let schema_range = gbo_table[0].checked_range(0, file_size)?;
+        if schema_range.end > footer.column_meta_start {
+            return Err(Error::corrupt_file(
+                path,
+                format!(
+                    "FileDescriptor GBO[0] range {:?} extends past column_meta_start ({})",
+                    schema_range, footer.column_meta_start
+                ),
+            ));
+        }
 
         // Fast path: initial probe covered both the GBO table and `GBO[0]` (FileDescriptor).
         // Retain post-descriptor tail GBOs that lie completely within `[tail_offset..file_size)`
@@ -415,7 +456,7 @@ impl RawSectionReader {
             drop(lease);
             let schema_len = schema_range.end - schema_range.start;
             let schema_lease =
-                check_and_acquire_budget(budget_ref, schema_len, Some(unbudgeted_cap)).await?;
+                check_and_acquire_budget(budget_ref, schema_len, unbudgeted_cap).await?;
             let schema_bytes = read_range_parallel(
                 &store,
                 &path,
@@ -1830,5 +1871,169 @@ mod tests {
             raw.read_global_buffer(slab_gbo).await.unwrap().as_ref(),
             &slab
         );
+    }
+
+    #[tokio::test]
+    async fn test_corrupt_footer_gbo_descriptor_and_unbudgeted_cap_boundaries() {
+        let handles = counting_memory_store().await;
+        let (store, get_ranges, recorded_ranges) =
+            (handles.store, handles.get_ranges, handles.recorded_ranges);
+
+        // 1. Unbudgeted cap boundary: 39 fails with 0 range GETs; 40 succeeds end-to-end on a
+        // minimal 0-column v2.2 file where both GBO table (16 B) and FileDescriptor (<= 40 B) fit.
+        let tiny_path = Path::from("tiny_cap_boundary.lance");
+        let mut tiny_writer = versions::create_writer(
+            ConcreteFileVersion::V2_2,
+            store.create(&tiny_path).await.unwrap(),
+            Schema::default(),
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        let tiny_res = tiny_writer.finish_with_metadata_size().await.unwrap();
+        let tiny_size = tiny_res.summary().size_bytes;
+
+        get_ranges.store(0, Ordering::SeqCst);
+        let err_39 = RawSectionReader::open(
+            store.clone(),
+            tiny_path.clone(),
+            RawSectionOpenOptions {
+                known_file_size: Some(tiny_size),
+                max_unbudgeted_tail_bytes: (FOOTER_LEN - 1) as u64,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_39.to_string().contains("smaller than"),
+            "unexpected error for cap=39: {err_39}"
+        );
+        assert_eq!(
+            get_ranges.load(Ordering::SeqCst),
+            0,
+            "cap=39 must reject before issuing any range GET"
+        );
+
+        let ok_40 = RawSectionReader::open(
+            store.clone(),
+            tiny_path,
+            RawSectionOpenOptions {
+                known_file_size: Some(tiny_size),
+                max_unbudgeted_tail_bytes: FOOTER_LEN as u64,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_40.num_rows(), 0);
+
+        // Build a valid 1-column v2.2 file so `column_meta_start > 0` for corruption tests.
+        let base_path = Path::from("valid_base_for_corruption.lance");
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::UInt64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1u64, 2, 3, 4])) as ArrayRef],
+        )
+        .unwrap();
+        let lance_schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        let mut writer = versions::create_writer(
+            ConcreteFileVersion::V2_2,
+            store.create(&base_path).await.unwrap(),
+            lance_schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        let res = writer.finish_with_metadata_size().await.unwrap();
+        let valid_bytes = store
+            .read_range(&base_path, 0..res.summary().size_bytes)
+            .await
+            .unwrap();
+        let file_size = valid_bytes.len() as u64;
+
+        // 2. Corrupt footer where `global_buff_offsets_start` lands inside the 40-byte footer
+        // (passes validate_footer because <= file_size, but must return CorruptFile, NEVER panic).
+        let mut corrupt_footer_bytes = valid_bytes.to_vec();
+        let footer_start = corrupt_footer_bytes.len() - FOOTER_LEN;
+        let bad_gbo_start = file_size - 8;
+        corrupt_footer_bytes[footer_start + 16..footer_start + 24]
+            .copy_from_slice(&bad_gbo_start.to_le_bytes());
+        let corrupt_footer_path = Path::from("corrupt_footer_gbo_in_footer.lance");
+        store
+            .put(&corrupt_footer_path, &corrupt_footer_bytes)
+            .await
+            .unwrap();
+        let err = RawSectionReader::open(
+            store.clone(),
+            corrupt_footer_path,
+            RawSectionOpenOptions {
+                known_file_size: Some(file_size),
+                metadata_size_hint: Some(res.metadata_size_bytes().get()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("footer"),
+            "expected corrupt footer error, got: {err}"
+        );
+
+        // 3. Corrupt GBO[0] extending past `column_meta_start`: must fail with CorruptFile
+        // BEFORE issuing any descriptor GET on fallback!
+        let footer = FileReader::decode_footer(&valid_bytes.slice(footer_start..)).unwrap();
+        let mut corrupt_desc_bytes = valid_bytes.to_vec();
+        let gbo0_offset = footer.global_buff_offsets_start as usize;
+        let gbo0_pos = u64::from_le_bytes(
+            corrupt_desc_bytes[gbo0_offset..gbo0_offset + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let overlapping_size = (footer.column_meta_start - gbo0_pos) + 1;
+        assert!(gbo0_pos + overlapping_size <= file_size);
+        corrupt_desc_bytes[gbo0_offset + 8..gbo0_offset + 16]
+            .copy_from_slice(&overlapping_size.to_le_bytes());
+        let corrupt_desc_path = Path::from("corrupt_gbo0_overlaps_col_meta.lance");
+        store
+            .put(&corrupt_desc_path, &corrupt_desc_bytes)
+            .await
+            .unwrap();
+
+        recorded_ranges.lock().unwrap().clear();
+        let err = RawSectionReader::open(
+            store.clone(),
+            corrupt_desc_path,
+            RawSectionOpenOptions {
+                known_file_size: Some(file_size),
+                metadata_size_hint: Some(FOOTER_LEN as u64),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("column_meta_start"),
+            "expected column_meta_start error, got: {err}"
+        );
+        let ranges = recorded_ranges.lock().unwrap().clone();
+        assert_eq!(
+            ranges.len(),
+            2,
+            "expected exactly 2 GETs (footer + GBO table, 0 descriptor GET), got {ranges:?}"
+        );
+        for r in &ranges {
+            assert!(
+                r.start >= footer.global_buff_offsets_start,
+                "unexpected pre-GBO-table GET {r:?}"
+            );
+        }
     }
 }
