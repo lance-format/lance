@@ -139,6 +139,35 @@ impl LanceIndexStore {
         }
     }
 
+    /// Open another index directory on the same backend and read scheduler.
+    /// Supply the new directory's metadata cache and set its file sizes with
+    /// [`Self::with_file_sizes`].
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::cache::LanceCache;
+    /// # use lance_index::scalar::lance_format::LanceIndexStore;
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn example() {
+    /// let store = Arc::new(ObjectStore::memory());
+    /// let segment = LanceIndexStore::new(
+    ///     store, Path::from("segment-1"), Arc::new(LanceCache::no_cache()),
+    /// );
+    /// let _other = segment.for_index_dir(
+    ///     Path::from("segment-2"), Arc::new(LanceCache::no_cache()),
+    /// );
+    /// # }
+    /// ```
+    pub fn for_index_dir(&self, index_dir: Path, metadata_cache: Arc<LanceCache>) -> Self {
+        Self {
+            index_dir,
+            metadata_cache,
+            file_sizes: Arc::default(),
+            ..self.clone()
+        }
+    }
+
     /// Set cached file sizes to avoid HEAD calls when opening files.
     ///
     /// The map should contain relative paths (e.g., "index.idx") as keys
