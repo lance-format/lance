@@ -34,6 +34,7 @@ use datafusion_substrait::substrait::proto::{
         reference_segment,
     },
     expression_reference::ExprType,
+    extensions::{SimpleExtensionDeclaration, simple_extension_declaration::MappingType},
     function_argument::ArgType,
     rel::RelType,
     r#type::{Kind, Struct},
@@ -51,12 +52,14 @@ fn decode_state(state: &SessionState) -> Result<SessionState> {
     Ok(state)
 }
 
-/// FixedSizeList has no Substrait producer support in datafusion-substrait.
-/// Other unsupported types (Null, Float16) are encoded as UserDefined and
-/// handled by `remove_extension_types` on the decode side.
+/// FixedSizeList, Decimal32 and Decimal64 have no Substrait producer support in
+/// datafusion-substrait. Other unsupported types (Null, Float16) are encoded as
+/// UserDefined and handled by `remove_extension_types` on the decode side.
 fn is_substrait_compatible(data_type: &DataType) -> bool {
     match data_type {
-        DataType::FixedSizeList(_, _) => false,
+        DataType::FixedSizeList(_, _) | DataType::Decimal32(_, _) | DataType::Decimal64(_, _) => {
+            false
+        }
         DataType::List(inner) | DataType::LargeList(inner) => {
             is_substrait_compatible(inner.data_type())
         }
@@ -124,8 +127,8 @@ pub fn validate_substrait_expr(expr: &Expr, schema: &ArrowSchema) -> Result<()> 
     }
 }
 
-/// Removes top-level fields that contain data types that the Substrait
-/// producer cannot encode (currently only FixedSizeList).
+/// Removes top-level fields with a FixedSizeList, Decimal32 or Decimal64, which the
+/// Substrait producer cannot encode, as the field's type or inside lists, maps and structs.
 pub fn prune_schema_for_substrait(schema: &ArrowSchema) -> ArrowSchema {
     ArrowSchema::new(
         schema
@@ -141,8 +144,8 @@ pub fn prune_schema_for_substrait(schema: &ArrowSchema) -> ArrowSchema {
 ///
 /// The schema needs to contain all of the fields that are referenced in the expression.
 /// It is ok if the schema has more fields than are required.  However, we cannot currently
-/// convert all field types (e.g. extension types, FSL) and if these fields are present then
-/// the conversion will fail.
+/// convert all field types (e.g. extension types, FSL, Decimal64) and if these fields are
+/// present then the conversion will fail.
 ///
 /// As a result, it may be a good idea for now to remove those types from the schema before
 /// calling this function.
@@ -159,13 +162,29 @@ pub fn encode_substrait(
     let output_type = expr.get_type(&df_schema)?;
     // Nullability doesn't matter
     let output_field = Field::new("output", output_type, /*nullable=*/ true);
-    let extended_expr = datafusion_substrait::logical_plan::producer::to_substrait_extended_expr(
-        &[(&expr, &output_field)],
-        &df_schema,
-        state,
-    )?;
+    let mut extended_expr =
+        datafusion_substrait::logical_plan::producer::to_substrait_extended_expr(
+            &[(&expr, &output_field)],
+            &df_schema,
+            state,
+        )?;
+    // The producer lists declarations in hash map order, so sort them for
+    // equal expressions to encode to equal bytes.
+    extended_expr.extensions.sort_by_key(declaration_order);
 
     Ok(extended_expr.encode_to_vec())
+}
+
+/// Sort key of a declaration: its kind, then its anchor.
+fn declaration_order(declaration: &SimpleExtensionDeclaration) -> (u8, u32) {
+    match &declaration.mapping_type {
+        Some(MappingType::ExtensionFunction(function)) => (0, function.function_anchor),
+        Some(MappingType::ExtensionType(extension_type)) => (1, extension_type.type_anchor),
+        Some(MappingType::ExtensionTypeVariation(variation)) => {
+            (2, variation.type_variation_anchor)
+        }
+        None => (3, 0),
+    }
 }
 
 fn count_fields(dtype: &Type) -> usize {
@@ -1640,6 +1659,26 @@ mod tests {
         assert_eq!(decoded, expr);
     }
 
+    #[tokio::test]
+    async fn test_encode_substrait_is_byte_stable() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let expr = col("a").eq(lit(1_i32)).or(col("b").gt(lit(5_i32)));
+        let state = session_state();
+
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+        for _ in 1..20 {
+            assert_eq!(
+                encode_substrait(expr.clone(), schema.clone(), &state).unwrap(),
+                bytes
+            );
+        }
+        let decoded = parse_substrait(&bytes, schema, &state).await.unwrap();
+        assert_eq!(decoded, expr);
+    }
+
     #[rstest]
     #[case::mixed(vec![Some(1), None])]
     #[case::all_null(vec![None])]
@@ -2038,16 +2077,36 @@ mod tests {
         assert_substrait_roundtrip(pruned, supported_expr).await;
     }
 
+    #[tokio::test]
+    async fn test_substrait_roundtrip_with_narrow_decimal_column() {
+        use crate::substrait::prune_schema_for_substrait;
+
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("small", DataType::Decimal32(9, 2), true),
+        ]);
+
+        let pruned = prune_schema_for_substrait(&schema);
+        assert_eq!(pruned.fields().len(), 1);
+        assert_substrait_roundtrip(pruned, col("id").gt(lit(5_i32))).await;
+    }
+
     #[rstest]
-    #[case::is_null(col("vector").is_null())]
-    #[case::is_not_null(col("vector").is_not_null())]
+    #[case::is_null(col("vector").is_null(), "'vector' (FixedSizeList")]
+    #[case::is_not_null(col("vector").is_not_null(), "'vector' (FixedSizeList")]
     #[case::compound(
         col("before")
             .gt(lit(0_i64))
             .and(col("vector").is_null())
-            .and(col("after").lt(lit(10_i64)))
+            .and(col("after").lt(lit(10_i64))),
+        "'vector' (FixedSizeList"
     )]
-    fn test_validate_substrait_expr_rejects_fixed_size_list(#[case] expr: Expr) {
+    #[case::decimal32(col("small").is_null(), "'small' (Decimal32(9, 2))")]
+    #[case::decimal64(col("price").is_not_null(), "'price' (Decimal64(12, 2))")]
+    fn test_validate_substrait_expr_rejects_unsupported_types(
+        #[case] expr: Expr,
+        #[case] unsupported: &str,
+    ) {
         let schema = Schema::new(vec![
             Field::new("before", DataType::Int64, false),
             Field::new(
@@ -2055,14 +2114,16 @@ mod tests {
                 DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4),
                 true,
             ),
+            Field::new("small", DataType::Decimal32(9, 2), true),
+            Field::new("price", DataType::Decimal64(12, 2), true),
             Field::new("after", DataType::Int64, true),
         ]);
 
         let error = validate_substrait_expr(&expr, &schema)
-            .expect_err("FixedSizeList predicates are not supported by Substrait transport");
+            .expect_err("the column type is not supported by Substrait transport");
         assert!(matches!(error, lance_core::Error::NotSupported { .. }));
         assert!(
-            error.to_string().contains("'vector' (FixedSizeList"),
+            error.to_string().contains(unsupported),
             "unexpected error: {error}"
         );
     }
@@ -2070,7 +2131,7 @@ mod tests {
     #[tokio::test]
     async fn test_prune_schema_for_substrait_nested_list_types() {
         // The producer recurses into LargeList and Map children, so an FSL
-        // nested under them must still be pruned.
+        // nested under them must still be pruned, as must narrow decimals.
         use crate::substrait::prune_schema_for_substrait;
 
         let fsl = |width: i32| {
@@ -2103,6 +2164,16 @@ mod tests {
                 true,
             ),
             Field::new("map_fsl", map_of(fsl(8)), true),
+            Field::new("small", DataType::Decimal32(9, 2), true),
+            Field::new(
+                "prices",
+                DataType::LargeList(Arc::new(Field::new(
+                    "item",
+                    DataType::Decimal64(12, 2),
+                    true,
+                ))),
+                true,
+            ),
         ]);
 
         let pruned = prune_schema_for_substrait(&schema);
