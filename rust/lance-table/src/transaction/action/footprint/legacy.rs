@@ -193,6 +193,7 @@ impl Footprint {
                     .did
                     .wrote_values
                     .extend(merged_values_written(fragments, read));
+                footprint.remove_fields(&read.schema, schema);
                 footprint
                     .did
                     .replaced_fields
@@ -203,6 +204,7 @@ impl Footprint {
             Operation::Project { schema, .. } => {
                 footprint.touch(Part::Schema);
                 footprint.tightenings(&read.schema, schema);
+                footprint.remove_fields(&read.schema, schema);
             }
             // The MemWAL state is checked against the data it compacted, which
             // no part describes yet. An unknown operation may touch anything.
@@ -260,6 +262,15 @@ impl Footprint {
             {
                 self.require_no_values_written(FieldRef::Committed(field.id));
                 self.add_required_column();
+            }
+        }
+    }
+
+    /// The fields of `read` that `installed` leaves out.
+    fn remove_fields(&mut self, read: &Schema, installed: &Schema) {
+        for field in read.fields_pre_order() {
+            if installed.field_by_id(field.id).is_none() {
+                self.did.removed_fields.insert(field.id);
             }
         }
     }

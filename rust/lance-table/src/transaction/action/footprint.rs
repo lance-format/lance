@@ -150,10 +150,13 @@ struct Did {
     /// The (fragment, field) pairs it wrote new base values for, which
     /// tombstone every overlay on them as they land.
     superseded_overlays: HashSet<(u64, i32)>,
-    /// Committed fields it replaced by a field of the same name with an id of
-    /// its own, as a cast does. A writer that bound the old id in a fragment
+    /// Committed fields it removed while adding a field, as a cast does,
+    /// renaming or not. A writer that bound the old id in a fragment
     /// of its own wrote values the new field would read back as null.
     replaced_fields: HashSet<i32>,
+    /// Committed fields it removed from the schema, replaced or not. A later
+    /// commit that read without them did not replace them.
+    removed_fields: HashSet<i32>,
     /// Rewrote the table wholesale, preempting everything that read before
     /// it. Read only on the committed side: a pending reset touches no part
     /// itself, so it wins over what landed since it read.
@@ -196,7 +199,7 @@ enum Forbid {
     /// No edit of this index segment.
     SegmentEdit(Uuid),
     /// This field, bound in a fragment the transaction mints, was not replaced
-    /// by a field of the same name: the values would be read back as null.
+    /// by a new field, as a cast does: the values would be read back as null.
     /// A plain drop is adapted to after the check instead.
     FieldReplaced(i32),
     /// No new base values were written for this field in this fragment: they
@@ -449,7 +452,7 @@ pub enum Collision {
     /// pending transaction's overlay.
     OverlaySuperseded { fragment: u64, field: i32 },
     /// This field, which the pending transaction writes into a fragment of
-    /// its own, was replaced by a field of the same name.
+    /// its own, was replaced by a new field.
     FieldReplaced(i32),
 }
 
@@ -492,6 +495,14 @@ impl Footprint {
     pub(super) fn require_field(&mut self, field: FieldRef) {
         if let Some(field) = committed_field(field) {
             self.touch(Part::FieldExists(field));
+        }
+    }
+
+    /// Record that this transaction removes `field` from the schema.
+    pub(super) fn remove_field(&mut self, field: FieldRef) {
+        self.write_field_definition(field);
+        if let Some(field) = committed_field(field) {
+            self.did.removed_fields.insert(field);
         }
     }
 

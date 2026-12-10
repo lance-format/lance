@@ -4,7 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
-use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
+use super::{ConfigMap, Conflict, ConflictCause, Footprint, Forbid, Part, Verdict};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
@@ -12,7 +12,7 @@ use crate::transaction::action::apply::TOMBSTONED_FIELD;
 use lance_core::datatypes::{Field, LogicalType};
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// What changed between the manifest `since` and the latest one, and the
 /// footprints of the transactions committed in between.
@@ -284,14 +284,23 @@ impl Footprint {
         let mut collisions = vec![];
         // The commits that did something a forbid names.
         let mut offenders = BTreeSet::new();
+        // A committed footprint is stated against `since`, so a field an
+        // earlier commit removed looks removed by every later one too.
+        let mut removed_before = HashSet::new();
         for (index, theirs) in committed.iter().enumerate() {
             for (forbid, step) in &self.forbids {
+                if let Forbid::FieldReplaced(field) = forbid
+                    && removed_before.contains(field)
+                {
+                    continue;
+                }
                 if forbid.occurs_in(&theirs.did, &window.since.schema) {
                     steps.extend(*step);
                     offenders.insert(index);
                     collisions.push((forbid.collision(), *step));
                 }
             }
+            removed_before.extend(theirs.did.removed_fields.iter().copied());
         }
 
         // The cause is given only for the steps it explains; the other
