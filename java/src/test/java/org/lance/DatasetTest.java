@@ -15,6 +15,7 @@ package org.lance;
 
 import org.lance.compaction.CompactionOptions;
 import org.lance.file.FileWriteOptions;
+import org.lance.fragment.DataFile;
 import org.lance.fragment.DeletionFile;
 import org.lance.fragment.FragmentUpdateResult;
 import org.lance.index.Index;
@@ -30,6 +31,7 @@ import org.lance.index.scalar.BTreeIndexParams;
 import org.lance.index.scalar.NGramIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.AsyncScanner;
+import org.lance.ipc.FragmentSlice;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 import org.lance.merge.MergeInsertParams;
@@ -134,6 +136,112 @@ public class DatasetTest {
     // Cleanup resources used by the tests
     if (dataset != null) {
       dataset.close();
+    }
+  }
+
+  @Test
+  void testFragmentPlanningStatistics(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("planning_stats").toString());
+      try (Dataset empty = fixture.createEmptyDataset()) {
+        FragmentPlanningStatistics planning = empty.getFragmentPlanningStatistics();
+        assertEquals(0, planning.getFragmentStatistics().size());
+        assertEquals(0, planning.getPhysicalRowCounts().length);
+        assertEquals(0, planning.getDataFileSizes().length);
+        assertEquals(0, planning.getRowSplitSupported().length);
+      }
+      try (Dataset first = fixture.write(1, 3)) {
+        assertEquals(3, first.countRows());
+      }
+      try (Dataset dataset = fixture.write(2, 4)) {
+        dataset.delete("id = 0");
+        FragmentPlanningStatistics planning = dataset.getFragmentPlanningStatistics();
+        FragmentStatistics statistics = planning.getFragmentStatistics();
+        FragmentStatistics basic = dataset.getFragmentStatistics();
+        assertArrayEquals(basic.getIds(), statistics.getIds());
+        assertArrayEquals(basic.getRowCounts(), statistics.getRowCounts());
+        assertArrayEquals(basic.getDataFileNums(), statistics.getDataFileNums());
+        assertArrayEquals(new long[] {2, 3}, statistics.getRowCounts());
+        assertArrayEquals(new long[] {3, 4}, planning.getPhysicalRowCounts());
+        assertArrayEquals(new boolean[] {true, true}, planning.getRowSplitSupported());
+        long[] fileSizes =
+            dataset.getFragments().stream()
+                .mapToLong(
+                    f ->
+                        f.metadata().getFiles().stream()
+                            .mapToLong(DataFile::getFileSizeBytes)
+                            .sum())
+                .toArray();
+        assertArrayEquals(fileSizes, planning.getDataFileSizes());
+
+        FragmentSlice slice =
+            new FragmentSlice(statistics.getIds()[0], 0, planning.getPhysicalRowCounts()[0]);
+        ScanOptions scanOptions = new ScanOptions.Builder().fragmentSlices(List.of(slice)).build();
+        try (LanceScanner scanner = dataset.newScan(scanOptions);
+            ArrowReader reader = scanner.scanBatches()) {
+          assertTrue(reader.loadNextBatch());
+          assertEquals(2, reader.getVectorSchemaRoot().getRowCount());
+          assertFalse(reader.loadNextBatch());
+        }
+      }
+    }
+  }
+
+  @Test
+  void testFragmentPlanningStatisticsAcrossChunks(@TempDir Path tempDir) {
+    String path = tempDir.resolve("many_fragments").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, path);
+      fixture.createEmptyDataset().close();
+      FragmentMetadata first = fixture.createNewFragment(1);
+      FragmentMetadata last = fixture.createNewFragment(2);
+      // Span two native chunks without writing thousands of separate data files.
+      List<FragmentMetadata> fragments = new ArrayList<>(Collections.nCopies(4096, first));
+      fragments.add(last);
+      FragmentOperation.Append append = new FragmentOperation.Append(fragments);
+      try (Dataset dataset = Dataset.commit(allocator, path, append, Optional.of(1L))) {
+        FragmentPlanningStatistics planning = dataset.getFragmentPlanningStatistics();
+        FragmentStatistics statistics = planning.getFragmentStatistics();
+        assertEquals(4097, statistics.size());
+        for (int i = 0; i < statistics.size(); i++) {
+          FragmentMetadata expected = i == 4096 ? last : first;
+          assertEquals(i, statistics.getIds()[i]);
+          assertEquals(expected.getNumRows(), statistics.getRowCounts()[i]);
+          assertEquals(1, statistics.getDataFileNums()[i]);
+          assertEquals(expected.getPhysicalRows(), planning.getPhysicalRowCounts()[i]);
+          assertEquals(
+              expected.getFiles().get(0).getFileSizeBytes().longValue(),
+              planning.getDataFileSizes()[i]);
+          assertTrue(planning.getRowSplitSupported()[i]);
+        }
+      }
+    }
+  }
+
+  @Test
+  void testHistoricalFragmentPlanningStatistics() {
+    Path path = Path.of("..", "test_data", "v0.7.5", "with_deletions").toAbsolutePath();
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset historical = Dataset.open(path.toString(), allocator)) {
+      FragmentPlanningStatistics planning = historical.getFragmentPlanningStatistics();
+      assertArrayEquals(new long[] {-1}, planning.getPhysicalRowCounts());
+      assertArrayEquals(new long[] {-1}, planning.getDataFileSizes());
+      assertArrayEquals(new boolean[] {false}, planning.getRowSplitSupported());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"wrong_data_version_can_fix.lance", "wrong_data_version_no_fix.lance"})
+  void testLegacyManifestWithV2DataFilesDoesNotAdvertiseRowSplits(String name) {
+    Path path = Path.of("..", "test_data", "v0.16.0", name).toAbsolutePath();
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset historical = Dataset.open(path.toString(), allocator)) {
+      FragmentPlanningStatistics planning = historical.getFragmentPlanningStatistics();
+      int fragmentCount = planning.getFragmentStatistics().size();
+      assertTrue(fragmentCount > 0);
+      assertTrue(Arrays.stream(planning.getPhysicalRowCounts()).allMatch(rows -> rows > 0));
+      assertArrayEquals(new boolean[fragmentCount], planning.getRowSplitSupported());
     }
   }
 

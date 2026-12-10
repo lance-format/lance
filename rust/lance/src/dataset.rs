@@ -127,6 +127,7 @@ pub(crate) mod versions;
 pub mod write;
 
 pub use data_file::DataFileTarget;
+pub use fragment_slice::fragment_slice_planning_metadata;
 pub use lance_table_runtime::write::DataFilePart;
 
 pub(crate) use take::row_offsets_to_row_addresses;
@@ -1111,6 +1112,25 @@ impl Dataset {
     /// Get the full manifest of the dataset version.
     pub fn manifest(&self) -> &Manifest {
         self.table_view().manifest()
+    }
+
+    /// Whether this snapshot's storage format permits physical row selection.
+    ///
+    /// This checks only the storage format. Individual ranges and scan options
+    /// are validated by [`Scanner::with_fragment_slices`] and scan planning.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::FragmentSlice;
+    /// # async fn example(dataset: &Dataset, slice: FragmentSlice) -> Result<()> {
+    /// if dataset.supports_physical_row_selection() {
+    ///     dataset.scan().with_fragment_slices(&[slice]).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn supports_physical_row_selection(&self) -> bool {
+        fragment_slice::supports_physical_row_selection(self.manifest())
     }
 
     pub fn manifest_location(&self) -> &ManifestLocation {

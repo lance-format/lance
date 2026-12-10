@@ -819,13 +819,7 @@ impl Scanner {
                     "with_physical_row_addr_prefilter is not supported for vector, full-text or MinHash search",
                 ));
             }
-            if self
-                .dataset
-                .manifest()
-                .data_storage_format
-                .lance_file_format()
-                == lance_file::version::ConcreteFileVersion::V1
-            {
+            if !self.dataset.supports_physical_row_selection() {
                 return Err(Error::not_supported(
                     "with_physical_row_addr_prefilter is not supported on legacy-storage datasets",
                 ));
