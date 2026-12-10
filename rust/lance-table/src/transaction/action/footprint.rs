@@ -150,13 +150,12 @@ struct Did {
     /// The (fragment, field) pairs it wrote new base values for, which
     /// tombstone every overlay on them as they land.
     superseded_overlays: HashSet<(u64, i32)>,
-    /// Committed fields it removed while adding a field, as a cast does,
-    /// renaming or not. A writer that bound the old id in a fragment
-    /// of its own wrote values the new field would read back as null.
-    replaced_fields: HashSet<i32>,
-    /// Committed fields it removed from the schema, replaced or not. A later
-    /// commit that read without them did not replace them.
+    /// Committed fields it removed from the schema.
     removed_fields: HashSet<i32>,
+    /// Added a field. Every field it removed then counts as replaced, as by a
+    /// cast, renaming or not: a writer that bound the old id in a fragment of
+    /// its own wrote values the new field would read back as null.
+    adds_field: bool,
     /// Rewrote the table wholesale, preempting everything that read before
     /// it. Read only on the committed side: a pending reset touches no part
     /// itself, so it wins over what landed since it read.
@@ -257,7 +256,9 @@ impl Forbid {
             Self::OverlaySuperseded { fragment, field } => {
                 theirs.superseded_overlays.contains(&(*fragment, *field))
             }
-            Self::FieldReplaced(field) => theirs.replaced_fields.contains(field),
+            Self::FieldReplaced(field) => {
+                theirs.adds_field && theirs.removed_fields.contains(field)
+            }
         }
     }
 
@@ -880,19 +881,17 @@ impl From<&CompositeOperation> for Footprint {
         // the data from the values read, so values written since would be
         // lost. Names are not matched, so an unrelated drop and add in one set
         // conflicts spuriously. Committed, the dropped field counts as
-        // replaced, so a writer that bound it in a fragment of its own is not
-        // adapted as for a drop.
+        // replaced (see `Did::adds_field`), so a writer that bound it in a
+        // fragment of its own is not adapted as for a drop.
         let adds_field = composite_operation
             .iter_actions()
             .any(|action| matches!(action, Action::AddField(_)));
+        footprint.did.adds_field = adds_field;
         if adds_field {
             for (step, action) in actions() {
                 if let Action::DropField(drop) = action {
                     footprint.step = Some(step);
                     footprint.require_no_values_written(drop.field());
-                    if let Some(field) = committed_field(drop.field()) {
-                        footprint.did.replaced_fields.insert(field);
-                    }
                 }
             }
         }
