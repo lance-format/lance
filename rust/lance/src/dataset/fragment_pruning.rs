@@ -294,7 +294,7 @@ mod tests {
         PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
     };
     use rstest::rstest;
-    use tokio::sync::Notify;
+    use tokio::sync::watch;
 
     use super::*;
     use crate::dataset::WriteParams;
@@ -306,8 +306,14 @@ mod tests {
     struct IndexReadProbe {
         in_flight: AtomicUsize,
         peak: AtomicUsize,
-        out_of_order_paths: Option<[Path; 2]>,
-        second_read_finished: Notify,
+        out_of_order_reads: Option<OutOfOrderIndexReads>,
+    }
+
+    #[derive(Debug)]
+    struct OutOfOrderIndexReads {
+        first: Path,
+        second: Path,
+        second_failed: watch::Sender<bool>,
     }
 
     #[derive(Debug)]
@@ -351,16 +357,25 @@ mod tests {
             ) {
                 return self.store.get_opts(path, options).await;
             }
-            if let Some([first, second]) = &self.probe.out_of_order_paths {
-                if path == first {
-                    self.probe.second_read_finished.notified().await;
+            if let Some(reads) = &self.probe.out_of_order_reads {
+                if path == &reads.second {
+                    // Complete the later read and its retries without yielding to
+                    // the first reader, which is waiting for this signal.
+                    reads.second_failed.send_replace(true);
+                    return Err(object_store::Error::NotFound {
+                        path: path.to_string(),
+                        source: "injected missing index file".into(),
+                    });
                 }
-                let result = self.store.get_opts(path, options).await;
-                if path == second {
-                    assert!(matches!(&result, Err(object_store::Error::NotFound { .. })));
-                    self.probe.second_read_finished.notify_one();
+                if path == &reads.first {
+                    reads
+                        .second_failed
+                        .subscribe()
+                        .wait_for(|failed| *failed)
+                        .await
+                        .unwrap();
                 }
-                return result;
+                return self.store.get_opts(path, options).await;
             }
 
             let in_flight = self.probe.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
@@ -673,7 +688,11 @@ mod tests {
             store.delete(&first).await.unwrap();
         }
         let probe = Arc::new(IndexReadProbe {
-            out_of_order_paths: both_missing.then(|| [first.clone(), second.clone()]),
+            out_of_order_reads: both_missing.then(|| OutOfOrderIndexReads {
+                first: first.clone(),
+                second: second.clone(),
+                second_failed: watch::channel(false).0,
+            }),
             ..Default::default()
         });
 
