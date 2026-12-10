@@ -301,7 +301,9 @@ impl TableView<'_> {
                 let default_params = ObjectStoreParams::default();
                 let params = params.unwrap_or(&default_params);
                 let registry = self.state.session.store_registry();
-                let (store, path) = ObjectStore::from_uri_and_params(registry, uri, params).await?;
+                let (store, path) =
+                    ObjectStore::from_uri_and_params_for_authorized_read(registry, uri, params)
+                        .await?;
                 Ok((store.for_external_blobs(), path))
             }
         }

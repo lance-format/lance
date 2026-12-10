@@ -35,6 +35,7 @@ use object_store::{
     ListResult, ObjectMeta, ObjectStore as OSObjectStore, PutMode, PutOptions, PutPayload,
     path::Path,
 };
+use providers::StoreOpenScope;
 use providers::local::FileStoreProvider;
 use providers::memory::MemoryStoreProvider;
 use tokio::io::AsyncWriteExt;
@@ -378,6 +379,8 @@ pub struct ObjectStore {
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     table_scope: Option<Arc<StoreScope>>,
+    // An unpinned Hugging Face credential provider may change the revision.
+    hf_revision_can_change: bool,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
     scheme: String,
@@ -964,6 +967,9 @@ pub fn storage_prefix_match(
 }
 
 #[cfg(feature = "huggingface")]
+const HF_DEFAULT_REVISION: &str = "main";
+
+#[cfg(feature = "huggingface")]
 fn hf_storage_authority(
     parsed: &ParsedHfUrl,
     options: Option<&HashMap<String, String>>,
@@ -977,7 +983,7 @@ fn hf_storage_authority(
         "{}/{}/{}",
         parsed.repo_type,
         parsed.repo_id,
-        revision.as_deref().unwrap_or("main")
+        revision.as_deref().unwrap_or(HF_DEFAULT_REVISION)
     ))
 }
 
@@ -1245,6 +1251,13 @@ pub(crate) fn resolve_hf_revision(
     }
 }
 
+#[derive(Clone, Copy)]
+enum StoreAccess {
+    Unscoped,
+    AuthorizedRead,
+    Table,
+}
+
 impl ObjectStore {
     /// Parse from a string URI.
     ///
@@ -1267,7 +1280,18 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, true, false).await
+        Self::from_uri_and_params_impl(registry, uri, params, true, StoreAccess::Unscoped).await
+    }
+
+    /// Open a store for a URI already checked against the caller's read authority.
+    #[doc(hidden)]
+    pub async fn from_uri_and_params_for_authorized_read(
+        registry: Arc<ObjectStoreRegistry>,
+        uri: &str,
+        params: &ObjectStoreParams,
+    ) -> Result<(Arc<Self>, Path)> {
+        Self::from_uri_and_params_impl(registry, uri, params, true, StoreAccess::AuthorizedRead)
+            .await
     }
 
     /// Parse a URI and build a fresh object store outside the registry cache.
@@ -1280,7 +1304,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, false, false).await
+        Self::from_uri_and_params_impl(registry, uri, params, false, StoreAccess::Unscoped).await
     }
 
     /// Open a store confined to the given table's root.
@@ -1290,7 +1314,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, true, true).await
+        Self::from_uri_and_params_impl(registry, uri, params, true, StoreAccess::Table).await
     }
 
     /// Open a confined store without sharing provider state through the registry.
@@ -1300,7 +1324,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, false, true).await
+        Self::from_uri_and_params_impl(registry, uri, params, false, StoreAccess::Table).await
     }
 
     async fn from_uri_and_params_impl(
@@ -1308,8 +1332,9 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
         use_registry_cache: bool,
-        confine_to_table: bool,
+        access: StoreAccess,
     ) -> Result<(Arc<Self>, Path)> {
+        let confine_to_table = matches!(access, StoreAccess::Table);
         #[allow(deprecated)]
         if let Some((store, path)) = params.object_store.as_ref() {
             let mut inner = store.clone();
@@ -1343,6 +1368,7 @@ impl ObjectStore {
                 commit_handler_type: None,
                 local_dir_operations: None,
                 table_scope: None,
+                hf_revision_can_change: false,
                 local_fsync: false,
                 scheme: path.scheme().to_string(),
                 block_size: params.resolved_block_size()?.unwrap_or(64 * 1024),
@@ -1372,17 +1398,30 @@ impl ObjectStore {
             .ok_or_else(|| registry.scheme_not_found_error(url.scheme()))?;
         let path = provider.extract_path(&url)?;
 
-        let root = confine_to_table.then_some(&path);
-        let store = if use_registry_cache {
-            registry.get_store_with_scope(url, params, root).await?
-        } else {
-            registry.new_store_with_scope(url, params, root).await?
+        #[cfg(feature = "huggingface")]
+        let pin_hf_revision = !matches!(access, StoreAccess::Unscoped)
+            && providers::huggingface::needs_default_revision_pin(&url, params)?;
+        #[cfg(not(feature = "huggingface"))]
+        let pin_hf_revision = false;
+        let scope = StoreOpenScope {
+            root: confine_to_table.then_some(&path),
+            pin_hf_revision,
         };
+        let store = if use_registry_cache {
+            registry.get_store_with_scope(url, params, scope).await?
+        } else {
+            registry.new_store_with_scope(url, params, scope).await?
+        };
+        if matches!(access, StoreAccess::AuthorizedRead) {
+            store.require_fixed_hf_revision()?;
+        }
         Ok((store, path))
     }
 
     /// Bind a store to a table path without translating the backend's object keys.
     /// A previously scoped store can be reused or narrowed to a descendant.
+    /// Hugging Face stores with refreshable revision selection require a fixed
+    /// revision before they can be bound to a table.
     #[doc(hidden)]
     pub fn scoped_to(self: Arc<Self>, root: &Path) -> Result<Arc<Self>> {
         if let Some(scope) = self.table_scope.as_ref() {
@@ -1403,6 +1442,7 @@ impl ObjectStore {
     }
 
     fn apply_table_scope(&mut self, root: &Path, origin: Option<Arc<Self>>) -> Result<()> {
+        self.require_fixed_hf_revision()?;
         let mutation_backend = self.selected_mutation_backend();
         let commit_handler_type = self.commit_handler_type();
         let local_directory = if let Some(operations) = &self.local_dir_operations {
@@ -1433,6 +1473,18 @@ impl ObjectStore {
         self.commit_handler_type =
             commit_handler_type.map(|kind| (kind, Arc::downgrade(&self.inner)));
         self.table_scope = Some(scope);
+        Ok(())
+    }
+
+    fn require_fixed_hf_revision(&self) -> Result<()> {
+        // A supplied backend may already be wrapped, so rebinding it here
+        // would discard the caller's store configuration.
+        if self.hf_revision_can_change {
+            return Err(Error::invalid_input(
+                "Cannot authorize Hugging Face reads with a store whose revision can change. \
+                 Specify a revision when constructing the store or open the table from its URI.",
+            ));
+        }
         Ok(())
     }
 
@@ -3849,6 +3901,7 @@ impl ObjectStore {
             commit_handler_type: None,
             local_dir_operations: None,
             table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme: scheme.into(),
             block_size,

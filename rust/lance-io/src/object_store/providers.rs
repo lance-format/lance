@@ -74,6 +74,17 @@ pub enum CommitHandlerType {
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
 
+    /// Open the storage location selected when authorizing a read.
+    /// Providers with refreshable routing keep that location fixed.
+    #[doc(hidden)]
+    async fn new_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<ObjectStore> {
+        self.new_store(base_path, params).await
+    }
+
     /// Override the default commit policy for stores built by this provider.
     ///
     /// `None` keeps the policy of the constructed store, or uses
@@ -178,6 +189,12 @@ impl std::hash::Hash for ProviderIdentity {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct StoreOpenScope<'a> {
+    pub(super) root: Option<&'a Path>,
+    pub(super) pin_hf_revision: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum StoreCacheScope {
     // Rooted local stores open their own backing with the read guard installed.
@@ -200,6 +217,8 @@ struct ObjectStoreCacheKey {
     provider: ProviderIdentity,
     cache_path: String,
     scope: StoreCacheScope,
+    // A fixed default HF revision shares its URI with a refreshable one.
+    pin_hf_revision: bool,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
     scheduler_error_mode: SchedulerErrorMode,
@@ -209,7 +228,7 @@ impl ObjectStoreCacheKey {
     fn new(
         provider: &Arc<dyn ObjectStoreProvider>,
         cache_path: String,
-        local_root: Option<&Path>,
+        scope: StoreOpenScope<'_>,
         params: &ObjectStoreParams,
         scheduler_error_mode: SchedulerErrorMode,
     ) -> Self {
@@ -221,7 +240,8 @@ impl ObjectStoreCacheKey {
         Self {
             provider: ProviderIdentity(Arc::downgrade(provider)),
             cache_path,
-            scope: StoreCacheScope::Backing(local_root.cloned()),
+            scope: StoreCacheScope::Backing(scope.root.cloned()),
+            pin_hf_revision: scope.pin_hf_revision,
             params,
             accessor_id,
             scheduler_error_mode,
@@ -419,12 +439,22 @@ impl ObjectStoreRegistry {
         params: &ObjectStoreParams,
         metrics_base: &str,
         scheduler_error_mode: SchedulerErrorMode,
-        root: Option<&Path>,
+        scope: StoreOpenScope<'_>,
     ) -> Result<Arc<ObjectStore>> {
+        let StoreOpenScope {
+            root,
+            pin_hf_revision,
+        } = scope;
         // Native local scoping replaces the backend reads. Apply it before
         // wrapping the backend so the wrappers still observe those reads.
         let is_local = super::is_local_storage_scheme(base_path.scheme());
-        let mut store = provider.new_store(base_path, params).await?;
+        let mut store = if pin_hf_revision {
+            provider
+                .new_store_for_authorized_read(base_path, params)
+                .await?
+        } else {
+            provider.new_store(base_path, params).await?
+        };
         if let Some(root) = root.filter(|_| is_local) {
             store.apply_table_scope(root, None)?;
         }
@@ -491,14 +521,15 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
-        self.new_store_with_scope(base_path, params, None).await
+        self.new_store_with_scope(base_path, params, StoreOpenScope::default())
+            .await
     }
 
     pub(super) async fn new_store_with_scope(
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
-        root: Option<&Path>,
+        scope: StoreOpenScope<'_>,
     ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building a
@@ -520,7 +551,7 @@ impl ObjectStoreRegistry {
             params,
             &metrics_base,
             scheduler_error_mode,
-            root,
+            scope,
         )
         .await
     }
@@ -546,14 +577,15 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
-        self.get_store_with_scope(base_path, params, None).await
+        self.get_store_with_scope(base_path, params, StoreOpenScope::default())
+            .await
     }
 
     pub(super) async fn get_store_with_scope(
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
-        root: Option<&Path>,
+        scope: StoreOpenScope<'_>,
     ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building or
@@ -594,15 +626,21 @@ impl ObjectStoreRegistry {
         };
         #[cfg(not(feature = "huggingface"))]
         let cache_identity = cache_path.clone();
-        let local_root = root.filter(|_| super::is_local_storage_scheme(scheme));
+        let local_root = scope
+            .root
+            .filter(|_| super::is_local_storage_scheme(scheme));
+        let backing_scope = StoreOpenScope {
+            root: local_root,
+            ..scope
+        };
         let backing_key = ObjectStoreCacheKey::new(
             &provider,
             cache_identity,
-            local_root,
+            backing_scope,
             params,
             scheduler_error_mode,
         );
-        let view = root.filter(|_| local_root.is_none()).map(|root| {
+        let view = scope.root.filter(|_| local_root.is_none()).map(|root| {
             let mut key = backing_key.clone();
             key.scope = StoreCacheScope::View(root.clone());
             (root, key)
@@ -615,7 +653,7 @@ impl ObjectStoreRegistry {
                     params,
                     &cache_path,
                     scheduler_error_mode,
-                    local_root,
+                    backing_scope,
                 )
             })
         };

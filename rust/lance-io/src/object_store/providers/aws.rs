@@ -395,6 +395,7 @@ impl ObjectStoreProvider for AwsStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme: String::from(base_path.scheme()),
             block_size,
