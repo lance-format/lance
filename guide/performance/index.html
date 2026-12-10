@@ -711,7 +711,7 @@ uppercase environment variable. The categories are <code>read</code> (GET and HE
 <td>Initial rate</td>
 <td><code>lance_aimd_initial_rate</code></td>
 <td><code>LANCE_AIMD_INITIAL_RATE</code></td>
-<td>2000</td>
+<td>2000 (5000 for native S3 Express reads)</td>
 </tr>
 <tr>
 <td>Min rate</td>
@@ -723,7 +723,7 @@ uppercase environment variable. The categories are <code>read</code> (GET and HE
 <td>Max rate</td>
 <td><code>lance_aimd_max_rate</code></td>
 <td><code>LANCE_AIMD_MAX_RATE</code></td>
-<td>10000 (20000 for native S3 reads)</td>
+<td>10000 (20000 for native S3 and S3 Express reads)</td>
 </tr>
 <tr>
 <td>Decrease factor</td>
@@ -735,7 +735,7 @@ uppercase environment variable. The categories are <code>read</code> (GET and HE
 <td>Additive increment</td>
 <td><code>lance_aimd_additive_increment</code></td>
 <td><code>LANCE_AIMD_ADDITIVE_INCREMENT</code></td>
-<td>300 (600 for native S3 reads)</td>
+<td>300 (600 for native S3 reads; 2000 for native S3 Express reads)</td>
 </tr>
 </tbody>
 </table>
@@ -755,7 +755,7 @@ generic storage option first, then its uppercase environment variable, then its 
 <td>Burst capacity</td>
 <td><code>lance_aimd_burst_capacity</code></td>
 <td><code>LANCE_AIMD_BURST_CAPACITY</code></td>
-<td>100</td>
+<td>100 (250 for native S3 Express reads)</td>
 </tr>
 <tr>
 <td>Max retries</td>
@@ -805,15 +805,29 @@ ceiling while leaving AIMD feedback active. Cloud stores with the same bucket
 and store parameters share each category's budget within a process.</p>
 <p>For GET and HEAD on general purpose buckets using the built-in S3 client and
 the default AWS endpoint, the read rate grows by 600 requests/s per successful
-window, up to 20,000 requests/s. S3 Express, custom endpoints, OpenDAL, GCS,
-and Azure use the general defaults of 300 and 10,000 requests/s.</p>
-<p>AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix.
-Each process has its own controller for a given bucket and store configuration.
-Several processes reading the same prefix can therefore exceed a single
-controller's ceiling. To use the previous read settings, set
-<code>lance_aimd_read_additive_increment=300</code> and <code>lance_aimd_read_max_rate=11000</code>
-in the storage options. SDK retries can issue additional HTTP attempts under
-the same READ permit.
+window, up to 20,000 requests/s.</p>
+<p>For GET and HEAD on S3 Express One Zone directory buckets using the built-in S3
+client and the default AWS endpoint, the read burst capacity defaults to 250
+and the read rate starts at 5,000 requests/s, growing by 2,000 requests/s per
+successful one-second window up to 20,000 requests/s. Write, delete, and list
+operations keep the conservative defaults (burst capacity 100, initial rate
+2,000, increment 300, max rate 10,000). Setting <code>lance_aimd_burst_capacity</code> (or
+<code>LANCE_AIMD_BURST_CAPACITY</code>) overrides burst capacity for all four categories.
+To restore the previous S3 Express read settings, set
+<code>lance_aimd_burst_capacity=100</code>, <code>lance_aimd_read_initial_rate=2000</code>,
+<code>lance_aimd_read_additive_increment=300</code>, and <code>lance_aimd_read_max_rate=10000</code>.
+Custom endpoints, OpenDAL, GCS, and Azure use the general defaults of 100
+burst, 2,000 initial, 300 increment, and 10,000 requests/s max rate.</p>
+<p>AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix on
+general purpose buckets and up to 200,000 GET/HEAD requests/s per S3 Express
+One Zone directory bucket. Each process has its own controller for a given
+bucket and store configuration (and distinct store options create separate
+controllers), so multiple processes or store configurations sharing a bucket
+can exceed a single controller's ceiling. To use the previous general-purpose
+S3 read settings, set <code>lance_aimd_read_additive_increment=300</code> and
+<code>lance_aimd_read_max_rate=11000</code> in the storage options. Read AIMD observes
+outcomes after native SDK retries at one-second window boundaries, so SDK
+retries can issue additional HTTP attempts under the same READ permit.
 See <a href="https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/">the AWS S3 announcement</a>.</p>
 <h2 id="fragment-sizing">Fragment Sizing<a class="headerlink" href="#fragment-sizing" title="Permanent link">&para;</a></h2>
 <p>A Lance table is a collection of fragments tracked by a manifest. How you size those fragments
