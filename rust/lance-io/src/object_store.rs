@@ -49,7 +49,12 @@ use crate::uring::{UringCurrentThreadReader, UringReader};
 pub mod copy_diagnostics;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 pub(crate) mod dynamic_credentials;
-#[cfg(any(feature = "oss", feature = "huggingface", feature = "tos"))]
+#[cfg(any(
+    feature = "oss",
+    feature = "huggingface",
+    feature = "tos",
+    feature = "tencent"
+))]
 pub(crate) mod dynamic_opendal;
 use copy_diagnostics::{CopyDiagnostics, CopyOperation, CopyOperationObserver};
 pub(crate) mod hf_throttle;

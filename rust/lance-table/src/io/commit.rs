@@ -1731,7 +1731,7 @@ async fn resolve_commit_handler(
             let handler_type = store_handler_type.unwrap_or_else(|| {
                 let scheme = url.as_ref().map_or("file", Url::scheme);
                 match scheme {
-                    "cos" => CommitHandlerType::TencentCos,
+                    "cos" | "cosn" => CommitHandlerType::TencentCos,
                     "file" | "file-object-store" if cfg!(windows) => CommitHandlerType::Rename,
                     // On Windows, a drive letter parses as a one-character scheme.
                     scheme if cfg!(windows) && scheme.len() == 1 => CommitHandlerType::Rename,
@@ -3171,9 +3171,12 @@ mod tests {
         )
     }
 
+    #[rstest::rstest]
+    #[case::cos("cos")]
+    #[case::cosn("cosn")]
     #[tokio::test]
-    async fn test_cos_commit_requires_custom_handler() {
-        let handler = commit_handler_from_url("cos://bucket-a/ds", &None)
+    async fn test_cos_commit_requires_custom_handler(#[case] scheme: &str) {
+        let handler = commit_handler_from_url(&format!("{scheme}://bucket-a/ds"), &None)
             .await
             .unwrap();
         assert_eq!(format!("{:?}", handler), "TencentCosCommitHandler");
