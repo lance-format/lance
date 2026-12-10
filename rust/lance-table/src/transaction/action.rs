@@ -385,15 +385,7 @@ impl CompositeOperation {
         };
         for step in &mut self.steps {
             step.actions.retain_mut(|action| match action {
-                // A V1 file's reader places columns by field position, so
-                // its footprint required every field it backs instead.
-                Action::AddDataFile(file)
-                    if file.fragment().committed().is_none() && !file.is_v1() =>
-                {
-                    let fields: Vec<FieldRef> =
-                        file.field_ids().iter().copied().filter(dropped).collect();
-                    fields.into_iter().all(|field| file.forget_field(field))
-                }
+                Action::AddDataFile(file) => file.forget_dropped(dropped),
                 _ => true,
             });
         }
