@@ -80,7 +80,7 @@ pub struct BufferDescriptor {
 }
 
 impl BufferDescriptor {
-    fn checked_range(&self, buffer_index: usize, file_len: u64) -> Result<Range<u64>> {
+    pub(crate) fn checked_range(&self, buffer_index: usize, file_len: u64) -> Result<Range<u64>> {
         let end = self.position.checked_add(self.size).ok_or_else(|| {
             Error::invalid_input_source(
                 format!(
@@ -1000,7 +1000,7 @@ impl FileReader {
 
     // Checks to make sure the footer is written correctly and returns the
     // position of the file descriptor (which comes from the footer)
-    fn decode_footer(footer_bytes: &Bytes) -> Result<Footer> {
+    pub(crate) fn decode_footer(footer_bytes: &Bytes) -> Result<Footer> {
         let len = footer_bytes.len();
         if len < FOOTER_LEN {
             return Err(Error::invalid_input(format!(
@@ -1041,7 +1041,7 @@ impl FileReader {
     ///
     /// A footer is read from the file, so none of its offsets can be trusted.  A valid
     /// file lays out `[data][column metadata][CMO table][GBO table][footer]`.
-    fn validate_footer(footer: &Footer, file_len: u64) -> Result<()> {
+    pub(crate) fn validate_footer(footer: &Footer, file_len: u64) -> Result<()> {
         if footer.column_meta_start > footer.column_meta_offsets_start {
             return Err(Error::corrupt_file_named(
                 "footer",
@@ -1205,7 +1205,10 @@ impl FileReader {
         }
     }
 
-    fn do_decode_gbo_table(gbo_bytes: &Bytes, footer: &Footer) -> Result<Vec<BufferDescriptor>> {
+    pub(crate) fn do_decode_gbo_table(
+        gbo_bytes: &Bytes,
+        footer: &Footer,
+    ) -> Result<Vec<BufferDescriptor>> {
         let mut global_bufs_cursor = Cursor::new(gbo_bytes);
 
         let expected_bytes = (footer.num_global_buffers as usize)
@@ -1244,7 +1247,7 @@ impl FileReader {
         Ok(global_buffers)
     }
 
-    fn validate_gbo_table(
+    pub(crate) fn validate_gbo_table(
         gbo_table: &[BufferDescriptor],
         file_len: u64,
         version: ConcreteFileVersion,
@@ -1277,7 +1280,7 @@ impl FileReader {
         Ok(gbo_table)
     }
 
-    fn decode_schema(
+    pub(crate) fn decode_schema(
         schema_bytes: Bytes,
         version: ConcreteFileVersion,
     ) -> Result<(u64, lance_core::datatypes::Schema)> {
