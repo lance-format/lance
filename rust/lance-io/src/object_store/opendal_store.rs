@@ -6,6 +6,8 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use futures::{StreamExt, stream::BoxStream};
+#[cfg(feature = "tos")]
+use futures::{TryStreamExt, stream};
 use lance_derive::async_trait;
 use object_store::path::Path;
 use object_store::{
@@ -14,6 +16,8 @@ use object_store::{
     RenameOptions,
 };
 use object_store_opendal::OpendalStore as InnerOpendalStore;
+#[cfg(feature = "tos")]
+use opendal::raw::percent_decode_path;
 use opendal::{ErrorKind, Operator};
 
 use crate::object_reader::ConditionalGetSupport;
@@ -35,6 +39,8 @@ use std::sync::{Arc, Mutex};
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
     snapshot_reads: Option<InnerOpendalStore>,
+    #[cfg(feature = "tos")]
+    tos: Option<Operator>,
     #[cfg(feature = "aws")]
     s3: Option<Operator>,
     is_huggingface: bool,
@@ -43,6 +49,8 @@ pub(super) struct OpendalStore {
 impl OpendalStore {
     pub(super) fn new(operator: Operator) -> Self {
         Self {
+            #[cfg(feature = "tos")]
+            tos: (operator.info().scheme() == "tos").then(|| operator.clone()),
             inner: InnerOpendalStore::new(operator),
             snapshot_reads: None,
             is_huggingface: false,
@@ -181,6 +189,83 @@ fn normalize_object_meta(
     Ok(meta)
 }
 
+#[cfg(feature = "tos")]
+fn list_tos_objects(
+    operator: Operator,
+    prefix: Option<&Path>,
+) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    // The bridge filters out directories. For hierarchical TOS, marker objects
+    // must reach recursive deletion through the same listing and path wrappers
+    // as ordinary objects so each parent can be removed after its children.
+    let prefix = prefix.cloned();
+    stream::once(async move {
+        let path = match &prefix {
+            Some(prefix) => {
+                let raw = prefix.as_ref();
+                // Keep the bridge's prefix validation when bypassing its listing.
+                if raw.contains("%2F") || raw.contains("%2f") {
+                    return Err(object_store::Error::NotSupported {
+                        source: "path parts containing `/` cannot be mapped to an OpenDAL path"
+                            .into(),
+                    });
+                }
+                format!("{}/", percent_decode_path(raw))
+            }
+            None => String::new(),
+        };
+        let lister = operator
+            .lister_with(&path)
+            .recursive(true)
+            .await
+            .map_err(|error| tos_list_error(error, &path))?;
+        Ok(lister.map(move |entry| {
+            let entry = entry.map_err(|error| tos_list_error(error, &path))?;
+            let metadata = entry.metadata();
+            let last_modified = metadata
+                .last_modified()
+                .and_then(|value| {
+                    let timestamp = value.into_inner();
+                    chrono::DateTime::from_timestamp(
+                        timestamp.as_second(),
+                        timestamp.subsec_nanosecond() as u32,
+                    )
+                })
+                .unwrap_or_default();
+            let meta = ObjectMeta {
+                location: Path::from(entry.path()),
+                last_modified,
+                size: metadata.content_length(),
+                e_tag: metadata.etag().map(str::to_owned),
+                version: metadata.version().map(str::to_owned),
+            };
+            normalize_object_meta(meta, prefix.as_ref(), false)
+        }))
+    })
+    .try_flatten()
+    .boxed()
+}
+
+#[cfg(feature = "tos")]
+fn tos_list_error(error: opendal::Error, path: &str) -> object_store::Error {
+    let kind = error.kind();
+    let source = Box::new(error);
+    match kind {
+        ErrorKind::NotFound => object_store::Error::NotFound {
+            path: path.to_owned(),
+            source,
+        },
+        ErrorKind::Unsupported => object_store::Error::NotSupported { source },
+        ErrorKind::PermissionDenied => object_store::Error::PermissionDenied {
+            path: path.to_owned(),
+            source,
+        },
+        kind => object_store::Error::Generic {
+            store: kind.into_static(),
+            source,
+        },
+    }
+}
+
 #[async_trait]
 impl OSObjectStore for OpendalStore {
     async fn put_opts(
@@ -277,6 +362,10 @@ impl OSObjectStore for OpendalStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        #[cfg(feature = "tos")]
+        if let Some(operator) = &self.tos {
+            return list_tos_objects(operator.clone(), prefix);
+        }
         let listed = self.inner.list(prefix);
         let prefix = prefix.and_then(RecursiveListingPrefix::new);
         let is_huggingface = self.is_huggingface;
