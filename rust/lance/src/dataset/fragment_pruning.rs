@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 
-use arrow_schema::{DataType, Schema as ArrowSchema};
+use arrow_schema::DataType;
 use async_recursion::async_recursion;
 use datafusion::common::DFSchema;
 use datafusion_expr::{Expr, ExprSchemable, Operator};
@@ -54,9 +53,12 @@ impl Dataset {
     /// # }
     /// ```
     pub async fn candidate_fragment_ids(&self, filter: ExprFilter) -> Result<RoaringBitmap> {
-        let filter_schema = self.scan().filterable_schema()?;
-        let schema = Arc::new(ArrowSchema::from(filter_schema.as_ref()));
-        let expr = filter.to_datafusion(self.schema(), &filter_schema)?;
+        let schema = self.scan().filterable_schema()?;
+        let expr = filter.to_datafusion_with_arrow(
+            self.schema(),
+            || Ok(schema.clone()),
+            &HashMap::new(),
+        )?;
         let df_schema = DFSchema::try_from(schema.clone())?;
         if expr.get_type(&df_schema)? != DataType::Boolean {
             return Err(Error::invalid_input(format!(
@@ -238,6 +240,8 @@ impl Dataset {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use arrow_array::{
         ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray,
         TimestampMillisecondArray, UInt64Array, record_batch,

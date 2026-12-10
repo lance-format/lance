@@ -7,7 +7,7 @@ use crate::datatypes::Schema as LanceSchema;
 use lance_datafusion::utils::{
     BYTES_READ_METRIC, ExecutionPlanMetricsSetExt, INDEX_CACHE_HITS_METRIC,
     INDEX_CACHE_MISSES_METRIC, INDEX_COMPARISONS_METRIC, INDICES_LOADED_METRIC, IOPS_METRIC,
-    PARTS_LOADED_METRIC, REQUESTS_METRIC,
+    PARTS_LOADED_METRIC, REQUESTS_METRIC, SCALAR_INDEX_EVALUATIONS_METRIC,
 };
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_index::metrics::{IndexTiming, MetricsCollector};
@@ -18,7 +18,7 @@ use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
@@ -556,7 +556,7 @@ pub(crate) async fn translate_treemap_to_row_addr_domain(
 /// [`SelectionVectorToPrefilter`], id -> address here) for a scalar-index
 /// prefilter source. Teaching that conversion to stop at the domain its
 /// consumer wants is a follow-up, not a correctness concern.
-async fn row_id_mask_to_row_addr_domain(
+pub(crate) async fn row_id_mask_to_row_addr_domain(
     dataset: &Dataset,
     mask: Arc<RowAddrMask>,
 ) -> Result<Arc<RowAddrMask>> {
@@ -660,34 +660,9 @@ pub(crate) async fn build_prefilter_in_domain(
 }
 
 /// Build a prefilter restricted to `fragments` rather than to the union of
-/// `index_meta`'s fragment bitmaps. See
-/// [`DatasetPreFilter::new_restricted_to_fragments`].
-pub(crate) fn build_prefilter_restricted_to_fragments(
-    context: Arc<datafusion::execution::TaskContext>,
-    partition: usize,
-    prefilter_source: &PreFilterSource,
-    ds: Arc<Dataset>,
-    fragments: RoaringBitmap,
-    masks: PreFilterMasks,
-    metrics: &ExecutionPlanMetricsSet,
-) -> Result<Arc<DatasetPreFilter>> {
-    let filter = prefilter_mask_future(
-        context,
-        partition,
-        prefilter_source,
-        masks.external_mask,
-        metrics,
-        ds.clone(),
-    )?;
-    let mut prefilter = DatasetPreFilter::new_restricted_to_fragments(ds, fragments, filter);
-    if let Some(overlay_block) = masks.overlay_block {
-        prefilter = prefilter.with_overlay_block(overlay_block);
-    }
-    Ok(Arc::new(prefilter))
-}
-
-/// Like [`build_prefilter_restricted_to_fragments`], with the same
-/// `address_domain` meaning as [`build_prefilter_in_domain`].
+/// `index_meta`'s fragment bitmaps, with the same `address_domain` meaning as
+/// [`build_prefilter_in_domain`]. See
+/// [`DatasetPreFilter::new_restricted_to_fragments_in_domain`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_prefilter_restricted_to_fragments_in_domain(
     context: Arc<datafusion::execution::TaskContext>,
@@ -1306,6 +1281,10 @@ pub struct IndexMetrics {
     selected_segments: Option<Arc<Mutex<BTreeSet<String>>>>,
     timings: [Time; IndexTiming::ALL.len()],
     indices_loaded: Count,
+    /// Registered lazily, so only a plan that searched a scalar index reports it.
+    scalar_index_evaluations: Arc<OnceLock<Count>>,
+    metrics: ExecutionPlanMetricsSet,
+    partition: usize,
     parts_loaded: Count,
     index_comparisons: Count,
     index_cache_hits: Count,
@@ -1324,6 +1303,9 @@ impl IndexMetrics {
             timings: IndexTiming::ALL.map(|stage| metrics.new_time(stage.name(), partition)),
             selected_segments: None,
             indices_loaded: metrics.new_count(INDICES_LOADED_METRIC, partition),
+            scalar_index_evaluations: Default::default(),
+            metrics: metrics.clone(),
+            partition,
             parts_loaded: metrics.new_count(PARTS_LOADED_METRIC, partition),
             index_comparisons: metrics.new_count(INDEX_COMPARISONS_METRIC, partition),
             index_cache_hits: metrics.new_count(INDEX_CACHE_HITS_METRIC, partition),
@@ -1348,6 +1330,14 @@ impl IndexMetrics {
 }
 
 impl MetricsCollector for IndexMetrics {
+    fn record_scalar_index_evaluation(&self) {
+        let evaluations = self.scalar_index_evaluations.get_or_init(|| {
+            self.metrics
+                .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, self.partition)
+        });
+        evaluations.add(1);
+    }
+
     fn records_index_segments(&self) -> bool {
         self.selected_segments.is_some()
     }
@@ -3015,8 +3005,9 @@ mod tests {
 
     #[test]
     fn projected_width_counts_nested_vector_beside_an_unknown_blob() {
-        let blob = Field::new("blob.with.dot", DataType::LargeBinary, false)
-            .with_metadata([(BLOB_META_KEY.to_string(), "true".to_string())].into());
+        let blob = Field::new("blob.with.dot", DataType::LargeBinary, false).with_metadata(
+            std::collections::HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
+        );
         let vector = Field::new(
             "vector",
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 768),

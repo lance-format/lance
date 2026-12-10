@@ -248,6 +248,9 @@ pub async fn ann_ivf_partition_exec_to_proto(
 }
 
 /// Reconstruct an [`ANNIvfPartitionExec`] from proto.
+///
+/// Pass an authorized `dataset` for snapshots with external registered bases.
+/// See [`resolve_dataset`] for the binding and snapshot checks.
 pub async fn ann_ivf_partition_exec_from_proto(
     proto: pb::AnnIvfPartitionExecProto,
     dataset: Option<Arc<Dataset>>,
@@ -300,9 +303,20 @@ pub async fn ann_ivf_partition_exec_from_proto(
 // =============================================================================
 
 /// Convert an [`ANNIvfSubIndexExec`] to proto for serialization.
+///
+/// Rejects plans carrying a standalone `overlay_block` or `external_mask`,
+/// since `ANNIvfSubIndexExecProto` does not carry those masks separately from
+/// `prefilter_type`; callers must fold masks into the prefilter or keep such
+/// plans local.
 pub async fn ann_ivf_sub_index_exec_to_proto(
     exec: &ANNIvfSubIndexExec,
 ) -> Result<pb::AnnIvfSubIndexExecProto> {
+    if exec.overlay_block().is_some() || exec.external_mask().is_some() {
+        return Err(Error::not_supported(
+            "ANNIvfSubIndexExec with overlay_block or external_mask cannot be serialized to proto without losing mask restrictions",
+        ));
+    }
+
     let table = table_identifier_from_dataset(exec.dataset()).await?;
     let query = query_to_proto(exec.query())?;
 
@@ -324,6 +338,7 @@ pub async fn ann_ivf_sub_index_exec_to_proto(
         table: Some(table),
         indices,
         prefilter_type,
+        quantized_refine_factor: exec.quantized_refine_factor(),
     })
 }
 
@@ -331,7 +346,9 @@ pub async fn ann_ivf_sub_index_exec_to_proto(
 ///
 /// The caller (codec) is responsible for providing deserialized child inputs.
 /// The `prefilter_type` field from the proto determines which `PreFilterSource`
-/// variant wraps the optional second child input.
+/// variant wraps the optional second child input. Pass an authorized `dataset`
+/// for snapshots with external registered bases, as in
+/// [`ann_ivf_partition_exec_from_proto`].
 pub async fn ann_ivf_sub_index_exec_from_proto(
     proto: pb::AnnIvfSubIndexExecProto,
     dataset: Option<Arc<Dataset>>,
@@ -383,7 +400,11 @@ pub async fn ann_ivf_sub_index_exec_from_proto(
         }
     };
 
-    ANNIvfSubIndexExec::try_new(input, dataset, indices, query, prefilter_source)
+    let mut exec = ANNIvfSubIndexExec::try_new(input, dataset, indices, query, prefilter_source)?;
+    if let Some(factor) = proto.quantized_refine_factor {
+        exec = exec.with_quantized_refine_factor(factor)?;
+    }
+    Ok(exec)
 }
 
 #[cfg(test)]
@@ -928,5 +949,87 @@ mod tests {
         let result =
             ann_ivf_sub_index_exec_from_proto(proto, Some(dataset.clone()), input, None).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_sub_index_proto_quantized_refine_factor_roundtrip_and_validation() {
+        let (dataset, _dir) = make_indexed_dataset().await;
+        let input: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
+            TestMemoryExec::try_new_exec(
+                &[],
+                super::super::knn::KNN_PARTITION_SCHEMA.clone(),
+                None,
+            )
+            .unwrap();
+
+        // 1. Positive quantized_refine_factor survives encode -> decode round-trip.
+        let exec = build_sub_index_exec(&dataset, PreFilterSource::None)
+            .await
+            .with_quantized_refine_factor(4)
+            .unwrap();
+        let proto = ann_ivf_sub_index_exec_to_proto(&exec).await.unwrap();
+        assert_eq!(proto.quantized_refine_factor, Some(4));
+        let back = ann_ivf_sub_index_exec_from_proto(
+            proto.clone(),
+            Some(dataset.clone()),
+            input.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(back.quantized_refine_factor(), Some(4));
+
+        // 2. Absent field decodes cleanly as None (backward compatibility with older producers).
+        let mut absent = proto.clone();
+        absent.quantized_refine_factor = None;
+        let back_none =
+            ann_ivf_sub_index_exec_from_proto(absent, Some(dataset.clone()), input.clone(), None)
+                .await
+                .unwrap();
+        assert_eq!(back_none.quantized_refine_factor(), None);
+
+        // 3. Explicit zero factor is rejected on decode.
+        let mut zero = proto;
+        zero.quantized_refine_factor = Some(0);
+        let err = ann_ivf_sub_index_exec_from_proto(zero, Some(dataset.clone()), input, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("greater than zero"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sub_index_proto_rejects_overlay_block_and_external_mask() {
+        use lance_select::RowAddrMask;
+
+        let (dataset, _dir) = make_indexed_dataset().await;
+
+        let with_overlay = build_sub_index_exec(&dataset, PreFilterSource::None)
+            .await
+            .with_quantized_refine_factor(4)
+            .unwrap()
+            .with_overlay_block(RowAddrMask::all_rows());
+        let err = ann_ivf_sub_index_exec_to_proto(&with_overlay)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("overlay_block"),
+            "unexpected error: {err}"
+        );
+
+        let with_external = build_sub_index_exec(&dataset, PreFilterSource::None)
+            .await
+            .with_quantized_refine_factor(4)
+            .unwrap()
+            .with_external_mask(Some(Arc::new(RowAddrMask::all_rows())));
+        let err = ann_ivf_sub_index_exec_to_proto(&with_external)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("external_mask"),
+            "unexpected error: {err}"
+        );
     }
 }

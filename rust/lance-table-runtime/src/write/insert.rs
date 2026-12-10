@@ -20,18 +20,22 @@ use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
 use object_store::path::Path;
 use tracing::info;
 
-use crate::blob::prepared_to_logical_blob_schema;
+use crate::blob::{BlobPayloadInventory, prepared_to_logical_blob_schema};
 use crate::commit::{
-    CommitDestination, CommitIndexHook, CommitLifecycleHook, validate_commit_handler_override,
+    CommitDestination, CommitIndexHook, CommitLifecycleHook, ManifestPublication,
+    validate_commit_handler_override,
 };
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
 use super::representation::TableRepresentation;
 use super::schema::{blob_write_comparison_schemas, schema_compare_options};
 use super::{
-    FragmentWriteOptions, WriteMode, WriteParams, WriteProgressFn, WriteSeedHook, WriteStats,
+    FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, WriteProgressFn, WriteSeedHook,
+    WriteStats,
 };
-use super::{validate_and_resolve_target_bases_with_primary, write_fragments};
+use super::{
+    cleanup_data_fragments, validate_and_resolve_target_bases_with_primary, write_fragments,
+};
 
 /// Insert or create a new dataset.
 ///
@@ -241,9 +245,20 @@ impl<'a> InsertBuilder<'a> {
             .enable_v2_manifest_paths(context.params.enable_v2_manifest_paths)
             .with_commit_handler(context.commit_handler.clone())
             .with_object_store(context.object_store.clone())
+            .with_base_store_params(context.params.base_store_params.clone())
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
+
+        if context.dest.table().is_none()
+            && context
+                .object_store
+                .native_initial_manifest_fsync()
+                .is_some()
+        {
+            let original_mode = self.params.map_or(WriteMode::Create, |params| params.mode);
+            commit_builder = commit_builder.with_initial_insert_mode(original_mode);
+        }
 
         if let Some(params) = context.params.store_params.as_ref() {
             commit_builder = commit_builder.with_store_params(params.clone());
@@ -264,13 +279,38 @@ impl<'a> InsertBuilder<'a> {
             commit_builder = commit_builder.with_index_hook(hook.clone());
         }
 
+        // A MemWAL retry may promote or reuse the same fixed name. Either
+        // attempt's manifest can reference that file and its blob payloads.
+        let cleanup = self
+            .preassigned_data_file_name
+            .is_none()
+            .then(|| CommitCleanup::new(&transaction, context));
+
         let stage = stages.start("commit");
-        let table = Box::pin(
-            commit_builder.execute_with_lifecycle(transaction, self.lifecycle_hook.as_deref()),
-        )
-        .await?;
-        stage.complete();
-        Ok(table)
+        let mut publication = ManifestPublication::NotPublished;
+        let result = Box::pin(commit_builder.execute_with_publication(
+            transaction,
+            self.lifecycle_hook.as_deref(),
+            Some(&mut publication),
+        ))
+        .await;
+        match result {
+            Ok(table) => {
+                stage.complete();
+                Ok(table)
+            }
+            Err(err) => {
+                // Only a conclusive verdict may reclaim: an unknown outcome may
+                // have landed, and so may a commit that landed and still
+                // reported an error.
+                if publication == ManifestPublication::NotPublished
+                    && let Some(cleanup) = cleanup
+                {
+                    cleanup.reclaim(context).await;
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn write_uncommitted_impl(
@@ -352,6 +392,14 @@ impl<'a> InsertBuilder<'a> {
                 "a fixed data file name cannot be combined with target bases",
             ));
         }
+        // Reclaimed if the commit in this call fails conclusively. A staged
+        // write hands its transaction, and the files it references, to a
+        // caller that commits them itself.
+        let created_blob_payloads = if staged || self.preassigned_data_file_name.is_some() {
+            None
+        } else {
+            Some(BlobPayloadInventory::default())
+        };
         let (written_fragments, written_schema) = Box::pin(write_fragments(
             context.storage_version,
             context.dest.table(),
@@ -361,10 +409,11 @@ impl<'a> InsertBuilder<'a> {
             stream,
             context.params.clone(),
             FragmentWriteOptions {
-                target_bases_info: target_base_info,
+                target_bases_info: target_base_info.clone(),
                 preassigned_data_file_name: self.preassigned_data_file_name.clone(),
                 inherited_field_ids: self.inherited_field_ids,
                 disable_dictionary_split: self.disable_dictionary_split,
+                created_blob_payloads: created_blob_payloads.clone(),
                 seed_hook: self.seed_hook.as_deref(),
                 ..Default::default()
             },
@@ -372,6 +421,9 @@ impl<'a> InsertBuilder<'a> {
         .await?;
 
         let transaction = Self::build_transaction(written_schema, written_fragments, &context)?;
+
+        context.target_bases = target_base_info;
+        context.created_blob_payloads = created_blob_payloads;
 
         Ok((transaction, context))
     }
@@ -472,6 +524,12 @@ impl<'a> InsertBuilder<'a> {
             _ => {}
         }
 
+        if let Some(dataset) = context.dest.table() {
+            // Commits require the registered branch generation. Do this before
+            // producing fragments for a handle opened at a physical branch URI.
+            dataset.refs.root()?;
+        }
+
         // Validate schema
         if matches!(context.params.mode, WriteMode::Append)
             && let CommitDestination::Table(dataset) = &context.dest
@@ -562,7 +620,7 @@ impl<'a> InsertBuilder<'a> {
                     .as_ref()
                     .map(|s| s.store_registry())
                     .unwrap_or_else(|| Arc::new(Default::default()));
-                let (object_store, base_path) = ObjectStore::from_uri_and_params(
+                let (object_store, base_path) = ObjectStore::from_uri_and_params_for_table(
                     registry,
                     uri,
                     &params.store_params.clone().unwrap_or_default(),
@@ -596,6 +654,9 @@ impl<'a> InsertBuilder<'a> {
                 if let Some(session) = &params.session {
                     builder = builder.with_session(session.clone());
                 }
+                for (prefix, store_params) in params.base_store_params.iter().flatten() {
+                    builder = builder.with_base_store_params(prefix, store_params.clone());
+                }
                 let table_session = params
                     .session
                     .clone()
@@ -627,6 +688,8 @@ impl<'a> InsertBuilder<'a> {
             base_path,
             commit_handler,
             storage_version,
+            target_bases: None,
+            created_blob_payloads: None,
         })
     }
 }
@@ -638,6 +701,53 @@ struct WriteContext<'a> {
     base_path: Path,
     commit_handler: Arc<dyn CommitHandler>,
     storage_version: ConcreteFileVersion,
+    /// The bases the fragments were written into, resolved before writing so a
+    /// failed commit can delete external-base files through their own stores.
+    target_bases: Option<Vec<TargetBaseInfo>>,
+    /// The `_blobs/` payloads this write created; no fragment lists them.
+    created_blob_payloads: Option<BlobPayloadInventory>,
+}
+
+/// The files one insert wrote, held so a commit that did not land can delete
+/// them. Nothing else names them once the write returns an error: the
+/// fragments are only in the transaction, and the `_blobs/` payloads are not
+/// part of any fragment's file list.
+struct CommitCleanup {
+    fragments: Vec<Fragment>,
+    target_bases: Option<Vec<TargetBaseInfo>>,
+    created_blob_payloads: Option<BlobPayloadInventory>,
+}
+
+impl CommitCleanup {
+    fn new(transaction: &Transaction, context: &WriteContext<'_>) -> Self {
+        let fragments = match &transaction.operation {
+            Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => {
+                fragments.clone()
+            }
+            _ => Vec::new(),
+        };
+        Self {
+            fragments,
+            target_bases: context.target_bases.clone(),
+            created_blob_payloads: context.created_blob_payloads.clone(),
+        }
+    }
+
+    /// Best effort: both helpers log their own failures and return nothing, so
+    /// the commit error stays the one the caller sees. A file left behind is
+    /// still unreferenced, and ordinary garbage collection reclaims it.
+    async fn reclaim(self, context: &WriteContext<'_>) {
+        cleanup_data_fragments(
+            &context.object_store,
+            &context.base_path,
+            self.target_bases.as_deref(),
+            &self.fragments,
+        )
+        .await;
+        if let Some(payloads) = self.created_blob_payloads {
+            payloads.delete_all().await;
+        }
+    }
 }
 
 /// A staged create returns a transaction, which cannot carry the

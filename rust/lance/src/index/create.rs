@@ -17,7 +17,7 @@ use crate::{
         lifecycle::build_index_metadata_from_segments,
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
         memory_progress::{ObservedBuild, index_type_label},
-        scalar::{build_bitmap_index_segment, build_scalar_index},
+        scalar::build_scalar_index,
         vector::details::{vector_index_details, vector_index_details_default},
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
@@ -29,17 +29,17 @@ use futures::{FutureExt, future::BoxFuture};
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
-use lance_index::{
-    IndexParams, IndexType, registry::plugin_name_from_details_url, scalar::CreatedIndex,
-};
+use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url};
 use lance_index::{
     metrics::NoOpMetricsCollector,
     scalar::{
-        LANCE_SCALAR_INDEX, ScalarIndexParams, index_files_to_table,
-        inverted::tokenizer::InvertedIndexParams, table_files_to_index,
+        BuiltinIndexType, LANCE_SCALAR_INDEX, ScalarIndexParams, index_files_to_table,
+        inverted::tokenizer::InvertedIndexParams,
     },
 };
+use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
+use object_store::path::Path;
 use std::{collections::HashMap, future::IntoFuture, sync::Arc};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
@@ -75,6 +75,36 @@ fn resolved_inverted_params(params: &ScalarIndexParams) -> Result<InvertedIndexP
 
 fn scalar_params_from_inverted(params: &InvertedIndexParams) -> Result<ScalarIndexParams> {
     Ok(ScalarIndexParams::new("inverted".to_string()).with_params(&params.to_training_json()?))
+}
+
+/// Owns fresh output directories until the build returns them or attempts publication.
+/// Caller-supplied UUIDs can be shared with another build and must never enter this list.
+/// Cleanup is awaited on returned errors, not on drop: cancelling a build can
+/// leave background writers running, so its files remain for dataset cleanup.
+struct IndexBuildCleanup {
+    store: Arc<ObjectStore>,
+    directories: Vec<Path>,
+}
+
+impl IndexBuildCleanup {
+    fn new(dataset: &Dataset) -> Self {
+        Self {
+            store: dataset.table_state.object_store.clone(),
+            directories: Vec::new(),
+        }
+    }
+
+    async fn cleanup(self) {
+        for directory in self.directories {
+            if let Err(error) = self.store.remove_dir_all(directory.clone()).await
+                && !error.is_not_found()
+            {
+                warn!(
+                    "Failed to remove index directory '{directory}' after a failed build: {error}"
+                );
+            }
+        }
+    }
 }
 
 pub struct CreateIndexBuilder<'a> {
@@ -211,9 +241,26 @@ impl<'a> CreateIndexBuilder<'a> {
         self
     }
 
+    /// Build an index without committing it. A successful result transfers its
+    /// files to the caller. On a returned build error, Lance makes a best-effort
+    /// attempt to remove directories whose UUIDs it generated for this call.
+    /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
-        let (index_metadata, observed) = self.execute_uncommitted_impl().await?;
+        let mut cleanup = IndexBuildCleanup::new(self.dataset);
+        let can_record_build = self.index_uuid.is_none() && self.preprocessed_data.is_none();
+        let result = async {
+            let (index, observed) = self.execute_uncommitted_impl(&mut cleanup).await?;
+            if can_record_build {
+                super::provenance::record_built_coverage(self.dataset, &index).await?;
+            }
+            Ok::<_, Error>((index, observed))
+        }
+        .await;
+        if result.is_err() {
+            cleanup.cleanup().await;
+        }
+        let (index_metadata, observed) = result?;
         observed.finish();
         Ok(index_metadata)
     }
@@ -221,9 +268,10 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Builds the index and returns it with the memory observation of the
     /// build still open, so that a caller that commits the index can finish
     /// the observation once the commit has succeeded.
-    fn execute_uncommitted_impl(
-        &mut self,
-    ) -> BoxFuture<'_, Result<(IndexMetadata, ObservedBuild)>> {
+    fn execute_uncommitted_impl<'b>(
+        &'b mut self,
+        cleanup: &'b mut IndexBuildCleanup,
+    ) -> BoxFuture<'b, Result<(IndexMetadata, ObservedBuild)>> {
         async move {
         if self.columns.len() != 1 {
             return Err(Error::index(
@@ -343,10 +391,10 @@ impl<'a> CreateIndexBuilder<'a> {
             is_builtin_vector_index(self.index_type, self.params)
                 .then(|| effective_vector_fragments(self.dataset, self.fragments.as_deref()))
                 .flatten();
-        let quantizer_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>() {
+        let vector_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>() {
             Some(params) => {
                 params.validate_quantizer_params()?;
-                super::vector::vector_quantizer_minimum_rows(&params.stages)
+                Some(super::vector::vector_training_minimum_rows(&params.stages))
             }
             None => None,
         };
@@ -354,10 +402,26 @@ impl<'a> CreateIndexBuilder<'a> {
             self.dataset,
             self.train,
             vector_fragments_for_validation.as_deref(),
-            quantizer_minimum_rows,
+            vector_minimum_rows,
             column,
         )
         .await?;
+
+        // A definition does not record supplied centroids, so deferring would
+        // silently train a different model later.
+        if !train
+            && self.train
+            && !self.dataset.table_state.fragment_bitmap.is_empty()
+            && let Some(params) = self.params.as_any().downcast_ref::<VectorIndexParams>()
+            && vector_params_have_precomputed_ivf(params)
+        {
+            return Err(Error::invalid_input(format!(
+                "column '{column}' holds too few vectors to train this index, and an \
+                 untrained index cannot keep the supplied IVF centroids; build it once \
+                 the column holds at least {} vectors",
+                super::vector::vector_training_minimum_rows(&params.stages)
+            )));
+        }
 
         if !train {
             // A partition count is not among the settings a definition records,
@@ -447,14 +511,32 @@ impl<'a> CreateIndexBuilder<'a> {
         ensure_index_uuid_allowed(
             self.index_type,
             self.params,
-            self.fragments.as_ref(),
+            self.fragments.as_deref(),
             self.index_uuid.as_ref(),
         )?;
 
         let index_id = self.index_uuid.unwrap_or_else(Uuid::new_v4);
+        let index_dir = self.dataset.indices_dir().join(index_id.to_string());
+        if self.index_uuid.is_none() {
+            cleanup.directories.push(index_dir);
+        } else if self
+            .dataset
+            .table_state
+            .object_store
+            .exists(&index_dir.join(super::provenance::STAGED_COVERAGE_FILE))
+            .await?
+        {
+            return Err(Error::invalid_input(format!(
+                "Index UUID {index_id} already belongs to a staged build"
+            )));
+        }
         let mut output_index_uuid = index_id;
         let observed = self.observe_build(train)?;
         let progress = observed.progress();
+        let covering_fields = match &inverted_params {
+            Some(params) => crate::index::fts_covering::resolve(self.dataset, &params.covering_columns)?,
+            None => vec![],
+        };
         let created_index = match (self.index_type, self.params.index_name()) {
             (
                 IndexType::Bitmap
@@ -494,44 +576,24 @@ impl<'a> CreateIndexBuilder<'a> {
                 }
 
                 let preprocessed_data = self.preprocessed_data.take();
-                if self.index_type == IndexType::Bitmap && self.fragments.is_some() {
-                    if !train {
-                        return Err(Error::invalid_input(
-                            "canonical bitmap segment build requires train=true".to_string(),
-                        ));
-                    }
-                    if preprocessed_data.is_some() {
-                        return Err(Error::invalid_input(
-                            "canonical bitmap segment build does not accept preprocessed data"
-                                .to_string(),
-                        ));
-                    }
-                    let fragments = self.fragments.clone().ok_or_else(|| {
-                        Error::invalid_input(
-                            "canonical bitmap segment build requires fragment ids".to_string(),
-                        )
-                    })?;
-                    build_bitmap_index_segment(
-                        self.dataset,
-                        column,
-                        index_id,
-                        fragments,
-                        progress.clone(),
+                build_scalar_index(
+                    self.dataset,
+                    column,
+                    index_id,
+                    &params,
+                    train,
+                    self.fragments.clone(),
+                    preprocessed_data,
+                    progress.clone(),
+                )
+                .await
+                .map(|created| {
+                    (
+                        created.index_details,
+                        created.index_version,
+                        index_files_to_table(created.files),
                     )
-                    .await?
-                } else {
-                    build_scalar_index(
-                        self.dataset,
-                        column,
-                        index_id,
-                        &params,
-                        train,
-                        self.fragments.clone(),
-                        preprocessed_data,
-                        progress.clone(),
-                    )
-                    .await?
-                }
+                })?
             }
             (IndexType::Scalar, LANCE_SCALAR_INDEX) => {
                 // Guess the index type
@@ -558,7 +620,14 @@ impl<'a> CreateIndexBuilder<'a> {
                     None,
                     progress.clone(),
                 )
-                .await?
+                .await
+                .map(|created| {
+                    (
+                        created.index_details,
+                        created.index_version,
+                        index_files_to_table(created.files),
+                    )
+                })?
             }
             (IndexType::Inverted, _) => {
                 // Inverted index params.
@@ -577,7 +646,14 @@ impl<'a> CreateIndexBuilder<'a> {
                     None,
                     progress.clone(),
                 )
-                .await?
+                .await
+                .map(|created| {
+                    (
+                        created.index_details,
+                        created.index_version,
+                        index_files_to_table(created.files),
+                    )
+                })?
             }
             (
                 IndexType::Vector
@@ -662,11 +738,11 @@ impl<'a> CreateIndexBuilder<'a> {
                     .await?;
                     (files, None, None)
                 };
-                CreatedIndex {
-                    index_details: vector_index_details(vec_params, built_target, coarse_quantizer_fingerprint),
+                (
+                    vector_index_details(vec_params, built_target, coarse_quantizer_fingerprint),
                     index_version,
-                    files: table_files_to_index(files),
-                }
+                    files,
+                )
             }
             // Can't use if let Some(...) here because it's not stable yet.
             // TODO: fix after https://github.com/rust-lang/rust/issues/51114
@@ -701,11 +777,11 @@ impl<'a> CreateIndexBuilder<'a> {
                 let index_dir = self.dataset.indices_dir().join(index_id.to_string());
                 let files =
                     list_index_files_with_sizes(&self.dataset.table_state.object_store, &index_dir).await?;
-                CreatedIndex {
-                    index_details: vector_index_details_default(),
-                    index_version: self.index_type.version() as u32,
-                    files: table_files_to_index(files),
-                }
+                (
+                    vector_index_details_default(),
+                    self.index_type.version() as u32,
+                    files,
+                )
             }
             (IndexType::FragmentReuse, _) => {
                 return Err(Error::index(
@@ -719,15 +795,16 @@ impl<'a> CreateIndexBuilder<'a> {
             }
         };
 
-        let index_metadata = IndexMetadata {
+        let (created_index_details, created_index_version, created_index_files) = created_index;
+        let mut index_metadata = IndexMetadata {
             uuid: output_index_uuid,
             name: index_name,
             fields: fields_with_dependencies(
                 self.dataset.schema(),
                 &[field.id],
-                &created_index.index_details,
+                &created_index_details,
             )?,
-            covering_fields: vec![],
+            covering_fields,
             dataset_version: self.dataset.manifest.version,
             fragment_bitmap: if train {
                 match &self.fragments {
@@ -738,14 +815,15 @@ impl<'a> CreateIndexBuilder<'a> {
                 // Empty bitmap for untrained indices
                 Some(roaring::RoaringBitmap::new())
             },
-            index_details: Some(Arc::new(created_index.index_details)),
-            index_version: created_index.index_version as i32,
+            index_details: Some(Arc::new(created_index_details)),
+            index_version: created_index_version as i32,
             created_at: Some(chrono::Utc::now()),
             base_id: None,
-            files: Some(index_files_to_table(created_index.files)),
+            files: Some(created_index_files),
             clustering_id: None,
             metadata: Default::default(),
         };
+        crate::index::fts_covering::record_build(&mut index_metadata, self.dataset).await?;
         // A generic scalar request only resolves to an implementation here.
         ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &index_metadata)?;
         Ok((index_metadata, observed))
@@ -755,18 +833,30 @@ impl<'a> CreateIndexBuilder<'a> {
 
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
+        let mut cleanup = IndexBuildCleanup::new(self.dataset);
+        let result = self.execute_impl(&mut cleanup).await;
+        if result.is_err() {
+            cleanup.cleanup().await;
+        }
+        result
+    }
+
+    async fn execute_impl(&mut self, cleanup: &mut IndexBuildCleanup) -> Result<IndexMetadata> {
         // Multi-segment FM-Index path: split whole-table builds into fragment groups.
         // Explicit fragment selections stay on the single-segment path.
         if self.fragments.is_none()
             && let Some(num_segments) = self.fmindex_num_segments()
             && num_segments > 1
         {
-            return self.execute_multi_segment_fmindex(num_segments).await;
+            return self
+                .execute_multi_segment_fmindex(num_segments, cleanup)
+                .await;
         }
 
         let caller_named_index_dir = self.index_uuid.is_some();
+        let can_record_build = !caller_named_index_dir && self.preprocessed_data.is_none();
         let (new_idx, observed) = self
-            .execute_uncommitted_impl()
+            .execute_uncommitted_impl(cleanup)
             .instrument(tracing::info_span!("execute_uncommitted"))
             .await?;
         let index_uuid = new_idx.uuid;
@@ -780,6 +870,7 @@ impl<'a> CreateIndexBuilder<'a> {
         } else {
             vec![]
         };
+        let built_index = can_record_build.then(|| new_idx.clone());
         let transaction = TransactionBuilder::new(
             new_idx.dataset_version,
             Operation::CreateIndex {
@@ -791,19 +882,28 @@ impl<'a> CreateIndexBuilder<'a> {
         .build();
 
         // A caller-named directory may hold files written outside this call.
-        if caller_named_index_dir {
-            self.dataset
-                .apply_commit(transaction, &Default::default(), &Default::default())
-                .await?;
-        } else {
-            self.dataset
-                .apply_commit_reclaiming_minted_index_dirs(
-                    transaction,
-                    &Default::default(),
-                    &Default::default(),
-                )
-                .await?;
-        }
+        // Publication can succeed despite an error. The commit layer now owns cleanup.
+        cleanup.directories.clear();
+        super::provenance::with_local_built_indices(
+            self.dataset.uri().to_owned(),
+            built_index.into_iter().collect(),
+            async {
+                if caller_named_index_dir {
+                    self.dataset
+                        .apply_commit(transaction, &Default::default(), &Default::default())
+                        .await
+                } else {
+                    self.dataset
+                        .apply_commit_reclaiming_minted_index_dirs(
+                            transaction,
+                            &Default::default(),
+                            &Default::default(),
+                        )
+                        .await
+                }
+            },
+        )
+        .await?;
 
         // Rebasing may withdraw all query coverage while keeping the committed
         // segment's definition for rebuilding. Include that stored metadata.
@@ -837,7 +937,11 @@ impl<'a> CreateIndexBuilder<'a> {
     }
 
     /// Build FM-Index with multiple segments, each covering a subset of fragments.
-    async fn execute_multi_segment_fmindex(&mut self, num_segments: u32) -> Result<IndexMetadata> {
+    async fn execute_multi_segment_fmindex(
+        &mut self,
+        num_segments: u32,
+        cleanup: &mut IndexBuildCleanup,
+    ) -> Result<IndexMetadata> {
         // Validate column count: same check as execute_uncommitted
         if self.columns.len() != 1 {
             return Err(Error::index(
@@ -913,6 +1017,9 @@ impl<'a> CreateIndexBuilder<'a> {
             .collect();
         if !train || all_fragment_ids.is_empty() {
             let segment_uuid = Uuid::new_v4();
+            cleanup
+                .directories
+                .push(self.dataset.indices_dir().join(segment_uuid.to_string()));
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -965,6 +1072,7 @@ impl<'a> CreateIndexBuilder<'a> {
             .transaction_properties(self.transaction_properties.clone())
             .build();
 
+            cleanup.directories.clear();
             self.dataset
                 .apply_commit_reclaiming_minted_index_dirs(
                     transaction,
@@ -997,6 +1105,9 @@ impl<'a> CreateIndexBuilder<'a> {
         for chunk in all_fragment_ids.chunks(chunk_size) {
             let fragment_ids = chunk.to_vec();
             let segment_uuid = Uuid::new_v4();
+            cleanup
+                .directories
+                .push(self.dataset.indices_dir().join(segment_uuid.to_string()));
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -1036,6 +1147,7 @@ impl<'a> CreateIndexBuilder<'a> {
         let new_indices =
             build_index_metadata_from_segments(self.dataset, &index_name, field.id, segments)
                 .await?;
+        let built_indices = new_indices.clone();
 
         let removed_indices = if self.replace {
             existing_named_indices
@@ -1056,13 +1168,17 @@ impl<'a> CreateIndexBuilder<'a> {
         .transaction_properties(self.transaction_properties.clone())
         .build();
 
-        self.dataset
-            .apply_commit_reclaiming_minted_index_dirs(
+        cleanup.directories.clear();
+        super::provenance::with_local_built_indices(
+            self.dataset.uri().to_owned(),
+            built_indices,
+            self.dataset.apply_commit_reclaiming_minted_index_dirs(
                 transaction,
                 &Default::default(),
                 &Default::default(),
-            )
-            .await?;
+            ),
+        )
+        .await?;
 
         let indices = self.dataset.load_indices_by_name(&index_name).await?;
         let committed = if let Some(index) = indices.into_iter().next() {
@@ -1142,12 +1258,13 @@ fn is_builtin_vector_index(index_type: IndexType, params: &dyn IndexParams) -> b
 /// Whether there is enough data to train, as opposed to recording the
 /// definition and training later.
 ///
-/// A quantizer needs one row per code to train at all. Below that the answer is
-/// the same as `train=false`: keep the definition, cover no rows, and leave
-/// `optimize_indices` to train it once the column fills.
+/// A quantizer needs one row per code to train at all, and IVF centroids not
+/// supplied need one vector. Below that the answer is the same as `train=false`: keep the
+/// definition, cover no rows, and leave `optimize_indices` to train it once
+/// the column fills.
 ///
-/// An index type with a quantizer is measured in non-null vectors, since a
-/// column of nulls trains nothing; every other type is satisfied by any row.
+/// A vector index is measured in non-null vectors, since a column of nulls
+/// trains nothing; every other type is satisfied by any row.
 async fn should_train_index(
     dataset: &Dataset,
     train: bool,
@@ -1171,9 +1288,9 @@ async fn should_train_index(
         return Ok(true);
     }
 
-    // Only a quantizer counts vectors; every other index type is satisfied by
-    // any row at all.
-    let Some(minimum) = minimum_rows.map(|minimum| minimum.max(1)) else {
+    // A vector index counts vectors, since rows can hold none; every other
+    // index type is satisfied by any row at all.
+    let Some(minimum) = minimum_rows else {
         return Ok(dataset.count_rows(None).await? > 0);
     };
     super::vector::has_vectors_to_train(dataset, column, minimum).await
@@ -1196,37 +1313,42 @@ fn effective_vector_fragments(dataset: &Dataset, fragments: Option<&[u32]>) -> O
 fn ensure_index_uuid_allowed(
     index_type: IndexType,
     params: &dyn IndexParams,
-    fragments: Option<&Vec<u32>>,
+    fragments: Option<&[u32]>,
     index_uuid: Option<&Uuid>,
 ) -> Result<()> {
-    let scalar_index_type = params
-        .as_any()
-        .downcast_ref::<ScalarIndexParams>()
-        .map(|params| params.index_type.as_str());
-    let unsafe_distributed_type = if index_type == IndexType::BTree
-        || scalar_index_type.is_some_and(|index_type| index_type.eq_ignore_ascii_case("btree"))
-    {
-        Some("BTree")
-    } else if index_type == IndexType::RTree
-        || scalar_index_type.is_some_and(|index_type| index_type.eq_ignore_ascii_case("rtree"))
-    {
-        Some("RTree")
-    } else if index_type == IndexType::NGram
-        || scalar_index_type.is_some_and(|index_type| index_type.eq_ignore_ascii_case("ngram"))
-    {
-        Some("NGram")
-    } else if index_type == IndexType::LabelList
-        || scalar_index_type.is_some_and(|index_type| index_type.eq_ignore_ascii_case("labellist"))
-    {
-        Some("LabelList")
+    if fragments.is_none() || index_uuid.is_none() {
+        return Ok(());
+    }
+    let scalar_params = if index_type == IndexType::Scalar {
+        params.as_any().downcast_ref::<ScalarIndexParams>()
     } else {
         None
     };
+    let wrapped_target = scalar_params
+        .filter(|params| params.index_type.eq_ignore_ascii_case("json"))
+        .and_then(|params| params.params.as_deref())
+        .and_then(lance_index::scalar::json::json_wrapped_target_type);
+    let scalar_index_type = wrapped_target
+        .as_deref()
+        .or_else(|| scalar_params.map(|params| params.index_type.as_str()));
 
-    if index_uuid.is_some()
-        && fragments.is_some_and(|fragments| !fragments.is_empty())
-        && let Some(index_type) = unsafe_distributed_type
-    {
+    let unsafe_distributed_type = [
+        IndexType::Bitmap,
+        IndexType::BTree,
+        IndexType::RTree,
+        IndexType::NGram,
+        IndexType::LabelList,
+    ]
+    .into_iter()
+    .find(|&candidate| {
+        candidate == index_type
+            || scalar_index_type.is_some_and(|name| {
+                BuiltinIndexType::try_from(candidate)
+                    .is_ok_and(|builtin| name.eq_ignore_ascii_case(builtin.as_str()))
+            })
+    });
+
+    if let Some(index_type) = unsafe_distributed_type {
         return Err(Error::invalid_input(format!(
             "index_uuid is no longer accepted for {index_type} distributed index builds; \
                  segment UUIDs are generated by Lance and returned in the index metadata."
@@ -1247,6 +1369,7 @@ impl<'a> IntoFuture for CreateIndexBuilder<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod staged_publication;
     mod staged_tagged;
 
     use super::*;
@@ -1254,7 +1377,7 @@ mod tests {
     use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::covering;
-    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+    use crate::utils::test::{DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount};
     use arrow::datatypes::{Float32Type, Int32Type, Int64Type};
     use arrow_array::cast::AsArray;
     use arrow_array::{
@@ -1269,22 +1392,26 @@ mod tests {
     use lance_index::optimize::OptimizeOptions;
     use lance_index::pb::VectorIndexDetails;
     use lance_index::progress::IndexBuildProgress;
-    use lance_index::scalar::BuiltinIndexType;
     use lance_index::scalar::{
         AnyQuery, BloomFilterQuery, FullTextSearchQuery, LabelListQuery, SargableQuery,
-        SearchResult, TextQuery, TokenQuery, inverted::tokenizer::InvertedIndexParams,
+        SearchResult, TextQuery, TokenQuery, bitmap::BITMAP_LOOKUP_NAME,
+        inverted::tokenizer::InvertedIndexParams, json::JsonQuery,
     };
     use lance_index::vector::bq::RQBuildParams;
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
+    use lance_io::object_store::WrappingObjectStore;
     use lance_linalg::distance::{DistanceType, MetricType};
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use std::{
         collections::{BTreeSet, HashSet},
         ops::Bound,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
     use tracing_subscriber::{Layer, layer::SubscriberExt};
     use uuid::Uuid;
@@ -1302,6 +1429,364 @@ mod tests {
             .unwrap()
             .into_iter()
             .collect()
+    }
+
+    #[derive(Debug)]
+    struct FailAfterStage {
+        stage: &'static str,
+        skip: usize,
+        completed: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl IndexBuildProgress for FailAfterStage {
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_complete(&self, stage: &str) -> Result<()> {
+            if stage == self.stage && self.completed.fetch_add(1, Ordering::SeqCst) == self.skip {
+                return Err(Error::io("injected failure after index write"));
+            }
+            Ok(())
+        }
+    }
+
+    #[rstest]
+    #[case::btree(IndexType::BTree, "write_btree_index")]
+    #[case::bitmap(IndexType::Bitmap, "write_bitmap_index")]
+    #[case::inverted(IndexType::Inverted, "write_metadata")]
+    #[case::fm(IndexType::Fm, "build_fmindex_partitions")]
+    #[case::minhash(IndexType::MinHashLsh, "compute_signatures")]
+    #[tokio::test]
+    async fn test_failed_index_build_cleanup(
+        #[case] index_type: IndexType,
+        #[case] stage: &'static str,
+        #[values(false, true)] uncommitted: bool,
+        #[values(false, true)] local: bool,
+    ) {
+        let tmp = TempStrDir::default();
+        let uri = if local { tmp.as_str() } else { "memory://" };
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("text", Utf8, [Some("alpha"), None, Some("beta"), Some("")])
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let params = ScalarIndexParams::for_builtin(index_type.try_into().unwrap());
+        let original = dataset
+            .create_index_builder(&["text"], index_type, &params)
+            .name("text_idx".into())
+            .await
+            .unwrap();
+        let directories = index_dir_names(&dataset).await;
+        let version = dataset.version().version;
+        let progress = Arc::new(FailAfterStage {
+            stage,
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let mut builder = dataset
+            .create_index_builder(&["text"], index_type, &params)
+            .name("text_idx".into())
+            .replace(true)
+            .progress(progress.clone());
+        let error = if uncommitted {
+            builder.execute_uncommitted().await.unwrap_err()
+        } else {
+            builder.await.unwrap_err()
+        };
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(progress.completed.load(Ordering::SeqCst), 1);
+        assert_eq!(dataset.version().version, version);
+        assert_eq!(index_dir_names(&dataset).await, directories);
+        assert_eq!(
+            dataset.load_indices_by_name("text_idx").await.unwrap()[0].uuid,
+            original.uuid
+        );
+        let result = dataset
+            .scan()
+            .filter("text = 'alpha'")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0]);
+    }
+
+    #[rstest]
+    #[case::empty(false, 0)]
+    #[case::first_segment(true, 0)]
+    #[case::second_segment(true, 1)]
+    #[tokio::test]
+    async fn test_failed_multi_segment_index_build_cleanup(
+        #[case] train: bool,
+        #[case] skip: usize,
+    ) {
+        let batches = RecordBatchIterator::new(
+            [Ok(create_text_batch(0, 2)), Ok(create_text_batch(2, 4))],
+            create_text_batch(0, 1).schema(),
+        );
+        let mut dataset = Dataset::write(
+            batches,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = ScalarIndexParams::new("fm".into())
+            .with_params(&serde_json::json!({"num_segments": 2}));
+        let progress = Arc::new(FailAfterStage {
+            stage: "build_fmindex_partitions",
+            skip,
+            completed: AtomicUsize::new(0),
+        });
+        let error = dataset
+            .create_index_builder(&["text"], IndexType::Fm, &params)
+            .train(train)
+            .progress(progress.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(progress.completed.load(Ordering::SeqCst), skip + 1);
+        assert!(index_dir_names(&dataset).await.is_empty());
+        assert!(dataset.load_indices().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_failed_index_build_keeps_caller_directory_and_allows_retry() {
+        let mut dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .into_reader_rows(4.into(), 1.into()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let uuid = Uuid::new_v4();
+        let directory = dataset.indices_dir().join(uuid.to_string());
+        let sentinel = directory.clone().join("other-worker");
+        dataset
+            .table_state
+            .object_store
+            .put(&sentinel, b"keep")
+            .await
+            .unwrap();
+        let params = ScalarIndexParams::default();
+        let progress = Arc::new(FailAfterStage {
+            stage: "write_btree_index",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let mut builder = dataset
+            .create_index_builder(&["id"], IndexType::BTree, &params)
+            .index_uuid(uuid)
+            .name("retry_idx".into())
+            .progress(progress);
+        let error = builder.execute_uncommitted().await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        let staged = builder.execute_uncommitted().await.unwrap();
+        assert_eq!(staged.uuid, uuid);
+        assert_eq!(staged.name, "retry_idx");
+        assert!(
+            dataset
+                .table_state
+                .object_store
+                .exists(&sentinel)
+                .await
+                .unwrap()
+        );
+        for file in staged.files.as_ref().unwrap() {
+            assert!(
+                dataset
+                    .table_state
+                    .object_store
+                    .exists(&directory.clone().join(file.path.as_str()))
+                    .await
+                    .unwrap()
+            );
+        }
+        dataset
+            .commit_existing_index_segments("retry_idx", "id", vec![staged])
+            .await
+            .unwrap();
+        let result = dataset
+            .scan()
+            .filter("id = 2")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[2]);
+    }
+
+    #[rstest]
+    #[case::partial_write(false)]
+    #[case::delete_error(true)]
+    #[tokio::test]
+    async fn test_failed_index_build_storage_cleanup(#[case] delete_error: bool) {
+        let dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .into_reader_rows(4.into(), 1.into()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let faults = Arc::new(FailingProxyStore::new());
+        if delete_error {
+            faults.fail_when("delete", "_indices/", "injected delete failure");
+        } else {
+            faults.fail_after_n("put", "_indices/", 1, "injected index write failure");
+        }
+        let mut dataset =
+            dataset.with_object_store_wrappers(vec![faults as Arc<dyn WrappingObjectStore>]);
+        let params = ScalarIndexParams::default();
+        let mut builder = dataset.create_index_builder(&["id"], IndexType::BTree, &params);
+        if delete_error {
+            builder = builder.progress(Arc::new(FailAfterStage {
+                stage: "write_btree_index",
+                skip: 0,
+                completed: AtomicUsize::new(0),
+            }));
+        }
+        let error = builder.await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        let expected = if delete_error {
+            "injected failure after index write"
+        } else {
+            "injected index write failure"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(
+            !error.to_string().contains("injected delete failure"),
+            "{error}"
+        );
+        assert_eq!(index_dir_names(&dataset).await.is_empty(), !delete_error);
+        assert!(dataset.load_indices().await.unwrap().is_empty());
+    }
+
+    #[rstest]
+    #[case::whole_table(false)]
+    #[case::fragment(true)]
+    #[tokio::test]
+    async fn test_failed_vector_index_build_cleanup_and_retry(#[case] fragment: bool) {
+        let mut dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .col(
+                    "vector",
+                    lance_datagen::array::rand_vec::<Float32Type>(4.into()),
+                )
+                .into_reader_rows(8.into(), 1.into()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let centroids = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from(vec![0.0; 4]),
+            4,
+        )
+        .unwrap();
+        let params = VectorIndexParams::with_ivf_flat_params(
+            DistanceType::L2,
+            IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap(),
+        );
+        let progress = Arc::new(FailAfterStage {
+            stage: "merge_partitions",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let mut builder = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("vector_idx".into())
+            .progress(progress.clone());
+        if fragment {
+            builder = builder.fragments(vec![0]);
+        }
+        let error = builder.execute_uncommitted().await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(progress.completed.load(Ordering::SeqCst), 1);
+        drop(builder);
+        assert!(index_dir_names(&dataset).await.is_empty());
+        dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("vector_idx".into())
+            .await
+            .unwrap();
+        let all = dataset.scan().try_into_batch().await.unwrap();
+        let query = all["vector"].as_fixed_size_list().value(0);
+        let query = query.as_primitive::<Float32Type>();
+        let expected = dataset
+            .scan()
+            .nearest("vector", query, 3)
+            .unwrap()
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let actual = dataset
+            .scan()
+            .nearest("vector", query, 3)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_ids = expected["id"].as_primitive::<Int32Type>().values();
+        let actual_ids = actual["id"].as_primitive::<Int32Type>().values();
+        let recall = actual_ids
+            .iter()
+            .filter(|id| expected_ids.contains(id))
+            .count() as f64
+            / expected_ids.len() as f64;
+        assert_eq!(recall, 1.0, "IVF_FLAT with one partition should be exact");
     }
 
     #[test]
@@ -2280,7 +2765,8 @@ mod tests {
         let shared_uuid = Uuid::new_v4();
         let build_progress = Arc::new(RecordingProgress::default());
 
-        for &fragment_id in &fragment_ids {
+        // A caller-chosen distributed UUID also supports retrying a shard.
+        for &fragment_id in fragment_ids.iter().chain(fragment_ids.first()) {
             let mut builder =
                 CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
                     .name("distributed_index".to_string())
@@ -2529,18 +3015,6 @@ mod tests {
             ("write_btree_index", StageIo::Write),
         ]
     )]
-    #[case::bitmap(
-        "id",
-        IndexType::Bitmap,
-        ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
-        None,
-        true,
-        &[
-            ("load_data", StageIo::Any),
-            ("sort_values", StageIo::Read),
-            ("write_bitmap_index", StageIo::Write),
-        ]
-    )]
     #[case::bitmap_segment(
         "id",
         IndexType::Bitmap,
@@ -2551,18 +3025,6 @@ mod tests {
             ("load_data", StageIo::Any),
             ("sort_values", StageIo::Read),
             ("write_bitmap_index", StageIo::Write),
-        ]
-    )]
-    #[case::bitmap_shard(
-        "id",
-        IndexType::Scalar,
-        ScalarIndexParams::new("bitmap".to_string()),
-        Some(vec![0]),
-        true,
-        &[
-            ("load_data", StageIo::Any),
-            ("sort_values", StageIo::Read),
-            ("build_bitmap_shard", StageIo::Write),
         ]
     )]
     #[case::label_list(
@@ -2895,7 +3357,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_label_list_distributed_index_uuid_collision_rejected() {
+    async fn test_label_list_empty_fragment_build_rejects_uuid_collision() {
         use lance_datagen::{Dimension, array};
         use lance_index::scalar::label_list::BITMAP_LOOKUP_NAME;
 
@@ -2940,13 +3402,12 @@ mod tests {
             .await
             .unwrap();
         let version_before = dataset.version().version;
-        let fragment_id = dataset.get_fragments()[0].id() as u32;
 
         for index_type in [IndexType::LabelList, IndexType::Scalar] {
             let err = dataset
                 .create_index_builder(&["labels_b"], index_type, &params)
                 .name("labels_b_idx".to_string())
-                .fragments(vec![fragment_id])
+                .fragments(vec![])
                 .index_uuid(live_index.uuid)
                 .execute_uncommitted()
                 .await
@@ -2997,6 +3458,80 @@ mod tests {
         assert!(
             plan.contains("ScalarIndexQuery") && plan.contains("LabelList"),
             "expected LabelList scalar index query in plan: {plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_label_list_replacement_preserves_index_on_training_error() {
+        let dir = TempStrDir::default();
+        let labels = ListArray::from_iter_primitive::<Int64Type, _, _>([
+            Some(vec![Some(1_i64), Some(2)]),
+            Some(vec![Some(2)]),
+        ]);
+        let batch = RecordBatch::try_from_iter([("labels", Arc::new(labels) as _)]).unwrap();
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(reader, dir.as_str(), None).await.unwrap();
+        let params =
+            ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::LabelList);
+        let name = "labels_idx".to_string();
+        let index = dataset
+            .create_index(
+                &["labels"],
+                IndexType::LabelList,
+                Some(name.clone()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+
+        let training_batch = RecordBatch::try_from_iter([
+            ("value", batch["labels"].clone()),
+            (
+                lance_core::ROW_ADDR,
+                Arc::new(arrow_array::UInt64Array::from(vec![0, 1])),
+            ),
+        ])
+        .unwrap();
+        let schema = training_batch.schema();
+        let failing_reader = RecordBatchIterator::new(
+            [
+                Ok(training_batch),
+                Err(arrow_schema::ArrowError::ComputeError(
+                    "training source failed late".into(),
+                )),
+            ],
+            schema,
+        );
+        let error = dataset
+            .create_index_builder(&["labels"], IndexType::LabelList, &params)
+            .name(name)
+            .replace(true)
+            .preprocessed_data(Box::new(failing_reader))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("training source failed late"),
+            "{error}"
+        );
+
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.version().version, version);
+        let indices = reopened.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].uuid, index.uuid);
+        let predicate = "array_has_any(labels, [1])";
+        let mut scan = reopened.scan();
+        scan.filter(predicate).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery") && plan.contains("LabelList"),
+            "{plan}"
+        );
+        assert_eq!(
+            reopened.count_rows(Some(predicate.into())).await.unwrap(),
+            1
         );
     }
 
@@ -3209,72 +3744,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bitmap_execute_uncommitted_writes_canonical_segment() {
-        use lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME;
-
-        let tmpdir = TempStrDir::default();
-        let dataset_uri = format!("file://{}", tmpdir.as_str());
-
-        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-            "category",
-            DataType::Int32,
-            false,
-        )]));
-        let batches = (0..4)
-            .map(
-                |fragment_id| -> std::result::Result<_, arrow_schema::ArrowError> {
-                    let values = vec![fragment_id, fragment_id, fragment_id + 10, fragment_id + 10];
-                    Ok(RecordBatch::try_new(
-                        schema.clone(),
-                        vec![Arc::new(Int32Array::from(values))],
-                    )
-                    .unwrap())
-                },
+    async fn test_json_bitmap_builds_and_commits_fragment_segments() {
+        let json_metadata = HashMap::from([(
+            lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+            lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+        )]);
+        let mut dataset = gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .col(
+                "doc",
+                lance_datagen::array::cycle_utf8_literals(&[r#"{"x":3}"#, r#"{"x":null}"#])
+                    .with_metadata(json_metadata),
             )
-            .collect::<Vec<_>>();
-        let reader = RecordBatchIterator::new(batches.into_iter(), schema);
+            .into_ram_dataset(FragmentCount::from(3), FragmentRowCount::from(2))
+            .await
+            .unwrap();
+        let params = ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+            "target_index_type": "bitmap",
+            "path": "x"
+        }));
+        let mut segments = Vec::new();
+        for fragments in [vec![0], vec![1, 2]] {
+            let segment =
+                CreateIndexBuilder::new(&mut dataset, &["doc"], IndexType::Scalar, &params)
+                    .name("bitmap_segment".into())
+                    .fragments(fragments.clone())
+                    .execute_uncommitted()
+                    .await
+                    .unwrap();
+            assert_eq!(segment.fragment_bitmap, Some(fragments.iter().collect()));
+            let files = segment.files.as_ref().unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, BITMAP_LOOKUP_NAME);
 
-        let mut dataset = Dataset::write(
-            reader,
-            &dataset_uri,
-            Some(WriteParams {
-                max_rows_per_file: 4,
-                mode: WriteMode::Overwrite,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
+            // The scanner restricts hits to the advertised coverage, so look up the
+            // postings directly to catch rows from fragments we did not select.
+            let index = crate::index::scalar::open_scalar_index(
+                &dataset,
+                "doc",
+                &segment,
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap();
+            for (offset, predicate) in [
+                (0, SargableQuery::Equals(ScalarValue::Int64(Some(3)))),
+                (1, SargableQuery::IsNull()),
+            ] {
+                let query = JsonQuery::new(Arc::new(predicate), "x".into());
+                let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+                let SearchResult::Exact(mask) = result else {
+                    panic!("expected exact result, got {result:?}");
+                };
+                let actual = mask.true_rows().row_addrs().unwrap().collect::<Vec<_>>();
+                let expected = fragments
+                    .iter()
+                    .map(|&fragment| RowAddress::new_from_parts(fragment, offset))
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+            }
+            segments.push(segment);
+        }
 
-        let base_params =
-            ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Bitmap);
-        let fragments = dataset.get_fragments();
-        let fragment_ids: Vec<u32> = fragments.iter().map(|f| f.id() as u32).collect();
-        let selected_fragments = fragment_ids[..2].to_vec();
-        let index =
-            CreateIndexBuilder::new(&mut dataset, &["category"], IndexType::Bitmap, &base_params)
-                .name("bitmap_segment".to_string())
-                .fragments(selected_fragments.clone())
-                .execute_uncommitted()
-                .await
-                .unwrap();
+        dataset
+            .commit_existing_index_segments("bitmap_segment", "doc", segments)
+            .await
+            .unwrap();
+        let mut scan = dataset.scan();
+        scan.project(&["id"])
+            .unwrap()
+            .filter("json_get_int(doc, 'x') = 3")
+            .unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let results = scan.try_into_batch().await.unwrap();
+        let mut ids = results["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2, 4]);
+    }
 
-        assert_eq!(
-            index
-                .fragment_bitmap
-                .as_ref()
-                .unwrap()
-                .iter()
-                .collect::<Vec<_>>(),
-            selected_fragments
-        );
-
-        let files = index.files.as_ref().unwrap();
-        assert!(files.iter().any(|file| file.path == BITMAP_LOOKUP_NAME));
-        assert!(
-            files.iter().all(|file| !file.path.starts_with("part_")),
-            "staged bitmap segment should only reference canonical files"
-        );
+    #[rstest]
+    #[case::bitmap(IndexType::Bitmap)]
+    #[case::btree(IndexType::BTree)]
+    #[case::ngram(IndexType::NGram)]
+    #[case::rtree(IndexType::RTree)]
+    fn test_json_empty_fragment_build_rejects_caller_uuid(#[case] target: IndexType) {
+        let params = ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+            "target_index_type": target.to_string(),
+            "path": "x"
+        }));
+        let uuid = Uuid::new_v4();
+        let err = ensure_index_uuid_allowed(IndexType::Scalar, &params, Some(&[]), Some(&uuid))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        let expected = format!("index_uuid is no longer accepted for {target}");
+        assert!(err.to_string().contains(&expected), "{err}");
     }
 
     /// The bitmap build rejects input that is not ascending by value, and it

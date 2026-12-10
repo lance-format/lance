@@ -30,6 +30,15 @@ impl BranchLocation {
         }
     }
 
+    /// The table root uri of a dataset opened at `uri` on `branch` (`None`
+    /// for main), without needing an object store.
+    pub fn root_uri(uri: &str, branch: Option<&str>) -> Result<String> {
+        match branch {
+            Some(branch) => Self::get_root_path(uri, branch),
+            None => Ok(uri.to_string()),
+        }
+    }
+
     fn get_root_path(path_str: &str, branch_name: &str) -> Result<String> {
         // A uri may carry a query string (e.g. `s3+ddb://...?ddbTableName=t`);
         // the branch suffix sits on the path part, before the query.
@@ -55,20 +64,21 @@ impl BranchLocation {
                     branch_name, path_str,
                 ))
             })?;
-        // A dataset can occupy the object-store root (for example memory://).
-        // Its store path is empty and its URI must retain the scheme delimiter.
-        let root_path_str = if root_path_str.is_empty() || root_path_str.ends_with("://") {
-            root_path_str.to_string()
-        } else if root_path_str.ends_with('/') {
-            root_path_str.trim_end_matches('/').to_string()
-        } else if cfg!(windows) {
-            root_path_str.trim_end_matches('\\').to_string()
-        } else {
-            return Err(Error::invalid_input(format!(
-                "Invalid dataset root uri {} for branch {}",
-                root_path_str, path_str,
-            )));
-        };
+        // Preserve scheme delimiters, the filesystem root, and explicit
+        // repeated separators so joining the branch preserves its physical URI.
+        let root_path_str =
+            if root_path_str.is_empty() || root_path_str == "/" || root_path_str.ends_with("//") {
+                root_path_str.to_string()
+            } else if root_path_str.ends_with('/') {
+                root_path_str.trim_end_matches('/').to_string()
+            } else if cfg!(windows) {
+                root_path_str.trim_end_matches('\\').to_string()
+            } else {
+                return Err(Error::invalid_input(format!(
+                    "Invalid dataset root uri {} for branch {}",
+                    root_path_str, path_str,
+                )));
+            };
         Ok(match query {
             Some(query) => format!("{}?{}", root_path_str, query),
             None => root_path_str,
@@ -124,14 +134,9 @@ impl BranchLocation {
                 if target_branch.is_empty() {
                     (self.path.clone(), self.uri.clone())
                 } else {
-                    let segments = target_branch.split('/');
-                    let mut new_path_str = Self::join_str(root_location.path.as_ref(), "tree")?;
-                    let mut new_uri = Self::join_str(root_location.uri.as_str(), "tree")?;
-                    for segment in segments {
-                        new_path_str = Self::join_str(new_path_str.as_str(), segment)?;
-                        new_uri = Self::join_str(new_uri.as_str(), segment)?;
-                    }
-                    (Path::parse(new_path_str)?, new_uri)
+                    let path = Self::branch_uri(root_location.path.as_ref(), target_branch);
+                    let uri = Self::branch_uri(&root_location.uri, target_branch);
+                    (Path::parse(path)?, uri)
                 }
             };
             Ok(Self {
@@ -144,7 +149,17 @@ impl BranchLocation {
         }
     }
 
-    fn join_str(base: &str, segment: &str) -> Result<String> {
+    /// Build the location of a validated named branch under a table root.
+    #[doc(hidden)]
+    pub fn branch_uri(root: &str, branch: &str) -> String {
+        let mut uri = Self::join_str(root, BRANCH_DIR);
+        for segment in branch.split('/') {
+            uri = Self::join_str(&uri, segment);
+        }
+        uri
+    }
+
+    fn join_str(base: &str, segment: &str) -> String {
         // A uri may carry a query string (e.g. `s3+ddb://...?ddbTableName=t`);
         // path segments must be appended before it.
         let (path_part, query) = match base.split_once('?') {
@@ -158,10 +173,10 @@ impl BranchLocation {
         } else {
             format!("{}/{}", path_part, normalized_segment)
         };
-        Ok(match query {
+        match query {
             Some(query) => format!("{}?{}", joined, query),
             None => joined,
-        })
+        }
     }
 }
 
@@ -321,6 +336,24 @@ mod tests {
         assert_eq!(main.uri, "s3+ddb://bucket/table.lance?ddbTableName=t");
         assert_eq!(main.path.as_ref(), "bucket/table.lance");
         assert_eq!(main.branch, None);
+    }
+
+    #[test]
+    fn test_root_uri() {
+        assert_eq!(
+            BranchLocation::root_uri("s3://bucket/table.lance/tree/bugfix/a", Some("bugfix/a"))
+                .unwrap(),
+            "s3://bucket/table.lance"
+        );
+        assert_eq!(
+            BranchLocation::root_uri("s3://bucket/table.lance", None).unwrap(),
+            "s3://bucket/table.lance"
+        );
+        assert!(BranchLocation::root_uri("s3://bucket/table.lance", Some("dev")).is_err());
+        for root in ["file:///", "/", "/dataset//", "memory://"] {
+            let uri = BranchLocation::branch_uri(root, "dev");
+            assert_eq!(BranchLocation::root_uri(&uri, Some("dev")).unwrap(), root);
+        }
     }
 
     #[test]

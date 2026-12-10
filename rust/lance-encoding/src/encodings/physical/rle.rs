@@ -71,6 +71,8 @@ use crate::encodings::logical::primitive::miniblock::{
 use crate::encodings::physical::block::{CompressionConfig, GeneralBufferCompressor};
 use crate::format::EncodingUtils;
 use crate::format::metadata::CompressiveEncoding;
+#[cfg(feature = "bitpacking")]
+use crate::statistics::GetStat;
 use crate::statistics::Stat;
 
 use lance_core::{Error, Result};
@@ -1360,6 +1362,28 @@ impl RleEncoder {
         (values[value_idx].clone(), run_lengths[length_idx].clone())
     }
 
+    /// Minimum payload size with flat or bitpacked children and no general compression.
+    #[cfg(feature = "bitpacking")]
+    pub(crate) fn bitpacked_payload_lower_bound(data: &FixedWidthDataBlock) -> u128 {
+        let run_count = data.expect_single_stat::<UInt64Type>(Stat::RunCount);
+        let value_widths = data.expect_stat(Stat::BitWidth);
+        // Every value appears in some run, so the maximum width of the raw bit
+        // patterns also applies to the values child, including for floats.
+        let packed_value_bits = value_widths
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        // Only one child can be bitpacked because the other must supply the run
+        // count. Each run needs at least one entry, and bitpacking uses at least
+        // one bit per entry, even before padding.
+        let bits_per_run = (packed_value_bits + u64::from(u8::BITS)).min(data.bits_per_value + 1);
+        (u128::from(run_count) * u128::from(bits_per_run)).div_ceil(8)
+    }
+
     /// Estimate child compression from bounded, distributed mini-block samples.
     /// Codec selection must not encode an entire page just to reject it.
     pub(crate) fn estimated_payload_size(&self, data: &FixedWidthDataBlock) -> Result<u128> {
@@ -1605,6 +1629,31 @@ impl RleChildDecompressor {
         matches!(self.inner, RleChildDecompressorInner::Flat)
     }
 
+    /// Decode a single run value at `run_idx` directly into `out`, supporting both
+    /// flat (uncompressed) and child-compressed (`BlockDecompressor`) value streams.
+    fn decode_single(
+        &self,
+        data: &[u8],
+        num_runs: u64,
+        run_idx: usize,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        match &self.inner {
+            RleChildDecompressorInner::Flat => {
+                let width = (self.bits_per_value / 8) as usize;
+                if out.len() != width || data.len() != (num_runs as usize).checked_mul(width)? {
+                    return None;
+                }
+                let off = run_idx * width;
+                out.copy_from_slice(&data[off..off + width]);
+                Some(Ok(()))
+            }
+            RleChildDecompressorInner::Block { decompressor, .. } => {
+                decompressor.decompress_single_fixed(data, num_runs, run_idx, out)
+            }
+        }
+    }
+
     fn decode(
         &self,
         data: LanceBuffer,
@@ -1731,6 +1780,7 @@ impl RleDecompressor {
         let mut data_iter = data.into_iter();
         let values_buffer = data_iter.next().unwrap();
         let lengths_buffer = data_iter.next().unwrap();
+
         let (values_buffer, lengths_buffer) =
             self.decode_child_buffers(values_buffer, lengths_buffer)?;
 
@@ -2068,6 +2118,69 @@ impl RleDecompressor {
         let mut data_iter = data.into_iter();
         let values_buffer = data_iter.next().unwrap();
         let lengths_buffer = data_iter.next().unwrap();
+
+        // Fast path for sparse range takes on child-compressed values with flat u8
+        // run lengths (common in v2.3 RLE + bitpacked values): decode only the few
+        // runs that intersect `range` instead of unpacking the entire values block.
+        if let Ok(selected_count) = usize::try_from(range.end - range.start)
+            && selected_count > 0
+            && selected_count <= 64
+            && usize::try_from(num_values).is_ok()
+            && !self.values.is_identity()
+            && self.run_lengths.is_identity()
+            && self.run_length_width == RunLengthWidth::U8
+            && matches!(self.bits_per_value, 8 | 16 | 32 | 64)
+        {
+            let lengths = lengths_buffer.as_ref();
+            let values_raw = values_buffer.as_ref();
+            if !lengths.is_empty() && !has_zero_u8(lengths) {
+                let total_sum: u64 = lengths.iter().map(|&b| u64::from(b)).sum();
+                if total_sum == num_values
+                    && let (Ok(sel_start), Ok(sel_end)) =
+                        (usize::try_from(range.start), usize::try_from(range.end))
+                {
+                    let width = (self.bits_per_value / 8) as usize;
+                    let num_runs = lengths.len() as u64;
+                    let (mut run_idx, mut logical_pos) = find_u8_run(lengths, sel_start);
+                    let mut out_bytes = Vec::with_capacity(selected_count * width);
+                    let mut raw = [0u8; 8];
+                    let mut ok = true;
+                    while run_idx < lengths.len() && logical_pos < sel_end {
+                        let count = lengths[run_idx] as usize;
+                        let run_end = logical_pos + count;
+                        let copy_count = run_end.min(sel_end) - logical_pos.max(sel_start);
+                        match self.values.decode_single(
+                            values_raw,
+                            num_runs,
+                            run_idx,
+                            &mut raw[..width],
+                        ) {
+                            Some(Ok(())) => {
+                                for _ in 0..copy_count {
+                                    out_bytes.extend_from_slice(&raw[..width]);
+                                }
+                            }
+                            Some(Err(err)) => return Err(err),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        logical_pos = run_end;
+                        run_idx += 1;
+                    }
+                    if ok {
+                        return Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+                            bits_per_value: self.bits_per_value,
+                            data: LanceBuffer::from(out_bytes),
+                            num_values: selected_count as u64,
+                            block_info: BlockInfo::new(),
+                        }));
+                    }
+                }
+            }
+        }
+
         let (values_buffer, lengths_buffer) =
             self.decode_child_buffers(values_buffer, lengths_buffer)?;
 
@@ -2163,6 +2276,30 @@ impl RleDecompressor {
             )
         })?;
 
+        // Fast path for u8 run lengths (the standard MiniBlock RLE width):
+        // validate non-zero lengths + exact sum in tight auto-vectorized loops,
+        // then jump directly to `sel_start` via 16-byte block sums.
+        if self.run_length_width == RunLengthWidth::U8 && !has_zero_u8(lengths) {
+            let total_sum: u64 = lengths.iter().map(|&b| b as u64).sum();
+            if total_sum == num_values {
+                let (mut run_idx, mut logical_pos) = find_u8_run(lengths, sel_start);
+                while run_idx < lengths.len() && logical_pos < sel_end {
+                    let count = lengths[run_idx] as usize;
+                    let run_end = logical_pos + count;
+                    let copy_count = run_end.min(sel_end) - logical_pos.max(sel_start);
+                    let initialized = decoded.len() + copy_count;
+                    decoded.spare_capacity_mut()[..copy_count]
+                        .fill(std::mem::MaybeUninit::new(values[run_idx]));
+                    // SAFETY: capacity was reserved for selected_count, copy_count is bounded
+                    // by the intersection with [sel_start, sel_end), and every slot was filled.
+                    unsafe { decoded.set_len(initialized) };
+                    logical_pos = run_end;
+                    run_idx += 1;
+                }
+                return Ok(LanceBuffer::reinterpret_vec(decoded));
+            }
+        }
+
         let mut logical_pos = 0usize;
         for (value, length_bytes) in values.iter().zip(lengths.chunks_exact(length_size)) {
             let length = self.run_length_width.read_length(length_bytes);
@@ -2221,6 +2358,40 @@ impl MiniBlockDecompressor for RleDecompressor {
         self.decode_data(data, num_values, true)
     }
 
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if buffers.len() != 2
+            || self.run_length_width != RunLengthWidth::U8
+            || !self.run_lengths.is_identity()
+            || !self.bits_per_value.is_multiple_of(8)
+            || row_idx >= num_values
+        {
+            return None;
+        }
+        let width = (self.bits_per_value / 8) as usize;
+        if out.len() != width {
+            return None;
+        }
+        let values_bytes = buffers[0];
+        let lengths = buffers[1];
+        if lengths.is_empty() || has_zero_u8(lengths) {
+            return None;
+        }
+        let total_sum: u64 = lengths.iter().map(|&b| u64::from(b)).sum();
+        if total_sum != num_values || usize::try_from(num_values).is_err() {
+            return None;
+        }
+        let target = usize::try_from(row_idx).ok()?;
+        let (run_idx, _) = find_u8_run(lengths, target);
+        self.values
+            .decode_single(values_bytes, lengths.len() as u64, run_idx, out)
+    }
+
     fn decompress_range(
         &self,
         data: Vec<LanceBuffer>,
@@ -2238,6 +2409,68 @@ impl MiniBlockDecompressor for RleDecompressor {
 }
 
 impl BlockDecompressor for RleDecompressor {
+    fn decompress_single_u16(
+        &self,
+        data: &[u8],
+        num_values: u64,
+        index: usize,
+    ) -> Option<Result<u16>> {
+        if self.bits_per_value != 16
+            || self.run_length_width != RunLengthWidth::U8
+            || !self.values.is_identity()
+            || !self.run_lengths.is_identity()
+        {
+            return None;
+        }
+        if (index as u64) >= num_values {
+            return Some(Err(Error::corrupt_file_named(
+                "rle",
+                format!("index {index} out of bounds for {num_values} values"),
+            )));
+        }
+        if data.len() < 8 {
+            return None;
+        }
+        let values_size = usize::try_from(u64::from_le_bytes(data[..8].try_into().ok()?)).ok()?;
+        let lengths_start = 8usize.checked_add(values_size)?;
+        if data.len() < lengths_start {
+            return None;
+        }
+        let values_bytes = &data[8..lengths_start];
+        let lengths = &data[lengths_start..];
+        let num_runs = lengths.len();
+        if values_bytes.len() != num_runs * 2 {
+            return None;
+        }
+        let mut total = 0u64;
+        let mut target_run = None;
+        for (run_idx, &len) in lengths.iter().enumerate() {
+            if len == 0 {
+                return Some(Err(Error::corrupt_file_named(
+                    "rle",
+                    "RLE block contains zero run length",
+                )));
+            }
+            let next = total + len as u64;
+            if target_run.is_none() && (index as u64) < next {
+                target_run = Some(run_idx);
+            }
+            total = next;
+        }
+        if total != num_values {
+            return Some(Err(Error::corrupt_file_named(
+                "rle",
+                format!("RLE block total length {total} does not match expected {num_values}"),
+            )));
+        }
+        let run_idx = target_run?;
+        let off = run_idx * 2;
+        Some(Ok(u16::from_le_bytes([
+            values_bytes[off],
+            values_bytes[off + 1],
+        ])))
+    }
+
     fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let data = require_block_payload(data, "RLE")?;
         let (values_buffer, lengths_buffer) = parse_rle_block_frame(&data)?;
@@ -2263,6 +2496,46 @@ impl BlockDecompressor for RleDecompressor {
 
 /// Split an RLE block-format buffer into its `(values, lengths)` sub-buffers.
 /// Frame: `[values_size: u64-le][values bytes][run-length bytes]`.
+/// SWAR check for whether `bytes` contains any zero byte (8 bytes per iteration).
+#[inline]
+fn has_zero_u8(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        if (w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080) != 0 {
+            return true;
+        }
+    }
+    remainder.contains(&0)
+}
+
+/// Locate the first run index in `lengths` whose cumulative sum exceeds `target`,
+/// returning `(run_idx, run_start_pos)`. Uses 16-byte block sums to skip ahead
+/// quickly without per-element branches.
+#[inline]
+fn find_u8_run(lengths: &[u8], target: usize) -> (usize, usize) {
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    let n = lengths.len();
+    while idx + 16 <= n {
+        let block_sum: usize = lengths[idx..idx + 16].iter().map(|&b| b as usize).sum();
+        if pos + block_sum > target {
+            break;
+        }
+        pos += block_sum;
+        idx += 16;
+    }
+    while idx < n {
+        let len = lengths[idx] as usize;
+        if pos + len > target {
+            return (idx, pos);
+        }
+        pos += len;
+        idx += 1;
+    }
+    (n, pos)
+}
+
 fn parse_rle_block_frame(data: &LanceBuffer) -> Result<(LanceBuffer, LanceBuffer)> {
     // fetch the values_size
     if data.len() < 8 {
@@ -4501,5 +4774,149 @@ mod tests {
             remaining -= chunk_rows;
         }
         assert_eq!(out, data);
+    }
+
+    #[cfg(feature = "bitpacking")]
+    #[test]
+    fn test_rle_child_bitpacked_single_fixed_and_sparse_range() {
+        // Construct an RLE stream whose run values are child-bitpacked (mirroring v2.3).
+        let run_values: Vec<u32> = (0..120).map(|i| (i * 13 + 7) % 500).collect();
+        let run_lengths: Vec<u8> = (0..120).map(|i| ((i % 7) + 1) as u8).collect();
+        let mut expected = Vec::new();
+        for (&v, &len) in run_values.iter().zip(run_lengths.iter()) {
+            for _ in 0..len {
+                expected.push(v);
+            }
+        }
+        let num_values = expected.len() as u64;
+
+        let values_block = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(run_values.clone()),
+            bits_per_value: 32,
+            num_values: run_values.len() as u64,
+            block_info: BlockInfo::new(),
+        });
+        let child_codec = crate::encodings::physical::bitpacking::OutOfLineBitpacking::new(9, 32);
+        let (packed_values, _) = child_codec.compress(values_block).unwrap();
+        let packed_values = packed_values.expect("non-empty packed values");
+        let lengths_buf = LanceBuffer::from(run_lengths.clone());
+
+        let decompressor = RleDecompressor::with_child_decompressors(
+            32,
+            RunLengthWidth::U8,
+            RleChildDecompressor::block(32, Box::new(child_codec), true),
+            RleChildDecompressor::flat(8),
+        );
+
+        // Verify decompress_single_fixed matches every sampled row.
+        for idx in [
+            0usize,
+            1,
+            5,
+            17,
+            100,
+            expected.len() / 2,
+            expected.len() - 1,
+        ] {
+            let mut out = [0u8; 4];
+            MiniBlockDecompressor::decompress_single_fixed(
+                &decompressor,
+                &[packed_values.as_ref(), lengths_buf.as_ref()],
+                num_values,
+                idx as u64,
+                &mut out,
+            )
+            .expect("child-bitpacked RLE supports decompress_single_fixed")
+            .unwrap();
+            assert_eq!(u32::from_le_bytes(out), expected[idx], "at idx={idx}");
+        }
+
+        // Verify sparse decompress_range (<= 64 rows) matches expected slice.
+        for range in [0u64..1, 3..25, 100..164, (num_values - 10)..num_values] {
+            let decoded = decompressor
+                .decompress_range(
+                    vec![packed_values.clone(), lengths_buf.clone()],
+                    num_values,
+                    range.clone(),
+                )
+                .unwrap();
+            let DataBlock::FixedWidth(fw) = decoded else {
+                panic!("expected FixedWidth");
+            };
+            let got: &[u32] = bytemuck::cast_slice(fw.data.as_ref());
+            assert_eq!(got, &expected[range.start as usize..range.end as usize]);
+        }
+
+        // Verify corrupt zero-length run bails out of the single-row fast path
+        // and is rejected cleanly by the full range decoder.
+        let mut bad_lengths = run_lengths;
+        bad_lengths[10] = 0;
+        let mut out = [0u8; 4];
+        assert!(
+            MiniBlockDecompressor::decompress_single_fixed(
+                &decompressor,
+                &[packed_values.as_ref(), &bad_lengths],
+                num_values,
+                50,
+                &mut out,
+            )
+            .is_none()
+        );
+        let err = decompressor
+            .decompress_range(
+                vec![packed_values, LanceBuffer::from(bad_lengths)],
+                num_values,
+                50..51,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. })
+                && err.to_string().contains("zero run length"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_rle_decompress_single_u16_validates_zero_run_and_total_length() {
+        let decompressor = RleDecompressor::new(16);
+        let mut valid_block = Vec::new();
+        // 2 runs of u16 values (4 bytes)
+        valid_block.extend_from_slice(&4u64.to_le_bytes());
+        valid_block.extend_from_slice(&10u16.to_le_bytes());
+        valid_block.extend_from_slice(&20u16.to_le_bytes());
+        valid_block.extend_from_slice(&[3u8, 4u8]);
+        assert_eq!(
+            BlockDecompressor::decompress_single_u16(&decompressor, &valid_block, 7, 0)
+                .unwrap()
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            BlockDecompressor::decompress_single_u16(&decompressor, &valid_block, 7, 5)
+                .unwrap()
+                .unwrap(),
+            20
+        );
+
+        // Zero-length trailing run must be rejected even when target index is in run 0.
+        let mut zero_run = valid_block.clone();
+        *zero_run.last_mut().unwrap() = 0;
+        assert!(
+            BlockDecompressor::decompress_single_u16(&decompressor, &zero_run, 3, 0)
+                .unwrap()
+                .is_err()
+        );
+
+        // Mismatched total run length vs num_values must be rejected even when target index is in run 0.
+        assert!(
+            BlockDecompressor::decompress_single_u16(&decompressor, &valid_block, 8, 0)
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            BlockDecompressor::decompress_single_u16(&decompressor, &valid_block, 6, 0)
+                .unwrap()
+                .is_err()
+        );
     }
 }

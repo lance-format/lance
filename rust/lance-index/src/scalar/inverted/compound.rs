@@ -14,6 +14,7 @@ use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
 use lance_select::RowAddrMask;
 use lance_tokenizer::{SimpleTokenizer, TextAnalyzer};
+use rayon::prelude::*;
 
 use super::{
     InvertedIndex, PreparedBm25Query,
@@ -32,7 +33,7 @@ use super::{
     tokenizer::document_tokenizer::TextTokenizer,
     wand::{
         FLAT_SEARCH_PERCENT_THRESHOLD, LegacyWandDocuments, ModernWandDocuments, PostingIterator,
-        WandCursor, WandDocuments, score_sum_upper_bound_factor,
+        SingleTermCursor, WandCursor, WandDocuments, score_sum_upper_bound_factor,
     },
 };
 use crate::{metrics::MetricsCollector, prefilter::PreFilter};
@@ -738,6 +739,79 @@ impl CompoundScorerPlan {
                     .collect::<Result<Vec<_>>>()?,
             )?)),
         }
+    }
+}
+
+impl<D: WandDocuments + Sync> ComposableScorer for SingleTermCursor<'_, D> {
+    fn doc(&self) -> Option<u64> {
+        self.doc()
+    }
+
+    fn document_key(&self) -> Option<u64> {
+        self.document_key()
+    }
+
+    fn next(&mut self) -> Result<Option<u64>> {
+        self.next()
+    }
+
+    fn advance(&mut self, target: u64) -> Result<Option<u64>> {
+        self.advance(target)
+    }
+
+    fn cost(&self) -> usize {
+        self.cost()
+    }
+
+    fn score(&mut self) -> Result<f32> {
+        self.current_score()
+    }
+
+    fn advance_shallow(&mut self, target: u64) -> Result<u64> {
+        self.advance_shallow(target)
+    }
+
+    fn score_bounds(&mut self, up_to: u64) -> Result<ScoreBounds> {
+        Ok(ScoreBounds {
+            lower: 0.0,
+            upper: self.score_upper_bound(up_to)?,
+        })
+    }
+
+    fn global_score_upper_bound(&self) -> Option<f32> {
+        SingleTermCursor::global_score_upper_bound(self)
+    }
+
+    fn set_min_competitive_score(&mut self, min_score: f32) -> Result<()> {
+        self.set_min_competitive_score(min_score)
+    }
+
+    fn current_score_upper_bound(&mut self) -> Result<Option<f32>> {
+        self.current_score().map(Some)
+    }
+
+    fn scores_non_negative(&self) -> bool {
+        true
+    }
+}
+
+pub(super) fn build_leaf_scorer<'a, D: WandDocuments + Sync>(
+    operator: Operator,
+    mut postings: Vec<PostingIterator>,
+    documents: &'a D,
+    scorer: Arc<MemBM25Scorer>,
+    params: &FtsSearchParams,
+    metrics: &'a dyn MetricsCollector,
+) -> BoxScorer<'a> {
+    if postings.len() == 1 && params.phrase_slop.is_none() && !postings[0].has_grouped_terms() {
+        let posting = postings.pop().expect("checked length == 1");
+        Box::new(SingleTermCursor::new(
+            posting, documents, scorer, params, metrics,
+        ))
+    } else {
+        Box::new(WandCursor::new(
+            operator, postings, documents, scorer, params, metrics,
+        ))
     }
 }
 
@@ -2080,14 +2154,27 @@ impl<K: Copy + Ord> TopKCollector<K> {
         self.heap
             .reserve(expected.saturating_sub(self.heap.capacity()));
 
-        scorer.set_min_competitive_score(self.competitive_score.get())?;
+        let mut last_min_score = self.competitive_score.get();
+        scorer.set_min_competitive_score(last_min_score)?;
+        let mut cached_window: Option<(u64, f32)> = None;
         let mut doc = scorer.next()?;
         while let Some(doc_id) = doc {
             let min_score = self.competitive_score.get();
-            scorer.set_min_competitive_score(min_score)?;
-            let up_to = scorer.advance_shallow(doc_id)?;
-            let bounds = scorer.score_bounds(up_to)?;
-            if bounds.upper < min_score {
+            if min_score > last_min_score {
+                scorer.set_min_competitive_score(min_score)?;
+                last_min_score = min_score;
+            }
+            let (up_to, bounds_upper) = match cached_window {
+                Some((up_to, upper)) if doc_id <= up_to => (up_to, upper),
+                _ => {
+                    let up_to = scorer.advance_shallow(doc_id)?;
+                    let bounds = scorer.score_bounds(up_to)?;
+                    cached_window = Some((up_to, bounds.upper));
+                    (up_to, bounds.upper)
+                }
+            };
+            if bounds_upper < min_score {
+                cached_window = None;
                 doc = if up_to == u64::MAX {
                     None
                 } else {
@@ -4049,6 +4136,34 @@ async fn load_compound_partition(
     mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<Option<LoadedPartition>> {
+    // Resolve visibility BEFORE issuing posting reads so partitions filtered
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
+    // out by a selective prefilter skip 100% of posting and length I/O.
+    let modern_prep = if partition.docs.legacy().is_none() {
+        let documents = partition.docs.modern().cloned().ok_or_else(|| {
+            Error::internal("FTS partition contains neither legacy nor modern documents")
+        })?;
+        let materialize_selected = mask.max_len().is_some_and(|selected| {
+            u128::from(selected).saturating_mul(100)
+                <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
+                    .saturating_mul(documents.len() as u128)
+        });
+        let visibility = match documents.immediate_visibility(mask.clone(), materialize_selected) {
+            Some(visibility) => visibility,
+            None => {
+                documents
+                    .visibility_with_io_stats(mask.clone(), materialize_selected, io_stats.clone())
+                    .await?
+            }
+        };
+        if visibility.is_empty() {
+            return Ok(None);
+        }
+        Some((documents, visibility))
+    } else {
+        None
+    };
+
     let leaf_loads = leaves.iter().map(|leaf| {
         let partition = partition.clone();
         let tokens = leaf.query.tokens().clone();
@@ -4064,6 +4179,9 @@ async fn load_compound_partition(
             {
                 Vec::new()
             } else {
+                // A compound leaf scores its postings directly with
+                // `WandCursor`, folding them left to right in term-index
+                // order like the standalone Match path does.
                 partition
                     .load_posting_lists(
                         tokens.as_ref(),
@@ -4083,41 +4201,33 @@ async fn load_compound_partition(
             })
         }
     });
-    let leaves = futures::future::try_join_all(leaf_loads).await?;
 
-    let documents = if let Some(docs) = partition.docs.legacy() {
-        LoadedDocuments::Legacy(docs.clone())
-    } else {
-        let documents = partition.docs.modern().cloned().ok_or_else(|| {
-            Error::internal("FTS partition contains neither legacy nor modern documents")
-        })?;
-        let materialize_selected = mask.max_len().is_some_and(|selected| {
-            u128::from(selected).saturating_mul(100)
-                <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
-                    .saturating_mul(documents.len() as u128)
-        });
-        let visibility = match documents.immediate_visibility(mask.clone(), materialize_selected) {
-            Some(visibility) => visibility,
-            None => {
-                documents
-                    .visibility(mask.clone(), materialize_selected)
-                    .await?
-            }
-        };
-        if visibility.is_empty() {
-            return Ok(None);
-        }
-        let lengths = match documents.cached_lengths() {
-            Some(lengths) => lengths,
-            None => documents.lengths().await?,
-        };
+    let (leaves, documents) = if let Some((documents, visibility)) = modern_prep {
+        let (leaves, lengths) =
+            tokio::try_join!(futures::future::try_join_all(leaf_loads), async {
+                match documents.cached_lengths() {
+                    Some(lengths) => Ok(lengths),
+                    None => documents.lengths_with_io_stats(io_stats).await,
+                }
+            })?;
         let projection = documents.resident_address_projection();
-        LoadedDocuments::Modern {
-            documents,
-            lengths,
-            visibility,
-            projection,
-        }
+        (
+            leaves,
+            LoadedDocuments::Modern {
+                documents,
+                lengths,
+                visibility,
+                projection,
+            },
+        )
+    } else {
+        let leaves = futures::future::try_join_all(leaf_loads).await?;
+        let docs = partition
+            .docs
+            .legacy()
+            .cloned()
+            .ok_or_else(|| Error::internal("expected legacy partition documents"))?;
+        (leaves, LoadedDocuments::Legacy(docs))
     };
 
     Ok(Some(LoadedPartition {
@@ -4141,17 +4251,6 @@ struct OverflowedCompoundPartition {
     documents: Arc<PartitionDocuments>,
 }
 
-enum PartitionCollectionBoundary {
-    Deferred(DeferredCompoundRows),
-    Overflow(OverflowedCompoundPartition),
-}
-
-struct CollectedPartitions {
-    collector: TopKCollector<u64>,
-    remaining: Vec<LoadedPartition>,
-    boundary: Option<PartitionCollectionBoundary>,
-}
-
 fn collect_partition_with_documents<D, K>(
     documents: &D,
     leaves: Vec<LoadedLeaf>,
@@ -4170,14 +4269,14 @@ where
             let scorer: BoxScorer<'_> = if leaf.postings.is_empty() {
                 Box::new(EmptyScorer)
             } else {
-                Box::new(WandCursor::new(
+                build_leaf_scorer(
                     leaf.operator,
                     leaf.postings,
                     documents,
                     leaf.scorer,
                     leaf.params.as_ref(),
                     metrics,
-                ))
+                )
             };
             Some(scorer)
         })
@@ -4191,127 +4290,130 @@ where
     collector.collect_mapped(scorer.as_mut(), &mut map_document)
 }
 
-fn collect_loaded_partitions(
-    partitions: Vec<LoadedPartition>,
+enum SinglePartitionOutcome {
+    Direct(Vec<ScoredRow<u64>>),
+    Deferred(DeferredCompoundRows),
+    Overflow(OverflowedCompoundPartition),
+}
+
+fn collect_single_partition(
+    partition: LoadedPartition,
     plan: &CompoundScorerPlan,
     mask: &RowAddrMask,
     metrics: &dyn MetricsCollector,
-    mut collector: TopKCollector<u64>,
-) -> Result<CollectedPartitions> {
-    let mut partitions = partitions.into_iter();
-    while let Some(partition) = partitions.next() {
-        let LoadedPartition {
-            segment_ordinal,
-            partition_ordinal,
-            partition: source,
-            documents,
-            leaves,
-        } = partition;
-        match documents {
-            LoadedDocuments::Legacy(docs) => {
-                let documents = LegacyWandDocuments::new(docs.as_ref(), mask);
+    limit: usize,
+    competitive_score: Arc<CompetitiveScore>,
+) -> Result<SinglePartitionOutcome> {
+    let LoadedPartition {
+        segment_ordinal,
+        partition_ordinal,
+        partition: source,
+        documents,
+        leaves,
+    } = partition;
+    match documents {
+        LoadedDocuments::Legacy(docs) => {
+            let mut local_collector =
+                TopKCollector::with_competitive_score(limit, competitive_score);
+            let documents = LegacyWandDocuments::new(docs.as_ref(), mask);
+            let status = collect_partition_with_documents(
+                &documents,
+                leaves,
+                plan,
+                metrics,
+                &mut local_collector,
+                Ok,
+            )?;
+            debug_assert_eq!(status, CollectionStatus::Complete);
+            Ok(SinglePartitionOutcome::Direct(
+                local_collector.into_candidates(),
+            ))
+        }
+        LoadedDocuments::Modern {
+            documents: partition_documents,
+            lengths,
+            visibility,
+            projection,
+        } => {
+            let documents = ModernWandDocuments::filtered(lengths.as_ref(), &visibility);
+            if let Some(projection) = projection {
+                let mut local_collector =
+                    TopKCollector::with_competitive_score(limit, competitive_score);
                 let status = collect_partition_with_documents(
                     &documents,
                     leaves,
                     plan,
                     metrics,
-                    &mut collector,
-                    Ok,
+                    &mut local_collector,
+                    |doc_id| {
+                        let doc_id = DocId::new(u32::try_from(doc_id).map_err(|_| {
+                            Error::index(format!(
+                                "FTS DocId {doc_id} exceeds the modern u32 domain"
+                            ))
+                        })?);
+                        let row_id = projection.address(doc_id).ok_or_else(|| {
+                            Error::internal(format!(
+                                "compound FTS scorer returned non-visible DocId {} in segment {segment_ordinal}, partition {partition_ordinal}",
+                                doc_id.get()
+                            ))
+                        })?;
+                        Ok(row_id)
+                    },
                 )?;
                 debug_assert_eq!(status, CollectionStatus::Complete);
-            }
-            LoadedDocuments::Modern {
-                documents: partition_documents,
-                lengths,
-                visibility,
-                projection,
-            } => {
-                let documents = ModernWandDocuments::filtered(lengths.as_ref(), &visibility);
-                if let Some(projection) = projection {
-                    let status = collect_partition_with_documents(
-                        &documents,
-                        leaves,
-                        plan,
-                        metrics,
-                        &mut collector,
-                        |doc_id| {
-                            let doc_id = DocId::new(u32::try_from(doc_id).map_err(|_| {
-                                Error::index(format!(
-                                    "FTS DocId {doc_id} exceeds the modern u32 domain"
-                                ))
-                            })?);
-                            let row_id = projection.address(doc_id).ok_or_else(|| {
-                                Error::internal(format!(
-                                    "compound FTS scorer returned non-visible DocId {} in segment {segment_ordinal}, partition {partition_ordinal}",
-                                    doc_id.get()
-                                ))
-                            })?;
-                            Ok(row_id)
+                Ok(SinglePartitionOutcome::Direct(
+                    local_collector.into_candidates(),
+                ))
+            } else {
+                let max_buffered = limit.saturating_add(SCORE_FLOOR_RESOLUTION_BATCH_SIZE);
+                let mut local_collector =
+                    TopKCollector::retaining_score_floor(limit, competitive_score, max_buffered);
+                let status = collect_partition_with_documents(
+                    &documents,
+                    leaves,
+                    plan,
+                    metrics,
+                    &mut local_collector,
+                    |doc_id| {
+                        Ok(DocId::new(u32::try_from(doc_id).map_err(|_| {
+                            Error::index(format!(
+                                "FTS DocId {doc_id} exceeds the modern u32 domain"
+                            ))
+                        })?))
+                    },
+                )?;
+                match status {
+                    CollectionStatus::Complete => {
+                        Ok(SinglePartitionOutcome::Deferred(DeferredCompoundRows {
+                            documents: partition_documents,
+                            rows: local_collector.into_candidates(),
+                        }))
+                    }
+                    CollectionStatus::ScoreFloorOverflow => Ok(SinglePartitionOutcome::Overflow(
+                        OverflowedCompoundPartition {
+                            segment_ordinal,
+                            partition_ordinal,
+                            partition: source,
+                            documents: partition_documents,
                         },
-                    )?;
-                    debug_assert_eq!(status, CollectionStatus::Complete);
-                } else {
-                    let max_buffered = collector
-                        .limit
-                        .saturating_add(SCORE_FLOOR_RESOLUTION_BATCH_SIZE);
-                    let mut local_collector = TopKCollector::retaining_score_floor(
-                        collector.limit,
-                        collector.competitive_score.clone(),
-                        max_buffered,
-                    );
-                    let status = collect_partition_with_documents(
-                        &documents,
-                        leaves,
-                        plan,
-                        metrics,
-                        &mut local_collector,
-                        |doc_id| {
-                            Ok(DocId::new(u32::try_from(doc_id).map_err(|_| {
-                                Error::index(format!(
-                                    "FTS DocId {doc_id} exceeds the modern u32 domain"
-                                ))
-                            })?))
-                        },
-                    )?;
-                    let boundary = match status {
-                        CollectionStatus::Complete => {
-                            PartitionCollectionBoundary::Deferred(DeferredCompoundRows {
-                                documents: partition_documents,
-                                rows: local_collector.into_candidates(),
-                            })
-                        }
-                        CollectionStatus::ScoreFloorOverflow => {
-                            PartitionCollectionBoundary::Overflow(OverflowedCompoundPartition {
-                                segment_ordinal,
-                                partition_ordinal,
-                                partition: source,
-                                documents: partition_documents,
-                            })
-                        }
-                    };
-                    return Ok(CollectedPartitions {
-                        collector,
-                        remaining: partitions.collect(),
-                        boundary: Some(boundary),
-                    });
+                    )),
                 }
             }
         }
     }
-    Ok(CollectedPartitions {
-        collector,
-        remaining: Vec::new(),
-        boundary: None,
-    })
 }
 
-async fn merge_resolved_compound_rows(
-    collector: &mut TopKCollector<u64>,
+async fn resolve_deferred_compound_rows(
     deferred: DeferredCompoundRows,
-) -> Result<()> {
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+) -> Result<Vec<ScoredRow<u64>>> {
+    let mut resolved = Vec::with_capacity(deferred.rows.len());
     for rows in deferred.rows.chunks(SCORE_FLOOR_RESOLUTION_BATCH_SIZE) {
         let doc_ids = rows.iter().map(|row| row.row_id).collect::<Vec<_>>();
-        let addresses = deferred.documents.resolve_addresses(&doc_ids).await?;
+        let addresses = deferred
+            .documents
+            .resolve_addresses_with_io_stats(&doc_ids, io_stats.clone())
+            .await?;
         if addresses.len() != rows.len() {
             return Err(Error::internal(format!(
                 "compound FTS resolved {} addresses for {} DocIds",
@@ -4320,14 +4422,13 @@ async fn merge_resolved_compound_rows(
             )));
         }
         for (row, row_id) in rows.iter().zip(addresses) {
-            let status = collector.insert(ScoredRow {
+            resolved.push(ScoredRow {
                 row_id,
                 score: row.score,
             });
-            debug_assert_eq!(status, CollectionStatus::Complete);
         }
     }
-    Ok(())
+    Ok(resolved)
 }
 
 async fn reload_compound_partition_with_projection(
@@ -4336,7 +4437,11 @@ async fn reload_compound_partition_with_projection(
     mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<LoadedPartition> {
-    let projection = overflow.documents.address_projection().await?;
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
+    let projection = overflow
+        .documents
+        .address_projection_with_io_stats(io_stats)
+        .await?;
     let mut loaded = load_compound_partition(
         overflow.segment_ordinal,
         overflow.partition_ordinal,
@@ -4605,33 +4710,91 @@ async fn compound_search_impl(
             let cpu_plan = plan.clone();
             let cpu_mask = mask.clone();
             let cpu_metrics = metrics.clone();
-            let collected = spawn_cpu(move || {
-                collect_loaded_partitions(
-                    partitions,
-                    &cpu_plan,
-                    cpu_mask.as_ref(),
-                    cpu_metrics.as_ref(),
-                    collector,
-                )
+            let shared_score = collector.competitive_score.clone();
+            let cpu_limit = collector.limit;
+            // Score all loaded partitions in parallel across CPU cores while
+            // sharing one atomic `CompetitiveScore` floor so later blocks prune
+            // against the global top-k threshold.
+            let outcomes: Vec<SinglePartitionOutcome> = spawn_cpu(move || {
+                if partitions.len() > 1 {
+                    partitions
+                        .into_par_iter()
+                        .map(|partition| {
+                            collect_single_partition(
+                                partition,
+                                &cpu_plan,
+                                cpu_mask.as_ref(),
+                                cpu_metrics.as_ref(),
+                                cpu_limit,
+                                shared_score.clone(),
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()
+                } else {
+                    partitions
+                        .into_iter()
+                        .map(|partition| {
+                            collect_single_partition(
+                                partition,
+                                &cpu_plan,
+                                cpu_mask.as_ref(),
+                                cpu_metrics.as_ref(),
+                                cpu_limit,
+                                shared_score.clone(),
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()
+                }
             })
             .await?;
-            collector = collected.collector;
-            partitions = collected.remaining;
-            match collected.boundary {
-                Some(PartitionCollectionBoundary::Deferred(deferred)) => {
-                    merge_resolved_compound_rows(&mut collector, deferred).await?;
+
+            let mut deferred_list = Vec::new();
+            let mut overflow_list = Vec::new();
+            for outcome in outcomes {
+                match outcome {
+                    SinglePartitionOutcome::Direct(rows) => {
+                        for row in rows {
+                            let status = collector.insert(row);
+                            debug_assert_eq!(status, CollectionStatus::Complete);
+                        }
+                    }
+                    SinglePartitionOutcome::Deferred(deferred) => {
+                        if !deferred.rows.is_empty() {
+                            deferred_list.push(deferred);
+                        }
+                    }
+                    SinglePartitionOutcome::Overflow(overflow) => {
+                        overflow_list.push(overflow);
+                    }
                 }
-                Some(PartitionCollectionBoundary::Overflow(overflow)) => {
-                    let retry = reload_compound_partition_with_projection(
-                        overflow,
-                        &leaves,
-                        mask.clone(),
-                        metrics.clone(),
-                    )
+            }
+            if !deferred_list.is_empty() {
+                let io_stats = metrics.io_stats().map(|s| s.recorder());
+                let resolved_batches =
+                    futures::future::try_join_all(deferred_list.into_iter().map(|deferred| {
+                        resolve_deferred_compound_rows(deferred, io_stats.clone())
+                    }))
                     .await?;
-                    partitions.insert(0, retry);
+                for rows in resolved_batches {
+                    for row in rows {
+                        let status = collector.insert(row);
+                        debug_assert_eq!(status, CollectionStatus::Complete);
+                    }
                 }
-                None => debug_assert!(partitions.is_empty()),
+            }
+            if !overflow_list.is_empty() {
+                partitions =
+                    futures::future::try_join_all(overflow_list.into_iter().map(|overflow| {
+                        reload_compound_partition_with_projection(
+                            overflow,
+                            &leaves,
+                            mask.clone(),
+                            metrics.clone(),
+                        )
+                    }))
+                    .await?;
+            } else {
+                partitions = Vec::new();
             }
         }
     }

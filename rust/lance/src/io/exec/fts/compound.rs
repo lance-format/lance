@@ -4,7 +4,7 @@
 //! Compound-query execution nodes and their append-only residual handling.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::AsArray;
@@ -23,7 +23,7 @@ use futures::future::try_join_all;
 use futures::stream::{self, FuturesUnordered};
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{
-    Error, ROW_ID, Result,
+    Error, ROW_ADDR, Result,
     utils::{
         tokio::{get_num_compute_intensive_cpus, spawn_cpu},
         tracing::StreamTracingExt,
@@ -35,7 +35,6 @@ use rustc_hash::FxHashSet;
 
 use crate::Dataset;
 use crate::dataset::mem_wal::index::{QueryLocalFtsIndex, QueryLocalFtsStats};
-use crate::index::scalar::inverted::load_segment_details;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 use lance_index::prefilter::PreFilter;
@@ -63,9 +62,10 @@ use super::query_tokens::{
     tokenize_cross_column_compound_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    cutoff_tie_unresolved, exhaustive_limit, finalize_row_ids_and_scores, fts_row_addr_to_row_id,
-    fts_segments_are_address_domain, open_fts_segments, search_prepared_segments,
-    segments_the_prefilter_may_match, widen_limit_for_tie_rerank,
+    cutoff_tie_unresolved, exhaustive_limit, finalize_row_addrs_and_scores,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, open_fts_segments,
+    open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
+    translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -100,6 +100,9 @@ const WAND_TIE_COMPLETION_BUDGET: usize = 128;
 /// }.with_external_mask(exec.external_mask().cloned());
 /// if let Some(index_name) = exec.index_name() {
 ///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
+/// if let Some(scopes) = exec.segment_partition_scopes() {
+///     rebuilt = rebuilt.with_segment_partition_scopes(scopes.clone())?;
 /// }
 /// if let Some(scorer) = exec.base_scorer() {
 ///     rebuilt = rebuilt.with_base_scorer(scorer.clone());
@@ -164,6 +167,20 @@ impl CompoundQueryExec {
     /// Preserve it when reconstructing this node; see [`Self`].
     pub fn index_name(&self) -> Option<&str> {
         self.segment_selection.index_name()
+    }
+
+    /// See [`MatchQueryExec::with_segment_partition_scopes`].
+    pub fn with_segment_partition_scopes(
+        mut self,
+        scopes: BTreeMap<Uuid, Vec<u64>>,
+    ) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_partition_scopes(scopes)?;
+        Ok(self)
+    }
+
+    /// See [`MatchQueryExec::segment_partition_scopes`].
+    pub fn segment_partition_scopes(&self) -> Option<&BTreeMap<Uuid, Vec<u64>>> {
+        self.segment_selection.partition_scopes()
     }
 
     pub fn new_with_segments(
@@ -372,10 +389,10 @@ async fn index_query_local_residual_batch(
 ) -> Result<QueryLocalResidualShard> {
     spawn_cpu(move || {
         let row_ids = batch
-            .column_by_name(ROW_ID)
+            .column_by_name(ROW_ADDR)
             .ok_or_else(|| {
                 Error::invalid_input(
-                    "hybrid compound FTS residual input is missing _rowid".to_string(),
+                    "hybrid compound FTS residual input is missing _rowaddr".to_string(),
                 )
             })?
             .as_primitive::<UInt64Type>();
@@ -820,19 +837,19 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 open_fts_segments(&dataset, &column, segments_to_open, &metrics.index_metrics)
                     .await?;
             let address_domain = fts_segments_are_address_domain(&dataset, segments_to_open)?;
-            let row_addr_to_row_id = fts_row_addr_to_row_id(&dataset, address_domain).await?;
-            // Hold a tie group at the cutoff whole so it survives to be ordered by
-            // row id after translation; see `finalize_row_ids_and_scores`.
+            let completing_ties = fts_completes_cutoff_ties(&dataset);
+            // Hold a tie group at the cutoff whole so the survivors can be
+            // ordered on the `_rowaddr` the plan sorts by; see
+            // `fts_completes_cutoff_ties`.
             let requested_limit = params.limit;
-            let params =
-                match widen_limit_for_tie_rerank(requested_limit, row_addr_to_row_id.is_some()) {
-                    widened if widened != requested_limit => {
-                        let mut widened_params = params.clone();
-                        widened_params.limit = widened;
-                        widened_params
-                    }
-                    _ => params.clone(),
-                };
+            let params = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
+                widened if widened != requested_limit => {
+                    let mut widened_params = params.clone();
+                    widened_params.limit = widened;
+                    widened_params
+                }
+                _ => params.clone(),
+            };
             let first_index = indices.first().ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "FTS index for column {column} has no committed segments"
@@ -850,7 +867,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
             let terms = residual_seed.exact_query_terms(&query)?;
             if terms.is_empty() {
                 metrics.baseline_metrics.record_output(0);
-                return scored_documents_batch(schema, Vec::new(), None, None)
+                return scored_documents_batch(schema, Vec::new(), false, None)
                     .map_err(DataFusionError::from);
             }
             let allowed_terms = Arc::new(terms.iter().cloned().collect::<FxHashSet<_>>());
@@ -890,6 +907,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 )
             })?;
 
+            let ds_for_translate = dataset.clone();
             let indexed_search = async {
                 if let Some((input, _)) = &indexed_input {
                     let stream = input.execute(0, context.clone())?;
@@ -906,6 +924,8 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                         external_mask: None,
                     },
                     &metrics_set,
+                    // The masks pushed into the index's own search are read in
+                    // whichever domain its postings store.
                     address_domain,
                 )
                 .await?;
@@ -939,10 +959,17 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     } else {
                         (row_ids, scores)
                     };
-                DataFusionResult::Ok(finalize_row_ids_and_scores(
+                let (row_ids, scores) = if address_domain {
+                    (row_ids, scores)
+                } else {
+                    translate_legacy_row_ids_and_scores(&ds_for_translate, row_ids, scores)
+                        .await
+                        .map_err(DataFusionError::from)?
+                };
+                DataFusionResult::Ok(finalize_row_addrs_and_scores(
                     row_ids,
                     scores,
-                    row_addr_to_row_id.as_deref(),
+                    completing_ties,
                     requested_limit,
                 ))
             };
@@ -976,13 +1003,13 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     .total_cmp(&left.score.0)
                     .then_with(|| left.row_id.cmp(&right.row_id))
             });
-            // `limit` is the widened search bound (see `widen_limit_for_tie_rerank`);
-            // what the caller asked for is `requested_limit`. Truncating to the
-            // widened one would return up to the whole tie margin past `k` on a
-            // mixed indexed/residual plan with no outer scanner limit.
-            documents.truncate(requested_limit.unwrap_or(limit));
+            // Both arms selected their own top-k on `(score DESC, row address
+            // ASC)`, the same key this merge orders by, so the merged prefix is
+            // the exact top-k of their union.
+            documents.truncate(limit);
             metrics.baseline_metrics.record_output(documents.len());
-            scored_documents_batch(schema, documents, None, None).map_err(DataFusionError::from)
+            scored_documents_batch(schema, documents, completing_ties, requested_limit)
+                .map_err(DataFusionError::from)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
@@ -1012,9 +1039,11 @@ async fn collect_bounded_fts_input(
             )));
         }
         let ids = batch
-            .column_by_name(ROW_ID)
+            .column_by_name(ROW_ADDR)
             .ok_or_else(|| {
-                DataFusionError::Execution("hybrid indexed input is missing row IDs".to_string())
+                DataFusionError::Execution(
+                    "hybrid indexed input is missing row addresses".to_string(),
+                )
             })?
             .as_primitive::<UInt64Type>();
         let values = batch
@@ -1267,27 +1296,26 @@ impl ExecutionPlan for CompoundQueryExec {
             } else {
                 true
             };
-            let _details = load_segment_details(&dataset, column, &segments).await?;
             let dataset_for_scope = dataset.clone();
-            let indices =
-                open_fts_segments(&dataset, column, &segments, &metrics.index_metrics).await?;
+            let indices = open_fts_segments_with_partitions(
+                &dataset,
+                column,
+                &segments,
+                segment_selection.partition_scopes(),
+                &metrics.index_metrics,
+            )
+            .await?;
             let address_domain = fts_segments_are_address_domain(&dataset_for_scope, &segments)?;
-            let row_addr_to_row_id =
-                fts_row_addr_to_row_id(&dataset_for_scope, address_domain).await?;
-            // Candidates have to be ordered by row id after translation (see
-            // `finalize_row_ids_and_scores`), which needs any tie at the cutoff
-            // held whole. The siblings widen the limit and complete an
-            // over-large tie by re-running the search; this one cannot, because
-            // the branch structure below consumes its prefilter and candidate
-            // set, so it searches exhaustively and lets `finalize` apply the
-            // limit. Teaching the collectors to keep ties at the k-th score in
-            // one pass would remove both this and the siblings' second search.
+            let completing_ties = fts_completes_cutoff_ties(&dataset_for_scope);
+            // Hold a tie group at the cutoff whole so the survivors can be
+            // ordered on the `_rowaddr` the plan sorts by; replay exhaustively
+            // only when a tie group fills the widened cap.
             let requested_limit = params.limit;
-            let params = match (requested_limit, row_addr_to_row_id.is_some()) {
-                (Some(_), true) => {
-                    let mut exact_params = params.clone();
-                    exact_params.limit = None;
-                    exact_params
+            let params = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
+                widened if widened != requested_limit => {
+                    let mut widened_params = params.clone();
+                    widened_params.limit = widened;
+                    widened_params
                 }
                 _ => params.clone(),
             };
@@ -1306,6 +1334,9 @@ impl ExecutionPlan for CompoundQueryExec {
                     external_mask,
                 },
                 &metrics_set,
+                // The whole FTS path is address domain
+                // (`fts_segments_are_address_domain`), so the masks pushed into the
+                // index's own search are read in that domain.
                 address_domain,
             )
             .await?;
@@ -1342,9 +1373,13 @@ impl ExecutionPlan for CompoundQueryExec {
                     .to_string(),
                 ));
             }
+            // The certificate path can truncate ties by stored address. Use
+            // the compound collector's tie completion instead whenever this
+            // query re-ranks its survivors onto the plan's sort key.
             let certificate_limit = match (&query, params.limit) {
                 (FtsQuery::Match(match_query), Some(limit))
-                    if limit > 0
+                    if !completing_ties
+                        && limit > 0
                         && params.wand_factor == 1.0
                         && match_query.boost.is_finite()
                         && match_query.boost > 0.0
@@ -1451,11 +1486,20 @@ impl ExecutionPlan for CompoundQueryExec {
                         metrics.clone(),
                         None,
                         false,
+                        None,
                     )
-                    .await?;
+                    .await?
+                    .rows;
                     documents.iter_mut().for_each(|document| {
                         document.score.0 *= match_query.boost;
                     });
+                    // Not converted here: every outcome of this branch -- both
+                    // certificates, the completion probe and the exact fallback
+                    // -- leaves through the one boundary below, and converting
+                    // twice would look a row address up as a row id and drop
+                    // the hit. A legacy segment therefore certifies and
+                    // tiebreaks on the row ids it stores, which is the
+                    // identifier it cut its own top-k by.
                     match classify_wand_exactness_certificate(&mut documents, limit, wand_limit) {
                         WandExactnessCertificate::Exhaustive => {
                             finish_wand_documents(documents, limit)
@@ -1492,8 +1536,10 @@ impl ExecutionPlan for CompoundQueryExec {
                                     metrics.clone(),
                                     raw_score_floor,
                                     false,
+                                    None,
                                 )
-                                .await?;
+                                .await?
+                                .rows;
                                 completion.iter_mut().for_each(|document| {
                                     document.score.0 *= match_query.boost;
                                 });
@@ -1567,44 +1613,100 @@ impl ExecutionPlan for CompoundQueryExec {
                                 FTS_SCHEMA.clone(),
                             ));
                         }
-                        compound_search_prepared_leaves(
+                        let (row_ids, scores) = compound_search_prepared_leaves(
                             &indices,
                             &query,
                             &params,
-                            prefilter,
+                            prefilter.clone(),
                             metrics.clone(),
                             &prepared_leaves,
                         )
-                        .await?
+                        .await?;
+                        if cutoff_tie_unresolved(&scores, requested_limit, params.limit) {
+                            let mut exact_params = params.clone();
+                            exact_params.limit = None;
+                            compound_search_prepared_leaves(
+                                &indices,
+                                &query,
+                                &exact_params,
+                                prefilter,
+                                metrics.clone(),
+                                &prepared_leaves,
+                            )
+                            .await?
+                        } else {
+                            (row_ids, scores)
+                        }
                     }
                     (None, Some(base_scorer)) => {
                         // A scorer alone does not fix the vocabulary: fuzzy
                         // expansion still runs over the segments handed in
                         // here, so the candidate set stays complete.
                         drop(candidate_indices);
-                        compound_search_with_base_scorer(
+                        let (row_ids, scores) = compound_search_with_base_scorer(
                             &indices,
                             &query,
                             &params,
-                            prefilter,
+                            prefilter.clone(),
                             metrics.clone(),
-                            base_scorer,
+                            base_scorer.clone(),
                         )
-                        .await?
+                        .await?;
+                        if cutoff_tie_unresolved(&scores, requested_limit, params.limit) {
+                            let mut exact_params = params.clone();
+                            exact_params.limit = None;
+                            compound_search_with_base_scorer(
+                                &indices,
+                                &query,
+                                &exact_params,
+                                prefilter,
+                                metrics.clone(),
+                                base_scorer,
+                            )
+                            .await?
+                        } else {
+                            (row_ids, scores)
+                        }
                     }
                     (None, None) => {
                         drop(candidate_indices);
-                        compound_search(&indices, &query, &params, prefilter, metrics.clone())
+                        let (row_ids, scores) = compound_search(
+                            &indices,
+                            &query,
+                            &params,
+                            prefilter.clone(),
+                            metrics.clone(),
+                        )
+                        .await?;
+                        if cutoff_tie_unresolved(&scores, requested_limit, params.limit) {
+                            let mut exact_params = params.clone();
+                            exact_params.limit = None;
+                            compound_search(
+                                &indices,
+                                &query,
+                                &exact_params,
+                                prefilter,
+                                metrics.clone(),
+                            )
                             .await?
+                        } else {
+                            (row_ids, scores)
+                        }
                     }
                 }
             };
-            let (row_ids, scores) = finalize_row_ids_and_scores(
-                row_ids,
-                scores,
-                row_addr_to_row_id.as_deref(),
-                requested_limit,
-            );
+            // The one conversion boundary for this node. Every branch above --
+            // prepared leaves, the WAND certificate and its completion probe,
+            // the exact fallback -- arrives in the domain its segments store,
+            // and leaves here in the row addresses the plan ranks and fetches
+            // on.
+            let (row_ids, scores) = if address_domain {
+                (row_ids, scores)
+            } else {
+                translate_legacy_row_ids_and_scores(&dataset_for_scope, row_ids, scores).await?
+            };
+            let (row_ids, scores) =
+                finalize_row_addrs_and_scores(row_ids, scores, completing_ties, requested_limit);
             metrics.baseline_metrics.record_output(row_ids.len());
             Ok::<_, DataFusionError>(RecordBatch::try_new(
                 FTS_SCHEMA.clone(),
@@ -1937,6 +2039,9 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                     external_mask,
                 },
                 &metrics_set,
+                // The whole FTS path is address domain
+                // (`fts_segments_are_address_domain`), so the masks pushed into the
+                // index's own search are read in that domain.
                 address_domain,
             )
             .await?;
@@ -1963,19 +2068,19 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 }
             }))
             .await?;
-            let row_addr_to_row_id = fts_row_addr_to_row_id(&dataset, address_domain).await?;
-            // Hold a tie group at the cutoff whole so it survives to be ordered by
-            // row id after translation; see `finalize_row_ids_and_scores`.
+            let completing_ties = fts_completes_cutoff_ties(&dataset);
+            // Hold a tie group at the cutoff whole so the survivors can be
+            // ordered on the `_rowaddr` the plan sorts by; see
+            // `fts_completes_cutoff_ties`.
             let requested_limit = params.limit;
-            let params =
-                match widen_limit_for_tie_rerank(requested_limit, row_addr_to_row_id.is_some()) {
-                    widened if widened != requested_limit => {
-                        let mut widened_params = params.clone();
-                        widened_params.limit = widened;
-                        widened_params
-                    }
-                    _ => params.clone(),
-                };
+            let params = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
+                widened if widened != requested_limit => {
+                    let mut widened_params = params.clone();
+                    widened_params.limit = widened;
+                    widened_params
+                }
+                _ => params.clone(),
+            };
 
             let mut tokenizer_indices = HashMap::with_capacity(opened_columns.len());
             let mut partition_counts = HashMap::with_capacity(opened_columns.len());
@@ -2055,12 +2160,13 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             } else {
                 (row_ids, scores)
             };
-            let (row_ids, scores) = finalize_row_ids_and_scores(
-                row_ids,
-                scores,
-                row_addr_to_row_id.as_deref(),
-                requested_limit,
-            );
+            let (row_ids, scores) = if address_domain {
+                (row_ids, scores)
+            } else {
+                translate_legacy_row_ids_and_scores(&dataset, row_ids, scores).await?
+            };
+            let (row_ids, scores) =
+                finalize_row_addrs_and_scores(row_ids, scores, completing_ties, requested_limit);
             metrics.baseline_metrics.record_output(row_ids.len());
             Ok::<_, DataFusionError>(RecordBatch::try_new(
                 FTS_SCHEMA.clone(),
@@ -2326,7 +2432,7 @@ mod tests {
             );
             let batches = collect(sub_exec, task_ctx.clone()).await.unwrap();
             for b in batches {
-                let ids = b["_rowid"].as_primitive::<arrow_array::types::UInt64Type>();
+                let ids = b["_rowaddr"].as_primitive::<arrow_array::types::UInt64Type>();
                 let scores = b["_score"].as_primitive::<arrow_array::types::Float32Type>();
                 for (&id, &score) in ids.values().iter().zip(scores.values().iter()) {
                     combined.insert(id, score);
@@ -2336,7 +2442,7 @@ mod tests {
 
         let mut baseline_map = BTreeMap::<u64, f32>::new();
         for b in baseline_batches {
-            let ids = b["_rowid"].as_primitive::<arrow_array::types::UInt64Type>();
+            let ids = b["_rowaddr"].as_primitive::<arrow_array::types::UInt64Type>();
             let scores = b["_score"].as_primitive::<arrow_array::types::Float32Type>();
             for (&id, &score) in ids.values().iter().zip(scores.values().iter()) {
                 baseline_map.insert(id, score);

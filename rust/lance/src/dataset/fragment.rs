@@ -19,7 +19,7 @@ use futures::future::try_join_all;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance_core::datatypes::{BlobHandling, Schema, SchemaCompareOptions};
 use lance_core::utils::deletion::DeletionVector;
-use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{CachedFileMetadata, FileMetadataIndex};
@@ -762,64 +762,12 @@ impl FileFragment {
         left_on: &str,
         right_on: &str,
     ) -> Result<(Fragment, Schema)> {
-        let stream = Box::new(stream);
-        if self.schema().field(left_on).is_none() && left_on != ROW_ID && left_on != ROW_ADDR {
-            return Err(Error::invalid_input(format!(
-                "Column {} does not exist in the left side fragment",
-                left_on
-            )));
-        };
-        let right_schema = stream.schema();
-        if right_schema.field_with_name(right_on).is_err() {
-            return Err(Error::invalid_input(format!(
-                "Column {} does not exist in the right side fragment",
-                right_on
-            )));
-        };
-
-        for field in right_schema.fields() {
-            if field.name() == right_on {
-                // right_on is allowed to exist in the dataset, since it may be
-                // the same as left_on.
-                continue;
-            }
-            if self.schema().field(field.name()).is_some() {
-                return Err(Error::invalid_input(format!(
-                    "Column {} exists in left side fragment and right side dataset",
-                    field.name()
-                )));
-            }
-        }
-        // Hash join
-        let joiner = Arc::new(HashJoiner::try_new(stream, right_on).await?);
-        // Final schema is union of current schema, plus the RHS schema without
-        // the right_on key.
-        let mut new_schema: Schema = self.schema().merge(joiner.out_schema().as_ref())?;
-        // Use the same starting id as the updater so schema and data file ids match.
-        new_schema.try_set_field_id(Some(self.dataset.manifest.max_field_id()))?;
-
-        let new_fragment = self
-            .clone()
-            .merge(left_on, &joiner)
-            .await
-            .map(Fragment::from)?;
-
-        Ok((new_fragment, new_schema))
+        super::merge_join::merge_fragment(self, Box::new(stream), left_on, right_on).await
     }
 
-    pub(crate) async fn merge(mut self, join_column: &str, joiner: &HashJoiner) -> Result<Self> {
-        let mut updater = self.updater(Some(&[join_column]), None, None, None).await?;
-
-        while let Some(batch) = updater.next().await? {
-            let batch = joiner
-                .collect(&self.dataset, batch[join_column].clone())
-                .await?;
-            updater.update(batch).await?;
-        }
-
-        *self.metadata_mut() = updater.finish().await?;
-
-        Ok(self)
+    #[allow(dead_code)]
+    pub(crate) async fn merge(self, join_column: &str, joiner: &HashJoiner) -> Result<Self> {
+        super::merge_join::merge_fragment_with_joiner(self, join_column, joiner).await
     }
 
     /// Same as [`Self::update_columns_with_offsets`] but discards the matched row offsets.
@@ -1412,14 +1360,19 @@ pub(crate) mod tests {
         use std::sync::Arc;
 
         use arrow_array::{
-            Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray, UInt64Array,
+            Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
+            StructArray, UInt64Array,
         };
         use arrow_buffer::NullBuffer;
         use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
         use futures::{StreamExt, TryStreamExt};
         use lance_core::datatypes::Schema;
+        use lance_core::utils::tempfile::TempStrDir;
         use lance_file::version::LanceFileVersion;
         use lance_file::writer::FileWriterOptions;
+        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::read_budget::QueryId;
+        use lance_io::scheduler::IoStats;
         use lance_io::utils::CachedFileSize;
         use lance_table::format::DataFile;
         use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -1427,9 +1380,12 @@ pub(crate) mod tests {
         use roaring::RoaringBitmap;
         use rstest::rstest;
 
+        use crate::dataset::builder::DatasetBuilder;
         use crate::dataset::fragment::FragReadConfig;
         use crate::dataset::transaction::{DataOverlayGroup, Operation};
         use crate::dataset::{Dataset, WriteDestination, WriteParams};
+        use crate::io::exec::read_budget::{DecodedColumnWidths, ScanBudget};
+        use crate::session::Session;
 
         fn bitmap(offsets: impl IntoIterator<Item = u32>) -> RoaringBitmap {
             RoaringBitmap::from_iter(offsets)
@@ -1443,6 +1399,10 @@ pub(crate) mod tests {
         /// = id * 10, written 6 rows per file (fragments 0 and 1).
         ///
         async fn create_base_dataset(version: LanceFileVersion) -> Dataset {
+            create_base_dataset_at(version, "memory://").await
+        }
+
+        async fn create_base_dataset_at(version: LanceFileVersion, uri: &str) -> Dataset {
             let schema = Arc::new(ArrowSchema::new(vec![
                 ArrowField::new("id", DataType::Int32, true),
                 ArrowField::new("val", DataType::Int32, true),
@@ -1462,7 +1422,7 @@ pub(crate) mod tests {
                 ..Default::default()
             };
             let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
-            Dataset::write(reader, "memory://", Some(write_params))
+            Dataset::write(reader, uri, Some(write_params))
                 .await
                 .unwrap()
         }
@@ -1481,6 +1441,7 @@ pub(crate) mod tests {
             version: LanceFileVersion,
         ) -> Dataset {
             let read_version = dataset.version().version;
+            let session = dataset.session();
             let overlay_schema = dataset.schema().project_by_ids(fields, true);
 
             let filename = format!("{name}.lance");
@@ -1537,7 +1498,7 @@ pub(crate) mod tests {
                 Some(read_version),
                 None,
                 None,
-                Arc::new(Default::default()),
+                session,
                 false,
             )
             .await
@@ -1973,6 +1934,250 @@ pub(crate) mod tests {
                 })
                 .collect();
             assert_eq!(col(&batch, "val").values(), &expected);
+        }
+
+        #[tokio::test]
+        async fn estimate_read_includes_selected_overlay_values() {
+            let version = LanceFileVersion::V2_1;
+            let dataset = create_base_dataset(version).await;
+            let projection = full_schema(&dataset);
+            let base = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(&projection, FragReadConfig::default())
+                .await
+                .unwrap();
+            let dataset = commit_overlay(
+                dataset,
+                "estimated",
+                0,
+                &[0, 1],
+                OverlayCoverage::sparse(vec![bitmap([1, 4]), bitmap([0, 2, 5])]),
+                vec![
+                    i32_array([Some(100), Some(400)]),
+                    i32_array([Some(0), Some(200), Some(500)]),
+                ],
+                version,
+            )
+            .await;
+            let patched = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(&projection, FragReadConfig::default())
+                .await
+                .unwrap();
+
+            // Both id values and only the val value at offset 5 are selected.
+            let hits = vec![1..2, 4..6];
+            let base_hits = base.estimate_read(hits.clone().into()).await.unwrap();
+            let patched_hits = patched.estimate_read(hits.into()).await.unwrap();
+            assert!(patched_hits.bytes > base_hits.bytes);
+            assert_eq!(
+                patched_hits.known_decoded_bytes() - base_hits.known_decoded_bytes(),
+                3 * size_of::<i32>() as u64,
+            );
+
+            let misses = vec![3..4];
+            assert_eq!(
+                patched.estimate_read(misses.clone().into()).await.unwrap(),
+                base.estimate_read(misses.into()).await.unwrap(),
+            );
+        }
+
+        #[tokio::test]
+        async fn caller_decoded_width_composes_observed_base_and_overlay() {
+            const HINT_BYTES_PER_ROW: u64 = 4096;
+            let version = LanceFileVersion::V2_2;
+            let batch =
+                arrow_array::record_batch!(("value", Utf8, ["a", "bb", "ccc", "dddd"])).unwrap();
+            let session = Arc::new(Session::default().with_read_memory_limit(16 * 1024 * 1024));
+            let params = WriteParams {
+                data_storage_version: Some(version),
+                session: Some(session.clone()),
+                ..Default::default()
+            };
+            let dataset = Dataset::write(
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                "memory://",
+                Some(params),
+            )
+            .await
+            .unwrap();
+            dataset.scan().try_into_batch().await.unwrap();
+            let reader = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(dataset.schema(), FragReadConfig::default())
+                .await
+                .unwrap();
+            let ranges: Arc<[std::ops::Range<u64>]> = Arc::from([0..2]);
+            let base = reader
+                .estimate_read_for_budget(ranges.clone())
+                .await
+                .unwrap();
+            assert!(base.with_widths.is_some());
+            assert!(base.initial().decoded_bytes < HINT_BYTES_PER_ROW);
+
+            let field = dataset.schema().field("value").unwrap();
+            let field_id = field.id;
+            let mut widths = DecodedColumnWidths::default();
+            widths.insert(field, HINT_BYTES_PER_ROW as f64).unwrap();
+            let scan = ScanBudget::new(
+                session.read_budget().unwrap().reader(QueryId::unique()),
+                Default::default(),
+            )
+            .with_decoded_column_widths(Some(Arc::new(widths)));
+            let patched = commit_overlay(
+                dataset,
+                "hinted",
+                0,
+                &[field_id],
+                OverlayCoverage::dense(bitmap([1, 2])),
+                vec![Arc::new(StringArray::from(vec!["overlay1", "overlay2"]))],
+                version,
+            )
+            .await;
+            let reader = patched
+                .get_fragment(0)
+                .unwrap()
+                .open(patched.schema(), FragReadConfig::default())
+                .await
+                .unwrap();
+            let estimate = scan.estimate_read(&reader, ranges).await.unwrap();
+            assert!(estimate.baseline.unknown_bytes > base.baseline.unknown_bytes);
+            assert!(estimate.baseline.bytes > base.baseline.bytes);
+            let initial = estimate.with_widths.unwrap();
+            assert_eq!(initial.bytes, estimate.baseline.bytes);
+            assert_eq!(
+                initial.decoded_bytes,
+                base.initial().decoded_bytes + HINT_BYTES_PER_ROW,
+            );
+        }
+
+        #[tokio::test]
+        async fn overlay_estimates_reuse_metadata_and_keep_payload_reads_scoped() {
+            let version = LanceFileVersion::V2_1;
+            let dir = TempStrDir::default();
+            let dataset = create_base_dataset_at(version, &dir).await;
+            let base_version = dataset.version().version;
+            let dataset = commit_overlay(
+                dataset,
+                "reused",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap([1, 4])),
+                vec![i32_array([Some(100), Some(400)])],
+                version,
+            )
+            .await;
+            let dataset = commit_overlay(
+                dataset,
+                "missing",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap([5])),
+                vec![i32_array([Some(500)])],
+                version,
+            )
+            .await;
+            let store = &dataset.table_state.object_store;
+            let reused_path = dataset.data_dir().join("reused.lance");
+            let file_size = store.size(&reused_path).await.unwrap();
+            store
+                .delete(&dataset.data_dir().join("missing.lance"))
+                .await
+                .unwrap();
+
+            // Disable the session cache to distinguish a reused reader from a
+            // reopened reader that finds warm metadata. The overlay is small
+            // enough that an ordinary open could buffer its whole object.
+            const BLOCK_SIZE: usize = 64 * 1024;
+            assert!(file_size < BLOCK_SIZE as u64);
+            let dataset = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+                .with_store_params(ObjectStoreParams {
+                    block_size: Some(BLOCK_SIZE),
+                    ..Default::default()
+                })
+                .with_metadata_cache_size_bytes(0)
+                .load()
+                .await
+                .unwrap();
+            let projection = dataset.schema().project_by_ids(&[1], true);
+            let reader = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(&projection, FragReadConfig::default())
+                .await
+                .unwrap();
+            let store = &dataset.table_state.object_store;
+            store.io_stats_incremental();
+
+            let first = reader.estimate_read(Arc::from([1..2])).await.unwrap();
+            let opening = store.io_stats_incremental();
+            assert!(opening.requests.iter().any(|request| {
+                request.path.filename() == Some("reused.lance")
+                    && request
+                        .range
+                        .as_ref()
+                        .is_some_and(|range| range.start > 0 && range.end == file_size)
+            }));
+            assert!(opening.requests.iter().all(|request| {
+                request.path.filename() != Some("reused.lance")
+                    || request.range.as_ref().is_none_or(|range| range.start > 0)
+            }));
+
+            let second = reader.estimate_read(Arc::from([4..5])).await.unwrap();
+            assert_eq!(second.known_decoded_bytes(), first.known_decoded_bytes());
+            assert_eq!(store.io_stats_incremental().read_iops, 0);
+            let error = reader.estimate_read(Arc::from([5..6])).await.unwrap_err();
+            assert!(error.is_not_found() && error.to_string().contains("missing.lance"));
+            assert_eq!(
+                reader.estimate_read(Arc::from([1..2])).await.unwrap(),
+                first
+            );
+
+            // Read through the same fragment context with a fresh recorder for
+            // the unit. Compare the charge with the same base read before the
+            // overlay existed, and check that it did not repeat the footer I/O.
+            let base = dataset.checkout_version(base_version).await.unwrap();
+            let base_reader = base
+                .get_fragment(0)
+                .unwrap()
+                .open(&projection, FragReadConfig::default())
+                .await
+                .unwrap();
+            let base_stats = IoStats::new();
+            base_reader
+                .with_io_stats(base_stats.recorder())
+                .take_range(4..5, 1)
+                .await
+                .unwrap()
+                .buffered(1)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            store.io_stats_incremental();
+
+            let unit_stats = IoStats::new();
+            let batches = reader
+                .with_io_stats(unit_stats.recorder())
+                .take_range(4..5, 1)
+                .await
+                .unwrap()
+                .buffered(1)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(col(&batches[0], "val").values(), &[400]);
+            assert!(unit_stats.snapshot().bytes_read > base_stats.snapshot().bytes_read);
+            let requests = store.io_stats_incremental().requests;
+            let payload: Vec<_> = requests
+                .iter()
+                .filter(|request| request.path.filename() == Some("reused.lance"))
+                .filter_map(|request| request.range.as_ref())
+                .collect();
+            assert!(!payload.is_empty());
+            assert!(payload.iter().all(|range| range.end < file_size));
         }
 
         /// A `take` of a few rows must read only the overlay values those rows
@@ -5996,6 +6201,13 @@ pub(crate) mod tests {
             .object_store
             .as_ref()
             .io_stats_incremental();
+
+        assert_eq!(full_metadata_stats.read_iops, 1);
+        assert!(
+            fragment.metadata().files[0]
+                .file_metadata_size_bytes
+                .is_some()
+        );
 
         assert!(
             full_metadata_stats.read_bytes > narrow_metadata_stats.read_bytes * 4,

@@ -410,7 +410,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
         dataset_version: 1,
         fragment_bitmap: Some(RoaringBitmap::from_iter([fragment_id])),
         index_details: Some(Arc::new(prost_types::Any {
-            type_url: "lance.index.NGramIndexDetails".to_string(),
+            type_url: "type.googleapis.com/lance.table.NGramIndexDetails".to_string(),
             value: Vec::new(),
         })),
         index_version: 0,
@@ -485,6 +485,102 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
                 "disjoint staged NGram index should remain compatible, got {result:?}"
             );
         }
+    }
+}
+
+#[rstest::rstest]
+#[case::rewrites_btree(1, false)]
+#[case::rewrites_ngram(3, true)]
+fn test_create_json_indices_checks_tagged_rewrite_per_segment(
+    #[case] source: u32,
+    #[case] expect_conflict: bool,
+) {
+    let history = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: FRAG_REUSE_INDEX_NAME.to_string(),
+        fields: vec![],
+        covering_fields: vec![],
+        dataset_version: 2,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([source, 2])),
+        index_details: None,
+        index_version: 1,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+    };
+    let json_segment = |fragment, target_url: &str| {
+        let target_details = prost_types::Any {
+            type_url: target_url.to_string(),
+            value: Vec::new(),
+        };
+        let mut value = Vec::new();
+        // JsonIndexDetails.target_details is protobuf field 2.
+        prost::encoding::message::encode(2, &target_details, &mut value);
+        IndexMetadata {
+            uuid: Uuid::new_v4(),
+            name: "mixed".to_string(),
+            fields: vec![0],
+            dataset_version: 1,
+            fragment_bitmap: Some(RoaringBitmap::from_iter([fragment])),
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "type.googleapis.com/lance.index.pb.JsonIndexDetails".to_string(),
+                value,
+            })),
+            index_version: 0,
+            ..history.clone()
+        }
+    };
+    let rewrite = Transaction::new(
+        1,
+        Operation::Rewrite {
+            groups: vec![RewriteGroup {
+                old_fragments: vec![Fragment::new(u64::from(source))],
+                new_fragments: vec![Fragment::new(2)],
+            }],
+            rewritten_indices: vec![],
+            // The persisted transaction leaves the rewrite evidence in the lineage.
+            frag_reuse_index: None,
+        },
+        None,
+    );
+    let mut rebase = TransactionRebase {
+        row_history: None,
+        transaction: Transaction::new(
+            1,
+            Operation::CreateIndex {
+                new_indices: vec![
+                    json_segment(1, "type.googleapis.com/lance.table.BTreeIndexDetails"),
+                    json_segment(3, "type.googleapis.com/lance.table.NGramIndexDetails"),
+                ],
+                removed_indices: vec![],
+            },
+            None,
+        ),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: HashSet::new(),
+        affected_rows: None,
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: Some(TaggedLineage::new(&history, None)),
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+    };
+
+    let result = rebase.check_txn(&rewrite, 2);
+    if expect_conflict {
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "the rewritten fragment overlaps the NGram segment, got {result:?}"
+        );
+    } else {
+        result.unwrap();
     }
 }
 
@@ -635,34 +731,12 @@ fn action_txn(actions: Vec<TxnAction>) -> Transaction {
 }
 
 fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
-    action_txn(vec![TxnAction::TombstoneFieldData(TombstoneFieldData {
-        fragment: ActionRef::Committed(fragment),
-        field_ids: vec![FieldRef::Committed(field)],
-        data_change: true,
-    })])
-}
-
-/// Assert the verdict holds whichever transaction is the one rebasing.
-async fn assert_conflict(dataset: &Table, a: Transaction, b: Transaction, expected: bool) {
-    for (ours, theirs) in [(a.clone(), b.clone()), (b, a)] {
-        let mut rebase = TransactionRebase::try_new(dataset, ours, None)
-            .await
-            .unwrap();
-        assert_eq!(rebase.check_txn(&theirs, 2).is_err(), expected);
-    }
-}
-
-#[tokio::test]
-async fn test_action_txns_on_disjoint_coordinates_do_not_conflict() {
-    let dataset = test_dataset(10, 2).await;
-    assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(1, 0), false).await;
-    assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(0, 1), false).await;
-}
-
-#[tokio::test]
-async fn test_action_txns_writing_the_same_field_data_conflict() {
-    let dataset = test_dataset(10, 2).await;
-    assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(0, 0), true).await;
+    action_txn(vec![TxnAction::TombstoneFieldData(
+        TombstoneFieldData::new(
+            ActionRef::Committed(fragment),
+            vec![FieldRef::Committed(field)],
+        ),
+    )])
 }
 
 /// A named operation on the other side conflicts whatever it names, even
@@ -769,6 +843,130 @@ async fn test_a_legacy_operation_conflicts_with_an_action_txn(#[case] legacy: Op
             "{ours_name} against {}: expected a retryable conflict, got {result:?}",
             theirs.operation
         );
+    }
+}
+
+/// Commit each transaction in turn on top of `dataset`, each read at the
+/// version before it. Returns the latest dataset.
+async fn commit_each(dataset: &Table, transactions: Vec<fn(u64) -> Transaction>) -> Table {
+    let mut current = dataset.clone();
+    for transaction in transactions {
+        current = CommitBuilder::new(Arc::new(current.clone()))
+            .with_experimental_composite_operations(true)
+            .execute(transaction(current.manifest.version))
+            .await
+            .unwrap();
+    }
+    current
+}
+
+fn table_metadata_update(key: &str) -> UpdateMap {
+    UpdateMap {
+        update_entries: vec![(key, Some("v")).into()],
+        replace: false,
+    }
+}
+
+fn action_table_metadata_txn(read_version: u64, key: &str) -> Transaction {
+    Transaction::new_from_version(
+        read_version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "step",
+            vec![TxnAction::ConfigUpdate(
+                lance_table::transaction::action::ConfigUpdate::default()
+                    .with_table_metadata(table_metadata_update(key)),
+            )],
+        )])),
+    )
+}
+
+/// An action set catching up is checked once against every commit since it
+/// read, conflicting only if one touched its key.
+#[rstest::rstest]
+#[case::one_touches_its_key(|version| action_table_metadata_txn(version, "a"), true)]
+#[case::all_touch_other_keys(|version| action_table_metadata_txn(version, "d"), false)]
+#[tokio::test]
+async fn test_an_action_catch_up_is_checked_against_every_commit(
+    #[case] third: fn(u64) -> Transaction,
+    #[case] conflicts: bool,
+) {
+    let read = test_dataset(10, 2).await;
+    commit_each(
+        &read,
+        vec![
+            |version| action_table_metadata_txn(version, "b"),
+            |version| action_table_metadata_txn(version, "c"),
+            third,
+        ],
+    )
+    .await;
+    let (latest, transactions) = crate::commit::transactions::load_and_sort_new_transactions(
+        &read,
+        crate::commit::TransactionReadSource::SessionCache,
+    )
+    .await
+    .unwrap();
+    let mut rebase = TransactionRebase::try_new(
+        &read,
+        action_table_metadata_txn(read.manifest.version, "a"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let committed: Vec<(u64, &Transaction)> = transactions
+        .iter()
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
+        .collect();
+    let result = rebase.check_txns(&read.manifest, &latest.manifest, &committed);
+    if conflicts {
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "expected a retryable conflict on the shared key, got {result:?}",
+        );
+    } else {
+        result.unwrap();
+    }
+}
+
+/// A named operation in the window has no footprint, so an action set
+/// catching up across it retries; the error names that operation, not the
+/// last commit.
+#[tokio::test]
+async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
+    let read = test_dataset(10, 2).await;
+    let named = Transaction::new_from_version(
+        read.manifest.version,
+        Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::new(),
+        },
+    );
+    let actions = action_table_metadata_txn(read.manifest.version + 1, "b");
+    let mut rebase = TransactionRebase::try_new(
+        &read,
+        action_table_metadata_txn(read.manifest.version, "a"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let named_version = read.manifest.version + 1;
+    let result = rebase.check_txns(
+        &read.manifest,
+        &read.manifest,
+        &[(named_version, &named), (named_version + 1, &actions)],
+    );
+    match result {
+        Err(Error::RetryableCommitConflict {
+            version, source, ..
+        }) => {
+            assert_eq!(version, named_version);
+            assert!(source.to_string().contains("UpdateConfig"), "{source}");
+        }
+        other => panic!("expected a retryable conflict, got {other:?}"),
     }
 }
 

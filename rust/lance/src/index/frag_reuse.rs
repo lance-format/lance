@@ -30,7 +30,6 @@ pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_fr
 
 #[cfg(test)]
 use lance_table::transaction::RewriteGroup;
-use object_store::path::Path;
 #[cfg(test)]
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -974,7 +973,7 @@ impl CompositionPlanner {
 /// Resolve the FRI remapper shared by scalar and vector index loading, with
 /// its cache identity: [`v0_cache_identity`] for `index_version = 0`, or the
 /// entry UUID for tagged history.
-pub(super) async fn open_row_id_remapping(
+pub(crate) async fn open_row_id_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
     metrics: &dyn MetricsCollector,
@@ -1192,13 +1191,6 @@ pub(crate) async fn load_raw_frag_reuse_content(
     table_fri::load_raw_frag_reuse_content(&dataset.table_view().to_table(), entry).await
 }
 
-pub(crate) async fn collect_tagged_row_map_paths(
-    dataset: &Dataset,
-    entry: &IndexMetadata,
-) -> lance_core::Result<Vec<(String, Path)>> {
-    table_fri::collect_tagged_row_map_paths(&dataset.table_view().to_table(), entry).await
-}
-
 /// Build the complete tagged history a rewrite on this snapshot proposes.
 /// Existing records retain their original bytes. The commit binds the added
 /// transitions to the rewrite groups and assembles them against the landing
@@ -1299,6 +1291,7 @@ mod tests {
     use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
     use lance_table::system_index::frag_reuse::metadata::is_tagged;
     use lance_table::transaction::{Operation, Transaction};
+    use object_store::path::Path;
     use roaring::RoaringTreemap;
     use std::collections::HashSet;
 
@@ -3762,7 +3755,7 @@ mod tests {
             let map_dirs = list_fri_map_dirs(&parent).await;
             assert_eq!(map_dirs.len(), 1);
 
-            let child_uri = if with_branch {
+            let child = if with_branch {
                 let version = parent.manifest.version;
                 let child = parent.create_branch("child", version, None).await.unwrap();
                 // The branch's relocated entry reads the parent's row map in
@@ -3774,7 +3767,7 @@ mod tests {
                 assert_eq!(entry.base_id, None);
                 let ledger = decode_entry(&child, &entry).await;
                 assert_eq!(stable_partition_bases(&ledger), vec![Some(0)]);
-                Some(child.uri().to_string())
+                Some(child)
             } else {
                 None
             };
@@ -3813,11 +3806,14 @@ mod tests {
             .await
             .unwrap();
 
-            if let Some(child_uri) = child_uri {
+            if let Some(child) = child {
                 // The branch pins the row map, and the child (opened fresh,
                 // no warm caches) still translates through it.
                 assert_eq!(list_fri_map_dirs(&parent).await, map_dirs);
-                let child = Dataset::open(child_uri.as_str()).await.unwrap();
+                let child = crate::utils::test::reopen_with_base_bindings(&child)
+                    .load()
+                    .await
+                    .unwrap();
                 assert_eq!(sorted_values(&child).await, before);
                 assert_eq!(filtered_values(&child, "i = 3").await, vec![3]);
                 assert_eq!(filtered_values(&child, "i >= 4").await, vec![4, 5, 6, 7]);
@@ -4027,8 +4023,8 @@ mod tests {
                 None,
             );
             let error = crate::io::commit::commit_new_dataset(
-                &dataset.table_state.object_store,
-                None,
+                &clone.table_state.object_store,
+                Some(&dataset.table_state.object_store),
                 &dataset.table_state.commit_handler,
                 &clone.table_state.base,
                 clone.uri(),
@@ -5789,10 +5785,8 @@ mod tests {
         assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
 
         // ... and the drained entry is trimmed away (simulated -- trim is
-        // future work): the entry is gone, the sticky flag stays. The
-        // fixture writes no transaction file, so the stand-in for the
-        // trim's transaction is supplied through the session cache for the
-        // retry's transaction walk.
+        // future work): the entry is gone, the sticky flag stays. Store a
+        // no-op transaction for the synthetic trim's catch-up record.
         let indices: Vec<IndexMetadata> = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
@@ -5800,7 +5794,15 @@ mod tests {
             .filter(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
             .cloned()
             .collect();
-        reader_tests::persist_fixture(&mut dataset, indices).await;
+        let trim = Transaction::new(
+            dataset.manifest.version,
+            Operation::ReserveFragments { num_fragments: 0 },
+            None,
+        );
+        let trim = lance_table::format::pb::Transaction::try_from(&trim)
+            .unwrap()
+            .into();
+        reader_tests::persist_fixture_with_transaction(&mut dataset, indices, Some(trim)).await;
         assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
         assert!(
             crate::index::loading::load_all_indices(&dataset)
@@ -5809,24 +5811,6 @@ mod tests {
                 .iter()
                 .all(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
         );
-        let trim_version = dataset.manifest.version;
-        let transaction_key = crate::session::caches::ManifestTransactionKey::new(
-            &dataset.table_state.object_store,
-            dataset.manifest_location(),
-        )
-        .unwrap();
-        dataset
-            .table_state
-            .metadata_cache
-            .insert_with_key(
-                &transaction_key,
-                Arc::new(Transaction::new(
-                    trim_version - 1,
-                    Operation::ReserveFragments { num_fragments: 0 },
-                    None,
-                )),
-            )
-            .await;
 
         // Fresh coverage over the surviving fragments, as after a real
         // (fully drained) trim.

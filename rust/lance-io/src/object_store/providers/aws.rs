@@ -38,7 +38,6 @@ use object_store::{
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
 
-use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, MutationBackend,
     ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
@@ -59,7 +58,7 @@ pub(in crate::object_store) use multipart_update::{
     ConditionalUpdate, MultipartUpdate, conditional_operator,
 };
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::{configure_opendal_transport, finish_opendal_store};
 
 #[derive(Default, Debug)]
 pub struct AwsStoreProvider;
@@ -300,10 +299,12 @@ impl AwsStoreProvider {
         // OpenDAL's RetryLayer takes ownership of the writer during write/close.
         // Cancellation would leave no writer to abort. Both handles share the
         // same service and HTTP client; staged parts retry at the transport.
-        let conditional =
-            conditional_operator(&finish_opendal_operator(operator.clone(), 0), retries);
-        let operator = finish_opendal_operator(operator, retries);
-        Ok(Arc::new(OpendalStore::new_s3(operator, conditional)) as Arc<dyn OSObjectStore>)
+        let conditional = conditional_operator(
+            &configure_opendal_transport(operator.clone(), false),
+            retries,
+        );
+        let store = finish_opendal_store(operator, retries).with_s3_conditionals(conditional);
+        Ok(Arc::new(store) as Arc<dyn OSObjectStore>)
     }
 }
 
@@ -393,6 +394,8 @@ impl ObjectStoreProvider for AwsStoreProvider {
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme: String::from(base_path.scheme()),
             block_size,

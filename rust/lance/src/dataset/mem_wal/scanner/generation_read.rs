@@ -428,7 +428,10 @@ pub(super) fn memtable_matches_table(memtable_schema: &Schema, table_schema: &Sc
 
 /// Run `expr` above `plan`, for a predicate that could not be pushed into the
 /// generation's own scan.
-fn filter_above(plan: Arc<dyn ExecutionPlan>, expr: &Expr) -> Result<Arc<dyn ExecutionPlan>> {
+pub(super) fn filter_above(
+    plan: Arc<dyn ExecutionPlan>,
+    expr: &Expr,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = plan.schema();
     let df_schema = DFSchema::try_from(schema.as_ref().clone())
         .map_err(|e| Error::internal(format!("build a filter schema for `{expr}`: {e}")))?;
@@ -625,11 +628,10 @@ mod tests {
     /// An Arrow field carrying a Lance field id, as a generation's schema and
     /// the table's both do.
     fn with_id(name: &str, data_type: DataType, id: i32) -> Field {
-        Field::new(name, data_type, true).with_metadata(
-            [(LANCE_FIELD_ID_KEY.to_string(), id.to_string())]
-                .into_iter()
-                .collect(),
-        )
+        Field::new(name, data_type, true).with_metadata(HashMap::from([(
+            LANCE_FIELD_ID_KEY.to_string(),
+            id.to_string(),
+        )]))
     }
 
     fn schema(fields: Vec<Field>) -> SchemaRef {

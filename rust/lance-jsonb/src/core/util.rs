@@ -66,6 +66,38 @@ impl<'a> JsonbItem<'a> {
 }
 
 impl<'a> RawJsonb<'a> {
+    /// Check the root framing of a JSONB value.
+    ///
+    /// This distinguishes encoded JSONB from JSON text without walking the
+    /// entries. Decoders still check the payloads they read.
+    ///
+    /// ```
+    /// use lance_jsonb::{OwnedJsonb, RawJsonb};
+    ///
+    /// let value: OwnedJsonb = r#"{"n":1}"#.parse().unwrap();
+    /// assert!(value.as_raw().check_root_header().is_ok());
+    /// assert!(RawJsonb::new(b"12345678").check_root_header().is_err());
+    /// ```
+    pub fn check_root_header(&self) -> Result<()> {
+        let (header_type, count) = self.read_header(0)?;
+        match header_type {
+            SCALAR_CONTAINER_TAG => self.read_scalar_payload(count).map(|_| ()),
+            ARRAY_CONTAINER_TAG if self.entry_count_fits(0, count) => Ok(()),
+            OBJECT_CONTAINER_TAG if self.entry_count_fits(0, 2 * count) => {
+                // '[' can look like the start of an object header. The first
+                // key entry of a nonempty object starts with a control byte
+                // that cannot appear in JSON text.
+                if self.data.starts_with(b"[")
+                    && self.read_u32(4)? & (JENTRY_IS_OFF_FLAG | JENTRY_TYPE_MASK) != STRING_TAG
+                {
+                    return Err(Error::InvalidJsonb);
+                }
+                Ok(())
+            }
+            _ => Err(Error::InvalidJsonb),
+        }
+    }
+
     /// Returns the type information of a JSONB data item
     ///
     /// # Returns
@@ -180,6 +212,12 @@ impl<'a> RawJsonb<'a> {
         Ok((header_type, header_len as usize))
     }
 
+    /// Whether `count` entries fit in the bytes after the 4-byte header at
+    /// `index`: every entry needs at least one 4-byte jentry.
+    pub(super) fn entry_count_fits(&self, index: usize, count: usize) -> bool {
+        count <= self.data.len().saturating_sub(index + 4) / 4
+    }
+
     #[cfg(test)]
     pub(crate) fn jentry_read_count() -> usize {
         JENTRY_READ_COUNT.get()
@@ -205,6 +243,26 @@ impl<'a> RawJsonb<'a> {
         };
         let data = self.slice(range)?;
         Ok((jentry, data))
+    }
+
+    pub(super) fn read_scalar_payload(&self, header_len: usize) -> Result<(JEntry, &'a [u8])> {
+        // Scalar headers carry no count. In particular, a text document
+        // starting with a space, double quote or digit is not such a header.
+        if header_len != 0 {
+            return Err(Error::InvalidJsonb);
+        }
+        let jentry = self.read_jentry(4)?;
+        let payload = self.data.get(8..).ok_or(Error::InvalidJsonb)?;
+        let valid_length = match jentry.type_code {
+            NULL_TAG | TRUE_TAG | FALSE_TAG => payload.is_empty(),
+            NUMBER_TAG | EXTENSION_TAG => !payload.is_empty(),
+            STRING_TAG => true,
+            _ => false,
+        };
+        if payload.len() != jentry.length as usize || !valid_length {
+            return Err(Error::InvalidJsonb);
+        }
+        Ok((jentry, payload))
     }
 
     pub(super) fn read_u32(&self, idx: usize) -> Result<u32> {
@@ -263,33 +321,33 @@ impl OwnedJsonb {
                     }
                     JsonbItem::Number(num) => match num {
                         NumberItem::Raw(data) => {
-                            let jentry = JEntry::make_number_jentry(data.len());
+                            let jentry = JEntry::make_number_jentry(data.len())?;
                             buf.write_u32::<BigEndian>(jentry.encoded())?;
                             buf.extend_from_slice(data);
                         }
                         NumberItem::Number(num) => {
                             let mut data = vec![];
                             let len = num.compact_encode(&mut data)?;
-                            let jentry = JEntry::make_number_jentry(len);
+                            let jentry = JEntry::make_number_jentry(len)?;
                             buf.write_u32::<BigEndian>(jentry.encoded())?;
                             buf.extend_from_slice(&data);
                         }
                     },
                     JsonbItem::String(s) => {
-                        let jentry = JEntry::make_string_jentry(s.len());
+                        let jentry = JEntry::make_string_jentry(s.len())?;
                         buf.write_u32::<BigEndian>(jentry.encoded())?;
                         buf.extend_from_slice(s.as_bytes());
                     }
                     JsonbItem::Extension(ext) => match ext {
                         ExtensionItem::Raw(data) => {
-                            let jentry = JEntry::make_extension_jentry(data.len());
+                            let jentry = JEntry::make_extension_jentry(data.len())?;
                             buf.write_u32::<BigEndian>(jentry.encoded())?;
                             buf.extend_from_slice(data);
                         }
                         ExtensionItem::Extension(ext) => {
                             let mut data = vec![];
                             let len = ext.compact_encode(&mut data)?;
-                            let jentry = JEntry::make_extension_jentry(len);
+                            let jentry = JEntry::make_extension_jentry(len)?;
                             buf.write_u32::<BigEndian>(jentry.encoded())?;
                             buf.extend_from_slice(&data);
                         }
@@ -385,16 +443,13 @@ impl Number {
 
     #[inline]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut len = bytes.len();
-        assert!(len > 0);
-        len -= 1;
-
-        let ty = bytes[0];
+        let (&ty, payload) = bytes.split_first().ok_or(Error::InvalidJsonbNumber)?;
+        let len = payload.len();
         let num = match ty {
-            NUMBER_ZERO => Self::UInt64(0),
-            NUMBER_NAN => Self::Float64(f64::NAN),
-            NUMBER_INF => Self::Float64(f64::INFINITY),
-            NUMBER_NEG_INF => Self::Float64(f64::NEG_INFINITY),
+            NUMBER_ZERO if len == 0 => Self::UInt64(0),
+            NUMBER_NAN if len == 0 => Self::Float64(f64::NAN),
+            NUMBER_INF if len == 0 => Self::Float64(f64::INFINITY),
+            NUMBER_NEG_INF if len == 0 => Self::Float64(f64::NEG_INFINITY),
             NUMBER_INT => match len {
                 1 => Self::Int64(i8::from_be_bytes(bytes[1..].try_into().unwrap()) as i64),
                 2 => Self::Int64(i16::from_be_bytes(bytes[1..].try_into().unwrap()) as i64),
@@ -413,7 +468,9 @@ impl Number {
                     return Err(Error::InvalidJsonbNumber);
                 }
             },
-            NUMBER_FLOAT => Self::Float64(f64::from_be_bytes(bytes[1..].try_into().unwrap())),
+            NUMBER_FLOAT => Self::Float64(f64::from_be_bytes(
+                payload.try_into().map_err(|_| Error::InvalidJsonbNumber)?,
+            )),
             NUMBER_DECIMAL => match len {
                 9 => {
                     let value = i64::from_be_bytes(bytes[1..9].try_into().unwrap());
@@ -497,16 +554,10 @@ impl ExtensionValue<'_> {
 
     #[inline]
     pub(crate) fn decode(bytes: &[u8]) -> Result<ExtensionValue<'_>> {
-        let mut len = bytes.len();
-        assert!(len > 0);
-        len -= 1;
-
-        let ty = bytes[0];
+        let (&ty, payload) = bytes.split_first().ok_or(Error::InvalidJsonbExtension)?;
+        let len = payload.len();
         let val = match ty {
-            EXTENSION_BINARY => {
-                let v = &bytes[1..len + 1];
-                ExtensionValue::Binary(v)
-            }
+            EXTENSION_BINARY => ExtensionValue::Binary(payload),
             EXTENSION_DATE => {
                 if len != 4 {
                     return Err(Error::InvalidJsonbNumber);
@@ -572,4 +623,19 @@ pub(super) fn jentry_to_jsonb_item(jentry: JEntry, data: &[u8]) -> Result<JsonbI
         _ => return Err(Error::InvalidJsonb),
     };
     Ok(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    #[test]
+    fn test_payload_too_large_for_the_format_is_an_error() {
+        // One byte more than a JEntry's 28 bits describe.
+        let text = Cow::Owned("a".repeat(0x1000_0000));
+        let error = OwnedJsonb::from_item(JsonbItem::String(text)).unwrap_err();
+        assert!(error.to_string().contains("does not fit"), "{error}");
+    }
 }

@@ -413,7 +413,7 @@ impl AlpMiniBlockEncoder {
 
     /// Try a uniform row partition. Returning `None` rejects ALP for the whole page.
     #[cfg(feature = "bitpacking")]
-    pub(super) fn try_compress_rows(
+    pub(crate) fn try_compress_rows(
         &self,
         data: &FixedWidthDataBlock,
         rows_per_chunk: usize,
@@ -436,7 +436,7 @@ impl AlpMiniBlockEncoder {
     }
 
     #[cfg(not(feature = "bitpacking"))]
-    pub(super) fn try_compress_rows(
+    pub(crate) fn try_compress_rows(
         &self,
         _data: &FixedWidthDataBlock,
         _rows_per_chunk: usize,
@@ -1955,6 +1955,10 @@ impl MiniBlockDecompressor for AlpMiniBlockDecompressor {
         4
     }
 
+    fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
+        num_values.checked_mul(self.bits_per_value / 8)
+    }
+
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         if num_values == 0 {
             return Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
@@ -2328,6 +2332,22 @@ mod tests {
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::float32(32)]
+    #[case::float64(64)]
+    fn decoded_size_handles_empty_and_overflow(#[case] bits_per_value: u32) {
+        let decoder =
+            AlpMiniBlockDecompressor::from_description(&metadata::Alp { bits_per_value }).unwrap();
+        let width = u64::from(bits_per_value / 8);
+        let max_values = u64::MAX / width;
+        assert_eq!(decoder.decoded_size_bytes(0), Some(0));
+        assert_eq!(
+            decoder.decoded_size_bytes(max_values),
+            Some(max_values * width)
+        );
+        assert_eq!(decoder.decoded_size_bytes(max_values + 1), None);
+    }
 
     #[cfg_attr(coverage, coverage(off))]
     fn packed_zeros(count: usize, bits: u64, width: usize, is_padded: bool) -> LanceBuffer {

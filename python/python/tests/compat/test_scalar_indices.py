@@ -10,6 +10,7 @@ and written by other versions.
 """
 
 import dataclasses
+import json
 import os
 import shutil
 from pathlib import Path
@@ -1073,6 +1074,117 @@ class ZonemapBloomfilterIndex(UpgradeDowngradeTest):
         return version.startswith("0.")
 
 
+@compat_test(min_version="14.0.0")
+class ZonemapConfigSeedNestedNameIndex(UpgradeDowngradeTest):
+    """Test a ZONEMAP index on a nested column named like a top-level column.
+
+    With `lance.zone_write_seeds.enabled`, writers store a seed for top-level
+    `val` but none for nested `st.val`. Index maintenance must not use the
+    seed of `val` for the index on `st.val`. Maintenance clients before
+    14.0.0 resolved seeds by leaf name, so those versions are excluded.
+
+    Both columns are strings, so the index defaults to `use_seeds=True`. The
+    filters reach the appended rows, whose zones would carry the bounds of
+    `val` if its seed were used.
+    """
+
+    APPENDED = "st.val >= 'z0010'"
+    FILTERS = [
+        "st.val == 'z0005'",
+        "st.val == 'z0015'",
+        "st.val == 'a0015'",
+        "st.val >= 'z0005' AND st.val < 'z0012'",
+        APPENDED,
+    ]
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    @staticmethod
+    def _table(ids):
+        return pa.table(
+            {
+                "val": pa.array([f"a{i:04d}" for i in ids], type=pa.string()),
+                "st": pa.StructArray.from_arrays(
+                    [pa.array([f"z{i:04d}" for i in ids], type=pa.string())],
+                    names=["val"],
+                ),
+            }
+        )
+
+    def create(self):
+        """Create the dataset and index `st.val`."""
+        shutil.rmtree(self.path, ignore_errors=True)
+        dataset = lance.write_dataset(
+            self._table(range(10)),
+            self.path,
+            data_storage_version=safe_data_storage_version(self.compat_version),
+        )
+        dataset.create_scalar_index("st.val", "ZONEMAP")
+
+    def skip_downgrade(self, version: str) -> bool:
+        # Older versions skip an index created by the current version, so
+        # they would run no maintenance on it.
+        return True
+
+    def _append_seeded_fragment(self):
+        """Append a fragment with a configured seed for `val`, not optimized."""
+        from lance.file import LanceFileReader
+
+        ds = lance.dataset(self.path)
+        ds.update_config({"lance.zone_write_seeds.enabled": "true"})
+        known = {fragment.fragment_id for fragment in ds.get_fragments()}
+        start = ds.count_rows()
+        ds.insert(self._table(range(start, start + 10)))
+        ds = lance.dataset(self.path)
+        (fragment,) = [f for f in ds.get_fragments() if f.fragment_id not in known]
+        (data_file,) = fragment.data_files()
+        metadata = (
+            LanceFileReader(str(Path(self.path) / "data" / data_file.path))
+            .metadata()
+            .schema.metadata
+        )
+        assert b"lance.seed.val" in (metadata or {})
+
+    def _check_filters(self):
+        ds = lance.dataset(self.path)
+        for filter in self.FILTERS:
+            expected = ds.to_table(filter=filter, use_scalar_index=False).num_rows
+            assert ds.to_table(filter=filter).num_rows == expected, filter
+        explain = ds.scanner(filter=self.APPENDED).explain_plan()
+        assert "ScalarIndexQuery" in explain, explain
+
+    def check_read(self):
+        """Indexed filters on `st.val` match a scan."""
+        self._check_filters()
+
+    def check_write(self):
+        """Hand a seeded fragment to the older version's index maintenance.
+
+        The current version only appends a fragment that carries a configured
+        seed for `val`. It does not optimize, which would replace the index
+        the older version created with one that version skips. The older
+        version then appends, optimizes its own index over the seeded
+        fragment, and compares indexed results with a scan.
+        """
+        if not self._running_in_old_venv:
+            self._append_seeded_fragment()
+            self._check_filters()
+            return
+        ds = lance.dataset(self.path)
+        start = ds.count_rows()
+        ds.insert(self._table(range(start, start + 10)))
+        ds.optimize.optimize_indices()
+        ds = lance.dataset(self.path)
+        covered = set()
+        for index in ds.list_indices():
+            covered |= set(index["fragment_ids"])
+        fragments = {fragment.fragment_id for fragment in ds.get_fragments()}
+        assert fragments <= covered, (fragments, covered)
+        self._check_filters()
+        assert ds.to_table(filter=self.APPENDED).num_rows == start
+
+
 @compat_test(min_version="0.36.0")
 class JsonIndex(UpgradeDowngradeTest):
     """Test JSON index compatibility (introduced in 0.36.0)."""
@@ -1398,6 +1510,204 @@ def test_keys_only_index_transactions_with_older_release(venv_factory, tmp_path)
     venv_factory.get_venv("13.0.0").execute_method(
         case, "check_commit_then_drop_transactions"
     )
+
+
+class CoveredFtsIndex(UpgradeDowngradeTest):
+    def __init__(self, path: Path):
+        self.path = path
+
+    def plain_scan(self):
+        assert lance.dataset(self.path).to_table(columns=["_doc_index_0"]).num_rows == 6
+
+    def rename_identifier(self):
+        ds = lance.dataset(self.path)
+        ds.prewarm_index("text_idx")
+        initial = ds.to_table(columns=["_doc_index_0"], full_text_query="alpha")
+        assert initial["_doc_index_0"].to_pylist() == ["before"]
+        ds.alter_columns({"path": "_doc_index_0", "name": "business_id"})
+
+    def update_identifier(self):
+        ds = lance.dataset(self.path)
+        ds.update({"business_id": "'after'"}, where="business_id = 'before'")
+
+    def update_unindexed_field(self):
+        ds = lance.dataset(self.path)
+        ds.update({"other": "8"}, where="business_id = 'before'")
+
+    def read_v4_with_older_reader(self):
+        scan = lance.dataset(self.path).scanner(
+            columns=["business_id"],
+            with_row_id=True,
+            full_text_query={"query": "needle", "columns": ["text"]},
+        )
+        assert "FlatMatchQuery" in scan.explain_plan()
+        result = scan.to_table()
+        assert result["business_id"].to_pylist() == ["before"]
+        assert result["_rowid"].to_pylist() == [1]
+
+    def compact(self):
+        ds = lance.dataset(self.path)
+        metrics = ds.optimize.compact_files(target_rows_per_fragment=20, num_threads=1)
+        assert metrics.fragments_removed > 0
+
+
+@pytest.mark.compat
+@pytest.mark.parametrize(
+    ("covered", "version"),
+    [
+        (False, "13.0.0"),
+        (True, "13.0.0"),
+        (False, "14.0.3"),
+        (True, "14.0.3"),
+        (True, "15.0.0"),
+    ],
+)
+def test_fts_covering_with_older_writers(
+    venv_factory, tmp_path, covered, version, record_property
+):
+    evidence = run_fts_covering_old_writer_case(
+        venv_factory.get_venv(version), tmp_path, covered
+    )
+    record_property("fts_manifest_history", json.dumps(evidence))
+
+
+def run_fts_covering_old_writer_case(old, tmp_path, covered=True):
+    case = CoveredFtsIndex(tmp_path / "data.lance")
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "text": ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"],
+                "_doc_index_0": [
+                    "before",
+                    "keep-b",
+                    "keep-g",
+                    None,
+                    "repeat",
+                    "repeat",
+                ],
+            }
+        ),
+        case.path,
+        max_rows_per_file=1,
+        data_storage_version="2.1",
+    )
+    ds.create_scalar_index(
+        "text",
+        "FTS",
+        block_size=128,
+        format_version=2,
+        covering_columns=["_doc_index_0"] if covered else [],
+    )
+    before_version = ds.version
+    if covered and old.version in {"13.0.0", "14.0.3"}:
+        with pytest.raises(RuntimeError, match="cannot be read by this version"):
+            old.execute_method(case, "plain_scan")
+        with pytest.raises(RuntimeError, match="cannot be read by this version"):
+            old.execute_method(case, "rename_identifier")
+        assert lance.dataset(case.path).version == before_version
+        return {
+            "plain_scan": "refused",
+            "maintenance": "refused",
+            "version": before_version,
+        }
+    old.execute_method(case, "plain_scan")
+    old.execute_method(case, "rename_identifier")
+    renamed = lance.dataset(case.path)
+    renamed_result = renamed.to_table(columns=["business_id"], full_text_query="alpha")
+    assert renamed_result["business_id"].to_pylist() == ["before"]
+    old.execute_method(case, "update_identifier")
+    history = []
+    for compacted in (False, True):
+        if compacted:
+            old.execute_method(case, "compact")
+        latest = lance.dataset(case.path)
+        live = {frag.fragment_id for frag in latest.get_fragments()}
+        coverage = {
+            segment.uuid: sorted(live.intersection(segment.fragment_ids))
+            for index in latest.describe_indices()
+            if index.name == "text_idx"
+            for segment in index.segments
+        }
+        history.append(
+            {"version": latest.version, "live": sorted(live), "coverage": coverage}
+        )
+        for term, value in [("alpha", "after"), ("beta", "keep-b"), ("delta", None)]:
+            hits = latest.to_table(
+                columns=["business_id"],
+                full_text_query={"query": term, "columns": ["text"]},
+            )
+            assert hits["business_id"].to_pylist() == [value]
+    if covered:
+        assert any(history[0]["coverage"].values())
+        assert not any(history[1]["coverage"].values())
+    original = lance.dataset(case.path, version=before_version)
+    assert original.to_table(columns=["_doc_index_0"], full_text_query="alpha")[
+        "_doc_index_0"
+    ].to_pylist() == ["before"]
+    return history
+
+
+@pytest.mark.compat
+@pytest.mark.parametrize("update_payload", [False, True])
+def test_v15_update_with_row_address_fts_covering(
+    venv_factory, tmp_path, update_payload
+):
+    case = CoveredFtsIndex(tmp_path / "data.lance")
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "text": ["other", "needle", "third"],
+                "business_id": ["other", "before", "last"],
+                "other": [0, 1, 2],
+            }
+        ),
+        case.path,
+        enable_stable_row_ids=True,
+        max_rows_per_file=1,
+        data_storage_version="2.1",
+    )
+    ds.create_scalar_index("text", "FTS", covering_columns=["business_id"])
+    original_version = ds.version
+    old = venv_factory.get_venv("15.0.0")
+    old.execute_method(case, "read_v4_with_older_reader")
+    old.execute_method(
+        case, "update_identifier" if update_payload else "update_unindexed_field"
+    )
+
+    def verify(version, value):
+        latest = lance.dataset(case.path, version=version, session=lance.Session())
+        expected = latest.to_table(
+            columns=["business_id"], filter="text = 'needle'", with_row_id=True
+        )
+        result = latest.to_table(
+            columns=["business_id"],
+            with_row_id=True,
+            full_text_query={"query": "needle", "columns": ["text"]},
+        )
+        assert expected["business_id"].to_pylist() == [value]
+        assert expected["_rowid"].to_pylist() == [1]
+        assert result.select(expected.column_names).equals(expected)
+
+    value = "after" if update_payload else "before"
+    verify(None, value)
+    updated_version = lance.dataset(case.path).version
+    old.execute_method(case, "compact")
+    verify(None, value)
+    # A current writer copying the v15 index metadata into another manifest
+    # must not certify coverage of fragments the index never searched.
+    latest = lance.dataset(case.path, session=lance.Session())
+    latest.update_metadata({"checkpoint": "after_v15_compact"})
+    verify(None, value)
+    # Restore the old writer's post-update version, where the moved fragment
+    # can still be listed as covered by the original postings.
+    restored = lance.dataset(
+        case.path, version=updated_version, session=lance.Session()
+    )
+    restored.restore()
+    verify(None, value)
+    restored.optimize.optimize_indices(index_names=["text_idx"])
+    verify(None, value)
+    verify(original_version, "before")
 
 
 @compat_test(min_version="0.39.0")

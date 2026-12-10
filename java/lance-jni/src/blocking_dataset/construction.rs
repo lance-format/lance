@@ -4,8 +4,9 @@
 use super::conversions::extract_namespace_info;
 use super::refs::transform_jref_to_ref;
 use super::{BlockingDataset, NATIVE_DATASET};
+use crate::arrow_compat::{narrow_reader_for_lance, reject_java_narrow_decimals};
 use crate::block_on;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, catch_panic};
 use crate::ffi::JNIEnvExt;
 use crate::session::session_from_handle;
 use crate::traits::{FromJObjectWithEnv, FromJString, IntoJava, import_vec_to_rust};
@@ -13,7 +14,7 @@ use crate::utils::{
     extract_base_store_params, extract_storage_options, extract_write_params, to_rust_map,
 };
 use arrow::array::RecordBatchReader;
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Schema};
 use arrow::ffi::FFI_ArrowSchema;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
@@ -21,10 +22,11 @@ use arrow::record_batch::RecordBatchIterator;
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JString, JValue};
 use jni::sys::{jboolean, jlong};
+use lance::Error as LanceError;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::transaction::Operation;
-use lance::dataset::{Dataset, ReadParams, WriteParams};
+use lance::dataset::{Dataset, ReadParams, WriteDestination, WriteMode, WriteParams};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::io::{ObjectStore, ObjectStoreParams};
 use lance::session::Session as LanceSession;
@@ -104,12 +106,12 @@ impl BlockingDataset {
         )?)
     }
 
-    pub fn write(
+    pub fn write<'a>(
         reader: impl RecordBatchReader + Send + 'static,
-        uri: &str,
+        dest: impl Into<WriteDestination<'a>>,
         params: Option<WriteParams>,
     ) -> Result<Self> {
-        let inner = block_on(Dataset::write(reader, uri, params))?;
+        let inner = block_on(Dataset::write(reader, dest, params))?;
         Ok(Self { inner })
     }
 
@@ -312,6 +314,7 @@ fn inner_create_with_ffi_schema<'local>(
         blob_pack_file_size_threshold,
         file_write_options,
         reader,
+        false, // Schema only, no Java-produced data to narrow or reject
         None,  // No namespace for schema-only creation
         false, // No managed versioning for schema-only creation
     )
@@ -446,8 +449,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     table_id_obj: JObject,                         // List<String> (can be null)
     namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
 ) -> JObject<'local> {
-    ok_or_throw!(
-        env,
+    // Schema inference resumes worker panics here; unwinding across JNI would abort the JVM.
+    let result = catch_panic("creating a dataset from an Arrow FFI stream", || {
         inner_create_with_ffi_stream(
             &mut env,
             arrow_array_stream_addr,
@@ -470,7 +473,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             table_id_obj,
             namespace_client_managed_versioning != 0,
         )
-    )
+    });
+    ok_or_throw!(env, result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -520,9 +524,56 @@ fn inner_create_with_ffi_stream<'local>(
         blob_pack_file_size_threshold,
         file_write_options,
         reader,
+        true,
         namespace_info,
         namespace_client_managed_versioning,
     )
+}
+
+type BoxedReader = Box<dyn RecordBatchReader + Send>;
+
+/// Resolves the stream a Java caller wants to write, before it reaches the Lance writer.
+///
+/// Arrow Java has no 32/64-bit decimal vector, so a Java stream never carries real
+/// Decimal32/64 data. For an append, Decimal128 columns that line up with a Decimal32/64 column
+/// of the existing dataset are narrowed to it. Every other mode, and an append that creates the
+/// dataset, rejects Decimal32/64 in the stream.
+///
+/// Returns the stream to write and, when the dataset exists, the handle to write into so it is
+/// not opened twice.
+fn prepare_java_stream(
+    reader: BoxedReader,
+    path: &str,
+    params: &WriteParams,
+) -> Result<(BoxedReader, Option<Arc<Dataset>>)> {
+    let source = reader.schema();
+    reject_java_narrow_decimals(&source)?;
+    if !matches!(params.mode, WriteMode::Append)
+        || !source
+            .fields()
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Decimal128(..)))
+        // The URI writer checks that s3+ddb and a custom commit handler
+        // are mutually exclusive; the dataset-handle writer skips that check.
+        || (params.commit_handler.is_some() && path.starts_with("s3+ddb"))
+    {
+        return Ok((reader, None));
+    }
+
+    let existing = block_on(
+        DatasetBuilder::from_uri(path)
+            .with_write_params(params.clone())
+            .load(),
+    );
+    match existing {
+        Ok(dataset) => {
+            let target: Schema = dataset.schema().into();
+            let reader = narrow_reader_for_lance(reader, &target)?;
+            Ok((reader, Some(Arc::new(dataset))))
+        }
+        Err(LanceError::DatasetNotFound { .. } | LanceError::NotFound { .. }) => Ok((reader, None)),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Creates a dataset from a record batch reader.
@@ -549,6 +600,7 @@ fn create_dataset<'local>(
     blob_pack_file_size_threshold: JObject,
     file_write_options: JObject,
     reader: impl RecordBatchReader + Send + 'static,
+    is_java_stream: bool, // Whether `reader` carries data produced by Arrow Java
     namespace_info: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
     namespace_client_managed_versioning: bool,
 ) -> Result<JObject<'local>> {
@@ -612,7 +664,15 @@ fn create_dataset<'local>(
         });
     }
 
-    let dataset = BlockingDataset::write(reader, &path_str, Some(write_params))?;
+    let dataset = if is_java_stream {
+        let (reader, existing) = prepare_java_stream(Box::new(reader), &path_str, &write_params)?;
+        match existing {
+            Some(existing) => BlockingDataset::write(reader, existing, Some(write_params))?,
+            None => BlockingDataset::write(reader, &path_str, Some(write_params))?,
+        }
+    } else {
+        BlockingDataset::write(reader, &path_str, Some(write_params))?
+    };
     dataset.into_java(env)
 }
 
@@ -723,7 +783,7 @@ fn inner_open_native<'local>(
     namespace_client_managed_versioning: bool, // Whether namespace manages versioning
 ) -> Result<JObject<'local>> {
     let path_str: String = path.extract(env)?;
-    let version = env.get_u64_opt(&version_obj)?;
+    let version = env.get_u64_bits_opt(&version_obj)?;
     // ReadOptions.Builder rejects setting both, so at most one of them is present.
     let reference = env
         .get_optional(&ref_obj, |env, jref| transform_jref_to_ref(jref, env))?
@@ -770,4 +830,29 @@ fn inner_open_native<'local>(
         namespace_client_managed_versioning,
     )?;
     dataset.into_java(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::Field;
+    use lance_table::io::commit::RenameCommitHandler;
+
+    #[test]
+    fn append_with_conflicting_commit_handlers_leaves_validation_to_uri_writer() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "amount",
+            DataType::Decimal128(18, 2),
+            true,
+        )]));
+        let reader = Box::new(RecordBatchIterator::new(std::iter::empty(), schema));
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            commit_handler: Some(Arc::new(RenameCommitHandler)),
+            ..Default::default()
+        };
+        // An incomplete URI makes an early dataset open fail without network I/O.
+        let (_, existing) = prepare_java_stream(reader, "s3+ddb://", &params).unwrap();
+        assert!(existing.is_none());
+    }
 }

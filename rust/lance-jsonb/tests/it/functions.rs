@@ -24,6 +24,10 @@ use lance_jsonb::Timestamp;
 use lance_jsonb::TimestampTz;
 use lance_jsonb::Value;
 use lance_jsonb::from_raw_jsonb;
+use lance_jsonb::jsonpath::Expr;
+use lance_jsonb::jsonpath::JsonPath;
+use lance_jsonb::jsonpath::Path;
+use lance_jsonb::jsonpath::PathValue;
 use lance_jsonb::jsonpath::Selector;
 use lance_jsonb::jsonpath::parse_json_path;
 use lance_jsonb::parse_value;
@@ -398,6 +402,18 @@ fn test_select_by_filter_wildcard_compare() {
             r#"$.a == 1 || $.b == 2"#,
             vec![r#"null"#],
         ),
+        // Converting the integer to f64 would round it to the filter value.
+        (
+            r#"{"items":[{"n":9007199254740992},{"n":9007199254740993}]}"#,
+            r#"$.items[*]?(@.n == 9007199254740992.0)"#,
+            vec![r#"{"n":9007199254740992}"#],
+        ),
+        // The float's exact integer value differs from its shortest rendering.
+        (
+            r#"{"items":[{"n":1000000000000000100},{"n":1000000000000000128}]}"#,
+            r#"$.items[*]?(@.n == 1000000000000000128.0)"#,
+            vec![r#"{"n":1000000000000000128}"#],
+        ),
         // unknown || false is still unknown, and true && unknown is too.
         (
             r#"{"a":0,"b":"y"}"#,
@@ -494,6 +510,69 @@ fn test_array_elements_stops_after_a_decode_error() {
     assert!(elements.next().unwrap().is_err());
     assert!(elements.next().is_none());
     assert_eq!(elements.size_hint(), (0, Some(0)));
+}
+
+#[test]
+fn test_get_by_index_reports_a_decode_error_before_the_index() {
+    // Two declared elements; the first string's payload is missing. Asking
+    // for the second reports the corrupt data rather than a missing element,
+    // which is what `nth` returned once a failed read ended the iterator.
+    let bytes = [0x80, 0, 0, 2, 0x10, 0, 0, 1, 0, 0, 0, 0];
+    assert!(matches!(
+        RawJsonb::new(&bytes).get_by_index(1),
+        Err(Error::InvalidJsonb)
+    ));
+
+    // An index past the declared length is still a missing element.
+    assert_eq!(RawJsonb::new(&bytes).get_by_index(2).unwrap(), None);
+}
+
+#[test]
+fn test_json_text_is_not_decoded_as_jsonb() {
+    // A JSON document starting with `"` or a digit lands inside the JSONB
+    // scalar header range. Its jentry is not a valid scalar entry, so these
+    // bytes are rejected instead of decoded as false/true/null.
+    for text in [
+        br#""2024-01-01""#.as_slice(),
+        b"12345678".as_slice(),
+        b"1234\n\n\n\n".as_slice(),
+    ] {
+        let raw_jsonb = RawJsonb::new(text);
+        assert!(raw_jsonb.try_to_string().is_err(), "{raw_jsonb:?}");
+        assert_eq!(
+            raw_jsonb.to_string(),
+            String::from_utf8_lossy(text),
+            "{raw_jsonb:?}"
+        );
+    }
+}
+
+#[test]
+fn test_check_root_header_distinguishes_jsonb_from_text() {
+    for text in [
+        r#"{"a": [1, "two", null, true, {}, []], "b": 2.5}"#,
+        r#"[0, -1, 3.25, 1e300]"#,
+        r#""s""#,
+        "true",
+        "[]",
+        "{}",
+    ] {
+        let owned: OwnedJsonb = text.parse().unwrap();
+        assert!(owned.as_raw().check_root_header().is_ok(), "{text}");
+    }
+
+    // '[' overlaps the object header range. Whitespace, quotes and digits
+    // overlap the scalar header range.
+    for text in [
+        br#"{"a": 1}"#.as_slice(),
+        b"[1, 2, 3]".as_slice(),
+        b"    null".as_slice(),
+        br#""2024-01-01""#.as_slice(),
+        b"12345678".as_slice(),
+        b"1234\n\n\n\n".as_slice(),
+    ] {
+        assert!(RawJsonb::new(text).check_root_header().is_err(), "{text:?}");
+    }
 }
 
 #[test]
@@ -1057,6 +1136,121 @@ fn test_to_string() {
 
         let res = raw_jsonb.to_string();
         assert_eq!(res, expect);
+    }
+}
+
+/// Stored decimal bytes carry their scale as one byte, which need not be one
+/// the crate's own encoders produce. Formatting such a number as text has to
+/// produce text rather than panic. (`RawJsonb::to_string` takes the serde
+/// path, which writes a decimal as a float.)
+#[test]
+fn test_decimal_bytes_with_any_scale_display() {
+    // A scalar whose payload is a Decimal64: the NUMBER_DECIMAL tag, an i64
+    // coefficient and a scale byte.
+    let mut bytes = vec![0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x0A, 0x70];
+    bytes.extend_from_slice(&1i64.to_be_bytes());
+    bytes.push(200);
+    let owned = OwnedJsonb::from(bytes.clone());
+    let number = owned.as_raw().as_number().unwrap().unwrap();
+    assert_eq!(number.to_string(), format!("0.{}1", "0".repeat(199)));
+    // The serde path is not allowed to panic either.
+    let _ = owned.to_string();
+    assert!(serde_json::to_string(&owned.as_raw()).is_ok());
+
+    // The most negative coefficient.
+    let n = bytes.len();
+    bytes[n - 9..n - 1].copy_from_slice(&i64::MIN.to_be_bytes());
+    bytes[n - 1] = 1;
+    let owned = OwnedJsonb::from(bytes);
+    assert_eq!(
+        owned.as_raw().as_number().unwrap().unwrap().to_string(),
+        "-922337203685477580.8"
+    );
+}
+
+/// A JEntry describes up to 2^28 - 1 payload bytes. A longer value cannot be
+/// stored; it has to be reported, not written with a length that spills into
+/// the type code and reads back as another kind of value.
+#[test]
+fn test_value_too_large_for_the_format_is_an_error() {
+    let text = "a".repeat(0x1000_0000);
+    let error = Value::String(Cow::Borrowed(&text))
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+
+    let error = Value::Array(vec![Value::String(Cow::Borrowed(&text))])
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+
+    // A path built in Rust can hold such a literal; selecting it reports the
+    // error instead of panicking.
+    let path = JsonPath {
+        paths: vec![Path::Expr(Box::new(Expr::Value(Box::new(
+            PathValue::String(Cow::Borrowed(&text)),
+        ))))],
+    };
+    let root: OwnedJsonb = "{}".parse().unwrap();
+    let error = Selector::new(root.as_raw())
+        .select_value(&path)
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+}
+
+/// A timestamp with an offset orders by its UTC instant: an earlier instant
+/// with a positive offset sorts before a later one in UTC.
+#[test]
+fn test_timestamp_tz_orders_by_instant() {
+    let earlier_east = TimestampTz {
+        offset: 8 * 3600,
+        value: 0,
+    };
+    let later_utc = TimestampTz {
+        offset: 0,
+        value: 3_600_000_000,
+    };
+    assert_eq!(earlier_east.cmp(&later_utc), Ordering::Less);
+    assert_eq!(later_utc.cmp(&earlier_east), Ordering::Greater);
+
+    let earlier_bytes = Value::TimestampTz(earlier_east).to_vec();
+    let later_bytes = Value::TimestampTz(later_utc).to_vec();
+    let earlier = RawJsonb::new(&earlier_bytes);
+    let later = RawJsonb::new(&later_bytes);
+    assert_eq!(earlier.cmp(&later), Ordering::Less);
+    assert_eq!(later.cmp(&earlier), Ordering::Greater);
+
+    // The same instant in two zones stays distinct, adjacent in offset order.
+    let utc = TimestampTz {
+        offset: 0,
+        value: 0,
+    };
+    let plus_one_hour = TimestampTz {
+        offset: 3600,
+        value: 0,
+    };
+    assert_eq!(utc.cmp(&plus_one_hour), Ordering::Less);
+    assert_ne!(utc, plus_one_hour);
+    assert_eq!(utc.cmp(&utc.clone()), Ordering::Equal);
+}
+
+/// `char` is one character, not one byte: a single non-ASCII character is a
+/// valid `char`.
+#[test]
+fn test_deserialize_char_counts_characters() {
+    for (json, expected) in [
+        (r#""a""#, Some('a')),
+        (r#""é""#, Some('é')),
+        (r#""中""#, Some('中')),
+        (r#""ab""#, None),
+        (r#""""#, None),
+    ] {
+        let owned = json.parse::<OwnedJsonb>().unwrap();
+        assert_eq!(
+            from_raw_jsonb::<char>(&owned.as_raw()).ok(),
+            expected,
+            "{json}"
+        );
     }
 }
 

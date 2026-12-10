@@ -963,8 +963,11 @@ mod tests {
         #[case] local_source: bool,
     ) -> Result<()> {
         let dir = TempStrDir::default();
+        let local_clone_dir = TempStrDir::default();
+        let local_clone_url = url::Url::from_directory_path(local_clone_dir.as_str()).unwrap();
+        let object_store_clone_uri = format!("file-object-store://{}", local_clone_url.path());
         let (source_uri, clone_uri) = if local_source {
-            (dir.as_str(), "memory:///fanout-clone")
+            (dir.as_str(), object_store_clone_uri.as_str())
         } else {
             ("memory:///fanout-source", dir.as_str())
         };
@@ -2393,15 +2396,33 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::plain(false)]
+    #[case::json(true)]
     #[tokio::test]
-    async fn test_ngram_segment_merge_rebuilds_after_deferred_compaction() {
+    async fn test_ngram_segment_merge_rebuilds_after_deferred_compaction(#[case] json: bool) {
         let test_dir = TempStrDir::default();
-        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "text",
-            arrow_schema::DataType::Utf8,
-            true,
-        )]));
-        let make_batch = |values| {
+        let mut field = arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, true);
+        if json {
+            field = field.with_metadata(std::collections::HashMap::from([(
+                lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+            )]));
+        }
+        let schema = Arc::new(arrow_schema::Schema::new(vec![field]));
+        let make_batch = |values: Vec<Option<&str>>| {
+            let values = values
+                .into_iter()
+                .map(|value| {
+                    value.map(|value| {
+                        if json {
+                            serde_json::json!({"x": value}).to_string()
+                        } else {
+                            value.to_string()
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
             arrow_array::RecordBatch::try_new(
                 schema.clone(),
                 vec![Arc::new(arrow_array::StringArray::from(values))],
@@ -2440,11 +2461,23 @@ mod tests {
         .await
         .unwrap();
 
-        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram);
+        let (index_type, params) = if json {
+            (
+                IndexType::Scalar,
+                ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+                    "path": "x", "target_index_type": "ngram",
+                })),
+            )
+        } else {
+            (
+                IndexType::NGram,
+                ScalarIndexParams::for_builtin(BuiltinIndexType::NGram),
+            )
+        };
         let mut segments = Vec::new();
         for fragment in dataset.get_fragments() {
             segments.push(
-                CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::NGram, &params)
+                CreateIndexBuilder::new(&mut dataset, &["text"], index_type, &params)
                     .name("text_ngram".to_string())
                     .fragments(vec![fragment.id() as u32])
                     .execute_uncommitted()
@@ -2456,7 +2489,7 @@ mod tests {
         dataset
             .create_index(
                 &["text"],
-                IndexType::NGram,
+                index_type,
                 Some("compaction_guard".to_string()),
                 &params,
                 false,
@@ -2478,21 +2511,44 @@ mod tests {
         assert!(metrics.fragments_removed > 0 && metrics.fragments_added > 0);
         assert!(dataset.version().version > source_version);
 
-        let direct_commit_err = dataset
-            .commit_existing_index_segments("text_ngram_direct", "text", segments.clone())
-            .await
-            .unwrap_err();
-        assert!(
-            direct_commit_err
-                .to_string()
-                .contains("must be rebuilt or merged")
-        );
+        if !json {
+            let direct_commit_err = dataset
+                .commit_existing_index_segments("text_ngram_direct", "text", segments.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                direct_commit_err
+                    .to_string()
+                    .contains("must be rebuilt or merged")
+            );
+        }
 
+        let old_postings: Vec<_> = segments
+            .iter()
+            .map(|segment| {
+                format!(
+                    "{}/{}",
+                    segment.uuid,
+                    lance_index::scalar::ngram::POSTINGS_FILENAME,
+                )
+            })
+            .collect();
+        let store = dataset.object_store(None).await.unwrap();
+        store.io_stats_incremental();
         let rebuild_version = dataset.version().version;
         let merged = dataset
             .merge_existing_index_segments(segments)
             .await
             .unwrap();
+        let reads = store.io_stats_incremental();
+        assert!(
+            reads.requests.iter().all(|request| {
+                old_postings
+                    .iter()
+                    .all(|file| !request.path.as_ref().ends_with(file))
+            }),
+            "rebuilding must not read the old postings"
+        );
         assert_eq!(merged.dataset_version, rebuild_version);
         dataset
             .commit_existing_index_segments("text_ngram", "text", vec![merged])
@@ -2511,18 +2567,45 @@ mod tests {
             open_named_scalar_index(&dataset, "text", "text_ngram", &NoOpMetricsCollector)
                 .await
                 .unwrap();
+        let query = lance_index::scalar::TextQuery::StringContains("needle".to_string());
+        let query: Arc<dyn lance_index::scalar::AnyQuery> = if json {
+            Arc::new(lance_index::scalar::json::JsonQuery::new(
+                Arc::new(query),
+                "x".into(),
+            ))
+        } else {
+            Arc::new(query)
+        };
         let result = logical
-            .search(
-                &lance_index::scalar::TextQuery::StringContains("needle".to_string()),
-                &NoOpMetricsCollector,
-            )
+            .search(query.as_ref(), &NoOpMetricsCollector)
             .await
             .unwrap();
         let row_addrs = match result {
             SearchResult::AtMost(row_addrs) => row_addrs,
             other => panic!("expected AtMost result from ngram, got {other:?}"),
         };
-        assert_eq!(row_addrs.true_rows().row_addrs().unwrap().count(), 2);
+
+        let predicate = if json {
+            "contains(json_get_string(text, 'x'), 'needle')"
+        } else {
+            "contains(text, 'needle')"
+        };
+        let expected = dataset
+            .scan()
+            .use_scalar_index(false)
+            .with_row_address()
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_addrs: RowAddrTreeMap = expected[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(row_addrs.true_rows(), expected_addrs);
     }
 
     #[tokio::test]
@@ -2617,98 +2700,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fmindex_merge_single_segment_passthrough() {
-        let test_dir = TempStrDir::default();
-
-        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "text",
-            arrow_schema::DataType::Utf8,
-            false,
-        )]));
-        let write_params = crate::dataset::write::WriteParams {
-            max_rows_per_file: 4,
-            ..Default::default()
-        };
-        let batches = vec![
-            arrow_array::RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(arrow_array::StringArray::from(vec![
-                    "alpha beta gamma delta",
-                    "beta gamma delta epsilon",
-                    "gamma delta epsilon zeta",
-                    "delta epsilon zeta eta",
-                    "epsilon zeta eta theta",
-                    "zeta eta theta iota",
-                    "eta theta iota kappa",
-                    "theta iota kappa lambda",
-                ]))],
-            )
-            .unwrap(),
-        ];
-        let reader =
-            arrow_array::RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
-        let mut dataset = Dataset::write(reader, test_dir.as_str(), Some(write_params))
-            .await
-            .unwrap();
-
-        let fragments = dataset.get_fragments();
-        assert_eq!(fragments.len(), 2);
-        let fragment_ids: Vec<u32> = fragments.iter().map(|f| f.id() as u32).collect();
-
-        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
-        let segment = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Fm, &params)
-            .name("text_fmindex_single".to_string())
-            .fragments(fragment_ids.clone())
-            .execute_uncommitted()
-            .await
-            .unwrap();
-        let source_uuid = segment.uuid;
-
-        // A single segment whose coverage is fully live is reused, not rebuilt.
-        let merged = dataset
-            .merge_existing_index_segments(vec![segment])
-            .await
-            .unwrap();
-        assert_eq!(
-            merged.uuid, source_uuid,
-            "single-segment merge with unchanged coverage should reuse the segment"
-        );
-        assert_eq!(
-            merged
-                .fragment_bitmap
-                .as_ref()
-                .unwrap()
-                .iter()
-                .collect::<Vec<_>>(),
-            fragment_ids
-        );
-
-        dataset
-            .commit_existing_index_segments("text_fmindex_single", "text", vec![merged])
-            .await
-            .unwrap();
-
-        let logical = open_named_scalar_index(
-            &dataset,
-            "text",
-            "text_fmindex_single",
-            &NoOpMetricsCollector,
-        )
-        .await
-        .unwrap();
-        assert_eq!(logical.index_type(), IndexType::Fm);
-
-        let query = lance_index::scalar::TextQuery::StringContains("delta".to_string());
-        let result = logical.search(&query, &NoOpMetricsCollector).await.unwrap();
-        let row_addrs = match result {
-            SearchResult::Exact(row_addrs) => row_addrs,
-            other => panic!("expected exact result from fmindex, got {:?}", other),
-        };
-        assert_eq!(row_addrs.true_rows().row_addrs().unwrap().count(), 4);
-    }
-
-    #[tokio::test]
-    async fn test_fmindex_merge_single_segment_rebuilds_when_coverage_shrinks() {
+    async fn test_fmindex_merge_filters_retired_fragment_addresses() {
         let test_dir = TempStrDir::default();
 
         let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
@@ -2754,6 +2746,11 @@ mod tests {
             .await
             .unwrap();
         let source_uuid = segment.uuid;
+        let unchanged = dataset
+            .merge_existing_index_segments(vec![segment.clone()])
+            .await
+            .unwrap();
+        assert_eq!(unchanged.uuid, source_uuid);
 
         // Retire fragment 0: delete its rows and compact it away.
         dataset.delete("text = 'alpha beta gamma'").await.unwrap();
@@ -2780,14 +2777,14 @@ mod tests {
         );
         assert!(live_frags.contains(1), "fragment 1 should stay live");
 
-        // Coverage shrank, so even a single segment must be rebuilt.
+        // Filter the retired fragment without rebuilding its BWT.
         let merged = dataset
             .merge_existing_index_segments(vec![segment])
             .await
             .unwrap();
         assert_ne!(
             merged.uuid, source_uuid,
-            "shrunk coverage must trigger a rebuild"
+            "filtered partitions must be written to a new segment"
         );
         assert_eq!(
             merged

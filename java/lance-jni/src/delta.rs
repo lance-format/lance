@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::arrow_compat::widen_stream_for_java;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
 use crate::ffi::JNIEnvExt;
@@ -87,9 +88,9 @@ fn inner_native_build<'local>(
     begin_version_obj: JObject<'local>,
     end_version_obj: JObject<'local>,
 ) -> Result<JObject<'local>> {
-    let compared_against = env.get_u64_opt(&compared_against_obj)?;
-    let begin_version = env.get_u64_opt(&begin_version_obj)?;
-    let end_version = env.get_u64_opt(&end_version_obj)?;
+    let compared_against = env.get_u64_bits_opt(&compared_against_obj)?;
+    let begin_version = env.get_u64_bits_opt(&begin_version_obj)?;
+    let end_version = env.get_u64_bits_opt(&end_version_obj)?;
 
     let delta = {
         let dataset_guard =
@@ -163,7 +164,7 @@ fn inner_get_inserted_rows<'local>(
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
     let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_inserted_rows())?;
-    let ffi_stream = to_ffi_arrow_array_stream(stream, RT.handle().clone())?;
+    let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
@@ -187,7 +188,7 @@ fn inner_get_updated_rows<'local>(
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
     let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_updated_rows())?;
-    let ffi_stream = to_ffi_arrow_array_stream(stream, RT.handle().clone())?;
+    let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
@@ -214,7 +215,7 @@ fn inner_get_deleted_row_ids<'local>(
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
     let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_deleted_row_ids())?;
-    let ffi_stream = to_ffi_arrow_array_stream(stream, RT.handle().clone())?;
+    let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())

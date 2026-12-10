@@ -8,11 +8,11 @@
 use std::cmp::Reverse;
 use std::sync::Arc;
 
+use futures::future::try_join_all;
 use lance_core::Result;
 use lance_core::utils::tokio::spawn_cpu;
-use lance_select::RowAddrMask;
+use rayon::prelude::*;
 
-use super::super::documents::AddressKeyedDocuments;
 use super::super::query::{CombinedFieldsScoring, FtsSearchParams, Tokens};
 use super::super::scorer::CombinedFieldsBM25Scorer;
 use super::cursor::{LoadedSource, MaterializedTerm, build_materialized_term};
@@ -82,62 +82,98 @@ pub async fn combined_fields_search(
     let mask = prefilter.mask();
     let scoring = scoring.into();
 
-    // Load every term's postings across all columns, in the canonical
-    // column → index → partition order. The length sources are collected in that
-    // same order so `dl'` sums in the exact scan's order too (float addition is
-    // order-sensitive; matching the order keeps every score bit-identical).
-    let mut loaded: Vec<Vec<LoadedSource>> = (0..terms.len()).map(|_| Vec::new()).collect();
-    let mut length_sources: Vec<(f32, AddressKeyedDocuments, Arc<RowAddrMask>)> = Vec::new();
+    // Load every partition's docs and matching term postings concurrently,
+    // then assemble `loaded` and `length_sources` in canonical
+    // column → index → partition order so `dl'` and `tf'` float sums remain
+    // bit-identical to the sequential load order.
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
+    let mut partition_tasks = Vec::new();
     for column in columns {
         let weight = column.weight;
         for index in &column.indices {
-            let mask = index.restrict_mask(mask.clone());
+            let mask_seg = index.restrict_mask(mask.clone());
             for partition in &index.partitions {
-                let docs = partition.docs.address_keyed().await?;
+                let mask_part = mask_seg.clone();
+                let partition = partition.clone();
+                let io_stats = io_stats.clone();
                 let is_legacy = partition.is_legacy();
-                for (term_index, term) in terms.iter().enumerate() {
-                    let Some(token_id) = partition.tokens.get(term) else {
-                        continue;
-                    };
-                    let posting = partition
-                        .inverted_list
-                        .posting_list(token_id, false, metrics)
-                        .await?;
-                    loaded[term_index].push(LoadedSource {
-                        weight,
-                        docs: docs.clone(),
-                        is_legacy,
-                        posting,
-                        mask: mask.clone(),
+                let term_token_ids: Vec<(usize, u32)> = terms
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(term_index, term)| {
+                        partition.tokens.get(term).map(|tid| (term_index, tid))
+                    })
+                    .collect();
+                partition_tasks.push(async move {
+                    let posting_futs = term_token_ids.into_iter().map(|(term_index, token_id)| {
+                        let partition = partition.clone();
+                        async move {
+                            let posting = partition
+                                .inverted_list
+                                .posting_list(token_id, false, metrics)
+                                .await?;
+                            Result::Ok((term_index, posting))
+                        }
                     });
-                }
-                length_sources.push((weight, docs, mask.clone()));
+                    let (docs, postings) = tokio::try_join!(
+                        partition.docs.address_keyed_with_io_stats(io_stats),
+                        try_join_all(posting_futs),
+                    )?;
+                    Result::Ok((weight, docs, is_legacy, mask_part, postings))
+                });
             }
         }
     }
-    // Everything past the loads is uninterruptible CPU work: building and sorting
-    // a per-term `HashMap`, then the whole MAXSCORE loop with no await. Offload it
-    // so a large query cannot hold a DataFusion
-    // worker past a stream drop or task cancellation, matching how the
-    // single-column `InvertedIndex::bm25_search` dispatches its per-partition
-    // scoring and how `flat_combined_fields_search_stream` dispatches its own
-    // scoring loop. The `'static` closure clones the borrowed `scorer` (a handful
-    // of per-term statistics) and moves everything else in.
+    let partition_results = try_join_all(partition_tasks).await?;
+
+    let mut loaded: Vec<Vec<LoadedSource>> = (0..terms.len()).map(|_| Vec::new()).collect();
+    let mut length_sources = Vec::with_capacity(partition_results.len());
+    for (weight, docs, is_legacy, mask_part, postings) in partition_results {
+        for (term_index, posting) in postings {
+            loaded[term_index].push(LoadedSource {
+                weight,
+                docs: docs.clone(),
+                is_legacy,
+                posting,
+                mask: mask_part.clone(),
+            });
+        }
+        let bounds = docs.address_bounds();
+        length_sources.push((weight, docs, mask_part, bounds));
+    }
+
     let scorer = Arc::new(scorer.clone());
     let (top, _stats) = spawn_cpu(move || {
         // A segment that may not report `row_id` can still hold a stale length for it.
+        // Skip partitions whose closed `[min_addr, max_addr]` range cannot contain
+        // `row_id` before probing `AddressDocIdLookup`.
         let dl_prime = |row_id: u64| -> f32 {
-            length_sources
-                .iter()
-                .filter(|(_, _, mask)| mask.selected(row_id))
-                .map(|(weight, docs, _)| weight * docs.doc_length_at(row_id) as f32)
-                .sum()
+            let mut sum = 0.0_f32;
+            for (weight, docs, mask, bounds) in &length_sources {
+                if let Some((min_addr, max_addr)) = *bounds
+                    && (row_id < min_addr || row_id > max_addr)
+                {
+                    continue;
+                }
+                if mask.selected(row_id) {
+                    sum += weight * docs.doc_length_at(row_id) as f32;
+                }
+            }
+            sum
         };
-        let mut cursors: Vec<MaterializedTerm> = terms
-            .iter()
-            .zip(loaded)
-            .map(|(term, sources)| build_materialized_term(term, sources, &scorer))
-            .collect();
+        let mut cursors: Vec<MaterializedTerm> = if terms.len() > 1 {
+            terms
+                .par_iter()
+                .zip(loaded.into_par_iter())
+                .map(|(term, sources)| build_materialized_term(term, sources, &scorer))
+                .collect()
+        } else {
+            terms
+                .iter()
+                .zip(loaded)
+                .map(|(term, sources)| build_materialized_term(term, sources, &scorer))
+                .collect()
+        };
         combined_maxscore(&mut cursors, dl_prime, limit, scoring, &scorer)
     })
     .await?;

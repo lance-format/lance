@@ -17,7 +17,7 @@ use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, StorageOptions, StorageOptionsAccessor, WrappingObjectStore,
 };
 use lance_table::feature_flags::ensure_can_read_manifest;
-use lance_table::format::{BasePath, DataFile, Fragment, Manifest, pb};
+use lance_table::format::{BasePath, DataFile, Fragment, IndexMetadata, Manifest, pb};
 use lance_table::io::{
     commit::{CommitHandler, ManifestLocation, VERSIONS_DIR},
     manifest::read_manifest,
@@ -29,7 +29,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
-use crate::base::{has_any_entry, log_unregistered_base_scoped_options};
+use crate::base::has_any_entry;
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
 use crate::manifest::TaggedManifest;
@@ -65,6 +65,14 @@ impl std::fmt::Debug for Table {
     }
 }
 
+#[derive(Clone)]
+pub struct SnapshotIndexMetadata {
+    pub(crate) wrapper_epoch: u64,
+    pub(crate) backend_epoch: u64,
+    pub(crate) store_ptr: usize,
+    pub(crate) indices: Arc<Vec<IndexMetadata>>,
+}
+
 /// Runtime state of a checked-out table snapshot, shared between embedders.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -76,6 +84,8 @@ pub struct TableState {
     pub manifest_location: ManifestLocation,
     snapshot_manifest: Option<Weak<Manifest>>,
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
+    pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
+    pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
     row_visibility_fingerprint: Arc<OnceLock<String>>,
     is_manifest_view: bool,
     pub(crate) session: Arc<TableSession>,
@@ -87,11 +97,20 @@ pub struct TableState {
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<ObjectStoreParams>>,
     pub base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+    /// Allow this handle to follow storage references from trusted legacy tables.
+    pub allow_external_blob_outside_bases: bool,
     pub(crate) base_object_stores: BaseObjectStores,
 }
 
-/// The cell coalesces concurrent first resolutions into one build.
-type BaseObjectStores = Arc<Mutex<HashMap<u32, Arc<OnceCell<Arc<ObjectStore>>>>>>;
+pub struct CatchUpSnapshot {
+    pub transaction: Arc<Transaction>,
+    /// Raw index metadata from this publication, if it has an index section.
+    pub indices: Option<Arc<Vec<IndexMetadata>>>,
+}
+
+/// The cell coalesces concurrent first resolutions into one build. Base IDs
+/// pointing to the same URI use the same independently configured store.
+type BaseObjectStores = Arc<Mutex<HashMap<String, Arc<OnceCell<Arc<ObjectStore>>>>>>;
 
 impl TableState {
     /// Initialize runtime bindings and derived metadata for a loaded snapshot.
@@ -118,6 +137,8 @@ impl TableState {
             manifest_location,
             snapshot_manifest: None,
             tagged_manifest: None,
+            catch_up_snapshot: None,
+            loaded_index_metadata: Default::default(),
             row_visibility_fingerprint: Default::default(),
             is_manifest_view: false,
             session,
@@ -129,6 +150,7 @@ impl TableState {
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
             base_store_params,
+            allow_external_blob_outside_bases: false,
             base_object_stores: Default::default(),
         }
     }
@@ -138,6 +160,50 @@ impl TableState {
         self.index_cache = session.index_cache().with_key_prefix(&self.uri);
         self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
         self.session = session;
+        self.clear_base_object_stores();
+        self.clear_loaded_index_metadata();
+    }
+
+    /// Discard any snapshot-retained index metadata listing.
+    #[doc(hidden)]
+    pub fn clear_loaded_index_metadata(&mut self) {
+        self.loaded_index_metadata = Default::default();
+    }
+
+    pub(crate) fn store_loaded_index_metadata(
+        &self,
+        indices: Arc<Vec<IndexMetadata>>,
+        captured_epoch: (u64, Option<u64>),
+    ) {
+        let (wrapper_epoch, Some(backend_epoch)) = captured_epoch else {
+            return;
+        };
+        // Never publish pre-clear results under a post-clear epoch. Even if a
+        // concurrent `clear()` runs between this check and the lock write, the
+        // stored snapshot keeps `captured_epoch` so subsequent reads reject it.
+        if self.index_cache.clear_epoch() != (wrapper_epoch, Some(backend_epoch)) {
+            return;
+        }
+        let snapshot = SnapshotIndexMetadata {
+            wrapper_epoch,
+            backend_epoch,
+            store_ptr: Arc::as_ptr(&self.object_store) as usize,
+            indices,
+        };
+        *self
+            .loaded_index_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+    }
+
+    pub(crate) fn is_same_manifest(&self, manifest: &Manifest) -> bool {
+        self.snapshot_manifest
+            .as_ref()
+            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
+    }
+
+    pub(crate) fn is_manifest_view(&self) -> bool {
+        self.is_manifest_view
     }
 
     /// Replace the manifest and location together and refresh derived metadata.
@@ -160,15 +226,21 @@ impl TableState {
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
+        self.catch_up_snapshot = None;
+        self.clear_loaded_index_metadata();
         self.row_visibility_fingerprint = Default::default();
     }
 
     pub(crate) fn selected_manifest(&self, manifest: &Arc<Manifest>) -> Option<&TaggedManifest> {
-        self.tagged_manifest.as_deref().filter(|_| {
-            self.snapshot_manifest
-                .as_ref()
-                .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), Arc::as_ptr(manifest)))
-        })
+        self.tagged_manifest
+            .as_deref()
+            .filter(|_| self.is_same_manifest(manifest))
+    }
+
+    pub(crate) fn catch_up_snapshot(&self, manifest: &Arc<Manifest>) -> Option<&CatchUpSnapshot> {
+        self.catch_up_snapshot
+            .as_deref()
+            .filter(|_| self.is_same_manifest(manifest))
     }
 
     /// Scope caches for row visibility and stable row addresses to this snapshot.
@@ -271,6 +343,18 @@ impl<'a> TableView<'a> {
         Table::from_parts(state, manifest, self.refs.clone())
     }
 
+    /// Check the snapshot's storage bindings against its manifest.
+    #[doc(hidden)]
+    pub fn validate_bases(&self) -> Result<()> {
+        self.state.validate_base_paths(self.refs, self.manifest)
+    }
+
+    /// Validate the new manifest's bases before constructing a file-reading view.
+    pub fn try_with_manifest_view(&self, manifest: Arc<Manifest>) -> Result<Table> {
+        self.state.validate_base_paths(self.refs, &manifest)?;
+        Ok(self.with_manifest_view(manifest))
+    }
+
     fn already_checked_out(&self, location: &ManifestLocation, branch_name: Option<&str>) -> bool {
         // The ETag is an opaque object-generation token, not a content hash.
         // Comparing the token still prevents reusing this Dataset's manifest
@@ -303,13 +387,16 @@ impl<'a> TableView<'a> {
         {
             refs::check_valid_branch(branch_name)?;
         }
+        let new_location = self
+            .refs
+            .location_for_branch(standardized_branch.as_deref())?;
         let tagged = pinned_branch.is_some();
         let tagged_branch = tagged && standardized_branch.is_some();
         let branch_identifier = match pinned_branch {
             Some(identifier) => identifier,
             None => {
-                self.branches()
-                    .get_identifier(standardized_branch.as_deref())
+                self.refs
+                    .identifier_for_read(standardized_branch.as_deref())
                     .await?
             }
         };
@@ -323,10 +410,6 @@ impl<'a> TableView<'a> {
                 ),
             });
         }
-
-        let new_location = self
-            .branch_location()
-            .find_branch(standardized_branch.as_deref())?;
 
         let mut manifest_location = if let Some(version_number) = version_number {
             self.state
@@ -360,7 +443,8 @@ impl<'a> TableView<'a> {
         let matches_location =
             self.already_checked_out(&manifest_location, standardized_branch.as_deref());
         if !tagged_branch && matches_location {
-            self.ensure_branch_exists().await?;
+            self.state.validate_base_paths(self.refs, self.manifest)?;
+            self.ensure_branch_exists_for_read().await?;
             return Ok(None);
         }
 
@@ -411,10 +495,11 @@ impl<'a> TableView<'a> {
         }
 
         let mut table = if matches_location && Arc::ptr_eq(self.manifest, &manifest) {
-            self.ensure_branch_exists().await?;
+            self.state.validate_base_paths(self.refs, &manifest)?;
+            self.ensure_branch_exists_for_read().await?;
             self.to_table()
         } else {
-            Table::checkout_manifest(
+            Table::checkout_manifest_with_read_options(
                 self.state.object_store.clone(),
                 new_location.path,
                 new_location.uri,
@@ -425,6 +510,7 @@ impl<'a> TableView<'a> {
                 self.state.file_reader_options.as_deref().cloned(),
                 self.state.store_params.as_deref().cloned(),
                 self.state.base_store_params.clone(),
+                self.state.allow_external_blob_outside_bases,
             )
             .await?
         };
@@ -479,7 +565,7 @@ impl<'a> TableView<'a> {
     }
 
     pub async fn latest_manifest(&self) -> Result<(Arc<Manifest>, ManifestLocation)> {
-        self.ensure_branch_exists().await?;
+        self.ensure_branch_exists_for_read().await?;
         let location = self
             .state
             .commit_handler
@@ -488,7 +574,8 @@ impl<'a> TableView<'a> {
 
         if self.already_checked_out(&location, self.manifest.branch.as_deref()) {
             ensure_can_read_manifest(self.manifest)?;
-            self.ensure_branch_exists().await?;
+            self.state.validate_base_paths(self.refs, self.manifest)?;
+            self.ensure_branch_exists_for_read().await?;
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
         let manifest = Table::get_manifest(
@@ -498,7 +585,8 @@ impl<'a> TableView<'a> {
             &self.state.session,
         )
         .await?;
-        self.ensure_branch_exists().await?;
+        self.state.validate_base_paths(self.refs, &manifest)?;
+        self.ensure_branch_exists_for_read().await?;
         Ok((manifest, location))
     }
 
@@ -515,8 +603,17 @@ impl<'a> TableView<'a> {
         Ok(self.state.branch_identifier.as_ref().clone())
     }
 
+    /// Check the registered branch generation when the handle can read its registration.
+    #[doc(hidden)]
+    pub async fn ensure_branch_exists_for_read(&self) -> Result<()> {
+        if self.refs.is_branch_local() {
+            return Ok(());
+        }
+        self.ensure_branch_exists().await
+    }
+
     pub async fn ensure_branch_exists(&self) -> Result<()> {
-        if let Some(branch) = self.manifest.branch.as_deref() {
+        if let Some(branch) = self.refs.location().branch.as_deref() {
             let current = self.branches().get(branch).await?;
             if &current.identifier != self.state.branch_identifier.as_ref() {
                 return Err(Error::RefNotFound {
@@ -618,8 +715,9 @@ impl<'a> TableView<'a> {
         let (source_branch, version_number) = self.resolve_reference(version.into()).await?;
         // Before the reservation is written, so a rejected source leaves no ref behind.
         refs::ensure_clone_source_attached(version_number)?;
-        let branch_location = self.branch_location().find_branch(Some(branch))?;
-        let branch_file = refs::branch_contents_path(&self.refs.root()?.path, branch);
+        let root = self.refs.root()?;
+        let branch_location = root.find_branch(Some(branch))?;
+        let branch_file = refs::branch_contents_path(&root.path, branch);
         if self.state.object_store.exists(&branch_file).await? {
             return Err(Error::RefConflict {
                 message: format!("branch {branch} already exists"),
@@ -654,7 +752,7 @@ impl<'a> TableView<'a> {
                 if let Some(version_number) = version_number {
                     Ok((branch, version_number))
                 } else {
-                    let branch_location = self.branch_location().find_branch(branch.as_deref())?;
+                    let branch_location = self.refs.location_for_branch(branch.as_deref())?;
                     let version_number = self
                         .state
                         .commit_handler
@@ -1018,27 +1116,53 @@ impl Table {
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Result<Self> {
-        let refs = Refs::new(
-            object_store.clone(),
-            commit_handler.clone(),
-            BranchLocation {
-                path: base_path.clone(),
-                uri: uri.clone(),
-                branch: manifest.branch.clone(),
-            },
-        );
-        let branch_identifier = Arc::new(
-            refs.branches()
-                .get_identifier(manifest.branch.as_deref())
-                .await?,
-        );
-        log_unregistered_base_scoped_options(
-            store_params.as_ref(),
-            &manifest.base_paths,
-            log::Level::Debug,
-        );
+        Self::checkout_manifest_with_read_options(
+            object_store,
+            base_path,
+            uri,
+            manifest,
+            manifest_location,
+            session,
+            commit_handler,
+            file_reader_options,
+            store_params,
+            base_store_params,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn checkout_manifest_with_read_options(
+        object_store: Arc<ObjectStore>,
+        base_path: Path,
+        uri: String,
+        manifest: Arc<Manifest>,
+        manifest_location: ManifestLocation,
+        session: Arc<TableSession>,
+        commit_handler: Arc<dyn CommitHandler>,
+        file_reader_options: Option<FileReaderOptions>,
+        store_params: Option<ObjectStoreParams>,
+        base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        allow_external_blob_outside_bases: bool,
+    ) -> Result<Self> {
+        let location = BranchLocation {
+            path: base_path.clone(),
+            uri: uri.clone(),
+            branch: manifest.branch.clone(),
+        };
+        let object_store = if object_store.table_root().is_none() {
+            object_store.scoped_to(&base_path)?
+        } else {
+            object_store
+        };
+        let mut refs = Refs::new(object_store.clone(), commit_handler.clone(), location);
+        let object_store = object_store.scoped_to(&refs.storage_root().path)?;
+        refs.rebind(object_store.clone(), commit_handler.clone());
+        let branch_identifier =
+            Arc::new(refs.identifier_for_read(manifest.branch.as_deref()).await?);
         let metadata_cache = Arc::new(session.metadata_cache().for_dataset(&uri));
-        let state = TableState::new(
+        let mut state = TableState::new(
             object_store,
             base_path,
             uri,
@@ -1052,6 +1176,8 @@ impl Table {
             store_params,
             base_store_params,
         );
+        state.allow_external_blob_outside_bases = allow_external_blob_outside_bases;
+        state.validate_base_paths(&refs, &manifest)?;
         Ok(Self::from_parts(state, manifest, refs))
     }
 

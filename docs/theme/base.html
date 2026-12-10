@@ -22,16 +22,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {% if page and page.title and not page.is_homepage %}
-<title>{{ page.title }} — {{ config.site_name }}</title>
+<title>{{ page.title | e }} — {{ config.site_name }}</title>
 {% else %}
 <title>{{ config.site_name }} — The open lakehouse format for multimodal AI</title>
 {% endif %}
 {% if page and page.meta and page.meta.description %}
-<meta name="description" content="{{ page.meta.description }}">
+<meta name="description" content="{{ page.meta.description | e }}">
 {% elif config.site_description %}
 <meta name="description" content="{{ config.site_description }}">
 {% endif %}
 {% if page and page.canonical_url %}<link rel="canonical" href="{{ page.canonical_url }}">{% endif %}
+{% block extrahead %}{% endblock %}
 <link rel="icon" href="{{ 'logo/logo.png' | url }}">
 <link rel="stylesheet" href="{{ 'assets/tokens.css' | url }}">
 <link rel="stylesheet" href="{{ 'assets/site.css' | url }}">

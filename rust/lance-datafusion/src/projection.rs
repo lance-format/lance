@@ -45,6 +45,7 @@ struct ProjectionBuilder {
     output: HashMap<String, Expr>,
     output_cols: Vec<OutputColumn>,
     scoring_exprs: HashMap<String, String>,
+    raw_output_exprs: HashMap<String, Expr>,
     physical_cols_set: HashSet<String>,
     physical_cols: Vec<String>,
     needs_row_id: bool,
@@ -67,6 +68,7 @@ impl ProjectionBuilder {
             output: HashMap::default(),
             output_cols: Vec::default(),
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
             physical_cols_set: HashSet::default(),
             physical_cols: Vec::default(),
             needs_row_id: false,
@@ -92,6 +94,8 @@ impl ProjectionBuilder {
         self.check_duplicate_column(output_name)?;
 
         let expr = self.planner.parse_expr(raw_expr)?;
+        self.raw_output_exprs
+            .insert(output_name.to_string(), expr.clone());
         let expr = if Self::references_scoring_column(&expr) {
             // A scoring name can refer to either a stored column or a search-generated
             // Float32 column. Reparse and coerce once the physical input schema disambiguates it.
@@ -193,6 +197,7 @@ impl ProjectionBuilder {
             must_add_row_offset: self.must_add_row_offset,
             requested_output_expr: self.output_cols,
             scoring_exprs: self.scoring_exprs,
+            raw_output_exprs: self.raw_output_exprs,
         })
     }
 }
@@ -218,6 +223,36 @@ pub struct ProjectionPlan {
 
     /// Original SQL for scoring expressions that must be replanned against the physical schema.
     scoring_exprs: HashMap<String, String>,
+
+    /// Unoptimized parsed expressions before constant folding (for volatility inspection).
+    raw_output_exprs: HashMap<String, Expr>,
+}
+
+/// Like [`inlinable_derived_columns`], but returns the pre-optimization parsed AST for every
+/// non-scoring derived column (without filtering out non-immutable definitions) so callers such
+/// as cursor pagination can reject filters referencing non-deterministic aliases like `now()`.
+pub fn raw_derived_columns(
+    plan: &ProjectionPlan,
+    filterable_schema: &ArrowSchema,
+) -> HashMap<String, Expr> {
+    let known_columns: HashSet<&str> = filterable_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    plan.requested_output_expr
+        .iter()
+        .filter(|column| !known_columns.contains(column.name.as_str()))
+        .filter(|column| !plan.scoring_exprs.contains_key(&column.name))
+        .map(|column| {
+            let raw = plan
+                .raw_output_exprs
+                .get(&column.name)
+                .unwrap_or(&column.expr)
+                .clone();
+            (column.name.clone(), raw)
+        })
+        .collect()
 }
 
 pub fn inlinable_derived_columns(
@@ -314,27 +349,33 @@ pub fn inline_derived_columns(expr: Expr, definitions: &HashMap<String, Expr>) -
 }
 
 pub fn parse_schema_with_derived_columns(
-    full_schema: &Schema,
+    full_schema: &ArrowSchema,
     derived_columns: &HashMap<String, Expr>,
-) -> Result<Schema> {
-    let mut parse_schema = full_schema.clone();
+) -> Result<ArrowSchema> {
     if derived_columns.is_empty() {
-        return Ok(parse_schema);
+        return Ok(full_schema.clone());
     }
 
-    let df_schema = Arc::new(DFSchema::try_from(ArrowSchema::from(full_schema))?);
-    let mut fields = Vec::with_capacity(derived_columns.len());
+    let df_schema = DFSchema::try_from(full_schema.clone())?;
+    let mut fields = full_schema.fields().to_vec();
     for (name, expr) in derived_columns {
-        if let Ok((_, field)) = expr.to_field(df_schema.as_ref()) {
-            fields.push(ArrowField::new(
+        if full_schema.index_of(name).is_ok() {
+            return Err(Error::internal(format!(
+                "Derived column {name} would duplicate a field name"
+            )));
+        }
+        if let Ok((_, field)) = expr.to_field(&df_schema) {
+            fields.push(Arc::new(ArrowField::new(
                 name.clone(),
                 field.data_type().clone(),
                 field.is_nullable(),
-            ));
+            )));
         }
     }
-    parse_schema.extend(&fields)?;
-    Ok(parse_schema)
+    Ok(ArrowSchema::new_with_metadata(
+        fields,
+        full_schema.metadata().clone(),
+    ))
 }
 
 impl ProjectionPlan {
@@ -430,6 +471,7 @@ impl ProjectionPlan {
             requested_output_expr: exprs,
             must_add_row_offset,
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
         })
     }
 
@@ -457,6 +499,7 @@ impl ProjectionPlan {
             must_add_row_offset: false,
             requested_output_expr,
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
         })
     }
 

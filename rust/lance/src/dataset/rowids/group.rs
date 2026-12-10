@@ -22,7 +22,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_table::format::{Fragment, RowIdMeta};
-use lance_table::rowids::{RowIdSequence, read_row_ids, segment::U64Segment};
+use lance_table::rowids::RowIdSequence;
 use rayon::prelude::*;
 
 use crate::session::index_caches::{
@@ -30,9 +30,11 @@ use crate::session::index_caches::{
 };
 use crate::{Dataset, Error, Result};
 
-use super::cache::{deletion_identity, load_deletions, sequence_identity};
+use super::cache::{
+    deletion_identity, load_deletions, precompute_inline_digests, sequence_identity,
+};
 use super::read_row_id_sequence;
-use super::resolve::{FragmentSpan, resolve_fragments};
+use super::resolve::{FragmentSpan, INLINE_PREPARE_BYTES, resolve_fragments};
 
 /// Overlap depth above which a shared source-merged lookup beats probing
 /// individual fragments (matches `lance_table::rowids::index::MAX_PROBE_DEPTH`).
@@ -143,20 +145,51 @@ pub(super) async fn try_resolve_with_group(
     .await
 }
 
+/// Resolve `row_ids` via an already-cached [`MergedSourceGroup`] route for this
+/// snapshot without admitting a new group.
+///
+/// Only valid for `with_deletions == true` callers because [`MergedSourceGroup`]
+/// always filters tombstones.
+pub(super) async fn try_resolve_cached_group(
+    dataset: &Dataset,
+    row_ids: &[u64],
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    let (route_cache, e_tag) = dataset
+        .table_state
+        .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+    let route_key = SnapshotRowIdRouteKey {
+        version: dataset.manifest.version,
+        e_tag: e_tag.unwrap_or_default(),
+    };
+    if let Some(route) = route_cache.get_with_key(&route_key).await
+        && let Some(group) = dataset
+            .index_cache
+            .get_with_key(&MergedRowIdGroupKey {
+                group: route.group_key,
+            })
+            .await
+    {
+        return resolve_with_route(dataset, &route, &group, row_ids)
+            .await
+            .map(Some);
+    }
+    Ok(None)
+}
+
 async fn try_resolve_with_threshold(
     dataset: &Dataset,
     row_ids: &[u64],
     min_candidates: usize,
     sample_overlap_trigger: usize,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    let Some(e_tag) = dataset.table_state.manifest_location.e_tag.as_deref() else {
-        return Ok(None);
-    };
+    let (route_cache, e_tag) = dataset
+        .table_state
+        .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
     let route_key = SnapshotRowIdRouteKey {
         version: dataset.manifest.version,
-        e_tag,
+        e_tag: e_tag.unwrap_or_default(),
     };
-    if let Some(route) = dataset.index_cache.get_with_key(&route_key).await
+    if let Some(route) = route_cache.get_with_key(&route_key).await
         && let Some(group) = dataset
             .index_cache
             .get_with_key(&MergedRowIdGroupKey {
@@ -174,35 +207,32 @@ async fn try_resolve_with_threshold(
         return Ok(None);
     }
 
-    let mut source_keys = Vec::with_capacity(fragments.len());
-    for fragment in fragments.iter() {
-        source_keys.push(sequence_identity(dataset, fragment)?);
-    }
-
     // Step 1: Reuse an already-resident group whose sources are a subset of this
-    // snapshot (e.g. after deletions or small incremental appends).
-    if let Some((group_key, group)) =
-        find_reusable_group(dataset, &source_keys, min_candidates).await?
-    {
-        let route = Arc::new(build_snapshot_route(
-            dataset,
-            &source_keys,
-            group_key,
-            &group,
-        )?);
-        dataset
-            .index_cache
-            .insert_with_key(&route_key, route.clone())
-            .await;
-        return resolve_with_route(dataset, &route, &group, row_ids)
-            .await
-            .map(Some);
+    // snapshot (e.g. after deletions or small incremental appends). Avoid hashing
+    // large inline sequences when no live group exists and the budget rejects build.
+    let live = dataset
+        .session()
+        .row_id_fragment_registry
+        .live_groups(&dataset.table_state.uri)?;
+    let mut source_keys: Option<Vec<InternalCacheKey>> = None;
+    if !live.is_empty() {
+        let keys = compute_source_keys(dataset, fragments).await?;
+        if let Some((group_key, group)) =
+            find_reusable_group_from_live(dataset, live, &keys, min_candidates).await?
+        {
+            let route = Arc::new(build_snapshot_route(dataset, &keys, group_key, &group)?);
+            route_cache.insert_with_key(&route_key, route.clone()).await;
+            return resolve_with_route(dataset, &route, &group, row_ids)
+                .await
+                .map(Some);
+        }
+        source_keys = Some(keys);
     }
 
     // Step 2: Check whether this snapshot qualifies for building a new shared group.
     let Some((group_key, group)) = maybe_build_group(
         dataset,
-        &source_keys,
+        &mut source_keys,
         min_candidates,
         sample_overlap_trigger,
     )
@@ -210,33 +240,34 @@ async fn try_resolve_with_threshold(
     else {
         return Ok(None);
     };
-    let route = Arc::new(build_snapshot_route(
-        dataset,
-        &source_keys,
-        group_key,
-        &group,
-    )?);
-    dataset
-        .index_cache
-        .insert_with_key(&route_key, route.clone())
-        .await;
+    let keys = source_keys
+        .as_deref()
+        .ok_or_else(|| Error::internal("group build completed without source keys"))?;
+    let route = Arc::new(build_snapshot_route(dataset, keys, group_key, &group)?);
+    route_cache.insert_with_key(&route_key, route.clone()).await;
     resolve_with_route(dataset, &route, &group, row_ids)
         .await
         .map(Some)
 }
 
-async fn find_reusable_group(
+async fn compute_source_keys(
     dataset: &Dataset,
+    fragments: &[Fragment],
+) -> Result<Vec<InternalCacheKey>> {
+    precompute_inline_digests(fragments.iter(), INLINE_PREPARE_BYTES).await?;
+    let mut source_keys = Vec::with_capacity(fragments.len());
+    for fragment in fragments {
+        source_keys.push(sequence_identity(dataset, fragment)?);
+    }
+    Ok(source_keys)
+}
+
+async fn find_reusable_group_from_live(
+    dataset: &Dataset,
+    live: Vec<(InternalCacheKey, Arc<MergedSourceGroup>)>,
     source_keys: &[InternalCacheKey],
     min_candidates: usize,
 ) -> Result<Option<(InternalCacheKey, Arc<MergedSourceGroup>)>> {
-    let live = dataset
-        .session()
-        .row_id_fragment_registry
-        .live_groups(&dataset.table_state.uri)?;
-    if live.is_empty() {
-        return Ok(None);
-    }
     let snapshot_set: HashSet<InternalCacheKey> = source_keys.iter().copied().collect();
     let mut best: Option<(InternalCacheKey, Arc<MergedSourceGroup>)> = None;
     for (group_key, candidate) in live {
@@ -307,7 +338,7 @@ fn build_snapshot_route(
 
 async fn maybe_build_group(
     dataset: &Dataset,
-    source_keys: &[InternalCacheKey],
+    source_keys: &mut Option<Vec<InternalCacheKey>>,
     min_candidates: usize,
     sample_overlap_trigger: usize,
 ) -> Result<Option<(InternalCacheKey, Arc<MergedSourceGroup>)>> {
@@ -323,10 +354,10 @@ async fn maybe_build_group(
     }
 
     let fragments = dataset.manifest.fragments.as_ref();
-    let mut candidates: Vec<(usize, InternalCacheKey)> = Vec::new();
+    let mut candidate_indices: Vec<usize> = Vec::new();
     let mut total_physical_rows: u64 = 0;
     let mut total_deleted_rows: u64 = 0;
-    for (idx, (fragment, &source)) in fragments.iter().zip(source_keys).enumerate() {
+    for (idx, fragment) in fragments.iter().enumerate() {
         let Some(rows) = fragment.physical_rows else {
             continue;
         };
@@ -334,17 +365,14 @@ async fn maybe_build_group(
             continue;
         }
         // Compact Range-only inline fragments are already O(1) and tiny; never
-        // fold them into an 8-bytes/row merged table.
-        if let Some(RowIdMeta::Inline(bytes)) = &fragment.row_id_meta
-            && let Ok(seq) = read_row_ids(bytes)
-            && seq
-                .segments()
-                .iter()
-                .all(|seg| matches!(seg, U64Segment::Range(_)))
+        // fold them into an 8-bytes/row merged table. Uses the memoized zero-alloc
+        // exact wire classifier instead of decoding the full sequence per query.
+        if let Some(RowIdMeta::Inline(inline)) = &fragment.row_id_meta
+            && inline.is_range_only()
         {
             continue;
         }
-        candidates.push((idx, source));
+        candidate_indices.push(idx);
         total_physical_rows = total_physical_rows.saturating_add(rows as u64);
         if let Some(del) = &fragment.deletion_file
             && let Some(deleted) = del.num_deleted_rows
@@ -352,7 +380,7 @@ async fn maybe_build_group(
             total_deleted_rows = total_deleted_rows.saturating_add(deleted as u64);
         }
     }
-    if candidates.len() <= min_candidates || total_physical_rows == 0 {
+    if candidate_indices.len() <= min_candidates || total_physical_rows == 0 {
         return Ok(None);
     }
 
@@ -374,6 +402,18 @@ async fn maybe_build_group(
     if dense_len.is_none() && !sparse_fits {
         return Ok(None);
     }
+
+    let keys = match source_keys {
+        Some(keys) => keys.as_slice(),
+        None => {
+            let computed = compute_source_keys(dataset, fragments).await?;
+            source_keys.insert(computed).as_slice()
+        }
+    };
+    let candidates: Vec<(usize, InternalCacheKey)> = candidate_indices
+        .into_iter()
+        .map(|idx| (idx, keys[idx]))
+        .collect();
 
     // Sample evenly spaced candidate fragments to verify high span overlap
     // before allocating the merged table. Keep loaded sequences to avoid double reads.
@@ -1258,5 +1298,67 @@ mod tests {
             .unwrap();
         let keys = batch["key"].as_primitive::<UInt64Type>();
         assert_eq!(keys.values().as_ref(), &[0, 42]);
+    }
+
+    #[tokio::test]
+    async fn wide_disjoint_multi_range_inline_fragments_are_excluded_from_group() {
+        // 65 fragments, each with 17 non-folding Range segments (4,096 rows each,
+        // spaced 262,144 > FOLD_GAP apart) interleaved across fragments.
+        // Stock `read_row_ids` preserves all 17 segments as `U64Segment::Range`,
+        // so all 65 fragments must stay excluded from group admission even in a
+        // 64 MiB cache where a dense group (~34.5 MiB) would otherwise fit.
+        let num_frags = 65usize;
+        let segs_per_frag = 17usize;
+        let seg_len = 4096u64;
+        // 65 * 4096 = 266_240, so stride 524_288 keeps all 65 fragments' IDs
+        // mutually disjoint while spacing each fragment's 17 segments by > FOLD_GAP.
+        let stride = 524_288u64; // > FOLD_GAP (65_536) and > num_frags * seg_len
+        let rows_per_frag = segs_per_frag * seg_len as usize;
+
+        let mut ds = overlapping_spilled_dataset(num_frags, 1, false).await;
+        let mut fragments = ds.manifest().fragments.as_ref().clone();
+        let mut max_id = 0u64;
+        for (f, frag) in fragments.iter_mut().enumerate() {
+            let mut seq = RowIdSequence::new();
+            for s in 0..segs_per_frag {
+                let start = (s as u64) * stride + (f as u64) * seg_len;
+                let end = start + seg_len;
+                max_id = max_id.max(end);
+                seq.extend(RowIdSequence::from(start..end));
+            }
+            let encoded = lance_table::rowids::write_row_ids(&seq);
+            let inline = lance_table::format::InlineRowIds::from(encoded);
+            assert!(
+                inline.is_range_only(),
+                "17 wide disjoint Range segments must classify as range-only"
+            );
+            frag.row_id_meta = Some(RowIdMeta::Inline(inline));
+            frag.physical_rows = Some(rows_per_frag);
+        }
+        Arc::make_mut(&mut ds.manifest).fragments = Arc::new(fragments);
+        Arc::make_mut(&mut ds.manifest).next_row_id = max_id;
+        let ds = with_fresh_session(ds, 64 << 20);
+
+        let query = vec![0, seg_len, stride, stride + 64 * seg_len + 123, max_id - 1];
+        let actual = resolve_row_ids(&ds, &query, true).await.unwrap().unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                Some(RowAddress::new_from_parts(0, 0)),
+                Some(RowAddress::new_from_parts(1, 0)),
+                Some(RowAddress::new_from_parts(0, seg_len as u32)),
+                Some(RowAddress::new_from_parts(64, (seg_len + 123) as u32)),
+                Some(RowAddress::new_from_parts(64, (rows_per_frag - 1) as u32)),
+            ]
+        );
+        let groups = ds
+            .session()
+            .row_id_fragment_registry
+            .live_groups(&ds.table_state.uri)
+            .unwrap();
+        assert!(
+            groups.is_empty(),
+            "wide disjoint Range-only fragments must not trigger MergedSourceGroup admission"
+        );
     }
 }

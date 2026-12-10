@@ -4,7 +4,7 @@
 //! Trim the fragment reuse history.
 
 use super::Footprint;
-use super::apply::ApplyState;
+use super::apply::{ApplyResult, ApplyState};
 use crate::format::pb_actions;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -21,7 +21,7 @@ use lance_core::{Error, Result};
 pub struct TrimFragReuse {}
 
 impl TrimFragReuse {
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         state.request_frag_reuse_trim();
         Ok(())
     }
@@ -58,9 +58,7 @@ mod tests {
     use crate::transaction::action::test_support::frag_reuse::{
         compaction, history, ordered, read_history, recorded, survivors, table,
     };
-    use crate::transaction::action::test_support::{
-        apply_with_indices, footprint, one_column_file,
-    };
+    use crate::transaction::action::test_support::{apply_with_indices, one_column_file};
     use crate::transaction::action::{
         Action, AddDataFile, AddOverlays, FieldRef, Ref, RemoveFragment, TombstoneFieldData,
     };
@@ -132,20 +130,17 @@ mod tests {
 
     /// The trim is judged on the history it lands on: a transition a
     /// concurrent compaction appended, still needed, survives a trim planned
-    /// before it existed. Neither names anything the other claims.
+    /// before it existed.
     #[test]
     fn test_a_trim_keeps_a_transition_appended_concurrently() {
         let appended = compaction(&[0], 0, false, Some(ordered(survivors(&[0], &[]))));
         let (landed, indices) =
-            apply_with_indices(&table(3, false), appended.clone(), vec![segment("a", &[0])])
-                .unwrap();
+            apply_with_indices(&table(3, false), appended, vec![segment("a", &[0])]).unwrap();
 
         let (_, indices) = apply_with_indices(&landed, vec![trim()], indices).unwrap();
 
         let (_, _, transitions) = read_history(&indices).unwrap();
         assert_eq!(sources(&transitions), vec![vec![0]]);
-        assert!(!footprint(vec![trim()]).conflicts_with(&footprint(appended.clone())));
-        assert!(!footprint(appended).conflicts_with(&footprint(vec![trim()])));
     }
 
     /// The trim judges liveness on the fragments this operation publishes, not
@@ -199,10 +194,7 @@ mod tests {
         let (_, trimmed) = apply_with_indices(
             &start,
             vec![
-                Action::RemoveFragment(RemoveFragment {
-                    fragment: Ref::Committed(10),
-                    data_change: true,
-                }),
+                Action::RemoveFragment(RemoveFragment::new(Ref::Committed(10))),
                 trim(),
             ],
             indices,
@@ -221,18 +213,20 @@ mod tests {
         let (_, indices) = apply_with_indices(
             &table(3, false),
             vec![
-                Action::TombstoneFieldData(TombstoneFieldData {
-                    fragment: Ref::Committed(0),
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                }),
-                Action::AddDataFile(AddDataFile {
-                    fragment: Ref::Committed(0),
-                    file: one_column_file("data/new.lance"),
-                    field_ids: vec![FieldRef::Committed(0)],
-                    data_change: true,
-                    base: None,
-                }),
+                Action::TombstoneFieldData(TombstoneFieldData::new(
+                    Ref::Committed(0),
+                    vec![FieldRef::Committed(0)],
+                )),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(0),
+                        one_column_file("data/new.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
             ],
             vec![translating.clone(), entry],
         )
@@ -251,15 +245,14 @@ mod tests {
     fn test_an_overlay_is_refused_beside_a_tagged_history() {
         let error = apply_with_indices(
             &table(3, false),
-            vec![Action::AddOverlays(AddOverlays {
-                fragment: Ref::Committed(0),
-                overlays: vec![DataOverlayFile {
+            vec![Action::AddOverlays(AddOverlays::new_unchecked(
+                Ref::Committed(0),
+                vec![DataOverlayFile {
                     data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
                     coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
                     committed_version: 1,
                 }],
-                data_change: true,
-            })],
+            ))],
             vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
         )
         .unwrap_err();

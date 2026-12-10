@@ -26,7 +26,9 @@ use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::projection::ProjectionExec;
 use futures::FutureExt;
 use lance_arrow::floats::{FloatType, coerce_float_vector};
-use lance_core::datatypes::{BlobHandling, escape_field_path_for_project};
+use lance_core::datatypes::{
+    BlobHandling, Schema, escape_field_path_for_project, format_field_path_minimal,
+};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::ExecutionStatsCallback;
 use lance_datafusion::projection::ProjectionPlan;
@@ -57,8 +59,9 @@ use crate::{Error, Result};
 use super::aggregate::AggregateExpr;
 use super::vector::VectorRefinement;
 use super::{
-    BATCH_SIZE_FALLBACK, ColumnOrdering, ExprFilter, LanceFilter, MaterializationStyle,
-    OrderedIndexMode, QueryFilter, ScalarIndexSelection, Scanner, get_default_batch_size,
+    BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, LanceFilter,
+    MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexSelection, Scanner,
+    get_default_batch_size,
 };
 
 impl Scanner {
@@ -79,12 +82,14 @@ impl Scanner {
             minhash_query: None,
             batch_size: None,
             batch_size_bytes: None,
+            decoded_column_widths: None,
             batch_readahead: Self::default_batch_readahead(),
             fragment_readahead: None,
             io_buffer_size: None,
             materialization_readahead_bytes: None,
             limit: None,
             offset: None,
+            pagination: None,
             ordering: None,
             nearest: None,
             nearest_refine: None,
@@ -132,6 +137,44 @@ impl Scanner {
     pub fn blob_handling(&mut self, blob_handling: BlobHandling) -> &mut Self {
         self.blob_handling = blob_handling;
         self.apply_blob_handling();
+        self
+    }
+
+    /// Supply Arrow bytes per row for initial reservations of projected fields
+    /// whose decoded size is unknown. The session read budget prefers measured
+    /// file widths when available, then learns from the scan's decoded batches.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::DecodedColumnWidths;
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// if let Some(field) = dataset.schema().field("payload") {
+    ///     widths.insert(field, 2048.0)?;
+    /// }
+    /// let mut scan = dataset.scan();
+    /// scan.with_decoded_column_widths(widths);
+    /// let stream = scan.try_into_stream().await?;
+    /// # let _ = stream;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_decoded_column_widths(
+        &mut self,
+        widths: impl Into<Arc<DecodedColumnWidths>>,
+    ) -> &mut Self {
+        self.decoded_column_widths = Some(widths.into());
+        self
+    }
+
+    /// Configure snapshot-bound cursor pagination for this scan.
+    ///
+    /// Mutually exclusive with [`Self::limit`] (including offsets). Execute the
+    /// scan with [`Self::try_into_stream_with_metadata`] to observe
+    /// [`QueryMetadata::next_page_token`](super::QueryMetadata::next_page_token)
+    /// at successful end-of-stream.
+    pub fn paginate(&mut self, request: super::PageRequest) -> &mut Self {
+        self.pagination = Some(request);
         self
     }
 
@@ -418,7 +461,8 @@ impl Scanner {
     /// Empty slices are allowed, but their offsets must still be within the fragment.
     /// Any explicit fragment scope is intersected with these slices, regardless of
     /// setter order. Output follows scan order, not slice order. Replaces an existing
-    /// physical selection. V1 storage, ANN and FTS are rejected when planning the scan.
+    /// physical selection. V1 storage, ANN, FTS and MinHash search are rejected when
+    /// planning the scan.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -1328,7 +1372,8 @@ impl Scanner {
     /// IVF_RQ discovers `factor * k` candidates with
     /// one-bit RQ scores and then re-ranks them with the index's most accurate
     /// stored RQ representation. Unindexed fragments and stale overlay rows still
-    /// use flat fallback and may read original vectors. If exact refinement is also
+    /// use flat fallback and may read original vectors, as does a whole index
+    /// that is not trained yet. If exact refinement is also
     /// configured, the quantized stage emits enough candidates for that exact stage.
     /// IVF_SQ uses its native eight-bit scan directly. IVF_HNSW_SQ expands
     /// the graph candidate pool by `factor` and reuses distances computed
@@ -1429,21 +1474,25 @@ impl Scanner {
     /// This may increase the latency of the first result since all data must be read before
     /// the first batch can be returned, unless a B-tree index serves the ordering (see
     /// [Self::ordered_index]).
-    pub fn order_by(&mut self, ordering: Option<Vec<ColumnOrdering>>) -> Result<&mut Self> {
-        if let Some(ordering) = &ordering {
+    pub fn order_by(&mut self, mut ordering: Option<Vec<ColumnOrdering>>) -> Result<&mut Self> {
+        if let Some(ordering) = &mut ordering {
             if ordering.is_empty() {
                 self.ordering = None;
                 return Ok(self);
             }
-            // Verify early that the fields exist
+            let descriptor_schema = self.ordering_descriptor_schema();
             for column in ordering {
-                self.dataset
-                    .schema()
-                    .field(&column.column_name)
-                    .ok_or(Error::invalid_input(format!(
-                        "Column {} not found",
-                        column.column_name
-                    )))?;
+                let fields = descriptor_schema
+                    .resolve_case_insensitive(&column.column_name)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!("Column {} not found", column.column_name))
+                    })?;
+                column.column_name = format_field_path_minimal(
+                    &fields
+                        .iter()
+                        .map(|field| field.name.as_str())
+                        .collect::<Vec<_>>(),
+                );
             }
         }
         self.ordering = ordering;
@@ -1701,10 +1750,9 @@ impl Scanner {
     /// Create a physical expression for a column that may be nested
     pub(super) fn create_column_expr(
         column_name: &str,
-        dataset: &Dataset,
+        lance_schema: &Schema,
         arrow_schema: &ArrowSchema,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let lance_schema = dataset.schema();
         let field_path = lance_schema
             .resolve_case_insensitive(column_name)
             .ok_or_else(|| {
@@ -1775,7 +1823,7 @@ impl Scanner {
             ));
         }
         projection_exprs.push((
-            Self::create_column_expr(column_name, self.dataset.as_ref(), input_schema.as_ref())?,
+            Self::create_column_expr(column_name, self.dataset.schema(), input_schema.as_ref())?,
             column_name.to_string(),
         ));
 
@@ -1874,14 +1922,13 @@ mod tests {
         const ROWS: usize = 272;
         let wide = "x".repeat(180_000);
         let field = ArrowField::new("wide", DataType::LargeUtf8, false).with_metadata(
-            [
+            std::collections::HashMap::from([
                 (
-                    STRUCTURAL_ENCODING_META_KEY.into(),
-                    STRUCTURAL_ENCODING_FULLZIP.into(),
+                    STRUCTURAL_ENCODING_META_KEY.to_string(),
+                    STRUCTURAL_ENCODING_FULLZIP.to_string(),
                 ),
-                (COMPRESSION_META_KEY.into(), "zstd".into()),
-            ]
-            .into(),
+                (COMPRESSION_META_KEY.to_string(), "zstd".to_string()),
+            ]),
         );
         let schema = Arc::new(ArrowSchema::new(vec![
             field,

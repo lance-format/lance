@@ -26,6 +26,7 @@ pub(crate) use transaction::ManifestPublication;
 pub use builder::resolve_commit_handler;
 pub(crate) use builder::validate_commit_handler_override;
 #[doc(hidden)]
+pub use create::ensure_clone_target_absent;
 pub use create::{assign_new_table_field_ids, commit_new_dataset};
 #[doc(hidden)]
 pub use hooks::{CommitHooks, CommitLifecycleHook};

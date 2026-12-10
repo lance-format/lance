@@ -82,7 +82,7 @@ use futures::{
 };
 use lance_core::{
     Error, Result,
-    datatypes::SchemaCompareOptions,
+    datatypes::{BlobV2Layout, SchemaCompareOptions},
     error::{InvalidInputSnafu, box_error},
 };
 use lance_datafusion::exec::{ExecutionAnalysis, LanceExecutionOptions, OneShotPartitionStream};
@@ -90,7 +90,9 @@ use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
+use lance_table_runtime::blob::blob_v2_layout;
 use lance_table_runtime::write::representation::TableRepresentation;
+use roaring::RoaringTreemap;
 use snafu::ResultExt;
 use std::{
     collections::HashSet,
@@ -103,6 +105,7 @@ use std::{
 
 use uuid::Uuid;
 
+mod adaptive;
 pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
@@ -120,10 +123,11 @@ fn check_source_schema(
     source: &lance_core::datatypes::Schema,
     target: &lance_core::datatypes::Schema,
     options: &SchemaCompareOptions,
+    version: ConcreteFileVersion,
 ) -> Result<()> {
     source.check_compatible(target, options).or_else(|err| {
-        let source = super::promote_legacy_blob_schema(source)?;
-        let target = super::promote_legacy_blob_schema(target)?;
+        let (source, target) =
+            lance_table_runtime::write::blob_write_comparison_schemas(source, target, version)?;
         source.check_compatible(&target, options).map_err(|_| err)
     })
 }
@@ -138,6 +142,12 @@ pub(crate) fn canonical_source_schema(
     fn canonical_field(source: &Field, target: &Field) -> std::result::Result<Field, ArrowError> {
         let data_type = match (source.data_type(), target.data_type()) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
+                if blob_v2_layout(source) == Some(BlobV2Layout::Logical)
+                    && blob_v2_layout(target) == Some(BlobV2Layout::Logical)
+                {
+                    // The source may carry an external range absent from the target schema.
+                    return Ok(source.clone());
+                }
                 let fields = target_fields
                     .iter()
                     .map(|target_field| {
@@ -290,13 +300,15 @@ pub enum MergeInsertWriteMode {
     /// Let the engine choose.
     ///
     /// Currently always rewrites whole rows, except on the one path that
-    /// predates this enum: a partial-schema update whose join key carries a
-    /// scalar index patches columns, as it has since before there was a way to
-    /// ask for either.
-    // TODO: choose per fragment inside the write sink, where the matched row
-    // count for that fragment is known. That needs a transaction-format change,
-    // because `UpdateMode` is per-commit and the conflict resolver treats
-    // `RewriteColumns` as proof that no row moved.
+    /// predates this enum: a partial-schema update. That path prices both ways
+    /// from the stored column sizes of the matched fragments and uses whichever
+    /// writes fewer bytes in total: patching columns, as it always has, or
+    /// rewriting the matched rows. Ties, merges that insert rows, tables with
+    /// stable row ids or blob columns, partially supplied structs, and V1 files
+    /// patch.
+    ///
+    /// Rewriting the matched rows gives up index coverage of them, as
+    /// [`MergeInsertWriteMode::RewriteRows`] does.
     #[default]
     Auto,
     /// Delete the matched rows and write whole rows into new fragments.
@@ -374,9 +386,15 @@ pub enum WhenMatched {
     DoNothing,
     /// The row is updated (similar to UpdateAll) only for rows where the expression evaluates to
     /// true
+    ///
+    /// Columns are qualified with `source.` or `target.`. An unqualified column refers to the
+    /// target when the source does not carry it, and is rejected as ambiguous when it does.
     UpdateIf(String),
     /// The row is updated (similar to UpdateAll) only for rows where the expression evaluates to
     /// true
+    ///
+    /// Columns are qualified with the `source` or `target` relation. An unqualified column refers
+    /// to the target when the source does not carry it, and is rejected as ambiguous when it does.
     UpdateIfExpr(Expr),
     /// Fail the operation if a match is found
     ///
@@ -559,6 +577,11 @@ pub(super) struct PatchedFragments {
     /// got. Empty when the dataset does not use stable row ids, since nothing
     /// reads the metadata then.
     pub matched_offsets: UpdatedFragmentOffsets,
+    /// Ids of the fragments whose rows were all moved to new fragments.
+    pub removed_fragment_ids: Vec<u64>,
+    /// Physical addresses of the rows moved to new fragments, or `None` when
+    /// columns were patched in place.
+    pub moved_rows: Option<RoaringTreemap>,
 }
 
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as

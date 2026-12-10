@@ -365,20 +365,46 @@ impl CacheKey for ResidentColumnsKey<'_> {
 }
 
 /// The index cache's entry of a loaded resident store: RAM only, charged
-/// what the store's arrays allocate. Eviction releases only this reference;
-/// live index handles continue to own the store.
+/// what the store's arrays allocate. Eviction releases this reference along
+/// with any live query handles pinned to this entry's lifetime.
 pub struct ResidentColumnsEntry {
     slot: Arc<ResidentSlot>,
+    live_handles: Mutex<std::collections::VecDeque<(usize, Arc<dyn std::any::Any + Send + Sync>)>>,
 }
+
+const MAX_PINNED_RESIDENT_HANDLES: usize = 4;
 
 impl ResidentColumnsEntry {
     fn new(slot: Arc<ResidentSlot>) -> Self {
-        Self { slot }
+        Self {
+            slot,
+            live_handles: Mutex::new(std::collections::VecDeque::new()),
+        }
     }
 
     /// Bytes of values the store holds; see [`resident_columns_bytes`].
     pub fn loaded_bytes(&self) -> Option<u64> {
         self.slot.store.get().map(|store| store.bytes)
+    }
+
+    /// Pin a reconstructed query handle to this cache entry's lifetime so it
+    /// drops immediately when this entry is evicted from the index cache.
+    pub fn pin_live_handle(&self, id: usize, handle: Arc<dyn std::any::Any + Send + Sync>) {
+        let mut guard = self.live_handles.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.iter().any(|(existing_id, _)| *existing_id == id) {
+            return;
+        }
+        if guard.len() >= MAX_PINNED_RESIDENT_HANDLES {
+            guard.pop_front();
+        }
+        guard.push_back((id, handle));
+    }
+
+    /// Remove a previously pinned handle (e.g. when its companion IVF state
+    /// entry is evicted from `LanceCache` first).
+    pub fn unpin_live_handle(&self, id: usize) {
+        let mut guard = self.live_handles.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(existing_id, _)| *existing_id != id);
     }
 }
 
@@ -526,7 +552,7 @@ impl ResidentColumns {
         self.slot.store.get().map(|store| store.bytes)
     }
 
-    pub(crate) fn loaded_store(&self) -> Option<&ResidentColumnStore> {
+    pub fn loaded_store(&self) -> Option<&ResidentColumnStore> {
         self.slot.store.get()
     }
 
@@ -589,7 +615,10 @@ impl ResidentColumnStore {
             .filter_map(|field| Some((field.as_ref(), resident_width(field)?)))
             .collect();
         let num_rows = reader.num_rows();
-        let load_stats = IoStats::new();
+        let load_stats = match io_stats {
+            Some(stats) => IoStats::with_recorder(stats.recorder()),
+            None => IoStats::new(),
+        };
         let batch = if fields.is_empty() || num_rows == 0 {
             None
         } else {
@@ -654,9 +683,6 @@ impl ResidentColumnStore {
         stats.resident_columns_load_requests.add(loaded.iops);
         stats.resident_columns_load_bytes.add(loaded.bytes_read);
         stats.resident_columns_load_ns.add_elapsed(started);
-        if let Some(io_stats) = io_stats {
-            io_stats.add_scan_stats(&loaded);
-        }
         Ok(Self {
             columns,
             num_rows,
@@ -668,6 +694,11 @@ impl ResidentColumnStore {
     /// Resident column `name`, `None` for a column reads fetch from the file.
     pub(crate) fn column(&self, name: &str) -> Option<&ResidentColumn> {
         self.columns.get(name)
+    }
+
+    /// Borrow the underlying Arrow array for resident column `name`.
+    pub fn column_values(&self, name: &str) -> Option<&ArrayRef> {
+        self.columns.get(name).map(|col| &col.values)
     }
 
     /// Rows of the file.
