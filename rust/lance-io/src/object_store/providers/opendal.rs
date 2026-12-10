@@ -75,7 +75,8 @@ mod tests {
     #[cfg(feature = "aws")]
     use opendal::services::S3;
     use opendal::{
-        Buffer, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OperationContext, Result,
+        Buffer, Capability, Error, ErrorKind, Hints, Metadata, MetadataBuilder, OperationContext,
+        Result,
     };
     use rstest::rstest;
     #[cfg(feature = "aws")]
@@ -162,12 +163,14 @@ mod tests {
         }
 
         fn capability(&self) -> Capability {
-            Capability {
-                stat: true,
-                write: true,
-                write_can_multi: true,
-                ..Default::default()
-            }
+            Capability::new()
+                .with_stat(true)
+                .with_write(true)
+                .with_write_can_multi(true)
+        }
+
+        fn hints(&self) -> Hints {
+            Hints::default()
         }
 
         async fn create_dir(

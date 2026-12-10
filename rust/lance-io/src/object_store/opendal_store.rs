@@ -116,7 +116,7 @@ impl OSObjectStore for OpendalStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        if self.inner.info().capability().list_with_start_after {
+        if self.inner.info().capability().list_with_start_after() {
             let listed = self.inner.list_with_offset(prefix, offset);
             let prefix = prefix.cloned();
             listed
