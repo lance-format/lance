@@ -39,6 +39,7 @@ from .._dataset.refs import Branch, Tag, Version, VersionRef
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
     AlterColumn,
+    DeleteResult,
     ExecuteResult,
     LanceOperation,
     Transaction,
@@ -656,7 +657,13 @@ class _Dataset:
     ) -> pa.RecordBatchReader: ...
     def alter_columns(self, alterations: List[AlterColumn]): ...
     def merge(self, reader: pa.RecordBatchReader, left_on: str, right_on: str): ...
-    def delete(self, predicate: str | bytes): ...
+    def delete(
+        self,
+        predicate: str | bytes,
+        conflict_retries: int | None = None,
+        retry_timeout: timedelta | None = None,
+        commit_message: str | None = None,
+    ) -> DeleteResult: ...
     def update(
         self,
         updates: Dict[str, str],
