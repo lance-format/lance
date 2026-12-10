@@ -643,7 +643,7 @@ pub(crate) struct RawFileMetadata {
     pub retained_global_buffers: BTreeMap<u32, Bytes>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Footer {
     #[allow(dead_code)]
     pub column_meta_start: u64,
@@ -1093,7 +1093,6 @@ impl FileReader {
         column_metadata_bytes: Bytes,
         footer: &Footer,
     ) -> Result<Vec<pbfile::ColumnMetadata>> {
-        let column_metadata_start = footer.column_meta_start;
         // cmo == column_metadata_offsets
         let cmo_table_size = 16 * footer.num_columns as usize;
         if column_metadata_bytes.len() < cmo_table_size {
@@ -1105,14 +1104,41 @@ impl FileReader {
             )));
         }
         let cmo_table = column_metadata_bytes.slice(column_metadata_bytes.len() - cmo_table_size..);
+        Self::decode_column_metadata_from_parts(&column_metadata_bytes, cmo_table, footer)
+    }
+
+    pub(crate) fn decode_column_metadata_from_parts(
+        column_metadata_bytes: &[u8],
+        cmo_table: Bytes,
+        footer: &Footer,
+    ) -> Result<Vec<pbfile::ColumnMetadata>> {
+        let column_metadata_start = footer.column_meta_start;
         let column_metadata_offsets = Self::decode_cmo_table(cmo_table, footer)?;
 
         column_metadata_offsets
             .iter()
             .map(|(position, length)| {
                 let normalized_position =
-                    (*position - column_metadata_start) as usize;
-                let normalized_end = normalized_position + (*length as usize);
+                    usize::try_from(*position - column_metadata_start).map_err(|_| {
+                        Error::corrupt_file_named(
+                            "column_metadata",
+                            "Column metadata position exceeds usize::MAX",
+                        )
+                    })?;
+                let normalized_len = usize::try_from(*length).map_err(|_| {
+                    Error::corrupt_file_named(
+                        "column_metadata",
+                        "Column metadata length exceeds usize::MAX",
+                    )
+                })?;
+                let normalized_end = normalized_position
+                    .checked_add(normalized_len)
+                    .ok_or_else(|| {
+                        Error::corrupt_file_named(
+                            "column_metadata",
+                            "Column metadata end overflows usize",
+                        )
+                    })?;
                 if normalized_end > column_metadata_bytes.len() {
                     return Err(Error::corrupt_file_named(
                         "column_metadata",
@@ -1129,7 +1155,7 @@ impl FileReader {
             .collect::<Result<Vec<_>>>()
     }
 
-    fn decode_cmo_table(cmo_table: Bytes, footer: &Footer) -> Result<Arc<[(u64, u64)]>> {
+    pub(crate) fn decode_cmo_table(cmo_table: Bytes, footer: &Footer) -> Result<Arc<[(u64, u64)]>> {
         let expected_size = 16 * footer.num_columns as usize;
         if cmo_table.len() != expected_size {
             return Err(Error::invalid_input(format!(

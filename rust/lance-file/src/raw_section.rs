@@ -21,8 +21,12 @@ use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
 
-use crate::reader::{BufferDescriptor, FOOTER_LEN, FileReader};
+use crate::reader::{
+    BufferDescriptor, CachedFileMetadata, FOOTER_LEN, FileMetadataIndex, FileReader, Footer,
+    RawFileMetadata,
+};
 use crate::version::ConcreteFileVersion;
+use crate::versions;
 
 /// Default tail probe size when no valid advisory `file_metadata_size_bytes` hint is supplied.
 pub(crate) const DEFAULT_RAW_TAIL_PROBE_BYTES: u64 = 64 * 1024;
@@ -127,6 +131,13 @@ pub struct RawSectionOpenOptions {
     pub chunk_bytes: usize,
     pub max_concurrency: usize,
     pub max_unbudgeted_tail_bytes: u64,
+    /// When `true`, copy any column-metadata and CMO bytes already covered by the initial tail
+    /// probe so co-located Arrow columns (for example, `FULLZIP` covering fields) can be opened
+    /// via [`RawSectionReader::read_file_metadata`] or [`RawSectionReader::read_metadata_index`]
+    /// with zero duplicate metadata GETs.
+    ///
+    /// Defaults to `false` so pure raw-GBO readers pay zero extra memory or copy overhead.
+    pub retain_column_metadata: bool,
 }
 
 impl Default for RawSectionOpenOptions {
@@ -137,6 +148,7 @@ impl Default for RawSectionOpenOptions {
             chunk_bytes: DEFAULT_RAW_CHUNK_BYTES,
             max_concurrency: DEFAULT_RAW_MAX_CONCURRENCY,
             max_unbudgeted_tail_bytes: DEFAULT_MAX_UNBUDGETED_TAIL_BYTES,
+            retain_column_metadata: false,
         }
     }
 }
@@ -220,21 +232,27 @@ fn verify_exact_len(range: &Range<u64>, bytes: &Bytes) -> Result<()> {
 /// Lightweight raw global-buffer reader for standard `lance-file` v2.1–v2.3 files.
 ///
 /// Opens in 0 HEADs + 1 parallel RTT when `known_file_size` and `metadata_size_hint` are
-/// supplied, skips CMO & `ColumnMetadata` decoding entirely, retains post-descriptor tail
-/// global buffers zero-copy, and supports direct bounds-checked zero-copy sub-range reads
-/// gated by the retained optional [`RawIoBudget`].
+/// supplied, skips CMO & `ColumnMetadata` decoding during `open`, retains post-descriptor tail
+/// global buffers, optionally copies covered column-metadata/CMO bytes for zero-duplicate-GET
+/// co-located Arrow column opens ([`Self::read_file_metadata`] / [`Self::read_metadata_index`]),
+/// and supports direct bounds-checked zero-copy sub-range reads gated by the retained optional
+/// [`RawIoBudget`].
 #[derive(Clone)]
 pub struct RawSectionReader {
     store: Arc<ObjectStore>,
     path: Path,
     file_size: u64,
     version: ConcreteFileVersion,
+    footer: Footer,
     num_rows: u64,
     schema: Arc<Schema>,
     gbo_table: Arc<Vec<BufferDescriptor>>,
     retained_tail_buffers: BTreeMap<u32, Bytes>,
+    retained_cmo_table: Option<Bytes>,
+    retained_column_metadata: Option<(u64, Bytes)>,
     chunk_bytes: usize,
     max_concurrency: usize,
+    max_unbudgeted_tail_bytes: u64,
     budget: Option<Arc<dyn RawIoBudget>>,
 }
 
@@ -245,8 +263,18 @@ impl std::fmt::Debug for RawSectionReader {
             .field("file_size", &self.file_size)
             .field("version", &self.version)
             .field("num_rows", &self.num_rows)
+            .field("num_columns", &self.footer.num_columns)
             .field("gbo_count", &self.gbo_table.len())
             .field("retained_tail_count", &self.retained_tail_buffers.len())
+            .field("has_retained_cmo", &self.retained_cmo_table.is_some())
+            .field(
+                "retained_column_metadata_bytes",
+                &self
+                    .retained_column_metadata
+                    .as_ref()
+                    .map(|(_, b)| b.len())
+                    .unwrap_or(0),
+            )
             .field("has_budget", &self.budget.is_some())
             .finish()
     }
@@ -409,6 +437,41 @@ impl RawSectionReader {
             ));
         }
 
+        // When opted in and the initial tail probe is still live, copy any covered CMO and
+        // column-metadata suffix BEFORE dropping `tail_bytes` and `lease` (including on a short
+        // probe that still needs a `GBO[0]` fallback). Copying out of `tb` guarantees returned
+        // `CachedFileMetadata` / `FileMetadataIndex` values never pin the initial tail allocation
+        // via column-metadata references, while preserving single-lease drop-before-acquire.
+        let (retained_cmo_table, retained_column_metadata) =
+            if opts.retain_column_metadata && footer.num_columns > 0 {
+                if let Some(tb) = tail_bytes.as_ref() {
+                    let retained_cmo = match checked_cmo_range(&footer, &path) {
+                        Ok(cmo_range)
+                            if cmo_range.start >= tail_offset && cmo_range.end <= file_size =>
+                        {
+                            let rel_start = (cmo_range.start - tail_offset) as usize;
+                            let rel_end = (cmo_range.end - tail_offset) as usize;
+                            Some(Bytes::copy_from_slice(&tb[rel_start..rel_end]))
+                        }
+                        _ => None,
+                    };
+                    let col_start = footer.column_meta_start.max(tail_offset);
+                    let col_end = footer.column_meta_offsets_start;
+                    let retained_col = if col_start < col_end && col_end <= file_size {
+                        let rel_start = (col_start - tail_offset) as usize;
+                        let rel_end = (col_end - tail_offset) as usize;
+                        Some((col_start, Bytes::copy_from_slice(&tb[rel_start..rel_end])))
+                    } else {
+                        None
+                    };
+                    (retained_cmo, retained_col)
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
         // Fast path: initial probe covered both the GBO table and `GBO[0]` (FileDescriptor).
         // Retain post-descriptor tail GBOs that lie completely within `[tail_offset..file_size)`
         // and before `footer.column_meta_start`.
@@ -475,12 +538,16 @@ impl RawSectionReader {
             path,
             file_size,
             version,
+            footer,
             num_rows,
             schema: Arc::new(schema),
             gbo_table: Arc::new(gbo_table),
             retained_tail_buffers,
+            retained_cmo_table,
+            retained_column_metadata,
             chunk_bytes: opts.chunk_bytes,
             max_concurrency: opts.max_concurrency,
+            max_unbudgeted_tail_bytes: opts.max_unbudgeted_tail_bytes,
             budget,
         })
     }
@@ -499,6 +566,204 @@ impl RawSectionReader {
 
     pub fn num_rows(&self) -> u64 {
         self.num_rows
+    }
+
+    /// Returns the number of physical columns recorded in the file footer.
+    pub fn num_columns(&self) -> u32 {
+        self.footer.num_columns
+    }
+
+    /// Returns `true` when this reader already retains the complete column-metadata and CMO
+    /// regions needed to satisfy [`Self::read_file_metadata`] with zero additional metadata GETs
+    /// (or when the file has zero physical columns).
+    ///
+    /// On a short probe with `retain_column_metadata: true`, this returns `false` even if a
+    /// trailing suffix of column metadata was retained and can still satisfy individual projected
+    /// columns via [`Self::read_metadata_index`] without extra metadata I/O.
+    pub fn has_full_column_metadata(&self) -> bool {
+        if self.footer.num_columns == 0 {
+            return true;
+        }
+        if self.retained_cmo_table.is_none() {
+            return false;
+        }
+        let expected_col_bytes = self
+            .footer
+            .column_meta_offsets_start
+            .saturating_sub(self.footer.column_meta_start);
+        if expected_col_bytes == 0 {
+            return true;
+        }
+        matches!(
+            &self.retained_column_metadata,
+            Some((start, bytes))
+                if *start == self.footer.column_meta_start
+                    && bytes.len() as u64 == expected_col_bytes
+        )
+    }
+
+    /// Release any column-metadata and CMO bytes retained on this reader instance.
+    ///
+    /// Subsequent calls to [`Self::read_file_metadata`] or [`Self::read_metadata_index`] will
+    /// fetch the required column-metadata or CMO ranges from the object store on demand. This
+    /// releases only this reader's retained column-metadata references and leaves
+    /// `retained_tail_buffers` unchanged.
+    pub fn clear_retained_column_metadata(&mut self) {
+        self.retained_cmo_table = None;
+        self.retained_column_metadata = None;
+    }
+
+    /// Build a full [`CachedFileMetadata`] suitable for [`FileReader::try_open_with_file_metadata`]
+    /// or [`crate::reader::ProjectedFileReader::try_open_with_file_metadata`].
+    ///
+    /// Issues **zero** additional metadata GETs when the file has zero physical columns or when
+    /// `retain_column_metadata` captured the complete column-metadata and CMO regions during
+    /// [`Self::open`]. Otherwise fetches only the valid `[column_meta_start..cmo_end)` range
+    /// gated by the reader's [`RawIoBudget`] (or `max_unbudgeted_tail_bytes` when unbudgeted).
+    ///
+    /// `retained_global_buffers` is intentionally left empty on the returned metadata so caching
+    /// or holding it never pins or double-counts large raw tail global buffers; access tail global
+    /// buffers through [`Self::retained_global_buffer`] or [`Self::read_global_buffer`].
+    pub async fn read_file_metadata(&self) -> Result<CachedFileMetadata> {
+        let column_metadatas = if self.footer.num_columns == 0 {
+            Vec::new()
+        } else {
+            let cmo_range = checked_cmo_range(&self.footer, &self.path)?;
+            if self.has_full_column_metadata() {
+                let cmo_bytes = self
+                    .retained_cmo_table
+                    .as_ref()
+                    .expect("has_full_column_metadata checked retained_cmo_table")
+                    .clone();
+                let col_slice: &[u8] = self
+                    .retained_column_metadata
+                    .as_ref()
+                    .map(|(_, b)| b.as_ref())
+                    .unwrap_or(&[]);
+                FileReader::decode_column_metadata_from_parts(col_slice, cmo_bytes, &self.footer)?
+            } else {
+                let fetch_range = self.footer.column_meta_start..cmo_range.end;
+                let fetch_len = fetch_range.end - fetch_range.start;
+                let unbudgeted_cap = self
+                    .budget
+                    .is_none()
+                    .then_some(self.max_unbudgeted_tail_bytes);
+                let _lease =
+                    check_and_acquire_budget(self.budget.as_deref(), fetch_len, unbudgeted_cap)
+                        .await?;
+                let fetched = read_range_parallel(
+                    &self.store,
+                    &self.path,
+                    fetch_range,
+                    self.chunk_bytes,
+                    self.max_concurrency,
+                )
+                .await?;
+                let col_len = usize::try_from(
+                    self.footer.column_meta_offsets_start - self.footer.column_meta_start,
+                )
+                .map_err(|_| {
+                    Error::corrupt_file(
+                        self.path.clone(),
+                        "Column metadata byte length exceeds usize::MAX",
+                    )
+                })?;
+                let cmo_bytes = fetched.slice(col_len..);
+                FileReader::decode_column_metadata_from_parts(
+                    &fetched[..col_len],
+                    cmo_bytes,
+                    &self.footer,
+                )?
+            }
+        };
+
+        let schema_start = self.gbo_table[0].position;
+        let num_footer_bytes = self.file_size.saturating_sub(schema_start);
+        let num_global_buffer_bytes = self
+            .gbo_table
+            .iter()
+            .fold(0u64, |total, buf| total.saturating_add(buf.size));
+        let num_data_bytes = self
+            .footer
+            .column_meta_start
+            .saturating_sub(num_global_buffer_bytes);
+        let num_column_metadata_bytes = self
+            .footer
+            .global_buff_offsets_start
+            .saturating_sub(self.footer.column_meta_start);
+
+        let raw = RawFileMetadata {
+            file_schema: self.schema.clone(),
+            column_metadatas,
+            num_rows: self.num_rows,
+            file_buffers: self.gbo_table.as_ref().clone(),
+            num_data_bytes,
+            num_column_metadata_bytes,
+            num_global_buffer_bytes,
+            num_footer_bytes,
+            footer: self.footer,
+            file_size_bytes: self.file_size,
+            retained_global_buffers: BTreeMap::new(),
+        };
+        versions::finish_metadata(self.version, raw)
+    }
+
+    /// Build a lightweight [`FileMetadataIndex`] suitable for lazy per-column decoding via
+    /// [`crate::reader::ProjectedFileReader::try_open_with_metadata_index`].
+    ///
+    /// Issues **zero** additional metadata GETs when the file has zero physical columns or when
+    /// `retain_column_metadata` captured the CMO table during [`Self::open`]; any retained column
+    /// metadata (full or partial suffix) is forwarded so projected columns covered by the initial
+    /// tail probe decode lazily with zero extra metadata I/O. If the CMO table was not retained,
+    /// fetches only `[column_meta_offsets_start..cmo_end)` gated by the reader's [`RawIoBudget`]
+    /// (or `max_unbudgeted_tail_bytes` when unbudgeted).
+    ///
+    /// Any subsequent lazy column-metadata reads for columns outside the retained window are
+    /// scheduled through the caller's `EncodingsIo`, not this reader's [`RawIoBudget`].
+    /// `retained_global_buffers` is intentionally left empty so caching the returned index never
+    /// pins large raw tail global buffers.
+    pub async fn read_metadata_index(&self) -> Result<FileMetadataIndex> {
+        let (column_metadata_offsets, retained_column_metadata) = if self.footer.num_columns == 0 {
+            (Arc::from(Vec::new()), None)
+        } else {
+            let cmo_range = checked_cmo_range(&self.footer, &self.path)?;
+            let cmo_bytes = if let Some(cmo) = self.retained_cmo_table.as_ref() {
+                cmo.clone()
+            } else {
+                let cmo_len = cmo_range.end - cmo_range.start;
+                let unbudgeted_cap = self
+                    .budget
+                    .is_none()
+                    .then_some(self.max_unbudgeted_tail_bytes);
+                let _lease =
+                    check_and_acquire_budget(self.budget.as_deref(), cmo_len, unbudgeted_cap)
+                        .await?;
+                read_range_parallel(
+                    &self.store,
+                    &self.path,
+                    cmo_range,
+                    self.chunk_bytes,
+                    self.max_concurrency,
+                )
+                .await?
+            };
+            let offsets = FileReader::decode_cmo_table(cmo_bytes, &self.footer)?;
+            (offsets, self.retained_column_metadata.clone())
+        };
+
+        let index = FileMetadataIndex {
+            file_schema: self.schema.clone(),
+            has_stored_schema: true,
+            num_rows: self.num_rows,
+            file_buffers: self.gbo_table.as_ref().clone(),
+            column_metadata_offsets,
+            num_columns: self.footer.num_columns,
+            version: self.version,
+            file_size_bytes: self.file_size,
+            retained_global_buffers: BTreeMap::new(),
+            retained_column_metadata,
+        };
+        versions::finish_metadata_index(index)
     }
 
     pub fn schema(&self) -> &Arc<Schema> {
@@ -662,6 +927,36 @@ impl RawSectionReader {
     }
 }
 
+fn checked_cmo_range(footer: &Footer, path: &Path) -> Result<Range<u64>> {
+    let expected_cmo_bytes = u64::from(footer.num_columns)
+        .checked_mul(16)
+        .ok_or_else(|| {
+            Error::corrupt_file(
+                path.clone(),
+                "Column metadata offset table byte length overflows u64",
+            )
+        })?;
+    let cmo_end = footer
+        .column_meta_offsets_start
+        .checked_add(expected_cmo_bytes)
+        .ok_or_else(|| {
+            Error::corrupt_file(
+                path.clone(),
+                "Column metadata offset table end offset overflows u64",
+            )
+        })?;
+    if cmo_end > footer.global_buff_offsets_start {
+        return Err(Error::corrupt_file(
+            path.clone(),
+            format!(
+                "Column metadata offset table {}..{} extends past global_buff_offsets_start ({})",
+                footer.column_meta_offsets_start, cmo_end, footer.global_buff_offsets_start
+            ),
+        ));
+    }
+    Ok(footer.column_meta_offsets_start..cmo_end)
+}
+
 async fn check_and_acquire_budget(
     budget: Option<&dyn RawIoBudget>,
     bytes: u64,
@@ -716,10 +1011,10 @@ mod tests {
     use crate::versions::{self, v2_2, v2_3};
     use crate::writer::FileWriterOptions;
 
-    struct StrictSingleLeaseBudget {
-        max_bytes: usize,
-        active_leases: Arc<AtomicUsize>,
-        max_concurrent_leases: Arc<AtomicUsize>,
+    pub(super) struct StrictSingleLeaseBudget {
+        pub(super) max_bytes: usize,
+        pub(super) active_leases: Arc<AtomicUsize>,
+        pub(super) max_concurrent_leases: Arc<AtomicUsize>,
     }
 
     struct LeaseGuard {
@@ -890,15 +1185,16 @@ mod tests {
         }
     }
 
-    struct CountingStoreHandles {
-        store: Arc<ObjectStore>,
-        get_ranges: Arc<AtomicUsize>,
-        heads: Arc<AtomicUsize>,
-        truncate_next_range: Arc<AtomicUsize>,
-        recorded_ranges: Arc<Mutex<Vec<Range<u64>>>>,
+    pub(super) struct CountingStoreHandles {
+        pub(super) store: Arc<ObjectStore>,
+        pub(super) get_ranges: Arc<AtomicUsize>,
+        pub(super) heads: Arc<AtomicUsize>,
+        #[allow(dead_code)]
+        pub(super) truncate_next_range: Arc<AtomicUsize>,
+        pub(super) recorded_ranges: Arc<Mutex<Vec<Range<u64>>>>,
     }
 
-    async fn counting_memory_store() -> CountingStoreHandles {
+    pub(super) async fn counting_memory_store() -> CountingStoreHandles {
         let get_ranges = Arc::new(AtomicUsize::new(0));
         let heads = Arc::new(AtomicUsize::new(0));
         let truncate_next_range = Arc::new(AtomicUsize::new(0));
@@ -2037,3 +2333,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod covering_metadata_tests;
