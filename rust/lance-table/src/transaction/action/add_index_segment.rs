@@ -75,10 +75,11 @@ pub struct AddIndexSegmentParts {
     /// read version, so that accepting a segment built from an older snapshot
     /// later needs no format change -- see the TODO on `reflected_version`.
     pub dataset_version: Option<u64>,
-    /// The non-zero id of the clustering definition used to build this
-    /// segment. It must exist in the manifest being committed on top of.
-    /// `None` makes no clustering claim; replay does not remap the id.
-    pub clustering_id: Option<u32>,
+    /// The clustering definition used for this object. A committed reference
+    /// must be allocated by the read version and exist at apply; a local reference names an
+    /// earlier [`AddClustering`](super::AddClustering) in the same operation.
+    /// `None` makes no clustering claim. Replay re-resolves local references.
+    pub clustering_id: Option<Ref>,
     /// Generic metadata supplied by the writer, preserved without interpreting
     /// its keys. Empty means no metadata; replacement segments do not inherit
     /// entries from their sources.
@@ -221,7 +222,11 @@ impl AddIndexSegment {
             created_at: self.parts.created_at,
             base_id,
             files: (!self.parts.files.is_empty()).then(|| self.parts.files.clone()),
-            clustering_id: self.parts.clustering_id,
+            clustering_id: self
+                .parts
+                .clustering_id
+                .map(|reference| state.resolve_clustering(reference))
+                .transpose()?,
             metadata: self.parts.metadata.as_ref().clone(),
             local_fragment_aliases: Default::default(),
             minor_version: self.parts.minor_version,
@@ -459,7 +464,7 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                 .map(|created_at| created_at.timestamp_millis() as u64),
             dataset_version: value.parts.dataset_version,
             minor_version: (value.parts.minor_version != 0).then_some(value.parts.minor_version),
-            clustering_id: value.parts.clustering_id,
+            clustering_id: value.parts.clustering_id.map(Into::into),
             metadata: value.parts.metadata.as_ref().clone(),
         }
     }
@@ -469,11 +474,6 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
     type Error = Error;
 
     fn try_from(message: pb_actions::AddIndexSegment) -> Result<Self> {
-        if message.clustering_id.is_some() || !message.metadata.is_empty() {
-            return Err(Error::not_supported(
-                "AddIndexSegment actions with clustering_id or metadata are not supported by this version of Lance",
-            ));
-        }
         let created_at = message
             .created_at
             .map(|millis| {
@@ -528,7 +528,7 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
             dataset_version: message.dataset_version,
             minor_version: message.minor_version.unwrap_or_default(),
             data_change: !message.data_unchanged,
-            clustering_id: message.clustering_id,
+            clustering_id: message.clustering_id.map(Ref::try_from).transpose()?,
             metadata: Arc::new(message.metadata),
         })
     }
@@ -599,7 +599,7 @@ mod tests {
             HashMap::new()
         };
         let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
-            clustering_id,
+            clustering_id: clustering_id.map(|id| Ref::Committed(u64::from(id))),
             metadata: Arc::new(metadata.clone()),
             files: vec![IndexFile {
                 path: "index.idx".into(),

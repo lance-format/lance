@@ -1407,8 +1407,6 @@ fn segment_parts(
         dataset_version: None,
         clustering_id: None,
         metadata: Default::default(),
-        clustering_id: None,
-        metadata: Default::default(),
         data_change: false,
         minor_version: 0,
     }
@@ -1476,8 +1474,6 @@ fn memwal_segment() -> Action {
     Action::AddIndexSegment(
         AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             covered_fragments: None,
-            clustering_id: None,
-            metadata: Default::default(),
             data_change: true,
             ..segment_parts(MEM_WAL_INDEX_NAME, &[A], &[], &[])
         })
@@ -1733,4 +1729,93 @@ fn test_a_conflict_names_only_the_steps_its_cause_explains() {
             key: "a".into(),
         })
     );
+}
+
+#[rstest]
+#[case::independent_definition(set(vec![Action::AddClustering(crate::transaction::action::AddClustering::try_new(0, vec![FieldRef::Committed(A)], "other".into(), 1).unwrap())]), Lands)]
+#[case::rename(set(vec![Action::AlterField(AlterField::new(FieldRef::Committed(S)).with_name("renamed"))]), Lands)]
+#[case::new_child(add_child_under_s(), Conflicts)]
+#[case::drop_key(drop_s(), Conflicts)]
+fn test_clustering_definition_depends_on_key_identity(
+    #[case] concurrent: Operation,
+    #[case] expected: Outcome,
+) {
+    let clustering = set(vec![Action::AddClustering(
+        crate::transaction::action::AddClustering::try_new(
+            0,
+            vec![FieldRef::Committed(S)],
+            "provider".into(),
+            1,
+        )
+        .unwrap(),
+    )]);
+    assert_eq!(outcome(&clustering, &concurrent), expected);
+}
+
+#[rstest]
+#[case::rename(|schema: &mut Schema| schema.field_by_id_mut(4).unwrap().name = "renamed".into(), false)]
+#[case::nullable(|schema: &mut Schema| schema.field_by_id_mut(4).unwrap().nullable = false, false)]
+#[case::metadata(|schema: &mut Schema| { schema.field_by_id_mut(4).unwrap().metadata.insert("key".into(), "value".into()); }, false)]
+#[case::descendant_type(|schema: &mut Schema| schema.field_by_id_mut(4).unwrap().logical_type = "string".into(), true)]
+#[case::descendant_drop(|schema: &mut Schema| { schema.field_by_id_mut(3).unwrap().children.pop(); }, true)]
+#[case::ancestor_type(|schema: &mut Schema| schema.field_by_id_mut(S).unwrap().logical_type = "list".into(), true)]
+fn test_clustering_key_identity_includes_ancestors_and_descendants(
+    #[case] change: fn(&mut Schema),
+    #[case] conflicts: bool,
+    #[values(S, S + 1)] key: i32,
+) {
+    let mut read = table();
+    let mut grandchild = added_field("nested", true);
+    grandchild.id = 4;
+    grandchild.parent_id = 3;
+    let child = read.schema.field_by_id_mut(3).unwrap();
+    child.logical_type = "struct".into();
+    child.children = vec![grandchild];
+    let mut latest = read.clone();
+    latest.version += 1;
+    change(&mut latest.schema);
+    let operation = CompositeOperation::new(vec![UserStep::new(
+        "cluster",
+        vec![Action::AddClustering(
+            crate::transaction::action::AddClustering::try_new(
+                0,
+                vec![FieldRef::Committed(key)],
+                "provider".into(),
+                1,
+            )
+            .unwrap(),
+        )],
+    )]);
+    let window = Window::new(&read, &latest, vec![]);
+    assert_eq!(
+        matches!(
+            Footprint::from(&operation).check(&window),
+            Verdict::Conflict(_)
+        ),
+        conflicts
+    );
+}
+
+#[test]
+fn test_missing_clustering_key_is_invalid_input_not_a_concurrent_change() {
+    let read = table();
+    let invalid = set(vec![Action::AddClustering(
+        crate::transaction::action::AddClustering::try_new(
+            0,
+            vec![FieldRef::Committed(999)],
+            "provider".into(),
+            1,
+        )
+        .unwrap(),
+    )]);
+    let unrelated = set(vec![Action::ReserveFragmentIds(ReserveFragmentIds::new(1))]);
+    assert_eq!(outcome_at(&read, &invalid, &unrelated), Lands);
+    let error = Transaction::new(read.version, invalid, None)
+        .build_manifest(Some(&read), vec![], "tx", &default_build_config())
+        .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("999"), "{error}");
 }

@@ -78,6 +78,7 @@ macro_rules! for_each_action {
             AddDataFile,
             AddField,
             AddBase,
+            AddClustering,
             TombstoneFieldData,
             RemoveFragment,
             SetDeletionFile,
@@ -103,6 +104,7 @@ macro_rules! for_each_action {
 }
 
 mod add_base;
+mod add_clustering;
 mod add_data_file;
 mod add_field;
 mod add_fragment;
@@ -135,6 +137,7 @@ mod update_compacted_sstables;
 mod test_support;
 
 pub use add_base::AddBase;
+pub use add_clustering::AddClustering;
 pub use add_data_file::AddDataFile;
 pub use add_field::AddField;
 pub use add_fragment::{AddFragment, AddFragmentParts};
@@ -168,8 +171,8 @@ use apply::ApplyResult;
 use lance_core::FieldId;
 use lance_core::deepsize::DeepSizeOf;
 
-/// A reference to a counter-allocated fragment id or base id that may not have
-/// been assigned yet. Field ids use [`FieldRef`].
+/// A reference to a counter-allocated fragment, base, or clustering id that may
+/// not have been assigned yet. Field ids use [`FieldRef`].
 ///
 /// [`Ref::Committed`] is a concrete id that already exists in the manifest.
 /// [`Ref::Local`] is a placeholder token minted by an `Add*` action earlier in
@@ -185,7 +188,7 @@ use lance_core::deepsize::DeepSizeOf;
 /// its local token.
 ///
 /// Local tokens are scoped to one [`CompositeOperation`] and must be distinct within
-/// it. The id spaces (fragment, field, base) do not share a token namespace: a
+/// it. The id spaces (fragment, field, base, clustering) do not share a token namespace: a
 /// fragment token 0 and a field token 0 are unrelated.
 ///
 /// ```

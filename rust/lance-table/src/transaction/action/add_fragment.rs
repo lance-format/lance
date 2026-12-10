@@ -53,10 +53,11 @@ pub struct AddFragmentParts {
     /// off the fragments it merged, since moving a row does not update it.
     pub last_updated_at_version_meta: Option<RowDatasetVersionMeta>,
     pub created_at_version_meta: Option<RowDatasetVersionMeta>,
-    /// The non-zero id of the clustering definition used to organize this
-    /// fragment. It must exist in the manifest being committed on top of.
-    /// `None` makes no clustering claim; replay does not remap the id.
-    pub clustering_id: Option<u32>,
+    /// The clustering definition used for this object. A committed reference
+    /// must be allocated by the read version and exist at apply; a local reference names an
+    /// earlier [`AddClustering`](super::AddClustering) in the same operation.
+    /// `None` makes no clustering claim. Replay re-resolves local references.
+    pub clustering_id: Option<Ref>,
     /// Generic metadata supplied by the writer, preserved without interpreting
     /// its keys. Empty means no metadata; replacement fragments do not inherit
     /// entries from their sources.
@@ -143,7 +144,11 @@ impl AddFragment {
             physical_rows: Some(self.parts.physical_rows as usize),
             last_updated_at_version_meta: self.parts.last_updated_at_version_meta.clone(),
             created_at_version_meta: self.parts.created_at_version_meta.clone(),
-            clustering_id: self.parts.clustering_id,
+            clustering_id: self
+                .parts
+                .clustering_id
+                .map(|reference| state.resolve_clustering(reference))
+                .transpose()?,
             metadata: self.parts.metadata.as_ref().clone(),
         });
         Ok(())
@@ -258,7 +263,7 @@ impl From<&AddFragment> for pb_actions::AddFragment {
                     }
                 }),
             data_unchanged: !value.parts.data_change,
-            clustering_id: value.parts.clustering_id,
+            clustering_id: value.parts.clustering_id.map(Into::into),
             metadata: value.parts.metadata.as_ref().clone(),
         }
     }
@@ -268,11 +273,6 @@ impl TryFrom<pb_actions::AddFragment> for AddFragment {
     type Error = lance_core::Error;
 
     fn try_from(message: pb_actions::AddFragment) -> Result<Self> {
-        if message.clustering_id.is_some() || !message.metadata.is_empty() {
-            return Err(lance_core::Error::not_supported(
-                "AddFragment actions with clustering_id or metadata are not supported by this version of Lance",
-            ));
-        }
         Ok(Self::new_unchecked(AddFragmentParts {
             id: required(message.id, "AddFragment.id")?.try_into()?,
             physical_rows: message.physical_rows,
@@ -305,7 +305,7 @@ impl TryFrom<pb_actions::AddFragment> for AddFragment {
                 }
             }),
             data_change: !message.data_unchanged,
-            clustering_id: message.clustering_id,
+            clustering_id: message.clustering_id.map(Ref::try_from).transpose()?,
             metadata: Arc::new(message.metadata),
         }))
     }
@@ -373,7 +373,7 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
-                    clustering_id,
+                    clustering_id: clustering_id.map(|id| Ref::Committed(u64::from(id))),
                     metadata: Arc::new(metadata.clone()),
                     data_change: true,
                 })),
@@ -699,10 +699,6 @@ mod tests {
         let mut add = add_fragment(Ref::Local(0));
         if let Action::AddFragment(fragment) = &mut add {
             *fragment = AddFragment::new_unchecked(AddFragmentParts {
-                clustering_id: None,
-
-                metadata: Default::default(),
-
                 data_change: false,
                 ..fragment.parts().clone()
             });

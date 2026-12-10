@@ -14,9 +14,7 @@ use lance_core::deepsize::DeepSizeOf;
 ///
 /// This is how a full `Overwrite` / `CREATE OR REPLACE` decomposes. It drops the
 /// entire schema, the schema metadata, all fragments and all indices, and
-/// preserves the table config, the table metadata and the base paths -- change
-/// those with a [`ConfigUpdate`](super::ConfigUpdate) or an
-/// [`AddBase`](super::AddBase) in the same operation.
+/// preserves table config, table metadata, base paths, and clustering definitions.
 ///
 /// It discards objects but never rewinds the id counters. A field or fragment
 /// added after the reset gets a fresh id, so a stale file naming an old id can

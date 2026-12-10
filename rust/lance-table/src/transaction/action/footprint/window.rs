@@ -5,6 +5,7 @@
 //! change of state, and the check of a pending [`Footprint`] against it.
 
 use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
+use crate::format::clustering::same_field_type_identity;
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
@@ -98,6 +99,14 @@ impl<'a> Window<'a> {
                 since.schema.field_by_id(*id).map(definition)
                     != latest.schema.field_by_id(*id).map(definition)
             }
+            Part::FieldTypeIdentity(id) => match (
+                since.schema.field_by_id(*id),
+                latest.schema.field_by_id(*id),
+            ) {
+                (None, None) => false,
+                (Some(_), Some(_)) => !same_field_type_identity(&since.schema, &latest.schema, *id),
+                _ => true,
+            },
             Part::NewRowSchema => {
                 let was: HashMap<i32, &Field> = since
                     .schema

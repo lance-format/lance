@@ -5644,7 +5644,9 @@ mod composite {
                 base: metadata.base_id.map(|id| Ref::Committed(id as u64)),
                 created_at: metadata.created_at,
                 dataset_version: Some(metadata.dataset_version),
-                clustering_id: metadata.clustering_id,
+                clustering_id: metadata
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
                 metadata: Arc::new(metadata.metadata),
                 data_change: false,
                 minor_version: 0,
@@ -6645,7 +6647,9 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
-                    clustering_id: written.clustering_id,
+                    clustering_id: written
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
                     metadata: Arc::new(written.metadata.clone()),
                     data_change: false,
                 },

@@ -497,6 +497,8 @@ fn actions_for_appended_fragment(id: Ref, fragment: Fragment) -> Result<Vec<Acti
             row_id_meta,
             last_updated_at_version_meta,
             created_at_version_meta,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         },
     ))];

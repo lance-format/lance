@@ -88,6 +88,9 @@ pub enum Part {
     FieldExists(i32),
     /// A field's definition: its name, type, nullability, and children.
     FieldDefinition(i32),
+    /// A field's id and type, its ancestors, and its ordered descendant shape.
+    /// Renames, metadata, and nullability changes preserve this identity.
+    FieldTypeIdentity(i32),
     /// The schema new rows and values are written in. It changes when a field
     /// becomes required, or a child is added under a committed field, which a
     /// stale writer may write packed without the child.

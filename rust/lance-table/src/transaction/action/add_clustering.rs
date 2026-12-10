@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Mint an immutable clustering definition.
+
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
+use super::{FieldRef, Footprint, Part};
+use crate::format::{ClusteringDefinition, pb_actions};
+use lance_core::deepsize::DeepSizeOf;
+use lance_core::{Error, Result};
+use std::collections::HashSet;
+
+/// Mint a clustering definition that later actions can name with a local
+/// [`Ref`](super::Ref). Replay allocates a fresh id against the target manifest.
+///
+/// ```
+/// use lance_table::transaction::action::{AddClustering, FieldRef};
+/// let clustering = AddClustering::try_new(
+///     0, vec![FieldRef::Committed(1)], "org.example.cluster".into(), 1,
+/// )?;
+/// assert_eq!(clustering.local(), 0);
+/// # Ok::<(), lance_core::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, DeepSizeOf)]
+pub struct AddClustering {
+    local: u32,
+    columns: Vec<FieldRef>,
+    provider: String,
+    version: u64,
+}
+
+impl AddClustering {
+    /// Create a definition with nonempty, distinct schema field references, a
+    /// nonempty provider, and a nonzero provider-assigned version. Committed
+    /// columns must retain their type identity across concurrent commits;
+    /// local columns must have been minted earlier in the operation.
+    pub fn try_new(
+        local: u32,
+        columns: Vec<FieldRef>,
+        provider: String,
+        version: u64,
+    ) -> Result<Self> {
+        if columns.is_empty() {
+            return Err(Error::invalid_input(
+                "AddClustering.columns must not be empty",
+            ));
+        }
+        let mut seen = HashSet::with_capacity(columns.len());
+        for column in &columns {
+            if matches!(column, FieldRef::Committed(id) if *id < 0) {
+                return Err(Error::invalid_input(format!(
+                    "AddClustering.columns contains reserved {column}; clustering requires schema fields"
+                )));
+            }
+            if !seen.insert(*column) {
+                return Err(Error::invalid_input(format!(
+                    "AddClustering.columns repeats {column}"
+                )));
+            }
+        }
+        if provider.is_empty() {
+            return Err(Error::invalid_input(
+                "AddClustering.provider must not be empty",
+            ));
+        }
+        if version == 0 {
+            return Err(Error::invalid_input(
+                "AddClustering.version must be nonzero, got 0",
+            ));
+        }
+        Ok(Self {
+            local,
+            columns,
+            provider,
+            version,
+        })
+    }
+
+    /// The token later actions use to reference this definition.
+    pub fn local(&self) -> u32 {
+        self.local
+    }
+
+    /// Ordered clustering key columns, before resolving local references.
+    pub fn columns(&self) -> &[FieldRef] {
+        &self.columns
+    }
+
+    /// Case-sensitive clustering implementation name.
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// Provider-assigned layout/configuration version.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| state.resolve_clustering_column(*column))
+            .collect::<ApplyResult<Vec<_>>>()?;
+        let id = state.mint_clustering(self.local)?;
+        let definition = ClusteringDefinition {
+            id,
+            columns,
+            provider: self.provider.clone(),
+            version: self.version,
+        };
+        definition.validate().map_err(ApplyError::rejection)?;
+        state.push_clustering(definition);
+        Ok(())
+    }
+
+    pub(super) fn is_data_change(&self) -> bool {
+        false
+    }
+
+    pub(super) fn footprint(&self, footprint: &mut Footprint) {
+        for column in &self.columns {
+            if let FieldRef::Committed(id) = column {
+                footprint.touch(Part::FieldTypeIdentity(*id));
+            }
+        }
+    }
+}
+
+impl From<&AddClustering> for pb_actions::AddClustering {
+    fn from(value: &AddClustering) -> Self {
+        Self {
+            local: value.local,
+            columns: value.columns.iter().copied().map(Into::into).collect(),
+            provider: value.provider.clone(),
+            version: value.version,
+        }
+    }
+}
+
+impl TryFrom<pb_actions::AddClustering> for AddClustering {
+    type Error = Error;
+
+    fn try_from(message: pb_actions::AddClustering) -> Result<Self> {
+        Self::try_new(
+            message.local,
+            message
+                .columns
+                .into_iter()
+                .map(FieldRef::try_from)
+                .collect::<Result<Vec<_>>>()?,
+            message.provider,
+            message.version,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feature_flags::{FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA};
+    use crate::transaction::action::test_support::{
+        added_field, apply, apply_after_reading, one_column_file, unbacked_manifest,
+    };
+    use crate::transaction::action::{
+        Action, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
+        AddIndexSegmentParts, CompositeOperation, Ref, ResetTable, UserStep, Verdict, Window,
+    };
+    use crate::transaction::test_support::default_build_config;
+    use crate::transaction::{Operation, ReadVersionState, Transaction};
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use prost::Message;
+    use rstest::rstest;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    fn add(local: u32, columns: Vec<FieldRef>) -> Action {
+        Action::AddClustering(
+            AddClustering::try_new(local, columns, "org.example.cluster".into(), 1).unwrap(),
+        )
+    }
+
+    fn fragment(clustering_id: Ref) -> Action {
+        Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: Ref::Local(0),
+            physical_rows: 2,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            clustering_id: Some(clustering_id),
+            metadata: Default::default(),
+            data_change: true,
+        }))
+    }
+
+    #[rstest]
+    #[case::empty_columns(vec![], "provider", 1, "columns must not be empty")]
+    #[case::duplicate_committed(vec![FieldRef::Committed(0); 2], "provider", 1, "repeats field 0")]
+    #[case::duplicate_local(vec![FieldRef::Local(0); 2], "provider", 1, "repeats local field token 0")]
+    #[case::reserved(vec![FieldRef::Committed(-3)], "provider", 1, "reserved field -3")]
+    #[case::empty_provider(vec![FieldRef::Committed(0)], "", 1, "provider must not be empty")]
+    #[case::zero_version(vec![FieldRef::Committed(0)], "provider", 0, "version must be nonzero")]
+    fn test_invalid_definition_is_rejected_by_constructor_and_decoder(
+        #[case] columns: Vec<FieldRef>,
+        #[case] provider: &str,
+        #[case] version: u64,
+        #[case] message: &str,
+    ) {
+        let wire = pb_actions::AddClustering {
+            local: 0,
+            columns: columns.iter().copied().map(Into::into).collect(),
+            provider: provider.into(),
+            version,
+        };
+        for result in [
+            AddClustering::try_new(0, columns, provider.into(), version),
+            AddClustering::try_from(wire),
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[rstest]
+    fn test_definition_alone_activates_writer_contracts(#[values(false, true)] auto_flags: bool) {
+        let read = unbacked_manifest();
+        let transaction = Transaction::new(
+            read.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "cluster",
+                vec![add(0, vec![FieldRef::Committed(0)])],
+            )])),
+            None,
+        );
+        let (next, _) = transaction
+            .build_manifest(
+                Some(&read),
+                vec![],
+                "tx",
+                &default_build_config().with_auto_set_feature_flags(auto_flags),
+            )
+            .unwrap();
+        assert_eq!(
+            next.clustering,
+            vec![ClusteringDefinition {
+                id: 1,
+                columns: vec![0],
+                provider: "org.example.cluster".into(),
+                version: 1,
+            }]
+        );
+        assert_eq!(next.max_clustering_id, 1);
+        assert_eq!(next.max_allocated_field_id, Some(read.max_field_id()));
+        let flags = FLAG_OBJECT_METADATA | FLAG_NON_REUSABLE_FIELD_IDS;
+        assert_eq!(next.writer_feature_flags & flags, flags);
+        assert_eq!(next.reader_feature_flags & flags, 0);
+    }
+
+    #[test]
+    fn test_checked_steps_isolate_clustering_allocations_and_preserve_them_on_reset() {
+        let initial = WorkingManifest::at_read_version(
+            Arc::new(unbacked_manifest()),
+            vec![],
+            &default_build_config(),
+        )
+        .unwrap();
+        let first = initial
+            .apply_step_checked(&UserStep::new(
+                "first definition",
+                vec![add(0, vec![FieldRef::Committed(0)])],
+            ))
+            .unwrap();
+        let error = first
+            .apply_step_checked(&UserStep::new(
+                "rejected definition and reference",
+                vec![
+                    add(1, vec![FieldRef::Committed(0)]),
+                    fragment(Ref::Local(99)),
+                ],
+            ))
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains("clustering token 99"), "{error}");
+
+        let second = first
+            .apply_step_checked(&UserStep::new(
+                "reuse rejected token",
+                vec![add(1, vec![FieldRef::Committed(0)])],
+            ))
+            .unwrap();
+        let reset = second
+            .apply_step_checked(&UserStep::new(
+                "reset",
+                vec![Action::ResetTable(ResetTable)],
+            ))
+            .unwrap();
+        for (state, mark) in [(&initial, 0), (&first, 1), (&second, 2), (&reset, 2)] {
+            let (manifest, _) = state.build_manifest().unwrap();
+            assert_eq!(manifest.max_clustering_id, mark);
+            assert_eq!(
+                manifest
+                    .clustering
+                    .iter()
+                    .map(|definition| definition.id)
+                    .collect::<Vec<_>>(),
+                (1..=mark).collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(reset.resolve_clustering(Ref::Local(0)).unwrap(), 1);
+        assert_eq!(reset.resolve_clustering(Ref::Local(1)).unwrap(), 2);
+    }
+
+    #[rstest]
+    fn test_later_checked_steps_validate_pending_clustering_activation(
+        #[values(false, true)] is_already_active: bool,
+    ) {
+        let mut read = unbacked_manifest();
+        read.schema =
+            lance_core::datatypes::Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        ArrowField::new("x", DataType::Int32, true),
+                        ArrowField::new("y", DataType::Int32, true),
+                    ]
+                    .into(),
+                ),
+                true,
+            )]))
+            .unwrap();
+        if is_already_active {
+            read = apply(&read, vec![add(0, vec![FieldRef::Committed(1)])]).unwrap();
+        }
+        let state =
+            WorkingManifest::at_read_version(Arc::new(read), vec![], &default_build_config())
+                .unwrap()
+                .apply_step_checked(&UserStep::new(
+                    "allocate clustering",
+                    vec![add(0, vec![FieldRef::Committed(1)])],
+                ))
+                .unwrap();
+        let mut actions = vec![fragment(Ref::Local(0))];
+        for (child, path) in [(1, "data/x.lance"), (2, "data/y.lance")] {
+            let mut file = one_column_file(path);
+            file.column_indices = vec![-1, 0].into();
+            actions.push(Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(0),
+                    file,
+                    vec![FieldRef::Committed(0), FieldRef::Committed(child)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ));
+        }
+        let step = UserStep::new("append split struct", actions);
+        let mut unchecked = state.clone();
+        unchecked.apply_step(&step).unwrap();
+        let built = unchecked.build_manifest();
+        let checked = state.apply_step_checked(&step);
+        if is_already_active {
+            let (manifest, _) = built.unwrap();
+            assert_eq!(manifest.fragments.last().unwrap().files.len(), 2);
+            let (manifest, _) = checked.unwrap().build_manifest().unwrap();
+            assert_eq!(manifest.fragments.last().unwrap().files.len(), 2);
+        } else {
+            let expected = built.unwrap_err();
+            let error = checked.err().unwrap();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("must be repaired before field ids"),
+                "{error}"
+            );
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+    }
+
+    #[test]
+    fn test_definition_and_object_references_relocate_together() {
+        let read = unbacked_manifest();
+        let winner = vec![
+            Action::AddField(AddField::new(0, added_field("concurrent"))),
+            add(0, vec![FieldRef::Local(0)]),
+            fragment(Ref::Local(0)),
+        ];
+        let current = apply(&read, winner.clone()).unwrap();
+        let operation = CompositeOperation::new(vec![UserStep::new(
+            "cluster and append",
+            vec![
+                Action::AddField(AddField::new(0, added_field("ours"))),
+                add(0, vec![FieldRef::Local(0)]),
+                fragment(Ref::Local(0)),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        uuid: Uuid::from_u128(17),
+                        name: "by_ours".into(),
+                        fields: vec![FieldRef::Local(0)],
+                        covering_fields: vec![],
+                        index_details: None,
+                        index_version: 1,
+                        covered_fragments: Some(vec![Ref::Local(0)]),
+                        files: vec![],
+                        base: None,
+                        created_at: None,
+                        dataset_version: None,
+                        clustering_id: Some(Ref::Local(0)),
+                        metadata: Default::default(),
+                        data_change: false,
+                    })
+                    .unwrap(),
+                ),
+            ],
+        )]);
+        let message = pb_actions::CompositeOperation::from(&operation);
+        let decoded =
+            pb_actions::CompositeOperation::decode(message.encode_to_vec().as_slice()).unwrap();
+        let operation = CompositeOperation::try_from(decoded).unwrap();
+        let committed = CompositeOperation::new(vec![UserStep::new("winner", winner)]);
+        let window = Window::new(&read, &current, vec![Footprint::from(&committed)]);
+        assert!(matches!(
+            Footprint::from(&operation).check(&window),
+            Verdict::Compatible
+        ));
+        let transaction =
+            Transaction::new(read.version, Operation::CompositeOperation(operation), None);
+        for (landing, id) in [(&read, 1), (&current, 2)] {
+            let (next, indices) = transaction
+                .build_manifest_with_read_version(
+                    Some(landing),
+                    vec![],
+                    "tx",
+                    &default_build_config(),
+                    Some(ReadVersionState {
+                        manifest: &read,
+                        indices: &[],
+                    }),
+                )
+                .unwrap();
+            assert_eq!(next.max_clustering_id, id);
+            assert_eq!(next.clustering.last().unwrap().columns, vec![id as i32]);
+            assert_eq!(
+                &next.clustering[..landing.clustering.len()],
+                landing.clustering.as_slice()
+            );
+            let appended = next.fragments.last().unwrap();
+            assert_eq!(appended.id, u64::from(id));
+            assert_eq!(appended.clustering_id, Some(id));
+            assert_eq!(
+                &next.fragments[..landing.fragments.len()],
+                landing.fragments.as_slice()
+            );
+            assert_eq!(indices[0].clustering_id, Some(id));
+            assert_eq!(indices[0].fields, vec![id as i32]);
+            assert_eq!(indices[0].fragment_bitmap, Some([id].into_iter().collect()));
+            assert_eq!(indices[0].dataset_version, read.version);
+        }
+    }
+
+    #[test]
+    fn test_reset_preserves_definitions_and_allocation_marks() {
+        let read = apply(
+            &unbacked_manifest(),
+            vec![add(0, vec![FieldRef::Committed(0)])],
+        )
+        .unwrap();
+        let next = apply(
+            &read,
+            vec![
+                Action::AddField(AddField::new(0, added_field("discarded"))),
+                add(0, vec![FieldRef::Local(0)]),
+                Action::ResetTable(ResetTable),
+                Action::AddField(AddField::new(1, added_field("retained"))),
+                add(1, vec![FieldRef::Local(1)]),
+                fragment(Ref::Local(0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            next.clustering
+                .iter()
+                .map(|definition| definition.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(next.clustering[1].columns, vec![1]);
+        assert_eq!(next.clustering[2].columns, vec![2]);
+        assert_eq!(next.max_clustering_id, 3);
+        assert_eq!(next.max_allocated_field_id, Some(2));
+        assert_eq!(next.schema.fields[0].id, 2);
+        assert_eq!(next.fragments[0].clustering_id, Some(2));
+    }
+
+    #[rstest]
+    #[case::missing_column(vec![add(0, vec![FieldRef::Committed(1)])], "read version")]
+    #[case::unminted_column(vec![add(0, vec![FieldRef::Local(0)])], "token 0")]
+    #[case::duplicate_token(vec![add(0, vec![FieldRef::Committed(0)]), add(0, vec![FieldRef::Committed(0)])], "token 0")]
+    #[case::duplicate_after_reset(vec![add(0, vec![FieldRef::Committed(0)]), Action::ResetTable(ResetTable), Action::AddField(AddField::new(0, added_field("new"))), add(0, vec![FieldRef::Local(0)])], "token 0")]
+    #[case::before_mint(vec![fragment(Ref::Local(0)), add(0, vec![FieldRef::Committed(0)])], "token 0")]
+    #[case::zero(vec![fragment(Ref::Committed(0))], "clustering id 0")]
+    #[case::oversized(vec![fragment(Ref::Committed(u64::from(u32::MAX) + 1))], "read version")]
+    fn test_invalid_state_is_rejected(#[case] actions: Vec<Action>, #[case] message: &str) {
+        let error = apply(&unbacked_manifest(), actions).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[test]
+    fn test_exhaustion_rejects_without_reusing_an_id() {
+        let mut read = unbacked_manifest();
+        read.max_clustering_id = u32::MAX;
+        let error = apply(&read, vec![add(0, vec![FieldRef::Committed(0)])]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains("clustering id"), "{error}");
+        assert!(error.to_string().contains(&u32::MAX.to_string()), "{error}");
+        assert_eq!(read.max_clustering_id, u32::MAX);
+        assert!(read.clustering.is_empty());
+    }
+
+    #[test]
+    fn test_discarded_field_ids_are_covered_when_clustering_activates_identity() {
+        let next = apply(
+            &unbacked_manifest(),
+            vec![
+                Action::AddField(AddField::new(0, added_field("discarded"))),
+                add(0, vec![FieldRef::Local(0)]),
+                Action::ResetTable(ResetTable),
+            ],
+        )
+        .unwrap();
+        assert!(next.schema.fields.is_empty());
+        assert_eq!(next.max_allocated_field_id, Some(1));
+        assert_eq!(next.max_clustering_id, 1);
+        assert_eq!(next.clustering[0].columns, vec![1]);
+        let next = apply(
+            &next,
+            vec![Action::AddField(AddField::new(0, added_field("after")))],
+        )
+        .unwrap();
+        assert_eq!(next.schema.fields[0].id, 2);
+    }
+
+    #[test]
+    fn test_concurrent_type_change_is_rejected_at_apply() {
+        let read = unbacked_manifest();
+        let mut current = read.clone();
+        current.version += 1;
+        current.schema.fields[0].logical_type = "string".into();
+        let error =
+            apply_after_reading(&read, &current, vec![add(0, vec![FieldRef::Committed(0)])])
+                .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("type identity changed"),
+            "{error}"
+        );
+    }
+    #[rstest]
+    #[case::duplicate(vec![1, 1], 1, "defined more than once")]
+    #[case::above_mark(vec![3], 1, "above max_clustering_id")]
+    fn test_allocation_rejects_an_invalid_inherited_definition_set(
+        #[case] ids: Vec<u32>,
+        #[case] mark: u32,
+        #[case] message: &str,
+        #[values(false, true)] is_staged: bool,
+    ) {
+        let mut read = unbacked_manifest();
+        read.clustering = ids
+            .into_iter()
+            .map(|id| ClusteringDefinition {
+                id,
+                columns: vec![0],
+                provider: "provider".into(),
+                version: 1,
+            })
+            .collect();
+        read.max_clustering_id = mark;
+        let actions = vec![add(0, vec![FieldRef::Committed(0)])];
+        let result = if is_staged {
+            WorkingManifest::at_read_version(Arc::new(read), vec![], &default_build_config())
+                .unwrap()
+                .apply_step_checked(&UserStep::new("allocate clustering", actions))
+                .map(|_| ())
+        } else {
+            apply(&read, actions).map(|_| ())
+        };
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[rstest]
+    fn test_activation_rejects_duplicate_file_field_ids(#[values(false, true)] is_staged: bool) {
+        let mut read = crate::transaction::action::test_support::backed_manifest();
+        let fragment = &mut std::sync::Arc::make_mut(&mut read.fragments)[0];
+        let mut duplicate = fragment.files[0].clone();
+        duplicate.path = "data/duplicate.lance".into();
+        fragment.files.push(duplicate);
+        let actions = vec![add(0, vec![FieldRef::Committed(0)])];
+        let result = if is_staged {
+            WorkingManifest::at_read_version(
+                Arc::new(read.clone()),
+                vec![],
+                &default_build_config(),
+            )
+            .unwrap()
+            .apply_step_checked(&UserStep::new("activate clustering", actions))
+            .map(|_| ())
+        } else {
+            apply(&read, actions).map(|_| ())
+        };
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("must be repaired before field ids"),
+            "{error}"
+        );
+        assert!(!read.uses_non_reusable_field_ids());
+    }
+    #[test]
+    fn test_committed_ref_cannot_bind_a_same_operation_definition_on_another_branch() {
+        let mut read = unbacked_manifest();
+        read.max_clustering_id = 7;
+        read.clustering = vec![ClusteringDefinition {
+            id: 7,
+            columns: vec![0],
+            provider: "historical".into(),
+            version: 1,
+        }];
+        let mut target = unbacked_manifest();
+        target.version = read.version + 1;
+        let error = apply_after_reading(
+            &read,
+            &target,
+            vec![
+                add(0, vec![FieldRef::Committed(0)]),
+                fragment(Ref::Committed(1)),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains("clustering id 1"), "{error}");
+        let next = apply_after_reading(
+            &read,
+            &target,
+            vec![
+                add(0, vec![FieldRef::Committed(0)]),
+                fragment(Ref::Local(0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(next.max_clustering_id, 1);
+        assert_eq!(next.fragments.last().unwrap().clustering_id, Some(1));
+    }
+}
