@@ -84,6 +84,8 @@ pub trait JNIEnvExt {
     fn get_int_as_usize_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<usize>;
     /// Get a Java byte as u8, returning an input error for negative values.
     fn get_u8_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u8>;
+    /// Get a Java short as u16, returning an input error for negative values.
+    fn get_u16_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u16>;
     /// Get a Java int as u32, returning an input error for negative values.
     fn get_u32_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u32>;
     /// Get a Java long as u64, returning an input error for negative values.
@@ -373,6 +375,11 @@ impl JNIEnvExt for JNIEnv<'_> {
 
     fn get_u8_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u8> {
         let value = self.call_method(obj, method_name, "()B", &[])?.b()?;
+        checked_integer(value, method_name)
+    }
+
+    fn get_u16_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u16> {
+        let value = self.call_method(obj, method_name, "()S", &[])?.s()?;
         checked_integer(value, method_name)
     }
 
