@@ -543,10 +543,11 @@ impl Scanner {
                 .expect("checked is_some above");
             Some(self.mask_as_take_input(mask).await?)
         } else if let Some(index_query) = filter_plan.index_query.clone() {
-            let target_fragments = read_options
+            let fragments_in_scope = read_options
                 .fragments
                 .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments())
+                .unwrap_or_else(|| self.dataset.fragments());
+            let target_fragments = fragments_in_scope
                 .iter()
                 .map(|fragment| fragment.id as u32)
                 .collect::<RoaringBitmap>();
@@ -556,8 +557,23 @@ impl Scanner {
             )
             .await?
                 & target_fragments;
+            // Manifest row counts are already in memory, so reporting coverage
+            // in rows needs no extra I/O. Unknown counts (legacy manifests,
+            // unknown deletion sizes) leave the whole figure unreported.
+            let mut indexed_rows = Some(0u64);
+            let mut scan_rows = Some(0u64);
+            for fragment in fragments_in_scope.iter() {
+                let rows = fragment.num_rows().map(|num_rows| num_rows as u64);
+                scan_rows = rows.and_then(|rows| scan_rows.map(|total| total + rows));
+                if fragment_scope.contains(fragment.id as u32) {
+                    indexed_rows = rows.and_then(|rows| indexed_rows.map(|total| total + rows));
+                }
+            }
             let mut exec = ScalarIndexExec::new(self.dataset.clone(), index_query, result_format)
                 .with_fragment_scope(fragment_scope);
+            if let Some((indexed_rows, scan_rows)) = indexed_rows.zip(scan_rows) {
+                exec = exec.with_row_coverage(indexed_rows, scan_rows);
+            }
             if let Some(segment_uuids) = self
                 .scalar_index_selection
                 .as_ref()
