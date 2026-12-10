@@ -939,6 +939,28 @@ impl LsmScanner {
 
     /// Count the number of rows that match the query.
     pub async fn count_rows(&self) -> Result<u64> {
+        if let Some(session) = self.strict_count_session() {
+            let collector = self.build_collector();
+            let schema = self.schema();
+            validate_projection_names(self.projection.as_deref(), &schema, &[])?;
+            let read = super::count::CountRead::new(
+                session,
+                self.store_params.as_ref(),
+                collector.collect()?,
+                &self.pk_columns,
+            )
+            .expect("strict count has an explicit read budget");
+            let planner = LsmScanPlanner::new(
+                collector,
+                self.pk_columns.clone(),
+                schema,
+                self.identity_schema.clone(),
+            )
+            .with_prefix_count(true);
+            return read
+                .count_rows(&planner, &self.identity_schema, self.filter.as_ref())
+                .await;
+        }
         // Counting needs no JSON conversion, so skip decoding the values. A
         // plain scan needs none of the projected columns either, so it reads
         // only the key and filter columns instead of a possibly wide
@@ -980,6 +1002,18 @@ impl LsmScanner {
         watermarks: Option<&HashMap<Uuid, FreshTierWatermark>>,
     ) -> Result<Vec<bool>> {
         let sources = self.build_collector().collect()?;
+        if watermarks.is_none()
+            && let Some(session) = self.strict_count_session()
+        {
+            let read = super::count::CountRead::new(
+                session,
+                self.store_params.as_ref(),
+                sources,
+                &self.pk_columns,
+            )
+            .expect("strict count has an explicit read budget");
+            return read.contains_pks(pks).await;
+        }
         let memberships = super::block_list::fresh_tier_block_list(
             &sources,
             self.session.as_ref(),
@@ -1024,6 +1058,18 @@ impl LsmScanner {
             live = next_live;
         }
         Ok(contained)
+    }
+
+    fn strict_count_session(&self) -> Option<&Session> {
+        let session = self.session.as_deref()?;
+        (matches!(&self.base, BaseSource::PathOnly(_))
+            && !self.watermarks.is_empty()
+            && !self.pk_columns.is_empty()
+            && !self.search.has_search()
+            && self.limit.is_none()
+            && self.offset.is_none()
+            && super::count::opted_in(session))
+        .then_some(session)
     }
 
     /// Build the data source collector.

@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Read admission for pinned fresh-tier counts. Ordinary scans retain their
+//! existing read-ahead policy.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::error::DataFusionError;
+use datafusion::physical_plan::{ExecutionPlan, execute_stream};
+use datafusion::prelude::{Expr, SessionContext};
+use futures::TryStreamExt;
+use lance_core::{Error, Result};
+use lance_io::object_store::ObjectStoreParams;
+use tokio::sync::watch;
+
+use super::block_list::{in_memory_membership, on_disk_pk_key};
+use super::data_source::LsmDataSource;
+use super::exec::resolve_pk_indices;
+use super::generation_read::{GenerationRead, filter_above};
+use super::planner::{LsmScanPlanner, fold_not_tombstone};
+use crate::dataset::mem_wal::TOMBSTONE;
+use crate::session::Session;
+
+mod generation;
+mod index;
+mod metadata;
+mod page;
+
+fn count_caller(session: &Session) -> Option<Arc<watch::Receiver<()>>> {
+    session.datafusion_session().and_then(|context| {
+        context
+            .copied_config()
+            .get_extension::<watch::Receiver<()>>()
+    })
+}
+
+pub(super) fn opted_in(session: &Session) -> bool {
+    session.read_budget().is_some() && count_caller(session).is_some()
+}
+
+pub(super) struct CountRead<'a> {
+    session: &'a Session,
+    params: Option<&'a ObjectStoreParams>,
+    budget: Arc<CountBudget>,
+    sources: Vec<LsmDataSource>,
+    keys: &'a [String],
+}
+
+impl<'a> CountRead<'a> {
+    pub(super) fn new(
+        session: &'a Session,
+        params: Option<&'a ObjectStoreParams>,
+        mut sources: Vec<LsmDataSource>,
+        keys: &'a [String],
+    ) -> Option<Self> {
+        let budget = CountBudget::from_session(session)?;
+        sources.sort_by_key(|source| (source.shard_id(), std::cmp::Reverse(source.generation())));
+        Some(Self {
+            session,
+            params,
+            budget,
+            sources,
+            keys,
+        })
+    }
+
+    pub(super) async fn contains_pks(&self, batch: &RecordBatch) -> Result<Vec<bool>> {
+        self.probe(&self.sources, batch).await
+    }
+
+    async fn probe(&self, sources: &[LsmDataSource], batch: &RecordBatch) -> Result<Vec<bool>> {
+        let row_count = batch.num_rows();
+        let pk_indices = resolve_pk_indices(batch, self.keys)?;
+        let workspace = (batch.get_array_memory_size() as u64)
+            .saturating_mul(4)
+            .saturating_add((row_count as u64).saturating_mul(128 + 64 * pk_indices.len() as u64));
+        let _keys = self
+            .budget
+            .reserve(workspace, "count primary-key values and masks")?;
+        let keys: Vec<ScalarValue> = (0..row_count)
+            .map(|row| {
+                let values = pk_indices
+                    .iter()
+                    .map(|&column| ScalarValue::try_from_array(batch.column(column), row))
+                    .collect::<datafusion::error::Result<Vec<_>>>()?;
+                on_disk_pk_key(&values)
+            })
+            .collect::<Result<_>>()?;
+        let mut mask = vec![false; row_count];
+        for source in sources {
+            self.budget.check_caller()?;
+            let present = match source {
+                LsmDataSource::ActiveMemTable {
+                    batch_store,
+                    index_store,
+                    visible_batch_count,
+                    ..
+                } => {
+                    in_memory_membership(batch_store, index_store, *visible_batch_count)
+                        .contains_keys(&keys)
+                        .await?
+                }
+                LsmDataSource::SsTable { path, .. } => {
+                    let (store, base) =
+                        generation::scoped_store(path, self.session, self.params).await?;
+                    index::contains(store, &base, &keys, &self.budget).await?
+                }
+                LsmDataSource::BaseTable { .. } => {
+                    return Err(Error::internal("base table in fresh count"));
+                }
+            };
+            for (kept, matched) in mask.iter_mut().zip(present) {
+                *kept |= matched;
+            }
+        }
+        Ok(mask)
+    }
+
+    pub(super) async fn count_rows(
+        &self,
+        planner: &LsmScanPlanner,
+        identity_schema: &SchemaRef,
+        filter: Option<&Expr>,
+    ) -> Result<u64> {
+        let context = self
+            .session
+            .datafusion_session()
+            .cloned()
+            .unwrap_or_default();
+        let mut count = 0u64;
+        let mut shard_start = 0;
+        for (index, source) in self.sources.iter().enumerate() {
+            self.budget.check_caller()?;
+            if index != 0 && source.shard_id() != self.sources[index - 1].shard_id() {
+                shard_start = index;
+            }
+            let newer = &self.sources[shard_start..index];
+            match source {
+                LsmDataSource::ActiveMemTable {
+                    batch_store,
+                    index_store,
+                    schema,
+                    visible_batch_count,
+                    ..
+                } => {
+                    if *visible_batch_count != 0 && !index_store.has_pk_index() {
+                        return Err(Error::execution(
+                            "count memtable is missing its primary-key index",
+                        ));
+                    }
+                    // The writer accounts for the retained source itself.
+                    // Charge only the largest possible per-batch workspace.
+                    let mut generation = GenerationRead::for_memtable(
+                        schema,
+                        identity_schema,
+                        self.keys,
+                        self.keys.to_vec(),
+                    );
+                    let (stored, _) = generation.split_filter(filter);
+                    let columns = count_projection(
+                        &generation,
+                        stored.as_ref(),
+                        schema.column_with_name(TOMBSTONE).is_some(),
+                    );
+                    let nodes = expression_nodes(filter)?;
+                    let maximum = (0..*visible_batch_count)
+                        .filter_map(|pos| batch_store.get(pos))
+                        .map(|stored| {
+                            let batch = &stored.data;
+                            let input = columns
+                                .iter()
+                                .try_fold(0usize, |total, name| {
+                                    batch.column_by_name(name).map(|array| {
+                                        total.saturating_add(array.get_array_memory_size())
+                                    })
+                                })
+                                .unwrap_or_else(|| batch.get_array_memory_size());
+                            expression_workspace(input, batch.num_rows(), nodes)
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let _scratch = self
+                        .budget
+                        .reserve(maximum, "count memtable predicate workspace")?;
+                    let scan = planner
+                        .build_source_scan(source, Some(self.keys), filter, None)
+                        .await?;
+                    let mut batches = execute_stream(scan, context.task_ctx())?;
+                    while let Some(batch) = batches.try_next().await? {
+                        self.budget.check_caller()?;
+                        count += self.count_batch(newer, &batch).await?;
+                    }
+                }
+                LsmDataSource::SsTable { path, .. } => {
+                    count += self
+                        .count_generation(path, newer, identity_schema, filter, &context)
+                        .await?;
+                }
+                LsmDataSource::BaseTable { .. } => {
+                    return Err(Error::internal("base table in fresh count"));
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    async fn count_generation(
+        &self,
+        path: &str,
+        newer: &[LsmDataSource],
+        identity_schema: &SchemaRef,
+        filter: Option<&Expr>,
+        context: &SessionContext,
+    ) -> Result<u64> {
+        let generation =
+            generation::Generation::open(path, self.session, self.params, &self.budget).await?;
+        let mut reader = GenerationRead::new(
+            &generation.manifest.schema,
+            identity_schema,
+            self.keys,
+            self.keys.to_vec(),
+        );
+        let (stored, above) = reader.split_filter(filter);
+        let tombstone = generation.manifest.schema.field(TOMBSTONE).is_some();
+        let stored = if tombstone {
+            Some(fold_not_tombstone(stored.as_ref()))
+        } else {
+            stored
+        };
+        let columns = count_projection(&reader, stored.as_ref(), tombstone);
+        let Some(mut batches) = generation.open_rows(&columns, &self.budget).await? else {
+            return Ok(0);
+        };
+        let nodes = expression_nodes(filter)?;
+        let mut count = 0u64;
+        while let Some((batch, _deletion_memory)) = batches.next().await? {
+            let _scratch = self.budget.reserve(
+                expression_workspace(
+                    batch.batch.get_array_memory_size(),
+                    batch.batch.num_rows(),
+                    nodes,
+                ),
+                "count SSTable predicate workspace",
+            )?;
+            let mut plan: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
+                &[vec![batch.batch.clone()]],
+                batch.batch.schema(),
+                None,
+            )?;
+            if let Some(predicate) = &stored {
+                plan = filter_above(plan, predicate)?;
+            }
+            let plan = reader.reconcile_above(plan, &above)?;
+            let mut filtered = execute_stream(plan, context.task_ctx())?;
+            while let Some(batch) = filtered.try_next().await? {
+                count += self.count_batch(newer, &batch).await?;
+            }
+        }
+        Ok(count)
+    }
+
+    async fn count_batch(&self, newer: &[LsmDataSource], batch: &RecordBatch) -> Result<u64> {
+        if newer.is_empty() || batch.num_rows() == 0 {
+            return Ok(batch.num_rows() as u64);
+        }
+        Ok(self
+            .probe(newer, batch)
+            .await?
+            .into_iter()
+            .filter(|shadowed| !shadowed)
+            .count() as u64)
+    }
+}
+
+fn count_projection<'a>(
+    generation: &'a GenerationRead,
+    stored: Option<&'a Expr>,
+    tombstone: bool,
+) -> Vec<&'a str> {
+    let mut columns = generation.stored_projection();
+    if tombstone && !columns.contains(&TOMBSTONE) {
+        columns.push(TOMBSTONE);
+    }
+    if let Some(predicate) = stored {
+        for column in predicate.column_refs() {
+            if !columns.contains(&column.name.as_str()) {
+                columns.push(column.name.as_str());
+            }
+        }
+    }
+    columns
+}
+
+fn expression_nodes(filter: Option<&Expr>) -> Result<u64> {
+    // Tombstone and deletion-vector masks also require temporary arrays.
+    let mut nodes = 4;
+    if let Some(filter) = filter {
+        filter.apply(|_| {
+            nodes += 1;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    Ok(nodes)
+}
+
+fn expression_workspace(bytes: usize, rows: usize, nodes: u64) -> u64 {
+    // The caller's admitted scalar functions have bounded intermediates.
+    // Include the Arrow copies for filtering and reconciling the keys.
+    (bytes as u64)
+        .saturating_mul(4)
+        .saturating_add((rows as u64).saturating_mul(nodes.saturating_mul(16)))
+}
+
+#[derive(Debug)]
+struct CountBudget {
+    limit: u64,
+    used: AtomicU64,
+    caller: Option<Arc<watch::Receiver<()>>>,
+}
+
+#[derive(Debug)]
+struct Reservation {
+    budget: Arc<CountBudget>,
+    bytes: u64,
+}
+
+impl CountBudget {
+    fn from_session(session: &Session) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            limit: session.read_budget()?.limit(),
+            used: AtomicU64::new(0),
+            caller: count_caller(session),
+        }))
+    }
+
+    fn check_caller(&self) -> Result<()> {
+        if self
+            .caller
+            .as_ref()
+            .is_some_and(|caller| caller.has_changed().is_err())
+        {
+            return Err(Error::execution("WAL count stream closed"));
+        }
+        Ok(())
+    }
+
+    fn available(&self) -> u64 {
+        self.limit.saturating_sub(self.used.load(Ordering::Relaxed))
+    }
+
+    /// Reserve before starting or allocating a unit of work. This pool has no
+    /// overdraft, unlike the general session read budget.
+    fn reserve(self: &Arc<Self>, bytes: u64, work: &str) -> Result<Reservation> {
+        self.check_caller()?;
+        self.used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= self.limit)
+            })
+            .map_err(|used| {
+                exhausted(format!(
+                    "{work} needs {bytes} bytes, with {used} of {} bytes reserved",
+                    self.limit,
+                ))
+            })?;
+        Ok(Reservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn exhausted(message: impl Into<String>) -> Error {
+    Error::from(DataFusionError::ResourcesExhausted(message.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arrow_array::{BooleanArray, RecordBatchIterator, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance_file::version::LanceFileVersion;
+    use rstest::rstest;
+    use uuid::Uuid;
+
+    use super::super::block_list::write_pk_sidecar;
+    use crate::dataset::mem_wal::scanner::{FreshTierWatermark, LsmScanner, ShardSnapshot};
+    use crate::dataset::mem_wal::util::sstable_uri;
+    use crate::dataset::{Dataset, WriteParams};
+
+    #[test]
+    fn count_reservation_fails_before_overdraft_and_returns_capacity() {
+        let budget =
+            CountBudget::from_session(&Session::default().with_read_memory_limit(10)).unwrap();
+        let first = budget.reserve(7, "first batch").unwrap();
+        assert!(budget.reserve(4, "second batch").is_err());
+        let second = budget.reserve(3, "second batch").unwrap();
+        assert!(budget.reserve(1, "third batch").is_err());
+        drop(first);
+        let final_batch = budget.reserve(7, "third batch").unwrap();
+        drop((second, final_batch));
+        assert!(budget.reserve(10, "next batch").is_ok());
+    }
+
+    #[rstest]
+    #[case::legacy(LanceFileVersion::Legacy)]
+    #[case::current(LanceFileVersion::V2_2)]
+    #[tokio::test]
+    async fn bounded_sstable_count_matches_its_membership(#[case] version: LanceFileVersion) {
+        let directory = tempfile::tempdir().unwrap();
+        let uri = directory.path().to_str().unwrap();
+        let shard = Uuid::new_v4();
+        let identity = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        let stored = Arc::new(Schema::new(vec![
+            identity.field(0).clone(),
+            identity.field(1).clone(),
+            Field::new(TOMBSTONE, DataType::Boolean, false),
+        ]));
+        for (name, ids, values, tombstones) in [
+            ("first", ["gone", "move", "keep"], ["match"; 3], [false; 3]),
+            (
+                "second",
+                ["gone", "move", "add"],
+                ["match", "other", "match"],
+                [true, false, false],
+            ),
+        ] {
+            let path = sstable_uri(uri, "count-test", &shard, name);
+            let batch = RecordBatch::try_new(
+                stored.clone(),
+                vec![
+                    Arc::new(StringArray::from(Vec::from(ids))),
+                    Arc::new(StringArray::from(Vec::from(values))),
+                    Arc::new(BooleanArray::from(Vec::from(tombstones))),
+                ],
+            )
+            .unwrap();
+            let data = RecordBatchIterator::new([Ok(batch.clone())], stored.clone());
+            Dataset::write(
+                data,
+                &path,
+                Some(WriteParams {
+                    data_storage_version: Some(version),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            write_pk_sidecar(&path, &[batch], &["id"]).await.unwrap();
+        }
+
+        let snapshot = ShardSnapshot::new(shard)
+            .with_current_generation(3)
+            .with_sstable(1, "first".into())
+            .with_sstable(2, "second".into());
+        let (caller, cancellation) = watch::channel(());
+        let scan = |limit| {
+            let cfg = datafusion::prelude::SessionConfig::new()
+                .with_extension(Arc::new(cancellation.clone()));
+            let session = Session::default()
+                .with_read_memory_limit(limit)
+                .with_datafusion_session(SessionContext::new_with_config(cfg));
+            LsmScanner::without_base_table(
+                identity.clone(),
+                uri,
+                vec![snapshot.clone()],
+                vec!["id".into()],
+            )
+            .with_mem_wal_dir_id("count-test")
+            .with_fresh_tier_watermark(
+                shard,
+                FreshTierWatermark {
+                    active_generation: 3,
+                    active_batch_count: 0,
+                },
+            )
+            .with_session(Arc::new(session))
+            .filter("value = 'match'")
+            .unwrap()
+        };
+        let keys = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![identity.field(0).clone()])),
+            vec![Arc::new(StringArray::from(vec![
+                "gone",
+                "move",
+                "keep",
+                "untouched",
+            ]))],
+        )
+        .unwrap();
+        let scanner = scan(128 << 20);
+        assert_eq!(scanner.count_rows().await.unwrap(), 2);
+        assert_eq!(
+            scanner.contains_pks(&keys).await.unwrap(),
+            [true, true, true, false]
+        );
+        assert!(scan(32).count_rows().await.is_err());
+        drop(caller);
+        assert!(
+            scanner
+                .count_rows()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("stream closed")
+        );
+    }
+}

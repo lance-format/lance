@@ -90,7 +90,7 @@ pub(super) fn sort_top_k(
 /// Combine the user filter (if any) with `NOT _tombstone` so tombstone rows are
 /// dropped from a WAL-arm scan. Used only for sources whose schema carries the
 /// column (active / SSTables written since deletes existed).
-fn fold_not_tombstone(filter: Option<&Expr>) -> Expr {
+pub(super) fn fold_not_tombstone(filter: Option<&Expr>) -> Expr {
     let live = !col(TOMBSTONE);
     match filter {
         Some(expr) => expr.clone().and(live),
@@ -477,7 +477,7 @@ impl LsmScanPlanner {
     }
 
     /// Build scan plan for a single data source.
-    async fn build_source_scan(
+    pub(super) async fn build_source_scan(
         &self,
         source: &LsmDataSource,
         projection: Option<&[String]>,

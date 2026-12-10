@@ -4777,6 +4777,7 @@ dependencies = [
  "url",
  "uuid",
  "wiremock",
+ "zstd 0.14.5",
 ]
 
 [[package]]
