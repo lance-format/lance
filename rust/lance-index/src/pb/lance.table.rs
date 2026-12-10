@@ -176,7 +176,14 @@ impl ::prost::Name for LabelListIndexDetails {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct NGramIndexDetails {}
+pub struct NGramIndexDetails {
+    /// The ASCII folding policy used to tokenize the indexed text. An absent
+    /// value means ASCII_FOLDING_POLICY_HISTORICAL; every segment written before
+    /// this field existed has it absent. A present value other than
+    /// ASCII_FOLDING_POLICY_HISTORICAL requires index_version 2 or later.
+    #[prost(enumeration = "AsciiFoldingPolicy", optional, tag = "1")]
+    pub ascii_folding_policy: ::core::option::Option<i32>,
+}
 impl ::prost::Name for NGramIndexDetails {
     const NAME: &'static str = "NGramIndexDetails";
     const PACKAGE: &'static str = "lance.table";
@@ -275,6 +282,13 @@ pub struct InvertedIndexDetails {
     /// which identifies the overall inverted-index layout.
     #[prost(uint32, optional, tag = "15")]
     pub posting_format_version: ::core::option::Option<u32>,
+    /// The ASCII folding policy used to tokenize the indexed text when
+    /// ascii_folding is true; ignored when it is false. An absent value means
+    /// ASCII_FOLDING_POLICY_HISTORICAL; every segment written before this field
+    /// existed has it absent. A present value other than
+    /// ASCII_FOLDING_POLICY_HISTORICAL requires index_version 5 or later.
+    #[prost(enumeration = "AsciiFoldingPolicy", optional, tag = "16")]
+    pub ascii_folding_policy: ::core::option::Option<i32>,
 }
 /// Nested message and enum types in `InvertedIndexDetails`.
 pub mod inverted_index_details {
@@ -344,5 +358,41 @@ impl ::prost::Name for InvertedIndexDetails {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.table.InvertedIndexDetails".into()
+    }
+}
+/// How ASCII folding treats a non-ASCII character that has no direct mapping
+/// and whose compatibility decomposition (NFKD) mixes ASCII and non-ASCII
+/// parts. The full algorithm for each policy is in the full text search index
+/// specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AsciiFoldingPolicy {
+    /// The folding of every index written before this policy was recorded: the
+    /// non-ASCII parts of such a decomposition are dropped, so U+321C folds to "()"
+    /// and U+00BD VULGAR FRACTION ONE HALF folds to "12".
+    Historical = 0,
+    /// The non-ASCII parts of such a decomposition are kept and recomposed, and
+    /// U+2044 FRACTION SLASH folds to "/", so U+321C folds to "(" U+C8FC ")" and
+    /// U+00BD folds to "1/2".
+    PreserveNonAscii = 1,
+}
+impl AsciiFoldingPolicy {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Historical => "ASCII_FOLDING_POLICY_HISTORICAL",
+            Self::PreserveNonAscii => "ASCII_FOLDING_POLICY_PRESERVE_NON_ASCII",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ASCII_FOLDING_POLICY_HISTORICAL" => Some(Self::Historical),
+            "ASCII_FOLDING_POLICY_PRESERVE_NON_ASCII" => Some(Self::PreserveNonAscii),
+            _ => None,
+        }
     }
 }

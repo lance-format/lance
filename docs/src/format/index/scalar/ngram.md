@@ -19,6 +19,36 @@ The N-gram index stores tokenized text as trigrams with their posting lists:
 From format version 1 (`NGRAM_INDEX_VERSION`) onward, a segment stores physical
 row addresses in `posting_list` instead of the dataset's logical row id.
 
+Format version 2 has the same layout as format version 1. It is the outer
+version gate for the ASCII folding policy: a segment whose
+`NGramIndexDetails.ascii_folding_policy` is present and is not
+`ASCII_FOLDING_POLICY_HISTORICAL` must be committed at format version 2 or
+later, so that a reader that supports at most version 1 skips it as an
+unsupported version. Format version 2 is specified here but is not yet
+implemented.
+
+## ASCII Folding
+
+After lowercasing and before splitting into trigrams, the indexed text and the
+query text are folded with the algorithm in
+[Full Text Search Index: ASCII Folding](fts.md#ascii-folding), using the
+segment's `ascii_folding_policy`. N-gram segments always fold, so the policy
+always applies. An absent value selects `ASCII_FOLDING_POLICY_HISTORICAL`, the
+folding of every segment written before the field existed; readers treat a
+present `ASCII_FOLDING_POLICY_HISTORICAL` the same way, and writers leave the
+field absent for it.
+
+- A reader must not use a segment whose policy value it does not recognize; it
+  falls back to scanning the fragments the segment covers.
+- A writer that adds, merges, optimizes or remaps segments of an existing index
+  tokenizes the new or rewritten data with the policy of the segments it
+  extends, and keeps that policy and its format version on the result.
+  Segments with different policies are never merged by combining their posting
+  lists; changing the policy of an index means rebuilding it from the column
+  data.
+- A writer that does not support format version 2 does not rewrite, merge or
+  remap a version 2 segment.
+
 ### File Schema
 
 | Column         | Type   | Nullable | Description                                       |
