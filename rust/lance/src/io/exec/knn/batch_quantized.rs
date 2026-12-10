@@ -27,17 +27,20 @@ use tracing::{Instrument, trace_span};
 use super::adaptive_probe::AutoProbePolicy;
 use super::batch::ANNIvfBatchExec;
 use super::refine::{ChunkRefiner, EXACT_WORK_BYTES};
+use super::translate_hits_to_row_ids;
 use super::{
     AnnIndexMetrics, SegmentPreFilter, batch_probe, cached_quantized_partition,
     capped_cpu_pool_size, check_segment_contract, delta_segment_efs, knn_empty_result_schema,
     normalize_query_for_index, quantized_top_k, restrict_to_segment, segment_ownership_mask,
 };
+use crate::dataset::rowids::RowAddrToRowId;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::{
     VectorQueryContract,
     v2::{load_shared_quantized_partition, quantized_partition_cache_miss},
 };
+use crate::index::vector::vector_segments_row_addr_to_row_id;
 use crate::session::index_caches::{
     QuantizedRefinementCache, QuantizedRefinementKey, QuantizedRefinementOptions,
 };
@@ -171,6 +174,10 @@ pub(super) struct QuantizedBatchSearch {
     cpu_count: usize,
     next_query: usize,
     previous_chunk_independent: bool,
+    /// Turns the addresses an address-domain segment reports into the row ids
+    /// the refiner takes by and the plan above expects. `None` when the two
+    /// coincide. See [`vector_segments_row_addr_to_row_id`].
+    to_row_ids: Option<Arc<RowAddrToRowId>>,
 }
 
 impl QuantizedBatchSearch {
@@ -247,6 +254,7 @@ impl QuantizedBatchSearch {
             cpu_count: capped_cpu_pool_size(get_num_compute_intensive_cpus(), target_partitions),
             next_query: 0,
             previous_chunk_independent: false,
+            to_row_ids: vector_segments_row_addr_to_row_id(dataset, indices).await?,
         })
     }
 
@@ -313,6 +321,13 @@ impl QuantizedBatchSearch {
             self.quantized_metrics.shared_chunks.add(1);
         }
         let batch = candidate_batch(start, candidates)?;
+        // The refiner takes raw vectors by row id, and so does everything
+        // above this node, so an address-domain segment's hits are translated
+        // here -- on the top-k a chunk returns, not on the whole scan.
+        let batch = match &self.to_row_ids {
+            Some(lookup) => translate_hits_to_row_ids(batch, lookup.as_ref())?,
+            None => batch,
+        };
         self.metrics
             .baseline_metrics
             .record_output(batch.num_rows());
@@ -384,6 +399,16 @@ impl QuantizedBatchSearch {
                             .clone()
                     } else {
                         UInt64Array::new_null(0)
+                    };
+                    // As in the shared path above: the refiner takes by row
+                    // id. A candidate whose address no longer resolves is
+                    // dropped rather than refined against whatever row now
+                    // occupies its slot.
+                    let row_ids = match &self.to_row_ids {
+                        Some(lookup) => UInt64Array::from_iter_values(
+                            row_ids.values().iter().filter_map(|addr| lookup(*addr)),
+                        ),
+                        None => row_ids,
                     };
                     self.metrics.baseline_metrics.record_output(row_ids.len());
                     let _permit = exact_bytes
