@@ -45,6 +45,7 @@ use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantize
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use lance_index::vector::ivf::storage::IvfModel;
+use lance_index::vector::storage::{file_identity_column, identity_column_for_version};
 use object_store::path::Path;
 pub use partition_artifact::PartitionArtifactBuilder;
 
@@ -120,6 +121,45 @@ fn has_unowned_fragment_rows(
     row_addrs
         .into_iter()
         .any(|row_addr| !owned_fragments.contains(RowAddress::from(row_addr).fragment_id()))
+}
+
+/// Reject an auxiliary file that names its identity column for one domain
+/// while the manifest declares the other.
+///
+/// Both are written from a single `index_version`
+/// ([`identity_column_for_version`]), so a disagreement means the segment was
+/// produced by something other than that path -- and the identifiers inside
+/// are `u64` either way, so without this check the mismatch would be read as
+/// the wrong numbering system rather than reported. It turns the exact
+/// foot-gun the row-address migration is about into a loud failure.
+///
+/// Checked where the auxiliary file is first read, so a process that already
+/// holds a reconstructable state for this segment reuses it without
+/// rechecking. That is the point: the case worth catching is a bad segment
+/// reaching a reader that has never opened it, and a cached state was built
+/// by an open that passed this check.
+pub(crate) fn check_vector_identity_domain(
+    aux_schema: &lance_core::datatypes::Schema,
+    index_meta: &IndexMetadata,
+) -> Result<()> {
+    let expected = identity_column_for_version(index_meta.index_version as u32);
+    let found = file_identity_column(aux_schema);
+    if found == expected {
+        return Ok(());
+    }
+    Err(Error::index(format!(
+        "vector index segment '{}' ({}) stores its identities under `{found}`, but its \
+         index_version {} declares the {} domain, whose column is `{expected}`. Rebuild the \
+         index with create_index(..., replace: true).",
+        index_meta.name,
+        index_meta.uuid,
+        index_meta.index_version,
+        if expected == lance_core::ROW_ADDR {
+            "row-address"
+        } else {
+            "row-id"
+        },
+    )))
 }
 
 /// The one identity domain every segment in `segments` agrees on: `true` when

@@ -1825,6 +1825,11 @@ impl Dataset {
                         Some(res) => res?,
                         None => open_aux_reader(None).await?,
                     };
+                    // One check for every subtype below: the auxiliary file's
+                    // identity column has to name the domain the manifest
+                    // declares, or its `u64`s would be read as the other
+                    // numbering system.
+                    vector::check_vector_identity_domain(storage_reader.schema(), index_meta)?;
 
                     info!(target: TRACE_IO_EVENTS, index_uuid=%uuid, r#type=IO_TYPE_OPEN_VECTOR, prepare_us=i64::try_from(prepare_start.elapsed().as_micros()).unwrap_or(i64::MAX), version="0.3", index_type=index_metadata.index_type);
 

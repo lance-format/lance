@@ -10714,6 +10714,57 @@ async fn multi_fragment_stable_row_id_dataset(uri: &str, rows: usize) -> (Datase
     (dataset, batch)
 }
 
+/// A segment whose auxiliary file names its identity column for one domain
+/// while its `index_version` declares the other is refused when it is opened,
+/// rather than read as the wrong numbering system.
+///
+/// The relabelled segment here is exactly the shape a bad writer would
+/// produce: v4 files (a `_rowaddr` column holding addresses) under a legacy
+/// version. The identifiers are `u64` on both sides, so nothing but this
+/// check stands between it and silently wrong rows.
+#[tokio::test]
+async fn test_vector_segment_with_contradicting_identity_column_is_refused() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, _batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+    assert!(segments[0].results_are_row_addrs());
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(columns.contains(&lance_core::ROW_ADDR.to_string()));
+
+    let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segments[0].clone());
+    let uuid = legacy_segment.uuid;
+    dataset
+        .commit_existing_index_segments("vec_idx", "vector", vec![legacy_segment])
+        .await
+        .unwrap();
+
+    // Opened fresh, as the reader worth protecting is: this process already
+    // holds a reconstructable state for the segment from the build above, and
+    // the check runs where the auxiliary file is read.
+    let reader = Dataset::open(dir.as_str()).await.unwrap();
+    let error = reader
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("stores its identities under `_rowaddr`")
+            && error.contains("declares the row-id domain"),
+        "the refusal must name both the column found and the domain declared: {error}"
+    );
+}
+
 /// What a vector index built on a stable-row-id dataset stores is the physical
 /// row address of each vector, not its row id -- and a search through it still
 /// reports row ids, because everything above the index node is keyed by them.
