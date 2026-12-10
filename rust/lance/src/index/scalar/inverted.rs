@@ -1179,13 +1179,14 @@ impl Dataset {
                     LanceIndexStore::from_dataset_for_existing(self, &source).await?;
                 let uuid = Uuid::new_v4();
                 let destination = LanceIndexStore::from_dataset_for_new(self, &uuid)?;
-                let destination =
-                    bind_document_columns(self, destination, &source.covering_fields).await?;
+                let destination = Arc::new(
+                    bind_document_columns(self, destination, &source.covering_fields).await?,
+                );
                 intermediates.push(uuid);
                 let copy = finalize_staged_index_to(
                     self.table_state.object_store.as_ref(),
                     Arc::new(source_store),
-                    Arc::new(destination),
+                    destination.clone(),
                     if source.covering_fields.is_empty() {
                         FinalizeOptions::default()
                     } else {
@@ -1204,7 +1205,7 @@ impl Dataset {
                 let mut copied = IndexMetadata {
                     uuid,
                     base_id: None,
-                    files: Some(index_files_to_table(files)),
+                    files: Some(destination.enrich_table_index_files(files)),
                     ..source
                 };
                 if carry_population {
@@ -1230,12 +1231,13 @@ impl Dataset {
     }
 }
 
-/// Finalize a staged segment in place. Returns the final index files, or
-/// `None` for an already finalized segment without a staged build receipt.
+/// Finalize a staged segment in place. Returns the final index files enriched
+/// with `file_metadata_size_bytes` hints where known, or `None` for an already
+/// finalized segment without a staged build receipt.
 pub(crate) async fn finalize_segment_files_if_needed(
     dataset: &Dataset,
     segment: &IndexMetadata,
-) -> Result<Option<Vec<IndexFile>>> {
+) -> Result<Option<Vec<lance_table::format::IndexFile>>> {
     let index_dir = dataset.indices_dir().join(segment.uuid.to_string());
     let metadata_path = index_dir
         .clone()
@@ -1248,12 +1250,35 @@ pub(crate) async fn finalize_segment_files_if_needed(
         return Ok(None);
     }
 
-    let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
+    let listed_sizes: HashMap<String, u64> =
+        lance_table::format::list_index_files_with_sizes(object_store, &index_dir)
+            .await?
+            .into_iter()
+            .map(|f| (f.path, f.size_bytes))
+            .collect();
+    let verified_metadata_sizes: HashMap<String, u64> = segment
+        .files
+        .as_ref()
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|f| {
+                    let meta_size = f.file_metadata_size_bytes?.get();
+                    (listed_sizes.get(&f.path) == Some(&f.size_bytes))
+                        .then(|| (f.path.clone(), meta_size))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?
+        .with_file_sizes(listed_sizes)
+        .with_file_metadata_sizes(verified_metadata_sizes);
     let store = Arc::new(bind_document_columns(dataset, store, &segment.covering_fields).await?);
     let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
         object_store,
         &index_dir,
-        store,
+        store.clone(),
         // Staged rows belong to the builder's snapshot. Preserve their embedded
         // values when promoting a segment after a concurrent table update.
         if segment.covering_fields.is_empty() {
@@ -1264,7 +1289,7 @@ pub(crate) async fn finalize_segment_files_if_needed(
         lance_index::progress::noop_progress(),
     )
     .await?;
-    Ok(Some(files))
+    Ok(Some(store.enrich_table_index_files(files)))
 }
 
 /// A lone staged segment is the merged segment as it stands only while its
@@ -1294,18 +1319,39 @@ async fn promote_finalized_segment(
     segment: &IndexMetadata,
     details: InvertedIndexDetails,
 ) -> Result<IndexMetadata> {
-    let files = match finalize_segment_files_if_needed(dataset, segment).await? {
+    let mut files = match finalize_segment_files_if_needed(dataset, segment).await? {
         Some(files) => files,
         None => {
             let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
-            store
-                .list_files_with_sizes()
-                .await?
-                .into_iter()
-                .filter(|file| !lance_index::scalar::inverted::builder::is_staged_path(&file.path))
-                .collect()
+            index_files_to_table(
+                store
+                    .list_files_with_sizes()
+                    .await?
+                    .into_iter()
+                    .filter(|file| {
+                        !lance_index::scalar::inverted::builder::is_staged_path(&file.path)
+                    })
+                    .collect(),
+            )
         }
     };
+    if let Some(input_files) = &segment.files {
+        let input_hints: HashMap<&str, (u64, std::num::NonZero<u64>)> = input_files
+            .iter()
+            .filter_map(|f| {
+                f.file_metadata_size_bytes
+                    .map(|meta_size| (f.path.as_str(), (f.size_bytes, meta_size)))
+            })
+            .collect();
+        for file in &mut files {
+            if file.file_metadata_size_bytes.is_none()
+                && let Some(&(expected_size, meta_size)) = input_hints.get(file.path.as_str())
+                && file.size_bytes == expected_size
+            {
+                file.file_metadata_size_bytes = Some(meta_size);
+            }
+        }
+    }
     let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
         Error::io(format!(
             "failed to encode InvertedIndexDetails payload: {error}"
@@ -1314,7 +1360,7 @@ async fn promote_finalized_segment(
     Ok(IndexMetadata {
         dataset_version: dataset.manifest.version,
         index_details: Some(Arc::new(details_any)),
-        files: Some(index_files_to_table(files)),
+        files: Some(files),
         ..segment.clone()
     })
 }
@@ -1662,7 +1708,11 @@ async fn uncached_index_store_for_existing(
         Arc::new(LanceCache::no_cache()),
         format_version,
     );
-    Ok(Arc::new(store.with_file_sizes(segment.file_size_map())))
+    Ok(Arc::new(
+        store
+            .with_file_sizes(segment.file_size_map())
+            .with_file_metadata_sizes(segment.file_metadata_size_map()),
+    ))
 }
 
 /// Open an FTS segment solely to read reference training parameters and update
@@ -2010,7 +2060,7 @@ pub(crate) async fn merge_segments(
         new_uuid,
         dataset.manifest.version,
         fragment_bitmap,
-        created_index,
+        super::BuiltScalarIndex::from_created(created_index, &new_store),
     ))
 }
 

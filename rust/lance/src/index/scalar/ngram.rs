@@ -142,7 +142,12 @@ pub(in crate::index) async fn merge_segments(
             )
             .await?
         };
-        (new_uuid, created, merge.dataset_version(), fragment_bitmap)
+        (
+            new_uuid,
+            super::BuiltScalarIndex::from_created(created, &new_store),
+            merge.dataset_version(),
+            fragment_bitmap,
+        )
     };
 
     Ok(merge.build_metadata(new_uuid, dataset_version, fragment_bitmap, created_index))
