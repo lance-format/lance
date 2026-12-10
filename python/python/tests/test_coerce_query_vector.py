@@ -59,6 +59,18 @@ def test_valid_vector_inputs(value):
     assert dim == 3
 
 
+@pytest.mark.parametrize("contiguous", [False, True], ids=["strided", "contiguous"])
+def test_coerce_numpy_batch_owns_values(contiguous):
+    matrix = np.array([[1, 9, np.nan], [2, 9, 3]], dtype=np.float32)[::-1, ::2]
+    if contiguous:
+        matrix = np.ascontiguousarray(matrix)
+    query, dim = _coerce_query_vector(matrix)
+
+    matrix[:] = 0
+    assert dim == 2
+    assert query.equals(pa.array([[2, 3], [1, None]], type=pa.list_(pa.float32())))
+
+
 QUERIES = [[1, 0], [0, 1]]
 
 

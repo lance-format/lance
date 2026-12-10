@@ -24,6 +24,7 @@ pub mod pagination;
 mod pagination_exec;
 mod pagination_fts;
 mod plan;
+mod sort_view;
 mod source;
 #[cfg(test)]
 pub mod test_dataset;
@@ -33,6 +34,7 @@ pub(crate) use filter_schema::TableFilterSchema;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use lance_index::scalar::inverted::FtsSearchAfter;
+pub use lance_table_runtime::read_budget::DecodedColumnWidths;
 pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
@@ -583,6 +585,9 @@ pub struct Scanner {
     /// the smaller row count selected by either limit.
     batch_size_bytes: Option<u64>,
 
+    /// Caller estimates used by the read budget where page metadata has no width.
+    decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
+
     /// Number of batches to decode concurrently
     batch_readahead: usize,
 
@@ -609,6 +614,9 @@ pub struct Scanner {
     /// is unordered since we are just going to reorder it anyways, unless an
     /// ordered index read serves the ordering by reading rows in key order.
     ordering: Option<Vec<ColumnOrdering>>,
+
+    /// Allow the scanner's explicit sort to use Arrow View keys.
+    use_sort_key_views: bool,
 
     nearest: Option<Query>,
     /// When set, score coarse candidates in this separate vector space.

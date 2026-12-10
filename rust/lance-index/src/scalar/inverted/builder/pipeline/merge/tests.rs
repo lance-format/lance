@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::scalar::lance_format::LanceIndexStore;
+use arrow_array::Array;
 use lance_core::cache::LanceCache;
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -439,6 +440,7 @@ struct Probe {
     fault: Fault,
     reads: std::sync::atomic::AtomicUsize,
     doc_reads: std::sync::atomic::AtomicUsize,
+    multirow_doc_bytes: std::sync::atomic::AtomicUsize,
     writes: std::sync::atomic::AtomicUsize,
     manifest_live: std::sync::atomic::AtomicUsize,
     manifest_peak: std::sync::atomic::AtomicUsize,
@@ -465,6 +467,7 @@ impl ProbeStore {
                 fault,
                 reads: Default::default(),
                 doc_reads: Default::default(),
+                multirow_doc_bytes: Default::default(),
                 writes: Default::default(),
                 manifest_live: Default::default(),
                 manifest_peak: Default::default(),
@@ -620,6 +623,11 @@ impl IndexReader for ProbeReader {
             }
         }
         let batch = self.inner.read_range(range, projection).await?;
+        if self.is_documents && projection.is_none() && batch.num_rows() > 1 {
+            self.probe
+                .multirow_doc_bytes
+                .fetch_max(batch.get_array_memory_size(), Ordering::Relaxed);
+        }
         if is_posting {
             self.probe
                 .posting_bytes_peak
@@ -769,6 +777,126 @@ async fn document_reads_use_admitted_metadata_and_byte_windows() -> Result<()> {
     assert!(
         store.probe.doc_reads.load(Ordering::Relaxed) <= 8,
         "admitted lengths and small document files must not require many remote round trips"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct TextPayload {
+    wide: bool,
+}
+
+impl TextPayload {
+    fn value(&self, address: u64) -> Option<String> {
+        match address {
+            206 if self.wide => Some("w".repeat(256 << 10)),
+            n if n.is_multiple_of(4) => None,
+            n => Some(format!("doc-{n}")),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::scalar::lance_format::FtsDocumentColumns for TextPayload {
+    fn schema(&self, documents: &Schema) -> SchemaRef {
+        let mut schema = documents.clone();
+        schema.fields = schema
+            .fields
+            .iter()
+            .cloned()
+            .chain([
+                Arc::new(Field::new("label", DataType::Utf8, true)),
+                Arc::new(Field::new("bytes", DataType::LargeBinary, true)),
+            ])
+            .collect();
+        schema
+            .metadata
+            .insert("covering_field_ids".into(), "1,2".into());
+        Arc::new(schema)
+    }
+
+    async fn append(&self, documents: RecordBatch, schema: SchemaRef) -> Result<RecordBatch> {
+        let addresses =
+            documents[lance_core::ROW_ADDR].as_primitive::<arrow_array::types::UInt64Type>();
+        let values: Vec<_> = addresses
+            .values()
+            .iter()
+            .map(|&id| self.value(id))
+            .collect();
+        let mut columns = documents.columns().to_vec();
+        columns.push(Arc::new(arrow_array::StringArray::from_iter(
+            values.iter().map(Option::as_deref),
+        )));
+        columns.push(Arc::new(arrow_array::LargeBinaryArray::from_iter(
+            values.iter().map(|v| v.as_ref().map(String::as_bytes)),
+        )));
+        Ok(RecordBatch::try_new(schema, columns)?)
+    }
+}
+
+#[rstest::rstest]
+#[case::short_strings(false)]
+#[case::oversized_value(true)]
+#[tokio::test]
+async fn final_merge_batches_variable_covering_values_in_run_order(
+    #[case] wide: bool,
+) -> Result<()> {
+    let payload = Arc::new(TextPayload { wide });
+    let inner = Arc::new(
+        LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            Path::from("index"),
+            Arc::new(LanceCache::no_cache()),
+        )
+        .with_fts_document_columns(payload.clone()),
+    );
+    let input = inputs(inner.as_ref(), false, false).await?;
+    let probe = ProbeStore::new(inner.clone(), Fault::None);
+    let ctx = merger(Arc::new(probe.clone()), false);
+    let runs = ctx.runs(&input).await?;
+    let (id, _) = ctx
+        .merge_group(&runs)
+        .await?
+        .expect("runs fit the final merge");
+    let reader = inner.open_index_file(&ctx.target.doc_path(id)).await?;
+    let batch = reader.read_range(0..reader.num_rows(), None).await?;
+    let expected: Vec<_> = (0..4)
+        .flat_map(|run| (0..8).map(move |row| run * 100 + row))
+        .collect();
+    assert_eq!(
+        batch[lance_core::ROW_ADDR]
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values()
+            .as_ref(),
+        expected
+    );
+    for (row, address) in expected.into_iter().enumerate() {
+        let value = payload.value(address);
+        let texts = batch["label"].as_string::<i32>();
+        let blobs = batch["bytes"].as_binary::<i64>();
+        assert_eq!(
+            (!texts.is_null(row)).then(|| texts.value(row)),
+            value.as_deref()
+        );
+        assert_eq!(
+            (!blobs.is_null(row)).then(|| blobs.value(row)),
+            value.as_ref().map(String::as_bytes)
+        );
+    }
+    let peak = probe.probe.multirow_doc_bytes.load(Ordering::Relaxed) as u64;
+    assert!(
+        peak > 0,
+        "short covered values should share a document read"
+    );
+    assert!(
+        peak <= ctx.budget / 32,
+        "multi-row document read used {peak} bytes"
+    );
+    let payload_reads = probe.probe.doc_reads.load(Ordering::Relaxed) - runs.len();
+    assert!(
+        payload_reads < batch.num_rows() / 2,
+        "{payload_reads} payload reads for {} documents",
+        batch.num_rows()
     );
     Ok(())
 }

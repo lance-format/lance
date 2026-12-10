@@ -6,9 +6,11 @@
 #[cfg(test)]
 use std::cell::Cell;
 
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::Result;
 
 use crate::scalar::inverted::scorer::Scorer;
+use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
 
 use super::Wand;
 use super::doc_source::WandDocuments;
@@ -40,8 +42,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return self.check_exact_positions();
         }
 
-        let mut position_iters = self
-            .current_doc_postings()
+        let postings = self.current_doc_postings();
+        let scratch = self.memory.map(FtsSearchMemory::reservation);
+        reserve_bytes(
+            scratch.as_ref(),
+            postings.capacity() * size_of::<&PostingIterator>()
+                + postings.len() * size_of::<PositionCursor<'_>>(),
+        )?;
+        let mut position_iters = postings
             .into_iter()
             .map(PostingIterator::position_cursor)
             .collect::<Result<Vec<_>>>()?;
@@ -88,8 +96,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             self.phrase_position_checks
                 .set(self.phrase_position_checks.get() + 1);
         }
+        let scratch = self.memory.map(FtsSearchMemory::reservation);
         exact_phrase_positions_match(
             self.lead.len(),
+            scratch.as_ref(),
             |index| {
                 self.lead[index]
                     .doc()
@@ -102,8 +112,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
     pub(super) fn check_exact_positions(&self) -> Result<bool> {
         let postings = self.current_doc_postings();
+        let scratch = self.memory.map(FtsSearchMemory::reservation);
+        reserve_bytes(
+            scratch.as_ref(),
+            postings.capacity() * size_of::<&PostingIterator>(),
+        )?;
         exact_phrase_positions_match(
             postings.len(),
+            scratch.as_ref(),
             |index| {
                 postings[index]
                     .doc()
@@ -122,6 +138,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 /// (typically `"the"` / `"of"`) are never unpacked.
 fn exact_phrase_positions_match<'a>(
     num_clauses: usize,
+    memory: Option<&MemoryReservation>,
     frequency: impl Fn(usize) -> u32,
     decode: impl FnMut(usize) -> Result<PositionCursor<'a>>,
 ) -> Result<bool> {
@@ -130,6 +147,10 @@ fn exact_phrase_positions_match<'a>(
         return Ok(false);
     }
     if num_clauses > MAX_INLINE_CLAUSES {
+        reserve_bytes(
+            memory,
+            num_clauses * (size_of::<usize>() + size_of::<Option<PositionCursor<'_>>>()),
+        )?;
         let mut order: Vec<usize> = (0..num_clauses).collect();
         order.sort_unstable_by_key(|&index| frequency(index));
         let mut cursors: Vec<Option<PositionCursor<'a>>> = (0..num_clauses).map(|_| None).collect();

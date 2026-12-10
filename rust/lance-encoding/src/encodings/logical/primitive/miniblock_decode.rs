@@ -1589,21 +1589,21 @@ impl MiniBlockDecoder {
         if num_rows == 0 {
             return Ok(estimate);
         }
-        // Sparse structure maps parent rows before delegating FSL allocation
-        // bounds to a value plane with one stored item per row.
-        let is_flat_fsl = matches!(value_layout, RepeatedValueLayout::Plain(Some(0)))
+        // Sparse structure maps parent rows before delegating fixed-width
+        // allocation bounds to a value plane with one stored item per row.
+        let is_flat_fixed_width = matches!(value_layout, RepeatedValueLayout::Plain(Some(0)))
             && self.rep_decompressor.is_none()
             && self.def_decompressor.is_none()
             && self.def_meaning.as_ref() == [DefinitionInterpretation::AllValidItem];
         if self.structural_projection.is_some()
-            || !is_flat_fsl
+            || !is_flat_fixed_width
                 && !self
                     .def_meaning
                     .iter()
                     .any(DefinitionInterpretation::is_list)
         {
             return Err(Error::not_supported(
-                "Repeated MiniBlock planning requires ordinary list values or a row-preserving FSL value plane without structural projection",
+                "Repeated MiniBlock planning requires ordinary list values or a row-preserving fixed-width value plane without structural projection",
             ));
         }
         if matches!(value_layout, RepeatedValueLayout::RetainedDictionary)
@@ -1685,7 +1685,7 @@ impl MiniBlockDecoder {
                 self.num_buffers,
                 self.has_large_chunk,
             )?;
-            let num_levels = if is_flat_fsl {
+            let num_levels = if is_flat_fixed_width {
                 chunk.items_in_chunk
             } else {
                 DecodeMiniBlockTask::resolve_num_levels(
@@ -5079,6 +5079,7 @@ mod tests {
     async fn test_miniblock_planned_dictionary_mixed_pages(
         #[values(false, true)] is_nullable: bool,
         #[values(false, true)] has_null_page: bool,
+        #[values(false, true)] drain_together: bool,
     ) {
         let data_type = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
         let mut field = StructuralPrimitiveFieldDecoder::new(
@@ -5133,12 +5134,13 @@ mod tests {
 
         let prefix = field.decoded_bytes(4).unwrap();
         if has_null_page {
-            let err = field.decoded_bytes(5).unwrap_err();
-            assert!(matches!(err, lance_core::Error::NotSupported { .. }));
-            assert!(err.to_string().contains("without a retained dictionary"));
+            let mixed = field.decoded_bytes(5).unwrap();
+            assert_eq!(field.decoded_bytes(5).unwrap(), mixed);
             assert_eq!(field.decoded_bytes(4).unwrap(), prefix);
         }
-        let batches: &[u64] = if has_null_page {
+        let batches: &[u64] = if drain_together {
+            if has_null_page { &[10] } else { &[8] }
+        } else if has_null_page {
             &[1, 3, 2, 1, 3]
         } else {
             &[1, 4, 3]
@@ -5146,26 +5148,12 @@ mod tests {
         let mut start = 0;
         for &num_rows in batches {
             assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
-            let planned = if has_null_page && start == 4 {
-                for err in [
-                    field.decoded_bytes(num_rows).unwrap_err(),
-                    field.plan_decoded_bytes(num_rows).unwrap_err(),
-                ] {
-                    assert!(matches!(err, lance_core::Error::NotSupported { .. }));
-                    assert!(err.to_string().contains("without a retained dictionary"));
-                }
-                None
-            } else {
-                let planned = field.decoded_bytes(num_rows).unwrap();
-                assert_eq!(field.decoded_bytes(num_rows).unwrap(), planned);
-                Some(planned)
-            };
+            let planned = field.decoded_bytes(num_rows).unwrap();
+            assert_eq!(field.decoded_bytes(num_rows).unwrap(), planned);
             let decoded = field.drain(num_rows).unwrap().decode().unwrap();
             assert_eq!(decoded.array.data_type(), &data_type);
-            if let Some(planned) = planned {
-                let actual = decoded.array.to_data().get_slice_memory_size().unwrap() as u64;
-                assert!(planned >= actual, "planned {planned}, actual {actual}");
-            }
+            let actual = decoded.array.to_data().get_slice_memory_size().unwrap() as u64;
+            assert!(planned >= actual, "planned {planned}, actual {actual}");
             let end = start + num_rows as usize;
             let expected = StringArray::from(expected_values[start..end].to_vec());
             let values = arrow_cast::cast(decoded.array.as_ref(), &DataType::Utf8).unwrap();

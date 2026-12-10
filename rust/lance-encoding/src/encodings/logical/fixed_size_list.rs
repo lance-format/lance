@@ -13,10 +13,10 @@ use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, StructArra
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::DataType;
 use futures::{FutureExt, future::BoxFuture};
-use lance_arrow::{DataTypeExt, FieldExt, deepcopy::deep_copy_nulls};
+use lance_arrow::{FieldExt, deepcopy::deep_copy_nulls};
 use lance_core::{Error, Result};
 
-use super::primitive::fixed_width_decoded_bytes;
+use super::primitive::{fixed_width_decoded_bytes, has_dictionary};
 use crate::{
     decoder::{
         DecodedArray, DrainLimit, FilterExpression, MessageType, RepeatedSizeEstimate,
@@ -89,6 +89,10 @@ impl FieldEncoder for FixedSizeListStructuralEncoder {
             row_number,
             num_rows * dimension as u64,
         )
+    }
+
+    fn prepare_for_flush(&mut self) {
+        self.child.prepare_for_flush();
     }
 
     fn flush(&mut self, external_buffers: &mut OutOfLineBuffers) -> Result<Vec<EncodeTask>> {
@@ -367,7 +371,8 @@ fn has_unsupported_packed_or_blob_field(field: &arrow_schema::Field) -> Result<b
     if field.is_blob()
         || field.is_packed_struct()
             && (!matches!(field.data_type(), DataType::Struct(fields) if !fields.is_empty())
-                || fixed_width_decoded_bytes(field.data_type(), 0, field.is_nullable())?.is_none())
+                || fixed_width_decoded_bytes(field.data_type(), 0, field.is_nullable())?.is_none()
+                    && !has_dictionary(field.data_type()))
     {
         return Ok(true);
     }
@@ -474,31 +479,9 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
                 "FixedSizeListDecoder has non-FSL data type",
             ));
         };
-        let has_supported_children = match child_field.data_type() {
-            DataType::Struct(_) if child_field.is_packed_struct() => {
-                fixed_width_decoded_bytes(child_field.data_type(), 0, child_field.is_nullable())?
-                    .is_some()
-            }
-            DataType::Struct(fields) if !fields.is_empty() => fields.iter().all(|field| {
-                // byte_width_opt also accepts primitive FSL, whose repeated
-                // composition is outside this structural FSL bound.
-                !matches!(field.data_type(), DataType::FixedSizeList(..))
-                    && (field.data_type().byte_width_opt().is_some()
-                        || matches!(
-                            field.data_type(),
-                            DataType::Null
-                                | DataType::Boolean
-                                | DataType::Utf8
-                                | DataType::Binary
-                                | DataType::LargeUtf8
-                                | DataType::LargeBinary
-                        ))
-            }),
-            _ => false,
-        };
-        if !has_supported_children || has_unsupported_packed_or_blob_field(child_field)? {
+        if has_unsupported_packed_or_blob_field(child_field)? {
             return Err(Error::not_supported(format!(
-                "Repeated FixedSizeList byte planning requires a nonempty ordinary Struct with scalar children or a fixed-width packed Struct, got {child_field:?}"
+                "Repeated FixedSizeList byte planning is unavailable for {child_field:?}"
             )));
         }
         let dimension = u64::try_from(*dimension)
@@ -1009,12 +992,12 @@ mod tests {
     #[case::nested_struct(DataType::Struct(simple_struct_fields()))]
     #[case::utf8_view(DataType::Utf8View)]
     #[case::binary_view(DataType::BinaryView)]
-    fn test_repeated_fsl_unsupported_scalar(#[case] value_type: DataType) {
+    fn test_repeated_fsl_delegates_nested_children(#[case] value_type: DataType) {
         let fields = vec![Field::new("value", value_type, true)].into();
         let decoder = StructuralFixedSizeListDecoder::new(
             Box::new(RepeatedChildDecoder {
                 data_type: DataType::Struct(simple_struct_fields()),
-                expected_rows: 0,
+                expected_rows: 3,
                 estimate: RepeatedSizeEstimate::default(),
             }),
             make_fsl_struct_type(fields, 3),
@@ -1023,9 +1006,10 @@ mod tests {
             decoder.decoded_repeated_bytes(0).unwrap(),
             RepeatedSizeEstimate::default()
         );
-        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(error.to_string().contains("Struct with scalar children"));
+        assert_eq!(
+            decoder.decoded_repeated_bytes(1).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
     }
 
     #[rstest]
@@ -1072,24 +1056,29 @@ mod tests {
         }
         let error = decoder.decoded_repeated_bytes(1).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(error.to_string().contains("Struct with scalar children"));
+        assert!(
+            error
+                .to_string()
+                .contains("Repeated FixedSizeList byte planning is unavailable")
+        );
     }
 
     #[rstest]
     #[case::empty_struct(DataType::Struct(Fields::empty()))]
     #[case::non_struct(DataType::Int32)]
-    fn test_repeated_fsl_unsupported_child(#[case] child_type: DataType) {
+    fn test_repeated_fsl_delegates_child_schema(#[case] child_type: DataType) {
         let decoder = StructuralFixedSizeListDecoder::new(
             Box::new(RepeatedChildDecoder {
                 data_type: child_type.clone(),
-                expected_rows: 0,
+                expected_rows: 3,
                 estimate: RepeatedSizeEstimate::default(),
             }),
             DataType::FixedSizeList(Arc::new(Field::new("item", child_type, true)), 3),
         );
-        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(error.to_string().contains("Struct with scalar children"));
+        assert_eq!(
+            decoder.decoded_repeated_bytes(1).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
     }
 
     fn simple_struct_fields() -> Fields {

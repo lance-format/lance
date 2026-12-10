@@ -118,8 +118,9 @@ async fn replay_at_read_version(
 }
 
 /// Decides how to report `rejected`, the latest version's
-/// [`ApplyError::Rejected`], given `replay`, the result of
-/// [`replay_at_read_version`].
+/// [`ApplyError::Rejected`] in `step`, given `replay`, the result of
+/// [`replay_at_read_version`]. `commits` landed since the read, in version
+/// order.
 ///
 /// If the read version accepts the set, what committed since broke it, so it
 /// is a retryable conflict. If the read version rejects it too, the set was
@@ -127,20 +128,30 @@ async fn replay_at_read_version(
 /// itself, since the set was never judged at its read version.
 fn classify_failed_apply(
     rejected: Error,
+    step: Option<usize>,
     replay: Result<std::result::Result<(), ApplyError>>,
-    read_version: u64,
+    submitted: &Transaction,
+    commits: &[(u64, Arc<Transaction>)],
     latest: u64,
 ) -> Error {
     match replay {
-        Ok(Ok(())) => Error::retryable_commit_conflict_source(
-            latest,
-            format!(
-                "this action set applies to the version it read, {read_version}, but not to \
-                 the latest, {latest}: {rejected}"
+        Ok(Ok(())) => {
+            let Operation::CompositeOperation(submitted) = &submitted.operation else {
+                return rejected;
+            };
+            let commits: Vec<(u64, &Transaction)> = commits
+                .iter()
+                .map(|(version, transaction)| (*version, transaction.as_ref()))
+                .collect();
+            Error::retryable_commit_conflict_source(
+                latest,
+                conflict_resolver::message::replay_conflict_message(
+                    step, submitted, &commits, &rejected,
+                )
+                .into(),
             )
-            .into(),
-        ),
-        Ok(Err(ApplyError::Rejected(_))) => rejected,
+        }
+        Ok(Err(ApplyError::Rejected { .. })) => rejected,
         Ok(Err(replay_error)) => replay_error.into(),
         Err(replay_error) => replay_error,
     }
@@ -613,7 +624,7 @@ async fn check_commit_window<'a>(
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
     identity_fence: Option<&lance_core::datatypes::Schema>,
 ) -> Result<CommitWindow<'a>> {
-    let checked_since = dataset.manifest.version;
+    let checked_since = dataset.manifest.clone();
     let source = if append_idempotency_key.is_some() {
         TransactionReadSource::Storage
     } else {
@@ -643,7 +654,7 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, _)| *version)
         .collect::<HashSet<_>>();
-    let missing = (checked_since + 1..=dataset.manifest.version)
+    let missing = (checked_since.version + 1..=dataset.manifest.version)
         .filter(|version| !seen.contains(version))
         .collect::<Vec<_>>();
     if let Some(key) = append_idempotency_key {
@@ -670,7 +681,7 @@ async fn check_commit_window<'a>(
     )?;
     // A retry's window starts after its previous attempt, so it would
     // miss the moves recorded there; not tracking only costs coverage.
-    if checked_since == read_version && missing.is_empty() {
+    if checked_since.version == read_version && missing.is_empty() {
         rebase.track_moved_files();
     }
     // A cleaned-up version may have replaced a key field; an identity
@@ -687,16 +698,22 @@ async fn check_commit_window<'a>(
         ));
     }
 
-    for (other_version, other_transaction) in other_transactions.iter() {
-        if let Some(read_schema) = identity_fence {
+    if let Some(read_schema) = identity_fence {
+        for (other_version, other_transaction) in other_transactions.iter() {
             conflict_resolver::refuse_field_identity_change(
                 read_schema,
                 other_transaction,
                 *other_version,
             )?;
         }
-        rebase.check_txn(other_transaction, *other_version)?;
     }
+    let committed: Vec<(u64, &Transaction)> = other_transactions
+        .iter()
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
+        .collect();
+    // check_missing_versions ensured no commit up to `dataset` is missing,
+    // which an action set's window check relies on.
+    rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
     Ok(CommitWindow {
         dataset,
         rebase,
@@ -912,6 +929,10 @@ async fn commit_transaction_inner(
     // be at a later, activated version.
     let identity_fence = clustering_identity_fence(&read_version_dataset, build_config);
 
+    // What committed since the read version, kept across attempts so an
+    // action set the latest version rejects can say what landed in between.
+    let mut committed_since_read: Vec<(u64, Arc<Transaction>)> = Vec::new();
+
     while backoff.attempt() < num_attempts {
         let mut latest_location = None;
         // We are pessimistic here and assume there may be other transactions
@@ -955,6 +976,17 @@ async fn commit_transaction_inner(
             .await?;
             dataset = loaded_dataset;
             latest_location = location;
+
+            if matches!(
+                submitted_transaction.operation,
+                Operation::CompositeOperation(_)
+            ) {
+                committed_since_read.extend(
+                    other_transactions
+                        .iter()
+                        .map(|(version, transaction)| (*version, transaction.clone())),
+                );
+            }
 
             if row_write && checked_since != read_version && !other_transactions.is_empty() {
                 rebase.recheck_fragment_removals(submitted_transaction);
@@ -1078,7 +1110,7 @@ async fn commit_transaction_inner(
                 // Boxed with the failed build's error so neither is held in the
                 // commit future across the await.
                 let built = match built {
-                    Err(ApplyError::Rejected(error))
+                    Err(ApplyError::Rejected { error, step })
                         if dataset.manifest.version != read_version_dataset.manifest.version =>
                     {
                         Err(Box::pin(async {
@@ -1095,8 +1127,10 @@ async fn commit_transaction_inner(
                             .await;
                             classify_failed_apply(
                                 error,
+                                step,
                                 replay,
-                                read_version_dataset.manifest.version,
+                                submitted_transaction,
+                                &committed_since_read,
                                 dataset.manifest.version,
                             )
                         })
@@ -1403,6 +1437,7 @@ async fn commit_transaction_inner(
 mod tests {
     use super::*;
     use lance_table::transaction::RewrittenIndex;
+    use lance_table::transaction::action::{CompositeOperation, UserStep};
     use roaring::RoaringBitmap;
     fn test_index_metadata(uuid: Uuid, base_id: Option<u32>) -> IndexMetadata {
         IndexMetadata {
@@ -1478,12 +1513,24 @@ mod tests {
         assert!(minted_index_uuids(&Operation::Append { fragments: vec![] }).is_empty());
     }
 
+    fn submitted() -> Transaction {
+        Transaction::new_from_version(
+            1,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "drop column 'b'",
+                vec![],
+            )])),
+        )
+    }
+
     #[test]
     fn test_a_failed_apply_its_read_version_accepts_is_a_conflict() {
         let classified = classify_failed_apply(
             Error::invalid_input("rejected at the latest version"),
+            Some(0),
             Ok(Ok(())),
-            1,
+            &submitted(),
+            &[],
             2,
         );
 
@@ -1495,17 +1542,19 @@ mod tests {
             "{classified:?}"
         );
         assert!(
-            classified.to_string().contains(
-                "applies to the version it read, 1, but not to the latest, 2: \
-                 Invalid user input: rejected at the latest version"
-            ),
+            classified
+                .to_string()
+                .contains("in step \"drop column 'b'\":"),
             "{classified}"
         );
     }
 
     #[rstest::rstest]
     #[case::rejected_at_read_too(
-        Ok(Err(ApplyError::Rejected(Error::invalid_input("rejected at the read version")))),
+        Ok(Err(ApplyError::Rejected {
+            error: Error::invalid_input("rejected at the read version"),
+            step: None,
+        })),
         "rejected at the latest version"
     )]
     #[case::unsupported_at_read(
@@ -1521,8 +1570,10 @@ mod tests {
     ) {
         let classified = classify_failed_apply(
             Error::invalid_input("rejected at the latest version"),
+            Some(0),
             replay,
-            1,
+            &submitted(),
+            &[],
             2,
         );
 

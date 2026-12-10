@@ -513,6 +513,21 @@ fn test_array_elements_stops_after_a_decode_error() {
 }
 
 #[test]
+fn test_get_by_index_reports_a_decode_error_before_the_index() {
+    // Two declared elements; the first string's payload is missing. Asking
+    // for the second reports the corrupt data rather than a missing element,
+    // which is what `nth` returned once a failed read ended the iterator.
+    let bytes = [0x80, 0, 0, 2, 0x10, 0, 0, 1, 0, 0, 0, 0];
+    assert!(matches!(
+        RawJsonb::new(&bytes).get_by_index(1),
+        Err(Error::InvalidJsonb)
+    ));
+
+    // An index past the declared length is still a missing element.
+    assert_eq!(RawJsonb::new(&bytes).get_by_index(2).unwrap(), None);
+}
+
+#[test]
 fn test_json_text_is_not_decoded_as_jsonb() {
     // A JSON document starting with `"` or a digit lands inside the JSONB
     // scalar header range. Its jentry is not a valid scalar entry, so these
@@ -1124,6 +1139,35 @@ fn test_to_string() {
     }
 }
 
+/// Stored decimal bytes carry their scale as one byte, which need not be one
+/// the crate's own encoders produce. Formatting such a number as text has to
+/// produce text rather than panic. (`RawJsonb::to_string` takes the serde
+/// path, which writes a decimal as a float.)
+#[test]
+fn test_decimal_bytes_with_any_scale_display() {
+    // A scalar whose payload is a Decimal64: the NUMBER_DECIMAL tag, an i64
+    // coefficient and a scale byte.
+    let mut bytes = vec![0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x0A, 0x70];
+    bytes.extend_from_slice(&1i64.to_be_bytes());
+    bytes.push(200);
+    let owned = OwnedJsonb::from(bytes.clone());
+    let number = owned.as_raw().as_number().unwrap().unwrap();
+    assert_eq!(number.to_string(), format!("0.{}1", "0".repeat(199)));
+    // The serde path is not allowed to panic either.
+    let _ = owned.to_string();
+    assert!(serde_json::to_string(&owned.as_raw()).is_ok());
+
+    // The most negative coefficient.
+    let n = bytes.len();
+    bytes[n - 9..n - 1].copy_from_slice(&i64::MIN.to_be_bytes());
+    bytes[n - 1] = 1;
+    let owned = OwnedJsonb::from(bytes);
+    assert_eq!(
+        owned.as_raw().as_number().unwrap().unwrap().to_string(),
+        "-922337203685477580.8"
+    );
+}
+
 /// A JEntry describes up to 2^28 - 1 payload bytes. A longer value cannot be
 /// stored; it has to be reported, not written with a length that spills into
 /// the type code and reads back as another kind of value.
@@ -1208,6 +1252,43 @@ fn test_deserialize_char_counts_characters() {
             "{json}"
         );
     }
+}
+
+/// A malformed header claims up to 2^29 entries. The decoders must reject it
+/// without first asking for room for that many: where memory is committed up
+/// front, that allocation aborts the process instead of letting the malformed
+/// input surface as an error.
+#[test]
+fn test_malformed_header_does_not_size_an_allocation() {
+    // Array and object headers with the largest entry count, and no entries.
+    let array = OwnedJsonb::from(vec![0x9F, 0xFF, 0xFF, 0xFF]);
+    assert!(matches!(
+        from_raw_jsonb::<serde_json::Value>(&array.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(matches!(
+        from_raw_jsonb::<Vec<u8>>(&array.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+
+    let object = OwnedJsonb::from(vec![0x5F, 0xFF, 0xFF, 0xFF]);
+    let error = serde_json::to_string(&object.as_raw()).unwrap_err();
+    assert_eq!(error.to_string(), "Invalid jsonb");
+    assert!(matches!(
+        from_raw_jsonb::<serde_json::Value>(&object.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+    // Looking up a key reserves nothing; it fails on the first JEntry read.
+    assert!(matches!(
+        object.as_raw().get_by_name("k", false),
+        Err(Error::InvalidEOF)
+    ));
+
+    let largest = crate::largest_allocation();
+    assert!(
+        largest < 1 << 20,
+        "decoding four malformed bytes asked for {largest} bytes at once"
+    );
 }
 
 /// The three type bits of a JEntry name seven kinds; the eighth code is

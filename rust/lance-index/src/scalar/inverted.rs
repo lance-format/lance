@@ -1,6 +1,134 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+//! Full-text search: inverted index construction, storage and querying.
+//!
+//! # Ordering and cutoffs in a bounded search
+//!
+//! A bounded query -- one with a `limit`, or paging with `limit` and `offset`
+//! -- is cut **four** separate times, and each cut ranks on the identity it
+//! has in hand, which is not the same identity at every level. Most ordering
+//! bugs in this subsystem come from reasoning about one of them in isolation,
+//! so they are listed here together; the detail lives in each level's own doc
+//! comment.
+//!
+//! | # | level | where | ranks a tie by |
+//! |---|-------|-------|----------------|
+//! | 1 | per-partition top-k | `wand::collector::TopKCollector` | posting doc id ascending -- the resolved `_rowaddr` under search-after |
+//! | 2 | cross-partition merge | `index::search_candidates` (`ScoredPartitionDoc`, `RankedScoredDoc`) | `(partition ordinal, doc id)`, or the stored identifier |
+//! | 3 | cross-segment merge | `lance::io::exec::fts::segments` (`RankedSegmentDoc`) | `(segment ordinal, rank within that segment)` |
+//! | 4 | the plan's sort + fetch | `lance::dataset::scanner::fts::fts_score_sort_exprs` | `_rowaddr` ascending |
+//!
+//! ## The invariant
+//!
+//! **A bounded result must be a prefix of the order it is finally emitted
+//! in.** Equivalently: every cut must rank on the same key as the order above
+//! it.
+//!
+//! When a lower cut ranks on a different key it can discard a document that
+//! the order above would have placed *higher* than one it kept, and nothing
+//! above can recover it -- the document never arrives. Two symptoms follow,
+//! and they are the ones worth recognising:
+//!
+//! * paging skips and repeats rows, because the prefix returned for `limit`
+//!   is not the first `limit` of the answer returned for a larger one;
+//! * the top-k is a legitimate top-k *by score* but not the top-k by the
+//!   order the caller is shown.
+//!
+//! Both only bite on **exactly equal** scores, which is why they hide in
+//! ordinary testing. Such scores are not a corner case here: for a
+//! single-term query BM25 is a function of the term frequency and a document
+//! length quantized to a `u8` norm code, so the number of distinct scores a
+//! term can produce is bounded however many documents match, and a common
+//! term over short documents ties in the thousands.
+//!
+//! ## Score alone is never the key
+//!
+//! [`ScoredDoc`](builder::ScoredDoc) implements `Ord` as
+//! `self.score.cmp(&other.score)` and nothing else. Every level above wraps it
+//! in a type that adds a tiebreak -- `RankedScoredDoc`, `ScoredPartitionDoc`,
+//! `RankedSegmentDoc`, the collector's heap tuple -- because a heap of bare
+//! `ScoredDoc`s holds an arbitrary member of the worst score class at its
+//! root, so a full heap evicts an arbitrary one rather than the one that
+//! should actually go. A new merge that reaches for `ScoredDoc`'s own order
+//! reintroduces that bug; reach for a wrapper.
+//!
+//! The collector is the one to read carefully, because admission and eviction
+//! are not symmetric there. Outside search-after it admits only a *strictly*
+//! greater score, so a tie never displaces an incumbent -- which leaves the
+//! tie key with exactly one job: choosing which incumbent leaves when a
+//! higher-scoring candidate does arrive. Its heap entry stores that key
+//! reversed for that reason, putting the lowest score holding the *highest*
+//! posting doc id at the root. Reason about the admission rule alone and the
+//! eviction looks free; get the reversal backwards and a higher-scoring
+//! arrival evicts the earliest member of a tie rather than the latest.
+//!
+//! ## Where the keys still disagree
+//!
+//! Levels 1-3 rank on identities the index already holds at cut time: a
+//! posting doc id, a partition ordinal, a position in the list a segment
+//! returned. Level 4 sorts on the row address. Those agree only while a
+//! partition's addresses ascend with its doc ids -- which a fragment-reuse
+//! remap, a parallel build or a consolidation all break (see
+//! `AddressDocIdLookup::build`, which tests exactly that and falls back to a
+//! sorted view).
+//!
+//! A segment written before [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] disagrees
+//! outright: it cuts its top-k on the row ids it stores, and its hits are
+//! converted to addresses afterwards, so the order it selected in is not the
+//! order it leaves in at all.
+//!
+//! ## What closes the gap
+//!
+//! Not the merges -- `lance::io::exec::fts::segments` compensates above them.
+//! On a dataset with stable row ids (`fts_completes_cutoff_ties`) a bounded
+//! search runs `FTS_TIE_RERANK_BUDGET` candidates wide
+//! (`widen_limit_for_tie_rerank`), so a tie group at the cutoff survives
+//! selection whole rather than being cut on a key the plan disagrees with; the
+//! survivors are re-sorted on `(score DESC, _rowaddr ASC)` before the real
+//! `limit` is applied (`finalize_row_addrs_and_scores`); and a tie that
+//! outgrew the budget falls back to re-running the search unbounded
+//! (`cutoff_tie_unresolved`), where there is no cutoff for a tie to straddle.
+//! Without stable row ids a row id *is* a row address, and nothing is widened
+//! -- but that is a statement about cost, not about agreement. Selection there
+//! still cuts on the doc id, so the disagreement above is present and simply
+//! not paid for; `fts_completes_cutoff_ties` carries the reasoning for why
+//! closing it belongs in its own change.
+//!
+//! Cursor pagination takes the other route instead of compensating: with an
+//! [`FtsSearchAfter`] cursor the collector resolves each candidate's
+//! `_rowaddr` and selects on `(score DESC, _rowaddr ASC)` exactly, so cut 1
+//! already ranks on the plan's own key.
+//!
+//! The thing to take from this: agreement with the plan's key is a property of
+//! those two paths, not of the merges. Removing or bypassing one is only safe
+//! once every cut below it ranks on the key the plan sorts by.
+//!
+//! ## Pruning interacts with all of this
+//!
+//! WAND prunes against a competitive floor that sits *at* the k-th score
+//! (`CompetitiveFloorMode::Exclusive` is the default, and the default
+//! `wand_factor` is `1.0`, so the threshold is the k-th score exactly).
+//! Documents scoring exactly the cutoff are therefore pruned before any
+//! collector sees them. A scheme that wants to consider tied candidates has to
+//! make the floor inclusive first -- which the search-after path does
+//! outright, and which a partition does for as long as a *sibling's* shared
+//! floor rather than its own k-th is holding it up -- or it will be handed
+//! none to consider.
+//!
+//! ## If you change one of these cuts
+//!
+//! * Say which key the level ranks on, and check it against the level above.
+//! * Test with **exactly equal** scores -- a corpus of identical documents --
+//!   and with a tie that straddles a page boundary. Distinct scores exercise
+//!   none of this.
+//! * Check determinism across runs, not just correctness within one: levels 2
+//!   and 3 merge sources that are searched concurrently
+//!   (`buffer_unordered`), so a cut that falls through to arrival order is
+//!   not reproducible.
+//! * Remember that removing a compensating path (such as the completion above)
+//!   is only safe once *every* cut below it agrees with the order above.
+
 pub mod builder;
 mod cache_codec;
 mod combined;
@@ -22,6 +150,7 @@ pub mod query;
 #[doc(hidden)]
 pub use fuzzy::select_fuzzy_terms;
 mod scorer;
+mod search_memory;
 pub mod tokenizer;
 mod wand;
 
@@ -57,9 +186,87 @@ use lance_core::{ROW_ADDR, ROW_ID, Result, cache::LanceCache};
 pub use lance_tokenizer::Language;
 pub use query::{FtsSearchAfter, RowIdToAddrFn, normalize_fts_score};
 pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};
+#[doc(hidden)]
+pub use search_memory::{
+    FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, reserve_bytes, reserve_heap,
+};
 pub use tokenizer::*;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
+
+/// Snapshot that supplied the optional stored values. Byte copies and row remaps
+/// preserve this hint. A reader without a verifiable source can still use table Take.
+pub const COVERING_SOURCE: &str = "lance.fts.covering_source";
+
+/// Physical names reserved for FTS document roles or dataset system columns.
+pub fn is_reserved_document_column(name: &str) -> bool {
+    lance_core::is_system_column(name)
+        || matches!(name, NUM_TOKEN_COL | DOC_INDEX_COL | SCORE_COL)
+        || name.starts_with(DOC_INDEX_STORAGE_PREFIX)
+}
+
+/// Only unextended document files carry list coordinates. In a row-level
+/// covering file, even an invalid physical payload name must never affect scoring.
+fn stored_document_coordinates(
+    schema: &lance_core::datatypes::Schema,
+) -> &[lance_core::datatypes::Field] {
+    if schema.metadata.contains_key("covering_field_ids") {
+        return &[];
+    }
+    let [row, tokens, trailing @ ..] = schema.fields.as_slice() else {
+        return &[];
+    };
+    if !matches!(row.name.as_str(), ROW_ID | ROW_ADDR) || tokens.name != NUM_TOKEN_COL {
+        return &[];
+    }
+    let rank = trailing
+        .iter()
+        .enumerate()
+        .take_while(|(rank, field)| {
+            field.name == doc_index_storage_column(*rank)
+                && field.data_type() == DataType::UInt32
+                && !field.nullable
+        })
+        .count();
+    &trailing[..rank]
+}
+
+/// Bind the carried columns in a row-level document file to their logical
+/// dataset field IDs. Files without a complete unambiguous mapping can still
+/// serve ordinary FTS queries.
+pub fn covering_document_fields<'a>(
+    schema: &'a lance_core::datatypes::Schema,
+    declared: &[i32],
+) -> Option<HashMap<i32, &'a lance_core::datatypes::Field>> {
+    let [row, tokens, payload @ ..] = schema.fields.as_slice() else {
+        return None;
+    };
+    if !matches!(row.name.as_str(), ROW_ID | ROW_ADDR)
+        || row.data_type() != DataType::UInt64
+        || tokens.name != NUM_TOKEN_COL
+        || tokens.data_type() != DataType::UInt32
+        || payload.is_empty()
+    {
+        return None;
+    }
+    let mut ids = schema.metadata.get("covering_field_ids")?.split(',');
+    let mut names = HashSet::with_capacity(payload.len());
+    let mut mapping = HashMap::with_capacity(payload.len());
+    for field in payload {
+        let text = ids.next()?;
+        let id = text.parse::<i32>().ok()?;
+        if id < 0
+            || !declared.contains(&id)
+            || text != id.to_string()
+            || is_reserved_document_column(&field.name)
+            || !names.insert(field.name.as_str())
+            || mapping.insert(id, field).is_some()
+        {
+            return None;
+        }
+    }
+    ids.next().is_none().then_some(mapping)
+}
 
 /// Canonical token vocabulary and BM25 statistics for one indexed query leaf.
 ///

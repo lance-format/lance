@@ -200,9 +200,10 @@ fn encode_filtered_read(
 ///
 /// A supplied dataset must be the snapshot used to plan the scan: decoding
 /// rejects a different URI or version, or a manifest other than the one the
-/// table identifier embeds. V1 has no overlay exclusion or index-only coverage
-/// fields; use [`filtered_read_exec_from_proto_v2`] for visibility-aware
-/// messages.
+/// table identifier embeds. For a shallow clone or another snapshot with
+/// external registered bases, open it with the executor's `base_store_params`
+/// and pass the authorized handle as `dataset`. Use
+/// [`filtered_read_exec_from_proto_v2`] for visibility-aware messages.
 pub async fn filtered_read_exec_from_proto(
     proto: pb::FilteredReadExecProto,
     dataset: Option<Arc<Dataset>>,
@@ -261,28 +262,20 @@ async fn decode_filtered_read(
     only_indexed_fragments: bool,
     overlay_block: Option<RowAddrMask>,
 ) -> Result<FilteredReadExec> {
-    if let (Some(dataset), Some(table)) = (&dataset, &proto.table) {
-        if dataset.uri() != table.uri || dataset.manifest.version != table.version {
-            return Err(Error::invalid_input(format!(
-                "FilteredReadExec requires dataset '{}' version {}, supplied '{}' version {}",
-                table.uri,
-                table.version,
-                dataset.uri(),
-                dataset.manifest.version
-            )));
-        }
-        // A table recreated at the same URI can reuse the version number.
-        if let Some(manifest) = &table.serialized_manifest
-            && !holds_manifest(dataset, manifest)?
-        {
-            return Err(Error::invalid_input(format!(
-                "FilteredReadExec requires the manifest embedded for dataset '{}' version {}, \
-                 supplied a dataset with a different manifest",
-                table.uri, table.version
-            )));
-        }
-    }
+    let has_supplied_dataset = dataset.is_some();
     let dataset = resolve_dataset(dataset, proto.table.as_ref()).await?;
+    // A table recreated at the same URI can reuse the version number.
+    if has_supplied_dataset
+        && let Some(table) = &proto.table
+        && let Some(manifest) = &table.serialized_manifest
+        && !holds_manifest(&dataset, manifest)?
+    {
+        return Err(Error::invalid_input(format!(
+            "FilteredReadExec requires the manifest embedded for dataset '{}' version {}, \
+             supplied a dataset with a different manifest",
+            table.uri, table.version
+        )));
+    }
 
     let options_proto = proto.options.ok_or_else(|| {
         Error::invalid_input_source("Missing options in FilteredReadExecProto".into())
@@ -1429,8 +1422,87 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("FilteredReadExec requires dataset")
+                .contains("TableIdentifier requires dataset")
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_decode_shallow_clone_requires_executor_binding(
+        #[values(false, true)] use_v2: bool,
+    ) {
+        let dir = TempStdDir::default();
+        let source_path = dir.join("source");
+        let clone_path = dir.join("clone");
+        let source_uri = source_path.to_str().unwrap();
+        let clone_uri = clone_path.to_str().unwrap();
+        let batch = arrow_array::record_batch!(("id", Int32, [11, 22])).unwrap();
+        let schema = batch.schema();
+        let mut source = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            source_uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let clone = Arc::new(
+            source
+                .shallow_clone(clone_uri, source.version_id(), None)
+                .await
+                .unwrap(),
+        );
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let exec = FilteredReadExec::try_new(
+            clone.clone(),
+            FilteredReadOptions::basic_full_read(&clone),
+            None,
+        )
+        .unwrap();
+        let table = table_identifier_from_dataset_with_manifest(&clone)
+            .await
+            .unwrap();
+        let executor = Arc::new(
+            crate::dataset::builder::DatasetBuilder::from_uri(clone_uri)
+                .with_version(clone.version_id())
+                .with_base_store_params(source_uri, Default::default())
+                .load()
+                .await
+                .unwrap(),
+        );
+        let (error, decoded) = if use_v2 {
+            let proto = filtered_read_exec_to_proto_with_table_v2(&exec, &state, table).unwrap();
+            (
+                filtered_read_exec_from_proto_v2(proto.clone(), None, None, &state)
+                    .await
+                    .unwrap_err(),
+                filtered_read_exec_from_proto_v2(proto, Some(executor), None, &state).await,
+            )
+        } else {
+            let proto = filtered_read_exec_to_proto_with_table(&exec, &state, table).unwrap();
+            (
+                filtered_read_exec_from_proto(proto.clone(), None, None, &state)
+                    .await
+                    .unwrap_err(),
+                filtered_read_exec_from_proto(proto, Some(executor), None, &state).await,
+            )
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("base_store_params"), "{error}");
+        let batches = collect(Arc::new(decoded.unwrap()), ctx.task_ctx())
+            .await
+            .unwrap();
+        let ids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["id"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [11, 22]);
     }
 
     /// A table recreated at the same URI can reuse the version, so a supplied
@@ -1893,8 +1965,8 @@ mod tests {
             uri: dataset.uri().to_string(),
             version: dataset.manifest.version,
             manifest_etag: dataset.manifest_location().e_tag.clone(),
-            serialized_manifest: None,
             storage_options: [("region".to_string(), "test".to_string())].into(),
+            ..Default::default()
         };
         let from_sync =
             filtered_read_exec_to_proto_with_table(&exec, &state, table.clone()).unwrap();

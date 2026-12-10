@@ -10,6 +10,8 @@
 //! query semantics. Tests live below and in
 //! `dataset/tests/dataset_scanner_plans.rs`.
 
+use crate::io::exec::AddRowAddrExec;
+use crate::io::exec::utils::row_id_mask_to_row_addr_domain;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -31,8 +33,8 @@ use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_arrow::SchemaExt as ArrowSchemaExt;
-use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
@@ -41,7 +43,7 @@ use lance_index::scalar::inverted::query::{
     fill_fts_query_column, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    CombinedFieldsBM25Scorer, DocumentGranularity, INVERTED_INDEX_VERSION_V2,
+    CombinedFieldsBM25Scorer, DocumentGranularity, FtsIdentityDomain, INVERTED_INDEX_VERSION_V2,
     INVERTED_INDEX_VERSION_V3, PreparedFtsQueryLeaf, SCORE_COL, SCORE_FIELD, fts_schema,
     prepare_fts_global_statistics,
 };
@@ -73,6 +75,7 @@ use crate::io::exec::{
 };
 use crate::{Error, Result};
 
+use super::minhash::UncoveredRowIdentity;
 use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
 
 pub(super) enum FtsOverlayPlan {
@@ -688,8 +691,8 @@ impl Scanner {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = input.schema();
         let group_expr = vec![(
-            expressions::col(ROW_ID, schema.as_ref())?,
-            ROW_ID.to_string(),
+            expressions::col(ROW_ADDR, schema.as_ref())?,
+            ROW_ADDR.to_string(),
         )];
         let input = Arc::new(RepartitionExec::try_new(
             input,
@@ -1135,6 +1138,9 @@ impl Scanner {
             resolved.query = fill_fts_query_column(&resolved.query, &indexed_columns, false)?;
             Self::set_missing_query_granularity(&mut resolved.query, DocumentGranularity::Row);
         }
+        resolved
+            .query
+            .validate_json_path_targets(self.dataset.schema())?;
         apply_dataset_planner_auto_fuzziness_compatibility_gate(&mut resolved.query);
         if self.fts_index_name().is_none() {
             resolved.query = self
@@ -1362,10 +1368,13 @@ impl Scanner {
                 } else {
                     resolved.canonical_path.clone()
                 };
+                // The residual rows are ranked against the indexed arm's
+                // hits on the identifier its postings store, so they are read
+                // by address too (see `fts_score_sort_exprs`).
                 let scan_projection = self
                     .dataset
                     .empty_projection()
-                    .with_row_id()
+                    .with_row_addr()
                     .union_columns(&[scan_column], OnMissing::Error)?;
                 let PlannedFilteredScan { plan, .. } = self
                     .filtered_read(
@@ -1556,8 +1565,8 @@ impl Scanner {
 
                 let schema = children[0].schema();
                 let group_expr = vec![(
-                    expressions::col(ROW_ID, schema.as_ref())?,
-                    ROW_ID.to_string(),
+                    expressions::col(ROW_ADDR, schema.as_ref())?,
+                    ROW_ADDR.to_string(),
                 )];
 
                 let fts_node = UnionExec::try_new(children)?;
@@ -1651,7 +1660,7 @@ impl Scanner {
                     );
                 }
 
-                let boolean_schema = fts_schema(document_granularity);
+                let boolean_schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
                 let should = build_boolean_query_children_with_schema(
                     BoolSlot::Should,
                     should,
@@ -1711,7 +1720,7 @@ impl Scanner {
             Error::internal("FTS Phrase query granularity was not resolved".to_string())
         })?;
         resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
-        let output_schema = fts_schema(document_granularity);
+        let output_schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let index = self
             .fts_index_metadata(&column, document_granularity)
             .await?;
@@ -1940,6 +1949,7 @@ impl Scanner {
         {
             return Ok(Some(Arc::new(EmptyExec::new(fts_schema(
                 DocumentGranularity::Row,
+                FtsIdentityDomain::RowAddr,
             )))));
         }
 
@@ -2075,7 +2085,7 @@ impl Scanner {
             Error::internal("FTS Match query granularity was not resolved".to_string())
         })?;
         resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
-        let output_schema = fts_schema(document_granularity);
+        let output_schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
 
         let index = self
             .fts_index_metadata(&column, document_granularity)
@@ -2327,19 +2337,14 @@ impl Scanner {
             plan,
             Partitioning::RoundRobinBatch(1),
         )?);
-        // Score alone, with no tiebreak: this sort reaches only the union of an
-        // indexed and a flat plan, and the flat side carries no identifier the
-        // index side shares. Ties here are therefore not stable -- see
-        // [`Self::fts_score_sort_exprs`] for why, and what it would take to fix.
-        let sort_expr = PhysicalSortExpr {
-            expr: expressions::col(SCORE_COL, plan.schema().as_ref())?,
-            options: SortOptions {
-                descending: true,
-                nulls_first: false,
-            },
-        };
+        // Both children now identify their documents the same way -- the flat
+        // side projects the `_rowaddr` the indexed side's postings store -- so
+        // this sort can carry a tiebreak at last. Score alone left a tie to
+        // arrival order, and the union's children are read concurrently, so the
+        // fetch below kept a different member of the tie run to run.
+        let sort_exprs = Self::fts_score_sort_exprs(plan.schema().as_ref())?;
         Ok(Arc::new(
-            SortExec::new([sort_expr].into(), plan).with_fetch(params.limit),
+            SortExec::new(sort_exprs.into(), plan).with_fetch(params.limit),
         ))
     }
 
@@ -2391,7 +2396,13 @@ impl Scanner {
             tail_scan.batch_size_bytes(16 * 1024 * 1024);
         }
         let mut plan = tail_scan
-            .plan_uncovered_rows_scan(fragments, stale_rows, vec![scan_column], filter_plan)
+            .plan_uncovered_rows_scan(
+                fragments,
+                stale_rows,
+                vec![scan_column],
+                filter_plan,
+                UncoveredRowIdentity::RowAddr,
+            )
             .await?;
         if resolved.has_lists() {
             plan = Arc::new(FtsDocumentExec::new(plan, resolved.clone()));
@@ -2417,16 +2428,32 @@ impl Scanner {
         }
         let flat_match_plan: Arc<dyn ExecutionPlan> = Arc::new(flat_match_plan);
         // Unindexed fragments and stale rows never reach the index-side prefilter,
-        // so apply the external row-address mask to the flat FTS results here
-        // (mirrors the ANN flat branch). Applied before the caller's top-k so
-        // masked-out rows do not consume result slots.
+        // so the external mask is applied to the flat FTS results here (mirrors
+        // the ANN flat branch). Applied before the caller's top-k so masked-out
+        // rows do not consume result slots.
+        //
+        // `with_row_id_prefilter` takes the mask in the dataset's logical row-id
+        // space, while this branch emits the row addresses the FTS path ranks
+        // on, so it is translated first -- the same translation
+        // `build_prefilter_in_domain` does for the indexed sibling's copy of it.
+        // Without it a stable-row-id search would filter addresses against row
+        // ids and drop allowed rows.
         if let Some(mask) = self.external_row_mask.clone() {
-            return Ok(Arc::new(RowAddrMaskFilterExec::new(flat_match_plan, mask)));
+            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
+                flat_match_plan,
+                mask,
+            )));
         }
         Ok(flat_match_plan)
     }
 
     /// Which query shapes preserve the index's tie order -- and which do not.
+    ///
+    /// This is cut 4 of the four a bounded FTS query passes through, and the
+    /// one whose key the other three have to agree with; see "Ordering and
+    /// cutoffs in a bounded search" in the `lance_index::scalar::inverted`
+    /// module docs for what each of them ranks on today.
     ///
     /// The inverted index cuts its top-k on `(score DESC, segment ASC,
     /// partition ASC, doc id ASC)`, a total order, so a bounded search returns a
@@ -2453,14 +2480,15 @@ impl Scanner {
     ///   and the order they emit in, both vary run to run.
     /// * `MultiMatch`. Its arms are bounded by the page's own `limit + offset`
     ///   and each selects by the index's doc-identity order, while this sort
-    ///   re-cuts the union on `(score, row_id)`. Widening the page admits arm
-    ///   hits whose row ids interleave with the ones already returned, so a page
+    ///   re-cuts the union on `(score, _rowaddr)`. Widening the page admits arm
+    ///   hits whose addresses interleave with the ones already returned, so a page
     ///   can repeat a row and drop another -- deterministically, which makes it
     ///   harder to notice than a race.
     ///
     /// `CombinedFields` is **not** affected: `combined_fields_search` selects on
-    /// `(score DESC, row_id ASC)`, the same key this sort applies, and its flat
-    /// child is unbounded, so the re-cut sees every candidate.
+    /// `(score DESC, stored identifier ASC)` -- the row address for an
+    /// address-domain segment, which is the key this sort applies -- and its
+    /// flat child is unbounded, so the re-cut sees every candidate.
     ///
     /// Closing either gap needs more than a tiebreak key. Lucene and
     /// Elasticsearch pair the `(score, shard, doc)` order with cursor
@@ -2476,14 +2504,30 @@ impl Scanner {
     /// Sort keys for an FTS plan whose scores come from more than one source, or
     /// from a source that does not sort.
     ///
-    /// `row_id ASC` is a required second key, not a nicety: a score-only sort over
-    /// concurrently read sources breaks ties by arrival order, so equal-scoring
-    /// documents would come back in a different order run to run and
-    /// `limit`/`offset` pagination could skip and repeat rows. `combined_fields`
-    /// needs it for the same reason: `combined_fields_search` visits candidates in
-    /// ascending row-id order, so its top-k is reproducible, but it does not order
-    /// ties itself (`ScoredDoc` compares on score alone), so this sort is what
-    /// decides which of two equal-scoring rows comes first.
+    /// `_rowaddr ASC` is a required second key, not a nicety: a score-only sort
+    /// over concurrently read sources breaks ties by arrival order, so
+    /// equal-scoring documents would come back in a different order run to run
+    /// and `limit`/`offset` pagination could skip and repeat rows.
+    /// `combined_fields` needs it for the same reason: `combined_fields_search`
+    /// visits candidates in ascending stored-identifier order, so its top-k is
+    /// reproducible, but it does not order ties itself (`ScoredDoc` compares on
+    /// score alone), so this sort is what decides which of two equal-scoring
+    /// rows comes first.
+    ///
+    /// The second key is the row *address* because that is the identifier every
+    /// FTS source ranks on -- the one its postings store, and the one the flat
+    /// siblings project (see
+    /// [`FTS_SCHEMA`](lance_index::scalar::inverted::FTS_SCHEMA)). Keying the
+    /// sort on anything else would reorder ties *after* each source had already
+    /// cut its own top-k on them, which is how paging a tie skips and repeats
+    /// rows: each source keeps the lowest-address members of the tie group
+    /// while the sort promotes different ones.
+    ///
+    /// What this does *not* promise is a tie order that survives compaction for
+    /// a reader that does not pin a dataset version: a row's address moves when
+    /// it is rewritten. Same-version determinism and pagination consistency are
+    /// the contract, and they are what ties need (any delete already shifts
+    /// `docCount`/`avgdl`/`docFreq` and so moves the scores themselves).
     fn fts_score_sort_exprs(schema: &ArrowSchema) -> Result<[PhysicalSortExpr; 2]> {
         Ok([
             PhysicalSortExpr {
@@ -2494,7 +2538,7 @@ impl Scanner {
                 },
             },
             PhysicalSortExpr {
-                expr: expressions::col(ROW_ID, schema)?,
+                expr: expressions::col(ROW_ADDR, schema)?,
                 options: SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -2540,6 +2584,7 @@ impl Scanner {
         if self.fragments.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Arc::new(EmptyExec::new(fts_schema(
                 DocumentGranularity::Row,
+                FtsIdentityDomain::RowAddr,
             ))));
         }
 
@@ -2592,7 +2637,11 @@ impl Scanner {
             {
                 FtsOverlayPlan::Unchanged(_) => {}
                 FtsOverlayPlan::RowLevel { stale_rows, .. } => {
-                    column_stale_rows = stale_rows.result_rows().await?.clone();
+                    // Addresses, not the overlay's own result domain: both
+                    // consumers key by address -- the index side looks each row
+                    // up in `docs` to subtract its pre-overlay statistics, and
+                    // the flat side allows it through a row-address stats mask.
+                    column_stale_rows = stale_rows.physical_selection();
                     for (&fragment_id, offsets) in stale_rows.physical_rows() {
                         *stale_addresses.entry(fragment_id).or_default() |= offsets;
                     }
@@ -2694,6 +2743,7 @@ impl Scanner {
             if covered.is_empty() {
                 return Ok(Arc::new(EmptyExec::new(fts_schema(
                     DocumentGranularity::Row,
+                    FtsIdentityDomain::RowAddr,
                 ))));
             }
             return index_exec(Some(covered), None);
@@ -2824,7 +2874,13 @@ impl Scanner {
         let mut corpus_scanner = self.clone();
         corpus_scanner.external_row_mask = None;
         let mut plan = corpus_scanner
-            .plan_uncovered_rows_scan(fragments, stale_rows, columns, &ExprFilterPlan::default())
+            .plan_uncovered_rows_scan(
+                fragments,
+                stale_rows,
+                columns,
+                &ExprFilterPlan::default(),
+                UncoveredRowIdentity::RowAddr,
+            )
             .await?;
         // A nested target column needs a flat alias so the exec can resolve it by
         // name in the batch schema. A list-bearing one gets its flat column from
@@ -2852,12 +2908,16 @@ impl Scanner {
         }
         let flat_plan: Arc<dyn ExecutionPlan> = Arc::new(flat_plan);
         // The rows this side scores never reach an index-side prefilter, so the
-        // external row-address mask is applied to its output here, as the flat
-        // MatchQuery branch does. It restricts what is emitted, not the corpus the
-        // scores are computed against, so both children of a mixed plan keep
-        // scoring against the same statistics.
+        // external mask is applied to its output here, as the flat MatchQuery
+        // branch does -- translated out of the logical row-id space
+        // `with_row_id_prefilter` takes it in, for the same reason. It restricts
+        // what is emitted, not the corpus the scores are computed against, so
+        // both children of a mixed plan keep scoring against the same statistics.
         if let Some(mask) = self.external_row_mask.clone() {
-            return Ok(Arc::new(RowAddrMaskFilterExec::new(flat_plan, mask)));
+            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
+                flat_plan, mask,
+            )));
         }
         Ok(flat_plan)
     }
@@ -3014,6 +3074,15 @@ impl Scanner {
                 } else {
                     input
                 };
+                // The flat scorer identifies its documents the way every FTS
+                // node does, by row address, so vector candidates carrying only
+                // a `_rowid` get one derived before they are scored.
+                let input = if input.schema().column_with_name(ROW_ADDR).is_none() {
+                    Arc::new(AddRowAddrExec::try_new(input, self.dataset.clone(), 0)?)
+                        as Arc<dyn ExecutionPlan>
+                } else {
+                    input
+                };
                 let input = if resolved.has_lists() {
                     Arc::new(FtsDocumentExec::new(input, resolved)) as Arc<dyn ExecutionPlan>
                 } else {
@@ -3037,12 +3106,23 @@ impl Scanner {
                 let default_filter = ExprFilterPlan::default();
                 let fts_plan = self.fts(&default_filter, q, q.params()).await?;
 
-                let vector_row_id = Column::new_with_schema(ROW_ID, input.schema().as_ref())?;
-                let fts_row_id = Column::new_with_schema(ROW_ID, fts_plan.schema().as_ref())?;
+                // An FTS plan identifies its hits by row address, so the vector
+                // candidates it re-ranks have to carry one to join on. A vector
+                // scan already projecting `_rowaddr` keeps the column it has;
+                // otherwise one is derived from its `_rowid` here and dropped
+                // again below, so the join is the only thing that sees it.
+                let vector_carries_row_addr = input.schema().column_with_name(ROW_ADDR).is_some();
+                let input = if vector_carries_row_addr {
+                    input
+                } else {
+                    Arc::new(AddRowAddrExec::try_new(input, self.dataset.clone(), 0)?)
+                };
+                let vector_row_addr = Column::new_with_schema(ROW_ADDR, input.schema().as_ref())?;
+                let fts_row_addr = Column::new_with_schema(ROW_ADDR, fts_plan.schema().as_ref())?;
                 let join = HashJoinExec::try_new(
                     input,
                     fts_plan,
-                    vec![(Arc::new(vector_row_id), Arc::new(fts_row_id))],
+                    vec![(Arc::new(vector_row_addr), Arc::new(fts_row_addr))],
                     None,
                     &JoinType::Inner,
                     None,
@@ -3053,13 +3133,22 @@ impl Scanner {
 
                 let schema = join.schema();
                 let mut projection_exprs = Vec::new();
-                let mut contain_rowid = false;
+                let mut seen_row_id = false;
+                let mut seen_row_addr = false;
                 for field in schema.fields() {
                     if field.name() == ROW_ID {
-                        if contain_rowid {
+                        if seen_row_id {
                             continue;
                         }
-                        contain_rowid = true;
+                        seen_row_id = true;
+                    }
+                    if field.name() == ROW_ADDR {
+                        // Both sides joined on it; keep at most the one the
+                        // caller asked for, and none if it was only derived.
+                        if seen_row_addr || !vector_carries_row_addr {
+                            continue;
+                        }
+                        seen_row_addr = true;
                     }
                     projection_exprs.push((
                         Arc::new(Column::new_with_schema(field.name(), schema.as_ref())?)

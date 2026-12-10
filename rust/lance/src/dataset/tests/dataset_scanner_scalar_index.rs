@@ -804,7 +804,7 @@ async fn test_inexact_scalar_index_plans() {
         "LanceRead: uri=..., projection=[ngram, exact, no_index], num_fragments=1, \
          range_before=None, range_after=None, row_id=false, row_addr=false, \
          full_filter=contains(ngram, Utf8(\"test string\")), refine_filter=--
-           ScalarIndexQuery: query=[contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram)",
+           ScalarIndexQuery: query=[contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram), indexed_rows=64/64",
     )
     .await
     .unwrap();
@@ -817,7 +817,7 @@ async fn test_inexact_scalar_index_plans() {
         range_before=None, range_after=None, row_id=false, row_addr=false, \
         full_filter=contains(ngram, Utf8(\"test string\")) AND exact < UInt32(50), \
         refine_filter=--
-          ScalarIndexQuery: query=AND([contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram),[exact < 50]@exact_idx(BTree))",
+          ScalarIndexQuery: query=AND([contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram),[exact < 50]@exact_idx(BTree)), indexed_rows=64/64",
     )
     .await
     .unwrap();
@@ -832,7 +832,7 @@ async fn test_inexact_scalar_index_plans() {
   LanceRead: uri=..., projection=[ngram, exact, no_index], num_fragments=1, range_before=None, \
   range_after=None, row_id=true, row_addr=false, full_filter=contains(ngram, Utf8(\"test string\")) AND exact < UInt32(50) AND no_index > UInt32(100), \
   refine_filter=no_index > UInt32(100)
-ScalarIndexQuery: query=AND([contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram),[exact < 50]@exact_idx(BTree))",
+ScalarIndexQuery: query=AND([contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram),[exact < 50]@exact_idx(BTree)), indexed_rows=64/64",
     )
     .await
     .unwrap();
@@ -1511,7 +1511,7 @@ async fn test_like_prefix_with_btree_index() {
         "LanceRead: uri=..., projection=[name, id], num_fragments=1, \
          range_before=None, range_after=None, row_id=false, row_addr=false, \
          full_filter=name LIKE Utf8(\"app%\"), refine_filter=--
-           ScalarIndexQuery: query=[name LIKE 'app%']@name_idx(BTree)",
+           ScalarIndexQuery: query=[name LIKE 'app%']@name_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();
@@ -1545,7 +1545,7 @@ async fn test_like_prefix_with_btree_index() {
         "LanceRead: uri=..., projection=[name, id], num_fragments=1, \
          range_before=None, range_after=None, row_id=false, row_addr=false, \
          full_filter=name LIKE Utf8(\"ban%\"), refine_filter=--
-           ScalarIndexQuery: query=[name LIKE 'ban%']@name_idx(BTree)",
+           ScalarIndexQuery: query=[name LIKE 'ban%']@name_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();
@@ -1579,7 +1579,7 @@ async fn test_like_prefix_with_btree_index() {
   LanceRead: uri=..., projection=[name, id], num_fragments=1, \
 range_before=None, range_after=None, row_id=true, row_addr=false, \
 full_filter=name LIKE Utf8(\"test%2\"), refine_filter=name LIKE Utf8(\"test%2\")
-ScalarIndexQuery: query=[name LIKE 'test%']@name_idx(BTree)",
+ScalarIndexQuery: query=[name LIKE 'test%']@name_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();

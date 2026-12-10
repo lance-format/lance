@@ -14,6 +14,7 @@ use super::invariants;
 use super::oracle;
 use super::scenarios::{OVERLAY_VALUE, Placement, Scenario, Staged, fixture};
 use super::{Isolation, Outcome};
+use crate::dataset::DeleteBuilder;
 use crate::{Dataset, Error};
 
 /// What each ordered pair does today, observed rather than derived, stated
@@ -45,7 +46,7 @@ const MATRIX: &str = "\
                           | ap dl df ur uc ov dr pj pa mg ma ci rw ow rs cf va vc v+
 append                    | L  L  L  L  L  L  L  L  R  R  R  L  L  X  X  L  R* R* R*
 delete                    | L  R  R  L  R  L  R  L  L  R  R  L  R  X  X  L  R* R* R*
-delete_whole_fragment     | L  R  R  R  R  L  R  L  L  R  R  L  R  X  X  L  R* R* R*
+delete_whole_fragment     | L  R  R  R  R  R  R  L  L  R  R  L  R  X  X  L  R* R* R*
 update_rewrite_rows       | L  L  R  R  R  R  R  L  R  R  R  L  R  X  X  L  R* R* R*
 update_rewrite_columns    | L  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L  R* R* R*
 data_overlay              | L  L  R  R  L  L  L  R  R  R  R  L  R  X  X  L  R* R* R*
@@ -528,6 +529,38 @@ async fn delete_must_not_drop_a_concurrent_overlay() {
          with the overlaid value {OVERLAY_VALUE} gone",
         int_column(&after, "c"),
     );
+}
+
+/// A stale `Delete` must not remove a row a concurrent `DataOverlay` moved out
+/// of its predicate.
+///
+/// Regression test for <https://github.com/lance-format/lance/issues/12291>.
+/// The delete picks its rows by reading values at its read version, and
+/// `check_delete_txn` let it commit over any concurrent overlay, including one
+/// that changed exactly those values. It now conflicts when the overlay covers
+/// a row it deletes, and the retry re-evaluates the predicate.
+#[tokio::test]
+async fn stale_delete_must_not_remove_a_row_an_overlay_moved_out_of_its_predicate() {
+    let stale = fixture().await;
+    // `c` is `a + 100`; the overlay sets it to `OVERLAY_VALUE` on `a = 2`.
+    let overlay = Scenario::DataOverlay.stage(&stale).await.unwrap();
+    overlay.commit(&stale).await.unwrap();
+
+    // At the stale read version this matches every row but `a = 0`.
+    let deleted = DeleteBuilder::new(stale.clone(), "c >= 101")
+        .execute()
+        .await
+        .unwrap();
+
+    let after = deleted.new_dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        int_column(&after, "a"),
+        vec![0, 2],
+        "the stale delete removed `a = 2`, whose `c` the overlay had already moved out of \
+         the predicate",
+    );
+    assert_eq!(int_column(&after, "c"), vec![100, OVERLAY_VALUE]);
+    assert_eq!(deleted.num_deleted_rows, 4);
 }
 
 /// A `Delete` must not reinstate a data file a concurrent `Project` pruned.

@@ -44,6 +44,7 @@ use crate::format::metadata::PageLayout;
 use crate::format::{EncodingUtils, metadata};
 use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation, RepDefUnraveler};
 
+use super::fullzip_decode::{MAX_TILE_FILL_BYTES_PER_READ, ZippedCachePolicy};
 use super::structure::StructuralProjection;
 use super::{
     CachedPage, CachedPageData, ComplexAllNullScheduler, FullZipScheduler, LevelCodec,
@@ -60,6 +61,7 @@ use fullzip_prefetch::FullZipIndexBlock;
 struct StructuralPrimitiveFieldSchedulingJob<'a> {
     scheduler: &'a StructuralPrimitiveFieldScheduler,
     mappings: std::vec::IntoIter<PageRangeMapping>,
+    tile_fill_budget: Arc<AtomicU64>,
 }
 
 impl<'a> StructuralPrimitiveFieldSchedulingJob<'a> {
@@ -71,6 +73,7 @@ impl<'a> StructuralPrimitiveFieldSchedulingJob<'a> {
         Ok(Self {
             scheduler,
             mappings,
+            tile_fill_budget: Arc::new(AtomicU64::new(MAX_TILE_FILL_BYTES_PER_READ)),
         })
     }
 }
@@ -100,9 +103,11 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 self.scheduler.column_index,
                 cur_page.page_index,
             );
-            let page_decoders = cur_page
-                .scheduler
-                .schedule_ranges(&first_mapping.ranges_in_page, context.io())?;
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+                &first_mapping.ranges_in_page,
+                context.io(),
+                Some(&self.tile_fill_budget),
+            )?;
             let mut scan_lines = Vec::with_capacity(page_decoders.len());
             if page_decoders.len() == 1 {
                 let page_load_task = page_decoders.into_iter().next().unwrap();
@@ -163,9 +168,11 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 cur_page.page_index,
             );
 
-            let page_decoders = cur_page
-                .scheduler
-                .schedule_ranges(&cur_mapping.ranges_in_page, &batch_io)?;
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+                &cur_mapping.ranges_in_page,
+                &batch_io,
+                Some(&self.tile_fill_budget),
+            )?;
 
             scan_lines.extend(page_decoders.into_iter().map(|page_load_task| {
                 let cur_path = cur_path.clone();
@@ -236,6 +243,7 @@ struct PooledPageSchedulerCacheKey {
     column_index: u32,
     page_index: u32,
     cache_repetition_index: bool,
+    cache_value_tiles: bool,
     list_read_mode: Option<ListReadMode>,
     target_data_type_hash: u64,
 }
@@ -255,10 +263,11 @@ impl CacheKey for PooledPageSchedulerCacheKey {
 
     fn key(&self) -> std::borrow::Cow<'_, str> {
         format!(
-            "pooled_page_sched/{}/{}/{}/{}/{:016x}",
+            "pooled_page_sched/{}/{}/{}/{}/{}/{:016x}",
             self.column_index,
             self.page_index,
             u8::from(self.cache_repetition_index),
+            u8::from(self.cache_value_tiles),
             self.list_read_mode_tag(),
             self.target_data_type_hash
         )
@@ -270,13 +279,14 @@ impl CacheKey for PooledPageSchedulerCacheKey {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.encoding.logical.primitive.pooled-page-scheduler", 3)
+        CacheKeySchema::new("lance.encoding.logical.primitive.pooled-page-scheduler", 4)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
         builder.write_u32(self.column_index);
         builder.write_u32(self.page_index);
         builder.write_u8(u8::from(self.cache_repetition_index));
+        builder.write_u8(u8::from(self.cache_value_tiles));
         builder.write_u8(self.list_read_mode_tag());
         builder.write_u64(self.target_data_type_hash);
     }
@@ -288,6 +298,7 @@ struct PageSchedulerPoolKey {
     target_data_type: DataType,
     list_read_mode: Option<ListReadMode>,
     cache_repetition_index: bool,
+    cache_value_tiles: bool,
 }
 
 /// Shared, lazily initialized per-page scheduler storage for one column.
@@ -562,6 +573,8 @@ impl SharedColumnPages {
                     column_index: self.column_index,
                     page_index: page_index_u32,
                     cache_repetition_index: self.page_source.cache_repetition_index,
+                    cache_value_tiles: self.page_source.cache_repetition_index
+                        && self.page_source.target_field.is_blob_v2(),
                     list_read_mode: self.page_source.list_read_mode,
                     target_data_type_hash: self.target_data_type_hash,
                 };
@@ -682,6 +695,7 @@ impl PageSchedulerPool {
             target_data_type: target_field.data_type(),
             list_read_mode,
             cache_repetition_index,
+            cache_value_tiles: cache_repetition_index && target_field.is_blob_v2(),
         };
         if let Some(existing) = self
             .columns
@@ -1037,7 +1051,13 @@ impl StructuralPrimitiveFieldScheduler {
                     full_zip,
                     decompressors,
                 )?;
-                scheduler.enable_cache = cache_repetition_index;
+                scheduler.cache_policy = if !cache_repetition_index {
+                    ZippedCachePolicy::None
+                } else if target_field.is_blob_v2() {
+                    ZippedCachePolicy::IndexAndValueTiles
+                } else {
+                    ZippedCachePolicy::RepIndexOnly
+                };
                 scheduler.allow_simple_sharding = allow_simple_sharding;
                 scheduler.structural_projection = list_read_mode.map(|mode| StructuralProjection {
                     mode,
@@ -1167,11 +1187,10 @@ impl StructuralPrimitiveFieldScheduler {
                         target_field,
                         decompressors,
                     )?
-                    .with_structural_projection(list_read_mode.map(|mode| {
-                        StructuralProjection {
-                            mode,
-                            data_type: target_field.data_type(),
-                        }
+                    .with_value_tile_cache(cache_repetition_index && target_field.is_blob_v2())
+                    .with_structural_projection(list_read_mode.map(|mode| StructuralProjection {
+                        mode,
+                        data_type: target_field.data_type(),
                     })),
                 ) as Box<dyn StructuralPageScheduler>
             } else {
@@ -2104,6 +2123,89 @@ fn has_view_type(data_type: &DataType) -> bool {
     }
 }
 
+/// Whether the schema contains a retained Arrow Dictionary at any depth.
+pub fn has_dictionary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(..) => true,
+        DataType::FixedSizeList(child, _)
+        | DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::Map(child, _) => has_dictionary(child.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| has_dictionary(field.data_type())),
+        _ => false,
+    }
+}
+
+/// Bounds Arrow null materialization, including empty dictionary value arrays.
+/// Only call this after the page proves that no selected values are materialized.
+fn all_null_decoded_bytes(data_type: &DataType, rows: u64) -> Result<u64> {
+    let overflow = || {
+        Error::not_supported(format!(
+            "All-null buffers overflowed u64 for {rows} rows of {data_type}"
+        ))
+    };
+    let buffer = |bytes: u64| bytes.checked_add(64).ok_or_else(overflow);
+    let offsets = |width: u64| {
+        rows.checked_add(1)
+            .and_then(|count| count.checked_mul(width))
+            .ok_or_else(overflow)
+            .and_then(buffer)
+    };
+    let bytes = match data_type {
+        DataType::Null => return Ok(0),
+        DataType::Boolean => buffer(rows.div_ceil(8))?,
+        DataType::Utf8 | DataType::Binary => offsets(4)?,
+        DataType::LargeUtf8 | DataType::LargeBinary => offsets(8)?,
+        DataType::Dictionary(keys, values) => {
+            let width = keys.byte_width_opt().ok_or_else(|| {
+                Error::not_supported(format!("Cannot size Dictionary key type {keys}"))
+            })? as u64;
+            buffer(rows.checked_mul(width).ok_or_else(overflow)?)?
+                .checked_add(all_null_decoded_bytes(values, 0)?)
+                .ok_or_else(overflow)?
+        }
+        DataType::Struct(fields) => fields.iter().try_fold(0_u64, |bytes, field| {
+            // Arrow restores null children even when their schema is non-nullable.
+            bytes
+                .checked_add(all_null_decoded_bytes(field.data_type(), rows)?)
+                .ok_or_else(overflow)
+        })?,
+        DataType::FixedSizeList(child, dimension) => {
+            let dimension = u64::try_from(*dimension)
+                .ok()
+                .filter(|dimension| *dimension > 0)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "FixedSizeList dimension must be positive, got {dimension}"
+                    ))
+                })?;
+            all_null_decoded_bytes(
+                child.data_type(),
+                rows.checked_mul(dimension).ok_or_else(overflow)?,
+            )?
+        }
+        DataType::List(child) | DataType::LargeList(child) | DataType::Map(child, _) => {
+            let width = if matches!(data_type, DataType::LargeList(_)) {
+                8
+            } else {
+                4
+            };
+            offsets(width)?
+                .checked_add(all_null_decoded_bytes(child.data_type(), 0)?)
+                .ok_or_else(overflow)?
+        }
+        _ => {
+            let width = data_type.byte_width_opt().ok_or_else(|| {
+                Error::not_supported(format!("Cannot size all-null values of {data_type}"))
+            })? as u64;
+            buffer(rows.checked_mul(width).ok_or_else(overflow)?)?
+        }
+    };
+    bytes
+        .checked_add(buffer(rows.div_ceil(8))?)
+        .ok_or_else(overflow)
+}
+
 // Dictionary concatenation may introduce validity for values that were all-valid
 // on their original page, including children of fixed-size lists.
 fn dictionary_concat_validity_bytes(data_type: &DataType, num_values: u64) -> Result<u64> {
@@ -2167,7 +2269,11 @@ impl StructuralPrimitiveFieldDecoder {
         }
         // Variable-width list payloads do not bound all materialized child
         // buffers, including offsets on all-null pages.
-        if rows != 0 && matches!(self.field.data_type(), DataType::FixedSizeList(..)) {
+        let has_dictionary = has_dictionary(self.field.data_type());
+        if rows != 0
+            && matches!(self.field.data_type(), DataType::FixedSizeList(..))
+            && !has_dictionary
+        {
             return Err(Error::not_supported(format!(
                 "Cannot bound materialized buffers for {rows} rows of field '{}' ({})",
                 self.field.name(),
@@ -2203,7 +2309,15 @@ impl StructuralPrimitiveFieldDecoder {
             // Retained dictionary pages bound both keys and shared values.
             // Other layouts, including all-null pages, may materialize buffers
             // that their page estimate omits. Only inspect selected pages.
-            let page_bytes = if let Some(value_type) = dictionary_value_type {
+            let null_items = page.all_null_size(take)?;
+            let page_bytes = if let Some(items) = null_items {
+                if dictionary_value_type.is_some() {
+                    dictionary_pages += 1;
+                }
+                all_null_decoded_bytes(self.field.data_type(), items.max_items)?
+                    .checked_add(items.bytes)
+                    .ok_or_else(|| Error::not_supported("All-null field buffers overflowed u64"))?
+            } else if let Some(value_type) = dictionary_value_type {
                 let estimate = page.decoded_dictionary_bytes(take).map_err(|error| match error {
                     Error::NotSupported { .. } => Error::not_supported(format!(
                         "Cannot bound materialized buffers for {take} rows of field '{}' ({}) on page {page_num}: {error}",
@@ -2221,6 +2335,12 @@ impl StructuralPrimitiveFieldDecoder {
                     })?;
                 dictionary_pages += 1;
                 estimate.bytes
+            } else if has_dictionary {
+                return Err(Error::not_supported(format!(
+                    "Cannot bound materialized buffers for composite dictionary field '{}' ({})",
+                    self.field.name(),
+                    self.field.data_type()
+                )));
             } else if let Some(offset_width) = offset_width {
                 let page_bytes = page.decoded_expanded_bytes(take)?;
                 let offset_bytes = take
@@ -2247,7 +2367,9 @@ impl StructuralPrimitiveFieldDecoder {
         }
         if remaining > 0 {
             return Err(lance_core::Error::not_supported(format!(
-                "plan_decoded_bytes: queued pages cover only {} of {} requested rows",
+                "Cannot bound materialized buffers for field '{}' ({}): queued pages cover only {} of {} requested rows",
+                self.field.name(),
+                self.field.data_type(),
                 rows - remaining,
                 rows,
             )));
@@ -2342,22 +2464,23 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             DataType::Dictionary(_, value_type) => Some(value_type.as_ref()),
             _ => None,
         };
+        let has_dictionary = has_dictionary(data_type);
+        let requires_all_null = dictionary_value_type.is_some_and(|value_type| {
+            matches!(value_type, DataType::FixedSizeList(..))
+                || value_type.byte_width_opt().is_none()
+                    && !matches!(
+                        value_type,
+                        DataType::Boolean
+                            | DataType::Utf8
+                            | DataType::Binary
+                            | DataType::LargeUtf8
+                            | DataType::LargeBinary
+                    )
+        }) || (is_fixed_size_list || is_packed_struct)
+            && fixed_width_decoded_bytes(data_type, 0, is_nullable)?.is_none();
         if has_view_type(data_type)
             || is_packed_struct && (!self.field.is_packed_struct() || self.field.is_blob())
-            || dictionary_value_type.is_some_and(|value_type| {
-                matches!(value_type, DataType::FixedSizeList(..))
-                    || value_type.byte_width_opt().is_none()
-                        && !matches!(
-                            value_type,
-                            DataType::Boolean
-                                | DataType::Utf8
-                                | DataType::Binary
-                                | DataType::LargeUtf8
-                                | DataType::LargeBinary
-                        )
-            })
-            || ((is_fixed_size_list || is_packed_struct)
-                && fixed_width_decoded_bytes(data_type, 0, is_nullable)?.is_none())
+            || requires_all_null && !has_dictionary
         {
             return Err(Error::not_supported(format!(
                 "Repeated byte planning is unavailable for {data_type:?}"
@@ -2391,14 +2514,33 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
+            if take == 0 {
+                continue;
+            }
+            let null_items = page.all_null_size(take)?;
+            if requires_all_null && null_items.is_none() {
+                return Err(Error::not_supported(format!(
+                    "Repeated byte planning is unavailable for {data_type:?}: no all-null materialization bound"
+                )));
+            }
             if take != 0 && is_packed_struct && page.dictionary_len().is_some() {
                 return Err(Error::not_supported(
                     "Repeated packed Struct dictionary estimates are unavailable",
                 ));
             }
-            let page = if take != 0
-                && let Some(value_type) = dictionary_value_type
-            {
+            let page = if let Some(items) = null_items {
+                if dictionary_value_type.is_some() {
+                    dictionary_pages += 1;
+                }
+                crate::decoder::RepeatedSizeEstimate {
+                    bytes: all_null_decoded_bytes(data_type, items.max_items)?
+                        .checked_add(items.bytes)
+                        .ok_or_else(|| {
+                            Error::not_supported("All-null field buffers overflowed u64")
+                        })?,
+                    max_items: items.max_items,
+                }
+            } else if let Some(value_type) = dictionary_value_type {
                 let page = page.decoded_repeated_dictionary_size(take).map_err(|error| match error {
                     Error::NotSupported { .. } => Error::not_supported(format!(
                         "Cannot bound retained dictionary buffers for {take} parent rows of field '{}' ({data_type}) on page {page_num}: {error}",
@@ -2433,7 +2575,7 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         }
         if remaining > 0 {
             return Err(Error::not_supported(format!(
-                "Repeated byte planning: queued pages cover only {} of {num_rows} requested rows",
+                "Repeated byte planning is unavailable for {data_type:?}: queued pages cover only {} of {num_rows} requested rows",
                 num_rows - remaining,
             )));
         }
@@ -2445,14 +2587,17 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                     Error::not_supported("Repeated concatenated dictionary bytes overflowed u64")
                 })?;
         }
-        let materialized_bytes = if is_fixed_size_list || is_packed_struct {
+        let materialized_bytes = if requires_all_null {
+            // Every participating page already sized the complete null array.
+            0
+        } else if is_fixed_size_list || is_packed_struct {
             // Structural levels count composite slots, including null placeholders,
             // rather than scalar children. Keep max_items in that coordinate
             // system for enclosing lists and scale only the materialized buffers.
             let mut bytes = fixed_width_decoded_bytes(data_type, estimate.max_items, is_nullable)?
                 .ok_or_else(|| {
                     Error::not_supported(format!(
-                        "Repeated materialized buffers are unavailable for {data_type:?}"
+                        "Repeated byte planning is unavailable for {data_type:?}: no all-null materialization bound"
                     ))
                 })?;
             if is_packed_struct {
@@ -2588,6 +2733,83 @@ mod tests {
 
     #[derive(Debug)]
     struct CacheMarker(u8);
+
+    #[rstest::rstest]
+    #[case::boolean(DataType::Boolean)]
+    #[case::int64(DataType::Int64)]
+    #[case::float64(DataType::Float64)]
+    #[case::decimal(DataType::Decimal128(20, 3))]
+    #[case::fixed_binary(DataType::FixedSizeBinary(9))]
+    #[case::utf8(DataType::Utf8)]
+    #[case::binary(DataType::Binary)]
+    #[case::large_utf8(DataType::LargeUtf8)]
+    #[case::large_binary(DataType::LargeBinary)]
+    #[case::null(DataType::Null)]
+    fn test_all_null_dictionary_materialization(
+        #[case] values: DataType,
+        #[values(
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64
+        )]
+        keys: DataType,
+        #[values(0, 1, 3, 65)] rows: usize,
+    ) {
+        let data_type = DataType::Dictionary(Box::new(keys), Box::new(values));
+        let array = arrow_array::new_null_array(&data_type, rows);
+        let bound = super::all_null_decoded_bytes(&data_type, rows as u64).unwrap();
+        assert!(bound >= array.get_buffer_memory_size() as u64);
+        assert_eq!(array.to_data().child_data()[0].len(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::keys(
+        DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Utf8)),
+        u64::MAX
+    )]
+    #[case::offset_count(DataType::Utf8, u64::MAX)]
+    #[case::offset_bytes(DataType::LargeBinary, u64::MAX / 8)]
+    #[case::children(DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int64, false)), 3), u64::MAX / 2)]
+    fn test_all_null_dictionary_materialization_overflow(
+        #[case] data_type: DataType,
+        #[case] rows: u64,
+    ) {
+        let error = super::all_null_decoded_bytes(&data_type, rows).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("overflowed u64"));
+    }
+
+    #[test]
+    fn test_all_null_dictionary_non_nullable_children() {
+        let dictionary = DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8));
+        let data_type = DataType::Struct(
+            vec![
+                ArrowField::new("dictionary", dictionary.clone(), false),
+                ArrowField::new(
+                    "vectors",
+                    DataType::FixedSizeList(
+                        Arc::new(ArrowField::new("item", dictionary, false)),
+                        3,
+                    ),
+                    false,
+                ),
+            ]
+            .into(),
+        );
+        let array = arrow_array::new_null_array(&data_type, 7);
+        let bound = super::all_null_decoded_bytes(&data_type, 7).unwrap();
+        assert!(bound >= array.get_buffer_memory_size() as u64);
+        assert_eq!(array.to_data().child_data()[0].null_count(), 7);
+        assert_eq!(
+            array.to_data().child_data()[1].child_data()[0].null_count(),
+            21
+        );
+    }
 
     #[derive(Debug)]
     struct MockVariablePageTask {
@@ -3389,7 +3611,17 @@ mod tests {
                 DataType::FixedSizeList(Arc::new(ArrowField::new("item", data_type, true)), 3);
         }
         let field = Arc::new(ArrowField::new("value", data_type.clone(), true));
-        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        // Loaded values are not proof of all-null materialization.
+        decoder
+            .page_decoders
+            .push_back(Box::new(RepeatedEstimatePage {
+                estimate: RepeatedSizeEstimate {
+                    bytes: 32,
+                    max_items: 2,
+                },
+                dictionary_len: Some(4),
+            }));
         // The writer does not support this layout; exercise the decoder directly.
         assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
         assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
@@ -3566,7 +3798,17 @@ mod tests {
                 "true".to_owned(),
             )])),
         );
-        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        // Loaded values are not proof of all-null materialization.
+        decoder
+            .page_decoders
+            .push_back(Box::new(RepeatedEstimatePage {
+                estimate: RepeatedSizeEstimate {
+                    bytes: 32,
+                    max_items: 2,
+                },
+                dictionary_len: Some(4),
+            }));
         let error = decoder.decoded_repeated_bytes(1).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }));
         assert!(
@@ -3661,7 +3903,17 @@ mod tests {
     fn test_decoded_repeated_bytes_retained_dictionary_unsupported(#[case] value_type: DataType) {
         let data_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(value_type));
         let field = Arc::new(ArrowField::new("items", data_type.clone(), true));
-        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        // Loaded values are not proof of all-null materialization.
+        decoder
+            .page_decoders
+            .push_back(Box::new(RepeatedEstimatePage {
+                estimate: RepeatedSizeEstimate {
+                    bytes: 32,
+                    max_items: 2,
+                },
+                dictionary_len: Some(4),
+            }));
         assert_eq!(
             decoder.decoded_repeated_bytes(0).unwrap(),
             RepeatedSizeEstimate::default()
@@ -3942,10 +4194,7 @@ mod tests {
         decoder.page_decoders.push_back(page);
         let err = decoder.decoded_bytes(num_rows).unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }));
-        assert!(
-            err.to_string()
-                .contains("Variable-width offsets overflowed u64")
-        );
+        assert!(err.to_string().contains("All-null buffers overflowed u64"));
     }
 
     #[test]

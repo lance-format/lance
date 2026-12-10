@@ -171,6 +171,9 @@ impl From<DocumentGranularity> for PbDocumentGranularity {
 /// Tokenizer configs
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct InvertedIndexParams {
+    /// Ordered top-level columns to carry as payload alongside the FTS postings.
+    #[serde(skip_serializing)]
+    pub covering_columns: Vec<String>,
     /// The logical document boundary used while creating an index.
     ///
     /// This is persisted in `InvertedIndexDetails`, not in the tokenizer
@@ -308,6 +311,7 @@ impl DeepSizeOf for InvertedIndexParams {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
         // All remaining fields are inline scalars or enums.
         self.lance_tokenizer.deep_size_of_children(context)
+            + self.covering_columns.deep_size_of_children(context)
             + self.base_tokenizer.deep_size_of_children(context)
             + self.custom_stop_words.deep_size_of_children(context)
     }
@@ -316,6 +320,8 @@ impl DeepSizeOf for InvertedIndexParams {
 // Unknown fields must remain ignored because these params are persisted across Lance versions.
 #[derive(Debug, Deserialize)]
 struct RawInvertedIndexParams {
+    #[serde(default)]
+    covering_columns: Vec<String>,
     // Input-only preset expanded before constructing normalized params.
     analyzer: Option<String>,
     document_granularity: Option<DocumentGranularity>,
@@ -456,6 +462,7 @@ impl RawInvertedIndexParams {
         if let Some(index_operators) = self.index_operators {
             params.index_operators = index_operators;
         }
+        params.covering_columns = self.covering_columns;
         params.memory_limit_mb = self.memory_limit_mb;
         params.num_workers = self.num_workers;
         params.format_version = self.format_version;
@@ -722,6 +729,7 @@ impl InvertedIndexParams {
             memory_limit_mb: None,
             num_workers: None,
             format_version: None,
+            covering_columns: Vec::new(),
         };
         match params.base_tokenizer.as_str() {
             "code" => params.apply_code_defaults(),
@@ -841,6 +849,7 @@ impl InvertedIndexParams {
             memory_limit_mb: _,
             num_workers: _,
             format_version: _,
+            covering_columns: _,
             // Decides what a document is, not how its text is tokenized. Cross-field
             // FTS checks it separately because it needs a different answer: the
             // blend is per row, so a list-element index is rejected outright rather
@@ -879,6 +888,12 @@ impl InvertedIndexParams {
     /// Return the logical FTS document boundary.
     pub fn get_document_granularity(&self) -> DocumentGranularity {
         self.document_granularity
+    }
+
+    /// Store the values of these top-level dataset columns alongside the inverted index.
+    pub fn with_covering_columns(mut self, columns: Vec<String>) -> Self {
+        self.covering_columns = columns;
+        self
     }
 
     /// Set the lexical tokenizer implementation.
@@ -1112,6 +1127,12 @@ impl InvertedIndexParams {
         let object = value
             .as_object_mut()
             .expect("inverted index params should serialize to a JSON object");
+        if !self.covering_columns.is_empty() {
+            object.insert(
+                "covering_columns".into(),
+                serde_json::to_value(&self.covering_columns)?,
+            );
+        }
         if let Some(memory_limit_mb) = self.memory_limit_mb {
             object.insert(
                 "memory_limit".to_string(),
@@ -1177,6 +1198,11 @@ impl InvertedIndexParams {
     /// assert!(error.to_string().contains("set with_position=false"));
     /// ```
     pub fn validate_for_creation(&self) -> Result<()> {
+        if !self.covering_columns.is_empty() && self.document_granularity.is_list_element() {
+            return Err(Error::invalid_input(
+                "covering_columns requires row document granularity",
+            ));
+        }
         // The ngram tokenizer puts every token at position 0, so its positions
         // carry nothing a phrase query could use.
         if self.with_position && self.base_tokenizer == "ngram" {
@@ -1399,6 +1425,35 @@ impl InvertedIndexParams {
     }
 }
 
+/// Tokenize a text document with the given FTS tokenizer configuration.
+///
+/// This calls [`InvertedIndexParams::build`], the same code path used to create
+/// a full-text index, so the returned tokens are exactly what indexing `text`
+/// with `params` would store. A `lance_tokenizer="json"` config tokenizes a
+/// JSON document and emits `<path>,<type>,<value>` tokens instead. Malformed
+/// input, such as invalid JSON, is returned as an error.
+///
+/// # Examples
+///
+/// ```
+/// use lance_index::scalar::inverted::{tokenize, InvertedIndexParams};
+///
+/// let params = InvertedIndexParams::default();
+/// let tokens = tokenize(&params, "The running foxes").unwrap();
+/// assert_eq!(tokens, vec!["run".to_string(), "fox".to_string()]);
+/// ```
+pub fn tokenize(params: &InvertedIndexParams, text: &str) -> Result<Vec<String>> {
+    let mut tokenizer = params.build()?;
+    // Collect with `try_next` so deferred stream errors (e.g. JSON parse
+    // failures) are surfaced instead of being dropped.
+    let mut stream = tokenizer.token_stream_for_doc(text);
+    let mut tokens = Vec::new();
+    while let Some(token) = stream.try_next().map_err(Error::invalid_input)? {
+        tokens.push(token.text.clone());
+    }
+    Ok(tokens)
+}
+
 pub const LANCE_LANGUAGE_MODEL_HOME_ENV_KEY: &str = "LANCE_LANGUAGE_MODEL_HOME";
 
 pub const LANCE_LANGUAGE_MODEL_DEFAULT_DIRECTORY: &str = "lance/language_models";
@@ -1415,7 +1470,7 @@ mod tests {
     use crate::pbold;
     use crate::pbold::inverted_index_details::DocumentGranularity as PbDocumentGranularity;
 
-    use super::{DocumentGranularity, InvertedIndexParams, InvertedListFormatVersion};
+    use super::{DocumentGranularity, InvertedIndexParams, InvertedListFormatVersion, tokenize};
     use lance_core::Error;
     use lance_tokenizer::{Language, TokenStream};
     use rstest::rstest;
@@ -2203,5 +2258,106 @@ mod tests {
                 "function particle {particle} was retained: {tokens:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_tokenize_default_pipeline() {
+        // Default: simple tokenizer with lower casing, English stemming and
+        // stop word removal.
+        let tokens = tokenize(&InvertedIndexParams::default(), "The running foxes").unwrap();
+        assert_eq!(tokens, vec!["run", "fox"]);
+    }
+
+    #[test]
+    fn test_tokenize_whitespace_tokenizer() {
+        let params = InvertedIndexParams::new("whitespace".to_string(), Language::English)
+            .lower_case(false)
+            .stem(false)
+            .remove_stop_words(false);
+        let tokens = tokenize(&params, "The Running,Foxes").unwrap();
+        assert_eq!(tokens, vec!["The", "Running,Foxes"]);
+    }
+
+    #[test]
+    fn test_tokenize_raw_tokenizer() {
+        let params = InvertedIndexParams::new("raw".to_string(), Language::English)
+            .lower_case(false)
+            .stem(false)
+            .remove_stop_words(false);
+        let tokens = tokenize(&params, "Hello, World").unwrap();
+        assert_eq!(tokens, vec!["Hello, World"]);
+    }
+
+    #[test]
+    fn test_tokenize_code_split_identifiers() {
+        let params = InvertedIndexParams::new("code".to_string(), Language::English)
+            .split_identifiers(true)
+            .preserve_original(false);
+        let tokens = tokenize(&params, "camelCase").unwrap();
+        assert_eq!(tokens, vec!["camel", "case"]);
+    }
+
+    #[test]
+    fn test_tokenize_ngram() {
+        let params = InvertedIndexParams::new("ngram".to_string(), Language::English);
+        let tokens = tokenize(&params, "a b").unwrap();
+        assert_eq!(tokens, vec!["a b"]);
+    }
+
+    #[test]
+    fn test_tokenize_custom_stop_words_replace_builtins() {
+        let params = InvertedIndexParams::default()
+            .custom_stop_words(Some(vec!["brown".to_string()]))
+            .stem(false);
+        let tokens = tokenize(&params, "The quick brown fox").unwrap();
+        // "the" survives because the custom list replaces the built-in list.
+        assert_eq!(tokens, vec!["the", "quick", "fox"]);
+    }
+
+    #[test]
+    fn test_tokenize_json_document() {
+        let params = InvertedIndexParams::default().lance_tokenizer("json".to_string());
+        let tokens = tokenize(&params, r#"{"a": "hello"}"#).unwrap();
+        assert_eq!(tokens, vec!["a,str,hello"]);
+    }
+
+    #[test]
+    fn test_tokenize_invalid_json_is_an_error() {
+        let params = InvertedIndexParams::default().lance_tokenizer("json".to_string());
+        let error = tokenize(&params, "{").unwrap_err();
+        assert!(error.to_string().to_lowercase().contains("json"), "{error}");
+    }
+
+    #[test]
+    fn test_tokenize_json_without_terms_is_empty() {
+        // Distinguishes a valid document with no indexed terms from the
+        // malformed-input error above.
+        let params = InvertedIndexParams::default().lance_tokenizer("json".to_string());
+        let tokens = tokenize(&params, "{}").unwrap();
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn test_tokenize_unknown_base_tokenizer_is_an_error() {
+        let params = InvertedIndexParams::new("bogus".to_string(), Language::English);
+        let error = tokenize(&params, "hello").unwrap_err();
+        assert!(
+            error.to_string().contains("unknown base tokenizer"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_tokenize_matches_built_tokenizer_stream() {
+        // `tokenize` must return exactly the tokens the index build path emits.
+        let params = InvertedIndexParams::default()
+            .stem(false)
+            .remove_stop_words(false);
+        let text = "the quick brown fox";
+        let mut tokenizer = params.build().unwrap();
+        let mut stream = tokenizer.token_stream_for_doc(text);
+        let expected: Vec<String> =
+            std::iter::from_fn(|| stream.next().map(|token| token.text.clone())).collect();
+        assert_eq!(tokenize(&params, text).unwrap(), expected);
     }
 }

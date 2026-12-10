@@ -33,7 +33,7 @@ use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url
 use lance_index::{
     metrics::NoOpMetricsCollector,
     scalar::{
-        BuiltinIndexType, LANCE_SCALAR_INDEX, ScalarIndexParams, index_files_to_table,
+        BuiltinIndexType, LANCE_SCALAR_INDEX, ScalarIndexParams,
         inverted::tokenizer::InvertedIndexParams,
     },
 };
@@ -533,6 +533,10 @@ impl<'a> CreateIndexBuilder<'a> {
         let mut output_index_uuid = index_id;
         let observed = self.observe_build(train)?;
         let progress = observed.progress();
+        let covering_fields = match &inverted_params {
+            Some(params) => crate::index::fts_covering::resolve(self.dataset, &params.covering_columns)?,
+            None => vec![],
+        };
         let created_index = match (self.index_type, self.params.index_name()) {
             (
                 IndexType::Bitmap
@@ -583,13 +587,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     progress.clone(),
                 )
                 .await
-                .map(|created| {
-                    (
-                        created.index_details,
-                        created.index_version,
-                        index_files_to_table(created.files),
-                    )
-                })?
+                .map(|created| (created.index_details, created.index_version, created.files))?
             }
             (IndexType::Scalar, LANCE_SCALAR_INDEX) => {
                 // Guess the index type
@@ -617,13 +615,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     progress.clone(),
                 )
                 .await
-                .map(|created| {
-                    (
-                        created.index_details,
-                        created.index_version,
-                        index_files_to_table(created.files),
-                    )
-                })?
+                .map(|created| (created.index_details, created.index_version, created.files))?
             }
             (IndexType::Inverted, _) => {
                 // Inverted index params.
@@ -643,13 +635,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     progress.clone(),
                 )
                 .await
-                .map(|created| {
-                    (
-                        created.index_details,
-                        created.index_version,
-                        index_files_to_table(created.files),
-                    )
-                })?
+                .map(|created| (created.index_details, created.index_version, created.files))?
             }
             (
                 IndexType::Vector
@@ -792,7 +778,7 @@ impl<'a> CreateIndexBuilder<'a> {
         };
 
         let (created_index_details, created_index_version, created_index_files) = created_index;
-        let index_metadata = IndexMetadata {
+        let mut index_metadata = IndexMetadata {
             uuid: output_index_uuid,
             name: index_name,
             fields: fields_with_dependencies(
@@ -800,7 +786,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 &[field.id],
                 &created_index_details,
             )?,
-            covering_fields: vec![],
+            covering_fields,
             dataset_version: self.dataset.manifest.version,
             fragment_bitmap: if train {
                 match &self.fragments {
@@ -819,6 +805,7 @@ impl<'a> CreateIndexBuilder<'a> {
             clustering_id: None,
             metadata: Default::default(),
         };
+        crate::index::fts_covering::record_build(&mut index_metadata, self.dataset).await?;
         // A generic scalar request only resolves to an implementation here.
         ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &index_metadata)?;
         Ok((index_metadata, observed))
@@ -1037,7 +1024,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
                 base_id: None,
-                files: Some(index_files_to_table(created_index.files)),
+                files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
             };
@@ -1126,7 +1113,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
                 base_id: None,
-                files: Some(index_files_to_table(created_index.files)),
+                files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
             };
@@ -6151,7 +6138,7 @@ mod tests {
         let mut legacy_segment = segment.clone();
         legacy_segment.uuid = legacy_uuid;
         legacy_segment.index_version = LABEL_LIST_NULLS_MIN_VERSION;
-        legacy_segment.files = Some(index_files_to_table(vec![legacy_file]));
+        legacy_segment.files = Some(lance_index::scalar::index_files_to_table(vec![legacy_file]));
 
         let err = dataset
             .merge_existing_index_segments(vec![legacy_segment.clone()])

@@ -59,14 +59,16 @@ use lance_io::stream::RecordBatchStream;
 use tracing::instrument;
 
 use crate::datatypes::Schema;
+use crate::index::fts_covering::FtsCoveringExec;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
 use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_index_field};
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, get_physical_optimizer,
 };
-use crate::{Error, Result};
+use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
+use super::sort_view::sort_with_byte_views;
 use super::source::TakeOperation;
 use super::{
     ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
@@ -627,6 +629,7 @@ impl Scanner {
         &self,
         input: Arc<dyn ExecutionPlan>,
         ordering: &[ColumnOrdering],
+        prefix_fetch: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (ordering_projection, content_projection) = self.ordering_projections(ordering)?;
         let ordering_schema = ordering_projection.to_bare_schema();
@@ -696,9 +699,42 @@ impl Scanner {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let ordering = LexOrdering::new(col_exprs)
+        let sort_exprs = LexOrdering::new(col_exprs)
             .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?;
-        Ok(Arc::new(SortExec::new(ordering, plan)))
+        if let Some(fetch) = prefix_fetch {
+            if !plan
+                .properties()
+                .equivalence_properties()
+                .ordering_satisfy(sort_exprs.iter().take(1).cloned())?
+            {
+                return Err(Error::invalid_input_source(
+                    OrderedIndexDecline::UnsupportedScan {
+                        column: ordering[0].column_name.clone(),
+                        reason: "the sort input could not preserve the index order".into(),
+                    }
+                    .into(),
+                ));
+            }
+            // Keep the index's original sort key so Top-K can recognize its
+            // ordering and stop after processing the boundary ties.
+            return Ok(Arc::new(
+                SortExec::new(sort_exprs, plan).with_fetch(Some(fetch)),
+            ));
+        }
+        if self.use_sort_key_views
+            && !needs_both_representations
+            && self.nearest.is_none()
+            && self.full_text_query.is_none()
+            && self.minhash_query.is_none()
+        {
+            return sort_with_byte_views(
+                plan,
+                sort_exprs,
+                &self.projection_plan.physical_projection,
+            )
+            .map_err(Into::into);
+        }
+        Ok(Arc::new(SortExec::new(sort_exprs, plan)))
     }
 
     // Collects the ids of the fields that should be materialized late (see calc_eager_projection).
@@ -810,18 +846,15 @@ impl Scanner {
         }
 
         if self.physical_row_addr_prefilter.is_some() {
-            if self.nearest.is_some() || self.full_text_query.is_some() {
+            if self.nearest.is_some()
+                || self.full_text_query.is_some()
+                || self.minhash_query.is_some()
+            {
                 return Err(Error::not_supported(
-                    "with_physical_row_addr_prefilter is not supported for vector or full-text search",
+                    "with_physical_row_addr_prefilter is not supported for vector, full-text or MinHash search",
                 ));
             }
-            if self
-                .dataset
-                .manifest()
-                .data_storage_format
-                .lance_file_format()
-                == lance_file::version::ConcreteFileVersion::V1
-            {
+            if !self.dataset.supports_physical_row_selection() {
                 return Err(Error::not_supported(
                     "with_physical_row_addr_prefilter is not supported on legacy-storage datasets",
                 ));
@@ -1204,6 +1237,7 @@ impl Scanner {
         };
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
+        let mut prefix_fetch = None;
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
         let mut plan: Arc<dyn ExecutionPlan> = match (
             &self.nearest,
@@ -1247,8 +1281,9 @@ impl Scanner {
                     self.take_source(take_op, &filter_plan.expr_filter_plan)
                         .await?
                 } else if let Some(ordered_read) = ordered_read {
-                    is_index_ordered = true;
-                    ordered_read
+                    prefix_fetch = ordered_read.prefix_fetch;
+                    is_index_ordered = prefix_fetch.is_none();
+                    ordered_read.plan
                 } else {
                     let planned_read = self
                         .filtered_read_source(
@@ -1376,9 +1411,12 @@ impl Scanner {
                     OnMissing::Ignore,
                 )?;
             }
-            if has_deferred_filter {
-                pre_filter_projection =
-                    pre_filter_projection.union_columns([ROW_ADDR], OnMissing::Ignore)?;
+            if let Some(post_expr) = filter_plan.post_materialization_expr() {
+                // The deferred predicate can reference columns the early read
+                // never loaded, such as `x` in `x > 3 OR _rowoffset < 2`.
+                pre_filter_projection = pre_filter_projection
+                    .union_columns(Planner::column_names_in_expr(post_expr), OnMissing::Ignore)?
+                    .union_columns([ROW_ADDR], OnMissing::Ignore)?;
             }
             plan = self.take(plan, pre_filter_projection)?;
         }
@@ -1404,6 +1442,9 @@ impl Scanner {
             };
             plan = self.take(plan, agg_projection)?;
             plan = self.apply_aggregate(plan, agg).await?;
+            if self.decoded_column_widths.is_some() {
+                plan = self.apply_read_widths(plan).await;
+            }
 
             let optimizer = get_physical_optimizer();
             let mut options = ConfigOptions::default();
@@ -1420,7 +1461,7 @@ impl Scanner {
         if let Some(ordering) = &self.ordering
             && !is_index_ordered
         {
-            plan = self.sort_plan(plan, ordering)?;
+            plan = self.sort_plan(plan, ordering, prefix_fetch)?;
         }
 
         // Limit / offset
@@ -1428,6 +1469,29 @@ impl Scanner {
             plan = self.limit_node(plan);
         }
 
+        let projection = &self.projection_plan.physical_projection;
+        if let Some(query) = &full_text_query
+            && fts_document_granularity == Some(DocumentGranularity::Row)
+            && projection.has_data_fields()
+            && !projection.with_row_addr
+            && !projection.with_row_last_updated_at_version
+            && !projection.with_row_created_at_version
+            && !self.projection_plan.must_add_row_offset
+            && !self.include_deleted_rows
+            && self.ordering.is_none()
+            && self.filter.query_filter.is_none()
+            && !filter_plan.expr_filter_plan.has_refine()
+        {
+            plan = FtsCoveringExec::plan(
+                self.dataset.clone(),
+                plan,
+                projection,
+                query,
+                self.fts_index_name(),
+                |input, field| self.take(input, field),
+            )
+            .await?;
+        }
         // Take remaining columns required for projection
         let page = plan;
         plan = self.take(
@@ -1475,7 +1539,7 @@ impl Scanner {
 
         // Fold in measured widths before any rule reads statistics off the plan.
         // Done here because resolving them is async and building a node is not.
-        plan = self.fold_in_measured_widths(plan).await;
+        plan = self.apply_read_widths(plan).await;
 
         let optimizer = get_physical_optimizer();
         let mut options = ConfigOptions::default();
@@ -1522,12 +1586,9 @@ impl Scanner {
         Ok((plan, ordered_index_decline))
     }
 
-    /// Replaces the Lance read nodes in `plan` with ones that know the widths
-    /// earlier scans measured for this dataset version.
-    async fn fold_in_measured_widths(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-    ) -> Arc<dyn ExecutionPlan> {
+    /// Pass planner statistics and caller-supplied budget estimates to reads
+    /// of the scanner's dataset.
+    async fn apply_read_widths(&self, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
         use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 
         use crate::io::exec::column_width;
@@ -1552,21 +1613,44 @@ impl Scanner {
             fields.iter().map(|field| field.as_ref()),
         )
         .await;
-        if measured.is_empty() {
+        if measured.is_empty() && self.decoded_column_widths.is_none() {
             return plan;
         }
 
         let original = plan.clone();
+        let widths_for = |dataset: &Dataset| {
+            self.decoded_column_widths
+                .as_ref()
+                .filter(|_| {
+                    dataset.uri() == self.dataset.uri()
+                        && dataset.manifest().version == self.dataset.manifest().version
+                })
+                .cloned()
+        };
         plan.transform_up(|node| {
             if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
-                return Ok(Transformed::yes(Arc::new(
-                    scan.with_measured_widths(&measured),
-                )));
+                let widths = widths_for(scan.dataset());
+                if measured.is_empty() && widths.is_none() {
+                    return Ok(Transformed::no(node));
+                }
+                let rebuilt = scan.with_measured_widths(&measured);
+                let rebuilt = match widths {
+                    Some(widths) => rebuilt.with_decoded_column_widths(widths),
+                    None => rebuilt,
+                };
+                return Ok(Transformed::yes(Arc::new(rebuilt)));
             }
             if let Some(read) = node.downcast_ref::<FilteredReadExec>() {
-                return Ok(Transformed::yes(Arc::new(
-                    read.with_measured_widths(&measured),
-                )));
+                let widths = widths_for(read.dataset());
+                if measured.is_empty() && widths.is_none() {
+                    return Ok(Transformed::no(node));
+                }
+                let rebuilt = read.with_measured_widths(&measured);
+                let rebuilt = match widths {
+                    Some(widths) => rebuilt.with_decoded_column_widths(widths),
+                    None => rebuilt,
+                };
+                return Ok(Transformed::yes(Arc::new(rebuilt)));
             }
             // `TakeExec` is excluded on purpose: it carries payload columns it
             // does not declare, so a width over its output schema under-reports.
@@ -1676,6 +1760,46 @@ mod tests {
     use crate::io::exec::PreFilterSource;
     use crate::io::exec::filtered_read::FilteredReadPlan;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    #[tokio::test]
+    async fn test_index_training_sort_uses_original_key_layout() -> Result<()> {
+        let batch = arrow_array::record_batch!((
+            "value",
+            Utf8,
+            [Some("z"), None, Some("a long sort key"), Some("b")]
+        ))?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.get_fragments().len(), 2);
+
+        let key = ColumnOrdering::asc_nulls_first("value".into());
+        let mut training = dataset.scan();
+        training.with_row_address().target_parallelism(8);
+        training.order_by_for_index_training(key.clone())?;
+        training.project_with_transform(&[("value", "value")])?;
+        let plan = training.explain_plan(false).await?;
+        assert!(plan.contains("SortExec:"), "{plan}");
+        assert!(!plan.contains("Utf8View"), "{plan}");
+        assert!(!plan.contains("RepartitionExec"), "{plan}");
+
+        let mut scan = dataset.scan();
+        scan.with_row_address().target_parallelism(8);
+        scan.order_by(Some(vec![key]))?;
+        let plan = scan.explain_plan(false).await?;
+        assert!(plan.contains("AS Utf8View"), "{plan}");
+        assert_eq!(
+            scan.try_into_batch().await?,
+            training.try_into_batch().await?
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_output_limit_with_offset() -> Result<()> {

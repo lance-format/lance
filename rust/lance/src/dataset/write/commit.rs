@@ -124,6 +124,11 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_clone_source(mut self, source: &Dataset) -> Self {
+        self.inner = self.inner.with_clone_source(source.table_view().to_table());
+        self
+    }
+
     /// Pass the object store of the dataset being cloned from.
     ///
     /// The source dataset's commit handler is not used.
@@ -183,6 +188,16 @@ impl<'a> CommitBuilder<'a> {
     /// If an object store is passed, these parameters will be ignored.
     pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
         self.inner = self.inner.with_store_params(store_params);
+        self
+    }
+
+    /// Authorize registered storage bases used by the commit and returned dataset.
+    #[doc(hidden)]
+    pub fn with_base_store_params(
+        mut self,
+        params: Option<HashMap<String, ObjectStoreParams>>,
+    ) -> Self {
+        self.inner = self.inner.with_base_store_params(params);
         self
     }
 
@@ -977,6 +992,10 @@ mod tests {
         // A shallow clone reads the source files in place, so it stays allowed.
         let shallow_dir = TempStrDir::default();
         let shallow = CommitBuilder::new(shallow_dir.as_str())
+            .with_base_store_params(Some(HashMap::from([(
+                source.uri().to_string(),
+                Default::default(),
+            )])))
             .execute(clone_txn(true))
             .await
             .unwrap();

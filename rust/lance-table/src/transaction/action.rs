@@ -16,7 +16,7 @@
 //! load rather than skipped.
 //!
 //! Each action lives in its own module and owns everything about itself: its
-//! definition, how it is applied, which coordinates it writes, and its wire
+//! definition, how it is applied, which parts it touches, and its wire
 //! encoding. This module holds the shared vocabulary and dispatches to them.
 //!
 //! ```text
@@ -150,7 +150,9 @@ pub use assert_unique_keys::AssertUniqueKeys;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
-pub use footprint::{ConfigMap, Coordinate, Footprint};
+pub use footprint::{
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict, Window,
+};
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;
 pub use remove_index_segment::RemoveIndexSegment;
@@ -164,10 +166,8 @@ pub use trim_frag_reuse::TrimFragReuse;
 pub use update_compacted_sstables::UpdateCompactedSsTables;
 
 use apply::{ApplyResult, ApplyState};
+use lance_core::FieldId;
 use lance_core::deepsize::DeepSizeOf;
-use lance_core::{
-    ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
-};
 
 /// A reference to a counter-allocated fragment id or base id that may not have
 /// been assigned yet. Field ids use [`FieldRef`].
@@ -238,7 +238,7 @@ impl Ref {
 ///
 /// A separate type because field ids are signed. Schema fields are `>= 0`, and
 /// [`AddDataFile::field_ids`] may also bind the reserved ids of the hidden row
-/// lineage columns ([`ROW_ID_FIELD_ID`] and its
+/// lineage columns ([`lance_core::ROW_ID_FIELD_ID`] and its
 /// two siblings), the way a data file's own field list does. Every other field
 /// reference takes a schema field id; apply rejects anything else.
 ///
@@ -281,41 +281,6 @@ impl std::fmt::Display for FieldRef {
             Self::Committed(id) => write!(f, "field {id}"),
             Self::Local(token) => write!(f, "local field token {token}"),
         }
-    }
-}
-
-/// A field id as apply resolved it: a schema field, or one of the reserved
-/// negative ids a data file's field list may carry.
-///
-/// Scoped to the action layer, where a [`FieldRef`] can name either kind and
-/// each action has to say which it accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) struct FieldId(i32);
-
-impl FieldId {
-    pub(super) fn get(self) -> i32 {
-        self.0
-    }
-
-    /// A field of the dataset schema, as opposed to a reserved id.
-    pub(super) fn is_schema(self) -> bool {
-        self.0 >= 0
-    }
-
-    /// One of the hidden row lineage columns a spilled sequence lives in.
-    pub(super) fn is_row_lineage(self) -> bool {
-        matches!(
-            self.0,
-            ROW_ID_FIELD_ID
-                | ROW_CREATED_AT_VERSION_FIELD_ID
-                | ROW_LAST_UPDATED_AT_VERSION_FIELD_ID
-        )
-    }
-}
-
-impl std::fmt::Display for FieldId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
     }
 }
 
@@ -402,6 +367,9 @@ impl CompositeOperation {
 /// the exact squash behavior is up to the implementing system.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct UserStep {
+    /// What the user did, in their terms. Shown to end users in commit
+    /// conflict errors, which name the step that conflicted rather than its
+    /// actions; an empty description is shown as the step's position.
     pub description: String,
     pub actions: Vec<Action>,
 }
@@ -454,7 +422,7 @@ macro_rules! define_action {
                 }
             }
 
-            /// Record the coordinates this action writes.
+            /// Record the parts this action touches.
             fn footprint(&self, footprint: &mut Footprint) {
                 match self {
                     $(Self::$variant(action) => action.footprint(footprint),)*
@@ -484,24 +452,6 @@ mod tests {
         assert_eq!(Ref::Local(2).committed(), None);
         assert_eq!(FieldRef::Committed(-3).committed(), Some(-3));
         assert_eq!(FieldRef::Local(2).local(), Some(2));
-    }
-
-    #[test]
-    fn test_field_id_kinds() {
-        assert!(FieldId(0).is_schema());
-        assert!(!FieldId(0).is_row_lineage());
-        for reserved in [
-            ROW_ID_FIELD_ID,
-            ROW_CREATED_AT_VERSION_FIELD_ID,
-            ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
-        ] {
-            assert!(FieldId(reserved).is_row_lineage());
-            assert!(!FieldId(reserved).is_schema());
-        }
-        for sentinel in [-1, -2, -6] {
-            assert!(!FieldId(sentinel).is_schema());
-            assert!(!FieldId(sentinel).is_row_lineage());
-        }
     }
 
     #[test]

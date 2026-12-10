@@ -18,7 +18,7 @@ use arrow_array::{Array, RecordBatch, UInt64Array, cast::AsArray, types::UInt64T
 use async_trait::async_trait;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{Error, Result};
-use lance_select::{RowAddrTreeMap, RowSetOps};
+use lance_select::{RowAddrSelection, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringTreemap;
 
 use crate::scalar::RowIdRemapper;
@@ -38,12 +38,54 @@ pub trait BatchRowIdRemapper: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// True only when every address of `fragment` this remapper is asked to
+    /// translate is returned as the same address: never dropped, never
+    /// moved. The default `false` means unknown; a caller that cannot
+    /// translate must then refuse.
+    fn returns_fragment_unchanged(&self, _fragment: u32) -> bool {
+        false
+    }
+
     /// The memory the in-memory fallback may spend, temporary buffers and
     /// the materialized map together, before it declines with
     /// [`RemapUnavailable::OverBudget`].
     fn materialization_budget_bytes(&self) -> u64 {
         DEFAULT_MATERIALIZATION_BUDGET_BYTES
     }
+}
+
+/// Whether an index source whose files store addresses in `zone_fragments`
+/// and `null_rows` can be used without translation, because `remapper`
+/// returns every one of those addresses unchanged.
+///
+/// The caller passes every fragment the source stores, before any filtering.
+/// A source with no zone fragment and no null-row key does not pass: nothing
+/// in it shows which addresses it holds, so nothing vouches for it. A
+/// null-row entry selecting a whole fragment does not pass either: the
+/// translating query path needs explicit addresses for it.
+pub fn stored_addresses_unchanged(
+    remapper: &dyn BatchRowIdRemapper,
+    zone_fragments: impl IntoIterator<Item = u64>,
+    null_rows: Option<&RowAddrTreeMap>,
+) -> bool {
+    let mut seen = false;
+    for fragment in zone_fragments {
+        seen = true;
+        let unchanged = u32::try_from(fragment)
+            .is_ok_and(|fragment| remapper.returns_fragment_unchanged(fragment));
+        if !unchanged {
+            return false;
+        }
+    }
+    for (fragment, selection) in null_rows.into_iter().flat_map(|rows| rows.iter()) {
+        seen = true;
+        if matches!(selection, RowAddrSelection::Full)
+            || !remapper.returns_fragment_unchanged(*fragment)
+        {
+            return false;
+        }
+    }
+    seen
 }
 
 /// The default [`BatchRowIdRemapper::materialization_budget_bytes`]: 256 MiB.

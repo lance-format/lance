@@ -2,16 +2,26 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Top-k result collection with reusable (term, frequency) slots.
+//!
+//! This is cut 1 of the four a bounded FTS query passes through. What it does
+//! with a tie -- the posting doc id normally, the resolved `_rowaddr` under
+//! search-after -- is the key every level above it has to agree with; see
+//! "Ordering and cutoffs in a bounded search" in the
+//! [`inverted`](crate::scalar::inverted) module docs before changing what it
+//! keeps or discards.
 
 #[cfg(test)]
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::{Error, Result};
 
+use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::builder::ScoredDoc;
 use crate::scalar::inverted::query::{FtsSearchAfter, normalize_fts_score};
+use crate::scalar::inverted::search_memory::{reserve_heap, reserve_vec};
 
 use super::doc_source::DocCandidate;
 
@@ -100,18 +110,36 @@ impl FrequencySlots {
         }
     }
 
-    fn push(&mut self, pairs: impl Iterator<Item = (u32, u32)>) -> Result<u32> {
+    fn push(
+        &mut self,
+        pairs: impl Iterator<Item = (u32, u32)>,
+        slots: Option<&MemoryReservation>,
+        frequencies: Option<&MemoryReservation>,
+    ) -> Result<u32> {
         let slot = u32::try_from(self.slots.len()).map_err(|_| {
             Error::internal(format!(
                 "FTS top-k frequency slot count {} exceeds u32::MAX",
                 self.slots.len()
             ))
         })?;
-        self.slots.push(pairs.collect());
+        reserve_vec(&mut self.slots, 1, slots)?;
+        let slot_frequencies = if frequencies.is_some() {
+            let mut slot_frequencies = Vec::new();
+            Self::fill(&mut slot_frequencies, pairs, frequencies)?;
+            slot_frequencies
+        } else {
+            pairs.collect()
+        };
+        self.slots.push(slot_frequencies);
         Ok(slot)
     }
 
-    fn replace(&mut self, slot: u32, pairs: impl Iterator<Item = (u32, u32)>) -> Result<()> {
+    fn replace(
+        &mut self,
+        slot: u32,
+        pairs: impl Iterator<Item = (u32, u32)>,
+        reservation: Option<&MemoryReservation>,
+    ) -> Result<()> {
         let num_slots = self.slots.len();
         let slot = self.slots.get_mut(slot as usize).ok_or_else(|| {
             Error::internal(format!(
@@ -119,7 +147,22 @@ impl FrequencySlots {
             ))
         })?;
         slot.clear();
-        slot.extend(pairs);
+        Self::fill(slot, pairs, reservation)
+    }
+
+    fn fill(
+        slot: &mut Vec<(u32, u32)>,
+        pairs: impl Iterator<Item = (u32, u32)>,
+        reservation: Option<&MemoryReservation>,
+    ) -> Result<()> {
+        if reservation.is_none() {
+            slot.extend(pairs);
+        } else {
+            for pair in pairs {
+                reserve_vec(slot, 1, reservation)?;
+                slot.push(pair);
+            }
+        }
         Ok(())
     }
 
@@ -142,25 +185,38 @@ pub(super) struct TopKCollector<'a> {
     heap: TopKHeap,
     frequency_slots: FrequencySlots,
     search_after: Option<SearchAfterConfig<'a>>,
+    scratch: Option<MemoryReservation>,
+    results: Option<&'a MemoryReservation>,
 }
 
 impl<'a> TopKCollector<'a> {
     #[cfg(test)]
     pub(super) fn new(limit: usize, initial_capacity: usize) -> Self {
-        Self::new_with_search_after(limit, initial_capacity, None)
+        Self::new_with_search_after(limit, initial_capacity, None, None, None)
     }
 
     pub(super) fn new_with_search_after(
         limit: usize,
         initial_capacity: usize,
         search_after: Option<SearchAfterConfig<'a>>,
+        memory: Option<&FtsSearchMemory>,
+        results: Option<&'a MemoryReservation>,
     ) -> Self {
-        let initial_capacity = initial_capacity.min(limit);
+        let scratch = memory.map(FtsSearchMemory::reservation);
+        // A governed search grows with competitive hits, including when it
+        // retries an exact tie with no limit.
+        let capacity = if scratch.is_some() {
+            0
+        } else {
+            initial_capacity.min(limit)
+        };
         Self {
             limit,
-            heap: BinaryHeap::with_capacity(initial_capacity),
-            frequency_slots: FrequencySlots::with_capacity(initial_capacity),
+            heap: BinaryHeap::with_capacity(capacity),
+            frequency_slots: FrequencySlots::with_capacity(capacity),
             search_after,
+            scratch,
+            results,
         }
     }
 
@@ -230,10 +286,13 @@ impl<'a> TopKCollector<'a> {
                     "FTS top-k heap entry disappeared during replacement",
                 ));
             };
-            self.frequency_slots.replace(frequency_slot, pairs)?;
+            self.frequency_slots
+                .replace(frequency_slot, pairs, self.results)?;
             frequency_slot
         } else {
-            self.frequency_slots.push(pairs)?
+            reserve_heap(&mut self.heap, self.scratch.as_ref())?;
+            self.frequency_slots
+                .push(pairs, self.scratch.as_ref(), self.results)?
         };
 
         self.heap.push(Reverse((
@@ -306,20 +365,33 @@ impl<'a> TopKCollector<'a> {
         let Self {
             heap,
             mut frequency_slots,
+            scratch,
+            results,
             ..
         } = self;
-        heap.into_iter()
-            .map(
-                |Reverse((doc, _, posting_doc_id, doc_length, frequency_slot))| {
-                    Ok(DocCandidate {
-                        document: to_candidate(doc.row_id),
-                        posting_doc_id,
-                        freqs: frequency_slots.take(frequency_slot)?,
-                        doc_length,
-                    })
-                },
-            )
-            .collect()
+        let into_candidates = heap.into_iter().map(
+            |Reverse((doc, _, posting_doc_id, doc_length, frequency_slot))| {
+                Ok(DocCandidate {
+                    document: to_candidate(doc.row_id),
+                    posting_doc_id,
+                    freqs: frequency_slots.take(frequency_slot)?,
+                    doc_length,
+                })
+            },
+        );
+        if results.is_none() {
+            return into_candidates.collect();
+        }
+        let mut candidates = Vec::new();
+        reserve_vec(&mut candidates, into_candidates.len(), results)?;
+        for candidate in into_candidates {
+            candidates.push(candidate?);
+        }
+        // The heap's allocation and the outer slot vector are gone. The
+        // candidate vector and the slots it took stay charged through rescore.
+        drop(frequency_slots);
+        drop(scratch);
+        Ok(candidates)
     }
 
     #[cfg(test)]

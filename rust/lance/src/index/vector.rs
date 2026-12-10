@@ -19,6 +19,7 @@ pub(super) mod hnsw_statistics;
 pub mod ivf;
 mod partition_artifact;
 pub mod pq;
+pub mod sq;
 pub mod utils;
 
 #[cfg(test)]
@@ -818,7 +819,7 @@ pub(crate) fn vector_quantizer_minimum_rows(stages: &[StageParams]) -> Option<us
 pub(crate) fn vector_training_minimum_rows(stages: &[StageParams]) -> usize {
     let learns = stages.iter().any(|stage| match stage {
         StageParams::Ivf(ivf) => ivf.centroids.is_none(),
-        StageParams::SQ(_) => true,
+        StageParams::SQ(sq) => sq.model.is_none(),
         _ => false,
     });
     vector_quantizer_minimum_rows(stages).unwrap_or(usize::from(learns))
@@ -883,9 +884,7 @@ async fn prepare_vector_segment_build(
     }
 
     let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
-    if let DataType::List(_) = vector_type
-        && params.metric_type != DistanceType::Cosine
-    {
+    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
         return Err(Error::index(format!(
             "{mode}: multivector type supports only cosine distance"
         )));
@@ -2086,9 +2085,7 @@ pub(crate) async fn build_vector_index_incremental(
     };
 
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
-    if let DataType::List(_) = vector_type
-        && params.metric_type != DistanceType::Cosine
-    {
+    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
         return Err(Error::index(
             "Build Vector Index: multivector type supports only cosine distance".to_string(),
         ));
@@ -2432,6 +2429,11 @@ pub(crate) async fn build_empty_vector_index(
     {
         return Err(Error::invalid_input(
             "precomputed_partition_artifact_uri requires building an index with rows",
+        ));
+    }
+    if matches!(params.stages.last(), Some(StageParams::SQ(sq)) if sq.model.is_some()) {
+        return Err(Error::invalid_input(
+            "A shared SQ model requires a data build",
         ));
     }
     Ok(Vec::new())
@@ -2944,7 +2946,7 @@ fn derive_pq_params(pq_quantizer: &ProductQuantizer) -> PQBuildParams {
 fn derive_sq_params(sq_quantizer: &ScalarQuantizer) -> SQBuildParams {
     SQBuildParams {
         num_bits: sq_quantizer.num_bits(),
-        sample_rate: 256, // Default
+        ..Default::default()
     }
 }
 

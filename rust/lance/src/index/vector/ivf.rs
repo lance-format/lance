@@ -148,11 +148,13 @@ mod compatibility;
 mod coreset_algo;
 pub mod io;
 mod partition_serde;
+pub(crate) mod search_memory;
 mod shape;
 mod streaming_hamming;
 pub mod v2;
 
-pub(crate) use compatibility::{VectorQueryContract, validate_committed_vector_segments};
+pub use compatibility::VectorQueryContract;
+pub(crate) use compatibility::validate_committed_vector_segments;
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
 
 // Cache wrapper for vector index trait objects

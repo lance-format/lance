@@ -12,11 +12,12 @@ mod boolean;
 mod combined_fields;
 mod compound;
 mod corpus;
+mod covering;
 mod document;
 mod flat_combined_fields;
 mod flat_match;
 mod match_query;
-mod matches;
+pub(crate) mod matches;
 #[cfg(test)]
 mod partition_scope_tests;
 mod phrase;
@@ -34,6 +35,7 @@ pub use combined_fields::CombinedFieldsQueryExec;
 pub use compound::{CompoundQueryExec, CrossColumnCompoundQueryExec, HybridCompoundQueryExec};
 pub(crate) use corpus::SharedFtsScorer;
 pub use corpus::{FtsCorpusBinding, SharedFtsScorerExec};
+pub(crate) use covering::{FTS_DOC_LOCATION, fts_doc_location, with_fts_doc_locations};
 pub use document::FtsDocumentExec;
 pub use flat_combined_fields::{FlatCombinedFieldsExec, FlatStatsCoverage, FlatStatsScope};
 pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentBinding};
@@ -72,7 +74,7 @@ mod tests {
     use futures::{TryStreamExt, stream};
     use lance_core::utils::futures::StreamOnDropExt;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::{ROW_ID, utils::address::RowAddress};
+    use lance_core::{ROW_ADDR, ROW_ID, utils::address::RowAddress};
     use lance_datafusion::datagen::DatafusionDatagenExt;
     use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts};
     use lance_datafusion::utils::INDEX_SEGMENTS_SKIPPED_METRIC;
@@ -194,6 +196,211 @@ mod tests {
         .unwrap();
         assert_eq!(committed.len(), fragment_ids.len());
         (Arc::new(dataset), committed, fragment_ids)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn external_finite_pool_preserves_mixed_fts_page_and_snapshot(
+        #[values(false, true)] stable_row_ids: bool,
+    ) {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion_physical_plan::collect;
+
+        let rows = record_batch!(
+            (
+                "text",
+                Utf8,
+                ["lance", "lance document index", "lance lance"]
+            ),
+            ("id", Utf8, ["stored-a", "stored-b", "tail"])
+        )
+        .unwrap();
+        let indexed = rows.slice(0, 2);
+        let tail = rows.slice(2, 1);
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(indexed)], rows.schema()),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut params = InvertedIndexParams::default();
+        params.covering_columns.push("id".into());
+        ds.create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        ds.append(RecordBatchIterator::new([Ok(tail)], rows.schema()), None)
+            .await
+            .unwrap();
+        let mut scan = ds.scan();
+        let query = MatchQuery::new("lance".into()).with_column(Some("text".into()));
+        scan.full_text_search(FullTextSearchQuery::new_query(query.into()))
+            .unwrap()
+            .with_row_id()
+            .project(&["id", "_score"])
+            .unwrap()
+            .limit(Some(3), None)
+            .unwrap();
+        let plan = scan.create_plan().await.unwrap();
+        assert!(
+            scan.explain_plan(false)
+                .await
+                .unwrap()
+                .contains("FtsCoveringExec")
+        );
+        let expected = scan.try_into_batch().await.unwrap();
+        assert_eq!(expected.num_rows(), 3);
+        let mut winners = expected[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(expected["id"].as_string::<i32>().iter().map(Option::unwrap))
+            .collect::<Vec<_>>();
+        winners.sort_unstable();
+        let tail_id = if stable_row_ids {
+            2
+        } else {
+            u64::from(RowAddress::new_from_parts(1, 0))
+        };
+        assert_eq!(
+            winners,
+            vec![(0, "stored-a"), (1, "stored-b"), (tail_id, "tail")]
+        );
+        // The caller supplies a different pool after the scan plan is built.
+        // Advancing the table also makes an accidentally unpinned Take visible.
+        ds.delete("id = 'tail'").await.unwrap();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)))
+            .build_arc()
+            .unwrap();
+        let batches = collect(
+            plan.clone(),
+            Arc::new(TaskContext::default().with_runtime(runtime)),
+        )
+        .await
+        .unwrap();
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            covering_take_rows(plan.as_ref()),
+            3,
+            "the mixed ranked batch must use native Take"
+        );
+    }
+
+    fn covering_take_rows(plan: &dyn ExecutionPlan) -> usize {
+        let rows = if plan.is::<crate::index::fts_covering::FtsCoveringExec>() {
+            metric_value(plan, "covering_take_rows")
+        } else {
+            0
+        };
+        rows + plan
+            .children()
+            .iter()
+            .map(|child| covering_take_rows(child.as_ref()))
+            .sum::<usize>()
+    }
+
+    #[tokio::test]
+    async fn covering_match_paginates_large_ties_in_row_address_order() {
+        use datafusion_physical_plan::collect;
+
+        // This tie is larger than the bounded re-rank budget even after deletion.
+        let rows = record_batch!(
+            ("text", Utf8, vec!["needle"; 135]),
+            ("id", Int32, (0..135).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let schema = rows.schema();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Move the lowest stable row ID after all other rows in physical order.
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 0")
+            .unwrap()
+            .set("text", "'needle'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let mut dataset = updated.new_dataset.as_ref().clone();
+        let first = dataset
+            .scan()
+            .with_row_address()
+            .with_row_id()
+            .filter("id = 0")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(first[ROW_ID].as_primitive::<UInt64Type>().value(0), 0);
+        assert!(
+            first[lance_core::ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .value(0)
+                > 134
+        );
+
+        let mut params = InvertedIndexParams::default();
+        params.covering_columns.push("id".into());
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        dataset.delete("id = 1").await.unwrap();
+
+        // Row 0 moved to the final physical address; row 1 was deleted.
+        for (offset, id) in [(0, 2), (1, 3), (2, 4), (133, 0)] {
+            let query = MatchQuery::new("needle".into()).with_column(Some("text".into()));
+            let plan = dataset
+                .scan()
+                .with_row_id()
+                .project(&["id"])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new_query(query.into()))
+                .unwrap()
+                .limit(Some(1), Some(offset))
+                .unwrap()
+                .create_plan()
+                .await
+                .unwrap();
+            let explanation = format!(
+                "{}",
+                datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
+            );
+            assert!(explanation.contains("FtsCoveringExec"), "{explanation}");
+            let batches = collect(plan.clone(), Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+            let result = arrow_select::concat::concat_batches(&plan.schema(), &batches).unwrap();
+            assert_eq!(
+                result["id"].as_primitive::<Int32Type>().values().as_ref(),
+                &[id]
+            );
+            assert_eq!(
+                result[ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .as_ref(),
+                &[id as u64]
+            );
+            assert_eq!(covering_take_rows(plan.as_ref()), 0);
+        }
     }
 
     async fn create_named_segment_selection_fixture() -> (
@@ -673,7 +880,9 @@ mod tests {
         let dataset = Arc::new(dataset);
         let mut scanner = dataset.scan();
         scanner.project(&["text"]).unwrap();
-        scanner.with_row_id().with_fragments(vec![tail]);
+        // The hybrid node ranks its residual rows against the indexed arm's
+        // hits, so they carry the row addresses that arm ranks on.
+        scanner.with_row_address().with_fragments(vec![tail]);
         let residual = scanner.create_plan().await.unwrap();
         let query = FtsQuery::Match(
             MatchQuery::new(term.to_string())
@@ -772,7 +981,7 @@ mod tests {
         let mut scanner = hybrid.dataset().scan();
         scanner.project(&[hybrid.column()]).unwrap();
         scanner
-            .with_row_id()
+            .with_row_address()
             .with_fragments(vec![hybrid.dataset().fragments().last().unwrap().clone()]);
         let mut children = replaced.children().into_iter().cloned().collect::<Vec<_>>();
         children[0] = scanner.create_plan().await.unwrap();
@@ -948,7 +1157,7 @@ mod tests {
             let mut scan = dataset.scan();
             scan.project(&["text"])
                 .unwrap()
-                .with_row_id()
+                .with_row_address()
                 .with_fragments(vec![dataset.fragments().last().unwrap().clone()]);
             scan.create_plan().await.unwrap()
         };
@@ -1094,7 +1303,7 @@ mod tests {
             .await?;
         let mut results = Vec::new();
         for batch in batches {
-            let row_ids = batch[ROW_ID]
+            let row_ids = batch[ROW_ADDR]
                 .as_any()
                 .downcast_ref::<UInt64Array>()
                 .unwrap();
@@ -1224,7 +1433,7 @@ mod tests {
         let corpus = memory_input(
             record_batch!(
                 (document_column, Utf8, ["alpha", "beta", "alpha"]),
-                (ROW_ID, UInt64, [100, 101, 102])
+                (ROW_ADDR, UInt64, [100, 101, 102])
             )
             .unwrap(),
         );
@@ -1296,7 +1505,7 @@ mod tests {
         let expanded_corpus = memory_input(
             record_batch!(
                 (document_column, Utf8, ["alpha", "beta", "alpha", "beta"]),
-                (ROW_ID, UInt64, [100, 101, 102, 103])
+                (ROW_ADDR, UInt64, [100, 101, 102, 103])
             )
             .unwrap(),
         );
@@ -1357,7 +1566,7 @@ mod tests {
         let residual = memory_input(
             record_batch!(
                 ("text", Utf8, vec!["alpha"; 4]),
-                (ROW_ID, UInt64, (100..104).collect::<Vec<u64>>())
+                (ROW_ADDR, UInt64, (100..104).collect::<Vec<u64>>())
             )
             .unwrap(),
         );
@@ -1527,7 +1736,7 @@ mod tests {
         let dataset = indexed_match_dataset().await;
         let input = Arc::new(FailingResidualExec::new(
             memory_input(
-                record_batch!(("text", Utf8, ["alpha"]), (ROW_ID, UInt64, [100])).unwrap(),
+                record_batch!(("text", Utf8, ["alpha"]), (ROW_ADDR, UInt64, [100])).unwrap(),
             ),
             failure,
         ));
@@ -1973,7 +2182,7 @@ mod tests {
         // statistics. An empty input isolates those reads: the scanned rows
         // contribute none, so the count is absolute rather than a delta.
         let flat_schema = Arc::new(arrow_schema::Schema::new(vec![
-            lance_core::ROW_ID_FIELD.clone(),
+            lance_core::ROW_ADDR_FIELD.clone(),
             arrow_schema::Field::new("title", DataType::Utf8, true),
             arrow_schema::Field::new("body", DataType::Utf8, true),
         ]));
@@ -2044,13 +2253,13 @@ mod tests {
             .unwrap()
         };
         let ordinary = record_batch!(
-            (ROW_ID, UInt64, row_ids.clone()),
+            (ROW_ADDR, UInt64, row_ids.clone()),
             ("title", Utf8, title.to_vec()),
             ("body", Utf8, body.to_vec())
         )
         .unwrap();
         let view = record_batch!(
-            (ROW_ID, UInt64, row_ids.clone()),
+            (ROW_ADDR, UInt64, row_ids.clone()),
             ("title", Utf8View, title.to_vec()),
             ("body", Utf8View, body.to_vec())
         )
@@ -2618,8 +2827,8 @@ mod tests {
         // Sanity check on FTS schema before extracting columns above.
         for batch in baseline_batches.iter().chain(override_batches.iter()) {
             assert!(
-                batch.column_by_name(ROW_ID).is_some(),
-                "FTS output is expected to carry a row id column"
+                batch.column_by_name(ROW_ADDR).is_some(),
+                "FTS output is expected to carry a row address column"
             );
             assert_eq!(
                 batch.column_by_name(SCORE_COL).unwrap().data_type(),
@@ -2774,7 +2983,7 @@ mod tests {
             let mut out: Vec<(u64, f32)> = Vec::new();
             for batch in batches {
                 let row_ids = batch
-                    .column_by_name(ROW_ID)
+                    .column_by_name(ROW_ADDR)
                     .unwrap()
                     .as_any()
                     .downcast_ref::<UInt64Array>()

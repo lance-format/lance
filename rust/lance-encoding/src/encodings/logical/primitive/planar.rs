@@ -6,11 +6,10 @@
 use std::collections::HashMap;
 
 use super::fullzip_decode::has_padded_fixed_control_words;
-use super::repetition_index::compress_repetition_index;
 use super::structural_encoder::{
     ComplexNullEncoding, ConstantPrimitiveEncoding, DensePageEncoding, DictionaryEncodingPolicy,
-    MiniblockChunkSize, PrimitiveEncodeAttempt, PrimitiveEncodeContext, PrimitivePageData,
-    PrimitivePageEncodingBehavior, PrimitivePageStructure, PrimitivePlanContext,
+    MiniblockChunkSize, PageFinalizer, PrimitiveEncodeAttempt, PrimitiveEncodeContext,
+    PrimitivePageData, PrimitivePageEncodingBehavior, PrimitivePageStructure, PrimitivePlanContext,
 };
 use super::*;
 use crate::compression::{CompressionStrategy, PlanarDecompressionStrategy};
@@ -232,7 +231,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                     "Planar sparse page lost its structural plan",
                 ));
             };
-            return Ok(PrimitiveEncodeAttempt::Encoded(sparse::planar::encode(
+            return sparse::planar::encode(
                 ctx,
                 arrays,
                 plan,
@@ -240,7 +239,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
                 row_number,
                 num_rows,
                 self.compression.clone(),
-            )?));
+            );
         }
         // Nontrivial constant pages were selected before dense page splitting.
         // Only all-valid pages still need constant detection here.
@@ -274,6 +273,12 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
             PrimitiveEncodeAttempt::FullZip(request) => {
                 return Ok(PrimitiveEncodeAttempt::FullZip(request));
             }
+            PrimitiveEncodeAttempt::MiniBlock(request) => {
+                return Ok(PrimitiveEncodeAttempt::MiniBlock(request));
+            }
+            PrimitiveEncodeAttempt::FixedSizeList(request) => {
+                return Ok(PrimitiveEncodeAttempt::FixedSizeList(request));
+            }
         };
         let mut dense_ctx = ctx.clone();
         if dense_ctx
@@ -306,7 +311,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
             );
             dense_ctx.encoding_metadata = Arc::new(metadata);
         }
-        let mut encoded = match PrimitiveStructuralEncoder::encode_dense_page(
+        match PrimitiveStructuralEncoder::encode_dense_page(
             dense_ctx,
             page,
             self.compression.clone(),
@@ -314,33 +319,22 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
             ComplexNullEncoding::CompressedLevels,
             DictionaryEncodingPolicy::Planar,
         )? {
-            DensePageEncoding::Encoded(page) => page,
+            DensePageEncoding::Encoded(page) => Ok(PrimitiveEncodeAttempt::Encoded(
+                PageFinalizer::DensePlanar.finalize(page)?,
+            )),
             DensePageEncoding::FullZip(mut request) => {
-                request.planar = true;
-                return Ok(PrimitiveEncodeAttempt::FullZip(request));
+                request.finalizer = PageFinalizer::DensePlanar;
+                Ok(PrimitiveEncodeAttempt::FullZip(request))
             }
-        };
-        let PageEncoding::Structural(mut layout) = encoded.description else {
-            return Err(Error::internal(
-                "Dense encoder returned unexpected metadata",
-            ));
-        };
-        if let Some(metadata::page_layout::Layout::MiniBlockLayout(miniblock)) = &mut layout.layout
-            && miniblock.repetition_index_depth != 0
-        {
-            let buffer_index = 2 + usize::from(miniblock.dictionary.is_some());
-            let index = encoded.data.get_mut(buffer_index).ok_or_else(|| {
-                Error::internal("Dense mini-block writer omitted its repetition index")
-            })?;
-            if let Some((buffer, codec)) =
-                compress_repetition_index(index, miniblock.repetition_index_depth)?
-            {
-                *index = buffer;
-                miniblock.repetition_index = Some(Box::new(codec));
+            DensePageEncoding::MiniBlock(mut request) => {
+                request.finalizer = PageFinalizer::DensePlanar;
+                Ok(PrimitiveEncodeAttempt::MiniBlock(request))
+            }
+            DensePageEncoding::FixedSizeList(mut request) => {
+                request.finalizer = PageFinalizer::DensePlanar;
+                Ok(PrimitiveEncodeAttempt::FixedSizeList(request))
             }
         }
-        encoded.description = PageEncoding::from(from_dense_execution(*layout)?);
-        Ok(PrimitiveEncodeAttempt::Encoded(encoded))
     }
 }
 

@@ -40,7 +40,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream, expressions,
 };
-use futures::{Stream, TryStreamExt, stream};
+use futures::{FutureExt, Stream, TryStreamExt, stream};
 use lance_core::datatypes::{BlobHandling, BlobKind, Field as LanceField};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -1758,6 +1758,7 @@ impl Scanner {
                     options,
                     context,
                 )
+                .boxed()
                 .await;
         }
 
@@ -3924,6 +3925,7 @@ mod tests {
                 .unwrap(),
             );
 
+            let ds = Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&ds).await);
             // Remove Row 1's external file BEFORE Page 1: Page 1 must NOT touch Row 1.
             std::fs::remove_file(&row1_ext_path).unwrap();
 
@@ -4515,6 +4517,8 @@ mod tests {
             .await
             .unwrap(),
         );
+        let r2_blob_ds =
+            Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&r2_blob_ds).await);
         // Delete Row 1's external file before Page 1.
         std::fs::remove_file(&f1).unwrap();
 
@@ -4843,6 +4847,8 @@ mod tests {
             .await
             .unwrap(),
         );
+        let r3_blob_ds =
+            Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&r3_blob_ds).await);
         // Delete row 1's external file to prove Page 1 never opens it.
         std::fs::remove_file(&missing_f1).unwrap();
 
