@@ -1254,6 +1254,43 @@ fn test_deserialize_char_counts_characters() {
     }
 }
 
+/// A malformed header claims up to 2^29 entries. The decoders must reject it
+/// without first asking for room for that many: where memory is committed up
+/// front, that allocation aborts the process instead of letting the malformed
+/// input surface as an error.
+#[test]
+fn test_malformed_header_does_not_size_an_allocation() {
+    // Array and object headers with the largest entry count, and no entries.
+    let array = OwnedJsonb::from(vec![0x9F, 0xFF, 0xFF, 0xFF]);
+    assert!(matches!(
+        from_raw_jsonb::<serde_json::Value>(&array.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+    assert!(matches!(
+        from_raw_jsonb::<Vec<u8>>(&array.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+
+    let object = OwnedJsonb::from(vec![0x5F, 0xFF, 0xFF, 0xFF]);
+    let error = serde_json::to_string(&object.as_raw()).unwrap_err();
+    assert_eq!(error.to_string(), "Invalid jsonb");
+    assert!(matches!(
+        from_raw_jsonb::<serde_json::Value>(&object.as_raw()),
+        Err(Error::InvalidJsonb)
+    ));
+    // Looking up a key reserves nothing; it fails on the first JEntry read.
+    assert!(matches!(
+        object.as_raw().get_by_name("k", false),
+        Err(Error::InvalidEOF)
+    ));
+
+    let largest = crate::largest_allocation();
+    assert!(
+        largest < 1 << 20,
+        "decoding four malformed bytes asked for {largest} bytes at once"
+    );
+}
+
 /// The three type bits of a JEntry name seven kinds; the eighth code is
 /// malformed input, not an unreachable case.
 #[test]
