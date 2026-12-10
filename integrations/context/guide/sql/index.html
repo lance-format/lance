@@ -1164,6 +1164,11 @@ references immediately. Existing partition streams retain their own references.<
 <td>Exchange reuse (see <a href="#exchange-reuse">Exchange reuse</a>): a stage of a staged query that computes the same rows as another of its stages runs once, for the consumers of both.</td>
 </tr>
 <tr>
+<td><code>SQL_SCALES_RANGE_WINDOW_TASKS</code></td>
+<td><code>0</code></td>
+<td>Range windows (see <a href="#range-windows">Range windows</a>): a window without <code>PARTITION BY</code> that a staged query computes in its last stage runs as this many tasks, each over one range of its sort key, when its functions and frames allow; at most 4096. The new stages write the window's rows twice more, charged to <code>SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES</code>; keep it modest. <code>0</code> or <code>1</code> computes such windows on the owner.</td>
+</tr>
+<tr>
 <td><code>SQL_SCALES_STAGE_CACHE_BYTES</code></td>
 <td><code>0</code></td>
 <td>Stage cache (see <a href="#stage-cache">Stage cache</a>): committed bytes of stage outputs this node keeps for later staged queries it owns that run an equal stage; <code>0</code> disables it. Enabling it also reuses exchanges within queries.</td>
@@ -1186,7 +1191,7 @@ references immediately. Existing partition streams retain their own references.<
 <tr>
 <td><code>SQL_SCALES_FAULTS</code></td>
 <td>unset</td>
-<td>Fault drills and tests only, in servers built with the <code>sql-fault-injection</code> cargo feature (never in production builds): faults staged execution injects on this node, <code>seed=&lt;n&gt;[,attempts=&lt;n&gt;][,delay_ms=&lt;n&gt;],&lt;point&gt;=&lt;rate&gt;,...</code> with the points <code>slow</code> (the attempt waits <code>delay_ms</code>), <code>before_task</code>, <code>while_writing</code>, <code>after_write</code>, <code>before_read</code>, <code>lose</code> (a committed data object is deleted), <code>lose_index</code> (a committed shuffle index is deleted), <code>duplicate</code> (a second attempt races the first) and <code>adapt</code> (an adaptive stage decision fails after it is made, so the stage runs as planned). Choices follow the seed, so members with the same setting make the same ones; only a task's first <code>attempts</code> (default 1) attempts fail.</td>
+<td>Fault drills and tests only, in servers built with the <code>sql-fault-injection</code> cargo feature (never in production builds): faults staged execution injects on this node, <code>seed=&lt;n&gt;[,attempts=&lt;n&gt;][,delay_ms=&lt;n&gt;],&lt;point&gt;=&lt;rate&gt;,...</code> with the points <code>slow</code> (the attempt waits <code>delay_ms</code>), <code>before_task</code>, <code>while_writing</code>, <code>after_write</code>, <code>before_read</code>, <code>lose</code> (a committed data object is deleted), <code>lose_index</code> (a committed shuffle index is deleted), <code>duplicate</code> (a second attempt races the first) and <code>adapt</code> (an adaptive stage decision, or the split points of a <a href="#range-windows">range window</a>, fails after it is made, so the stage runs as planned). Choices follow the seed, so members with the same setting make the same ones; only a task's first <code>attempts</code> (default 1) attempts fail.</td>
 </tr>
 </tbody>
 </table>
@@ -1647,7 +1652,7 @@ qualified, the committed bytes its shuffle reads select in total and for its
 largest task. A coalesced stage's <code>stats.stages</code> entry carries
 <code>planned_tasks</code> next to the <code>tasks</code> it ran as, and the <code>ScalesExec</code> line of
 <code>EXPLAIN ANALYZE</code> shows both. Staged readers carry their groups (and the
-producer ranges of <a href="#skew-splits">skew splits</a>) in plan format 3 (<code>codec/3</code>
+producer ranges of <a href="#skew-splits">skew splits</a>) in plan format 4 (<code>codec/4</code>
 in the worker version, whether or not adaptive execution is enabled), so
 members of earlier versions and this one refuse each other's tasks instead
 of reading the wrong partitions.</p>
@@ -1829,6 +1834,95 @@ invalidations (<code>GET /api/v1/sql/pool</code> includes the same as <code>stag
 returns how many were <code>cleared</code>. See the
 <a href="../../design/sql-stage-cache/">design</a> for the key, lease and lifetime
 rules.</p>
+<h4 id="range-windows">Range windows<a class="headerlink" href="#range-windows" title="Permanent link">&para;</a></h4>
+<p>DataFusion computes a window without <code>PARTITION BY</code> over all its rows in one
+partition, so a staged query computes it in its last stage, on the owner,
+over the merged output of the sorted stage below. With
+<code>SQL_SCALES_RANGE_WINDOW_TASKS</code> at 2 or more, such a window runs as that many
+tasks instead, each over one range of its sort key. A new stage routes the
+sorted stage's rows (which it no longer sorts) to the ranges by the <code>ORDER
+BY</code> prefix that all the window's functions share; another runs one task per
+range, which sorts its range and computes the window over it; the owner
+reads the ranges in order and adds what the earlier ranges contribute: their
+rows to <code>row_number</code> and <code>rank</code>, their last value to <code>dense_rank</code>, <code>count</code>
+and <code>sum</code>, and the lesser or greater of the two for <code>min</code> and <code>max</code>. Rows
+with equal keys always share a range, so the results are the one-task
+window's, peers included: exactly so for <code>rank</code>, <code>dense_rank</code> and <code>RANGE</code> or
+<code>GROUPS</code> frames. Rows tied on every <code>ORDER BY</code> key may be numbered in
+another order by <code>row_number</code> and <code>ROWS</code> frames, an order SQL leaves open in
+one task too.</p>
+<p>The split points between the ranges are chosen once, before the routing
+stage first runs, from a sample of the rows the sorted stage committed (at
+most 64 frames, about 128 keys per range), and kept for retries and
+recomputation. Committed outputs that cannot be read (lost ones, before they
+are recomputed) are left out of the sample, which only makes the ranges less
+even. Repeated keys give fewer split points, and some ranges stay empty. The
+owner holds the first batch of every range that has rows before it returns
+the first row, so that a range that cannot start fails while the query can
+still start its last stage again. Under a memory limit it reads those
+batches two ranges at a time, in order (with none, it starts every range at
+once, and <code>SQL_SCALES_MAX_FETCHES</code> bounds how many read at a time), and the
+window stage returns its rows in batches of the
+session's batch size however many rows tie. Only as many ranges receive rows
+as the owner can start in half the query's memory limit, at least one, and
+the others stay empty too: the owner holds each first batch twice (as read,
+and until it returns it), and reading a batch reserves up to about eleven
+times its size, plus the codec's workspace (64 KiB, or 16 MiB with <code>zstd</code>
+compression). A batch's size is estimated from the window stage's columns:
+the sampled rows' size, each window column's by its type (a <code>min</code> or <code>max</code>
+of strings or bytes as long as the longest value of its argument sampled),
+and each column's fixed cost in a batch. Even one range can be too much: the
+owner reads the window stage's batches, which carry the window's columns,
+where the planned window reads the sorted stage's; but it reads one at a
+time, where the planned window merges every partition of the sorted stage at
+once and pays each first read's fixed cost (the codec's workspace) for each.
+So before the query runs, under a memory limit, the owner estimates both
+with every column as narrow as its type allows (a boolean or a validity
+bitmap as a bit a row, validity only for columns that may be NULL, strings
+and bytes as their offsets): starting one range whose first batch is full,
+and starting to merge a full first batch of every partition of the sorted
+stage. When one range does not fit in half the limit and the planned window
+needs less, the window runs as planned; otherwise it runs over ranges, and
+the decision gives one range every row when that is all the owner can start.
+That check cannot see how wide strings and bytes are, so wide ones can still
+leave one range more than the owner can start; the decision counts routed
+strings and bytes at their average width sampled (a range of wider rows
+takes more than its charge) and dictionaries not at all. When none of the
+sample can be read, or it cannot be charged to the query's memory, every row
+goes to the first range: the result is the same, computed by one task, the
+decision is reported as failed and the server logs a warning. Adaptive
+coalescing can run the window stage as fewer tasks, each over consecutive
+ranges. Neither new stage is reproducible, so neither is reused or cached.</p>
+<p>Range windows help when the sort key has many distinct values. All the rows
+of a key share a range, so a key with few distinct values, or a value
+repeated in many rows, leaves few ranges with rows, and their few tasks
+sort what the sorted stage's tasks sorted before; after a failed decision,
+one task sorts every row. The routing and window stages also write the
+window's rows twice more than the planned query, all charged to
+<code>SQL_SCALES_QUERY_OUTPUT_LIMIT_BYTES</code>, and each window task writes all the
+rows of its range (all of a repeated key's) against
+<code>SQL_SCALES_TASK_OUTPUT_LIMIT_BYTES</code>. The window stage runs a task per
+configured range even when fewer ranges receive rows, unless adaptive
+coalescing merges them, and the owner opens every range: keep the setting
+modest, such as one to a few ranges per pool member.</p>
+<p>A window qualifies when its functions are <code>row_number</code>, <code>rank</code>,
+<code>dense_rank</code>, and <code>count</code>, <code>sum</code> of integers or decimals, <code>min</code> and <code>max</code>
+over a frame from <code>UNBOUNDED PRECEDING</code> to <code>CURRENT ROW</code> (in <code>ROWS</code>, <code>RANGE</code>
+or <code>GROUPS</code>) without <code>DISTINCT</code>, <code>IGNORE NULLS</code> or <code>FILTER</code>; it has no
+<code>PARTITION BY</code> and sort keys the Arrow row format can compare (not
+dictionaries); its input is exactly the merge of a sorted stage of two or
+more tasks; and nothing between it and the query's result stops reading
+early (<code>LIMIT</code>, top-k sorts). Other windows run as planned. <code>EXPLAIN</code> shows
+the new stages with <code>RangeRouteExec</code>, <code>CompactBatchesExec</code> and
+<code>RangeConcatExec</code> (split points are chosen when the query runs), and
+<code>stats.range_stages</code> and the <code>ScalesExec</code> line of <code>EXPLAIN ANALYZE</code> (<code>range
+stage &lt;stage&gt;=[ranges=&lt;n&gt;, split_points=&lt;n&gt;, sampled_rows=&lt;n&gt;[, failed]]</code>)
+report each decision. A window kept as planned for the owner's memory has no
+such stage: <code>stats.kept_range_windows</code> lists it, with both estimates, and
+the <code>ScalesExec</code> line of <code>EXPLAIN</code> shows it as <code>kept window over stage
+&lt;stage&gt;=[one_range_exceeds_memory, ranges=&lt;n&gt;, one_range_bytes=&lt;n&gt;,
+planned_head_bytes=&lt;n&gt;, memory_share_bytes=&lt;n&gt;]</code>. Streaming queries compute
+such windows on one task, as planned.</p>
 <h4 id="intermediate-outputs">Intermediate outputs<a class="headerlink" href="#intermediate-outputs" title="Permanent link">&para;</a></h4>
 <p>Recovery consumes stage listings incrementally and retains presence and size
 information only for physical objects named by the selected committed
@@ -2250,6 +2344,14 @@ produced and delivered, and where the query ran:</p>
 <tr>
 <td><code>cached_stages</code></td>
 <td>For a staged query on a node with a stage cache, each stage the cache may keep: <code>stage</code>, how the cache served it (<code>outcome</code>: <code>hit</code>, <code>built</code>, <code>not_cached</code>, <code>adapted</code> or <code>uncached</code>) and whether the query <code>waited</code> for another query's build (see <a href="#stage-cache">Stage cache</a>). Absent otherwise.</td>
+</tr>
+<tr>
+<td><code>range_stages</code></td>
+<td>For a staged query with range windows enabled, each stage that routes the rows of a window to ranges: <code>stage</code>, <code>ranges</code>, the <code>split_points</code> chosen, <code>sampled_rows</code> and whether choosing them <code>failed</code> (see <a href="#range-windows">Range windows</a>). Absent otherwise.</td>
+</tr>
+<tr>
+<td><code>kept_range_windows</code></td>
+<td>For a staged query with range windows enabled, each window that could run over ranges but ran as planned, because under its memory limit the owner could not start one range in half the limit and the planned window needs less to start: the sorted <code>stage</code> it reads, the <code>ranges</code> it would have run over, and the estimates <code>one_range_bytes</code> and <code>planned_head_bytes</code>, with <code>memory_share_bytes</code>, half the limit (see <a href="#range-windows">Range windows</a>). Absent when none.</td>
 </tr>
 </tbody>
 </table>
