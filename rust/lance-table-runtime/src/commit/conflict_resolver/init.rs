@@ -442,6 +442,7 @@ impl<'a> TransactionRebase<'a> {
         let mut reuse = UntaggedReuse {
             groups: HashSet::new(),
             sources: HashMap::new(),
+            outputs: HashMap::new(),
             manifest: dataset.manifest.clone(),
         };
         if let Some(entry) = entry {
@@ -454,6 +455,13 @@ impl<'a> TransactionRebase<'a> {
                 let old: Arc<[u64]> = sorted_ids(group.old_frags.iter().map(|f| f.id)).into();
                 for new in &group.new_frags {
                     reuse.sources.insert(new.id as u32, old.clone());
+                    for source in old.iter() {
+                        reuse
+                            .outputs
+                            .entry(*source as u32)
+                            .or_default()
+                            .push(new.id as u32);
+                    }
                 }
                 reuse.groups.insert(old);
             }

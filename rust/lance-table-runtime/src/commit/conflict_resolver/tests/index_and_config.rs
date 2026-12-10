@@ -858,6 +858,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
     let chained_reuse = UntaggedReuse {
         groups: HashSet::from([Arc::from([1u64, 2u64]), Arc::from([3u64, 4u64])]),
         sources: HashMap::from([(3, Arc::from([1u64, 2u64])), (5, Arc::from([3u64, 4u64]))]),
+        outputs: HashMap::from([(1, vec![3]), (2, vec![3]), (3, vec![5]), (4, vec![5])]),
         manifest: Arc::new(lance_table::format::Manifest::new(
             schema.clone(),
             Arc::new(vec![]),
@@ -884,6 +885,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
     let overlay_reuse = UntaggedReuse {
         groups: HashSet::from([Arc::from([0u64, 1u64])]),
         sources: HashMap::from([(2, Arc::from([0u64, 1u64]))]),
+        outputs: HashMap::from([(0, vec![2]), (1, vec![2])]),
         manifest: Arc::new(lance_table::format::Manifest::new(
             schema,
             Arc::new(vec![]),
@@ -1018,6 +1020,7 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
             Box::new(UntaggedReuse {
                 groups: HashSet::from([Arc::from([1u64])]),
                 sources: HashMap::from([(2, Arc::from([1u64]))]),
+                outputs: HashMap::from([(1, vec![2])]),
                 manifest: Arc::new(manifest),
             })
         });
