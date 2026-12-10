@@ -5310,6 +5310,90 @@ async fn test_optimize_preserves_scalar_overlay_masking(
     }
 }
 
+#[rstest]
+#[case::indexed_field(0, 1, Some(999), true)]
+#[case::null_value(0, 1, None, true)]
+#[case::unrelated_field(0, 0, Some(999), false)]
+#[case::unindexed_fragment(2, 1, Some(999), true)]
+#[tokio::test]
+async fn test_optimize_racing_overlay(
+    #[case] fragment_id: u64,
+    #[case] field_id: i32,
+    #[case] value: Option<i32>,
+    #[case] expects_conflict: bool,
+    #[values(false, true)] has_stable_row_ids: bool,
+) {
+    let mut dataset = create_base_dataset_with(has_stable_row_ids).await;
+    dataset
+        .create_index(
+            &["age"],
+            IndexType::Bitmap,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    append_age_fragment(&mut dataset, 12..14).await;
+    let mut stale = dataset.clone();
+    let mut current = commit_overlay(
+        dataset,
+        "concurrent_optimize",
+        fragment_id,
+        &[field_id],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+        vec![i32_array([value])],
+    )
+    .await;
+    let overlay_version = current.version().version;
+
+    let result = stale.optimize_indices(&OptimizeOptions::default()).await;
+    let optimized = if expects_conflict {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, crate::Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("unverified coverage"), "{error}");
+        current.checkout_latest().await.unwrap();
+        assert_eq!(current.version().version, overlay_version);
+        current
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        current
+    } else {
+        result.unwrap();
+        stale
+    };
+
+    assert_eq!(optimized.count_rows(None).await.unwrap(), 14);
+    for filter in [
+        "age = 10",
+        "age = 20",
+        "age = 999",
+        "age IS NULL",
+        "age = 130",
+    ] {
+        let indexed = optimized
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scanned = optimized
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(indexed, scanned, "{filter}");
+    }
+}
+
 /// ZoneMap seed path: an *unindexed* fragment carrying an overlay gets folded into the merged
 /// segment from its data file's seed buffer. A seed is a zone summary captured while the base
 /// data file was written, so it describes pre-overlay values -- the merged segment ends up
