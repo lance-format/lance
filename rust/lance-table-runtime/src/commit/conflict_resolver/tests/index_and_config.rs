@@ -1134,9 +1134,9 @@ async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
     let read = test_dataset(10, 2).await;
     let named = Transaction::new_from_version(
         read.manifest.version,
-        Operation::Project {
-            schema: read.manifest.schema.clone(),
-            preserves_nullability: true,
+        Operation::UpdateMemWalState {
+            compacted_sstables: vec![],
+            dir_id: String::new(),
         },
     );
     let actions = action_table_metadata_txn(read.manifest.version + 1, "b");
@@ -1159,7 +1159,7 @@ async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
             version, source, ..
         }) => {
             assert_eq!(version, named_version);
-            assert!(source.to_string().contains("Project"), "{source}");
+            assert!(source.to_string().contains("UpdateMemWalState"), "{source}");
         }
         other => panic!("expected a retryable conflict, got {other:?}"),
     }

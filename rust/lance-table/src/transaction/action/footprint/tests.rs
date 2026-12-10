@@ -1902,11 +1902,16 @@ fn conflict(ours: &Operation, committed: &[Operation]) -> Conflict {
     let mut footprints = vec![];
     for theirs in committed {
         let theirs = Transaction::new(latest.version, theirs.clone(), None);
-        latest = theirs
-            .build_manifest(Some(&latest), vec![], "tx.txn", &default_build_config())
-            .unwrap()
-            .0;
-        footprints.push(Footprint::of(&theirs, &read));
+        let footprint = Footprint::of(&theirs, &read);
+        // What an opaque commit changed cannot matter: nothing it did is
+        // read. Its fixture is not built, as it needs a MemWAL to land on.
+        if !footprint.is_opaque() {
+            latest = theirs
+                .build_manifest(Some(&latest), vec![], "tx.txn", &default_build_config())
+                .unwrap()
+                .0;
+        }
+        footprints.push(footprint);
     }
     let window = Window::new(&read, &latest, footprints);
     match Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read).check(&window) {
