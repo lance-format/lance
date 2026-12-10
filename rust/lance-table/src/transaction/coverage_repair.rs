@@ -39,7 +39,7 @@ pub struct CommittedSince<'a> {
 
 /// The coverage a pending transaction gives one index segment.
 pub struct NewCoverage {
-    /// The segment.
+    /// The segment's uuid.
     pub segment: Uuid,
     /// Keyed and carried fields alike, by committed id: a carried column
     /// rewritten while the keyed one is untouched leaves the segment answering
@@ -185,11 +185,10 @@ impl<'a> History<'a> {
     }
 
     /// Which data file entry backs each of [`Self::backing_fields`] in
-    /// `fragment`: its base, path, and column in that file. Per field rather
-    /// than per file, so a sibling tombstoned out of a shared file and
-    /// rewritten elsewhere leaves the others' entries as they were. Not the entry's position in the file list, which shifts when an
-    /// earlier entry is dropped; paths are never reused, so the same path and
-    /// column hold the same values.
+    /// `fragment`: its base, path, and column in that file. Keyed per field,
+    /// so a sibling moved out of a shared file leaves the others unchanged;
+    /// by path rather than list position, since dropping an earlier entry
+    /// shifts positions and paths are never reused.
     fn backing(&self, fragment: &Fragment) -> Vec<(i32, Option<u32>, String, Option<i32>)> {
         let mut backing: Vec<(i32, Option<u32>, String, Option<i32>)> = fragment
             .files
