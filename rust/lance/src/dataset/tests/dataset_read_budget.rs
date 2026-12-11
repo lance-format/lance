@@ -416,7 +416,7 @@ async fn warmed_decoded_width_still_probes_a_skewed_tail() {
     let mut probe = splitter.next_unit(&reader, &scan).await.unwrap().unwrap();
     let probe_rows = probe.rows();
     assert!(probe_rows <= PROBE_UNIT_ROWS);
-    let reservation = scan.admission().reserve_unit(&mut probe).await;
+    let reservation = scan.admission().reserve_unit(&mut probe).await.unwrap();
     let mut batches = reader
         .with_io_stats(reservation.clone())
         .read_ranges(probe.ranges.into(), batch_size)

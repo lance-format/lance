@@ -7,7 +7,65 @@
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 
+use lance_datafusion::resources::DataFusionMemoryReserver;
+use lance_io::scheduler::SchedulerConfig;
+
+use super::super::budget_wait_time;
 use super::*;
+
+pub(super) fn scan_resources(
+    context: &TaskContext,
+    options: &FilteredReadOptions,
+    single_partition: bool,
+    has_index_input: bool,
+) -> Result<Option<Arc<DataFusionMemoryReserver>>> {
+    let resources = DataFusionMemoryReserver::from_context(context)?;
+    if resources.is_some()
+        && (!single_partition
+            || has_index_input
+            || options.full_filter.is_some()
+            || options.refine_filter.is_some())
+    {
+        return Err(Error::not_supported(
+            "accounted scans require a single-partition read without filters or index input",
+        ));
+    }
+    Ok(resources)
+}
+
+pub(super) fn scan_budget(
+    dataset: &Dataset,
+    options: &FilteredReadOptions,
+    context: &Arc<TaskContext>,
+    metrics: &ExecutionPlanMetricsSet,
+    partition: usize,
+    decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
+    resources: Option<Arc<DataFusionMemoryReserver>>,
+) -> Result<Option<ScanBudget>> {
+    let scan_budget = dataset.session.read_budget().map(|budget| {
+        ScanBudget::new(
+            budget.reader(QueryId::of(context)),
+            budget_wait_time(metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition)),
+        )
+        .with_decoded_column_widths(decoded_column_widths)
+    });
+    match (scan_budget, resources) {
+        (Some(budget), Some(resources)) => {
+            let schema = Arc::new(options.projection.to_arrow_schema());
+            let batch_size = options.batch_size.map_or_else(
+                || context.session_config().batch_size(),
+                |rows| rows as usize,
+            );
+            budget
+                .with_resources(resources, schema, batch_size)
+                .map(Some)
+        }
+        (budget, None) => Ok(budget),
+        (None, Some(_)) => Err(Error::invalid_input(
+            "accounted scan context requires a session read memory budget",
+        )),
+    }
+}
 
 pub(super) type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);
 pub(super) type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
@@ -60,6 +118,34 @@ impl SharedUnits {
 }
 
 impl FilteredReadStream {
+    /// Create the I/O scheduler for a read, with the I/O buffer of
+    /// [`io_buffer_size`]
+    pub(super) fn make_scan_scheduler(
+        dataset: &Dataset,
+        options: &FilteredReadOptions,
+    ) -> Arc<ScanScheduler> {
+        let obj_store = dataset.table_state.object_store.clone();
+        let scheduler_config = match io_buffer_size(dataset, options) {
+            Some(io_buffer_size_bytes) => SchedulerConfig::new(io_buffer_size_bytes),
+            None => SchedulerConfig::max_bandwidth(obj_store.as_ref()),
+        };
+        ScanScheduler::new(obj_store, scheduler_config)
+    }
+
+    pub(super) fn init_scan_scheduler(
+        dataset: &Dataset,
+        options: &FilteredReadOptions,
+        scheduler: Option<Arc<ScanScheduler>>,
+        budget: Option<&ScanBudget>,
+    ) -> Result<Arc<ScanScheduler>> {
+        let scheduler = scheduler.unwrap_or_else(|| Self::make_scan_scheduler(dataset, options));
+        if let Some(pool) = budget.and_then(ScanBudget::memory_reserver) {
+            scheduler.with_memory_reserver(pool)
+        } else {
+            Ok(scheduler)
+        }
+    }
+
     /// The read's tasks under a read memory limit. With several partitions, the
     /// partitions take the units from the returned [`SharedUnits`] instead
     /// and the task stream is empty.
@@ -134,7 +220,7 @@ impl FilteredReadStream {
             if fragment.reached_soft_limit() {
                 return Ok::<_, Error>(futures::stream::empty().boxed());
             }
-            let unit_reservation = admission.reserve_unit(&mut unit).await;
+            let unit_reservation = admission.reserve_unit(&mut unit).await?;
             // The limit may have been reached while the unit waited.
             if fragment.reached_soft_limit() {
                 return Ok(futures::stream::empty().boxed());
@@ -221,7 +307,7 @@ impl FilteredReadStream {
                 rows += fragment_rows;
                 estimate = estimate.try_add(fragment_estimate)?;
             }
-            let unit_reservation = admission.reserve(rows, estimate).await;
+            let unit_reservation = admission.reserve(rows, estimate).await?;
             let reads = futures::future::try_join_all(
                 fragments
                     .iter()
@@ -248,7 +334,7 @@ impl FilteredReadStream {
                 drop(probe);
                 return Ok::<_, Error>(futures::stream::iter(Vec::new()).flatten());
             }
-            let unit_reservation = admission.reserve_with_probe(rows, estimate, probe).await;
+            let unit_reservation = admission.reserve_with_probe(rows, estimate, probe).await?;
             let reads = futures::future::try_join_all(
                 fragments
                     .iter()

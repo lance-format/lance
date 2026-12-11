@@ -22,9 +22,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
-use lance_core::{Error, Result};
+use lance_core::{Error, Result, utils::memory::MemoryReserver};
+use lance_datafusion_exec::resources::{
+    DataFusionMemoryReserver, flat_batch_allowance, retain_batch_backing,
+};
+use lance_encoding::decoder::DecodeResources;
 use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_io::read_budget::{Admission, BudgetReader, Reservation};
 
@@ -527,8 +532,17 @@ impl Drop for GateProbe {
 
 /// One scan's use of the read memory budget. A clone is the same reader;
 /// another independently consumed stream takes a [`Self::sibling`].
+/// The operation's DataFusion pool and the batch shape it accounts.
+#[derive(Clone)]
+struct AccountedScan {
+    pool: Arc<DataFusionMemoryReserver>,
+    schema: arrow_schema::SchemaRef,
+    batch_size: usize,
+}
+
 #[derive(Clone)]
 pub struct ScanBudget {
+    resources: Option<AccountedScan>,
     reader: BudgetReader,
     whole_read: bool,
     decoded_widths: Option<Arc<DecodedColumnWidths>>,
@@ -541,6 +555,7 @@ pub struct ScanBudget {
 impl ScanBudget {
     pub fn new(reader: BudgetReader, wait_time: WaitTime) -> Self {
         Self {
+            resources: None,
             reader,
             whole_read: false,
             decoded_widths: None,
@@ -560,10 +575,39 @@ impl ScanBudget {
         }
     }
 
+    /// Account decoded backing in the operation's hard DataFusion pool.
+    pub fn with_resources(
+        mut self,
+        pool: Arc<DataFusionMemoryReserver>,
+        schema: arrow_schema::SchemaRef,
+        batch_size: usize,
+    ) -> Result<Self> {
+        flat_batch_allowance(&schema, 0)?;
+        if batch_size == 0 {
+            return Err(Error::invalid_input(
+                "accounted scan batch_size must be greater than zero",
+            ));
+        }
+        self.resources = Some(AccountedScan {
+            pool,
+            schema,
+            batch_size,
+        });
+        Ok(self)
+    }
+
+    /// The operation's hard pool, when this scan accounts decoded backing.
+    pub fn memory_reserver(&self) -> Option<Arc<dyn MemoryReserver>> {
+        self.resources
+            .as_ref()
+            .map(|resources| resources.pool.clone() as _)
+    }
+
     /// The scan's budget for another independently consumed stream, such as a
     /// partition. It shares what the scan learns about decoded sizes.
     pub fn sibling(&self) -> Self {
         Self {
+            resources: self.resources.clone(),
             reader: self.reader.sibling(),
             whole_read: self.whole_read,
             decoded_widths: self.decoded_widths.clone(),
@@ -696,12 +740,12 @@ impl UnitAdmission {
         self,
         rows: u64,
         estimates: impl Into<ReadEstimates>,
-    ) -> Arc<UnitReservation> {
+    ) -> Result<Arc<UnitReservation>> {
         self.reserve_with_probe(rows, estimates, None).await
     }
 
     /// Reserves `unit`, which may be the unit its reader's gate let through.
-    pub async fn reserve_unit(self, unit: &mut ReadUnit) -> Arc<UnitReservation> {
+    pub async fn reserve_unit(self, unit: &mut ReadUnit) -> Result<Arc<UnitReservation>> {
         self.reserve_with_probe(unit.rows(), unit.estimates(), unit.probe.take())
             .await
     }
@@ -711,7 +755,7 @@ impl UnitAdmission {
         rows: u64,
         estimates: impl Into<ReadEstimates>,
         mut probe: Option<GateProbe>,
-    ) -> Arc<UnitReservation> {
+    ) -> Result<Arc<UnitReservation>> {
         let scan = self.scan;
         let estimates = estimates.into();
         let baseline = estimates.baseline;
@@ -738,7 +782,34 @@ impl UnitAdmission {
                 })
                 .await
         };
-        Arc::new(UnitReservation {
+        let hard_backing = scan
+            .resources
+            .as_ref()
+            .map(|resources| {
+                let rows = usize::try_from(rows)
+                    .map_err(|_| Error::invalid_input("scan row count exceeds usize"))?;
+                if rows > resources.batch_size {
+                    return Err(Error::internal(format!(
+                        "accounted unit rows {rows} exceed batch_size {}",
+                        resources.batch_size
+                    )));
+                }
+                let allowance = flat_batch_allowance(&resources.schema, rows)?
+                    .checked_add(512)
+                    .ok_or_else(|| {
+                        Error::invalid_input("scan decoded backing allowance overflow")
+                    })?;
+                let lease = resources
+                    .pool
+                    .reserve_backing("strict scan decoded backing", allowance)?;
+                Ok(DecodedBacking {
+                    pool: resources.pool.clone(),
+                    lease: Arc::new(Mutex::new(Some(lease))),
+                })
+            })
+            .transpose()?;
+        Ok(Arc::new(UnitReservation {
+            hard_backing,
             reservation,
             scan,
             estimate: baseline,
@@ -750,8 +821,13 @@ impl UnitAdmission {
                 has_unknown_at_admission,
                 probe,
             }),
-        })
+        }))
     }
+}
+
+struct DecodedBacking {
+    pool: Arc<DataFusionMemoryReserver>,
+    lease: Arc<Mutex<Option<MemoryReservation>>>,
 }
 
 /// The memory reserved for decoding one unit: its pages and decoded data,
@@ -764,6 +840,7 @@ impl UnitAdmission {
 /// requests as they are submitted, before their data arrives, and grows its
 /// reservation to cover them.
 pub struct UnitReservation {
+    hard_backing: Option<DecodedBacking>,
     reservation: Reservation,
     scan: ScanBudget,
     estimate: ReadEstimate,
@@ -808,6 +885,36 @@ impl UnitReservation {
         // raise the page share after it was read.
         let loaded = self.loaded.lock().unwrap();
         self.reservation.split_off(bytes, loaded.reserved_pages)
+    }
+
+    /// The operation pool and an owner that keeps the unit's backing charge
+    /// alive through a detached native decode task.
+    pub fn decode_resources(&self) -> Option<DecodeResources> {
+        self.hard_backing
+            .as_ref()
+            .map(|backing| DecodeResources::new(backing.pool.clone(), backing.lease.clone()))
+    }
+
+    /// Attach the unit's pre-admitted backing owner to the decoded batch so
+    /// the hard pool charge follows the batch through its last slice.
+    pub fn retain_output(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        let Some(backing) = &self.hard_backing else {
+            return Ok(batch);
+        };
+        if u64::try_from(batch.num_rows()).ok() != Some(self.rows) {
+            return Err(Error::internal(format!(
+                "accounted unit of {} rows decoded a batch of {} rows",
+                self.rows,
+                batch.num_rows()
+            )));
+        }
+        let lease = backing
+            .lease
+            .lock()
+            .map_err(|_| Error::internal("scan backing lease poisoned"))?
+            .take()
+            .ok_or_else(|| Error::internal("scan backing lease was already transferred"))?;
+        retain_batch_backing(lease, batch)
     }
 
     /// A reader for the blob payloads of the unit's batches, which are
@@ -937,14 +1044,23 @@ mod tests {
             baseline: estimate(1000, 100, 500),
             with_widths: widths.map(|(known, unknown)| estimate(1000, 100 + known, unknown)),
         };
-        let unit = scan.admission().reserve(100, estimates).await;
+        let unit = scan.admission().reserve(100, estimates).await.unwrap();
         // A sibling can probe independently before either reader measures.
-        let unused = scan.sibling().admission().reserve(100, estimates).await;
+        let unused = scan
+            .sibling()
+            .admission()
+            .reserve(100, estimates)
+            .await
+            .unwrap();
         assert_eq!(budget.reserved_bytes(), 2 * initial_reservation);
         drop(unused);
         // Exactly what the metadata says when it knows every byte, and nothing
         // is learned from it.
-        let known = scan.admission().reserve(100, estimate(1000, 100, 0)).await;
+        let known = scan
+            .admission()
+            .reserve(100, estimate(1000, 100, 0))
+            .await
+            .unwrap();
         assert_eq!(budget.reserved_bytes(), initial_reservation + 1100);
         drop(known);
         let batch =
@@ -957,7 +1073,7 @@ mod tests {
         let per_unknown = (decoded as f64 - 100.0) / 500.0;
         assert_eq!(scan.decoded.learned(), Some(per_unknown));
         assert_eq!(scan.memory(estimates, 100).round() as u64, 1000 + decoded);
-        let _next = scan.admission().reserve(100, estimates).await;
+        let _next = scan.admission().reserve(100, estimates).await.unwrap();
         assert_eq!(budget.reserved_bytes(), 2 * (1000 + decoded));
     }
 
@@ -980,26 +1096,27 @@ mod tests {
             .collect();
         let third = pending.pop().unwrap();
         let second = pending.pop().unwrap();
-        let first = pending.pop().unwrap().await.unwrap();
+        let first = pending.pop().unwrap().await.unwrap().unwrap();
         wait_for_waiters(&budget, 2).await;
         assert!(!second.is_finished() && !third.is_finished());
 
         // Measuring the first lets the rest through at the measured size.
         first.observe_decoded(&small_batch());
-        let second = second.await.unwrap();
-        let third = third.await.unwrap();
+        let second = second.await.unwrap().unwrap();
+        let third = third.await.unwrap().unwrap();
         assert!(scan.decoded.measured());
         drop((first, second, third));
         assert_eq!(budget.reserved_bytes(), 0);
 
         // A fully sized unit is never held back.
         let (_, scan) = scan_budget();
-        let _probe = scan.admission().reserve(10, unknown).await;
+        let _probe = scan.admission().reserve(10, unknown).await.unwrap();
         let _known = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             scan.admission().reserve(10, estimate(1000, 1000, 0)),
         )
         .await
+        .unwrap()
         .unwrap();
     }
 
@@ -1008,18 +1125,18 @@ mod tests {
     async fn test_start_gate_opens_when_its_unit_is_dropped() {
         let (budget, scan) = scan_budget();
         let unknown = estimate(1000, 0, 1000);
-        let first = scan.admission().reserve(10, unknown).await;
+        let first = scan.admission().reserve(10, unknown).await.unwrap();
         let second = tokio::spawn(scan.admission().reserve(10, unknown));
         wait_for_waiters(&budget, 1).await;
         assert!(!second.is_finished());
         drop(first);
-        let second = second.await.unwrap();
+        let second = second.await.unwrap().unwrap();
         // Still unmeasured: the next unit waits for this one.
         let third = tokio::spawn(scan.admission().reserve(10, unknown));
         wait_for_waiters(&budget, 1).await;
         assert!(!third.is_finished());
         second.observe_decoded(&small_batch());
-        third.await.unwrap();
+        third.await.unwrap().unwrap();
     }
 
     /// A scan counts as measured only once it has learned a ratio, even when
@@ -1027,7 +1144,11 @@ mod tests {
     #[tokio::test]
     async fn test_measured_scan_has_learned_a_ratio() {
         let (_, scan) = scan_budget();
-        let unit = scan.admission().reserve(10, estimate(1000, 100, 500)).await;
+        let unit = scan
+            .admission()
+            .reserve(10, estimate(1000, 100, 500))
+            .await
+            .unwrap();
         // Only the 500 bytes of known size were requested.
         unit.record_request(&[0..500]);
         let batch = small_batch();
@@ -1132,7 +1253,7 @@ mod tests {
             baseline: estimate(1000, 100, 500),
             with_widths: width.map(|width| estimate(1000, width, 0)),
         };
-        let unit = scan.admission().reserve(100, estimates).await;
+        let unit = scan.admission().reserve(100, estimates).await.unwrap();
         unit.record_request(&[0..400, 400..1000]);
         assert_eq!(budget.reserved_bytes(), initial_reservation);
         unit.record_request(&[1000..1300]);
@@ -1163,7 +1284,11 @@ mod tests {
     #[tokio::test]
     async fn test_charge_output(#[case] output: u64, #[case] reserved: u64) {
         let (budget, scan) = scan_budget();
-        let unit = scan.admission().reserve(100, estimate(1000, 500, 0)).await;
+        let unit = scan
+            .admission()
+            .reserve(100, estimate(1000, 500, 0))
+            .await
+            .unwrap();
         let output = unit.charge_output(output);
         assert_eq!(budget.reserved_bytes(), reserved);
         drop(unit);
@@ -1178,7 +1303,11 @@ mod tests {
     async fn test_charge_output_keeps_pages_requested_meanwhile() {
         let (_budget, scan) = scan_budget();
         for _ in 0..1000 {
-            let unit = scan.admission().reserve(100, estimate(1000, 1000, 0)).await;
+            let unit = scan
+                .admission()
+                .reserve(100, estimate(1000, 1000, 0))
+                .await
+                .unwrap();
             let requests = {
                 let unit = unit.clone();
                 std::thread::spawn(move || {

@@ -14,7 +14,7 @@ use std::num::{NonZero, NonZeroU32};
 use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -34,6 +34,9 @@ mod lite;
 const BACKPRESSURE_MIN: u64 = 5;
 // Don't log backpressure warnings more than once / minute
 const BACKPRESSURE_DEBOUNCE: u64 = 60;
+// Covers Bytes::from_owner reference-count storage and allocation control,
+// without depending on bytes' private owner-wrapper layout.
+const REASSEMBLY_CONTROL_BYTES: usize = 1024;
 const SCHEDULER_STATE_EVENT_TARGET: &str = "lance_io::scheduler::state";
 
 /// Storage option used to configure scheduler error handling.
@@ -1143,6 +1146,8 @@ impl FromStr for SchedulerErrorMode {
 /// using the ScanScheduler directly.
 pub struct ScanScheduler {
     tail_observer: Option<Arc<FileTailObserver>>,
+    // Freeze admission on first open, including an explicitly unaccounted reader.
+    memory_pool: OnceLock<Option<Arc<dyn lance_core::utils::memory::MemoryReserver>>>,
     object_store: Arc<ObjectStore>,
     io_queue: IoQueueType,
     stats: IoStats,
@@ -1356,6 +1361,7 @@ impl ScanScheduler {
         };
         let scheduler = Arc::new(Self {
             tail_observer,
+            memory_pool: OnceLock::new(),
             object_store,
             io_queue,
             stats,
@@ -1389,6 +1395,36 @@ impl ScanScheduler {
         }
     }
 
+    /// Configure admission for raw read buffers before opening any files.
+    /// Returned buffers retain their charges through cloning and slicing. The
+    /// reader must implement [`Reader::configure_memory_reserver`]; unsupported
+    /// backends return an error on open rather than issuing unaccounted reads.
+    /// Configuration is allowed once, including when shared with memory observers,
+    /// and must precede the first file open. This does not account for decoded
+    /// arrays or scheduler request metadata.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::{Result, utils::memory::MemoryReserver};
+    /// # use lance_io::{scheduler::{ScanScheduler, SchedulerConfig}, object_store::ObjectStore};
+    /// fn scheduler(store: Arc<ObjectStore>, pool: Arc<dyn MemoryReserver>) -> Result<Arc<ScanScheduler>> {
+    ///     ScanScheduler::new(store, SchedulerConfig::new(1024 * 1024))
+    ///         .with_memory_reserver(pool)
+    /// }
+    /// ```
+    #[doc(hidden)]
+    pub fn with_memory_reserver(
+        self: Arc<Self>,
+        pool: Arc<dyn lance_core::utils::memory::MemoryReserver>,
+    ) -> Result<Arc<Self>> {
+        self.memory_pool.set(Some(pool)).map_err(|_| {
+            Error::invalid_input(
+                "scheduler memory reserver must be configured before opening files and can only be configured once",
+            )
+        })?;
+        Ok(self)
+    }
+
     /// Open a file for reading
     ///
     /// # Arguments
@@ -1412,10 +1448,22 @@ impl ScanScheduler {
             }
             size
         };
-        let reader = self
-            .object_store
-            .open_with_size_u64(path, file_size_bytes)
-            .await?;
+        let reader = if let Some(pool) = self.memory_pool.get_or_init(|| None) {
+            // SmallReader caches the entire object. Open the actual backend in
+            // this mode, including admission and ownership for open/HEAD tasks.
+            let known_size = usize::try_from(file_size_bytes).map_err(|_| {
+                Error::invalid_input(format!(
+                    "cached local file size={file_size_bytes} exceeds usize"
+                ))
+            })?;
+            self.object_store
+                .open_with_memory_reserver(path, Some(known_size), pool.clone())
+                .await?
+        } else {
+            self.object_store
+                .open_with_size_u64(path, file_size_bytes)
+                .await?
+        };
         let block_size = self.object_store.block_size() as u64;
         let max_iop_size = self.object_store.max_iop_size();
         Ok(FileScheduler {
@@ -1941,7 +1989,8 @@ fn slice_request_bytes(
     request: &[Range<u64>],
     updated_requests: &[Range<u64>],
     bytes_vec: &[Bytes],
-) -> Vec<Bytes> {
+    memory_reserver: Option<&Arc<dyn lance_core::utils::memory::MemoryReserver>>,
+) -> Result<Vec<Bytes>> {
     let mut updated_index = 0;
     let mut orig_index = 0;
     let mut final_bytes = Vec::with_capacity(request.len());
@@ -1960,7 +2009,23 @@ fn slice_request_bytes(
                 final_bytes.push(bytes_vec[updated_index].slice(start..end));
             } else {
                 let orig_size = orig_range.end - orig_range.start;
-                let mut merged_bytes = Vec::with_capacity(orig_size as usize);
+                let length = usize::try_from(orig_size).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "read reassembly length exceeds usize: requested_bytes={orig_size}"
+                    ))
+                })?;
+                let reservation_bytes = length
+                    .checked_add(size_of::<crate::local::resources::OwnedIoBuffer>())
+                    .and_then(|bytes| bytes.checked_add(REASSEMBLY_CONTROL_BYTES))
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "read reassembly reservation overflow: requested_bytes={orig_size}"
+                        ))
+                    })?;
+                let reservation = memory_reserver
+                    .map(|pool| pool.reserve("scheduler read reassembly", reservation_bytes))
+                    .transpose()?;
+                let mut merged_bytes = Vec::with_capacity(length);
                 merged_bytes.extend_from_slice(&bytes_vec[updated_index].slice(start..));
                 let mut copy_offset = merged_bytes.len() as u64;
                 // Later ranges may overlap this one, so keep their search
@@ -1975,14 +2040,21 @@ fn slice_request_bytes(
                         .extend_from_slice(&bytes_vec[copy_index].slice(0..bytes_to_take as usize));
                     copy_offset += bytes_to_take;
                 }
-                final_bytes.push(Bytes::from(merged_bytes));
+                final_bytes.push(if reservation.is_some() {
+                    Bytes::from_owner(crate::local::resources::OwnedIoBuffer {
+                        bytes: merged_bytes,
+                        _reservation: reservation,
+                    })
+                } else {
+                    Bytes::from(merged_bytes)
+                });
             }
             orig_index += 1;
         } else {
             updated_index += 1;
         }
     }
-    final_bytes
+    Ok(final_bytes)
 }
 
 impl FileScheduler {
@@ -1991,6 +2063,26 @@ impl FileScheduler {
         if let Some(observer) = &self.root.tail_observer {
             observer(self.reader.path(), size, tail);
         }
+    }
+
+    /// Return the actual reader's raw-buffer pool. Reassembly and decoding can
+    /// share it even when this scheduler was opened over a charged spill reader.
+    /// This getter does not configure decoder accounting.
+    ///
+    /// ```
+    /// # use lance_core::Result;
+    /// # use lance_io::scheduler::FileScheduler;
+    /// fn reserve(reader: &FileScheduler) -> Result<()> {
+    ///     if let Some(pool) = reader.memory_reserver() {
+    ///         let owner = pool.reserve("read transformation", 1024)?;
+    ///         drop(owner);
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    #[doc(hidden)]
+    pub fn memory_reserver(&self) -> Option<Arc<dyn lance_core::utils::memory::MemoryReserver>> {
+        self.reader.memory_reserver()
     }
 
     fn plan_and_split_requests(&self, request: &[Range<u64>]) -> Vec<Range<u64>> {
@@ -2042,9 +2134,15 @@ impl FileScheduler {
             None,
         );
 
+        let memory_reserver = self.reader.memory_reserver();
         async move {
             let bytes_vec = bytes_vec_fut.await?;
-            Ok(slice_request_bytes(&request, &updated_requests, &bytes_vec))
+            slice_request_bytes(
+                &request,
+                &updated_requests,
+                &bytes_vec,
+                memory_reserver.as_ref(),
+            )
         }
     }
 
@@ -2477,11 +2575,17 @@ impl FileScheduler {
                     Some(0),
                     Some(reservation),
                 );
+                let memory_reserver = self.reader.memory_reserver();
                 return SubmittedRequest::Pending(
                     async move {
                         let tail = tail_fut.await?;
                         bytes_vec.extend(tail);
-                        Ok(slice_request_bytes(&request, &updated_requests, &bytes_vec))
+                        slice_request_bytes(
+                            &request,
+                            &updated_requests,
+                            &bytes_vec,
+                            memory_reserver.as_ref(),
+                        )
                     }
                     .boxed(),
                 );
@@ -2520,8 +2624,13 @@ impl FileScheduler {
             BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
         }
 
-        let final_bytes = slice_request_bytes(&request, &updated_requests, &bytes_vec);
-        SubmittedRequest::Ready(Ok(final_bytes), reservation)
+        let final_bytes = slice_request_bytes(
+            &request,
+            &updated_requests,
+            &bytes_vec,
+            self.reader.memory_reserver().as_ref(),
+        );
+        SubmittedRequest::Ready(final_bytes, reservation)
     }
 
     /// Submit a single IOP to the reader
@@ -2644,6 +2753,116 @@ mod tests {
         assert_eq!(before.io_buffer_size_bytes, 128 << 20);
         assert_eq!(SchedulerConfig::new(0).io_buffer_size_bytes, 0);
         assert_eq!(SchedulerConfig::new(123).io_buffer_size_bytes, 123);
+    }
+
+    #[derive(Debug, Default)]
+    struct ReassemblyPool {
+        used: Arc<AtomicU64>,
+        sources_at_copy: AtomicU64,
+        deny_copy: bool,
+    }
+    struct ReassemblyCharge {
+        used: Arc<AtomicU64>,
+        bytes: u64,
+    }
+    impl Drop for ReassemblyCharge {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+    impl lance_core::utils::memory::MemoryReserver for ReassemblyPool {
+        fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
+            if stage == "scheduler read reassembly" {
+                self.sources_at_copy
+                    .store(self.used.load(Ordering::Acquire), Ordering::Release);
+                if self.deny_copy {
+                    return Err(Error::execution(format!(
+                        "{stage}: requested_bytes={bytes} denied"
+                    )));
+                }
+            }
+            self.used.fetch_add(bytes as u64, Ordering::AcqRel);
+            Ok(Box::new(ReassemblyCharge {
+                used: self.used.clone(),
+                bytes: bytes as u64,
+            }))
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn resource_read_reassembly_retains_backing(
+        #[values(false, true)] lite: bool,
+        #[values(false, true)] deny_copy: bool,
+        #[values(false, true)] overlap: bool,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path().join("input");
+        let data: Vec<u8> = (0..64).collect();
+        std::fs::write(&local, &data).unwrap();
+        let pool = Arc::new(ReassemblyPool {
+            deny_copy,
+            ..Default::default()
+        });
+        let config = SchedulerConfig {
+            use_lite_scheduler: Some(lite),
+            ..SchedulerConfig::new(4096)
+        };
+        let root = Path::from_filesystem_path(directory.path()).unwrap();
+        let store = Arc::new(ObjectStore::local()).scoped_to(&root).unwrap();
+        let scheduler = ScanScheduler::new(store, config)
+            .with_memory_reserver(pool.clone())
+            .unwrap();
+        let mut reader = scheduler
+            .open_file(
+                &Path::from_filesystem_path(&local).unwrap(),
+                &CachedFileSize::unknown(),
+            )
+            .await
+            .unwrap();
+        reader.max_iop_size = 8;
+        let baseline = pool.used.load(Ordering::Acquire);
+        let ranges = if overlap {
+            vec![0..15, 5..20, 24..25]
+        } else {
+            vec![0..20]
+        };
+        let result = reader.submit_request(ranges.clone(), 0).await;
+        // Source chunks and their charges must coexist with each admitted copy.
+        assert!(pool.sources_at_copy.load(Ordering::Acquire) >= baseline + 20 + 3 * 1024);
+        if deny_copy {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::Execution { .. }));
+            assert!(error.to_string().contains("scheduler read reassembly"));
+            drop(reader);
+            drop(scheduler);
+            assert_eq!(pool.used.load(Ordering::Acquire), 0);
+            return;
+        }
+        let mut outputs = result.unwrap();
+        for (bytes, range) in outputs.iter().zip(&ranges) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        let first = outputs.remove(0);
+        drop(outputs);
+        drop(reader);
+        drop(scheduler);
+        let retained = first.len()
+            + size_of::<crate::local::resources::OwnedIoBuffer>()
+            + REASSEMBLY_CONTROL_BYTES;
+        assert_eq!(pool.used.load(Ordering::Acquire), retained as u64);
+        let clone = first.clone();
+        drop(first);
+        assert_eq!(pool.used.load(Ordering::Acquire), retained as u64);
+        let slice = clone.slice(1..3);
+        drop(clone);
+        assert_eq!(slice.as_ref(), &data[1..3]);
+        assert_eq!(pool.used.load(Ordering::Acquire), retained as u64);
+        drop(slice);
+        assert_eq!(pool.used.load(Ordering::Acquire), 0);
     }
 
     fn make_task(priority: u128, bypass_backpressure: bool) -> IoTask {

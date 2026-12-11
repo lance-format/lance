@@ -21,7 +21,7 @@ use std::os::windows::fs::FileExt;
 
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
-use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, future::BoxFuture};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
@@ -259,6 +259,8 @@ pub(crate) async fn join_local_io<T>(
     }
 }
 
+pub(crate) mod resources;
+
 /// Try a page-cache read with `RWF_NOWAIT`. The blocking path handles cache
 /// misses, short reads and errors.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -318,8 +320,9 @@ fn read_cached(
 /// Object reader for local file system.
 #[derive(Debug)]
 pub struct LocalObjectReader {
+    memory_pool: Option<Arc<dyn lance_core::utils::memory::MemoryReserver>>,
     /// File handler.
-    file: Arc<File>,
+    file: Arc<resources::LocalFile>,
 
     /// Fie path.
     path: Path,
@@ -419,7 +422,11 @@ impl LocalObjectReader {
             }
             let size = OnceCell::new_with(known_size);
             Ok(Box::new(Self {
-                file: Arc::new(file),
+                memory_pool: None,
+                file: Arc::new(resources::LocalFile {
+                    file: Arc::new(file),
+                    _control: None,
+                }),
                 block_size,
                 io_parallelism,
                 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -431,12 +438,28 @@ impl LocalObjectReader {
         })
         .await?
     }
+}
 
+impl LocalObjectReader {
+    #[allow(deprecated)]
     fn get_range_u64_inner(
         &self,
         range: Range<u64>,
         #[allow(unused_variables)] probe_cache: bool,
     ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        if self.memory_pool.is_some() {
+            return match usize::try_from(range.end) {
+                Ok(end) => self.get_range(range.start as usize..end),
+                Err(_) => futures::future::ready(Err(object_store::Error::Generic {
+                    store: "LocalFileSystem",
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "local read range exceeds usize",
+                    )),
+                }))
+                .boxed(),
+            };
+        }
         let file = self.file.clone();
         let io_tracker = self.io_tracker.clone();
         let path = self.path.clone();
@@ -447,11 +470,9 @@ impl LocalObjectReader {
         Box::pin(async move {
             let len = buffer_length(&range)?;
             let metrics = io_tracker.begin_io("get");
-            // Serve cache hits inline to avoid the blocking-pool handoff unless
-            // the caller already probed `try_get_range_sync` and observed a miss.
             #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
             let cached = if probe_cache {
-                read_cached(&file, offset, len, &nowait_unsupported)
+                read_cached(&file.file, offset, len, &nowait_unsupported)
             } else {
                 None
             };
@@ -466,9 +487,9 @@ impl LocalObjectReader {
                         // written to below and we check all data is initialized at that point.
                         unsafe { buf.set_len(len) };
                         #[cfg(unix)]
-                        file.read_exact_at(buf.as_mut(), offset)?;
+                        file.file.read_exact_at(buf.as_mut(), offset)?;
                         #[cfg(windows)]
-                        read_exact_at(file, buf.as_mut(), offset)?;
+                        read_exact_at(file.file.clone(), buf.as_mut(), offset)?;
 
                         Ok(buf.freeze())
                     }))
@@ -487,6 +508,23 @@ impl LocalObjectReader {
 }
 
 impl Reader for LocalObjectReader {
+    fn memory_reserver(&self) -> Option<Arc<dyn lance_core::utils::memory::MemoryReserver>> {
+        self.memory_pool.clone()
+    }
+
+    fn configure_memory_reserver(
+        &mut self,
+        pool: Arc<dyn lance_core::utils::memory::MemoryReserver>,
+    ) -> Result<()> {
+        if self.memory_pool.is_some() {
+            return Err(Error::invalid_input(
+                "local reader memory reserver is already configured",
+            ));
+        }
+        self.memory_pool = Some(pool);
+        Ok(())
+    }
+
     fn path(&self) -> &Path {
         &self.path
     }
@@ -499,21 +537,27 @@ impl Reader for LocalObjectReader {
         self.io_parallelism
     }
 
-    /// Returns the file size.
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
-        Box::pin(async move { checked_usize(self.size_u64().await?) })
-    }
-
     fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
         Box::pin(async move {
             let file = self.file.clone();
             self.size
                 .get_or_try_init(|| async move {
-                    // The metadata lookup is this reader's equivalent of the HEAD
-                    // request a cloud reader makes to learn the object size.
                     let metrics = self.io_tracker.begin_io("head");
-                    let result =
-                        join_local_io(tokio::task::spawn_blocking(move || file.metadata())).await;
+                    let result = if let Some(pool) = &self.memory_pool {
+                        lance_core::utils::tokio::io_task_with_resources(
+                            pool.clone(),
+                            "local file metadata",
+                            move || file.file.metadata(),
+                        )?
+                        .await?
+                        .map_err(|source| object_store::Error::Generic {
+                            store: "LocalFileSystem",
+                            source: Box::new(source),
+                        })
+                    } else {
+                        join_local_io(tokio::task::spawn_blocking(move || file.file.metadata()))
+                            .await
+                    };
                     metrics.record(&result, 0);
                     Ok(result?.len())
                 })
@@ -524,12 +568,19 @@ impl Reader for LocalObjectReader {
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+        // A resource-aware reader must charge the returned buffer. Let the
+        // caller fall back to the asynchronous path, which reserves the read
+        // even when the page cache can serve it.
+        if self.memory_pool.is_some() {
+            return None;
+        }
         let len = match buffer_length(&range) {
             Ok(len) => len,
             Err(err) => return Some(Err(err)),
         };
+        let offset = range.start;
         let metrics = self.io_tracker.begin_io("get");
-        let bytes = read_cached(&self.file, range.start, len, &self.nowait_unsupported)?;
+        let bytes = read_cached(&self.file.file, offset, len, &self.nowait_unsupported)?;
         let result = Ok(bytes);
         metrics.record(&result, len as u64);
         self.io_tracker
@@ -537,9 +588,69 @@ impl Reader for LocalObjectReader {
         Some(result)
     }
 
+    /// Returns the file size.
+    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        Box::pin(async move { checked_usize(self.size_u64().await?) })
+    }
+
     /// Reads a range of data.
+    #[instrument(level = "debug", skip(self))]
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
-        self.get_range_u64(range.start as u64..range.end as u64)
+        if let Some(pool) = &self.memory_pool {
+            return Self::read_with_resources(
+                self.file.clone(),
+                self.path.clone(),
+                self.io_tracker.clone(),
+                pool.clone(),
+                range,
+            );
+        }
+        let file = self.file.clone();
+        let io_tracker = self.io_tracker.clone();
+        let path = self.path.clone();
+        let num_bytes = range.len() as u64;
+        let range_u64 = (range.start as u64)..(range.end as u64);
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let nowait_unsupported = self.nowait_unsupported.clone();
+
+        Box::pin(async move {
+            let metrics = io_tracker.begin_io("get");
+            // Serve cache hits inline to avoid the blocking-pool handoff.
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            let cached = read_cached(
+                &file.file,
+                range.start as u64,
+                range.len(),
+                &nowait_unsupported,
+            );
+            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+            let cached = None;
+            let result = match cached {
+                Some(bytes) => Ok(bytes),
+                None => {
+                    join_local_io(tokio::task::spawn_blocking(move || {
+                        let mut buf = BytesMut::with_capacity(range.len());
+                        // Safety: `buf` is set with appropriate capacity above. It is
+                        // written to below and we check all data is initialized at that point.
+                        unsafe { buf.set_len(range.len()) };
+                        #[cfg(unix)]
+                        file.file.read_exact_at(buf.as_mut(), range.start as u64)?;
+                        #[cfg(windows)]
+                        read_exact_at(file.file.clone(), buf.as_mut(), range.start as u64)?;
+
+                        Ok(buf.freeze())
+                    }))
+                    .await
+                }
+            };
+
+            metrics.record(&result, num_bytes);
+            if result.is_ok() {
+                io_tracker.record_read("get_range", path, num_bytes, Some(range_u64));
+            }
+
+            result
+        })
     }
 
     #[instrument(level = "debug", skip(self))]
@@ -565,17 +676,25 @@ impl Reader for LocalObjectReader {
     }
 
     /// Reads the entire file.
+    #[allow(deprecated)]
     #[instrument(level = "debug", skip(self))]
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+        if self.memory_pool.is_some() {
+            return Box::pin(async move {
+                let size = self.size().await?;
+                self.get_range(0..size).await
+            });
+        }
         Box::pin(async move {
-            let mut file = self.file.clone();
+            let file = self.file.clone();
             let io_tracker = self.io_tracker.clone();
             let path = self.path.clone();
 
             let metrics = io_tracker.begin_io("get");
             let result = join_local_io(tokio::task::spawn_blocking(move || {
                 let mut buf = Vec::new();
-                file.read_to_end(buf.as_mut())?;
+                let mut handle = file.file.as_ref();
+                handle.read_to_end(buf.as_mut())?;
                 Ok(Bytes::from(buf))
             }))
             .await;
@@ -593,8 +712,18 @@ impl Reader for LocalObjectReader {
     fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
         Box::pin(async move {
             let size = self.size_u64().await?;
+            if self.memory_pool.is_some() {
+                let size = usize::try_from(size).map_err(|_| object_store::Error::Generic {
+                    store: "LocalFileSystem",
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "local file size exceeds usize",
+                    )),
+                })?;
+                return Ok(self.stream_with_resources(0..size));
+            }
             Ok(stream_local_range(
-                self.file.clone(),
+                self.file.file.clone(),
                 self.path.clone(),
                 self.io_tracker.clone(),
                 0..size,
@@ -607,23 +736,39 @@ impl Reader for LocalObjectReader {
         &self,
         range: Range<usize>,
     ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
-        self.get_range_stream_u64(range.start as u64..range.end as u64)
-    }
-
-    fn get_range_stream_u64(
-        &self,
-        range: Range<u64>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        if self.memory_pool.is_some() {
+            let stream = self.stream_with_resources(range);
+            return Box::pin(async move { Ok(stream) });
+        }
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
         let chunk_size = self.block_size.max(8 * 1024);
         Box::pin(async move {
-            range_length(&range)?;
             Ok(stream_local_range(
-                file, path, io_tracker, range, chunk_size,
+                file.file.clone(),
+                path,
+                io_tracker,
+                range.start as u64..range.end as u64,
+                chunk_size,
             ))
         })
+    }
+    #[allow(deprecated)]
+    fn get_range_stream_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        if let Err(error) = range_length(&range) {
+            return futures::future::ready(Err(error)).boxed();
+        }
+        match usize::try_from(range.end) {
+            Ok(end) => self.get_range_stream(range.start as usize..end),
+            Err(_) => Box::pin(async move {
+                let bytes = self.get_range_u64(range).await?;
+                Ok(futures::stream::once(async move { Ok(bytes) }).boxed())
+            }),
+        }
     }
 }
 
@@ -662,20 +807,28 @@ pub(crate) fn read_exact_at(
 #[async_trait]
 impl Writer for tokio::fs::File {
     async fn tell(&mut self) -> Result<usize> {
-        Ok(checked_usize(self.seek(SeekFrom::Current(0)).await?)?)
+        Ok(self.seek(SeekFrom::Current(0)).await? as usize)
     }
 
     async fn shutdown(&mut self) -> Result<WriteResult> {
-        let size = checked_usize(self.seek(SeekFrom::Current(0)).await?)?;
+        let size = self.seek(SeekFrom::Current(0)).await? as usize;
         tokio::io::AsyncWriteExt::shutdown(self).await?;
         Ok(WriteResult { size, e_tag: None })
     }
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
-    use crate::object_store::ObjectStore;
+    use crate::{
+        object_store::ObjectStore,
+        scheduler::{ScanScheduler, SchedulerConfig},
+        utils::CachedFileSize,
+    };
+    use futures::TryStreamExt;
+    use lance_core::utils::memory::MemoryReserver;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn test_get_range_cached_and_eof() {
@@ -691,15 +844,15 @@ mod tests {
         // Rewrite the open file after creating the future. Even a warm-cache
         // read must observe the bytes present when the future is polled.
         let range = 1000..150_000;
-        let read = reader.get_range_u64(range.start as u64..range.end as u64);
+        let read = reader.get_range(range.clone());
         data[range.start] ^= 0xff;
         std::fs::write(&file_path, &data).unwrap();
         let bytes = read.await.unwrap();
         assert_eq!(bytes[0], data[range.start], "range read ran before polling");
         assert_eq!(bytes.as_ref(), &data[range]);
-        assert!(reader.get_range_u64(1000..1000).await.unwrap().is_empty());
+        assert!(reader.get_range(1000..1000).await.unwrap().is_empty());
 
-        let err = reader.get_range_u64(199_000..300_000).await.unwrap_err();
+        let err = reader.get_range(199_000..300_000).await.unwrap_err();
         let object_store::Error::Generic { store, source } = err else {
             panic!("expected a local filesystem error, got {err:?}");
         };
@@ -710,25 +863,344 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[tokio::test]
     async fn test_get_range_above_4_gib() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let offset = (1u64 << 32) + 17;
+        let offset = (1usize << 32) + 17;
         file.as_file().write_all_at(b"low", 17).unwrap();
-        file.as_file().write_all_at(b"high", offset).unwrap();
+        file.as_file().write_all_at(b"high", offset as u64).unwrap();
         let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
             .await
             .unwrap();
         let reader = store.open(&path).await.unwrap();
 
         assert_eq!(
-            reader
-                .get_range_u64(offset..offset + 4)
-                .await
-                .unwrap()
-                .as_ref(),
+            reader.get_range(offset..offset + 4).await.unwrap().as_ref(),
             b"high"
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct ReadPool {
+        used: Arc<AtomicUsize>,
+        limit: usize,
+        tasks: Arc<lance_core::utils::tasks::ResourceTaskGroup>,
+    }
+
+    struct ReadCharge {
+        used: Arc<AtomicUsize>,
+        bytes: usize,
+    }
+
+    impl Drop for ReadCharge {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::Release);
+        }
+    }
+
+    impl MemoryReserver for ReadPool {
+        fn task_group(&self) -> Option<Arc<lance_core::utils::tasks::ResourceTaskGroup>> {
+            Some(self.tasks.clone())
+        }
+        fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
+            self.used
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(bytes).filter(|next| *next <= self.limit)
+                })
+                .map_err(|used| {
+                    Error::execution(format!(
+                        "{stage}: requested_bytes={bytes}, used_bytes={used}, budget_bytes={}",
+                        self.limit
+                    ))
+                })?;
+            Ok(Box::new(ReadCharge {
+                used: self.used.clone(),
+                bytes,
+            }))
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn resource_read_scheduler_retains_slices(#[values(false, true)] lite: bool) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [7_u8; 64]).unwrap();
+        let used = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(ReadPool {
+            used: used.clone(),
+            limit: 16 * 1024,
+            ..Default::default()
+        });
+        let mut config = SchedulerConfig::new(4096);
+        config.use_lite_scheduler = Some(lite);
+        let scheduler = ScanScheduler::new(Arc::new(ObjectStore::local()), config);
+        // Memory observation retains a weak reference before admission is configured.
+        let observed = Arc::downgrade(&scheduler);
+        let scheduler = scheduler.with_memory_reserver(pool).unwrap();
+        assert!(Arc::ptr_eq(&scheduler, &observed.upgrade().unwrap()));
+        let reader = scheduler
+            .open_file(
+                &Path::from_filesystem_path(file.path()).unwrap(),
+                &CachedFileSize::unknown(),
+            )
+            .await
+            .unwrap();
+        let mut bytes = reader.submit_request(vec![0..4, 8..12], 0).await.unwrap();
+        assert_eq!(bytes.len(), 2);
+        assert!(used.load(Ordering::Acquire) >= 12 + 1024);
+        drop(bytes.remove(0));
+        let remaining = bytes.pop().unwrap();
+        assert_eq!(remaining.as_ref(), &[7_u8; 4]);
+        drop(reader);
+        drop(scheduler);
+        assert!(used.load(Ordering::Acquire) >= 12 + 1024);
+        drop(remaining);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn resource_read_scheduler_rejects_reconfiguration(
+        #[values(false, true)] lite: bool,
+        #[values(false, true)] configured: bool,
+    ) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let pool = Arc::new(ReadPool {
+            limit: 16 * 1024,
+            ..Default::default()
+        });
+        let mut config = SchedulerConfig::new(4096);
+        config.use_lite_scheduler = Some(lite);
+        let scheduler = ScanScheduler::new(Arc::new(ObjectStore::local()), config);
+        let scheduler = if configured {
+            scheduler.with_memory_reserver(pool.clone()).unwrap()
+        } else {
+            let _reader = scheduler
+                .open_file(
+                    &Path::from_filesystem_path(file.path()).unwrap(),
+                    &CachedFileSize::unknown(),
+                )
+                .await
+                .unwrap();
+            scheduler
+        };
+        let error = scheduler.with_memory_reserver(pool).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains(
+                "must be configured before opening files and can only be configured once"
+            )
+        );
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn resource_detached_stream_retains_file_state(#[values(false, true)] whole: bool) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [7_u8; 64]).unwrap();
+        let pool = Arc::new(ReadPool {
+            limit: 64 * 1024,
+            ..Default::default()
+        });
+        let reader = ObjectStore::local()
+            .open_with_memory_reserver(
+                &Path::from_filesystem_path(file.path()).unwrap(),
+                Some(64),
+                pool.clone(),
+            )
+            .await
+            .unwrap();
+        let baseline = pool.used.load(Ordering::Acquire);
+        assert!(baseline > 0);
+        let mut first = if whole {
+            reader.get_stream().await.unwrap()
+        } else {
+            reader.get_range_stream(0..64).await.unwrap()
+        };
+        let second = reader.get_range_stream(0..64).await.unwrap();
+        drop(reader);
+        assert_eq!(pool.used.load(Ordering::Acquire), baseline);
+        drop(second);
+        assert_eq!(pool.used.load(Ordering::Acquire), baseline);
+        let bytes = first.try_next().await.unwrap().unwrap();
+        assert_eq!(bytes.as_ref(), &[7_u8; 64]);
+        drop(first);
+        assert_eq!(pool.used.load(Ordering::Acquire), 64 + 1024);
+        let slice = bytes.slice(1..2);
+        drop(bytes);
+        assert_eq!(pool.used.load(Ordering::Acquire), 64 + 1024);
+        drop(slice);
+        assert_eq!(pool.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn resource_detached_stream_queued_read_retains_file_state() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), [7_u8; 64]).unwrap();
+            let pool = Arc::new(ReadPool {
+                limit: 64 * 1024,
+                ..Default::default()
+            });
+            let reader = ObjectStore::local()
+                .open_with_memory_reserver(
+                    &Path::from_filesystem_path(file.path()).unwrap(),
+                    Some(64),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+            let baseline = pool.used.load(Ordering::Acquire);
+            let mut stream = reader.get_range_stream(0..64).await.unwrap();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            // Disconnecting the sender also releases the gate on assertion failure.
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = blocked.recv();
+            });
+            ready.await.unwrap();
+            assert!(futures::poll!(stream.try_next()).is_pending());
+            drop(stream);
+            drop(reader);
+            assert!(pool.used.load(Ordering::Acquire) >= baseline);
+            assert!(pool.tasks.active() > 0);
+            assert!(futures::FutureExt::now_or_never(pool.tasks.wait()).is_none());
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            pool.tasks.wait().await;
+            assert_eq!(pool.used.load(Ordering::Acquire), 0);
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::range(0)]
+    #[case::whole_file(1)]
+    #[case::range_stream(2)]
+    #[case::whole_stream(3)]
+    #[tokio::test]
+    async fn resource_read_retains_full_parent_charge(#[case] mode: usize) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [7_u8; 64]).unwrap();
+        let used = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(ReadPool {
+            used: used.clone(),
+            limit: 8192,
+            ..Default::default()
+        });
+        let mut reader = LocalObjectReader::open_local_path(file.path(), 64, None)
+            .await
+            .unwrap();
+        reader.configure_memory_reserver(pool).unwrap();
+        let bytes = match mode {
+            0 => reader.get_range(0..64).await.unwrap(),
+            1 => reader.get_all().await.unwrap(),
+            2 => reader
+                .get_range_stream(0..64)
+                .await
+                .unwrap()
+                .try_next()
+                .await
+                .unwrap()
+                .unwrap(),
+            _ => reader
+                .get_stream()
+                .await
+                .unwrap()
+                .try_next()
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        assert_eq!(bytes.as_ref(), &[7_u8; 64]);
+        assert_eq!(used.load(Ordering::Acquire), 64 + 1024);
+        let slice = bytes.slice(1..2);
+        drop(bytes);
+        drop(reader);
+        assert_eq!(used.load(Ordering::Acquire), 64 + 1024);
+        assert_eq!(slice.as_ref(), &[7]);
+        drop(slice);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    async fn resource_read_warm_cache_uses_charged_fallback() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [7_u8; 64]).unwrap();
+        let used = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(ReadPool {
+            used: used.clone(),
+            limit: 8192,
+            ..Default::default()
+        });
+        let mut reader = LocalObjectReader::open_local_path(file.path(), 64, None)
+            .await
+            .unwrap();
+        reader.configure_memory_reserver(pool).unwrap();
+        // Warm the page cache without the reader.
+        let _ = std::fs::read(file.path()).unwrap();
+        // A resource-aware reader must not serve the warm hit synchronously.
+        assert!(reader.try_get_range_sync(0..64).is_none());
+        let bytes = reader.get_range_after_sync_miss_u64(0..64).await.unwrap();
+        assert_eq!(bytes.as_ref(), &[7_u8; 64]);
+        assert_eq!(used.load(Ordering::Acquire), 64 + 1024);
+        drop(bytes);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::cancel_before_poll(0)]
+    #[case::unexpected_eof(1)]
+    #[case::denied_before_io(2)]
+    #[case::overflow(3)]
+    #[case::reversed(4)]
+    #[tokio::test]
+    async fn resource_read_errors_and_cancellation_release_charge(#[case] mode: usize) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [7_u8; 64]).unwrap();
+        let used = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(ReadPool {
+            used: used.clone(),
+            limit: if mode == 2 { 1 } else { 8192 },
+            ..Default::default()
+        });
+        let mut reader = LocalObjectReader::open_local_path(file.path(), 64, None)
+            .await
+            .unwrap();
+        reader.configure_memory_reserver(pool).unwrap();
+        let range = match mode {
+            3 => 0..usize::MAX,
+            4 => Range { start: 2, end: 1 },
+            _ => 0..128,
+        };
+        let read = reader.get_range(range);
+        if mode == 0 {
+            assert_eq!(used.load(Ordering::Acquire), 128 + 1024);
+            drop(read);
+        } else {
+            let error = read.await.unwrap_err();
+            if mode == 1 {
+                assert!(error.to_string().contains("fill whole buffer"));
+            } else {
+                let object_store::Error::Generic { source, .. } = error else {
+                    panic!("expected Lance resource error")
+                };
+                let error = source.downcast_ref::<Error>().unwrap();
+                if mode == 2 {
+                    assert!(matches!(error, Error::Execution { .. }));
+                    assert!(error.to_string().contains("local read buffer"));
+                } else {
+                    assert!(matches!(error, Error::InvalidInput { .. }));
+                }
+            }
+        }
+        assert_eq!(used.load(Ordering::Acquire), 0);
     }
 }

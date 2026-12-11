@@ -133,7 +133,7 @@ async fn read_budgeted_units(dataset: &Arc<Dataset>, units: u64) -> Vec<(u64, u6
         let ranges: Arc<[Range<u64>]> = vec![unit * rows / units..(unit + 1) * rows / units].into();
         let estimate = reader.estimate_read(ranges.clone()).await.unwrap();
         let unit_rows = ranges[0].end - ranges[0].start;
-        let unit_reservation = scan.admission().reserve(unit_rows, estimate).await;
+        let unit_reservation = scan.admission().reserve(unit_rows, estimate).await.unwrap();
         let (batches, io) = with_io_stats(dataset, async {
             reader
                 .with_io_stats(unit_reservation.clone())
