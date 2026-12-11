@@ -122,7 +122,8 @@ use super::append::{
     append_vector_segment, expects_definition_only, fragment_reuse_affects_segments,
     index_field_path, is_definition_only_segment, merge_indices_with_unindexed_frags,
     partition_dormant_vector_segments, select_scalar_segments_to_optimize,
-    select_segments_to_merge, tagged_segment_coverage,
+    select_segments_to_merge, stores_legacy_row_ids_on_stable_row_id_dataset,
+    tagged_segment_coverage,
 };
 use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
@@ -283,6 +284,9 @@ pub(crate) fn optimizable_indices<'a>(
                 .iter()
                 .any(|s| super::fts_covering::needs_rescan(dataset, s))
             && index_group_has_no_unindexed(dataset, &deltas)
+            // A fully-covered row-id-domain index is precisely the one that
+            // looks like it has nothing to do and most needs the rebuild.
+            && !stores_legacy_row_ids_on_stable_row_id_dataset(dataset, &deltas)
         {
             continue;
         }
