@@ -86,10 +86,10 @@ impl AzureBlobStoreProvider {
         config_map
     }
 
-    fn build_opendal_operator(
+    fn opendal_azure_config(
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<Operator> {
+    ) -> Result<HashMap<String, String>> {
         // Start with all storage options as the config map
         // OpenDAL will handle environment variables through its default credentials chain
         let mut config_map = Self::normalize_opendal_azure_options(&storage_options.0);
@@ -108,9 +108,7 @@ impl AzureBlobStoreProvider {
                     config_map.insert("root".to_string(), format!("/{}", prefix));
                 }
 
-                Operator::from_iter::<Azblob>(config_map).map_err(|e| {
-                    Error::invalid_input(format!("Failed to create Azure Blob operator: {:?}", e))
-                })
+                Ok(config_map)
             }
             "abfss" => {
                 let filesystem = base_path.username();
@@ -136,17 +134,30 @@ impl AzureBlobStoreProvider {
                     config_map.insert("root".to_string(), format!("/{}", root_path));
                 }
 
-                Operator::from_iter::<Azdls>(config_map).map_err(|e| {
-                    Error::invalid_input(format!(
-                        "Failed to create Azure DFS (ADLS Gen2) operator: {:?}",
-                        e
-                    ))
-                })
+                Ok(config_map)
             }
             _ => Err(Error::invalid_input(format!(
                 "Unsupported Azure scheme: {}",
                 base_path.scheme()
             ))),
+        }
+    }
+
+    fn build_opendal_operator(
+        base_path: &Url,
+        storage_options: &StorageOptions,
+    ) -> Result<Operator> {
+        let config = Self::opendal_azure_config(base_path, storage_options)?;
+        if base_path.scheme() == "az" {
+            Operator::from_iter::<Azblob>(config).map_err(|error| {
+                Error::invalid_input(format!("Failed to create Azure Blob operator: {error:?}"))
+            })
+        } else {
+            Operator::from_iter::<Azdls>(config).map_err(|error| {
+                Error::invalid_input(format!(
+                    "Failed to create Azure DFS (ADLS Gen2) operator: {error:?}"
+                ))
+            })
         }
     }
 
@@ -343,33 +354,33 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
         primary: &HashMap<String, String>,
         scoped: &HashMap<String, String>,
     ) -> Result<bool> {
-        if self.calculate_object_store_prefix(url, Some(primary))?
-            != self.calculate_object_store_prefix(url, Some(scoped))?
-        {
-            return Ok(false);
-        }
-        let routing_options = |options: &HashMap<String, String>| {
+        let routing_options = |options: &HashMap<String, String>| -> Result<_> {
             let mut options = StorageOptions::new(options.clone());
             options.with_env_azure();
-            let use_opendal = options.get("use_opendal").is_some_and(|v| str_is_truthy(v));
+            if options.get("use_opendal").is_some_and(|v| str_is_truthy(v)) {
+                let mut config = Self::opendal_azure_config(url, &options)?;
+                return Ok((
+                    true,
+                    config.remove("account_name"),
+                    config.remove("endpoint"),
+                    false,
+                    false,
+                ));
+            }
             let mut native = options.as_azure_options();
-            let opendal = use_opendal.then(|| Self::normalize_opendal_azure_options(&options.0));
-            let endpoint = match opendal {
-                Some(mut options) => options.remove("endpoint"),
-                None => native.remove(&AzureConfigKey::Endpoint),
-            };
-            (
-                use_opendal,
-                endpoint,
+            Ok((
+                false,
+                Some(self.calculate_object_store_prefix(url, Some(&options.0))?),
+                native.remove(&AzureConfigKey::Endpoint),
                 native
                     .get(&AzureConfigKey::UseEmulator)
                     .is_some_and(|v| str_is_truthy(v)),
                 native
                     .get(&AzureConfigKey::UseFabricEndpoint)
                     .is_some_and(|v| str_is_truthy(v)),
-            )
+            ))
         };
-        Ok(routing_options(primary) == routing_options(scoped))
+        Ok(routing_options(primary)? == routing_options(scoped)?)
     }
 }
 

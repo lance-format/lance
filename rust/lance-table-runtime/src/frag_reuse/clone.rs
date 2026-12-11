@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
 use lance_core::Error;
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_table::format::pb::ExternalFile;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
 use lance_table::system_index::frag_reuse::ledger::Mapping;
@@ -20,7 +22,8 @@ use crate::paths::{FRAG_REUSE_DIR, INDICES_DIR};
 use super::storage::{
     FRAG_REUSE_INLINE_DETAILS_LIMIT, decode_frag_reuse_ledger,
     decode_frag_reuse_ledger_from_content, encode_length_delimited_field,
-    encode_tagged_frag_reuse_details, extract_raw_frag_reuse_content,
+    encode_tagged_frag_reuse_details, extract_raw_frag_reuse_content, read_fri_external_file,
+    read_fri_external_range,
 };
 
 /// `InlineContent.Transition.stable_partition` (proto field 4).
@@ -214,11 +217,12 @@ pub enum CloneBaseRemap {
 
 /// Relocate a tagged FRI entry for a clone.
 ///
-/// The source entry's content is resolved base-aware (a chained clone's entry
-/// or details file may live in one of the source's own bases), its
-/// stable-partition references are restamped through the clone's base mapping
-/// (per [`CloneBaseRemap`]), and the relocated content is written into the
-/// CLONE under a fresh uuid with `base_id: None`.
+/// The source entry may be inline or have external details in the primary
+/// store. Details stored under an additional base require cloning through
+/// the source dataset so its authorized bindings are available. Lance 15
+/// resolved such bases using the provider defaults.
+/// Stable-partition references are restamped through [`CloneBaseRemap`],
+/// and the result is written into the clone under a new UUID.
 ///
 /// A history this writer cannot fully interpret (unsupported transitions or
 /// unknown records) is refused with `NotSupported` before anything is
@@ -232,66 +236,59 @@ pub async fn relocate_tagged_entry_for_clone(
     source_store: &ObjectStore,
     source_base: &Path,
     source_manifest: &Manifest,
-    store_registry: Arc<ObjectStoreRegistry>,
+    _store_registry: Arc<ObjectStoreRegistry>,
     entry: &IndexMetadata,
     base_remap: CloneBaseRemap,
     target_store: &ObjectStore,
     target_base: &Path,
 ) -> lance_core::Result<(IndexMetadata, Option<Path>)> {
+    relocate_tagged_entry(source_manifest, entry, base_remap, target_store, target_base, |file| async move {
+        if entry.base_id.is_some() {
+            return Err(Error::invalid_input(
+                "Clone through the source dataset with its authorized base bindings to read external fragment reuse details",
+            ));
+        }
+        let path = source_base.clone().join(INDICES_DIR).join(entry.uuid.to_string()).join(file.path.as_str());
+        read_fri_external_range(source_store, &path, &file).await
+    }).await
+}
+
+pub(crate) async fn relocate_tagged_entry_from_table(
+    source: &Table,
+    entry: &IndexMetadata,
+    base_remap: CloneBaseRemap,
+    target_store: &ObjectStore,
+    target_base: &Path,
+) -> lance_core::Result<(IndexMetadata, Option<Path>)> {
+    relocate_tagged_entry(
+        &source.manifest,
+        entry,
+        base_remap,
+        target_store,
+        target_base,
+        |file| async move { read_fri_external_file(source, entry, &file).await },
+    )
+    .await
+}
+
+async fn relocate_tagged_entry<F, Fut>(
+    source_manifest: &Manifest,
+    entry: &IndexMetadata,
+    base_remap: CloneBaseRemap,
+    target_store: &ObjectStore,
+    target_base: &Path,
+    read_external: F,
+) -> lance_core::Result<(IndexMetadata, Option<Path>)>
+where
+    F: FnOnce(ExternalFile) -> Fut,
+    Fut: Future<Output = lance_core::Result<bytes::Bytes>>,
+{
     let details = entry
         .index_details
         .as_ref()
         .filter(|details| details.type_url.ends_with("FragmentReuseIndexDetails"))
         .ok_or_else(|| Error::index("Index details is not for the fragment reuse index"))?;
-    // Base-aware resolution of the entry's external details without a live
-    // `Table`: the same rule as `read_fri_external_file`, against the
-    // source manifest's `base_paths`.
-    let registry = store_registry.clone();
-    let content = extract_raw_frag_reuse_content(details, |file| async move {
-        let end = file.offset.checked_add(file.size).ok_or_else(|| {
-            Error::corrupt_file_named("FRI details", "external FRI range overflow")
-        })?;
-        let (store, indices_dir) = match entry.base_id {
-            None => (None, source_base.clone().join(INDICES_DIR)),
-            Some(id) => {
-                let base_path = source_manifest.base_paths.get(&id).ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "base_path id {} not found for index {}",
-                        id, entry.uuid
-                    ))
-                })?;
-                let path = base_path.extract_path(registry.clone())?;
-                let dir = if base_path.is_dataset_root {
-                    path.join(INDICES_DIR)
-                } else {
-                    path
-                };
-                // Foreign bases are opened with default store params:
-                // per-base source credentials are not plumbed through the
-                // clone commit path. Documented limitation shared with deep
-                // clone's base reads (see
-                // <https://github.com/lance-format/lance/issues/6093>).
-                let (store, _) = ObjectStore::from_uri_and_params(
-                    registry,
-                    &base_path.path,
-                    &Default::default(),
-                )
-                .await?;
-                (Some(store), dir)
-            }
-        };
-        let path = indices_dir
-            .join(entry.uuid.to_string())
-            .join(file.path.as_str());
-        let store = store.as_deref().unwrap_or(source_store);
-        store
-            .open(&path)
-            .await?
-            .get_range_u64(file.offset..end)
-            .await
-            .map_err(Error::from)
-    })
-    .await?;
+    let content = extract_raw_frag_reuse_content(details, read_external).await?;
 
     // Full ledger validation before interpreting anything; reader semantics
     // skip unknown mappings, and a writer must not relocate a history it

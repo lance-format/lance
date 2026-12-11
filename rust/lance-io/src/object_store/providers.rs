@@ -990,6 +990,52 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "azure")]
+    #[rstest]
+    #[case::same_account("az://container/shared", "account_key", "fixture-base-key", true)]
+    #[case::opendal_account("az://container/shared", "account_name", "fixture-other", false)]
+    #[case::uri_endpoint(
+        "abfss://container@fixture-primary.dfs.core.windows.net/shared",
+        "azure_storage_endpoint",
+        "https://ignored.invalid",
+        true
+    )]
+    fn inherited_azure_opendal_read_params_follow_the_adapter(
+        #[case] uri: &str,
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] allowed: bool,
+    ) {
+        let registry = ObjectStoreRegistry::default();
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("use_opendal".into(), "true".into()),
+                    ("account_name".into(), "fixture-primary".into()),
+                    (
+                        "azure_storage_account_name".into(),
+                        "fixture-primary".into(),
+                    ),
+                    ("account_key".into(), "fixture-primary-key".into()),
+                    (
+                        "azure_storage_endpoint".into(),
+                        "https://fixture-primary.invalid".into(),
+                    ),
+                    (format!("base_1.{key}"), value.into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let scoped = registry.inherited_read_params(uri, 1, &params);
+        if allowed {
+            assert_eq!(scoped.unwrap().storage_options().unwrap()[key], value);
+        } else {
+            let error = scoped.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("base_store_params"), "{error}");
+        }
+    }
+
     #[cfg(feature = "tencent")]
     #[derive(Debug)]
     struct RefreshedCosOptions(HashMap<String, String>);

@@ -10,7 +10,8 @@ pub mod tests {
     use lance_core::ROW_ID;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{array, gen_batch};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+    use lance_io::utils::tracking_store::IOTracker;
     use lance_table::format::BasePath;
     use lance_table::format::pb::fragment_reuse_index_details::{Content, InlineContent};
     use lance_table::format::pb::{ExternalFile, FragmentReuseIndexDetails};
@@ -2687,6 +2688,41 @@ pub mod tests {
             store.put(&moved_file, &bytes).await.unwrap();
         }
         (clone, before, base_id, elsewhere)
+    }
+
+    #[tokio::test]
+    async fn test_shallow_clone_reads_external_history_through_source_base_binding() {
+        let directory = TempStrDir::default();
+        let (source, _, base_id, _) = relocatable_history(&directory, Relocation::Missing).await;
+        let source_history = history(&source).await;
+        let tracker = Arc::new(IOTracker::default());
+        let mut source = DatasetBuilder::from_uri(source.uri())
+            .with_base_store_params(
+                &source.manifest.base_paths[&base_id].path,
+                ObjectStoreParams {
+                    object_store_wrapper: Some(tracker.clone()),
+                    ..Default::default()
+                },
+            )
+            .load()
+            .await
+            .unwrap();
+        let entry = frag_reuse_entry(&source).await;
+        let file = external_details_file(&entry).unwrap();
+        tracker.incremental_stats();
+        let target = format!("{}/bound-clone", directory.as_str());
+        let cloned = source
+            .shallow_clone(&target, source.version_id(), None)
+            .await
+            .unwrap();
+        assert!(
+            tracker
+                .incremental_stats()
+                .requests
+                .iter()
+                .any(|request| { request.path.filename() == Some(file.path.as_str()) })
+        );
+        assert_same_history(&history(&cloned).await, &source_history);
     }
 
     /// The history a proposed manifest publishes is read through that

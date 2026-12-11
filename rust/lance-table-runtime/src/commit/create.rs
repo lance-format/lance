@@ -12,12 +12,14 @@ use lance_table::format::{
 };
 use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
+    commit_handler_from_url_and_store,
 };
 use lance_table::transaction::{Operation, Transaction, validate_operation};
 use object_store::path::Path;
 use prost::Message;
 
 use crate::caches::{DSMetadataCache, ManifestTransactionKey};
+use crate::refs::normalize_branch;
 use crate::{Table, TableSession};
 
 use super::CommitHooks;
@@ -116,33 +118,98 @@ pub async fn commit_new_dataset_with_publication(
     let mut spilled_clone_files: Vec<Path> = Vec::new();
     let clone_source = if let Operation::Clone {
         is_shallow,
+        ref_name,
         ref_version,
         ref_path,
         ..
     } = &transaction.operation
     {
-        // The source manifest must be read through the source store, which may differ
-        // from the destination store when cloning across object stores/accounts. Falls
-        // back to the destination store for same-store clones.
-        let source_store = source_store.unwrap_or(object_store);
-        let source_base_path =
-            ObjectStore::extract_path_from_uri(session.store_registry(), ref_path.as_str())?;
-        let source_manifest_location = commit_handler
-            .resolve_version_location(&source_base_path, *ref_version, &source_store.inner)
-            .await?;
-        let source_manifest = Table::load_manifest(
-            source_store,
-            &source_manifest_location,
-            ref_path.as_str(),
-            &session,
-        )
-        .await?;
-        ensure_can_write_manifest(&source_manifest)?;
+        let source = if let Some(source) = hooks.lifecycle.and_then(|hook| hook.clone_source()) {
+            let branch = normalize_branch(ref_name.as_deref());
+            if source.state.uri != *ref_path
+                || source.manifest.version != *ref_version
+                || normalize_branch(source.manifest.branch.as_deref()) != branch
+            {
+                return Err(Error::invalid_input(format!(
+                    "Clone source does not match the requested URI, branch {branch}, and version {ref_version}"
+                )));
+            }
+            source.state.validate_base_paths(&source.manifest)?;
+            source.view().ensure_branch_exists().await?;
+            let location = &source.state.manifest_location;
+            let observed = source.state.object_store.inner.head(&location.path).await?;
+            if location
+                .e_tag
+                .as_ref()
+                .zip(observed.e_tag.as_ref())
+                .is_some_and(|(expected, actual)| expected != actual)
+            {
+                return Err(Error::RefConflict {
+                    message: format!(
+                        "Clone source manifest changed for branch {branch}, version {ref_version}"
+                    ),
+                });
+            }
+            source.clone()
+        } else {
+            let registry = session.store_registry();
+            let (store, path, handler) = if let Some(store) = source_store {
+                (
+                    Arc::new(store.clone()),
+                    ObjectStore::extract_path_from_uri(registry, ref_path)?,
+                    commit_handler.clone(),
+                )
+            } else {
+                let (store, path) = ObjectStore::from_uri_and_params_for_authorized_read(
+                    registry,
+                    ref_path,
+                    &Default::default(),
+                )
+                .await?;
+                let handler = commit_handler_from_url_and_store(ref_path, &None, &store).await?;
+                (store, path, handler)
+            };
+            let location = handler
+                .resolve_version_location(&path, *ref_version, &store.inner)
+                .await?;
+            let manifest =
+                Arc::new(Table::load_manifest(&store, &location, ref_path, &session).await?);
+            if manifest.version != *ref_version
+                || (ref_name.is_some()
+                    && normalize_branch(manifest.branch.as_deref())
+                        != normalize_branch(ref_name.as_deref()))
+            {
+                return Err(Error::invalid_input(format!(
+                    "Clone source manifest at '{ref_path}' does not match the requested branch and version {ref_version}"
+                )));
+            }
+            Table::checkout_manifest(
+                store,
+                path,
+                ref_path.clone(),
+                manifest,
+                location,
+                session.clone(),
+                handler,
+                None,
+                None,
+                None,
+                false,
+            )
+            .await?
+        };
+        let source_manifest = &source.manifest;
+        let source_manifest_location = &source.state.manifest_location;
+        ensure_can_write_manifest(source_manifest)?;
 
         // Prepare the cloned index metadata now: an uncloneable tagged FRI
         // history must be rejected before anything is written to the target.
         let indices = if let Some(index_section_pos) = source_manifest.index_section {
-            let reader = source_store.open(&source_manifest_location.path).await?;
+            let reader = source
+                .state
+                .object_store
+                .open(&source_manifest_location.path)
+                .await?;
             let section: pb::IndexSection =
                 lance_io::utils::read_message(reader.as_ref(), index_section_pos).await?;
             let contract = CoveringContract::of(&source_manifest);
@@ -169,19 +236,24 @@ pub async fn commit_new_dataset_with_publication(
                 } else {
                     crate::frag_reuse::CloneBaseRemap::Deep
                 };
-                let (relocated, spilled) = crate::frag_reuse::relocate_tagged_entry_for_clone(
-                    source_store,
-                    &source_base_path,
-                    &source_manifest,
-                    session.store_registry(),
+                match crate::frag_reuse::relocate_tagged_entry_from_table(
+                    &source,
                     &index,
                     base_remap,
                     object_store,
                     base_path,
                 )
-                .await?;
-                index = relocated;
-                spilled_clone_files.extend(spilled);
+                .await
+                {
+                    Ok((relocated, spilled)) => {
+                        index = relocated;
+                        spilled_clone_files.extend(spilled);
+                    }
+                    Err(error) => {
+                        cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+                        return Err(error);
+                    }
+                }
             } else if !*is_shallow {
                 // Deep clone: keep metadata but normalize base to local.
                 index.base_id = None;
@@ -195,12 +267,7 @@ pub async fn commit_new_dataset_with_publication(
             }
             updated_indices.push(index);
         }
-        Some((
-            source_manifest,
-            source_manifest_location,
-            new_base_id,
-            updated_indices,
-        ))
+        Some((source, new_base_id, updated_indices))
     } else {
         None
     };
@@ -225,9 +292,10 @@ pub async fn commit_new_dataset_with_publication(
             branch_name,
             ..
         },
-        Some((source_manifest, source_manifest_location, new_base_id, updated_indices)),
+        Some((source, new_base_id, updated_indices)),
     ) = (&transaction.operation, clone_source)
     {
+        let source_manifest = source.manifest.as_ref();
         if *is_shallow {
             let new_manifest = source_manifest.shallow_clone(
                 ref_name.clone(),
@@ -268,21 +336,6 @@ pub async fn commit_new_dataset_with_publication(
             new_manifest.fragments = Arc::new(new_frags);
 
             if source_manifest.has_managed_blobs() {
-                let source_store = source_store.unwrap_or(object_store);
-                let source = Table::checkout_manifest(
-                    Arc::new(source_store.clone()),
-                    ObjectStore::extract_path_from_uri(session.store_registry(), ref_path)?,
-                    ref_path.clone(),
-                    Arc::new(source_manifest.clone()),
-                    source_manifest_location.clone(),
-                    session.clone(),
-                    commit_handler.clone(),
-                    None,
-                    None,
-                    None,
-                    false,
-                )
-                .await?;
                 let lifecycle = hooks.lifecycle.ok_or_else(|| Error::not_supported(
                     "A deep clone with managed blobs requires copying their payloads and descriptors",
                 ))?;

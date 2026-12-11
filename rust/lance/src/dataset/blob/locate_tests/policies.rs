@@ -4,7 +4,8 @@
 use super::*;
 use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::blob::test_util::create_multi_base_blob_v2_fixture;
-use crate::dataset::{DatasetBuilder, ReadParams, WriteParams};
+use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::{CommitBuilder, DatasetBuilder, ReadParams, WriteParams};
 use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use arrow_array::{RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema;
@@ -1140,6 +1141,76 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
         }),
         "primary secret leaked into legacy cross-store base: {recorded:?}"
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_raw_clone_rejects_ungranted_source_base_before_publication(
+    #[values(false, true)] explicit_store: bool,
+) {
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    let foreign = Arc::new(BlobProvider::default());
+    registry.insert("probe", Arc::new(BlobProvider::default()));
+    registry.insert("probe-external", foreign.clone());
+    let session = Arc::new(Session::new(0, 0, registry));
+    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
+    let source = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "probe://container/table",
+            Some(WriteParams {
+                session: Some(session.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let source_with_base = source
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                1,
+                "probe-external://other/base".to_string(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    let source_version = source_with_base.version_id();
+    let calls = foreign.calls.load(Ordering::Relaxed);
+
+    let directory = TempStdDir::default();
+    let target = directory.join("clone");
+    let mut builder = CommitBuilder::new(target.to_str().unwrap()).with_session(session);
+    if explicit_store {
+        builder = builder.with_source_store(source.table_state.object_store.clone());
+    }
+    let error = builder
+        .execute(Transaction::new(
+            source_version,
+            Operation::Clone {
+                is_shallow: true,
+                ref_name: None,
+                ref_version: source_version,
+                ref_path: source.uri().to_owned(),
+                branch_name: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("outside the dataset's storage authority"),
+        "{error}"
+    );
+    assert_eq!(foreign.calls.load(Ordering::Relaxed), calls);
+    assert!(!target.join("_versions").exists());
+    assert!(!target.join("_transactions").exists());
 }
 
 #[derive(Debug)]

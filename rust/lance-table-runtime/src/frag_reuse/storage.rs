@@ -134,7 +134,7 @@ async fn fri_external_location(
     Ok((dataset.object_store(index.base_id).await?, path))
 }
 
-async fn read_fri_external_range(
+pub(super) async fn read_fri_external_range(
     store: &ObjectStore,
     path: &Path,
     file: &ExternalFile,
@@ -152,7 +152,7 @@ async fn read_fri_external_range(
 }
 
 /// An FRI entry's raw external details bytes, read from storage.
-async fn read_fri_external_file(
+pub(super) async fn read_fri_external_file(
     dataset: &Table,
     index: &IndexMetadata,
     file: &ExternalFile,

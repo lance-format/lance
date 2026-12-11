@@ -11,7 +11,7 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::ClusteringDefinition;
 use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
-use lance_table_runtime::CommitBuilder as RuntimeCommitBuilder;
+use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
@@ -117,8 +117,8 @@ impl<'a> CommitBuilder<'a> {
     /// Only used by `Operation::Clone`: the source manifest is read through this store
     /// while the new dataset is written through the destination store. This lets a clone
     /// cross object stores/accounts (e.g. between two Azure accounts), where the source
-    /// is not reachable with the destination's credentials. Defaults to the destination
-    /// store when not set, preserving same-store behavior.
+    /// is not reachable with the destination's credentials. Without a source
+    /// store, the source URI is opened with its own provider defaults.
     pub fn with_source_store(mut self, source_store: Arc<ObjectStore>) -> Self {
         self.inner = self.inner.with_source_store(source_store);
         self
@@ -452,19 +452,21 @@ impl<'a> CommitBuilder<'a> {
     }
 
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
-        self.execute_with_initial_history_lock(transaction, None)
+        self.execute_with_clone_context(transaction, None, None)
             .await
     }
 
-    pub(crate) async fn execute_with_initial_history_lock(
+    pub(crate) async fn execute_with_clone_context(
         self,
         transaction: Transaction,
+        clone_source: Option<Table>,
         lock: Option<InitialHistoryLock>,
     ) -> Result<Dataset> {
         if let Some(dataset) = &self.dataset {
             dataset.ensure_published()?;
         }
-        let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), lock);
+        let (inner, hook, session) =
+            self.into_runtime(Some(transaction.read_version), clone_source, lock);
         let table =
             Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?;
         Ok(Dataset::from_committed_table(table, session))
@@ -473,6 +475,7 @@ impl<'a> CommitBuilder<'a> {
     fn into_runtime(
         self,
         read_version: Option<u64>,
+        clone_source: Option<Table>,
         lock: Option<InitialHistoryLock>,
     ) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
         let destination_session = self.dataset.as_ref().map(|dataset| dataset.session.clone());
@@ -483,7 +486,7 @@ impl<'a> CommitBuilder<'a> {
         let hook = Arc::new(
             LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
                 .with_read_dataset(self.dataset, read_version)
-                .with_initial_history_lock(lock),
+                .with_clone_context(clone_source, lock),
         );
         let inner = self
             .inner
@@ -507,7 +510,7 @@ impl<'a> CommitBuilder<'a> {
         if let Some(dataset) = &self.dataset {
             dataset.ensure_published()?;
         }
-        let (inner, hook, session) = self.into_runtime(None, None);
+        let (inner, hook, session) = self.into_runtime(None, None, None);
         let result =
             Box::pin(inner.execute_batch_with_lifecycle(transactions, Some(hook.as_ref()))).await?;
         let dataset = Dataset::from_committed_table(result.table, session);
