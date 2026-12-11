@@ -4,6 +4,7 @@
 use super::*;
 use crate::scalar::inverted::search_memory::{CacheBacking, PostingAllocations};
 use datafusion_execution::memory_pool::MemoryReservation;
+use lance_io::read_budget::Reservation;
 
 #[derive(Debug, Clone, DeepSizeOf)]
 #[allow(clippy::large_enum_variant)]
@@ -13,6 +14,14 @@ pub enum PostingList {
 }
 
 impl PostingList {
+    /// Keeps the read charge for this query view's bytes while it is held.
+    /// Legacy plain lists are read without an estimate, so carry none.
+    pub(in super::super) fn hold_read(&mut self, charge: Option<Reservation>) {
+        if let (Self::Compressed(posting), Some(charge)) = (self, charge) {
+            posting.read_charges.push(Arc::new(charge));
+        }
+    }
+
     pub fn from_batch(
         batch: &RecordBatch,
         max_score: Option<f32>,
@@ -438,6 +447,9 @@ pub struct CompressedPostingList {
     // Only a query view carries pins. Drop them before the allocation identities
     // can be reused by a later read.
     query_pins: Option<Arc<[Arc<MemoryReservation>]>>,
+    // A query view's read charges, kept while no cache keeps its bytes in RAM
+    // and no pin accounts for them.
+    read_charges: Vec<Arc<Reservation>>,
     pub max_score: f32,
     pub length: u32,
     // each binary is a block of compressed data
@@ -510,6 +522,7 @@ impl CompressedPostingList {
             cache_backing: None,
             position_backing: None,
             query_pins: None,
+            read_charges: Vec::new(),
         }
     }
 
@@ -539,6 +552,7 @@ impl CompressedPostingList {
             cache_backing: None,
             position_backing: None,
             query_pins: None,
+            read_charges: Vec::new(),
         }
     }
 
@@ -572,6 +586,8 @@ impl CompressedPostingList {
 
     pub(in super::super) fn pin_for_query(&mut self, pins: Vec<Arc<MemoryReservation>>) {
         self.query_pins = Some(pins.into());
+        // The pins now account for the bytes.
+        self.read_charges.clear();
     }
 
     /// Block sizes are validated powers of two, so per-doc hot loops derive
@@ -646,6 +662,7 @@ impl CompressedPostingList {
             cache_backing: None,
             position_backing: None,
             query_pins: None,
+            read_charges: Vec::new(),
         })
     }
 

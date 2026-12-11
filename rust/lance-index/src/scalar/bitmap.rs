@@ -54,8 +54,9 @@ use super::{
     BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchResult, btree::OrderableScalarValue,
 };
 use crate::cache_pb::BitmapIndexHeader;
+use crate::metrics::{Held, MetricsCollector, NoOpMetricsCollector, get_or_load};
 use crate::pbold;
-use crate::{Index, IndexType, metrics::MetricsCollector};
+use crate::{Index, IndexType};
 use crate::{
     progress::{IndexBuildProgress, stage_until_first_batch},
     scalar::{
@@ -333,6 +334,7 @@ impl CacheKey for BitmapKey {
     }
 }
 
+#[derive(Clone)]
 struct BitmapRangeKey {
     first: BitmapKey,
     last: BitmapKey,
@@ -822,9 +824,9 @@ impl BitmapIndex {
         &self,
         key: &OrderableScalarValue,
         metrics: Option<&dyn MetricsCollector>,
-    ) -> Result<Arc<RowAddrTreeMap>> {
+    ) -> Result<Held<RowAddrTreeMap>> {
         if key.0.is_null() {
-            return Ok(self.null_map.clone());
+            return Ok(Held::unheld(self.null_map.clone()));
         }
 
         // A value that isn't in `index_map` never reaches the loader or the
@@ -834,29 +836,41 @@ impl BitmapIndex {
         // prior insert somehow ended up under `cache_key`.
         let row_offset = match self.index_map.get(key) {
             Some(loc) => *loc,
-            None => return Ok(Arc::new(RowAddrTreeMap::default())),
+            None => return Ok(Held::unheld(Arc::new(RowAddrTreeMap::default()))),
         };
-        self.load_bitmap_at(row_offset, metrics).await
+        self.load_bitmap_at(row_offset, metrics, true).await
     }
 
+    /// The row set at `row_offset`; `reserve` is false inside a cache loader,
+    /// whose caller reserved already.
     async fn load_bitmap_at(
         &self,
         row_offset: usize,
         metrics: Option<&dyn MetricsCollector>,
-    ) -> Result<Arc<RowAddrTreeMap>> {
-        let cache_key = BitmapKey::try_new(row_offset)?;
-
+        reserve: bool,
+    ) -> Result<Held<RowAddrTreeMap>> {
+        let budget = metrics.filter(|_| reserve).unwrap_or(&NoOpMetricsCollector);
         // Concurrent misses on one value share a single load, and the caller
         // gets the cached bitmap rather than a second copy of it.
-        let (bitmap, hit) = self
-            .index_cache
-            .get_or_insert_with_key_hit(cache_key, || async move {
+        let (bitmap, hit) = get_or_load(
+            &self.index_cache,
+            BitmapKey::try_new(row_offset)?,
+            budget,
+            || async {
+                self.lazy_reader
+                    .get()
+                    .await?
+                    .estimate_read(&[row_offset..row_offset + 1], Some(&["bitmaps"]))
+                    .await
+            },
+            || async move {
                 if let Some(metrics) = metrics {
                     metrics.record_part_load();
                 }
                 self.read_bitmap_at(row_offset).await
-            })
-            .await?;
+            },
+        )
+        .await?;
         if let Some(metrics) = metrics {
             if hit {
                 metrics.record_index_cache_hit();
@@ -879,32 +893,45 @@ impl BitmapIndex {
             return self
                 .load_bitmap(first, Some(metrics))
                 .await
-                .map(Arc::unwrap_or_clone);
+                .map(Held::into_owned);
         }
+        let (first, last) = (self.index_map[first], self.index_map[keys.last().unwrap()]);
         let cache_key = BitmapRangeKey {
-            first: BitmapKey::try_new(self.index_map[first])?,
-            last: BitmapKey::try_new(self.index_map[keys.last().unwrap()])?,
+            first: BitmapKey::try_new(first)?,
+            last: BitmapKey::try_new(last)?,
         };
-        let (bitmap, hit) = self
-            .index_cache
-            .get_or_insert_with_key_hit(cache_key, || async move {
-                let bitmaps: Vec<_> = stream::iter(
-                    keys.into_iter()
-                        .map(|key| async move { self.load_bitmap(&key, Some(metrics)).await }),
-                )
+        // One reservation for the range; the values it loads do not reserve.
+        let estimate = || async {
+            self.lazy_reader
+                .get()
+                .await?
+                .estimate_read(&[first..last + 1], Some(&["bitmaps"]))
+                .await
+        };
+        let (bitmap, hit) = get_or_load(
+            &self.index_cache,
+            cache_key,
+            metrics,
+            estimate,
+            || async move {
+                let bitmaps: Vec<_> = stream::iter(keys.into_iter().map(|key| async move {
+                    self.load_bitmap_at(self.index_map[&key], Some(metrics), false)
+                        .await
+                }))
                 .buffer_unordered(get_num_compute_intensive_cpus())
                 .try_collect()
                 .await?;
                 let bitmap_refs: Vec<_> = bitmaps.iter().map(AsRef::as_ref).collect();
                 Ok(RowAddrTreeMap::union_all(&bitmap_refs))
-            })
-            .await?;
+            },
+        )
+        .await?;
         if hit {
             metrics.record_index_cache_hit();
         } else {
             metrics.record_index_cache_miss();
         }
-        Ok(Arc::unwrap_or_clone(bitmap))
+        Ok(bitmap.into_owned())
     }
 
     /// Read one row set straight from the lookup file, remapped through the
@@ -1288,7 +1315,7 @@ impl ScalarIndex for BitmapIndex {
                     in_list_offset(&self.index_map, values.as_ref(), row).transpose()
                 });
                 let mut bitmaps: Vec<_> = stream::iter(row_offsets.map(|offset| async move {
-                    self.load_bitmap_at(offset?, Some(metrics)).await
+                    self.load_bitmap_at(offset?, Some(metrics), true).await
                 }))
                 .buffer_unordered(get_num_compute_intensive_cpus())
                 .try_collect()
@@ -1296,7 +1323,7 @@ impl ScalarIndex for BitmapIndex {
 
                 // Add null bitmap if needed
                 if has_null && !self.null_map.is_empty() {
-                    bitmaps.push(self.null_map.clone());
+                    bitmaps.push(Held::unheld(self.null_map.clone()));
                 }
 
                 let result = if bitmaps.is_empty() {
@@ -1379,9 +1406,12 @@ impl ScalarIndex for BitmapIndex {
                 // A value can match many rows, and repeat many times in `keys`,
                 // so its matches are built as they are consumed, in bounded
                 // batches, instead of expanded all at once.
+                // The rows are read lazily, so the iterator keeps the charge.
+                let (bitmap, charge) = bitmap.into_parts();
                 let mut rows = Arc::unwrap_or_clone(bitmap).into_addr_iter().peekable();
                 let mut next_position = 0;
                 stream::iter(std::iter::from_fn(move || {
+                    let _charge = &charge;
                     let mut key_indices = Vec::new();
                     let mut matched_rows = Vec::new();
                     while key_indices.len() < LOOKUP_BATCH_SIZE
@@ -2840,7 +2870,7 @@ pub(crate) mod test_util {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
+    use crate::metrics::LocalMetricsCollector;
     use crate::scalar::OldIndexDataFilter;
     use crate::scalar::lance_format::LanceIndexStore;
     use crate::scalar::lookup_test_util::{CompactedToFragmentOne, lookup_pairs};
@@ -3129,6 +3159,67 @@ mod tests {
             .await;
 
         assert!(cache.get_with_key(&second).await.is_none());
+    }
+
+    /// A row set loaded for a search or a lookup keeps its read charge while
+    /// held, unless the cache keeps it in RAM.
+    #[tokio::test]
+    async fn test_loaded_row_set_keeps_its_charge_while_held() {
+        use crate::scalar::budget_test_util::{
+            assert_charge_while_held, budgeted, ram_and_below_ram_caches,
+        };
+        let tmpdir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Utf8, false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["blue", "red", "red"])),
+                Arc::new(UInt64Array::from(vec![1u64, 0, 2])),
+            ],
+        )
+        .unwrap();
+        let stream = stream::once(async move { Ok(batch) });
+        BitmapIndexPlugin::train_bitmap_index(
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream)),
+            store.as_ref(),
+        )
+        .await
+        .unwrap();
+
+        let red = OrderableScalarValue(ScalarValue::Utf8(Some("red".to_string())));
+        for (cache, kept_in_ram) in ram_and_below_ram_caches() {
+            let index = BitmapIndex::load(store.clone(), None, &cache, true)
+                .await
+                .unwrap();
+            let (budget, metrics) = budgeted();
+            let rows = index.load_bitmap(&red, Some(&metrics)).await.unwrap();
+            assert_eq!(rows.len(), Some(2));
+            assert_charge_while_held(&budget, kept_in_ram);
+            drop(rows);
+            assert_eq!(budget.reserved_bytes(), 0);
+
+            // A lookup lists the rows as it is read, so it keeps the charge
+            // until it is dropped.
+            let (budget, metrics) = budgeted();
+            let keys: ArrayRef = Arc::new(StringArray::from(vec!["blue"]));
+            let mut lookup = index.lookup(keys, &metrics).unwrap();
+            let batch = futures::TryStreamExt::try_next(&mut lookup)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.num_rows(), 1);
+            assert_charge_while_held(&budget, kept_in_ram);
+            drop(lookup);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
     }
 
     #[tokio::test]

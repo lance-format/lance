@@ -314,11 +314,18 @@ impl TableState {
 }
 
 /// A borrowed snapshot for embedders that expose their own manifest and refs.
+#[derive(Clone, Copy)]
 #[doc(hidden)]
 pub struct TableView<'a> {
     pub(crate) state: &'a TableState,
     pub(crate) manifest: &'a Arc<Manifest>,
     pub(crate) refs: &'a Refs,
+}
+
+impl<'a> From<&'a Table> for TableView<'a> {
+    fn from(table: &'a Table) -> Self {
+        table.view()
+    }
 }
 
 impl<'a> TableView<'a> {

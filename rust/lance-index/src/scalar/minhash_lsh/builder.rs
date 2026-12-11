@@ -146,6 +146,7 @@ impl SignatureSource<'_> {
             0,
             self.num_docs,
             rows_per_batch(signature_row_bytes(num_hashes)),
+            None,
         );
         let transform = &self.transform;
         let frag_reuse_index = self.frag_reuse_index.as_deref();
@@ -153,7 +154,7 @@ impl SignatureSource<'_> {
             .map(move |batch| {
                 let generator = generator.clone();
                 async move {
-                    let batch = batch?;
+                    let (batch, _) = batch?;
                     // Row id filtering needs the transform, which cannot move
                     // into the CPU task, so it runs here, one batch at a time;
                     // band keys are computed there.

@@ -260,6 +260,42 @@ impl TableState {
 }
 
 impl TableView<'_> {
+    pub(crate) async fn unregistered_blob_target(
+        &self,
+        uri: &str,
+    ) -> Result<(Arc<ObjectStore>, Path)> {
+        if !is_local_storage_uri(&self.state.uri)? && is_local_storage_uri(uri)? {
+            return Err(Error::invalid_input(format!(
+                "Remote dataset '{}' cannot read local external blob '{}'",
+                self.state.uri, uri
+            )));
+        }
+        let params = if let Some(params) =
+            matching_base_params(uri, self.state.base_store_params.as_deref())?
+        {
+            params
+        } else if is_same_storage_authority(
+            &self.state.uri,
+            self.state.initial_storage_options(),
+            uri,
+        )? {
+            self.state
+                .store_params
+                .as_deref()
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.state.independent_external_store_params()
+        };
+        let (store, path) = ObjectStore::from_uri_and_params_for_authorized_read(
+            self.state.session.store_registry(),
+            uri,
+            &params,
+        )
+        .await?;
+        Ok((store.for_external_blobs(), path))
+    }
+
     #[doc(hidden)]
     pub fn blob_base_path(&self, base_id: Option<u32>) -> Result<Path> {
         match base_id {

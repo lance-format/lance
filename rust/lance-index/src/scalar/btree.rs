@@ -11,7 +11,7 @@ use std::{
     cmp::Ordering,
     collections::HashMap,
     fmt::{Debug, Display},
-    ops::Bound,
+    ops::{Bound, Range},
     sync::{Arc, OnceLock},
 };
 
@@ -20,6 +20,7 @@ use super::{
     MetricsCollector, OldIndexDataFilter, SargableQuery, ScalarIndex, ScalarIndexParams,
     SearchOptions, SearchResult, compute_next_prefix, lookup_batch,
 };
+use crate::metrics::{Held, get_cached, get_or_load, get_reserved, reserve_index_load};
 use crate::scalar::registry::TrainingCriteria;
 use crate::{Index, IndexType};
 use crate::{
@@ -1739,19 +1740,29 @@ impl BTreeIndex {
     }
 
     /// Look up a page, reading and caching it on its own if it is not already
-    /// cached.
+    /// cached. The page keeps its read charge while the cache does not keep
+    /// it in RAM.
     async fn lookup_page(
         &self,
         page_number: u32,
         index_reader: LazyIndexReader,
         metrics: &dyn MetricsCollector,
-    ) -> Result<Arc<FlatIndex>> {
-        let result = self
-            .index_cache
-            .get_or_insert_with_key_hit(BTreePageKey { page_number }, move || async move {
-                self.read_page(page_number, index_reader, metrics).await
-            })
-            .await;
+    ) -> Result<Held<FlatIndex>> {
+        let estimate_reader = index_reader.clone();
+        let result = get_or_load(
+            &self.index_cache,
+            BTreePageKey { page_number },
+            metrics,
+            || async move {
+                estimate_reader
+                    .get()
+                    .await?
+                    .estimate_read(&[self.page_rows(page_number)], None)
+                    .await
+            },
+            move || async move { self.read_page(page_number, index_reader, metrics).await },
+        )
+        .await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
@@ -1793,23 +1804,47 @@ impl BTreeIndex {
         let mut results = Vec::with_capacity(missing.len());
         for chunk in missing.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
             let reader = index_reader.get().await?;
+            // Held until the chunk's pages are evaluated and dropped.
+            let _reservation = reserve_index_load(metrics, || {
+                let pages = chunk
+                    .iter()
+                    .map(|matches| self.page_rows(matches.page_id()))
+                    .collect::<Vec<_>>();
+                let reader = reader.clone();
+                async move { reader.estimate_read(&pages, None).await }
+            })
+            .await;
+            let cache_enabled = self.cache_enabled();
+            let mut cached = Vec::with_capacity(chunk.len());
+            for matches in chunk {
+                cached.push(if cache_enabled {
+                    self.get_reserved_page(matches.page_id(), metrics).await?
+                } else {
+                    None
+                });
+            }
             let batch_numbers = chunk
                 .iter()
-                .map(|matches| matches.page_id() as u64)
+                .zip(&cached)
+                .filter(|(_, cached)| cached.is_none())
+                .map(|(matches, _)| matches.page_id() as u64)
                 .collect::<Vec<_>>();
-            let batches = reader
-                .read_record_batches(&batch_numbers, self.batch_size)
-                .await?;
-            metrics.record_batch_read();
-            if batches.len() != chunk.len() {
+            let batches = if batch_numbers.is_empty() {
+                Vec::new()
+            } else {
+                metrics.record_batch_read();
+                reader
+                    .read_record_batches(&batch_numbers, self.batch_size)
+                    .await?
+            };
+            if batches.len() != batch_numbers.len() {
                 return Err(Error::internal(format!(
                     "index reader returned {} batches for {} requested pages",
                     batches.len(),
-                    chunk.len()
+                    batch_numbers.len()
                 )));
             }
 
-            let cache_enabled = self.cache_enabled();
             if !cache_enabled && self.batch_remapper.is_none() {
                 for (&matches, serialized_page) in chunk.iter().zip(batches) {
                     let page_number = matches.page_id();
@@ -1822,38 +1857,51 @@ impl BTreeIndex {
                 }
                 continue;
             }
-            let page_tasks =
-                chunk
-                    .iter()
-                    .copied()
-                    .zip(batches)
-                    .map(|(matches, serialized_page)| async move {
-                        let page_number = matches.page_id();
-                        if !cache_enabled {
-                            metrics.record_index_cache_miss();
-                            let subindex = self
-                                .build_page(page_number, serialized_page, metrics)
-                                .await?;
-                            return Ok::<_, Error>((Arc::new(subindex), matches));
-                        }
-                        let (subindex, was_cached) = self
-                            .index_cache
-                            .get_or_insert_with_key_hit(
-                                BTreePageKey { page_number },
-                                move || async move {
-                                    let compacted =
-                                        FlatIndex::compact_batch_for_cache(serialized_page)?;
-                                    self.build_page(page_number, compacted, metrics).await
-                                },
-                            )
+            let mut batches = batches.into_iter();
+            let page_tasks = chunk
+                .iter()
+                .copied()
+                .zip(cached)
+                .map(|(matches, cached)| {
+                    let serialized_page = match cached {
+                        Some(_) => None,
+                        None => batches.next(),
+                    };
+                    (matches, cached, serialized_page)
+                })
+                .map(|(matches, cached, serialized_page)| async move {
+                    if let Some(page) = cached {
+                        metrics.record_index_cache_hit();
+                        return Ok::<_, Error>((page, matches));
+                    }
+                    let serialized_page = serialized_page
+                        .ok_or_else(|| Error::internal("index reader returned too few batches"))?;
+                    let page_number = matches.page_id();
+                    if !cache_enabled {
+                        metrics.record_index_cache_miss();
+                        let subindex = self
+                            .build_page(page_number, serialized_page, metrics)
                             .await?;
-                        if was_cached {
-                            metrics.record_index_cache_hit();
-                        } else {
-                            metrics.record_index_cache_miss();
-                        }
-                        Ok::<_, Error>((subindex, matches))
-                    });
+                        return Ok::<_, Error>((Arc::new(subindex), matches));
+                    }
+                    let (subindex, was_cached) = self
+                        .index_cache
+                        .get_or_insert_with_key_hit(
+                            BTreePageKey { page_number },
+                            move || async move {
+                                let compacted =
+                                    FlatIndex::compact_batch_for_cache(serialized_page)?;
+                                self.build_page(page_number, compacted, metrics).await
+                            },
+                        )
+                        .await?;
+                    if was_cached {
+                        metrics.record_index_cache_hit();
+                    } else {
+                        metrics.record_index_cache_miss();
+                    }
+                    Ok::<_, Error>((subindex, matches))
+                });
             // Build concurrently within one bounded chunk, then consume each
             // page before polling the next result. The callback can therefore
             // append to shared buffers without retaining all missing pages.
@@ -1864,6 +1912,11 @@ impl BTreeIndex {
             }
         }
         Ok(results)
+    }
+
+    /// The rows of page `page_number` in its pages file.
+    fn page_rows(&self, page_number: u32) -> Range<usize> {
+        page_reader::page_rows(page_number, self.batch_size)
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -1985,14 +2038,27 @@ impl BTreeIndex {
         slots.get_or_prepare(page_number, &self.index_cache)
     }
 
-    async fn get_cached_page(&self, page_number: u32) -> Result<Option<Arc<FlatIndex>>> {
-        match self.page_cache_key(page_number)? {
-            Some(key) => Ok(self.index_cache.get_with_key(key).await),
-            None => Ok(self
-                .index_cache
-                .get_with_key(&BTreePageKey { page_number })
-                .await),
-        }
+    async fn get_cached_page(
+        &self,
+        page_number: u32,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<Arc<FlatIndex>>> {
+        Ok(match self.page_cache_key(page_number)? {
+            Some(key) => get_cached(&self.index_cache, key, metrics).await,
+            None => get_cached(&self.index_cache, &BTreePageKey { page_number }, metrics).await,
+        })
+    }
+
+    /// [`get_reserved`] for page `page_number`.
+    async fn get_reserved_page(
+        &self,
+        page_number: u32,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<Arc<FlatIndex>>> {
+        Ok(match self.page_cache_key(page_number)? {
+            Some(key) => get_reserved(&self.index_cache, key, metrics).await,
+            None => get_reserved(&self.index_cache, &BTreePageKey { page_number }, metrics).await,
+        })
     }
 
     fn evaluate_pages_stream<'a, T: Send + 'a, Q: PageQuery + 'a>(
@@ -2021,7 +2087,9 @@ impl BTreeIndex {
                         }
                         if cache_enabled {
                             if let Some(query) = pages.next() {
-                                if let Some(page) = self.get_cached_page(query.page_id()).await? {
+                                if let Some(page) =
+                                    self.get_cached_page(query.page_id(), metrics).await?
+                                {
                                     metrics.record_index_cache_hit();
                                     let result = evaluate(&page, query)?;
                                     return Ok(Some((
@@ -2530,7 +2598,7 @@ impl BTreeIndex {
             let m = pages[0];
             let page_id = m.page_id();
             let prepared = PreparedPageQuery::new(query, &self.data_type, false);
-            if cache_enabled && let Some(page) = self.get_cached_page(page_id).await? {
+            if cache_enabled && let Some(page) = self.get_cached_page(page_id, metrics).await? {
                 metrics.record_index_cache_hit();
                 return Self::evaluate_page_matches(
                     &page,
@@ -2582,7 +2650,7 @@ impl BTreeIndex {
         let mut missing: Vec<Matches> = Vec::new();
         for m in pages {
             let page_id = m.page_id();
-            if cache_enabled && let Some(page) = self.get_cached_page(page_id).await? {
+            if cache_enabled && let Some(page) = self.get_cached_page(page_id, metrics).await? {
                 metrics.record_index_cache_hit();
                 results.push(Self::evaluate_page_matches(
                     &page,
@@ -4206,6 +4274,42 @@ mod tests {
             dict("a", DataType::Int16).cmp(&OrderableScalarValue(ScalarValue::Null)),
             Ordering::Greater
         );
+    }
+
+    /// A page looked up on its own keeps its read charge while its keys are
+    /// checked, unless the cache keeps it in RAM.
+    #[tokio::test]
+    async fn test_looked_up_page_keeps_its_charge_while_held() {
+        use crate::scalar::budget_test_util::{
+            assert_charge_while_held, budgeted, ram_and_below_ram_caches,
+        };
+        let tmpdir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let stream = gen_batch()
+            .col("value", array::step::<Float32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(100), BatchCount::from(2));
+        train_btree_index(stream, store.as_ref(), 100, None, None)
+            .await
+            .unwrap();
+
+        for (cache, kept_in_ram) in ram_and_below_ram_caches() {
+            let index = BTreeIndex::load(store.clone(), None, &cache, true)
+                .await
+                .unwrap();
+            let (budget, metrics) = budgeted();
+            let page = index
+                .lookup_page(1, index.page_reader(), &metrics)
+                .await
+                .unwrap();
+            assert_charge_while_held(&budget, kept_in_ram);
+            drop(page);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
     }
 
     #[tokio::test]
