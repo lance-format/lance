@@ -3199,6 +3199,174 @@ mod tests {
         assert!(ids_where(&restored, "value = 555").await.is_empty());
     }
 
+    #[rstest::rstest]
+    #[case::receipt_present(false)]
+    #[case::receipt_missing(true)]
+    #[tokio::test]
+    async fn test_v0_staged_btree_does_not_claim_restored_values(#[case] remove_receipt: bool) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("sibling".into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let first = CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::BTree, &params)
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let mut restored = dataset.clone();
+        let mut later = rewrite_values(dataset, dir.as_str(), 1, &[3], &[Some(555)]).await;
+        let second = CreateIndexBuilder::new(&mut later, &["value"], IndexType::BTree, &params)
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let merged = later
+            .merge_existing_index_segments(vec![first, second])
+            .await
+            .unwrap();
+        let uuid = merged.uuid;
+        assert_eq!(merged.dataset_version, restored.version_id());
+        if remove_receipt {
+            let receipt = later
+                .indice_files_dir(&merged)
+                .unwrap()
+                .join(uuid.to_string())
+                .join(super::super::provenance::STAGED_COVERAGE_FILE);
+            later
+                .object_store_for_index(&merged)
+                .await
+                .unwrap()
+                .delete(&receipt)
+                .await
+                .unwrap();
+        }
+
+        restored.restore().await.unwrap();
+        compact_files(
+            &mut restored,
+            CompactionOptions {
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let reuse = restored
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut destinations = RoaringBitmap::from_iter([0, 1]);
+        reuse.remap_fragment_bitmap(&mut destinations).unwrap();
+        assert_eq!(destinations.len(), 1);
+        assert_eq!(&destinations, restored.fragment_bitmap().as_ref());
+
+        restored
+            .commit_existing_index_segments(SCALAR_INDEX, "value", vec![merged])
+            .await
+            .unwrap();
+        assert!(
+            segments(&restored, SCALAR_INDEX)
+                .await
+                .iter()
+                .filter(|segment| segment.uuid == uuid)
+                .all(|segment| segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|bitmap| bitmap.is_disjoint(&destinations)))
+        );
+        for (filter, expected) in [("value = 53", &[53][..]), ("value = 555", &[][..])] {
+            let mut scan = restored.scan();
+            scan.use_scalar_index(false)
+                .filter(filter)
+                .unwrap()
+                .project(&["id"])
+                .unwrap();
+            let flat = scan.try_into_batch().await.unwrap();
+            assert_eq!(
+                flat["id"].as_primitive::<Int32Type>().values().as_ref(),
+                expected
+            );
+            assert_eq!(ids_where(&restored, filter).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v0_staged_publication_checks_coverage_again_after_concurrent_trim() {
+        use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
+        use crate::index::api::IntoIndexSegment;
+
+        let dir = TempStrDir::default();
+        let mut current = write_dataset(dir.as_str(), 100, 50).await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        current
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("sibling".into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let staged = CreateIndexBuilder::new(&mut current, &["value"], IndexType::BTree, &params)
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        compact_files(
+            &mut current,
+            CompactionOptions {
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut stale = current.clone();
+        let (transaction, requires_unchanged_snapshot) =
+            super::super::lifecycle::decide_segment_commit(
+                &stale,
+                SCALAR_INDEX,
+                "value",
+                vec![staged.clone().into_index_segment().unwrap()],
+            )
+            .await
+            .unwrap();
+        let Operation::CreateIndex { new_indices, .. } = transaction.operation else {
+            panic!("expected a staged index commit");
+        };
+        assert!(requires_unchanged_snapshot);
+        assert_eq!(new_indices[0].fragment_bitmap, staged.fragment_bitmap);
+
+        current.drop_index("sibling").await.unwrap();
+        cleanup_frag_reuse_index(&mut current).await.unwrap();
+        let trimmed = current
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(trimmed.details.versions.is_empty());
+        stale
+            .commit_existing_index_segments(SCALAR_INDEX, "value", vec![staged])
+            .await
+            .unwrap();
+        assert!(stale.version_id() > current.version_id());
+        assert!(coverage(&segments(&stale, SCALAR_INDEX).await).is_empty());
+        assert_eq!(ids_where(&stale, "value = 53").await, vec![53]);
+    }
+
     async fn overlay_value(dataset: &Dataset) -> Dataset {
         use crate::dataset::transaction::Transaction;
         use crate::dataset::write::CommitBuilder;
@@ -3234,6 +3402,106 @@ mod tests {
             ))
             .await
             .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::merge_keeps_pre_overlay_entries(false)]
+    #[case::build_indexes_overlay_values(true)]
+    #[tokio::test]
+    async fn test_v0_staged_btree_coverage_after_overlay_is_folded(
+        #[case] build_after_overlay: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        for (column, name) in [("id", "sibling"), ("value", SCALAR_INDEX)] {
+            dataset
+                .create_index(
+                    &[column],
+                    IndexType::BTree,
+                    Some(name.into()),
+                    &params,
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        let mut current = overlay_value(&dataset).await;
+        let staged = if build_after_overlay {
+            CreateIndexBuilder::new(&mut current, &["value"], IndexType::BTree, &params)
+                .execute_uncommitted()
+                .await
+                .unwrap()
+        } else {
+            let registered = segments(&current, SCALAR_INDEX).await;
+            assert_eq!(coverage(&registered), RoaringBitmap::from_iter([0, 1]));
+            current
+                .merge_existing_index_segments(registered)
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            staged.dataset_version == current.version_id(),
+            build_after_overlay
+        );
+        assert_eq!(
+            staged.fragment_bitmap,
+            Some(RoaringBitmap::from_iter([0, 1]))
+        );
+
+        compact_files(
+            &mut current,
+            CompactionOptions {
+                defer_index_remap: true,
+                max_overlays_per_fragment: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            current
+                .fragments()
+                .iter()
+                .all(|fragment| fragment.overlays.is_empty())
+        );
+        let mut destination = RoaringBitmap::from_iter([0, 1]);
+        current
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .unwrap()
+            .remap_fragment_bitmap(&mut destination)
+            .unwrap();
+        assert_eq!(destination.len(), 1);
+        assert_eq!(&destination, current.fragment_bitmap().as_ref());
+        current.drop_index(SCALAR_INDEX).await.unwrap();
+        current
+            .commit_existing_index_segments(SCALAR_INDEX, "value", vec![staged])
+            .await
+            .unwrap();
+
+        for (filter, expected) in [("value = 53", &[][..]), ("value = 999", &[53][..])] {
+            let mut scan = current.scan();
+            scan.use_scalar_index(false)
+                .filter(filter)
+                .unwrap()
+                .project(&["id"])
+                .unwrap();
+            let flat = scan.try_into_batch().await.unwrap();
+            assert_eq!(
+                flat["id"].as_primitive::<Int32Type>().values().as_ref(),
+                expected
+            );
+            assert_eq!(ids_where(&current, filter).await, expected, "{filter}");
+        }
+        let expected = if build_after_overlay {
+            destination
+        } else {
+            RoaringBitmap::new()
+        };
+        assert_eq!(coverage(&segments(&current, SCALAR_INDEX).await), expected);
     }
 
     #[rstest::rstest]
