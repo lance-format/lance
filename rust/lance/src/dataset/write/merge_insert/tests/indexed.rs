@@ -3160,6 +3160,53 @@ async fn test_indexed_merge_provider_scans_must_share_a_snapshot() {
     assert_eq!(rows, vec![(2, 200)]);
 }
 
+/// The plan path scans a provider once per attempt, so neither sizing the
+/// source nor planning a second orientation (which FirstSeen deduplicates
+/// through its own scan) can consume rows the merge then misses. A second scan
+/// of this provider is empty, which would delete every target row.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_plan_merge_provider_scans_must_share_a_snapshot(
+    #[values(SourceDedupeBehavior::Fail, SourceDedupeBehavior::FirstSeen)]
+    dedupe: SourceDedupeBehavior,
+) {
+    let test_dir = TempStrDir::default();
+    let initial = record_batch!(("id", UInt32, [2, 3]), ("value", UInt32, [20, 30])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(initial.clone())], initial.schema()),
+        test_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    let source = record_batch!(("id", UInt32, [2]), ("value", UInt32, [200])).unwrap();
+    let scan_count = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn TableProvider> = Arc::new(ChangingScanProvider {
+        first_batch: source,
+        scan_count: scan_count.clone(),
+    });
+
+    let (dataset, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .source_dedupe_behavior(dedupe)
+        .try_build()
+        .unwrap()
+        .execute_provider(provider)
+        .await
+        .unwrap();
+
+    assert_eq!(scan_count.load(Ordering::SeqCst), 1);
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_deleted_rows, 1);
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch["id"].as_primitive::<UInt32Type>().value(0), 2);
+    assert_eq!(batch["value"].as_primitive::<UInt32Type>().value(0), 200);
+}
+
 #[rstest::rstest]
 #[case::single_key(vec!["key".to_string()], Some(1))]
 #[case::null_key(vec!["key".to_string()], None)]
