@@ -362,9 +362,48 @@ New versions are created by writes (append/overwrite/index operations).</p>
 <p>If a local branch deletion reports a path conflict and the branch is still listed, resolve the conflicting path and retry the delete. If cleanup failed after Lance removed the branch reference, ordinary deletion reports that the branch does not exist. To finish cleanup from Rust, resolve the conflict, coordinate with other writers to keep the name unused, verify that the branch is still absent, then call <code>Dataset::force_delete_branch</code>.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>Branches hold references to data files. Lance ensures that cleanup does not delete files still referenced by any branch.</p>
+<p>When cleaning a parent branch, Lance retains files needed by descendant
+branches in the same dataset root. This protection does not discover shallow
+clones at separate dataset URIs.</p>
 <p>Delete unused branches to allow their referenced files to be cleaned up by <code>cleanup_old_versions()</code>.</p>
 </div>
+<h2 id="shallow-clones-and-cleanup">Shallow clones and cleanup<a class="headerlink" href="#shallow-clones-and-cleanup" title="Permanent link">&para;</a></h2>
+<div class="admonition warning">
+<p class="admonition-title">Warning</p>
+<p>A shallow clone shares its source's data files. The source does not track
+external clones, so running <code>cleanup_old_versions()</code> on the source can delete
+files the clone still needs. The clone's next read of those files then fails
+with a not-found error. The same limitation applies to automatic cleanup.</p>
+</div>
+<p>Prefer a <a href="#branches">branch</a> when both lines of work can share a dataset root.
+For a shallow clone at a separate URI, create a tag on the source <strong>before</strong>
+cloning and retain that tag for as long as the clone needs the shared files:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">lance</span>
+</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>
+</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="n">source</span> <span class="o">=</span> <span class="n">lance</span><span class="o">.</span><span class="n">dataset</span><span class="p">(</span><span class="s2">"./source.lance"</span><span class="p">)</span>
+</span><span id="__span-12-4"><a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a><span class="n">source</span><span class="o">.</span><span class="n">tags</span><span class="o">.</span><span class="n">create</span><span class="p">(</span><span class="s2">"clone-snapshot"</span><span class="p">,</span> <span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="n">source</span><span class="o">.</span><span class="n">version</span><span class="p">))</span>
+</span><span id="__span-12-5"><a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a><span class="n">clone</span> <span class="o">=</span> <span class="n">source</span><span class="o">.</span><span class="n">shallow_clone</span><span class="p">(</span><span class="s2">"./clone.lance"</span><span class="p">,</span> <span class="s2">"clone-snapshot"</span><span class="p">)</span>
+</span><span id="__span-12-6"><a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a>
+</span><span id="__span-12-7"><a id="__codelineno-12-7" name="__codelineno-12-7" href="#__codelineno-12-7"></a><span class="c1"># Keep tagged snapshots while cleaning other old versions on the source.</span>
+</span><span id="__span-12-8"><a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a><span class="n">source</span><span class="o">.</span><span class="n">cleanup_old_versions</span><span class="p">(</span><span class="n">error_if_tagged_old_versions</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+</span></code></pre></div>
+<p>Coordinate tag creation and cloning with source cleanup: a tag cannot recover
+files that cleanup has already removed or selected for deletion. For a named
+source branch, tag its explicit <code>(branch_name, version)</code> reference instead.
+<code>error_if_tagged_old_versions=False</code> skips tagged versions; it does not authorize
+deleting them. Its default, <code>True</code>, stops cleanup if a tagged version would
+otherwise qualify for removal.</p>
+<p>Do not move or delete the source tag while the clone still depends on it. A tag
+in the clone protects only the clone's own history; it does not protect files
+on the source. If the source itself shares files with another dataset, retain
+the corresponding tags on every dataset that owns shared files as well.
+The source data must remain available: tags do not protect against deleting
+the source storage or forcibly deleting a source branch.</p>
+<p>After deleting the clone, or replacing it with an independent copy made with
+<code>deep_clone()</code>, release the tag so source cleanup can reclaim the files:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="c1"># Only after no clone needs this snapshot's shared files.</span>
+</span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a><span class="n">source</span><span class="o">.</span><span class="n">tags</span><span class="o">.</span><span class="n">delete</span><span class="p">(</span><span class="s2">"clone-snapshot"</span><span class="p">)</span>
+</span></code></pre></div>
       </article>
 
       <div class="ld-pagenav">
@@ -386,6 +425,7 @@ New versions are created by writes (append/overwrite/index operations).</p>
       <a class="ld-toc__h3" href="#create-and-checkout-branches">Create and checkout branches</a>
       <a class="ld-toc__h3" href="#list-branches">List branches</a>
       <a class="ld-toc__h3" href="#delete-a-branch">Delete a branch</a>
+      <a class="ld-toc__h2" href="#shallow-clones-and-cleanup">Shallow clones and cleanup</a>
     </aside>
   </main>
 
