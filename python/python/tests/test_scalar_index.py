@@ -1132,6 +1132,52 @@ def test_code_analyzer_full_text_search_with_identifier_splitting(tmp_path):
     assert params["remove_stop_words"] is False
 
 
+@pytest.mark.parametrize("fully_indexed", [True, False], ids=["full", "partial"])
+def test_code_analyzer_explicit_fuzziness(tmp_path, fully_indexed):
+    table = pa.table(
+        {
+            "id": range(6),
+            "code": [
+                "getUserName",
+                "unrelated",
+                None,
+                "get_user_name",
+                "get_user_age",
+                None,
+            ],
+        }
+    )
+    ds = lance.write_dataset(table.slice(0, 3), tmp_path)
+    if fully_indexed:
+        ds.insert(table.slice(3))
+    ds.create_scalar_index("code", "INVERTED", analyzer="code", split_identifiers=True)
+    if not fully_indexed:
+        ds.insert(table.slice(3))
+        assert ds.stats.index_stats("code_idx")["num_unindexed_rows"] == 3
+
+    def match(text, distance):
+        return MatchQuery(
+            text, "code", operator=FullTextOperator.AND, fuzziness=distance
+        )
+
+    def matching_ids(query):
+        rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
+        return sorted(rows["id"].to_pylist())
+
+    assert matching_ids(match("getUserName", 0)) == [0, 3]
+    assert matching_ids(match("getUserName", 1)) == [0, 3]
+    assert matching_ids(match("getUsrName", 1)) == [0, 3]
+    assert matching_ids(match("GET", 1)) == [0, 3, 4]
+    any_subword = MatchQuery(
+        "getUsrName", "code", operator=FullTextOperator.OR, fuzziness=1
+    )
+    assert matching_ids(any_subword) == [0, 3, 4]
+    compound = BooleanQuery(
+        [(Occur.MUST, match("GET", 1)), (Occur.MUST_NOT, match("getUsrName", 1))]
+    )
+    assert matching_ids(compound) == [4]
+
+
 def test_code_analyzer_operator_search_matches_rust_turbofish(tmp_path):
     table = pa.table(
         {
@@ -2475,6 +2521,10 @@ def test_fts_ngram_tokenizer(tmp_path):
 
     results = ds.to_table(full_text_query="lan")
     assert results.num_rows == 2
+    assert set(results["text"].to_pylist()) == {"lance database", "lance is cool"}
+
+    fuzzy = MatchQuery("LANXE", "text", fuzziness=1, operator=FullTextOperator.AND)
+    results = ds.to_table(full_text_query=fuzzy)
     assert set(results["text"].to_pylist()) == {"lance database", "lance is cool"}
 
     results = ds.to_table(full_text_query="the")
