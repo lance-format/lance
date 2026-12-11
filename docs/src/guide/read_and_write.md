@@ -889,7 +889,8 @@ array_any_match(detections, d -> d.label = 'car' AND d.confidence > 0.9)
 Lance rewrites it to the `any_element` call above, so the two behave the same.
 `any_match` is an alias, and fields can also be written `d['label']`. The lambda
 has one parameter, and its body may only refer to that parameter's fields.
-Other lambdas, such as in `array_filter`, are not supported in filters.
+`array_filter` also accepts an element predicate, as described below. Other
+lambda functions and lambdas nested inside a predicate body are not supported.
 
 A `listelement` scalar index on the list column answers `any_element` filters
 from the index. Its `keys` name the element fields it indexes, in order:
@@ -918,6 +919,55 @@ and recreate it.
     The `listelement` index is an experimental format feature. Its files may
     change incompatibly; after such a change the index must be rebuilt, but the
     data itself is never rewritten.
+
+### Filtering elements within a list
+
+!!! warning "Experimental API"
+
+    `filter_elements` and the `array_filter` lambda syntax are experimental
+    and may change incompatibly in future releases.
+
+Use `filter_elements` to keep matching elements inside each `list<struct>` row:
+
+```python
+cars = "filter_elements(detections, 'label = ''car'' AND confidence > 0.9')"
+table = dataset.to_table(columns={"cars": cars})
+```
+
+In row filters, the equivalent lambda form needs no nested quoting:
+
+```sql
+array_length(array_filter(detections, d -> d.label = 'car' AND d.confidence > 0.9)) > 0
+```
+
+Only TRUE keeps an element; FALSE and NULL discard it. Element order and
+duplicates are preserved. A NULL list stays NULL; an empty list or a list
+without matches returns an empty list. A NULL struct element reads as NULL in
+every field, so `d.label IS NULL` can retain it. Nested struct fields are
+supported, including fields below NULL structs.
+
+The predicate follows the same field-scope and immutable-function rules as
+`any_element`. List and LargeList retain their type and item metadata.
+FixedSizeList returns a variable-length List because filtering changes row
+lengths. Primitive element types are not supported.
+
+Filtered lists can be composed and used in row filters or updates:
+
+```python
+table = dataset.to_table(filter=f"array_length({cars}) > 0")
+dataset.update({"detections": cars}, where="width >= 1920")
+```
+
+```sql
+filter_elements(filter_elements(detections, 'label = ''car'''), 'confidence > 0.9')
+```
+
+Filtering elements evaluates the list values; it does not use a `listelement`
+index to construct the returned list.
+
+The lambda rewrite described here applies to row filters. Projection expressions
+using DataFusion's native lambda functions retain their existing behavior; use
+`filter_elements` in projections and updates for the semantics described above.
 
 ### Random read
 
