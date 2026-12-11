@@ -208,7 +208,19 @@ pub fn bounded_page_decode_bytes(
             Some(Layout::ConstantLayout(layout))
                 if layout.num_rep_values == 0 && layout.num_def_values <= page.num_rows =>
             {
-                (0, 0)
+                // A buffered scalar contains the Arrow value buffers of
+                // one row. Variable-width decoding can copy its value into
+                // every selected row, including when the file stores it once.
+                let scalar_bytes = match (
+                    width,
+                    &layout.inline_value,
+                    page.buffer_offsets_and_sizes.as_ref(),
+                ) {
+                    (None, None, [(_, bytes)] | [(_, bytes), _, _]) => *bytes,
+                    (None, Some(inline), _) => inline.len() as u64,
+                    _ => 0,
+                };
+                (scalar_bytes.saturating_mul(selected), 0)
             }
             _ => {
                 return Err(Error::backpressure(
@@ -472,12 +484,53 @@ fn count_dictionary(
     Ok((dictionary_workspace, largest))
 }
 
-#[cfg(all(test, feature = "zstd"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
+    #[test]
+    fn constant_string_count_charges_the_repeated_value() {
+        use crate::format::EncodingUtils;
+        use crate::repdef::DefinitionInterpretation;
+        use arrow_array::{ArrayRef, StringArray};
+        use std::sync::Arc;
+
+        let value = "region-west".repeat(64);
+        let scalar: ArrayRef = Arc::new(StringArray::from_iter_values([value.as_str()]));
+        let encoded =
+            Bytes::from(lance_arrow::scalar::encode_scalar_value_buffer(&scalar).unwrap());
+        let size = encoded.len() as u64;
+        let page = PageInfo {
+            num_rows: 256,
+            priority: 0,
+            encoding: EncodingUtils::constant_layout(
+                &[DefinitionInterpretation::AllValidItem],
+                None,
+            )
+            .into(),
+            buffer_offsets_and_sizes: Arc::from([(0, size)]),
+        };
+        let rows = 64..192;
+        let expected_values = (rows.end - rows.start) * value.len() as u64;
+        let measure = |budget| {
+            bounded_page_decode_bytes(
+                &DataType::Utf8,
+                &page,
+                rows.clone(),
+                size,
+                budget,
+                |range| Ok(encoded.slice(range.start as usize..range.end as usize)),
+                || Ok(()),
+            )
+        };
+        assert!(measure(64 << 10).unwrap_err().is_backpressure());
+        let (_, output) = measure(512 << 10).unwrap();
+        assert!(output >= expected_values);
+    }
+
+    #[cfg(feature = "zstd")]
     fn raw_frame(size: usize, include_size: bool) -> Vec<u8> {
+        use std::io::Write;
         let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
         encoder.include_contentsize(include_size).unwrap();
         encoder.set_pledged_src_size(Some(size as u64)).unwrap();
@@ -486,6 +539,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "zstd")]
     fn counts_every_raw_zstd_frame_even_with_a_declared_first_size() {
         let mut encoded = raw_frame(2048, true);
         assert_eq!(
@@ -510,6 +564,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "zstd")]
     fn refuses_a_large_declared_zstd_output_before_decode() {
         let encoded = (128u64 << 20).to_le_bytes();
         let config = CompressionConfig::new(CompressionScheme::Zstd, None);
