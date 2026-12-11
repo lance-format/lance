@@ -321,7 +321,14 @@ impl<'a> Selector<'a> {
                 Path::ArrayIndices(array_indices) => {
                     self.select_array_values_by_indices(item, array_indices)?;
                 }
-                _ => todo!(),
+                // The callers dispatch Root, Current, FilterExpr, and Expr
+                // before this method runs. Reaching one here is an internal
+                // error, so return an error instead of panicking.
+                Path::Root | Path::Current | Path::FilterExpr(_) | Path::Expr(_) => {
+                    return Err(Error::Message(format!(
+                        "unsupported JSONPath segment in item selection: {path}"
+                    )));
+                }
             }
         }
         Ok(true)
@@ -904,7 +911,10 @@ fn elements_at<'a>(
 #[cfg(test)]
 mod tests {
     use super::Selector;
+    use crate::Error;
+    use crate::core::JsonbItem;
     use crate::jsonpath::parse_json_path;
+    use crate::jsonpath::{Expr, Path, PathValue};
     use crate::{OwnedJsonb, RawJsonb};
 
     #[test]
@@ -922,5 +932,26 @@ mod tests {
             reads <= 8,
             "index union read {reads} JEntries for an 8-element prefix"
         );
+    }
+
+    #[test]
+    fn select_by_path_rejects_caller_dispatched_segments() {
+        let array: OwnedJsonb = "[1, 2]".parse().unwrap();
+        let raw = array.as_raw();
+        let paths = [
+            Path::Root,
+            Path::Current,
+            Path::FilterExpr(Box::new(Expr::Value(Box::new(PathValue::Null)))),
+            Path::Expr(Box::new(Expr::Value(Box::new(PathValue::Null)))),
+        ];
+        let mut selector = Selector::new(raw);
+        for path in &paths {
+            selector.items.push_front(JsonbItem::Null);
+            let err = selector.select_by_path(path).unwrap_err();
+            assert!(
+                matches!(err, Error::Message(ref msg) if msg.contains("unsupported JSONPath segment")),
+                "unexpected error: {err}"
+            );
+        }
     }
 }
