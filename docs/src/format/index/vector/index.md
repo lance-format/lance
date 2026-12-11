@@ -49,15 +49,13 @@ Here are the commonly used combinations:
 
 ### Versioning
 
-The Lance vector index format has gone through 3 versions so far.
-This document currently only records version 3 which is the latest version.
-The specific version of the vector index is recorded in the `index_version` field of the generic [index metadata](../index.md#loading-an-index).
+The `index_version` field of the generic [index metadata](../index.md#loading-an-index)
+records the compatibility version of a vector index segment.
 
-`index_version` also tracks the row domain of the auxiliary file's `_rowid`
-or `_rowaddr` column. From version 3 onward, a segment stores the physical row
-address (`fragment_id << 32 | offset`) of each vector in `_rowaddr` instead of the
-dataset's logical row id in `_rowid`. A segment persisted below version 3 stores
-row ids throughout, and merging never combines segments of differing domain.
+For vector index layouts through version 3, the version also tracks the row
+domain. Version 3 stores physical row addresses (`fragment_id << 32 | offset`)
+in `_rowaddr`. Earlier versions store the dataset's logical row identifiers in
+`_rowid`. Merging never combines segments of differing row domains.
 
 ## IVF TurboQuant
 
@@ -68,8 +66,8 @@ metadata. The auxiliary file `auxiliary.idx` uses the IVF partition offsets to
 locate each partition's packed rows and their row identifiers.
 
 For an indexed dimension `dimension` and a total bit width `num_bits`, the
-auxiliary file has the following schema. Row identifiers follow the segment's
-row domain.
+auxiliary file has the following schema. TurboQuant stores logical row
+identifiers in `_rowid` at compatibility version 4.
 
 ```python
 pa.schema([
@@ -98,7 +96,9 @@ vector's coordinate. The high bit gives the sign of the Gaussian projection
 of the residual (one for a nonnegative value). Unused high bits of the last
 byte are zero. A zero vector has an all-zero packed row.
 
-The estimated inner product is the dot product of the rotated query with the
+For cosine search, L2-normalize the query before applying the rotation.
+For dot search, rotate the query at its original magnitude. The estimated
+inner product is the dot product of the rotated query with the
 selected centroids plus the signed sum of its Gaussian projections, scaled by
 the residual norm times the square root of pi over two, divided by dimension.
 The estimate is multiplied by the original vector norm, and the index distance
