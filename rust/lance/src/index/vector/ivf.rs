@@ -42,7 +42,6 @@ use arrow_array::{
 };
 use arrow_buffer::MutableBuffer;
 use arrow_schema::{DataType, Schema};
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::TryFutureExt;
 use futures::{
@@ -58,6 +57,7 @@ use lance_core::{
     utils::parse::parse_env_as_bool,
     utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS},
 };
+use lance_derive::async_trait;
 use lance_encoding::decoder::FilterExpression;
 use lance_file::{
     format::MAGIC,
@@ -148,11 +148,13 @@ mod compatibility;
 mod coreset_algo;
 pub mod io;
 mod partition_serde;
+pub(crate) mod search_memory;
 mod shape;
 mod streaming_hamming;
 pub mod v2;
 
-pub(crate) use compatibility::{VectorQueryContract, validate_committed_vector_segments};
+pub use compatibility::VectorQueryContract;
+pub(crate) use compatibility::validate_committed_vector_segments;
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
 
 // Cache wrapper for vector index trait objects
@@ -855,6 +857,11 @@ pub(crate) async fn optimize_vector_indices(
             index_type_string(sub_index_type, quantization_type)
         )));
     }
+    // Refuse to merge a segment search cannot read, before any output file.
+    let num_to_merge = options.num_indices_to_merge.unwrap_or(1);
+    for index in existing_indices.iter().rev().take(num_to_merge) {
+        check_legacy_segment_readable(index.as_ref())?;
+    }
     // The legacy writers keep every posting of the segments they merge. With
     // stable row ids an updated row keeps its id in its new fragment, so its
     // old entry would stay in the index next to the new one.
@@ -1220,6 +1227,24 @@ pub(crate) async fn optimize_vector_indices_v2(
     };
 
     Ok((new_uuid, summary.indices_merged, summary.files))
+}
+
+/// Fails for a legacy IVF_PQ segment whose 4-bit codes search cannot read,
+/// see [`PQIndex::check_codes_readable`].
+pub(crate) fn check_legacy_segment_readable(index: &dyn VectorIndex) -> Result<()> {
+    let Some(segment) = index.as_any().downcast_ref::<IVFIndex>() else {
+        return Ok(());
+    };
+    let Some(pq) = segment.sub_index.as_any().downcast_ref::<PQIndex>() else {
+        return Ok(());
+    };
+    pq.check_codes_readable().map_err(|err| match err {
+        Error::NotSupported { source, .. } => Error::not_supported(format!(
+            "optimizing vector index segment {}: {source}",
+            segment.uuid
+        )),
+        other => other,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2290,7 +2315,7 @@ impl RemapPageTask {
             .push(page.row_ids.as_ref().unwrap().len() as u32);
         let original_pq = transpose(
             page.code.as_ref().unwrap(),
-            page.pq.code_dim(),
+            page.code_bytes_per_vector(),
             page.row_ids.as_ref().unwrap().len(),
         );
         write_pq_partition_payload(
@@ -6268,7 +6293,7 @@ mod tests {
         release_callback: Arc<Notify>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl lance_index::progress::IndexBuildProgress for BlockingFailingProgress {
         async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
             Ok(())
@@ -8108,7 +8133,7 @@ mod tests {
             progress_calls: AtomicU64,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for CountingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())
@@ -10575,7 +10600,7 @@ mod tests {
             calls: Arc<Mutex<Vec<(String, u64)>>>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for RecordingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())

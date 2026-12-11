@@ -15,13 +15,13 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::future::{BoxFuture, Shared};
 use futures::stream;
 use lance_core::utils::tokio::spawn_cpu;
+use lance_derive::async_trait;
 use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::Fragment;
 use lance_table::format::IndexMetadata;
@@ -281,6 +281,24 @@ impl DatasetPreFilter {
         Self::new_with_filter_future_in_domain(dataset, indices, filter, false)
     }
 
+    /// Create a prefilter carrying only a query predicate (and optional overlay block),
+    /// with no dataset-wide deletion mask. Used when every segment carries its own
+    /// cached ownership+deletion mask that will be intersected per segment.
+    pub(crate) fn new_filter_only(
+        filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
+    ) -> Self {
+        Self {
+            deleted_ids: None,
+            filtered_ids: filter.map(SharedPrerequisite::spawn),
+            deleted_fragments: None,
+            overlay_block: None,
+            final_mask: Mutex::new(OnceCell::new()),
+            lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
+            query_membership: tokio::sync::OnceCell::new(),
+        }
+    }
+
     /// Like [`Self::new_with_filter_future`], but `force_address_domain` lets
     /// the caller request a deletion mask keyed by physical row address even
     /// on a stable-row-id dataset, instead of the stable-row-id allow-list
@@ -344,16 +362,7 @@ impl DatasetPreFilter {
     /// keeps the restriction in whichever id space the indices actually store,
     /// stable row ids or row addresses, which a fragment-address block list cannot
     /// do.
-    pub(crate) fn new_restricted_to_fragments(
-        dataset: Arc<Dataset>,
-        fragments: RoaringBitmap,
-        filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
-    ) -> Self {
-        Self::new_restricted_to_fragments_in_domain(dataset, fragments, filter, false)
-    }
-
-    /// Like [`Self::new_restricted_to_fragments`], with the same
-    /// `force_address_domain` meaning as
+    /// `force_address_domain`: see
     /// [`Self::new_with_filter_future_in_domain`].
     pub(crate) fn new_restricted_to_fragments_in_domain(
         dataset: Arc<Dataset>,
@@ -600,6 +609,17 @@ impl DatasetPreFilter {
         fragments: RoaringBitmap,
     ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
         Self::create_deletion_mask_impl(dataset, fragments, true, false)
+    }
+
+    /// [`Self::create_restricted_deletion_mask`] in the row-address domain, for
+    /// a caller matching the mask against physical addresses rather than row
+    /// ids -- the FTS flat arm, whose rows carry `_rowaddr`. Without stable row
+    /// ids the two domains coincide and this is the same mask.
+    pub fn create_restricted_deletion_mask_in_row_addr_domain(
+        dataset: Arc<Dataset>,
+        fragments: RoaringBitmap,
+    ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
+        Self::create_deletion_mask_impl(dataset, fragments, true, true)
     }
 
     /// `force_address_domain`: see [`Self::new_with_filter_future_in_domain`].
@@ -1487,10 +1507,11 @@ mod test {
             let block_mask = block_mask.clone();
             Some(async move { Ok(Arc::new(block_mask)) }.boxed())
         };
-        let mut prefilter = DatasetPreFilter::new_restricted_to_fragments(
+        let mut prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
             datasets.deletions_no_missing_frags,
             RoaringBitmap::from_iter(0..3),
             filter,
+            /*force_address_domain=*/ false,
         );
         if overlay {
             prefilter = prefilter.with_overlay_block(block_mask);
@@ -1738,10 +1759,11 @@ mod test {
     #[tokio::test]
     async fn test_deletions_only_prefilter_shares_mask() {
         let datasets = test_datasets(false).await;
-        let prefilter = DatasetPreFilter::new_restricted_to_fragments(
+        let prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
             datasets.deletions_no_missing_frags.clone(),
             RoaringBitmap::from_iter(0..3),
             None,
+            /*force_address_domain=*/ false,
         );
         assert!(prefilter.only_deletions());
         prefilter.wait_for_ready().await.unwrap();

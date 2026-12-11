@@ -3,9 +3,9 @@
 
 //! Lance Namespace base interface and implementations.
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 
 use lance_namespace_reqwest_client::models::{
     AlterTableAddColumnsRequest, AlterTableAddColumnsResponse, AlterTableAlterColumnsRequest,

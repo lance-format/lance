@@ -34,7 +34,6 @@ use arrow_array::{
     RecordBatch, UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::metrics::Time;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
@@ -51,6 +50,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ID, ROW_ID_FIELD, Result};
+use lance_derive::async_trait;
 use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use std::sync::LazyLock;
@@ -134,6 +134,7 @@ pub(super) use posting_batch_builder::*;
 pub use posting_builder::*;
 pub use posting_list::*;
 pub use posting_reader::*;
+pub(super) use prewarm::POSTING_READ_CHUNK_TARGET_BYTES;
 use prewarm::*;
 pub use scan_statistics::*;
 pub(super) use search::expand_fuzzy_vocabulary;

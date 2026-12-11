@@ -1,0 +1,1778 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use std::collections::HashSet;
+use std::ops::Not;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+    RecordBatchIterator, StringArray, StructArray, UInt64Array, types::Float32Type,
+};
+use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
+use datafusion_expr::{col, lit};
+use futures::FutureExt;
+use lance_core::datatypes::OnMissing;
+use lance_core::utils::address::RowAddress;
+use lance_core::{ROW_ADDR, ROW_ID};
+use lance_file::version::LanceFileVersion;
+use lance_index::IndexType;
+use lance_index::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
+use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, try_collect_query_tokens};
+use lance_index::scalar::inverted::{DocumentGranularity, InvertedIndexParams};
+use lance_index::vector::bq::RQBuildParams;
+use lance_index::vector::hnsw::builder::HnswBuildParams;
+use lance_index::vector::ivf::IvfBuildParams;
+use lance_index::vector::sq::builder::SQBuildParams;
+use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, DIST_COL, Query};
+use lance_linalg::distance::DistanceType;
+use lance_select::{MaskDomain, RowAddrMask, RowSetOps};
+use roaring::RoaringBitmap;
+use rstest::rstest;
+use uuid::Uuid;
+
+use crate::blob::{BlobArrayBuilder, blob_field};
+use crate::dataset::transaction::Operation;
+use crate::dataset::{WriteDestination, WriteParams};
+use crate::index::DatasetIndexExt;
+use crate::index::vector::VectorIndexParams;
+use crate::io::exec::knn::QUERY_INDEX_COL;
+use crate::{Dataset, Error};
+
+use super::*;
+
+fn vector_batch(start: i32, count: i32, dim: i32) -> RecordBatch {
+    let ids = Int32Array::from_iter_values(start..start + count);
+    let groups = Int32Array::from_iter_values((start..start + count).map(|i| i % 4));
+    let nullable_tags =
+        Int32Array::from_iter((start..start + count).map(|i| (i % 3 != 0).then_some(i % 2)));
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (start..start + count).map(|i| {
+            Some((0..dim).map(move |d| {
+                Some(if d == 0 {
+                    (i as f32) + 1.0
+                } else {
+                    ((i + d) % 7) as f32 + 0.25
+                })
+            }))
+        }),
+        dim,
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("grp", DataType::Int32, false),
+        Field::new("tag", DataType::Int32, true),
+        Field::new(
+            "vec",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            true,
+        ),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(ids),
+            Arc::new(groups),
+            Arc::new(nullable_tags),
+            Arc::new(vectors),
+        ],
+    )
+    .unwrap()
+}
+
+fn batch_reader(
+    batch: RecordBatch,
+) -> RecordBatchIterator<std::vec::IntoIter<std::result::Result<RecordBatch, ArrowError>>> {
+    let schema = batch.schema();
+    RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema)
+}
+
+async fn commit_overlay_row(
+    dataset: Arc<Dataset>,
+    fragment_id: usize,
+    row_offset: u32,
+    column_name: &str,
+    values: ArrayRef,
+) -> Arc<Dataset> {
+    let field_id = dataset.schema().field_id(column_name).unwrap();
+    let overlay_schema = dataset.schema().project_by_ids(&[field_id], true);
+    let mut writer = dataset
+        .get_fragment(fragment_id)
+        .unwrap()
+        .write_overlay(&overlay_schema)
+        .await
+        .unwrap();
+    let addr = u64::from(RowAddress::new_from_parts(fragment_id as u32, row_offset));
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        (
+            ROW_ADDR,
+            Arc::new(UInt64Array::from(vec![addr])) as ArrayRef,
+            true,
+        ),
+        (column_name, values, true),
+    ])
+    .unwrap();
+    writer.write_batch(&batch).await.unwrap();
+    let group = writer.finish().await.unwrap().unwrap();
+    let read_version = dataset.version().version;
+    Arc::new(
+        Dataset::commit(
+            WriteDestination::Dataset(dataset),
+            Operation::DataOverlay {
+                groups: vec![group],
+            },
+            Some(read_version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+async fn write_vector_dataset(
+    count: i32,
+    dim: i32,
+    max_rows_per_file: usize,
+    stable_row_ids: bool,
+) -> Dataset {
+    let batch = vector_batch(0, count, dim);
+    Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+fn make_vector_query(key: Vec<f32>, k: usize, metric: DistanceType) -> Query {
+    Query {
+        column: "vec".to_string(),
+        key: Arc::new(Float32Array::from(key)),
+        k,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 4,
+        maximum_nprobes: Some(8),
+        ef: Some(64),
+        refine_factor: None,
+        metric_type: Some(metric),
+        use_index: true,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: 0.0,
+        search_effort: 0.5,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    }
+}
+
+#[test]
+fn deterministic_top_k_bounds_and_score_domain() {
+    let domain = ScoreDomain::ExactDistance {
+        metric: DistanceType::L2,
+    };
+    let a = VectorCandidates {
+        row_ids: vec![10, 5, 3, 2, 1],
+        distances: vec![1.0, 0.5, f32::NAN, 0.5, 2.0],
+        query_indices: None,
+        coordinate_domain: MaskDomain::RowId,
+        score_domain: domain,
+    };
+    let b = VectorCandidates {
+        row_ids: vec![4, 9],
+        distances: vec![0.5, 0.25],
+        query_indices: None,
+        coordinate_domain: MaskDomain::RowId,
+        score_domain: domain,
+    };
+    // Half-open [0.5, 1.0) excludes 0.25 and 1.0 and NaN; equal distances tie-break by row_id ASC.
+    let merged = merge_vector_candidates(vec![a, b], 3, Some(0.5), Some(1.0), domain).unwrap();
+    assert_eq!(merged.row_ids, vec![2, 4, 5]);
+    assert_eq!(merged.distances, vec![0.5, 0.5, 0.5]);
+    assert_eq!(merged.coordinate_domain, MaskDomain::RowId);
+    assert_eq!(merged.score_domain, domain);
+
+    // Merging across mismatched score domains returns an invalid_input error.
+    let wrong_domain = VectorCandidates {
+        row_ids: vec![1],
+        distances: vec![0.1],
+        query_indices: None,
+        coordinate_domain: MaskDomain::RowId,
+        score_domain: ScoreDomain::IndexScaledDistance {
+            metric: DistanceType::Cosine,
+            scale: 2.0,
+        },
+    };
+    let err = merge_vector_candidates(vec![wrong_domain], 1, None, None, domain).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("score domains"),
+        "unexpected error: {err}"
+    );
+}
+
+#[rstest]
+#[case::ivf_flat_l2(
+    VectorIndexParams::ivf_flat(2, DistanceType::L2),
+    DistanceType::L2,
+    1.0,
+    1.0
+)]
+#[case::ivf_sq_cosine(
+    VectorIndexParams::with_ivf_sq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(2),
+        SQBuildParams::default(),
+    ),
+    DistanceType::Cosine,
+    2.0,
+    0.5
+)]
+#[case::ivf_rq_cosine(
+    VectorIndexParams::with_ivf_rq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(2),
+        RQBuildParams::new(4),
+    ),
+    DistanceType::Cosine,
+    2.0,
+    0.5
+)]
+#[case::ivf_hnsw_sq_l2(
+    VectorIndexParams::with_ivf_hnsw_sq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(2),
+        HnswBuildParams::default(),
+        SQBuildParams::default(),
+    ),
+    DistanceType::L2,
+    1.0,
+    1.0
+)]
+#[tokio::test]
+async fn vector_segment_search_and_scoring_scales(
+    #[case] params: VectorIndexParams,
+    #[case] metric: DistanceType,
+    #[case] expected_scale: f32,
+    #[case] expected_output_scale: f32,
+) {
+    let mut ds = write_vector_dataset(48, 8, 24, true).await;
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(metric),
+            index_segments: None,
+            requested_fragments: None,
+            fast_search: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(target.index_metric, metric);
+    assert_eq!(target.distance_scale, expected_scale);
+    assert_eq!(target.output_distance_scale, expected_output_scale);
+    assert_eq!(target.row_id_mode, RowIdMode::StableRowId);
+    assert_eq!(target.dimension, 8);
+    assert!(!target.segments().is_empty());
+
+    let query = make_vector_query(vec![5.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.5], 5, metric);
+    let mode = classify_vector_scoring(&target, &query, false, None, false).unwrap();
+    assert!(matches!(mode, VectorScoringMode::QuantizedOnly { .. }));
+
+    let prefilter = target
+        .query_prefilter(None, MaskDomain::RowId)
+        .await
+        .unwrap();
+    let metrics = Arc::new(LocalMetricsCollector::default());
+    let mut per_segment = Vec::new();
+    for segment in target.segments() {
+        let hits =
+            search_vector_segment(segment, &query, false, 1, None, &prefilter, metrics.clone())
+                .await
+                .unwrap();
+        assert_eq!(hits.coordinate_domain, MaskDomain::RowId);
+        assert_eq!(
+            hits.score_domain,
+            ScoreDomain::IndexScaledDistance {
+                metric,
+                scale: expected_scale,
+            }
+        );
+        per_segment.push(hits);
+    }
+    let merged = merge_vector_candidates(
+        per_segment,
+        query.k,
+        None,
+        None,
+        ScoreDomain::IndexScaledDistance {
+            metric,
+            scale: expected_scale,
+        },
+    )
+    .unwrap();
+    assert_eq!(merged.len(), 5);
+    assert!(merged.distances.windows(2).all(|w| w[0] <= w[1]));
+
+    // Exact refine produces ExactDistance scores in ascending order.
+    let refined = refine_vector_candidates(
+        &ds,
+        "vec",
+        metric,
+        query.key.as_ref(),
+        false,
+        merged,
+        5,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refined.len(), 5);
+    assert_eq!(refined.score_domain, ScoreDomain::ExactDistance { metric });
+    assert!(refined.distances.windows(2).all(|w| w[0] <= w[1]));
+}
+
+#[tokio::test]
+async fn vector_empty_prefilter_short_circuits_with_zero_part_loads() {
+    let mut ds = write_vector_dataset(48, 8, 24, true).await;
+    let params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let empty_mask = Arc::new(RowAddrMask::allow_nothing());
+    let prefilter = target
+        .query_prefilter(
+            Some(futures::future::ready(Ok(empty_mask)).boxed()),
+            MaskDomain::RowAddress,
+        )
+        .await
+        .unwrap();
+    let query = make_vector_query(vec![1.0; 8], 5, DistanceType::L2);
+    let metrics = Arc::new(LocalMetricsCollector::default());
+    for segment in target.segments() {
+        let hits =
+            search_vector_segment(segment, &query, false, 1, None, &prefilter, metrics.clone())
+                .await
+                .unwrap();
+        assert!(hits.is_empty());
+    }
+    assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.comparisons.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn vector_segment_ownership_and_requested_fragment_scope() {
+    let mut ds = write_vector_dataset(40, 8, 20, true).await;
+    assert_eq!(ds.fragments().len(), 2);
+    let params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    // Restrict to fragment 0 ONLY with NO scalar filter: SegmentPreFilter::with_mask
+    // must still honor requested_fragments instead of taking the ownership-only shortcut.
+    let frag0_id = ds.fragments()[0].id as u32;
+    let mut scope = RoaringBitmap::new();
+    scope.insert(frag0_id);
+
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            index_segments: None,
+            requested_fragments: Some(scope),
+            fast_search: false,
+        })
+        .await
+        .unwrap();
+
+    let prefilter = target
+        .query_prefilter(None, MaskDomain::RowId)
+        .await
+        .unwrap();
+    // Query near row 35 (which lives in fragment 1) — fragment 0 scope must exclude it!
+    let query = make_vector_query(
+        vec![36.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.25],
+        10,
+        DistanceType::L2,
+    );
+    let metrics = Arc::new(NoOpMetricsCollector);
+    let hits = search_vector_segment(
+        &target.segments()[0],
+        &query,
+        false,
+        1,
+        None,
+        &prefilter,
+        metrics,
+    )
+    .await
+    .unwrap();
+    assert!(!hits.is_empty());
+    // Fragment 0 holds rows 0..20 (stable row IDs 0..20).
+    assert!(
+        hits.row_ids.iter().all(|&id| id < 20),
+        "expected only fragment 0 row IDs (< 20), got {:?}",
+        hits.row_ids
+    );
+}
+
+#[rstest]
+#[case::single(false)]
+#[case::batch(true)]
+#[tokio::test]
+async fn vector_mode_a_owner_local_refine_handles_deleted_and_null_rows(#[case] is_batch: bool) {
+    let mut ds = write_vector_dataset(24, 4, 12, true).await;
+    // Append a row with a NULL vector so refine must skip NULL distances cleanly.
+    let null_vec =
+        FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>([None::<[Option<f32>; 4]>], 4);
+    let null_batch = RecordBatch::try_new(
+        Arc::new(ds.schema().into()),
+        vec![
+            Arc::new(Int32Array::from(vec![999])),
+            Arc::new(Int32Array::from(vec![0])),
+            Arc::new(Int32Array::from(vec![Some(0)])),
+            Arc::new(null_vec),
+        ],
+    )
+    .unwrap();
+    ds.append(batch_reader(null_batch), None).await.unwrap();
+    // Delete row id 1 so Mode A refine encounters a deleted candidate.
+    ds.delete("id = 1").await.unwrap();
+
+    let (query_vec, candidates): (ArrayRef, VectorCandidates) = if is_batch {
+        (
+            Arc::new(Float32Array::from(vec![
+                1.0, 0.25, 1.25, 2.25, // query 0 -> closest to id 0
+                20.0, 0.25, 1.25, 2.25, // query 1 -> closest to id 19
+            ])),
+            VectorCandidates {
+                // Include live rows (0, 2, 19), deleted row (1), absent row (99999), and NULL-vector row (24).
+                row_ids: vec![0, 1, 2, 24, 99999, 19, 0],
+                distances: vec![99.0; 7],
+                query_indices: Some(vec![0, 0, 0, 0, 0, 1, 1]),
+                coordinate_domain: MaskDomain::RowId,
+                score_domain: ScoreDomain::IndexScaledDistance {
+                    metric: DistanceType::L2,
+                    scale: 1.0,
+                },
+            },
+        )
+    } else {
+        (
+            Arc::new(Float32Array::from(vec![1.0, 0.25, 1.25, 2.25])),
+            VectorCandidates {
+                row_ids: vec![0, 1, 2, 24, 99999],
+                distances: vec![99.0; 5],
+                query_indices: None,
+                coordinate_domain: MaskDomain::RowId,
+                score_domain: ScoreDomain::IndexScaledDistance {
+                    metric: DistanceType::L2,
+                    scale: 1.0,
+                },
+            },
+        )
+    };
+
+    // Mode A owner-local refine keeps all surviving rows (k = candidates.len(), unbounded).
+    let refined = refine_vector_candidates(
+        &ds,
+        "vec",
+        DistanceType::L2,
+        query_vec.as_ref(),
+        is_batch,
+        candidates.clone(),
+        candidates.len(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        refined.score_domain,
+        ScoreDomain::ExactDistance {
+            metric: DistanceType::L2
+        }
+    );
+    if is_batch {
+        assert_eq!(refined.query_indices.as_deref(), Some(&[0, 0, 1, 1][..]));
+        assert_eq!(refined.row_ids, vec![0, 2, 19, 0]);
+        assert!(refined.distances[0] < refined.distances[1]);
+        assert!(refined.distances[2] < refined.distances[3]);
+    } else {
+        assert!(refined.query_indices.is_none());
+        assert_eq!(refined.row_ids, vec![0, 2]);
+        assert!(refined.distances[0] < refined.distances[1]);
+    }
+}
+
+#[tokio::test]
+async fn vector_stale_overlay_blocked_and_replayed_flat() {
+    let mut ds = write_vector_dataset(40, 4, 20, true).await;
+    let params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    // Update row id=35 (fragment 1, offset 15) via data overlay so its indexed vector
+    // becomes stale and its new vector is an exact match for [1000.0; 4].
+    let update_vec = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        [Some([
+            Some(1000.0),
+            Some(1000.0),
+            Some(1000.0),
+            Some(1000.0),
+        ])],
+        4,
+    );
+    let updated_ds = commit_overlay_row(Arc::new(ds), 1, 15, "vec", Arc::new(update_vec)).await;
+
+    let target = updated_ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let stale_addrs = target
+        .coverage()
+        .stale_overlay_addrs()
+        .expect("overlay update must produce stale_overlay_addrs");
+    assert_eq!(stale_addrs.len(), Some(1));
+
+    let query = make_vector_query(vec![1000.0; 4], 3, DistanceType::L2);
+    let prefilter = target
+        .query_prefilter(None, MaskDomain::RowId)
+        .await
+        .unwrap();
+    let mut ann_hits = Vec::new();
+    for segment in target.segments() {
+        ann_hits.push(
+            search_vector_segment(
+                segment,
+                &query,
+                false,
+                1,
+                None,
+                &prefilter,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let ann_merged = merge_vector_candidates(
+        ann_hits,
+        3,
+        None,
+        None,
+        ScoreDomain::IndexScaledDistance {
+            metric: DistanceType::L2,
+            scale: 1.0,
+        },
+    )
+    .unwrap();
+    // Stale row 35 must be blocked from ANN results!
+    assert!(
+        !ann_merged.row_ids.contains(&35),
+        "stale row 35 should be excluded from ANN hits: {:?}",
+        ann_merged.row_ids
+    );
+
+    // Replay stale overlay addresses flat -> row 35 is returned with distance 0.0.
+    let flat_hits = flat_search_fragments(
+        &updated_ds,
+        target.coverage().fallback_fragments(),
+        Some(stale_addrs.as_ref()),
+        &query,
+        false,
+        1,
+        1.0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(flat_hits.row_ids, vec![35]);
+    assert_eq!(flat_hits.distances, vec![0.0]);
+    assert_eq!(
+        flat_hits.score_domain,
+        ScoreDomain::ExactDistance {
+            metric: DistanceType::L2
+        }
+    );
+}
+
+#[tokio::test]
+async fn exact_scalar_addresses_feed_stable_row_id_vector_search() {
+    let mut ds = write_vector_dataset(48, 4, 24, true).await;
+    ds.create_index(
+        &["grp"],
+        IndexType::Scalar,
+        None,
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        None,
+        &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let ds = Arc::new(ds);
+    let expr = col("grp").eq(lit(2i32));
+    assert!(can_evaluate_exact_scalar_filter(&ds, &expr).await.unwrap());
+    let ExactScalarEval::Exact { mask, domain } =
+        evaluate_exact_scalar_filter(&ds, &expr, None, &[])
+            .await
+            .unwrap()
+    else {
+        panic!("expected exact scalar evaluation");
+    };
+    assert_eq!(domain, MaskDomain::RowAddress);
+
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Pass the RowAddress mask directly to query_prefilter; it translates to RowId for ANN.
+    let prefilter = target
+        .query_prefilter(
+            Some(futures::future::ready(Ok(mask.clone())).boxed()),
+            domain,
+        )
+        .await
+        .unwrap();
+    let query = make_vector_query(vec![10.0, 1.0, 2.0, 3.0], 5, DistanceType::L2);
+    let mut hits = Vec::new();
+    for segment in target.segments() {
+        hits.push(
+            search_vector_segment(
+                segment,
+                &query,
+                false,
+                1,
+                None,
+                &prefilter,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let merged = merge_vector_candidates(
+        hits,
+        5,
+        None,
+        None,
+        ScoreDomain::IndexScaledDistance {
+            metric: DistanceType::L2,
+            scale: 1.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(merged.len(), 5);
+    // All returned rows must have id % 4 == 2 (and stable row IDs equal initial id).
+    assert!(
+        merged.row_ids.iter().all(|&id| id % 4 == 2),
+        "expected only grp=2 rows, got {:?}",
+        merged.row_ids
+    );
+
+    // Also verify flat_search_fragments accepts the RowAddress mask directly on a stable-row-ID dataset.
+    let flat = flat_search_fragments(
+        &ds,
+        ds.fragments(),
+        None,
+        &query,
+        false,
+        1,
+        1.0,
+        Some((mask.as_ref(), domain)),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(flat.len(), 5);
+    assert!(flat.row_ids.iter().all(|&id| id % 4 == 2));
+}
+
+#[tokio::test]
+async fn fts_segment_search_and_stale_overlay_replay() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    let batch1 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2])),
+            Arc::new(StringArray::from(vec![
+                "alpha beta rocket",
+                "gamma delta",
+                "alpha rocket boost",
+            ])),
+        ],
+    )
+    .unwrap();
+    let batch2 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![3, 4])),
+            Arc::new(StringArray::from(vec![
+                "rocket launch alpha",
+                "omega silence",
+            ])),
+        ],
+    )
+    .unwrap();
+
+    let mut ds = Dataset::write(
+        batch_reader(batch1),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        None,
+        &InvertedIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Append a second fragment and index it as a second delta segment.
+    ds.append(batch_reader(batch2), None).await.unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let ds = Arc::new(ds);
+    let target = resolve_fts_target(
+        &ds,
+        "text",
+        DocumentGranularity::Row,
+        None,
+        None,
+        None,
+        &NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    assert_eq!(target.segments.len(), 2);
+    assert_eq!(target.row_id_mode, RowIdMode::StableRowId);
+    assert!(target.uncovered_fragments.is_empty());
+    assert!(target.stale_overlay_addrs.is_none());
+
+    let mut tokenizer = target.segments[0].index.tokenizer();
+    let tokens = try_collect_query_tokens("rocket", &mut tokenizer).unwrap();
+    let hits = search_fts_segments(
+        &target,
+        tokens.clone(),
+        FtsSearchParams::default().with_limit(Some(10)),
+        Operator::Or,
+        None,
+        MaskDomain::RowId,
+        None,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits.coordinate_domain, MaskDomain::RowId);
+    assert_eq!(hits.score_domain, ScoreDomain::Score);
+    let mut hit_ids = hits.row_ids.clone();
+    hit_ids.sort_unstable();
+    assert_eq!(hit_ids, vec![0, 2, 3]);
+
+    // Empty prefilter short-circuits cleanly.
+    let empty_hits = search_fts_segments(
+        &target,
+        tokens.clone(),
+        FtsSearchParams::default().with_limit(Some(10)),
+        Operator::Or,
+        Some(futures::future::ready(Ok(Arc::new(RowAddrMask::allow_nothing()))).boxed()),
+        MaskDomain::RowAddress,
+        None,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    assert!(empty_hits.is_empty());
+
+    // Update row id=0 (fragment 0, offset 0) via data overlay so "rocket" is replaced by "submarine".
+    let updated_ds = commit_overlay_row(
+        ds,
+        0,
+        0,
+        "text",
+        Arc::new(StringArray::from(vec!["submarine silent water"])),
+    )
+    .await;
+
+    let updated_target = resolve_fts_target(
+        &updated_ds,
+        "text",
+        DocumentGranularity::Row,
+        None,
+        None,
+        None,
+        &NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let stale_addrs = updated_target
+        .stale_overlay_addrs
+        .as_ref()
+        .expect("overlay update must mark row 0 stale for FTS");
+    assert_eq!(stale_addrs.len(), Some(1));
+
+    // Indexed FTS search must exclude stale row 0 for the old term "rocket".
+    let updated_hits = search_fts_segments(
+        &updated_target,
+        tokens,
+        FtsSearchParams::default().with_limit(Some(10)),
+        Operator::Or,
+        None,
+        MaskDomain::RowId,
+        None,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    let mut updated_ids = updated_hits.row_ids.clone();
+    updated_ids.sort_unstable();
+    assert_eq!(updated_ids, vec![2, 3]);
+
+    // Reading stale physical addresses via take_physical yields the fresh overlaid text.
+    let addrs: Vec<u64> = stale_addrs.row_addrs().unwrap().map(u64::from).collect();
+    let proj = updated_ds
+        .empty_projection()
+        .with_row_id()
+        .union_column("text", OnMissing::Error)
+        .unwrap();
+    let replayed = take_physical(
+        &updated_ds,
+        TakeSelection::RowAddresses(&addrs),
+        &proj,
+        false,
+        TakeOptions::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("stale row should materialize");
+    let texts = replayed["text"]
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(texts.value(0), "submarine silent water");
+}
+
+#[tokio::test]
+async fn scoped_exact_scalar_filter_multi_segment_and_residuals() {
+    let mut ds = write_vector_dataset(10, 4, 10, true).await;
+    ds.create_index(
+        &["grp"],
+        IndexType::Scalar,
+        None,
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["tag"],
+        IndexType::Scalar,
+        None,
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Append fragment 1 and create a second delta segment for both scalar indices.
+    ds.append(batch_reader(vector_batch(10, 10, 4)), None)
+        .await
+        .unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let ds = Arc::new(ds);
+    assert_eq!(ds.fragments().len(), 2);
+    let grp_segments = ds.load_indices_by_name("grp_idx").await.unwrap();
+    assert_eq!(grp_segments.len(), 2);
+    let seg0 = grp_segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().is_some_and(|b| b.contains(0)))
+        .unwrap();
+
+    let expr = col("grp").eq(lit(1i32));
+
+    // Scoped to fragment 0 with only seg0 -> Exact!
+    let frag0_scope: RoaringBitmap = [0u32].into_iter().collect();
+    let only_seg0: HashSet<Uuid> = [seg0.uuid].into_iter().collect();
+    let eval =
+        evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&frag0_scope), &[], Some(&only_seg0))
+            .await
+            .unwrap();
+    let ExactScalarEval::Exact { mask, domain } = eval else {
+        panic!("expected Exact evaluation for fragment 0 with seg0, got {eval:?}");
+    };
+    assert_eq!(domain, MaskDomain::RowAddress);
+    // Rows 1, 5, 9 in fragment 0 have grp == 1; row 13 in fragment 1 is excluded by scope.
+    assert!(mask.selected(1));
+    assert!(mask.selected(5));
+    assert!(mask.selected(9));
+    assert!(!mask.selected((1u64 << 32) | 3));
+
+    // Scoped to fragments {0, 1} with only seg0 (omitting seg1) -> RequiresResidual!
+    let both_scope: RoaringBitmap = [0u32, 1u32].into_iter().collect();
+    let incomplete =
+        evaluate_scoped_exact_scalar_filter(&ds, &expr, Some(&both_scope), &[], Some(&only_seg0))
+            .await
+            .unwrap();
+    assert!(
+        matches!(incomplete, ExactScalarEval::RequiresResidual { .. }),
+        "omitting overlapping segment must require residual, got {incomplete:?}"
+    );
+
+    // Nullable 3-valued logic: NOT (tag = 1) must exclude NULLs (ids 0, 3, 6, 9).
+    let not_expr = col("tag").eq(lit(1i32)).not();
+    let ExactScalarEval::Exact { mask: not_mask, .. } =
+        evaluate_exact_scalar_filter(&ds, &not_expr, Some(&frag0_scope), &[])
+            .await
+            .unwrap()
+    else {
+        panic!("expected Exact evaluation for nullable NOT");
+    };
+    assert!(
+        !not_mask.selected(0),
+        "NULL tag must not match NOT(tag = 1)"
+    );
+    assert!(!not_mask.selected(1), "tag=1 must not match NOT(tag = 1)");
+    assert!(not_mask.selected(2), "tag=0 must match NOT(tag = 1)");
+
+    // Unindexed fragment in scope -> RequiresResidual.
+    let mut ds_with_tail = (*ds).clone();
+    ds_with_tail
+        .append(batch_reader(vector_batch(20, 5, 4)), None)
+        .await
+        .unwrap();
+    let ds_with_tail = Arc::new(ds_with_tail);
+    let tail_eval = evaluate_exact_scalar_filter(&ds_with_tail, &expr, None, &[])
+        .await
+        .unwrap();
+    assert!(
+        matches!(tail_eval, ExactScalarEval::RequiresResidual { reason } if reason.contains("coverage")),
+        "unindexed fragment must require residual, got {tail_eval:?}"
+    );
+
+    // Overlay-stale scalar column in scope -> RequiresResidual.
+    let overlaid_ds =
+        commit_overlay_row(ds, 0, 0, "grp", Arc::new(Int32Array::from(vec![1]))).await;
+    let stale_eval = evaluate_exact_scalar_filter(&overlaid_ds, &expr, Some(&frag0_scope), &[])
+        .await
+        .unwrap();
+    assert!(
+        matches!(stale_eval, ExactScalarEval::RequiresResidual { reason } if reason.contains("overlay-stale")),
+        "overlay-stale scalar index must require residual, got {stale_eval:?}"
+    );
+}
+
+#[tokio::test]
+async fn take_physical_projection_boundary_and_backfill() {
+    // 1. Blob column must be rejected by can_take_physical.
+    let mut blobs = BlobArrayBuilder::new(2);
+    blobs.push_bytes(b"hello").unwrap();
+    blobs.push_bytes(b"world").unwrap();
+    let blob_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        blob_field("payload", true),
+    ]));
+    let blob_batch = RecordBatch::try_new(
+        blob_schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            blobs.finish().unwrap(),
+        ],
+    )
+    .unwrap();
+    let blob_ds = Dataset::write(batch_reader(blob_batch), "memory://", None)
+        .await
+        .unwrap();
+    let blob_proj = Arc::new(blob_ds.clone())
+        .empty_projection()
+        .union_column("payload", OnMissing::Error)
+        .unwrap();
+    assert!(!can_take_physical(&blob_ds, &blob_proj));
+    let id_only_proj = Arc::new(blob_ds.clone())
+        .empty_projection()
+        .union_column("id", OnMissing::Error)
+        .unwrap();
+    assert!(can_take_physical(&blob_ds, &id_only_proj));
+
+    // 2. Legacy V1 data files must be rejected by can_take_physical.
+    let v1_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+    )
+    .unwrap();
+    let v1_ds = Dataset::write(
+        batch_reader(v1_batch),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let v1_proj = Arc::new(v1_ds.clone())
+        .empty_projection()
+        .union_column("id", OnMissing::Error)
+        .unwrap();
+    assert!(!can_take_physical(&v1_ds, &v1_proj));
+
+    // 3. Single-file nested struct is accepted, and cross-file nested struct is rejected.
+    let struct_fields = Fields::from(vec![Field::new("a", DataType::Int32, false)]);
+    let struct_arr = StructArray::new(
+        struct_fields.clone(),
+        vec![Arc::new(Int32Array::from(vec![10, 20, 30]))],
+        None,
+    );
+    let struct_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", DataType::Struct(struct_fields), false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2])),
+            Arc::new(struct_arr),
+        ],
+    )
+    .unwrap();
+    let mut struct_ds = Dataset::write(
+        batch_reader(struct_batch),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let struct_proj = Arc::new(struct_ds.clone())
+        .empty_projection()
+        .with_row_id()
+        .union_columns(["id", "s"], OnMissing::Error)
+        .unwrap();
+    assert!(can_take_physical(&struct_ds, &struct_proj));
+
+    // 4. Missing-row policy (Skip vs Error) and backfill_batch_candidates with duplicates.
+    struct_ds.delete("id = 1").await.unwrap();
+    let taken_skip = take_physical(
+        &struct_ds,
+        TakeSelection::RowIds(&[0, 1, 2]),
+        &struct_proj,
+        false,
+        TakeOptions::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("surviving rows should materialize");
+    let row_ids = taken_skip[ROW_ID]
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    assert_eq!(row_ids.values(), &[0, 2]);
+
+    // All-deleted selection under Skip returns Ok(None) for both RowIds and RowAddresses.
+    let none_taken = take_physical(
+        &struct_ds,
+        TakeSelection::RowIds(&[1]),
+        &struct_proj,
+        false,
+        TakeOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(none_taken.is_none());
+
+    let none_taken_addrs = take_physical(
+        &struct_ds,
+        TakeSelection::RowAddresses(&[1]),
+        &struct_proj,
+        false,
+        TakeOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(none_taken_addrs.is_none());
+
+    // Under MissingRowPolicy::Error, requesting a deleted row returns InvalidInput.
+    let err = take_physical(
+        &struct_ds,
+        TakeSelection::RowIds(&[0, 1]),
+        &struct_proj,
+        false,
+        TakeOptions {
+            missing_row_policy: MissingRowPolicy::Error,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("deleted"),
+        "unexpected error: {err}"
+    );
+
+    // Backfill preserves duplicate row IDs across batch queries and omits deleted row 1.
+    let candidates = VectorCandidates {
+        row_ids: vec![2, 1, 0, 2],
+        distances: vec![0.1, 0.2, 0.3, 0.4],
+        query_indices: Some(vec![0, 0, 1, 1]),
+        coordinate_domain: MaskDomain::RowId,
+        score_domain: ScoreDomain::ExactDistance {
+            metric: DistanceType::L2,
+        },
+    };
+    let backfilled = backfill_batch_candidates(&candidates, &taken_skip).unwrap();
+    assert_eq!(backfilled.num_rows(), 3);
+    assert_eq!(
+        backfilled[ROW_ID]
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values(),
+        &[2, 0, 2]
+    );
+    assert_eq!(
+        backfilled[DIST_COL]
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap()
+            .values(),
+        &[0.1, 0.3, 0.4]
+    );
+    assert_eq!(
+        backfilled[QUERY_INDEX_COL]
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap()
+            .values(),
+        &[0, 1, 1]
+    );
+
+    // Add a nested struct subfield via schema evolution -> spans two files -> rejected!
+    let added_fields = Fields::from(vec![Field::new("b", DataType::Int32, false)]);
+    let added_schema = Arc::new(Schema::new(vec![Field::new(
+        "s",
+        DataType::Struct(added_fields.clone()),
+        false,
+    )]));
+    let udf_schema = added_schema.clone();
+    struct_ds
+        .add_columns(
+            crate::dataset::NewColumnTransform::BatchUDF(crate::dataset::BatchUDF {
+                mapper: Box::new(move |batch: &RecordBatch| {
+                    let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+                    let b = Int32Array::from_iter_values(ids.values().iter().map(|v| v + 100));
+                    let s = StructArray::new(added_fields.clone(), vec![Arc::new(b)], None);
+                    Ok(RecordBatch::try_new(udf_schema.clone(), vec![Arc::new(s)])?)
+                }),
+                output_schema: added_schema,
+                result_checkpoint: None,
+            }),
+            Some(vec!["id".to_string()]),
+            None,
+        )
+        .await
+        .unwrap();
+    let cross_file_proj = Arc::new(struct_ds.clone())
+        .empty_projection()
+        .union_column("s", OnMissing::Error)
+        .unwrap();
+    assert!(!can_take_physical(&struct_ds, &cross_file_proj));
+}
+
+#[tokio::test]
+async fn vector_explicit_segment_only_preselected_and_target_mismatch() {
+    let mut ds = write_vector_dataset(40, 4, 20, true).await;
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        None,
+        &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+        true,
+    )
+    .await
+    .unwrap();
+    // Append an unindexed tail fragment.
+    ds.append(batch_reader(vector_batch(40, 10, 4)), None)
+        .await
+        .unwrap();
+    let seg_uuid = ds.load_indices_by_name("vec_idx").await.unwrap()[0].uuid;
+
+    // Explicit segment-only target omits unindexed tail fragments.
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            index_segments: Some(vec![seg_uuid]),
+            requested_fragments: None,
+            fast_search: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        target.coverage(),
+        QueryCoverageScope::ExplicitSegmentsOnly { .. }
+    ));
+    assert!(target.coverage().fallback_fragments().is_empty());
+
+    // Preselected partition search works and rejects out-of-range partition IDs.
+    let prefilter = target
+        .query_prefilter(None, MaskDomain::RowId)
+        .await
+        .unwrap();
+    let query = make_vector_query(vec![1.0, 0.25, 1.25, 2.25], 3, DistanceType::L2);
+    let hits = search_vector_segment(
+        &target.segments()[0],
+        &query,
+        false,
+        1,
+        Some(&[(&[0u32][..], &[0.0f32][..])]),
+        &prefilter,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    assert!(hits.len() <= 3);
+
+    let bad_part = target.segments()[0].index().total_partitions() as u32 + 1;
+    let err = search_vector_segment(
+        &target.segments()[0],
+        &query,
+        false,
+        1,
+        Some(&[(&[bad_part][..], &[0.0f32][..])]),
+        &prefilter,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("preselected"),
+        "unexpected error: {err}"
+    );
+
+    // Intersecting a prefilter from another resolved target is rejected.
+    let other_target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let other_prefilter = other_target
+        .query_prefilter(None, MaskDomain::RowId)
+        .await
+        .unwrap();
+    let Err(err) = intersect_segment_ownership(&other_prefilter, &target.segments()[0]) else {
+        panic!("expected mismatched target error");
+    };
+    assert!(
+        matches!(err, Error::InvalidInput { .. })
+            && err.to_string().contains("same resolved target"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn fts_explicit_segment_subset_and_fuzzy_scorer_guard() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    let batch1 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1])),
+            Arc::new(StringArray::from(vec!["rocket alpha", "plain text"])),
+        ],
+    )
+    .unwrap();
+    let batch2 = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![2, 3])),
+            Arc::new(StringArray::from(vec!["rocket beta", "quiet night"])),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch1),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        None,
+        &InvertedIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    ds.append(batch_reader(batch2), None).await.unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let ds = Arc::new(ds);
+    let segments = ds.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    let seg0 = segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().is_some_and(|b| b.contains(0)))
+        .unwrap();
+
+    // Segment-only FTS target restricts hits to seg0 only.
+    let target = resolve_fts_target(
+        &ds,
+        "text",
+        DocumentGranularity::Row,
+        None,
+        Some(&[seg0.uuid]),
+        None,
+        &NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    assert_eq!(target.segments.len(), 1);
+    assert!(target.uncovered_fragments.is_empty());
+
+    let mut tokenizer = target.segments[0].index.tokenizer();
+    let tokens = try_collect_query_tokens("rocket", &mut tokenizer).unwrap();
+    let prepared = Arc::new(
+        target
+            .prepare_query(
+                tokens.clone(),
+                &FtsSearchParams::default().with_limit(Some(5)),
+                Operator::Or,
+                None,
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap(),
+    );
+    let hits = search_prepared_fts_segments(
+        &target,
+        prepared,
+        FtsSearchParams::default().with_limit(Some(5)),
+        Operator::Or,
+        None,
+        MaskDomain::RowId,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits.row_ids, vec![0]);
+
+    // Scorer-only override with fuzzy expansion must be rejected.
+    let dummy_scorer = Arc::new(lance_index::scalar::inverted::MemBM25Scorer::new(
+        10,
+        4,
+        std::collections::HashMap::from([("rocket".to_string(), 2)]),
+    ));
+    let fuzzy_params = FtsSearchParams::default().with_fuzziness(Some(1));
+    let err = target
+        .prepare_query(
+            tokens,
+            &fuzzy_params,
+            Operator::Or,
+            Some(dummy_scorer),
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("fuzzy"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_batch_ivf_rq_preselected_partitions_preserve_per_query_centroid_distances() {
+    let dim = 8;
+    let mut ds = Dataset::write(
+        batch_reader(vector_batch(0, 64, dim)),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(2),
+        RQBuildParams::new(1),
+    );
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let ds = Arc::new(ds);
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let segment = &target.segments()[0];
+    let prefilter = target
+        .query_prefilter(None, MaskDomain::RowId)
+        .await
+        .unwrap();
+
+    let q0_vec: Vec<f32> = (0..dim).map(|d| (d as f32) * 0.5 + 1.0).collect();
+    let q1_vec: Vec<f32> = (0..dim).map(|d| 40.0 + (d as f32) * 1.5).collect();
+    let q0 = make_vector_query(q0_vec.clone(), 5, DistanceType::L2);
+    let q1 = make_vector_query(q1_vec.clone(), 5, DistanceType::L2);
+
+    let (p0, d0) = find_partitions_on_cpu(segment.index().clone(), q0.clone())
+        .await
+        .unwrap();
+    let (p1, d1) = find_partitions_on_cpu(segment.index().clone(), q1.clone())
+        .await
+        .unwrap();
+    assert!(
+        (d0.value(0) - d1.value(0)).abs() > 1e-2,
+        "test queries must have distinct centroid distances"
+    );
+
+    let single0 = search_vector_segment(
+        segment,
+        &q0,
+        false,
+        1,
+        Some(&[(p0.values(), d0.values())]),
+        &prefilter,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    let single1 = search_vector_segment(
+        segment,
+        &q1,
+        false,
+        1,
+        Some(&[(p1.values(), d1.values())]),
+        &prefilter,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+
+    let mut batch_key = Vec::with_capacity(q0_vec.len() + q1_vec.len());
+    batch_key.extend_from_slice(&q0_vec);
+    batch_key.extend_from_slice(&q1_vec);
+    let batch_query = make_vector_query(batch_key, 5, DistanceType::L2);
+
+    // Passing only one preselected slice for a 2-query batch must be rejected.
+    let err = search_vector_segment(
+        segment,
+        &batch_query,
+        true,
+        2,
+        Some(&[(p0.values(), d0.values())]),
+        &prefilter,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("query_count"),
+        "unexpected error: {err}"
+    );
+
+    let batch_hits = search_vector_segment(
+        segment,
+        &batch_query,
+        true,
+        2,
+        Some(&[(p0.values(), d0.values()), (p1.values(), d1.values())]),
+        &prefilter,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    let q_indices = batch_hits.query_indices.as_ref().unwrap();
+    let batch_q0: Vec<(u64, f32)> = batch_hits
+        .row_ids
+        .iter()
+        .zip(&batch_hits.distances)
+        .zip(q_indices)
+        .filter_map(|((&rid, &dist), &qi)| (qi == 0).then_some((rid, dist)))
+        .collect();
+    let batch_q1: Vec<(u64, f32)> = batch_hits
+        .row_ids
+        .iter()
+        .zip(&batch_hits.distances)
+        .zip(q_indices)
+        .filter_map(|((&rid, &dist), &qi)| (qi == 1).then_some((rid, dist)))
+        .collect();
+    let single0_pairs: Vec<(u64, f32)> = single0
+        .row_ids
+        .iter()
+        .copied()
+        .zip(single0.distances.iter().copied())
+        .collect();
+    let single1_pairs: Vec<(u64, f32)> = single1
+        .row_ids
+        .iter()
+        .copied()
+        .zip(single1.distances.iter().copied())
+        .collect();
+    assert_eq!(batch_q0, single0_pairs);
+    assert_eq!(batch_q1, single1_pairs);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fts_cutoff_tie_matches_scanner_when_stable_row_id_moves_later(
+    #[values(false, true)] covering: bool,
+) {
+    use lance_index::scalar::FullTextSearchQuery;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("tag", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1])),
+            Arc::new(Int32Array::from(vec![0, 0])),
+            Arc::new(StringArray::from(vec!["rocket launch", "rocket launch"])),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Update id = 0 so its stable row ID (0) moves to a later physical fragment
+    // while id = 1 (stable row ID 1) stays at an earlier physical address.
+    ds = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("tag", "1")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    let mut params = InvertedIndexParams::default();
+    if covering {
+        params = params.with_covering_columns(vec!["id".into()]);
+    }
+    ds.create_index(&["text"], IndexType::Inverted, None, &params, true)
+        .await
+        .unwrap();
+
+    let ds = Arc::new(ds);
+    let mut scanner = ds.scan();
+    scanner
+        .full_text_search(
+            FullTextSearchQuery::new("rocket".to_string())
+                .with_column("text".into())
+                .unwrap()
+                .limit(Some(1)),
+        )
+        .unwrap()
+        .project(&["id", "_score"])
+        .unwrap()
+        .with_row_id();
+    let plan = scanner.explain_plan(false).await.unwrap();
+    assert_eq!(plan.contains("FtsCoveringExec"), covering, "{plan}");
+    let scanner_batch = scanner.try_into_batch().await.unwrap();
+    let payload = scanner_batch["id"]
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(payload.values().as_ref(), &[1]);
+    let scores = scanner_batch["_score"]
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .unwrap();
+    let scanner_row_ids: Vec<u64> = scanner_batch[ROW_ID]
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(scanner_row_ids, vec![1]);
+
+    let target = resolve_fts_target(
+        &ds,
+        "text",
+        DocumentGranularity::Row,
+        None,
+        None,
+        None,
+        &NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let mut tokenizer = target.segments[0].index.tokenizer();
+    let tokens = try_collect_query_tokens("rocket", &mut tokenizer).unwrap();
+    let hits = search_fts_segments(
+        &target,
+        tokens,
+        FtsSearchParams::default().with_limit(Some(1)),
+        Operator::Or,
+        None,
+        MaskDomain::RowId,
+        None,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        hits.row_ids, scanner_row_ids,
+        "retrieval FTS tie cutoff must match Scanner physical-address tie-breaking"
+    );
+
+    assert_eq!(hits.scores[0].to_bits(), scores.value(0).to_bits());
+
+    // Same-row ListElement tie order must remain stable (matching `MatchQueryExec`
+    // rather than re-sorting by `doc_index`).
+    let mut element_docs = vec![
+        lance_index::scalar::inverted::builder::ScoredDoc::with_doc_index(10, vec![1], 1.5),
+        lance_index::scalar::inverted::builder::ScoredDoc::with_doc_index(10, vec![0], 1.5),
+        lance_index::scalar::inverted::builder::ScoredDoc::with_doc_index(5, vec![2], 1.5),
+    ];
+    crate::io::exec::fts::matches::rerank_scored_documents(&mut element_docs, true, Some(2));
+    assert_eq!(element_docs.len(), 2);
+    assert_eq!(element_docs[0].row_id, 5);
+    assert_eq!(element_docs[0].doc_index, vec![2]);
+    assert_eq!(element_docs[1].row_id, 10);
+    assert_eq!(
+        element_docs[1].doc_index,
+        vec![1],
+        "same-row tied ListElement hits must preserve incoming index order"
+    );
+}
+
+#[tokio::test]
+async fn test_scoped_exact_scalar_filter_empty_fragment_scope_returns_allow_nothing() {
+    let mut ds = Dataset::write(
+        batch_reader(vector_batch(0, 16, 4)),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["grp"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let empty_scope = RoaringBitmap::new();
+    let eval = evaluate_scoped_exact_scalar_filter(
+        &ds,
+        &col("grp").eq(lit(1i32)),
+        Some(&empty_scope),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    match eval {
+        ExactScalarEval::Exact { mask, domain } => {
+            assert_eq!(domain, MaskDomain::RowAddress);
+            assert_eq!(mask.as_ref(), &RowAddrMask::allow_nothing());
+        }
+        other => panic!("expected empty Exact mask, got {other:?}"),
+    }
+}

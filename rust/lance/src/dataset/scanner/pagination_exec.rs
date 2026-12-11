@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Physical execution plans and streaming orchestration for snapshot-bound
-//! cursor pagination (`ScanKeyset` and `OrderKeyset`).
+//! cursor pagination (`ScanKeyset`, `OrderKeyset`, and `FtsSearchAfter`).
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -12,7 +12,8 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, StructArray, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float32Array, RecordBatch, RecordBatchOptions, StructArray,
+    UInt64Array,
     cast::AsArray,
     types::{
         Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
@@ -27,6 +28,7 @@ use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, Volatility};
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
@@ -38,7 +40,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream, expressions,
 };
-use futures::{Stream, TryStreamExt, stream};
+use futures::{FutureExt, Stream, TryStreamExt, stream};
 use lance_core::datatypes::{BlobHandling, BlobKind, Field as LanceField};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -49,6 +51,8 @@ use lance_datafusion::exec::{
     get_task_context,
 };
 use lance_file::version::ConcreteFileVersion;
+use lance_index::scalar::inverted::query::FtsSearchAfter;
+use lance_index::scalar::inverted::{DOC_INDEX_COL, SCORE_COL, SCORE_FIELD};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
@@ -57,6 +61,7 @@ use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::io::exec::{AddRowOffsetExec, get_physical_optimizer};
 use crate::{Error, Result};
 
+use super::fts::validate_fts_query_contract;
 use super::metadata::{
     CountSource, MetadataExecutionError, MetadataRequest, QueryResult, TrackTotalHits,
 };
@@ -64,6 +69,7 @@ use super::pagination::{
     CursorState, EncodedSortKey, PageRequest, PageTokenV1, PaginationError, ScanResumePoint,
     compute_query_fingerprint, decode_page_token, encode_page_token, is_supported_sort_key_type,
 };
+use super::pagination_fts::encode_fts_query_canonical;
 use super::source::TakeOperation;
 use super::{ColumnOrdering, DatasetRecordBatchStream, OrderedIndexMode, Scanner};
 
@@ -574,11 +580,11 @@ impl RecordBatchStream for PaginatedStream {
     }
 }
 
-fn pagination_err(err: PaginationError) -> MetadataExecutionError {
+pub(super) fn pagination_err(err: PaginationError) -> MetadataExecutionError {
     MetadataExecutionError::Pagination(err)
 }
 
-fn unsupported(reason: impl Into<String>) -> MetadataExecutionError {
+pub(super) fn unsupported(reason: impl Into<String>) -> MetadataExecutionError {
     pagination_err(PaginationError::Unsupported {
         reason: reason.into(),
     })
@@ -829,6 +835,44 @@ fn eval_single_row_with_budget(
 /// Estimate the hydrated byte size of a single row `row` from a batch taken with
 /// `BlobHandling::AllDescriptions`, paired with the original Lance schema field.
 /// Returns `(known_bytes, has_unknown_external_blob)`.
+fn field_contains_blob(field: &LanceField) -> bool {
+    field.is_blob() || field.is_blob_v2() || field.children.iter().any(field_contains_blob)
+}
+
+fn is_fixed_width_type(dt: &DataType) -> bool {
+    dt.primitive_width().is_some()
+        || matches!(dt, DataType::Boolean | DataType::FixedSizeBinary(_))
+        || match dt {
+            DataType::FixedSizeList(f, _) => is_fixed_width_type(f.data_type()),
+            DataType::Struct(fields) => fields.iter().all(|f| is_fixed_width_type(f.data_type())),
+            _ => false,
+        }
+}
+
+fn fixed_type_min_bytes(dt: &DataType) -> usize {
+    if let Some(w) = dt.primitive_width() {
+        w
+    } else {
+        match dt {
+            DataType::Boolean => 1,
+            DataType::Utf8 | DataType::Binary | DataType::List(_) => std::mem::size_of::<i32>(),
+            DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => {
+                std::mem::size_of::<i64>()
+            }
+            DataType::Utf8View | DataType::BinaryView => 16,
+            DataType::FixedSizeBinary(n) => (*n).max(0) as usize,
+            DataType::FixedSizeList(f, n) => {
+                fixed_type_min_bytes(f.data_type()).saturating_mul((*n).max(0) as usize)
+            }
+            DataType::Struct(fields) => fields
+                .iter()
+                .map(|f| fixed_type_min_bytes(f.data_type()))
+                .fold(0usize, usize::saturating_add),
+            _ => 0,
+        }
+    }
+}
+
 fn estimate_described_value_bytes(
     col: &dyn Array,
     row: usize,
@@ -949,9 +993,34 @@ fn split_batches_by_max_rows(batches: Vec<RecordBatch>, max_rows: usize) -> Vec<
     out
 }
 
-fn encode_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn encode_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
+}
+
+fn build_addr_source_batch(addrs: &[u64], scores: Option<&[f32]>) -> Result<RecordBatch> {
+    if let Some(scores) = scores {
+        debug_assert_eq!(addrs.len(), scores.len());
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ROW_ADDR_FIELD.clone(),
+            SCORE_FIELD.clone(),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from(addrs.to_vec())) as ArrayRef,
+                Arc::new(Float32Array::from(scores.to_vec())) as ArrayRef,
+            ],
+        )
+        .map_err(Error::from)
+    } else {
+        let schema = Arc::new(ArrowSchema::new(vec![ROW_ADDR_FIELD.clone()]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(UInt64Array::from(addrs.to_vec())) as ArrayRef],
+        )
+        .map_err(Error::from)
+    }
 }
 
 /// Lossless, boundary-preserving canonical encoding of an Arrow array so
@@ -1209,7 +1278,7 @@ impl Scanner {
         })
     }
 
-    fn build_paginated_query_result(
+    pub(super) fn build_paginated_query_result(
         &self,
         batches: Vec<RecordBatch>,
         out_schema: SchemaRef,
@@ -1248,6 +1317,7 @@ impl Scanner {
         page_req: &PageRequest,
         expr_filter: Option<&Expr>,
         order_by: Option<&[ResolvedOrderColumn]>,
+        fts_query_fp: Option<&[u8]>,
     ) -> String {
         let mut owned: Vec<(&str, Vec<u8>)> = Vec::new();
         owned.push(("cursor_kind", cursor_kind.as_bytes().to_vec()));
@@ -1269,6 +1339,12 @@ impl Scanner {
             }
             owned.push(("order_by", buf));
         }
+        if let Some(fts_bytes) = fts_query_fp {
+            owned.push(("fts_query", fts_bytes.to_vec()));
+            if let Some(index_name) = self.fts_index_name() {
+                owned.push(("fts_index_name", index_name.as_bytes().to_vec()));
+            }
+        }
         if let Some(max_results) = page_req.max_results {
             owned.push(("max_results", (max_results as u64).to_le_bytes().to_vec()));
         }
@@ -1276,6 +1352,49 @@ impl Scanner {
         owned.push(("ordered_results", vec![u8::from(self.ordered_results)]));
         owned.push(("fast_search", vec![u8::from(self.fast_search)]));
         owned.push(("prefilter", vec![u8::from(self.prefilter)]));
+        // Under `fast_search`, scalar index selection determines which unindexed
+        // fragments are skipped during filter planning; bind the cursor token to it.
+        if self.fast_search {
+            let mut scalar_buf = Vec::new();
+            scalar_buf.push(u8::from(self.use_scalar_index));
+            let mut ignored: Vec<&str> = self
+                .ignored_scalar_index_names
+                .iter()
+                .map(String::as_str)
+                .collect();
+            ignored.sort_unstable();
+            scalar_buf.extend_from_slice(&(ignored.len() as u64).to_le_bytes());
+            for name in ignored {
+                encode_len_bytes(&mut scalar_buf, name.as_bytes());
+            }
+            match &self.scalar_index_selection {
+                Some(sel) => {
+                    scalar_buf.push(1);
+                    encode_len_bytes(&mut scalar_buf, sel.index_name.as_bytes());
+                    let mut seg_uuids: Vec<uuid::Uuid> =
+                        sel.segments.iter().map(|s| s.uuid).collect();
+                    seg_uuids.sort_unstable();
+                    scalar_buf.extend_from_slice(&(seg_uuids.len() as u64).to_le_bytes());
+                    for uuid in seg_uuids {
+                        scalar_buf.extend_from_slice(uuid.as_bytes());
+                    }
+                    match &sel.segment_uuids {
+                        Some(explicit) => {
+                            scalar_buf.push(1);
+                            let mut ids: Vec<uuid::Uuid> = explicit.iter().copied().collect();
+                            ids.sort_unstable();
+                            scalar_buf.extend_from_slice(&(ids.len() as u64).to_le_bytes());
+                            for uuid in ids {
+                                scalar_buf.extend_from_slice(uuid.as_bytes());
+                            }
+                        }
+                        None => scalar_buf.push(0),
+                    }
+                }
+                None => scalar_buf.push(0),
+            }
+            owned.push(("fast_search_scalar_index_scope", scalar_buf));
+        }
 
         let refs: Vec<(&str, &[u8])> = owned.iter().map(|(k, v)| (*k, v.as_slice())).collect();
         compute_query_fingerprint(&refs)
@@ -1297,15 +1416,16 @@ impl Scanner {
         }
         self.validate_options()?;
 
-        // 2. Closed-world scope allowlist (PR 2A-1 admits ScanKeyset and OrderKeyset).
+        // 2. Closed-world scope allowlist (ScanKeyset, OrderKeyset, and FtsSearchAfter).
         if self.nearest.is_some() {
             return Err(unsupported(
                 "vector search cursor pagination is not supported in Phase 2",
             ));
         }
-        if self.full_text_query.is_some() {
+        if self.full_text_query.is_some() && self.ordering.as_deref().is_some_and(|o| !o.is_empty())
+        {
             return Err(unsupported(
-                "full-text search cursor pagination lands in PR 2A-2",
+                "combining full_text_search with order_by is not supported for cursor pagination",
             ));
         }
         if self.minhash_query.is_some() {
@@ -1344,9 +1464,14 @@ impl Scanner {
             )
             .into());
         }
-        if self.fast_search {
+        if self.fast_search && self.full_text_query.is_none() {
             return Err(unsupported(
                 "fast_search is not supported with cursor pagination",
+            ));
+        }
+        if self.fast_search && meta_req.total_hits != TrackTotalHits::Off {
+            return Err(MetadataExecutionError::UnsupportedMetadata(
+                "total_hits is not supported with fast_search".into(),
             ));
         }
         if self
@@ -1390,11 +1515,49 @@ impl Scanner {
             }
         }
 
-        // 5. Resolve cursor mode (`OrderKeyset` vs `ScanKeyset`) and validate order_by schema
-        // using BOTH projections from `ordering_projections` (matching `Scanner::sort_plan`),
-        // so `ORDER BY blob.size, blob` under `BlobHandling::AllBinary` resolves `blob.size`
-        // as `UInt64` from the descriptor projection and `blob` as `LargeBinary` from the
-        // content projection.
+        // 5. Resolve FTS query (when present) or `order_by` schema.
+        let (resolved_fts, fts_query_fp) = match &self.full_text_query {
+            Some(fts) => {
+                if fts.limit.is_some() {
+                    return Err(unsupported(
+                        "paginate() cannot be combined with FullTextSearchQuery::limit; use page_size or max_results() instead",
+                    ));
+                }
+                if fts.wand_factor.is_some_and(|w| w != 1.0) {
+                    return Err(unsupported(
+                        "full-text search cursor pagination requires exact scoring (wand_factor == 1.0)",
+                    ));
+                }
+                if !self.prefilter && !self.filter.is_none() {
+                    return Err(unsupported(
+                        "full-text search cursor pagination with a filter requires prefilter(true)",
+                    ));
+                }
+                if let Some(expr) = &expr_filter
+                    && expr
+                        .column_refs()
+                        .iter()
+                        .any(|column| matches!(column.name.as_str(), SCORE_COL | DOC_INDEX_COL))
+                {
+                    return Err(unsupported(
+                        "full-text search cursor pagination cannot filter on _score or _doc_index",
+                    ));
+                }
+                let resolved = self.resolve_full_text_search_query(fts).await?;
+                validate_fts_query_contract(&resolved.query)?;
+                let granularity = self.fts_document_granularity(&resolved.query)?;
+                if granularity.is_list_element() {
+                    return Err(unsupported(
+                        "ListElement full-text search cursor pagination is not supported in v1",
+                    ));
+                }
+                let mut fts_fp = Vec::new();
+                encode_fts_query_canonical(&resolved.query, &mut fts_fp);
+                (Some(resolved), Some(fts_fp))
+            }
+            None => (None, None),
+        };
+
         let order_cols: Option<Vec<ResolvedOrderColumn>> = match self.ordering.as_deref() {
             Some(ordering) if !ordering.is_empty() => {
                 let (ordering_projection, content_projection) =
@@ -1457,7 +1620,9 @@ impl Scanner {
             }
             _ => None,
         };
-        let cursor_kind = if order_cols.is_some() {
+        let cursor_kind = if resolved_fts.is_some() {
+            "fts_search_after"
+        } else if order_cols.is_some() {
             "order_keyset"
         } else {
             "scan_keyset"
@@ -1467,6 +1632,7 @@ impl Scanner {
             page_req,
             expr_filter.as_ref(),
             order_cols.as_deref(),
+            fts_query_fp.as_deref(),
         );
 
         // 6. Decode and validate incoming page_token (if non-empty).
@@ -1530,9 +1696,17 @@ impl Scanner {
         let counter = if meta_req.total_hits != TrackTotalHits::Off {
             let mut count_scanner = base_scanner.clone();
             count_scanner.pagination = None;
-            Some(CountSource::Deferred(
-                count_scanner.scalar_hit_counter(meta_req.total_hits, context.clone())?,
-            ))
+            if resolved_fts.is_some() {
+                Some(CountSource::Deferred(
+                    count_scanner
+                        .fts_hit_counter(meta_req.total_hits, context.clone())
+                        .await?,
+                ))
+            } else {
+                Some(CountSource::Deferred(
+                    count_scanner.scalar_hit_counter(meta_req.total_hits, context.clone())?,
+                ))
+            }
         } else {
             None
         };
@@ -1553,6 +1727,39 @@ impl Scanner {
                 counter,
                 token_slot,
             ));
+        }
+
+        if let Some(resolved_fts) = resolved_fts {
+            let after = match incoming_token.as_ref().map(|t| &t.cursor) {
+                None => None,
+                Some(CursorState::FtsSearchAfter {
+                    score_bits,
+                    row_addr,
+                }) => Some(FtsSearchAfter::from_raw(*score_bits, *row_addr)),
+                Some(_) => {
+                    return Err(pagination_err(PaginationError::QueryMismatch {
+                        message: "page_token cursor kind does not match full-text search query"
+                            .to_owned(),
+                    }));
+                }
+            };
+            return self
+                .execute_fts_search_after_page(
+                    &base_scanner,
+                    &resolved_fts,
+                    page_req,
+                    page_limit,
+                    emitted_before,
+                    after,
+                    snapshot_version,
+                    &snapshot_id,
+                    query_fp,
+                    counter,
+                    options,
+                    context,
+                )
+                .boxed()
+                .await;
         }
 
         match order_cols {
@@ -1622,7 +1829,7 @@ impl Scanner {
         }
     }
 
-    async fn paginated_output_schema(&self, base_scanner: &Self) -> Result<SchemaRef> {
+    pub(super) async fn paginated_output_schema(&self, base_scanner: &Self) -> Result<SchemaRef> {
         let mut schema_scanner = base_scanner.clone();
         schema_scanner.pagination = None;
         schema_scanner.limit = Some(0);
@@ -1785,6 +1992,7 @@ impl Scanner {
         let (deliverable_addrs, row_known_bytes, truncated_by_bytes, incremental_hydration) = self
             .inspect_blob_page_plan(
                 &matched_addrs,
+                None,
                 page_req.max_page_bytes,
                 options.clone(),
                 context.clone(),
@@ -1795,6 +2003,7 @@ impl Scanner {
             .hydrate_ordered_addrs(
                 base_scanner,
                 &deliverable_addrs,
+                None,
                 &row_known_bytes,
                 page_req.max_page_bytes,
                 incremental_hydration,
@@ -1954,6 +2163,7 @@ impl Scanner {
         let (deliverable_addrs, row_known_bytes, truncated_by_bytes, incremental_hydration) = self
             .inspect_blob_page_plan(
                 &winner_addrs,
+                None,
                 page_req.max_page_bytes,
                 options.clone(),
                 context.clone(),
@@ -1964,6 +2174,7 @@ impl Scanner {
             .hydrate_ordered_addrs(
                 base_scanner,
                 &deliverable_addrs,
+                None,
                 &row_known_bytes,
                 page_req.max_page_bytes,
                 incremental_hydration,
@@ -2231,9 +2442,10 @@ impl Scanner {
     /// row contains an External Blob whose descriptor recorded `size == 0`, or the final
     /// projection duplicates/transforms columns), the caller hydrates row-by-row and checks
     /// `cumulative_bytes + row_known_bytes[idx] > budget` BEFORE touching row `idx`.
-    async fn inspect_blob_page_plan(
+    pub(super) async fn inspect_blob_page_plan(
         &self,
         addrs: &[u64],
+        scores: Option<&[f32]>,
         max_page_bytes: Option<usize>,
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
@@ -2251,30 +2463,112 @@ impl Scanner {
             .clone()
             .with_blob_handling(BlobHandling::AllDescriptions);
 
-        // Track output-column multiplicity (e.g. `("a", "payload"), ("b", "payload")`)
-        // and custom expressions (`concat(payload, payload)`) so expanded final outputs
-        // never underestimate row bytes or touch Row 1 prematurely.
-        let mut col_multiplicity: HashMap<&str, usize> = HashMap::new();
+        let addr_batch = build_addr_source_batch(addrs, scores)?;
+        let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
+        let mut desc_plan = self.take(source.clone(), desc_proj)?;
+        if self.projection_plan.must_add_row_offset {
+            desc_plan = Arc::new(AddRowOffsetExec::try_new(desc_plan, self.dataset.clone()).await?);
+        }
+        let desc_schema = desc_plan.schema();
+
+        // Build the exact post-take hydrated schema (without running I/O) in
+        // `desc_schema`'s column order so `calculate_final_projection` compiles
+        // every output expression (including `scoring_exprs`, casts, auto-projected
+        // `_score`, `fragment_id_column`, and `_rowoffset`) against the real
+        // hydrated types while keeping column indices aligned with `desc_batches`.
+        let mut hydrated_plan = self.take(source, orig_proj.clone())?;
+        if self.projection_plan.must_add_row_offset {
+            hydrated_plan =
+                Arc::new(AddRowOffsetExec::try_new(hydrated_plan, self.dataset.clone()).await?);
+        }
+        let hydrated_plan_schema = hydrated_plan.schema();
+        let hydrated_fields: Vec<Arc<arrow_schema::Field>> = desc_schema
+            .fields()
+            .iter()
+            .map(|f| {
+                hydrated_plan_schema
+                    .field_with_name(f.name())
+                    .map(|hf| Arc::new(hf.clone()))
+                    .unwrap_or_else(|_| Arc::clone(f))
+            })
+            .collect();
+        let hydrated_schema = Arc::new(ArrowSchema::new_with_metadata(
+            hydrated_fields,
+            desc_schema.metadata().clone(),
+        ));
+        let final_projection = self.calculate_final_projection(hydrated_schema.as_ref())?;
+
+        enum OutExprPlan<'a> {
+            DescribedField {
+                col_idx: usize,
+                field: &'a LanceField,
+            },
+            DirectCol {
+                col_idx: usize,
+            },
+            EvalNonBlob {
+                expr: Arc<dyn PhysicalExpr>,
+                min_bytes: usize,
+            },
+            OpaqueBlobExpr {
+                min_bytes: usize,
+                is_fixed_width: bool,
+            },
+        }
+
+        let mut col_counts: HashMap<usize, usize> = HashMap::new();
         let mut has_custom_output_exprs = false;
-        for out_col in &self.projection_plan.requested_output_expr {
-            if let Expr::Column(c) = &out_col.expr {
-                let count = col_multiplicity.entry(c.name.as_str()).or_insert(0);
+        let mut out_plans: Vec<OutExprPlan<'_>> = Vec::with_capacity(final_projection.len());
+        for (phys_expr, _) in &final_projection {
+            let direct_col = phys_expr.downcast_ref::<expressions::Column>().or_else(|| {
+                phys_expr
+                    .downcast_ref::<expressions::CastExpr>()
+                    .and_then(|cast| cast.expr().downcast_ref::<expressions::Column>())
+                    .filter(|col| {
+                        bare_schema
+                            .field(col.name())
+                            .is_some_and(field_contains_blob)
+                    })
+            });
+            if let Some(col) = direct_col {
+                let count = col_counts.entry(col.index()).or_insert(0);
                 *count += 1;
                 if *count > 1 {
                     has_custom_output_exprs = true;
                 }
+                if let Some(lance_field) = bare_schema.field(col.name()) {
+                    out_plans.push(OutExprPlan::DescribedField {
+                        col_idx: col.index(),
+                        field: lance_field,
+                    });
+                } else {
+                    out_plans.push(OutExprPlan::DirectCol {
+                        col_idx: col.index(),
+                    });
+                }
             } else {
                 has_custom_output_exprs = true;
+                let (min_bytes, is_fixed_width) = phys_expr
+                    .data_type(hydrated_schema.as_ref())
+                    .map(|dt| (fixed_type_min_bytes(&dt), is_fixed_width_type(&dt)))
+                    .unwrap_or((0, false));
+                let refs_blob = collect_columns(phys_expr)
+                    .iter()
+                    .any(|c| bare_schema.field(c.name()).is_some_and(field_contains_blob));
+                if refs_blob {
+                    out_plans.push(OutExprPlan::OpaqueBlobExpr {
+                        min_bytes,
+                        is_fixed_width,
+                    });
+                } else {
+                    out_plans.push(OutExprPlan::EvalNonBlob {
+                        expr: Arc::clone(phys_expr),
+                        min_bytes,
+                    });
+                }
             }
         }
 
-        let addr_schema = Arc::new(ArrowSchema::new(vec![ROW_ADDR_FIELD.clone()]));
-        let addr_batch = RecordBatch::try_new(
-            addr_schema,
-            vec![Arc::new(UInt64Array::from(addrs.to_vec())) as ArrayRef],
-        )?;
-        let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
-        let desc_plan = self.take(source, desc_proj)?;
         let desc_stream = execute_plan_with_context(desc_plan, options, context)?;
         let desc_batches: Vec<RecordBatch> = desc_stream.try_collect().await?;
 
@@ -2283,38 +2577,56 @@ impl Scanner {
         let mut row_known_bytes: Vec<usize> = Vec::with_capacity(addrs.len());
         let mut incremental_hydration = has_custom_output_exprs;
         for batch in &desc_batches {
-            let batch_schema = batch.schema();
             for row in 0..batch.num_rows() {
                 let mut row_bytes: usize = 0;
                 let mut row_has_unknown_ext = false;
-                for (col_idx, col) in batch.columns().iter().enumerate() {
-                    let col_name = batch_schema.field(col_idx).name();
-                    let mult = col_multiplicity
-                        .get(col_name.as_str())
-                        .copied()
-                        .unwrap_or(1);
-                    if let Some(lance_field) = bare_schema.field(col_name) {
-                        let (b, u) = estimate_described_value_bytes(
-                            col.as_ref(),
-                            row,
-                            lance_field,
-                            &orig_proj.blob_handling,
-                        );
-                        row_bytes = row_bytes.saturating_add(b.saturating_mul(mult));
-                        row_has_unknown_ext |= u;
-                    } else if (col_name == ROW_ADDR && orig_proj.with_row_addr)
-                        || (col_name == lance_core::ROW_ID && orig_proj.with_row_id)
-                        || (col_name == lance_core::ROW_LAST_UPDATED_AT_VERSION
-                            && orig_proj.with_row_last_updated_at_version)
-                        || (col_name == lance_core::ROW_CREATED_AT_VERSION
-                            && orig_proj.with_row_created_at_version)
-                    {
-                        row_bytes = row_bytes.saturating_add(
-                            approx_array_value_bytes(col.as_ref(), row).saturating_mul(mult),
-                        );
+                let mut row_cannot_establish_fit = false;
+                let mut single_row_batch: Option<RecordBatch> = None;
+                for plan in &out_plans {
+                    match plan {
+                        OutExprPlan::DescribedField { col_idx, field } => {
+                            let (b, u) = estimate_described_value_bytes(
+                                batch.column(*col_idx).as_ref(),
+                                row,
+                                field,
+                                &orig_proj.blob_handling,
+                            );
+                            row_bytes = row_bytes.saturating_add(b);
+                            row_has_unknown_ext |= u;
+                        }
+                        OutExprPlan::DirectCol { col_idx } => {
+                            row_bytes = row_bytes.saturating_add(approx_array_value_bytes(
+                                batch.column(*col_idx).as_ref(),
+                                row,
+                            ));
+                        }
+                        OutExprPlan::EvalNonBlob { expr, min_bytes } => {
+                            let single =
+                                single_row_batch.get_or_insert_with(|| batch.slice(row, 1));
+                            let b = match expr.evaluate(single).and_then(|v| v.into_array(1)) {
+                                Ok(arr) => approx_array_value_bytes(arr.as_ref(), 0),
+                                // Never let a Page 2 runtime evaluation error (e.g. CAST)
+                                // abort Page 1 lookahead; fall back to fixed output width.
+                                Err(_) => *min_bytes,
+                            };
+                            row_bytes = row_bytes.saturating_add(b);
+                        }
+                        OutExprPlan::OpaqueBlobExpr {
+                            min_bytes,
+                            is_fixed_width,
+                        } => {
+                            row_bytes = row_bytes.saturating_add(*min_bytes);
+                            if !*is_fixed_width {
+                                // Variable-width expression over a Blob (e.g. `encode(payload, 'hex')`):
+                                // output size cannot be established without opening the Blob.
+                                row_cannot_establish_fit = true;
+                            }
+                        }
                     }
                 }
-                if keep_count > 0 && cumulative.saturating_add(row_bytes) > budget {
+                if keep_count > 0
+                    && (row_cannot_establish_fit || cumulative.saturating_add(row_bytes) > budget)
+                {
                     return Ok((
                         addrs[..keep_count].to_vec(),
                         row_known_bytes,
@@ -2347,14 +2659,11 @@ impl Scanner {
     async fn hydrate_addr_slice(
         &self,
         addrs: &[u64],
+        scores: Option<&[f32]>,
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> Result<(Vec<RecordBatch>, SchemaRef)> {
-        let addr_schema = Arc::new(ArrowSchema::new(vec![ROW_ADDR_FIELD.clone()]));
-        let addr_batch = RecordBatch::try_new(
-            addr_schema,
-            vec![Arc::new(UInt64Array::from(addrs.to_vec())) as ArrayRef],
-        )?;
+        let addr_batch = build_addr_source_batch(addrs, scores)?;
         let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
 
         let mut plan = self.take(source, self.projection_plan.physical_projection.clone())?;
@@ -2373,10 +2682,11 @@ impl Scanner {
     /// for an exact ordered slice of physical `_rowaddr`s, honoring optional soft
     /// `max_page_bytes` truncation without dropping forward progress on row 0.
     #[allow(clippy::too_many_arguments)]
-    async fn hydrate_ordered_addrs(
+    pub(super) async fn hydrate_ordered_addrs(
         &self,
         base_scanner: &Self,
         addrs: &[u64],
+        scores: Option<&[f32]>,
         row_known_bytes: &[usize],
         max_page_bytes: Option<usize>,
         incremental_hydration: bool,
@@ -2408,11 +2718,8 @@ impl Scanner {
                     truncated_by_bytes = true;
                     break;
                 }
-                let addr_schema = Arc::new(ArrowSchema::new(vec![ROW_ADDR_FIELD.clone()]));
-                let addr_batch = RecordBatch::try_new(
-                    addr_schema,
-                    vec![Arc::new(UInt64Array::from(vec![addr])) as ArrayRef],
-                )?;
+                let addr_batch =
+                    build_addr_source_batch(&[addr], scores.map(|s| &s[idx..idx + 1]))?;
                 let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
                 let mut take_plan =
                     self.take(source, self.projection_plan.physical_projection.clone())?;
@@ -2501,12 +2808,9 @@ impl Scanner {
                     .min(max_batch)
                     .max(1);
                 let chunk = &addrs[offset..offset + chunk_len];
+                let score_chunk = scores.map(|s| &s[offset..offset + chunk_len]);
 
-                let addr_schema = Arc::new(ArrowSchema::new(vec![ROW_ADDR_FIELD.clone()]));
-                let addr_batch = RecordBatch::try_new(
-                    addr_schema,
-                    vec![Arc::new(UInt64Array::from(chunk.to_vec())) as ArrayRef],
-                )?;
+                let addr_batch = build_addr_source_batch(chunk, score_chunk)?;
                 let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
                 let mut take_plan =
                     self.take(source, self.projection_plan.physical_projection.clone())?;
@@ -2630,7 +2934,9 @@ impl Scanner {
                 None => self.paginated_output_schema(base_scanner).await?,
             };
         } else {
-            let (raw_batches, schema) = self.hydrate_addr_slice(addrs, options, context).await?;
+            let (raw_batches, schema) = self
+                .hydrate_addr_slice(addrs, scores, options, context)
+                .await?;
             out_schema = schema;
             for batch in raw_batches {
                 if batch.num_rows() > 0 {
@@ -3619,6 +3925,7 @@ mod tests {
                 .unwrap(),
             );
 
+            let ds = Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&ds).await);
             // Remove Row 1's external file BEFORE Page 1: Page 1 must NOT touch Row 1.
             std::fs::remove_file(&row1_ext_path).unwrap();
 
@@ -4210,6 +4517,8 @@ mod tests {
             .await
             .unwrap(),
         );
+        let r2_blob_ds =
+            Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&r2_blob_ds).await);
         // Delete Row 1's external file before Page 1.
         std::fs::remove_file(&f1).unwrap();
 
@@ -4538,6 +4847,8 @@ mod tests {
             .await
             .unwrap(),
         );
+        let r3_blob_ds =
+            Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&r3_blob_ds).await);
         // Delete row 1's external file to prove Page 1 never opens it.
         std::fs::remove_file(&missing_f1).unwrap();
 

@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::record_batch::RecordBatchIterator;
 use arrow_ipc::reader::{FileReader, StreamReader};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
@@ -17,6 +16,7 @@ use lance::index::DatasetIndexExt;
 use lance::index::vector::{StageParams, VectorIndexParams};
 use lance_core::utils::tempfile::{TempStdDir, TempStrDir};
 use lance_core::utils::testing::CountingObjectStore;
+use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::{FtsQuery, Operator};
 use lance_io::object_store::providers::local::FileStoreProvider;
@@ -341,31 +341,27 @@ async fn create_scalar_index(
 }
 
 /// Fork `branch_name` from the table's current version and append
-/// `extra_versions` commits to it (each a new version on the branch, written
-/// with the default V2 naming). The main branch is left untouched. Returns
-/// the branch's storage URI (`<root>/tree/<branch>`).
+/// `extra_versions` commits to it with the default V2 naming.
 async fn create_branch_with_commits(
     namespace: &DirectoryNamespace,
     table_name: &str,
     branch_name: &str,
     extra_versions: usize,
-) -> String {
+) -> Dataset {
     let mut main = open_dataset(namespace, table_name).await;
     let fork_version = main.version().version;
-    let branch = main
+    let mut branch = main
         .create_branch(branch_name, fork_version, None)
         .await
         .unwrap();
-    let branch_uri = branch.uri().to_string();
     for i in 0..extra_versions {
-        append_scalar_version(&branch_uri, (i as i32 + 1) * 100).await;
+        append_scalar_version(&mut branch, (i as i32 + 1) * 100).await;
     }
-    branch_uri
+    branch
 }
 
-/// Append one scalar-schema batch to the dataset at `uri`, creating a new
-/// version (default V2 naming). Shared by branch and main chain setup.
-async fn append_scalar_version(uri: &str, seed: i32) {
+/// Append one scalar-schema batch using the dataset's existing table binding.
+async fn append_scalar_version(dataset: &mut Dataset, seed: i32) {
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -381,16 +377,7 @@ async fn append_scalar_version(uri: &str, seed: i32) {
     )
     .unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
-    Dataset::write(
-        reader,
-        uri,
-        Some(WriteParams {
-            mode: WriteMode::Append,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
+    dataset.append(reader, None).await.unwrap();
 }
 
 /// List a table's versions on `branch` (None == main) via the namespace.

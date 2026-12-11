@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::adaptive::{self, MatchCounts};
 use super::job::fragment_update_session_context;
 use super::{MergeInsertBudget, analysis};
 use super::{MergeInsertJob, PatchedFragments};
@@ -139,6 +140,9 @@ impl MergeInsertJob {
     /// `source` must carry `_rowaddr` plus the columns to write. A null
     /// `_rowaddr` routes the row to a new fragment. Join columns in `on` are
     /// written for new rows but preserved in existing fragments.
+    ///
+    /// With `may_move_rows`, the matched rows are instead rewritten whole into
+    /// new fragments when that writes fewer bytes than patching; see [`adaptive`].
     #[allow(
         clippy::too_many_arguments,
         reason = "Partial updates carry operation-scoped spill resources and caller file-write parameters"
@@ -152,6 +156,7 @@ impl MergeInsertJob {
         versions: (u64, ConcreteFileVersion),
         on: &[String],
         write_params: Arc<WriteParams>,
+        may_move_rows: bool,
     ) -> Result<PatchedFragments> {
         let (current_version, write_version) = versions;
         // Fully stage the joined updates before starting the fragment sort. An
@@ -163,9 +168,16 @@ impl MergeInsertJob {
         // in-memory allowance would weaken the operation's bounded-memory
         // contract.
         let staged_source = analysis::replay(source, 0, spill_session_context).await?;
-        provider_to_stream(staged_source.clone())
+        let counts = provider_to_stream(staged_source.clone())
             .await?
-            .try_for_each(|_| async { Ok::<(), DataFusionError>(()) })
+            .try_fold(MatchCounts::default(), |mut counts, batch| async move {
+                if may_move_rows {
+                    counts
+                        .observe(&batch)
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                }
+                Ok::<_, DataFusionError>(counts)
+            })
             .await?;
         let source = provider_to_stream(staged_source).await?;
         let source_schema = source.schema();
@@ -230,6 +242,19 @@ impl MergeInsertJob {
             capped_plan.execute(0, session_ctx.task_ctx())?
         };
         let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
+
+        if may_move_rows && adaptive::prefers_moving(&dataset, &source_schema, on, &counts).await? {
+            return adaptive::move_rows(
+                &dataset,
+                &source_schema,
+                on,
+                group_stream,
+                write_version,
+                &write_params,
+                &target_bases_info,
+            )
+            .await;
+        }
 
         // Can update the fragments in parallel.
         let patched = Arc::new(PatchSink::default());
@@ -808,6 +833,8 @@ impl MergeInsertJob {
             new_fragments,
             fields_modified: all_fields_updated.into_iter().collect(),
             matched_offsets: UpdatedFragmentOffsets(matched_offsets),
+            removed_fragment_ids: Vec::new(),
+            moved_rows: None,
         })
     }
 }
@@ -889,6 +916,7 @@ mod tests {
             ),
             &[],
             Arc::new(WriteParams::default()),
+            false,
         )
         .await
         .unwrap_err();

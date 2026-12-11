@@ -15,7 +15,6 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Expr;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
@@ -23,6 +22,7 @@ use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::tracing::{
     IO_TYPE_OPEN_FRAG_REUSE, IO_TYPE_OPEN_MEM_WAL, IO_TYPE_OPEN_VECTOR, TRACE_IO_EVENTS,
 };
+use lance_derive::async_trait;
 use lance_file::reader::{FOOTER_LEN, FileReader, FileReaderOptions};
 use lance_file::versions::OpenedFileReader;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
@@ -361,7 +361,9 @@ impl IndexInformationProvider for ScalarIndexInfo {
     }
 }
 
-pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<pb::Index> {
+/// Read the protobuf metadata of a legacy v0.1 index file, and the file
+/// offset at which it starts, which is where the stored index data ends.
+pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<(pb::Index, usize)> {
     let file_size = usize::try_from(reader.size_u64().await?)
         .map_err(|_| Error::index("index metadata size exceeds usize::MAX"))?;
     let tail_bytes = read_last_block(reader).await?;
@@ -373,7 +375,7 @@ pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<pb::Index> {
         let offset = tail_bytes.len() - (file_size - metadata_pos);
         read_message_from_buf(&tail_bytes.slice(offset..))?
     };
-    Ok(proto)
+    Ok((proto, metadata_pos))
 }
 
 /// Name the indices this build has no reader for, once per manifest read.
@@ -425,6 +427,9 @@ pub(crate) fn warn_about_unsupported_indices(manifest: &Manifest, indices: &[Ind
 /// reservation, replace and removal selection, explicit drop - answers that
 /// second question too: a name it cannot see is a name it will hand out twice.
 pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
+    if let Some(staged) = &dataset.staged_indices {
+        return Ok(staged.clone());
+    }
     let hook = crate::io::commit::LanceCommitHook::new(dataset.session.clone());
     lance_table_runtime::commit::load_all_indices(&dataset.table_view().to_table(), Some(&hook))
         .await
@@ -1743,7 +1748,8 @@ impl Dataset {
                             )
                             .await?
                             .into();
-                            let proto = open_index_proto(reader.as_ref()).await?;
+                            let (proto, metadata_offset) =
+                                open_index_proto(reader.as_ref()).await?;
                             match &proto.implementation {
                                 Some(Implementation::VectorIndex(vector_index)) => {
                                     let dataset = Arc::new(self.clone());
@@ -1752,6 +1758,7 @@ impl Dataset {
                                         uuid,
                                         vector_index,
                                         lazy_reader,
+                                        metadata_offset,
                                         frag_reuse_index,
                                     )
                                     .await?;

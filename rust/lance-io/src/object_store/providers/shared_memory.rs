@@ -47,7 +47,7 @@ pub struct SharedMemoryStoreProvider {
     inner: MemoryStoreProvider,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for SharedMemoryStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let mut store = self.inner.new_store_with_backend(

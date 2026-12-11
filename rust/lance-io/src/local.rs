@@ -19,19 +19,19 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use object_store::path::Path;
 use tokio::io::AsyncSeekExt;
 use tokio::sync::OnceCell;
 use tracing::instrument;
 
 use crate::object_reader::stream_local_range;
-use crate::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
+use crate::object_store::{DEFAULT_LOCAL_IO_PARALLELISM, rooted_local::RootedLocal};
 use crate::object_writer::WriteResult;
 use crate::traits::{ByteStream, Reader, Writer, buffer_length, checked_usize, range_length};
 use crate::utils::tracking_store::IOTracker;
@@ -43,6 +43,26 @@ pub fn to_local_path(path: &Path) -> String {
     } else {
         format!("/{path}")
     }
+}
+
+pub(crate) fn open_reader_file(
+    path: &Path,
+    root: Option<&RootedLocal>,
+    _direct: bool,
+) -> std::io::Result<File> {
+    if let Some(root) = root {
+        return root.open_file(path, _direct);
+    }
+    let native_path = to_local_path(path);
+    #[cfg(target_os = "linux")]
+    if _direct {
+        use std::os::unix::fs::OpenOptionsExt;
+        return File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(native_path);
+    }
+    File::open(native_path)
 }
 
 /// Create a local writer's parent directory and persist any newly created path components.
@@ -355,6 +375,7 @@ impl LocalObjectReader {
             Default::default(),
             DEFAULT_LOCAL_IO_PARALLELISM,
             None,
+            None,
         )
         .await
     }
@@ -368,15 +389,16 @@ impl LocalObjectReader {
         io_tracker: Arc<IOTracker>,
         io_parallelism: usize,
         expected_etag: Option<&str>,
+        root: Option<Arc<RootedLocal>>,
     ) -> Result<Box<dyn Reader>> {
         let path = path.clone();
-        let local_path = to_local_path(&path);
         let expected_etag = expected_etag.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            let file = File::open(&local_path).map_err(|e| match e.kind() {
-                ErrorKind::NotFound => Error::not_found(path.to_string()),
-                _ => e.into(),
-            })?;
+            let file =
+                open_reader_file(&path, root.as_deref(), false).map_err(|e| match e.kind() {
+                    ErrorKind::NotFound => Error::not_found(path.to_string()),
+                    _ => e.into(),
+                })?;
             if let Some(expected_etag) = expected_etag {
                 let metadata = file.metadata()?;
                 let etag = crate::object_writer::get_etag(&metadata);

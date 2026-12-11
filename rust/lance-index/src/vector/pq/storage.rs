@@ -13,18 +13,18 @@ use std::{
 };
 
 use arrow::datatypes::{self, UInt8Type};
-use arrow_array::{ArrayRef, ArrowPrimitiveType, PrimitiveArray};
+use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, PrimitiveArray};
 use arrow_array::{
     FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
     cast::AsArray,
     types::{Float32Type, UInt64Type},
 };
 use arrow_schema::{DataType, SchemaRef};
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::{
     reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
 };
@@ -324,11 +324,15 @@ impl ProductQuantizationStorage {
 
         if let Some(frag_reuse_index_ref) = frag_reuse_index.as_ref() {
             let transposed_codes = pq_code.values();
+            let has_nulls = row_ids.null_count() > 0;
             let mut new_row_ids = Vec::with_capacity(row_ids.len());
             let mut new_codes = Vec::with_capacity(row_ids.len() * num_sub_vectors);
 
             let row_ids_values = row_ids.values();
             for (i, row_id) in row_ids_values.iter().enumerate() {
+                if has_nulls && row_ids.is_null(i) {
+                    continue;
+                }
                 if let Some(mapped_value) = frag_reuse_index_ref.remap_row_id(*row_id) {
                     new_row_ids.push(mapped_value);
                     new_codes.extend(get_pq_code(
@@ -683,11 +687,15 @@ impl QuantizerStorage for ProductQuantizationStorage {
     // because PQ Storage transposed the PQ codes
     fn remap(&self, mapping: &RowAddrRemap) -> Result<Self> {
         let transposed_codes = self.pq_code.values();
+        let has_nulls = self.row_ids.null_count() > 0;
         let mut new_row_ids = Vec::with_capacity(self.len());
         let mut new_codes = Vec::with_capacity(self.len() * self.metadata.num_sub_vectors);
 
         let row_ids = self.row_ids.values();
         for (i, row_id) in row_ids.iter().enumerate() {
+            if has_nulls && self.row_ids.is_null(i) {
+                continue;
+            }
             match mapping.get(*row_id) {
                 Some(Some(new_id)) => {
                     new_row_ids.push(new_id);
@@ -2596,7 +2604,7 @@ mod tests {
     async fn test_async_remap_preserves_transposed_codes() {
         #[derive(Debug)]
         struct Mapping(RowAddrRemap);
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl lance_index_core::remapping::BatchRowIdRemapper for Mapping {
             async fn remap_row_ids(&self, ids: &[u64]) -> Result<Vec<Option<u64>>> {
                 Ok(ids

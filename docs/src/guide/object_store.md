@@ -120,6 +120,22 @@ spark-sql --conf "spark.sql.catalog.lance.storage.scheduler_error_mode=fail_fast
 
 Local tag writers that use an external lock can set `local_tag_external_coordination` to `"true"` to bypass Lance's tag lock. All writers of the same tag must participate in that coordination. See [Tags and branches](tags_and_branches.md).
 
+### Concurrent local dataset creation
+
+On a supported native filesystem, Lance coordinates the first manifest of a
+new dataset across both manifest naming schemes. The first writer to publish
+wins. If two callers submit the same staged transaction, the second caller can
+recover the committed version by reading it back.
+
+Deep clones on these filesystems also hold the publication lock while copying
+data and managed blobs whose destination names are reused. A competing writer
+can proceed after the clone publishes or releases the lock.
+
+This guarantee requires each writer to use the native initial-commit protocol
+through a supported local mount. Older writers, custom commit handlers, and
+remote or unverified mounts may use per-manifest-path publication. For those
+configurations, coordinate initial creation outside Lance.
+
 ### Local filesystem durability
 
 Set `local_fsync` to `"true"` for local datasets when writes must be durable
@@ -680,7 +696,7 @@ ds = lance.dataset(
 
 ## Tencent Cloud COS Configuration
 
-[COS (Cloud Object Storage)](https://cloud.tencent.com/product/cos) credentials can be set in environment variables prefixed
+Use `cos://bucket/path` or the Hadoop-compatible `cosn://bucket/path` for Tencent Cloud [COS (Cloud Object Storage)](https://cloud.tencent.com/product/cos). Credentials can be set in environment variables prefixed
 with `COS_` or `TENCENTCLOUD_` (for example, `COS_ENDPOINT`, `COS_SECRET_ID`,
 `COS_SECRET_KEY`, `TENCENTCLOUD_REGION`, `TENCENTCLOUD_SECURITY_TOKEN`).
 Alternatively, credentials can be passed as parameters to the `storage_options`
@@ -721,9 +737,11 @@ parameter; explicit `storage_options` override environment variables:
 
 | Key | Description |
 |-----|-------------|
-| `cos_endpoint` | COS endpoint. Required (for example, `https://cos.ap-guangzhou.myqcloud.com`). Can also be set via the `COS_ENDPOINT` environment variable. |
+| `cos_endpoint` | COS endpoint (for example, `https://cos.ap-guangzhou.myqcloud.com`). Can also be set via `COS_ENDPOINT`. If omitted, a region is required. |
+| `cos_region` | COS region (for example, `ap-guangzhou`), used to construct the default endpoint. Can also be set via `COS_REGION` or `TENCENTCLOUD_REGION`. |
 | `cos_secret_id` | Secret ID used for COS authentication. Optional if credentials are provided by environment. |
 | `cos_secret_key` | Secret key used for COS authentication. Optional if credentials are provided by environment. |
+| `cos_security_token` | Session token for temporary COS credentials. Can also be supplied via `TENCENTCLOUD_SECURITY_TOKEN`. |
 | `cos_enable_versioning` | Whether to enable object versioning on the bucket. Optional. |
 
 !!! warning
@@ -735,11 +753,9 @@ parameter; explicit `storage_options` override environment variables:
     writer, or provide a custom `CommitHandler` in Rust. Reads do not require a
     commit lock.
 
-!!! note
-
-    The OpenDAL `CosConfig` currently exposes a limited set of options. Additional
-    settings such as the security token (`TENCENTCLOUD_SECURITY_TOKEN`) and region
-    (`TENCENTCLOUD_REGION`) must be configured via environment variables.
+Namespace-vended COS storage options can include the region, temporary secret
+ID/key and session token. Lance refreshes the object store when the namespace
+refreshes these credentials.
 
 ## Hugging Face Configuration
 

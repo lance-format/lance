@@ -6,7 +6,6 @@
 use crate::remapping::{RowAddrTranslator, materialize_remap};
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::scalar::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
@@ -19,6 +18,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::{RoaringBitmap, RoaringTreemap};
@@ -197,6 +197,29 @@ pub trait IndexBinaryReader: std::fmt::Debug + Send + Sync {
 /// Trait for reading an index (or parts of an index) from storage
 #[async_trait]
 pub trait IndexReader: Send + Sync {
+    /// Bind an [`IoStatsRecorder`](lance_core::utils::io_stats::IoStatsRecorder)
+    /// to a copy of this immutable reader so I/O performed through the returned
+    /// handle is attributed to `stats` without affecting other callers sharing
+    /// `self`.
+    ///
+    /// Implementations without a scoped scheduler may return `None` to fall back
+    /// to the existing reader.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::utils::io_stats::IoStatsRecorder;
+    /// # use lance_index_core::scalar::IndexReader;
+    /// # fn bind(reader: &dyn IndexReader, stats: Arc<dyn IoStatsRecorder>) -> Option<Arc<dyn IndexReader>> {
+    /// reader.with_io_stats(stats)
+    /// # }
+    /// ```
+    fn with_io_stats(
+        &self,
+        _stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn IndexReader>> {
+        None
+    }
+
     /// Return this immutable file's optional, bounded metadata cache namespace.
     ///
     /// Auxiliary metadata can use this tier independently of index payload
@@ -441,6 +464,34 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
 
     /// Open an existing file for retrieval
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>>;
+
+    /// Open an existing file for retrieval, attributing both file-open metadata
+    /// reads and subsequent reads on the returned reader to `stats`.
+    ///
+    /// The default implementation opens via [`Self::open_index_file`] and binds
+    /// `stats` onto the returned reader when supported.
+    async fn open_index_file_with_io_stats(
+        &self,
+        name: &str,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let reader = self.open_index_file(name).await?;
+        Ok(reader.with_io_stats(stats).unwrap_or(reader))
+    }
+
+    /// Open an existing file while attributing any cold file-open metadata I/O
+    /// to `open_stats`, returning an **unbound** reader safe to share/cache
+    /// across unrelated future callers.
+    ///
+    /// Callers that also want their own subsequent reads attributed should bind
+    /// their recorder via [`IndexReader::with_io_stats`] on the returned handle.
+    async fn open_index_file_recording_open(
+        &self,
+        name: &str,
+        _open_stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file(name).await
+    }
 
     /// Return a store that submits its I/O at the given base priority.
     fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore>;

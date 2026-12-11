@@ -15,22 +15,23 @@ use lance_table::io::deletion::read_deletion_file;
 use rayon::prelude::*;
 
 use crate::session::caches::{DeletionFileKey, RowIdSequenceKey};
-use crate::session::index_caches::RowIdFragmentDeletionKey;
+use crate::session::index_caches::{PreparedRowIdFragmentKey, RowIdFragmentDeletionKey};
 use crate::{Dataset, Error, Result};
 
-/// Share source preparation and active lookups, including lookups too large for
-/// cache admission. Unlike a final cache entry, a source can yield just a span or
-/// a lookup pruned for a particular snapshot. Only callers and caches own those
-/// allocations; this registry holds weak references and prunes expired entries.
+/// Share source preparation and active lookups within each dataset index cache
+/// namespace, including lookups too large for cache admission. A source can
+/// yield just a span or a lookup pruned for a particular snapshot. Only callers
+/// and caches own those allocations. The registry holds weak references and
+/// prunes expired entries.
 #[derive(Default)]
 pub struct RowIdFragmentRegistry {
     fragments: Mutex<FragmentBuilds>,
     groups: Mutex<GroupBuilds>,
 }
 
-type FragmentBuildKey = (String, InternalCacheKey, Option<InternalCacheKey>);
+type FragmentBuildKey = (CacheNamespace, InternalCacheKey, Option<InternalCacheKey>);
 type FragmentBuild = tokio::sync::Mutex<Option<Arc<super::resolve::PreparedFragment>>>;
-type GroupBuildKey = (String, InternalCacheKey);
+type GroupBuildKey = (CacheNamespace, InternalCacheKey);
 type GroupBuild = tokio::sync::Mutex<Option<Weak<super::group::MergedSourceGroup>>>;
 #[derive(Default)]
 struct FragmentBuilds {
@@ -59,8 +60,8 @@ struct FragmentBuildEntry {
 impl RowIdFragmentRegistry {
     pub(super) fn for_fragment(
         &self,
-        uri: &str,
-        key: &crate::session::index_caches::PreparedRowIdFragmentKey,
+        namespace: CacheNamespace,
+        key: &PreparedRowIdFragmentKey,
     ) -> Result<Arc<FragmentBuild>> {
         let mut fragments = self.fragments.lock().map_err(|error| {
             Error::internal(format!("row id fragment build registry poisoned: {error}"))
@@ -81,7 +82,7 @@ impl RowIdFragmentRegistry {
         fragments.requests_until_prune -= 1;
         let entry = fragments
             .entries
-            .entry((uri.to_owned(), key.source, key.deletion))
+            .entry((namespace, key.source, key.deletion))
             .or_default();
         if let Some(build) = entry.build.upgrade() {
             return Ok(build);
@@ -93,8 +94,8 @@ impl RowIdFragmentRegistry {
 
     pub(super) fn prepared(
         &self,
-        uri: &str,
-        key: &crate::session::index_caches::PreparedRowIdFragmentKey,
+        namespace: CacheNamespace,
+        key: &PreparedRowIdFragmentKey,
         active: &Arc<super::resolve::PreparedFragment>,
     ) -> Result<()> {
         let mut fragments = self.fragments.lock().map_err(|error| {
@@ -102,14 +103,18 @@ impl RowIdFragmentRegistry {
         })?;
         if let Some(entry) = fragments
             .entries
-            .get_mut(&(uri.to_owned(), key.source, key.deletion))
+            .get_mut(&(namespace, key.source, key.deletion))
         {
             entry.active = Arc::downgrade(active);
         }
         Ok(())
     }
 
-    pub(super) fn for_group(&self, uri: &str, key: InternalCacheKey) -> Result<Arc<GroupBuild>> {
+    pub(super) fn for_group(
+        &self,
+        namespace: CacheNamespace,
+        key: InternalCacheKey,
+    ) -> Result<Arc<GroupBuild>> {
         let mut groups = self.groups.lock().map_err(|error| {
             Error::internal(format!("row id group build registry poisoned: {error}"))
         })?;
@@ -124,7 +129,7 @@ impl RowIdFragmentRegistry {
             groups.requests_until_prune = interval;
         }
         groups.requests_until_prune -= 1;
-        let entry = groups.entries.entry((uri.to_owned(), key)).or_default();
+        let entry = groups.entries.entry((namespace, key)).or_default();
         if let Some(build) = entry.build.upgrade() {
             return Ok(build);
         }
@@ -135,21 +140,21 @@ impl RowIdFragmentRegistry {
 
     pub(super) fn register_group(
         &self,
-        uri: &str,
+        namespace: CacheNamespace,
         key: InternalCacheKey,
         active: &Arc<super::group::MergedSourceGroup>,
     ) -> Result<()> {
         let mut groups = self.groups.lock().map_err(|error| {
             Error::internal(format!("row id group build registry poisoned: {error}"))
         })?;
-        let entry = groups.entries.entry((uri.to_owned(), key)).or_default();
+        let entry = groups.entries.entry((namespace, key)).or_default();
         entry.active = Arc::downgrade(active);
         Ok(())
     }
 
     pub(super) fn live_groups(
         &self,
-        uri: &str,
+        namespace: CacheNamespace,
     ) -> Result<Vec<(InternalCacheKey, Arc<super::group::MergedSourceGroup>)>> {
         let groups = self.groups.lock().map_err(|error| {
             Error::internal(format!("row id group build registry poisoned: {error}"))
@@ -157,7 +162,7 @@ impl RowIdFragmentRegistry {
         Ok(groups
             .entries
             .iter()
-            .filter(|((entry_uri, _), _)| entry_uri == uri)
+            .filter(|((entry_namespace, _), _)| *entry_namespace == namespace)
             .filter_map(|((_, key), entry)| entry.active.upgrade().map(|g| (*key, g)))
             .collect())
     }
@@ -171,11 +176,6 @@ impl DeepSizeOf for RowIdFragmentRegistry {
             .map(|fragments| {
                 fragments.entries.capacity()
                     * std::mem::size_of::<(FragmentBuildKey, FragmentBuildEntry)>()
-                    + fragments
-                        .entries
-                        .keys()
-                        .map(|(uri, _, _)| uri.capacity())
-                        .sum::<usize>()
             })
             .unwrap_or(0);
         let group_bytes = self
@@ -183,11 +183,6 @@ impl DeepSizeOf for RowIdFragmentRegistry {
             .lock()
             .map(|groups| {
                 groups.entries.capacity() * std::mem::size_of::<(GroupBuildKey, GroupBuildEntry)>()
-                    + groups
-                        .entries
-                        .keys()
-                        .map(|(uri, _)| uri.capacity())
-                        .sum::<usize>()
             })
             .unwrap_or(0);
         frag_bytes + group_bytes
@@ -369,19 +364,19 @@ pub(super) mod tests {
     use crate::dataset::write::CommitBuilder;
     use crate::dataset::{ProjectionRequest, WriteParams};
     use crate::session::Session;
-    use crate::session::index_caches::PreparedRowIdFragmentKey;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     #[test]
     fn registry_reclaims_expired_metadata_without_losing_live_builds() {
         let registry = RowIdFragmentRegistry::default();
+        let namespace = CacheNamespace::root().child("memory://");
         let key = |id: u128| PreparedRowIdFragmentKey {
             source: InternalCacheKey::from_bytes(id.to_le_bytes()),
             deletion: None,
         };
-        let live = registry.for_fragment("memory://", &key(0)).unwrap();
+        let live = registry.for_fragment(namespace, &key(0)).unwrap();
         let expired: Vec<_> = (1..=256)
-            .map(|id| registry.for_fragment("memory://", &key(id)).unwrap())
+            .map(|id| registry.for_fragment(namespace, &key(id)).unwrap())
             .collect();
         let weak = Arc::downgrade(&expired[0]);
         drop(expired);
@@ -390,10 +385,10 @@ pub(super) mod tests {
         // Churn through unrelated sources after a large set of readers expires.
         // Metadata must stay bounded while the live source keeps its same lock.
         for id in 257..=2304 {
-            drop(registry.for_fragment("memory://", &key(id)).unwrap());
+            drop(registry.for_fragment(namespace, &key(id)).unwrap());
             assert!(Arc::ptr_eq(
                 &live,
-                &registry.for_fragment("memory://", &key(0)).unwrap()
+                &registry.for_fragment(namespace, &key(0)).unwrap()
             ));
         }
         let fragments = registry.fragments.lock().unwrap();

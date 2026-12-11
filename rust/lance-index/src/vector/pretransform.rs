@@ -9,11 +9,11 @@ use std::mem::size_of_val;
 use std::sync::Arc;
 
 use arrow_array::{Float32Array, RecordBatch, UInt32Array};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::traits::Reader;
 use lance_linalg::distance::DistanceType;
 use roaring::RoaringBitmap;
@@ -306,6 +306,10 @@ impl VectorIndex for PreTransformIndex {
 
     fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
         self.inner.ivf_partition_entry_counts()
+    }
+
+    fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        self.inner.ivf_partition_payload_bytes()
     }
 
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {

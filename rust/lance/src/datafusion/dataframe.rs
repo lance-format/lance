@@ -4,7 +4,6 @@
 use std::sync::{Arc, Mutex};
 
 use arrow_schema::{Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, streaming::StreamingTable},
     common::tree_node::TreeNode,
@@ -17,6 +16,7 @@ use datafusion::{
 use lance_arrow::SchemaExt;
 use lance_core::datatypes::{Field, Projection};
 use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD};
+use lance_derive::async_trait;
 
 use crate::Dataset;
 use crate::dataset::scanner::Scanner;

@@ -2255,6 +2255,22 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         }
     }
 
+    /// Apply the storage's active row-ID remapper (`batch_remapper` from
+    /// `V1Translate` or `frag_reuse_index`) directly to a row-major batch,
+    /// dropping deleted tombstones and translating moved row addresses.
+    #[doc(hidden)]
+    pub async fn remap_row_major_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        if batch.num_rows() == 0 {
+            return Ok(batch);
+        }
+        let (batch, remapper) = self.remap_partition_batch(batch).await?;
+        let Some(remapper) = remapper else {
+            return Ok(batch);
+        };
+        let row_id_idx = batch.schema().index_of(ROW_ID)?;
+        remapper.remap_row_ids_record_batch(batch, row_id_idx)
+    }
+
     /// Where each stored row of partition `part_id` sits in the storage
     /// [`Self::load_partition`] builds: `Some(position)` for a row the
     /// row-ID remapping keeps, `None` for one it drops. Surviving rows keep
@@ -2291,9 +2307,8 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
                 .collect()
         } else if let Some(remapper) = &self.frag_reuse_index {
             row_ids
-                .values()
                 .iter()
-                .map(|&id| remapper.remap_row_id(id).is_some())
+                .map(|id| id.and_then(|id| remapper.remap_row_id(id)).is_some())
                 .collect()
         } else {
             return Err(Error::internal(format!(
@@ -3365,7 +3380,10 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         coalesce_gap: Option<u64>,
         io_stats: Option<&IoStats>,
     ) -> Result<RecordBatch> {
-        let origin = IoStats::new();
+        let origin = match io_stats {
+            Some(io_stats) => IoStats::with_recorder(io_stats.recorder()),
+            None => IoStats::new(),
+        };
         let batch = self
             .read_plane_with_stats(
                 part_id,
@@ -3381,9 +3399,6 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         stats.origin_sparse_requests.add(read.iops);
         stats.origin_sparse_bytes.add(read.bytes_read);
         stats.origin_sparse_rows.add(rows.len() as u64);
-        if let Some(io_stats) = io_stats {
-            io_stats.add_scan_stats(&read);
-        }
         batch
     }
 

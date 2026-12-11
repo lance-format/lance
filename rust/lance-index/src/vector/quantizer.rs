@@ -10,11 +10,11 @@ use std::sync::Arc;
 use arrow::{array::AsArray, compute::concat_batches, datatypes::UInt64Type};
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::Field;
-use async_trait::async_trait;
 use bytes::Bytes;
 use lance_arrow::RecordBatchExt;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::traits::Reader;
 use lance_linalg::distance::DistanceType;
@@ -47,6 +47,18 @@ pub trait Quantization:
         distance_type: DistanceType,
         params: &Self::BuildParams,
     ) -> Result<Self>;
+
+    /// Load a supplied artifact using the indexed column's shape and original distance metric.
+    /// The empty array has the type expected after preprocessing. By default artifacts
+    /// are built with the L2 metric used for IVF quantizer training.
+    fn build_precomputed(
+        data: &dyn Array,
+        _input_distance_type: DistanceType,
+        params: &Self::BuildParams,
+    ) -> Result<Self> {
+        Self::build(data, DistanceType::L2, params)
+    }
+
     fn retrain(&mut self, data: &dyn Array) -> Result<()>;
     fn code_dim(&self) -> usize;
     fn column(&self) -> &'static str;
@@ -137,8 +149,7 @@ pub trait QuantizerBuildParams: Send + Sync {
 
     /// Whether these params already carry a precomputed quantizer artifact
     /// (e.g. a PQ codebook trained elsewhere). When true, callers building a
-    /// quantizer can skip sampling training data: [`Quantization::build`] does
-    /// not use it.
+    /// quantizer can call [`Quantization::build_precomputed`] without sampling data.
     fn is_precomputed(&self) -> bool {
         false
     }
@@ -269,7 +280,7 @@ pub trait QuantizerMetadata:
     async fn load(reader: &V1FileReader) -> Result<Self>;
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
     type Metadata: QuantizerMetadata;
 
@@ -335,9 +346,13 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
                 let mut indices = Vec::with_capacity(b.num_rows());
                 let mut new_row_ids = Vec::with_capacity(b.num_rows());
 
-                let row_ids = b.column(0).as_primitive::<UInt64Type>().values();
-                for (i, row_id) in row_ids.iter().enumerate() {
-                    match mapping.get(*row_id) {
+                let row_ids = b.column(0).as_primitive::<UInt64Type>();
+                let has_nulls = row_ids.null_count() > 0;
+                for (i, &row_id) in row_ids.values().iter().enumerate() {
+                    if has_nulls && row_ids.is_null(i) {
+                        continue;
+                    }
+                    match mapping.get(row_id) {
                         Some(Some(new_id)) => {
                             indices.push(i as u32);
                             new_row_ids.push(new_id);
@@ -345,7 +360,7 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
                         Some(None) => {}
                         None => {
                             indices.push(i as u32);
-                            new_row_ids.push(*row_id);
+                            new_row_ids.push(row_id);
                         }
                     }
                 }

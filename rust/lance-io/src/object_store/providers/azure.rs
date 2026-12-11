@@ -238,7 +238,7 @@ impl AzureBlobStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for AzureBlobStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let scheme = base_path.scheme().to_string();
@@ -302,6 +302,8 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme,
             block_size,

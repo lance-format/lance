@@ -3,9 +3,9 @@
 
 //! Mint a new schema field.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
-use super::{Coordinate, FieldRef, Footprint};
+use super::{FieldRef, Footprint};
 use crate::format::pb_actions;
 use lance_core::datatypes::Field;
 use lance_core::deepsize::DeepSizeOf;
@@ -59,7 +59,7 @@ impl AddField {
         &self.def
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let id = state.mint_field(self.local)?;
         let parent_id = self
             .parent
@@ -100,31 +100,19 @@ impl AddField {
         false
     }
 
-    /// The field does not exist in the read version, so its definition is not
-    /// a coordinate. Its name is: two writers adding a column by the same name
-    /// would otherwise both land. Attaching it under a committed parent does
-    /// not rewrite the parent's definition, but it does need the parent to
-    /// still be there.
+    /// Nothing concurrent can touch a minted field; a name taken since fails
+    /// the apply, a retryable conflict. A committed parent must still be there.
     ///
-    /// A non-nullable field is also a promise about rows: each must carry a
-    /// value for it. Its data only covers the fragments the writer saw, so
-    /// rows added by a concurrent writer, in either order, would break it.
-    ///
-    /// A child under a committed parent changes the shape of the parent's
-    /// rows, and a stale writer may write the parent packed without the child,
-    /// so it fences new rows too. This is coarse: it does not ask whether the
-    /// parent is packed.
+    /// A non-nullable field's data covers only the fragments the writer saw,
+    /// so rows inserted concurrently break it. Landing first, it changes
+    /// [`Part::NewRowSchema`](super::footprint::Part::NewRowSchema), as does a
+    /// child under a committed parent.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        footprint.write(Coordinate::FieldName(self.def.name.clone()));
         if !self.def.nullable {
             footprint.add_required_column();
         }
         if let Some(parent) = self.parent {
-            footprint.require_field_definition(parent);
-            footprint.add_child(parent);
-            if parent.committed().is_some() {
-                footprint.write(Coordinate::NewRowSchema);
-            }
+            footprint.require_field(parent);
         }
     }
 }

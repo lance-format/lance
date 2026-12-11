@@ -11,13 +11,14 @@
 
 use arrow_array::OffsetSizeTrait;
 use arrow_buffer::{ArrowNativeType, ScalarBuffer, ToByteSlice};
+use arrow_schema::DataType;
 use byteorder::{ByteOrder, LittleEndian};
 use prost::Message;
 
 use crate::compression::{
-    BlockCompressor, BlockDecompressor, MiniBlockDecompressor, VariablePerValueDecompressor,
-    VariableWidthOffsets, create_fixed_width_block_decompressor, infer_fixed_width_block_bits,
-    require_block_payload,
+    BlockCompressor, BlockDecompressor, FixedPerValueDecompressor, MiniBlockDecompressor,
+    VariablePerValueDecompressor, VariableWidthOffsets, create_fixed_width_block_decompressor,
+    infer_fixed_width_block_bits, require_block_payload,
 };
 
 use crate::buffer::LanceBuffer;
@@ -28,7 +29,7 @@ use crate::encodings::logical::primitive::miniblock::{
     MAX_MINIBLOCK_VALUES, MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext,
     MiniBlockCompressor,
 };
-use crate::encodings::physical::checked_fixed_values;
+use crate::encodings::physical::{checked_fixed_values, try_vec_with_capacity};
 use crate::format::metadata::CompressiveEncoding;
 use crate::format::metadata::compressive_encoding::Compression;
 use crate::format::{EncodingUtils, metadata};
@@ -1507,6 +1508,204 @@ impl VariablePerValueDecompressor for VariableDecoder {
         _bits_per_offset: u8,
     ) -> Option<u64> {
         u64::try_from(data.len()).ok()
+    }
+}
+
+/// Lance 2.3 fixed-width per-value decompressor for `Variable { offsets: Range(0, L), values: None }`.
+///
+/// Each value occupies exactly `L` raw payload bytes in the zipped buffer with no per-row length
+/// prefix. Decoding verifies exact byte length, Arrow signed offset ceilings (`i32::MAX`/`i64::MAX`),
+/// and per-slice UTF-8 boundaries when bound to `Utf8`/`LargeUtf8`.
+#[derive(Debug, Clone)]
+pub(crate) struct FixedLengthVariablePerValueDecompressor {
+    bytes_per_value: u64,
+    bits_per_value: u64,
+    bits_per_offset: u8,
+    validate_utf8: bool,
+}
+
+impl FixedLengthVariablePerValueDecompressor {
+    pub(crate) fn try_new(
+        variable: &metadata::Variable,
+        data_type: Option<&DataType>,
+    ) -> Result<Self> {
+        if variable.values.is_some() {
+            return Err(Error::invalid_input(
+                "Fixed-width per-value Variable encoding cannot wrap nested value compression",
+            ));
+        }
+        let offsets = variable.offsets.as_ref().ok_or_else(|| {
+            Error::invalid_input("Fixed-width per-value Variable encoding is missing offsets")
+        })?;
+        let Some(Compression::Range(range)) = offsets.compression.as_ref() else {
+            return Err(Error::invalid_input(
+                "Fixed-width per-value Variable encoding requires Range offsets",
+            ));
+        };
+        if range.start != 0 || range.step == 0 {
+            return Err(Error::invalid_input(format!(
+                "Fixed-width per-value Variable Range offsets require start=0 and step>0, got start={} step={}",
+                range.start, range.step
+            )));
+        }
+        let bits_per_offset = match range.uncompressed_bits_per_value {
+            32 => 32_u8,
+            64 => 64_u8,
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "Fixed-width per-value Variable Range offsets must be 32 or 64-bit, got {other}"
+                )));
+            }
+        };
+        let bytes_per_value = range.step;
+        let _ = usize::try_from(bytes_per_value).map_err(|_| {
+            Error::invalid_input("Fixed-width per-value Variable step does not fit usize")
+        })?;
+        let bits_per_value = bytes_per_value.checked_mul(8).ok_or_else(|| {
+            Error::invalid_input("Fixed-width per-value Variable bit width overflows u64")
+        })?;
+
+        let validate_utf8 = if let Some(dt) = data_type {
+            match (dt, bits_per_offset) {
+                (DataType::Utf8, 32) | (DataType::LargeUtf8, 64) => true,
+                (DataType::Binary, 32) | (DataType::LargeBinary, 64) => false,
+                _ => {
+                    return Err(Error::invalid_input(format!(
+                        "Fixed-width per-value Variable with {bits_per_offset}-bit offsets does not match field type {dt}"
+                    )));
+                }
+            }
+        } else {
+            false
+        };
+
+        Ok(Self {
+            bytes_per_value,
+            bits_per_value,
+            bits_per_offset,
+            validate_utf8,
+        })
+    }
+}
+
+impl FixedPerValueDecompressor for FixedLengthVariablePerValueDecompressor {
+    fn decompress(&self, data: FixedWidthDataBlock, num_values: u64) -> Result<DataBlock> {
+        if data.bits_per_value != self.bits_per_value || data.num_values != num_values {
+            return Err(Error::corrupt_file_named(
+                "variable_range",
+                format!(
+                    "Fixed-length Variable block mismatch: got {} bits x {} values, expected {} bits x {} values",
+                    data.bits_per_value, data.num_values, self.bits_per_value, num_values
+                ),
+            ));
+        }
+
+        let expected_bytes = num_values
+            .checked_mul(self.bytes_per_value)
+            .ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "variable_range",
+                    "Fixed-length Variable byte count overflows u64",
+                )
+            })?;
+        let max_signed_offset = if self.bits_per_offset == 32 {
+            i32::MAX as u64
+        } else {
+            i64::MAX as u64
+        };
+        if expected_bytes > max_signed_offset {
+            return Err(Error::corrupt_file_named(
+                "variable_range",
+                format!(
+                    "Fixed-length Variable payload ({expected_bytes} bytes) exceeds {}-bit signed Arrow offset limit",
+                    self.bits_per_offset
+                ),
+            ));
+        }
+        let expected_usize = usize::try_from(expected_bytes).map_err(|_| {
+            Error::corrupt_file_named(
+                "variable_range",
+                "Fixed-length Variable payload size does not fit usize",
+            )
+        })?;
+        let offset_count = num_values.checked_add(1).ok_or_else(|| {
+            Error::corrupt_file_named(
+                "variable_range",
+                "Fixed-length Variable offset count overflows u64",
+            )
+        })?;
+        let _ = usize::try_from(offset_count).map_err(|_| {
+            Error::corrupt_file_named(
+                "variable_range",
+                "Fixed-length Variable offset count does not fit usize",
+            )
+        })?;
+        if data.data.len() != expected_usize {
+            return Err(Error::corrupt_file_named(
+                "variable_range",
+                format!(
+                    "Fixed-length Variable buffer holds {} bytes, expected {expected_usize}",
+                    data.data.len()
+                ),
+            ));
+        }
+
+        let count = num_values as usize;
+        if self.validate_utf8 && count > 0 {
+            let step = self.bytes_per_value as usize;
+            for (idx, slice) in data.data.as_ref().chunks_exact(step).enumerate() {
+                std::str::from_utf8(slice).map_err(|err| {
+                    Error::corrupt_file_named(
+                        "variable_range",
+                        format!("Invalid UTF-8 in fixed-length slice {idx}: {err}"),
+                    )
+                })?;
+            }
+        }
+
+        let offsets = if self.bits_per_offset == 32 {
+            let mut offs =
+                try_vec_with_capacity::<u32>(offset_count, "Fixed-length Variable offsets")?;
+            let step = self.bytes_per_value as u32;
+            let mut acc = 0_u32;
+            offs.push(0);
+            for _ in 0..count {
+                acc += step;
+                offs.push(acc);
+            }
+            LanceBuffer::reinterpret_vec(offs)
+        } else {
+            let mut offs =
+                try_vec_with_capacity::<u64>(offset_count, "Fixed-length Variable offsets")?;
+            let step = self.bytes_per_value;
+            let mut acc = 0_u64;
+            offs.push(0);
+            for _ in 0..count {
+                acc += step;
+                offs.push(acc);
+            }
+            LanceBuffer::reinterpret_vec(offs)
+        };
+
+        Ok(DataBlock::VariableWidth(VariableWidthBlock {
+            data: data.data,
+            bits_per_offset: self.bits_per_offset,
+            offsets,
+            num_values,
+            block_info: BlockInfo::new(),
+        }))
+    }
+
+    fn bits_per_value(&self) -> u64 {
+        self.bits_per_value
+    }
+
+    fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
+        let data_bytes = num_values.checked_mul(self.bytes_per_value)?;
+        let offset_bytes = num_values
+            .checked_add(1)?
+            .checked_mul((self.bits_per_offset / 8) as u64)?;
+        data_bytes.checked_add(offset_bytes)
     }
 }
 

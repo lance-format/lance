@@ -10,10 +10,10 @@ use std::time::Instant;
 
 use crate::object_store::ObjectStore as LanceObjectStore;
 use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use lance_derive::async_trait;
 use object_store::{MultipartUpload, ObjectStoreExt, PutMode};
 use object_store::{ObjectStore, path::Path};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -1117,12 +1117,7 @@ impl Writer for LocalWriter {
     }
 
     async fn shutdown(&mut self) -> Result<WriteResult> {
-        AsyncWriteExt::shutdown(self).await.map_err(|e| {
-            Error::io(format!(
-                "failed to shutdown local writer for {}: {}",
-                self.path, e
-            ))
-        })?;
+        AsyncWriteExt::shutdown(self).await.map_err(Error::from)?;
 
         match &self.state {
             LocalWriteState::Done(result) => Ok(result.clone()),

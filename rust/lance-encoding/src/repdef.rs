@@ -1879,6 +1879,47 @@ impl RepDefBuilder {
         Self::normalize(builders).serialize()
     }
 
+    /// Summarizes this builder's level count and structural flags for combined-page
+    /// serialization workspace accounting.
+    pub(crate) fn summary(&self, logical_leaf_bytes: u64) -> RepDefSummary {
+        let has_structural = self
+            .repdefs
+            .iter()
+            .any(|layer| !matches!(layer, RawRepDef::Validity(_)));
+        let has_rep = self.repdefs.iter().any(|layer| layer.max_rep() > 0);
+        let has_def = self.repdefs.iter().any(|layer| layer.max_def() > 0);
+        let mut specials = 0usize;
+        for layer in &self.repdefs {
+            match layer {
+                RawRepDef::Fsl(fsl) => specials = specials.saturating_mul(fsl.dimension),
+                _ => specials = specials.saturating_add(layer.num_specials()),
+            }
+        }
+        let retained_offset_bytes: u64 =
+            self.repdefs
+                .iter()
+                .map(|layer| match layer {
+                    RawRepDef::Offsets(desc) => (desc.offsets.len() as u64)
+                        .saturating_mul(std::mem::size_of::<i64>() as u64),
+                    _ => 0,
+                })
+                .sum();
+        let total_len = self
+            .repdefs
+            .last()
+            .map_or(0, RawRepDef::num_values)
+            .saturating_add(specials) as u64;
+        RepDefSummary {
+            total_len,
+            logical_leaf_bytes,
+            retained_offset_bytes,
+            chunk_count: 1,
+            has_structural,
+            has_rep,
+            has_def,
+        }
+    }
+
     pub(crate) fn normalize(mut builders: Vec<Self>) -> NormalizedStructuralPlan {
         assert!(!builders.is_empty());
         if builders.len() == 1 {
@@ -1907,6 +1948,73 @@ impl RepDefBuilder {
             layers,
             dense_all_valid: builders.iter().all(Self::is_empty),
         }
+    }
+}
+
+/// Compact page-level summary of accumulated [`RepDefBuilder`] metadata used by
+/// `PrimitiveStructuralEncoder` to price combined page serialization workspace in O(1)
+/// before coalescing chunks (including mixed all-valid + nullable chunks in either order).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RepDefSummary {
+    total_len: u64,
+    logical_leaf_bytes: u64,
+    retained_offset_bytes: u64,
+    chunk_count: usize,
+    has_structural: bool,
+    has_rep: bool,
+    has_def: bool,
+}
+
+impl RepDefSummary {
+    pub(crate) fn merge(self, other: Self) -> Self {
+        Self {
+            total_len: self.total_len.saturating_add(other.total_len),
+            logical_leaf_bytes: self
+                .logical_leaf_bytes
+                .saturating_add(other.logical_leaf_bytes),
+            retained_offset_bytes: self
+                .retained_offset_bytes
+                .saturating_add(other.retained_offset_bytes),
+            chunk_count: self.chunk_count.saturating_add(other.chunk_count),
+            has_structural: self.has_structural || other.has_structural,
+            has_rep: self.has_rep || other.has_rep,
+            has_def: self.has_def || other.has_def,
+        }
+    }
+
+    pub(crate) fn estimated_serialization_bytes(self) -> u64 {
+        if self.total_len == 0 && self.retained_offset_bytes == 0 {
+            return 0;
+        }
+        if !self.has_structural {
+            if !self.has_def {
+                return 0;
+            }
+            // Leave ordinary flat-column page sizing unchanged (bounded merge scales
+            // `FileWriterOptions::data_cache_bytes` for narrow nullable flat leaves). Only
+            // price zero-width leaves (`Null`, `FixedSizeBinary(0)`) whose array payload is
+            // 0 bytes so they cannot accumulate unbounded `def_levels` into a single page.
+            return if self.logical_leaf_bytes == 0 {
+                self.total_len
+                    .saturating_mul(std::mem::size_of::<u16>() as u64)
+            } else {
+                0
+            };
+        }
+        // Structural `SerializerContext` allocates `rep_levels` + `spare_rep` + `Arc<[u16]>`
+        // (plus encoded rep buffer, ~8 B/item) and `def_levels` + `spare_def` + `Arc<[u16]>`
+        // (~6 B/item) per expanded child item, plus the retained `i64` list offset buffers
+        // (doubled during multi-chunk `normalize` concatenation while inputs remain live).
+        let rep_bytes_per_item = if self.has_rep { 8u64 } else { 0 };
+        let def_bytes_per_item = if self.has_def { 6u64 } else { 0 };
+        let offset_bytes = if self.chunk_count > 1 {
+            self.retained_offset_bytes.saturating_mul(2)
+        } else {
+            self.retained_offset_bytes
+        };
+        self.total_len
+            .saturating_mul(rep_bytes_per_item + def_bytes_per_item)
+            .saturating_add(offset_bytes)
     }
 }
 
@@ -4630,5 +4738,40 @@ mod tests {
                 assert_eq!(u2.is_valid(i), exp2, "mismatch at layer 2 index {i}");
             }
         }
+    }
+
+    #[test]
+    fn test_repdef_summary_includes_retained_and_concatenated_list_offsets() {
+        let rows_per_chunk = 262_144usize;
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(
+            (0..=rows_per_chunk as i32).collect::<Vec<_>>(),
+        ));
+        let mut builder = RepDefBuilder::default();
+        builder.add_offsets(offsets.clone(), None);
+        builder.add_offsets(offsets, None);
+        builder.add_no_null(rows_per_chunk);
+
+        let single = builder.summary((rows_per_chunk / 8) as u64);
+        let two_chunks = single.merge(single);
+        // 524,288 rows across two list layers retain > 8 MiB of `i64` offsets; coalescing
+        // two chunks doubles the live offset peak during `normalize` (> 16 MiB offsets + 4 MiB rep).
+        assert!(
+            single.estimated_serialization_bytes() >= 2 * (rows_per_chunk as u64) * 8,
+            "single chunk summary must include retained i64 offsets"
+        );
+        assert!(
+            two_chunks.estimated_serialization_bytes() >= 4 * (2 * rows_per_chunk as u64) * 8,
+            "multi-chunk summary must double retained i64 offsets for normalize concatenation, got {}",
+            two_chunks.estimated_serialization_bytes()
+        );
+
+        // Flat nullable Boolean columns keep 0 extra rep/def charge so ordinary (non-merge)
+        // writes preserve their historical single-page sizing under the 8 MiB cache.
+        let mut flat_bool = RepDefBuilder::default();
+        flat_bool.add_validity_bitmap(NullBuffer::from(vec![true, false, true, true]));
+        assert_eq!(flat_bool.summary(1).estimated_serialization_bytes(), 0);
+        // Zero-width leaves (e.g. `Null` / `FixedSizeBinary(0)`) still charge `2 B/item`
+        // so they cannot buffer unbounded `def_levels` into one page.
+        assert_eq!(flat_bool.summary(0).estimated_serialization_bytes(), 8);
     }
 }

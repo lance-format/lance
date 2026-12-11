@@ -39,6 +39,7 @@ from .._dataset.refs import Branch, Tag, Version, VersionRef
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
     AlterColumn,
+    DeleteResult,
     ExecuteResult,
     LanceOperation,
     Transaction,
@@ -586,6 +587,7 @@ class _Dataset:
         minhash_query: Optional[Dict[str, str]] = None,
         ordered_results: Optional[bool] = None,
         ordered_index: Optional[str] = None,
+        fragment_slices: Optional[List[Tuple[int, int, int]]] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -597,9 +599,11 @@ class _Dataset:
     ) -> pa.RecordBatch: ...
     def take_rows(
         self,
-        row_indices: List[int],
+        row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
     ) -> pa.RecordBatch: ...
     def take_blobs(
         self,
@@ -653,7 +657,13 @@ class _Dataset:
     ) -> pa.RecordBatchReader: ...
     def alter_columns(self, alterations: List[AlterColumn]): ...
     def merge(self, reader: pa.RecordBatchReader, left_on: str, right_on: str): ...
-    def delete(self, predicate: str | bytes): ...
+    def delete(
+        self,
+        predicate: str | bytes,
+        conflict_retries: int | None = None,
+        retry_timeout: timedelta | None = None,
+        commit_message: str | None = None,
+    ) -> DeleteResult: ...
     def update(
         self,
         updates: Dict[str, str],
@@ -670,6 +680,9 @@ class _Dataset:
         limit: Optional[int] = None,
         descending: bool = False,
     ) -> List[Version]: ...
+    def _version_as_of(
+        self, matches_timestamp: Callable[[int], bool]
+    ) -> int | None: ...
     def count_versions(self) -> int: ...
     def version_refs(self) -> List[VersionRef]: ...
     def version(self) -> int: ...
@@ -811,6 +824,8 @@ class _Dataset:
         max_retries: Optional[int] = None,
         enable_stable_row_ids: Optional[bool] = None,
         commit_timeout: Optional[timedelta] = None,
+        *,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         **kwargs,
     ) -> _Dataset: ...
     @staticmethod
@@ -823,6 +838,7 @@ class _Dataset:
         detached: Optional[bool] = None,
         max_retries: Optional[int] = None,
         commit_timeout: Optional[timedelta] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> Tuple[_Dataset, Transaction]: ...
     def validate(self): ...
     def migrate_manifest_paths_v2(self): ...
@@ -1209,12 +1225,15 @@ def bfloat16_array(values: Sequence[float | None]) -> BFloat16Array: ...
 class PyFullTextQuery:
     @staticmethod
     def match_query(
-        column: str,
         query: str,
+        column: str,
         boost: float = 1.0,
         fuzziness: Optional[int] = 0,
         max_expansions: int = 50,
         operator: str = "OR",
+        prefix_length: int = 0,
+        document_granularity: Optional[str] = None,
+        json_path: Optional[str] = None,
     ) -> PyFullTextQuery: ...
     @staticmethod
     def phrase_query(

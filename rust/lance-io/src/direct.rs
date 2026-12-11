@@ -27,9 +27,12 @@
 //! tmpfs), the reader falls back to buffered reads with a one-time warning.
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(test)]
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::ops::Range;
+#[cfg(test)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::ptr::NonNull;
@@ -44,7 +47,8 @@ use object_store::path::Path;
 use tokio::sync::OnceCell;
 use tracing::instrument;
 
-use crate::local::{LocalObjectReader, join_local_io, to_local_path};
+use crate::local::{LocalObjectReader, join_local_io, open_reader_file};
+use crate::object_store::rooted_local::RootedLocal;
 use crate::traits::{Reader, buffer_length, checked_usize};
 use crate::utils::tracking_store::IOTracker;
 
@@ -220,15 +224,12 @@ impl DirectObjectReader {
         known_size: Option<u64>,
         io_tracker: Arc<IOTracker>,
         io_parallelism: usize,
+        root: Option<Arc<RootedLocal>>,
     ) -> Result<Box<dyn Reader>> {
-        let local_path = to_local_path(path);
         let not_found_path = path.clone();
+        let direct_root = root.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            match OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(&local_path)
-            {
+            match open_reader_file(&not_found_path, direct_root.as_deref(), true) {
                 Ok(file) => Ok(Some(file)),
                 // The file system does not support O_DIRECT.
                 Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(None),
@@ -254,6 +255,7 @@ impl DirectObjectReader {
                 io_tracker,
                 io_parallelism,
                 None,
+                root,
             )
             .await;
         };

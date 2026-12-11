@@ -1445,12 +1445,7 @@ impl Transaction {
                             &ordered_groups,
                         )?;
                     }
-                    // If there is an FRI and the index uses addresses then we can
-                    // migrate fragment support.
-                    //
-                    // If there is an FRI and the index uses row ids (this is getting phased
-                    // out) then we can migrate fragment support without need for remap.
-                    let deferred_remap = frag_reuse_index.is_some();
+                    let deferred_remap = frag_reuse_index.is_some() || assembly.is_some();
                     for index in final_indices.iter_mut() {
                         // Its bitmap is lineage, not coverage, and a straddling
                         // group would fail the recalculation.
@@ -1459,12 +1454,14 @@ impl Transaction {
                         {
                             continue;
                         }
-                        let results_are_row_addrs = index.results_are_row_addrs();
+                        // The files still hold the source addresses. Readers can derive
+                        // the new coverage from the FRI for as long as it is retained.
+                        if deferred_remap && index.results_are_row_addrs() {
+                            continue;
+                        }
                         let can_follow_stable_row_ids = index.can_follow_stable_row_ids();
                         if let Some(fragment_bitmap) = &mut index.fragment_bitmap {
-                            *fragment_bitmap = if !(can_follow_stable_row_ids
-                                || (results_are_row_addrs && deferred_remap))
-                            {
+                            *fragment_bitmap = if !can_follow_stable_row_ids {
                                 // Stable row ids survive a rewrite, so a row-id-domain index
                                 // can simply follow its data to the new fragments. An
                                 // address-domain index this commit did not remap above
@@ -1969,7 +1966,8 @@ impl Transaction {
 
         let blob_v2_fields = Self::legacy_blobs_written_as_v2(&schema, &final_fragments)?;
         Self::promote_blobs_to_v2(&mut schema, blob_v2_fields, current_manifest)?;
-        let mut manifest = self.assemble_manifest(
+        let mut manifest = Self::assemble_manifest(
+            self.tag.as_deref(),
             current_manifest,
             schema,
             final_fragments,
@@ -2198,11 +2196,10 @@ impl Transaction {
             // Validate and add new base paths to the manifest
             for new_base in new_bases {
                 // Check for conflicts with existing base paths
-                if let Some(existing_base) = manifest
-                    .base_paths
-                    .values()
-                    .find(|bp| bp.name == new_base.name || bp.path == new_base.path)
-                {
+                if let Some(existing_base) = manifest.base_paths.values().find(|bp| {
+                    (new_base.name.is_some() && bp.name == new_base.name)
+                        || bp.path == new_base.path
+                }) {
                     return Err(Error::invalid_input(format!(
                         "Conflict detected: Base path with name '{:?}' or path '{}' already exists. Existing: name='{:?}', path='{}'",
                         new_base.name, new_base.path, existing_base.name, existing_base.path
@@ -2435,7 +2432,7 @@ impl Transaction {
     // parameter struct would only move the list.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn assemble_manifest(
-        &self,
+        tag: Option<&str>,
         current_manifest: Option<&Manifest>,
         schema: lance_core::datatypes::Schema,
         fragments: Vec<Fragment>,
@@ -2489,7 +2486,7 @@ impl Transaction {
             }
         }
 
-        manifest.tag.clone_from(&self.tag);
+        manifest.tag = tag.map(str::to_owned);
 
         if config.auto_set_feature_flags() {
             // Internal operations (e.g. CreateIndex) build with the default config,

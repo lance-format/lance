@@ -33,6 +33,7 @@ use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use super::vector_search::ProbeBounds;
 use super::{SearchQuery, SearchState, validate_nearest_query};
 use crate::dataset::Dataset;
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::scanner::ColumnOrdering;
 use crate::dataset::utils::to_logical_stream;
@@ -660,7 +661,7 @@ impl LsmScanner {
             SearchQuery::Vector(query) => self.plan_vector(query).await,
             SearchQuery::FullText(query) => self.plan_fts(query).await,
             SearchQuery::Scan => {
-                self.plan_scan(self.projection.as_deref(), self.ordering.as_deref())
+                self.plan_scan(self.projection.as_deref(), self.ordering.as_deref(), false)
                     .await
             }
         }
@@ -791,6 +792,7 @@ impl LsmScanner {
         &self,
         projection: Option<&[String]>,
         ordering: Option<&[ColumnOrdering]>,
+        is_prefix_count: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let collector = self.build_collector();
         let base_schema = self.schema();
@@ -802,7 +804,8 @@ impl LsmScanner {
         // (`LsmPointLookupPlanner`), composed as a normal `ExecutionPlan` so a
         // `limit` still applies on top. Any other shape falls through to the
         // general scan, so this never changes results for unmatched queries.
-        if self.pk_columns.len() == 1
+        if !is_prefix_count
+            && self.pk_columns.len() == 1
             && self.offset.is_none()
             && !self.with_memtable_gen
             && !self.with_row_address
@@ -849,6 +852,10 @@ impl LsmScanner {
             Arc::clone(&self.identity_schema),
         );
         planner = planner.with_memtable_filter_indexes(self.memtable_filter_indexes);
+        planner = planner.with_prefix_count(is_prefix_count);
+        if let (BaseSource::Table(dataset), Some(filter)) = (&self.base, &self.filter) {
+            planner = planner.with_nested_btree(NestedBTree::for_scan(dataset, filter).await?);
+        }
         if let Some(session) = &self.session {
             planner = planner.with_session(session.clone());
         }
@@ -858,7 +865,9 @@ impl LsmScanner {
         if let Some(cache) = &self.sstable_cache {
             planner = planner.with_sstable_cache(cache.clone());
         }
-        if let Some(warmer) = &self.warmer {
+        if let Some(warmer) = &self.warmer
+            && !is_prefix_count
+        {
             planner = planner.with_warmer(warmer.clone());
         }
 
@@ -937,7 +946,9 @@ impl LsmScanner {
         let plan = if self.search.has_search() {
             self.create_plan().await?
         } else {
-            self.plan_scan(Some(&[]), None).await?
+            let is_prefix_count =
+                matches!(&self.base, BaseSource::PathOnly(_)) && !self.watermarks.is_empty();
+            self.plan_scan(Some(&[]), None, is_prefix_count).await?
         };
         Self::execute_created_plan(plan)?
             .try_fold(0u64, |count, batch| async move {
@@ -1170,6 +1181,73 @@ mod tests {
             schema: pk_schema(),
             generation,
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_count_stops_before_probing_the_next_matching_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        use crate::dataset::mem_wal::index::MemIndexSpec;
+        use crate::dataset::mem_wal::index::test_plugin::wrapped_with_key_probes;
+
+        let schema = pk_schema();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let spec = wrapped_with_key_probes(MemIndexSpec::btree("id", 0, "id"), probes.clone());
+        let mut index = IndexStore::from_specs(
+            &[spec],
+            &lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap(),
+            8,
+            1,
+        )
+        .unwrap();
+        index.enable_pk_index(&[("id".into(), 0)]);
+        let store = BatchStore::with_capacity(8);
+        for id in 0..3 {
+            let batch = id_pk_batch(&[id]);
+            let (position, offset, _) = store.append(batch.clone()).unwrap();
+            index
+                .insert_with_batch_position(&batch, offset, Some(position))
+                .unwrap();
+        }
+        let store = Arc::new(store);
+        let index = Arc::new(index);
+        let batch_ref = Arc::downgrade(&store);
+        let index_ref = Arc::downgrade(&index);
+        let shard = Uuid::new_v4();
+        let scanner =
+            LsmScanner::without_base_table(schema.clone(), "memory://t", vec![], vec!["id".into()])
+                .with_in_memory_memtables(
+                    shard,
+                    InMemoryMemTables {
+                        active: InMemoryMemTableRef {
+                            batch_store: store,
+                            index_store: index,
+                            schema,
+                            generation: 1,
+                        },
+                        frozen: vec![],
+                    },
+                )
+                .with_fresh_tier_watermark(
+                    shard,
+                    FreshTierWatermark {
+                        active_generation: 1,
+                        active_batch_count: 3,
+                    },
+                );
+
+        probes.store(0, Ordering::Relaxed);
+        let mut count = Box::pin(scanner.count_rows());
+        assert!(matches!(futures::poll!(count.as_mut()), Poll::Pending));
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+        drop(count);
+        drop(scanner);
+        tokio::task::yield_now().await;
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert!(batch_ref.upgrade().is_none());
+        assert!(index_ref.upgrade().is_none());
     }
 
     #[tokio::test]
@@ -1630,6 +1708,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mask, [true, true, false]);
+
+        for (predicate, count) in [("id = 1", 1), ("id IN (1, 2, 3)", 2), ("name = 'match'", 1)] {
+            let scan = scanner()
+                .with_fresh_tier_watermark(shard, watermark)
+                .with_memtable_filter_indexes(true)
+                .filter(predicate)
+                .unwrap();
+            assert_eq!(scan.count_rows().await.unwrap(), count, "{predicate}");
+
+            let plan = scan.plan_scan(Some(&[]), None, true).await.unwrap();
+            let explain = datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(false)
+                .to_string();
+            assert!(explain.contains("indexed_count=true"), "{explain}");
+            let plan = scan.create_plan().await.unwrap();
+            let explain = datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(false)
+                .to_string();
+            assert!(!explain.contains("indexed_count=true"), "{explain}");
+        }
 
         for (scan, expected) in [(pinned, 1), (scanner(), 2)] {
             let batch = scan

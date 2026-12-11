@@ -729,7 +729,9 @@ mod tests {
             mode: WriteMode::Append,
             ..Default::default()
         }
-        .with_target_base_names_or_paths(vec!["base2".to_string()]);
+        .with_target_base_names_or_paths(vec!["base2".to_string()])
+        .with_base_store_params(base1.as_str(), Default::default())
+        .with_base_store_params(base2.as_str(), Default::default());
         let fragments = FragmentCreateBuilder::new(dataset.table_state.uri.as_str())
             .write_params(&append_params)
             .write_fragments(test_data())
@@ -761,7 +763,9 @@ mod tests {
             mode: WriteMode::Append,
             ..Default::default()
         }
-        .with_target_all_bases(false);
+        .with_target_all_bases(false)
+        .with_base_store_params(base1.as_str(), Default::default())
+        .with_base_store_params(base2.as_str(), Default::default());
         let fragments = FragmentCreateBuilder::new(dataset.table_state.uri.as_str())
             .write_params(&append_params)
             .write_fragments(test_data())
@@ -775,7 +779,9 @@ mod tests {
             mode: WriteMode::Append,
             ..Default::default()
         }
-        .with_target_all_bases(true);
+        .with_target_all_bases(true)
+        .with_base_store_params(base1.as_str(), Default::default())
+        .with_base_store_params(base2.as_str(), Default::default());
         let fragments = FragmentCreateBuilder::new(dataset.table_state.uri.as_str())
             .write_params(&append_params)
             .write_fragments(test_data())
@@ -809,7 +815,8 @@ mod tests {
             ]),
             target_bases: Some(vec![3]),
             ..Default::default()
-        };
+        }
+        .with_base_store_params(existing.as_str(), Default::default());
         let fragments = FileFragment::create_fragments(
             dataset.table_state.uri.as_str(),
             test_data(),
@@ -852,7 +859,8 @@ mod tests {
             ]),
             target_all_bases: Some(false),
             ..Default::default()
-        };
+        }
+        .with_base_store_params(existing.as_str(), Default::default());
         let fragments = FileFragment::create_fragments(
             dataset.table_state.uri.as_str(),
             test_data(),

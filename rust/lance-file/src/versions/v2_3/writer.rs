@@ -210,11 +210,16 @@ impl Writer {
         Ok(())
     }
 
-    fn ensure_usable(&self) -> Result<()> {
+    fn ensure_writer_healthy(&self) -> Result<()> {
         if self.failed || self.encoding.is_unusable() {
             return Err(unusable_writer_error());
         }
         self.sink.check_not_poisoned()
+    }
+
+    fn ensure_usable(&self) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        self.sink.check_no_active_gbo_stream()
     }
 
     pub fn prepare_for_flush(&mut self) {
@@ -256,6 +261,32 @@ impl Writer {
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
         self.flush_pending().await?;
         self.sink.add_global_buffer(buffer).await
+    }
+
+    /// Queue a global buffer to be written 64B-aligned inside the metadata tail
+    /// (after `FileDescriptor` `GBO[0]` and before column metadata) and return its
+    /// deterministic one-based index.
+    pub fn add_tail_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
+        self.ensure_usable()?;
+        self.sink.add_tail_global_buffer(buffer)
+    }
+
+    /// Begin streaming a 64B-aligned global buffer directly to the underlying writer.
+    pub async fn begin_global_buffer_stream(&mut self) -> Result<u64> {
+        self.flush_pending().await?;
+        self.sink.begin_global_buffer_stream().await
+    }
+
+    /// Append raw bytes to the currently open streamed global buffer.
+    pub async fn write_global_buffer_chunk(&mut self, bytes: &[u8]) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        self.sink.write_global_buffer_chunk(bytes).await
+    }
+
+    /// Finish the currently open streamed global buffer and return its one-based index.
+    pub async fn finish_global_buffer_stream(&mut self) -> Result<u32> {
+        self.ensure_writer_healthy()?;
+        self.sink.finish_global_buffer_stream().await
     }
 
     /// Finish the v2.3 file and close its object writer.
@@ -349,6 +380,8 @@ pub fn concat_lance_footer(batch: &EncodedBatch, write_schema: bool) -> Result<B
 
 #[cfg(test)]
 mod tests {
+    mod zipped_takes;
+
     use std::collections::HashMap;
 
     use arrow_array::{Array, Int32Array, ListArray, StringArray, types::Int32Type};
@@ -387,7 +420,7 @@ mod tests {
     #[case::spilled_deferred(true, None)]
     #[case::budget_exhausted(true, Some(128))]
     #[tokio::test]
-    async fn clusters_chunked_page_initialization_buffers(
+    async fn clusters_page_initialization_buffers(
         #[case] spill: bool,
         #[case] tail_budget_override: Option<usize>,
     ) {
@@ -405,6 +438,12 @@ mod tests {
             (COMPRESSION_META_KEY.into(), "none".into()),
             (MINICHUNK_SIZE_META_KEY.into(), "64".into()),
         ]));
+        let zipped_lists = ListArray::new(
+            Arc::new(item.clone()),
+            offsets.clone(),
+            values.clone(),
+            nulls.clone(),
+        );
         let arrays: Vec<ArrayRef> = vec![
             Arc::new(ListArray::new(Arc::new(item), offsets, values, nulls)),
             Arc::new(Int32Array::from_iter(
@@ -413,15 +452,21 @@ mod tests {
             Arc::new(StringArray::from_iter_values((0..rows).map(|row| {
                 ["one dictionary entry", "another dictionary entry"][row % 2]
             }))),
-            Arc::new(Int32Array::from_iter_values(
-                (0..rows).map(|row| row as i32),
+            Arc::new(Int32Array::from_iter(
+                (0..rows).map(|row| (row % 3 != 0).then_some(row as i32)),
             )),
+            Arc::new(zipped_lists),
+            Arc::new(StringArray::from_iter((0..rows).map(|row| {
+                (row % 3 != 0).then(|| format!("{row:04}{}", "x".repeat(512)))
+            }))),
         ];
         let fields = [
             ("list", STRUCTURAL_ENCODING_MINIBLOCK),
             ("sparse", STRUCTURAL_ENCODING_SPARSE),
             ("dictionary", STRUCTURAL_ENCODING_MINIBLOCK),
-            ("zipped", STRUCTURAL_ENCODING_FULLZIP),
+            ("zipped_nullable", STRUCTURAL_ENCODING_FULLZIP),
+            ("zipped_list", STRUCTURAL_ENCODING_FULLZIP),
+            ("sparse_zipped", STRUCTURAL_ENCODING_SPARSE),
         ]
         .into_iter()
         .zip(&arrays)
@@ -440,7 +485,7 @@ mod tests {
         let mut writer = Writer::new_lazy(
             store.create(&path).await.unwrap(),
             FileWriterOptions {
-                data_cache_bytes: Some(4),
+                data_cache_bytes: Some(batch.num_columns() as u64),
                 ..Default::default()
             },
         );
@@ -524,7 +569,7 @@ mod tests {
                 let PageEncoding::Planar(layout) = &page.encoding else {
                     panic!("expected a planar page");
                 };
-                assert_eq!(layout.sparse().is_some(), column_index == 1);
+                assert_eq!(layout.sparse().is_some(), matches!(column_index, 1 | 5));
                 match (
                     column_index,
                     layout.values.as_ref().unwrap().codec.as_ref().unwrap(),
@@ -559,7 +604,8 @@ mod tests {
                         assert_eq!(page.buffer_offsets_and_sizes.len(), 3);
                         assert!(page.buffer_offsets_and_sizes[2].1 > 0);
                     }
-                    (3, Codec::Zipped(_)) => (),
+                    (3, Codec::Zipped(_)) => assert_eq!(page.buffer_offsets_and_sizes.len(), 1),
+                    (4 | 5, Codec::Zipped(_)) => assert!(page.buffer_offsets_and_sizes[1].1 > 0),
                     _ => panic!("unexpected codec for column {column_index}"),
                 }
                 for (buffer_index, &(position, size)) in
@@ -568,6 +614,7 @@ mod tests {
                     let clustered = if tail_budget_override.is_none() {
                         (column_index < 3 && buffer_index == 0)
                             || (column_index == 0 && page_index == 0 && buffer_index == 2)
+                            || (matches!(column_index, 4 | 5) && buffer_index == 1)
                     } else {
                         (column_index, page_index, buffer_index) == (0, 0, 0)
                     };
@@ -643,8 +690,8 @@ mod tests {
             )
             .await
             .unwrap();
-            // Read across the file boundary from a metadata-only index into
-            // a page whose packed index has a payload.
+            // Read across the source-file boundary, including both relocated
+            // zipped offsets and the chunked metadata-only and packed indices.
             let batches = reader
                 .read_stream(
                     ReadBatchParams::Range(rows - 1..rows + 1),

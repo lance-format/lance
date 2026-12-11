@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lance::dataset::statistics::DatasetStatisticsExt;
 use lance::dataset::{
@@ -13,6 +12,7 @@ use lance::dataset::{
 };
 use lance::index::DatasetIndexExt;
 use lance_core::{Error, Result, box_error};
+use lance_derive::async_trait;
 use lance_index::is_system_index;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_linalg::distance::MetricType;
@@ -390,7 +390,18 @@ impl LanceNamespace for DirectoryNamespace {
     ) -> Result<CreateTableResponse> {
         self.record_op("create_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
-            return manifest_ns.create_table(request, request_data).await;
+            let identity = request.identity.clone();
+            let mut response = manifest_ns.create_table(request, request_data).await?;
+            // The manifest namespace returns its own storage options, which can hold
+            // the namespace's static credentials. Hand out what describe_table would.
+            response.storage_options = match response.location.as_deref() {
+                Some(location) => {
+                    self.get_storage_options_for_table(location, true, identity.as_deref())
+                        .await?
+                }
+                None => None,
+            };
+            return Ok(response);
         }
 
         Self::validate_dir_only_properties(request.properties.as_ref(), "create_table")?;
@@ -426,10 +437,13 @@ impl LanceNamespace for DirectoryNamespace {
             }
             return Err(err);
         }
+        let storage_options = self
+            .get_storage_options_for_table(&table_uri, true, request.identity.as_deref())
+            .await?;
         Ok(CreateTableResponse {
             version: Some(1),
             location: Some(table_uri),
-            storage_options: self.storage_options.clone(),
+            storage_options,
             properties: request.properties,
             ..Default::default()
         })

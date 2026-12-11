@@ -59,6 +59,7 @@ pub extern "system" fn Java_org_lance_compaction_Compaction_nativePlanCompaction
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    io_buffer_size: JObject,                  // Optional<Long>
     groups: JObject, // List<CompactionGroup>, null to plan the whole dataset
 ) -> JObject<'local> {
     ok_or_throw_with_return!(
@@ -86,6 +87,7 @@ pub extern "system" fn Java_org_lance_compaction_Compaction_nativePlanCompaction
             max_data_files_per_fragment,
             scope,
             data_cache_bytes,
+            io_buffer_size,
             groups
         ),
         JObject::null()
@@ -116,6 +118,7 @@ fn inner_plan_compaction<'local>(
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    io_buffer_size: JObject,                  // Optional<Long>
     groups: JObject, // List<CompactionGroup>, null to plan the whole dataset
 ) -> Result<JObject<'local>> {
     let groups = if groups.is_null() {
@@ -148,6 +151,7 @@ fn inner_plan_compaction<'local>(
         &data_storage_version,
         Some(&source_budget_mode),
         &data_cache_bytes,
+        &io_buffer_size,
         &config,
     )?;
     apply_repack_options(
@@ -283,6 +287,7 @@ fn inner_commit_compaction<'local>(
         &JObject::null(),
         None,
         &JObject::null(),
+        &JObject::null(),
         &config,
     )?;
     let completed_tasks = import_vec_to_rust(env, &rewrite_results, |env, rewrite_result| {
@@ -328,6 +333,7 @@ pub extern "system" fn Java_org_lance_compaction_CompactionTask_nativeExecute<'l
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    io_buffer_size: JObject,                  // Optional<Long>
 ) -> JObject<'local> {
     ok_or_throw_with_return!(
         env,
@@ -354,7 +360,8 @@ pub extern "system" fn Java_org_lance_compaction_CompactionTask_nativeExecute<'l
             data_storage_version,
             max_data_files_per_fragment,
             scope,
-            data_cache_bytes
+            data_cache_bytes,
+            io_buffer_size
         ),
         JObject::null()
     )
@@ -385,6 +392,7 @@ fn inner_execute_task<'local>(
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    io_buffer_size: JObject,                  // Optional<Long>
 ) -> Result<JObject<'local>> {
     let task_data: TaskData = task_data.extract_object(env)?;
     let config = {
@@ -412,6 +420,7 @@ fn inner_execute_task<'local>(
         &data_storage_version,
         None,
         &data_cache_bytes,
+        &io_buffer_size,
         &config,
     )?;
     apply_repack_options(
@@ -448,7 +457,7 @@ const REWRITE_RESULT_CONSTRUCTOR_SIG: &str = "(Lorg/lance/compaction/CompactionM
 const COMPACTION_OPTIONS_CLASS: &str = "org/lance/compaction/CompactionOptions";
 const COMPACTION_MODE_CLASS: &str = "org/lance/compaction/CompactionMode";
 const SOURCE_BUDGET_MODE_CLASS: &str = "org/lance/compaction/SourceBudgetMode";
-const COMPACTION_OPTIONS_CONSTRUCTOR_SIG: &str = "(Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/List;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;)V";
+const COMPACTION_OPTIONS_CONSTRUCTOR_SIG: &str = "(Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/List;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;)V";
 
 /// The Java `TaskData` carries no output properties, so a task whose outputs
 /// carry a clustering id or metadata cannot cross into Java without losing
@@ -600,6 +609,8 @@ impl IntoJava for &CompactionOptions {
         let scope_opt = to_java_optional(env, scope)?;
         let data_cache_bytes = to_java_long_obj(env, self.data_cache_bytes.map(|v| v as i64))?;
         let data_cache_bytes_opt = to_java_optional(env, data_cache_bytes)?;
+        let io_buffer_size = to_java_long_obj(env, self.io_buffer_size.map(|v| v as i64))?;
+        let io_buffer_size_opt = to_java_optional(env, io_buffer_size)?;
 
         Ok(env.new_object(
             COMPACTION_OPTIONS_CLASS,
@@ -625,6 +636,7 @@ impl IntoJava for &CompactionOptions {
                 JValueGen::Object(&max_data_files_per_fragment_opt),
                 JValueGen::Object(&scope_opt),
                 JValueGen::Object(&data_cache_bytes_opt),
+                JValueGen::Object(&io_buffer_size_opt),
             ],
         )?)
     }

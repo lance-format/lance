@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_array::{Float32Array, RecordBatch, UInt32Array};
-use async_trait::async_trait;
 use datafusion::physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 use futures::{StreamExt, stream};
 use lance_core::cache::WeakLanceCache;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_index::metrics::{IndexTimer, IndexTiming, MetricsCollector};
 use lance_index::prefilter::PreFilter;
 use lance_index::vector::bq::builder::RabitQuantizer;
@@ -116,7 +116,7 @@ pub trait RabitScan: Debug + Send + Sync {
     ///
     /// #[derive(Debug)]
     /// struct BuiltInScan;
-    /// #[async_trait::async_trait]
+    /// #[lance_derive::async_trait]
     /// impl RabitScan for BuiltInScan {
     ///     async fn search(&self, _: Arc<RabitScanContext>) -> Result<Option<RecordBatch>> {
     ///         Ok(None)

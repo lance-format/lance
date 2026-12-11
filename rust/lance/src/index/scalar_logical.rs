@@ -11,11 +11,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
-use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_index::metrics::MetricsCollector;
 use lance_index::scalar::{
     AnyQuery, CreatedIndex, ScalarIndex, SearchOptions, SearchResult, UpdateCriteria,
@@ -963,8 +963,11 @@ mod tests {
         #[case] local_source: bool,
     ) -> Result<()> {
         let dir = TempStrDir::default();
+        let local_clone_dir = TempStrDir::default();
+        let local_clone_url = url::Url::from_directory_path(local_clone_dir.as_str()).unwrap();
+        let object_store_clone_uri = format!("file-object-store://{}", local_clone_url.path());
         let (source_uri, clone_uri) = if local_source {
-            (dir.as_str(), "memory:///fanout-clone")
+            (dir.as_str(), object_store_clone_uri.as_str())
         } else {
             ("memory:///fanout-source", dir.as_str())
         };

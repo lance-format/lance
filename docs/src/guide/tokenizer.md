@@ -172,7 +172,13 @@ Create a file named config.json in the root directory of the current model.
 python -m lance.download lindera -l [ipadic|ko-dic|unidic]
 ```
 
-Note that the language models of Lindera need to be compiled. Please install lindera-cli first. For detailed steps, please refer to https://github.com/lindera/lindera/tree/main/lindera-cli.
+Note that the language models of Lindera need to be compiled. Please install lindera-cli first, at the version of the lindera crate that Lance uses, because other major versions write a dictionary format Lance cannot read:
+
+```bash
+cargo install lindera-cli --version 3.0.7 --locked
+```
+
+The command also writes a `config.yml` next to the compiled dictionary, so `base_tokenizer="lindera/<model>"` works without further setup.
 
 The language model is stored by default in ${LANCE_LANGUAGE_MODEL_HOME}/lindera/[ipadic|ko-dic|unidic]
 

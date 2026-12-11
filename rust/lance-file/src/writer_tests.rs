@@ -4550,7 +4550,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl Writer for FailingWriter {
         async fn tell(&mut self) -> lance_core::Result<usize> {
             Ok(self.written)

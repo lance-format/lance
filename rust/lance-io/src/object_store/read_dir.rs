@@ -209,6 +209,9 @@ impl ObjectStore {
         dir: &Path,
         options: PaginatedListOptions,
     ) -> object_store::Result<PaginatedListResult> {
+        if let Some(scope) = &self.table_scope {
+            scope.check(dir)?;
+        }
         let prefix = list_prefix(dir);
         let has_delimiter = options.delimiter.is_some();
         self.io_tracker.record_read(LIST_OP, dir.clone(), 0, None);
@@ -393,7 +396,7 @@ mod tests {
         requests: Arc<Mutex<Vec<ListRequest>>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl PaginatedListStore for FakeListStore {
         async fn list_paginated(
             &self,

@@ -1870,7 +1870,7 @@ mod tests {
 
         macro_rules! forward {
             ($($method:ident($request:ty $(, $data:ident)?) -> $response:ty $(= $answer:expr)?;)*) => {
-                #[async_trait::async_trait]
+                #[lance_derive::async_trait]
                 impl LanceNamespace for RecordingNamespace {
                     $(
                         async fn $method(

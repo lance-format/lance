@@ -14,9 +14,10 @@
 //! entire chunks.
 use crate::{buffer::LanceBuffer, data::DataBlock, format::metadata::CompressiveEncoding};
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use lance_core::{Error, Result};
+use futures::{FutureExt, future::BoxFuture};
+use lance_core::{Error, Result, utils::tokio::spawn_cpu};
 
 pub const MAX_MINIBLOCK_BYTES: u64 = 8 * 1024 - 6;
 /// Maximum framed chunk size in a u32 metadata word.
@@ -253,6 +254,31 @@ pub trait MiniBlockCompressor: std::fmt::Debug + Send + Sync {
         _level_sizes: &mut dyn FnMut(u64) -> Result<MiniBlockLevelSizes>,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
         self.compress(context, page)
+    }
+
+    /// Whether [`Self::compress_async`] can fan out work across multiple CPU tasks
+    /// for `page`.
+    #[doc(hidden)]
+    fn prefers_async(&self, _page: &DataBlock) -> bool {
+        false
+    }
+
+    /// Asynchronous counterpart of [`Self::compress`].
+    ///
+    /// The default implementation runs [`Self::compress`] on the CPU pool.
+    /// Implementations that can fan out chunk compression across worker threads
+    /// may override this method while keeping [`Self::compress`] available for
+    /// synchronous callers.
+    #[doc(hidden)]
+    fn compress_async(
+        self: Arc<Self>,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+    ) -> BoxFuture<'static, Result<(MiniBlockCompressed, CompressiveEncoding)>>
+    where
+        Self: 'static,
+    {
+        async move { spawn_cpu(move || self.compress(context, page)).await }.boxed()
     }
 }
 

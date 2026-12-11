@@ -196,8 +196,15 @@ pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to read or write a table that sets it.
 pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
+/// The table records `IndexMetadata.minor_version`; set only on request, never
+/// cleared. Writer-only: writers that do not record minor versions would drop
+/// or misstate them.
+///
+/// Reserved ahead of its implementation. This build masks the bit out in
+/// `supported_flags_when`, so it refuses to write a table that sets it.
+pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 25;
+pub const FLAG_UNKNOWN: u64 = 1 << 26;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -232,6 +239,9 @@ const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
 // the previous `FLAG_UNKNOWN` boundary guarantees.
 const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS >= 1 << 24);
 const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
+// Same fence for this bit: v16.0.0-beta.10 refuses bit 24 and up.
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -778,10 +788,11 @@ pub fn apply_index_object_metadata_flag(
     manifest: &mut Manifest,
     indices: &[crate::format::IndexMetadata],
 ) {
-    if indices
-        .iter()
-        .any(|index| index.clustering_id.is_some() || !index.metadata.is_empty())
-    {
+    if indices.iter().any(|index| {
+        index.clustering_id.is_some()
+            || !index.metadata.is_empty()
+            || index.stores_fts_fragment_membership()
+    }) {
         manifest.writer_feature_flags |= FLAG_OBJECT_METADATA;
     }
 }
@@ -914,6 +925,7 @@ fn supported_flags_when(
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
+    mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, false);
     supported
 }
 
@@ -1358,7 +1370,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 25);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1405,6 +1417,22 @@ mod tests {
         apply_feature_flags(&mut manifest, false, false).unwrap();
         assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
         assert_eq!(manifest.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+    }
+
+    #[test]
+    fn covering_fts_membership_sets_the_object_metadata_flag() {
+        let mut index = crate::transaction::test_support::sample_index_metadata("fts");
+        index.index_details = Some(std::sync::Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.InvertedIndexDetails".into(),
+            value: vec![],
+        }));
+        index.index_version = 4;
+        let mut manifest = empty_manifest();
+        apply_index_object_metadata_flag(&mut manifest, std::slice::from_ref(&index));
+        assert_eq!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+        index.covering_fields.push(1);
+        apply_index_object_metadata_flag(&mut manifest, &[index]);
+        assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
     }
 
     #[test]
@@ -1576,7 +1604,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 25);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -2401,6 +2429,16 @@ mod tests {
         assert_ne!(destination.reader_feature_flags & !(128 - 1), 0);
     }
 
+    #[test]
+    fn test_index_minor_versions_flag_fences_writes_without_blocking_reads() {
+        assert_eq!(FLAG_INDEX_MINOR_VERSIONS, 1 << 25);
+        let mut manifest = empty_manifest();
+        manifest.writer_feature_flags = FLAG_INDEX_MINOR_VERSIONS;
+        ensure_can_read_manifest(&manifest).unwrap();
+        let error = ensure_can_write_manifest(&manifest).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+    }
+
     fn empty_manifest() -> Manifest {
         use crate::format::DataStorageFormat;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -2437,7 +2475,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 25);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }
