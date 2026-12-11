@@ -2290,11 +2290,11 @@ async fn test_opt_b_named_branch_recreation_checks_branch_existence() {
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
     let (mut main_ds, _) = generate_test_dataset::<Float32Type>(test_uri, 0.0..1.0).await;
-    main_ds.create_branch("feature", 1u64, None).await.unwrap();
+    let branch_ds = main_ds.create_branch("feature", 1u64, None).await.unwrap();
+    let branch_uri = branch_ds.uri().to_string();
 
     let session = Arc::new(crate::session::Session::new(0, 0, Default::default()));
-    let opened = crate::DatasetBuilder::from_uri(test_uri)
-        .with_branch("feature", None)
+    let opened = crate::DatasetBuilder::from_uri(&branch_uri)
         .with_session(session)
         .load()
         .await

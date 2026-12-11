@@ -23,7 +23,7 @@ use tracing::info;
 use url::Url;
 
 use crate::branch_location::BranchLocation;
-use crate::refs::{Ref, Refs};
+use crate::refs::Refs;
 use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
 
 use super::conflict_resolver::AppendIdempotencyKey;
@@ -32,7 +32,7 @@ use super::retry::default_commit_retry_timeout;
 use super::transaction::ensure_prepared_on_published;
 use super::{
     CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
-    ManifestPublication, commit_transaction, ensure_clone_target_absent,
+    ManifestPublication, commit_new_dataset_with_publication, commit_transaction,
 };
 
 /// The table snapshot or URI to commit to.
@@ -111,10 +111,8 @@ pub struct CommitBuilder<'a> {
     commit_handler: Option<Arc<dyn CommitHandler>>,
     initial_insert_mode: Option<WriteMode>,
     store_params: Option<ObjectStoreParams>,
-    base_store_params: Option<HashMap<String, ObjectStoreParams>>,
     object_store: Option<Arc<ObjectStore>>,
     source_store: Option<Arc<ObjectStore>>,
-    clone_source: Option<Table>,
     session: Option<Arc<TableSession>>,
     detached: bool,
     commit_config: CommitConfig,
@@ -149,10 +147,8 @@ impl<'a> CommitBuilder<'a> {
             commit_handler: None,
             initial_insert_mode: None,
             store_params: None,
-            base_store_params: None,
             object_store: None,
             source_store: None,
-            clone_source: None,
             session: None,
             detached: false,
             commit_config: Default::default(),
@@ -245,13 +241,6 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
-    /// Pass the checked-out source and its read bindings when cloning a table.
-    #[doc(hidden)]
-    pub fn with_clone_source(mut self, source: Table) -> Self {
-        self.clone_source = Some(source);
-        self
-    }
-
     /// Pass a commit handler to use for the dataset.
     ///
     /// Takes precedence over the destination dataset's own handler. If not
@@ -305,16 +294,6 @@ impl<'a> CommitBuilder<'a> {
     /// If an object store is passed, these parameters will be ignored.
     pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
         self.store_params = Some(store_params);
-        self
-    }
-
-    /// Carry the caller's base bindings through the commit and returned snapshot.
-    #[doc(hidden)]
-    pub fn with_base_store_params(
-        mut self,
-        params: Option<HashMap<String, ObjectStoreParams>>,
-    ) -> Self {
-        self.base_store_params = params;
         self
     }
 
@@ -772,17 +751,12 @@ impl<'a> CommitBuilder<'a> {
                         ObjectStore::extract_path_from_uri(session.store_registry(), uri)?,
                     )
                 } else {
-                    ObjectStore::from_uri_and_params_for_table(
+                    ObjectStore::from_uri_and_params(
                         session.store_registry(),
                         uri,
                         &self.store_params.clone().unwrap_or_default(),
                     )
                     .await?
-                };
-                let object_store = if object_store.table_root().is_none() {
-                    object_store.scoped_to(&base_path)?
-                } else {
-                    object_store
                 };
                 let commit_handler = match commit_handler {
                     Some(handler) => handler,
@@ -795,71 +769,25 @@ impl<'a> CommitBuilder<'a> {
             }
         };
 
-        let base_store_params = self.base_store_params.unwrap_or_default();
-        let mut new_bindings = HashMap::new();
-        let registered_bases = match &transaction.operation {
-            Operation::Overwrite { initial_bases, .. } => {
-                initial_bases.as_deref().unwrap_or_default()
-            }
-            Operation::UpdateBases { new_bases } => new_bases.as_slice(),
-            _ => &[],
-        };
-        let dataset = self.dest.table();
-        let inherited_bindings = dataset.and_then(|table| table.state.base_store_params.as_deref());
-        let write_params = self
-            .store_params
-            .as_ref()
-            .or_else(|| dataset.and_then(|table| table.state.store_params.as_deref()));
-        for base in registered_bases {
-            if crate::base::matching_base_params(&base.path, Some(&base_store_params))?.is_none()
-                && crate::base::matching_base_params(&base.path, inherited_bindings)?.is_none()
-            {
-                let params =
-                    crate::base::read_params_for_registered_write_base(write_params, base.id);
-                new_bindings.insert(base.path.clone(), params);
-            }
-        }
-        new_bindings.extend(base_store_params);
-
         let dest = match &self.dest {
-            CommitDestination::Table(dataset) => {
-                if new_bindings.is_empty() {
-                    CommitDestination::Table(dataset.clone())
-                } else {
-                    let mut dataset = dataset.as_ref().clone();
-                    dataset.state.merge_base_store_params(new_bindings.clone());
-                    CommitDestination::Table(Arc::new(dataset))
-                }
-            }
-            CommitDestination::Uri(uri)
-                if matches!(transaction.operation, Operation::Clone { .. }) =>
-            {
-                // Check for a concurrent winner without opening its snapshot.
-                ensure_clone_target_absent(commit_handler.as_ref(), &base_path, &object_store, uri)
-                    .await?;
-                CommitDestination::Uri(uri)
-            }
+            CommitDestination::Table(dataset) => CommitDestination::Table(dataset.clone()),
             CommitDestination::Uri(uri) => {
-                // Use the same binding for the destination probe and commit so
-                // the transaction cache recognizes the committed manifest.
-                let version = is_detached_version(transaction.read_version)
-                    .then_some(transaction.read_version);
-                let probe = TableBuilder::load_by_uri_with_read_options(
-                    session.clone(),
-                    None,
-                    None,
-                    uri.to_string(),
-                    version,
-                    object_store.clone(),
-                    base_path.clone(),
-                    commit_handler.clone(),
-                    Some(self.store_params.clone().unwrap_or_default()),
-                    (!new_bindings.is_empty()).then(|| Arc::new(new_bindings.clone())),
-                    false,
-                )
-                .await;
-                TableBuilder::log_load_result(uri, version.map(Ref::from).as_ref(), &probe);
-                match probe {
+                // Check if it already exists.
+                let mut builder = TableBuilder::from_uri(uri)
+                    .with_store_params(self.store_params.clone().unwrap_or_default())
+                    .with_session(session.clone());
+                if let Some(handler) = &self.commit_handler {
+                    builder = builder.with_commit_handler(handler.clone());
+                }
+
+                // If we are using a detached version, we need to load the dataset.
+                // Otherwise, we are writing to the main history, and need to check
+                // out the latest version.
+                if is_detached_version(transaction.read_version) {
+                    builder = builder.with_version(transaction.read_version)
+                }
+
+                match builder.load().await {
                     Ok(dataset) => CommitDestination::Table(Arc::new(dataset)),
                     Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
                         CommitDestination::Uri(uri)
@@ -884,7 +812,8 @@ impl<'a> CommitBuilder<'a> {
             }
         }
 
-        // An existing dataset handle cannot be a clone's destination.
+        // A clone creates a new dataset. The destination may have appeared
+        // after the caller's preflight; never rebase a clone onto its winner.
         if dest.table().is_some() && matches!(transaction.operation, Operation::Clone { .. }) {
             return Err(Error::dataset_already_exists(dest.uri()));
         }
@@ -997,10 +926,9 @@ impl<'a> CommitBuilder<'a> {
                 "detached commits cannot currently be used to create new datasets".into(),
             ));
         } else {
-            super::create::commit_new_dataset_with_source(
+            commit_new_dataset_with_publication(
                 object_store.as_ref(),
                 source_store.as_deref(),
-                self.clone_source.as_ref(),
                 &commit_handler,
                 &base_path,
                 &dest.uri(),
@@ -1029,19 +957,20 @@ impl<'a> CommitBuilder<'a> {
         match &self.dest {
             CommitDestination::Table(dataset) => {
                 let mut committed = dataset.as_ref().clone();
-                committed.state.merge_base_store_params(new_bindings);
                 committed.set_manifest(Arc::new(manifest), manifest_location);
                 committed.state.session = session;
                 Ok(committed)
             }
             CommitDestination::Uri(uri) => {
-                let location = BranchLocation {
-                    path: base_path.clone(),
-                    uri: uri.to_string(),
-                    branch: manifest.branch.clone(),
-                };
-                let object_store = object_store.scoped_to(&location.find_main()?.path)?;
-                let refs = Refs::new(object_store.clone(), commit_handler.clone(), location);
+                let refs = Refs::new(
+                    object_store.clone(),
+                    commit_handler.clone(),
+                    BranchLocation {
+                        path: base_path.clone(),
+                        uri: uri.to_string(),
+                        branch: manifest.branch.clone(),
+                    },
+                );
                 let branch_identifier = if let Some(dataset) = dest.table() {
                     dataset.view().ensure_branch_exists().await?;
                     dataset.state.branch_identifier.clone()
@@ -1064,7 +993,7 @@ impl<'a> CommitBuilder<'a> {
                     branch_identifier,
                     None,
                     self.store_params.clone(),
-                    (!new_bindings.is_empty()).then(|| Arc::new(new_bindings)),
+                    None,
                 );
                 Ok(Table::from_parts(table_state, Arc::new(manifest), refs))
             }

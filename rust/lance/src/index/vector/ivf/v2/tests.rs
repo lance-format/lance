@@ -10316,7 +10316,7 @@ async fn test_shallow_clone_ivf_rq_uses_resolved_index_directory() {
         "the cloned index should not use the clone's primary index directory"
     );
 
-    let cloned = crate::utils::test::reopen_with_base_bindings(&cloned)
+    let cloned = crate::DatasetBuilder::from_uri(&clone_uri)
         .with_session(Arc::new(crate::session::Session::default()))
         .load()
         .await

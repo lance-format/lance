@@ -579,12 +579,6 @@ async fn test_btree_nullable_filters_match_unindexed_scan() {
         .await
         .unwrap();
 
-    let dataset = Dataset::open(&test_uri).await.unwrap();
-    assert_eq!(
-        dataset.table_state.object_store.table_root(),
-        Some(&dataset.table_state.base)
-    );
-
     for predicate in [
         "value = 7",
         "value IN (7, 99)",

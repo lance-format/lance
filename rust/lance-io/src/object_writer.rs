@@ -1117,7 +1117,12 @@ impl Writer for LocalWriter {
     }
 
     async fn shutdown(&mut self) -> Result<WriteResult> {
-        AsyncWriteExt::shutdown(self).await.map_err(Error::from)?;
+        AsyncWriteExt::shutdown(self).await.map_err(|e| {
+            Error::io(format!(
+                "failed to shutdown local writer for {}: {}",
+                self.path, e
+            ))
+        })?;
 
         match &self.state {
             LocalWriteState::Done(result) => Ok(result.clone()),

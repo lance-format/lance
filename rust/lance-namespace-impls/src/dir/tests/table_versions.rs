@@ -913,12 +913,20 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await;
-    let mut main = open_dataset(&namespace, "users").await;
-    append_scalar_version(&mut main, 10).await; // main -> v2
+    let main_uri = open_dataset(&namespace, "users").await.uri().to_string();
+    append_scalar_version(&main_uri, 10).await; // main -> v2
 
+    let mut main = open_dataset(&namespace, "users").await;
     let fork_version = main.version().version;
     assert_eq!(fork_version, 2);
-    let branch_ds = main.create_branch("exp", fork_version, None).await.unwrap();
+    let branch_uri = main
+        .create_branch("exp", fork_version, None)
+        .await
+        .unwrap()
+        .uri()
+        .to_string();
+
+    let branch_ds = Dataset::open(&branch_uri).await.unwrap();
     let versions_dir = branch_ds.versions_dir();
     let store = branch_ds.object_store(None).await.unwrap();
     let manifests: Vec<_> = store

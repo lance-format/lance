@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 use lance_core::Error;
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
-use lance_table::format::{IndexMetadata, Manifest, pb::ExternalFile};
+use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
 use lance_table::system_index::frag_reuse::ledger::Mapping;
 use lance_table::system_index::frag_reuse::stable_partition::MAPPING_FILE;
@@ -20,7 +20,7 @@ use crate::paths::{FRAG_REUSE_DIR, INDICES_DIR};
 use super::storage::{
     FRAG_REUSE_INLINE_DETAILS_LIMIT, decode_frag_reuse_ledger,
     decode_frag_reuse_ledger_from_content, encode_length_delimited_field,
-    encode_tagged_frag_reuse_details, extract_raw_frag_reuse_content, read_fri_external_file,
+    encode_tagged_frag_reuse_details, extract_raw_frag_reuse_content,
 };
 
 /// `InlineContent.Transition.stable_partition` (proto field 4).
@@ -232,61 +232,66 @@ pub async fn relocate_tagged_entry_for_clone(
     source_store: &ObjectStore,
     source_base: &Path,
     source_manifest: &Manifest,
-    _store_registry: Arc<ObjectStoreRegistry>,
+    store_registry: Arc<ObjectStoreRegistry>,
     entry: &IndexMetadata,
     base_remap: CloneBaseRemap,
     target_store: &ObjectStore,
     target_base: &Path,
 ) -> lance_core::Result<(IndexMetadata, Option<Path>)> {
-    let source_store = Arc::new(source_store.clone()).scoped_to(source_base)?;
-    relocate_tagged_entry(source_manifest, entry, base_remap, target_store, target_base, |file| async move {
-        if entry.base_id.is_some() {
-            return Err(Error::invalid_input("Clone the source through a table with base_store_params for its registered bases"));
-        }
-        let end = file.offset.checked_add(file.size).ok_or_else(|| {
-            Error::corrupt_file_named("FRI details", "external FRI range overflow")
-        })?;
-        let path = source_base.clone().join(INDICES_DIR).join(entry.uuid.to_string()).join(file.path.as_str());
-        source_store.open(&path).await?.get_range_u64(file.offset..end).await.map_err(Error::from)
-    }).await
-}
-
-pub async fn relocate_tagged_entry_from_table(
-    source: &Table,
-    entry: &IndexMetadata,
-    base_remap: CloneBaseRemap,
-    target_store: &ObjectStore,
-    target_base: &Path,
-) -> lance_core::Result<(IndexMetadata, Option<Path>)> {
-    relocate_tagged_entry(
-        &source.manifest,
-        entry,
-        base_remap,
-        target_store,
-        target_base,
-        |file| async move { read_fri_external_file(source, entry, &file).await },
-    )
-    .await
-}
-
-async fn relocate_tagged_entry<F, Fut>(
-    source_manifest: &Manifest,
-    entry: &IndexMetadata,
-    base_remap: CloneBaseRemap,
-    target_store: &ObjectStore,
-    target_base: &Path,
-    read_external: F,
-) -> lance_core::Result<(IndexMetadata, Option<Path>)>
-where
-    F: FnOnce(ExternalFile) -> Fut,
-    Fut: std::future::Future<Output = lance_core::Result<bytes::Bytes>>,
-{
     let details = entry
         .index_details
         .as_ref()
         .filter(|details| details.type_url.ends_with("FragmentReuseIndexDetails"))
         .ok_or_else(|| Error::index("Index details is not for the fragment reuse index"))?;
-    let content = extract_raw_frag_reuse_content(details, read_external).await?;
+    // Base-aware resolution of the entry's external details without a live
+    // `Table`: the same rule as `read_fri_external_file`, against the
+    // source manifest's `base_paths`.
+    let registry = store_registry.clone();
+    let content = extract_raw_frag_reuse_content(details, |file| async move {
+        let end = file.offset.checked_add(file.size).ok_or_else(|| {
+            Error::corrupt_file_named("FRI details", "external FRI range overflow")
+        })?;
+        let (store, indices_dir) = match entry.base_id {
+            None => (None, source_base.clone().join(INDICES_DIR)),
+            Some(id) => {
+                let base_path = source_manifest.base_paths.get(&id).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "base_path id {} not found for index {}",
+                        id, entry.uuid
+                    ))
+                })?;
+                let path = base_path.extract_path(registry.clone())?;
+                let dir = if base_path.is_dataset_root {
+                    path.join(INDICES_DIR)
+                } else {
+                    path
+                };
+                // Foreign bases are opened with default store params:
+                // per-base source credentials are not plumbed through the
+                // clone commit path. Documented limitation shared with deep
+                // clone's base reads (see
+                // <https://github.com/lance-format/lance/issues/6093>).
+                let (store, _) = ObjectStore::from_uri_and_params(
+                    registry,
+                    &base_path.path,
+                    &Default::default(),
+                )
+                .await?;
+                (Some(store), dir)
+            }
+        };
+        let path = indices_dir
+            .join(entry.uuid.to_string())
+            .join(file.path.as_str());
+        let store = store.as_deref().unwrap_or(source_store);
+        store
+            .open(&path)
+            .await?
+            .get_range_u64(file.offset..end)
+            .await
+            .map_err(Error::from)
+    })
+    .await?;
 
     // Full ledger validation before interpreting anything; reader semantics
     // skip unknown mappings, and a writer must not relocate a history it
@@ -375,19 +380,6 @@ pub async fn collect_tagged_row_map_paths(
     dataset: &Table,
     entry: &IndexMetadata,
 ) -> lance_core::Result<Vec<(String, Path)>> {
-    Ok(collect_tagged_row_map_sources(dataset, entry)
-        .await?
-        .into_iter()
-        .map(|(relative, root, _)| (relative, root))
-        .collect())
-}
-
-/// Collect row-map copy paths with the source base IDs for store resolution.
-#[doc(hidden)]
-pub async fn collect_tagged_row_map_sources(
-    dataset: &Table,
-    entry: &IndexMetadata,
-) -> lance_core::Result<Vec<(String, Path, Option<u32>)>> {
     let ledger = decode_frag_reuse_ledger(dataset, entry).await?;
     if ledger.has_unsupported_transitions() {
         return Err(Error::not_supported(
@@ -406,14 +398,27 @@ pub async fn collect_tagged_row_map_sources(
             continue;
         }
         // The same base-aware resolution the reader opens the map with.
-        let base_root = dataset.view().blob_base_path(reference.base_id)?;
+        let base_root = match reference.base_id {
+            None => dataset.state.base.clone(),
+            Some(id) => dataset
+                .manifest
+                .base_paths
+                .get(&id)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "mapping {} references missing base {id}",
+                        reference.map_id
+                    ))
+                })?
+                .extract_path(dataset.state.session.store_registry())?,
+        };
         let map_dir = base_root
             .clone()
             .join(FRAG_REUSE_DIR)
             .join(reference.map_id.as_str());
         let mut mapping_size = None;
-        let store = dataset.object_store(reference.base_id).await?;
-        let mut stream = store.read_dir_all(&map_dir, None);
+        // Deep clone copies these paths through the source table's store.
+        let mut stream = dataset.state.object_store.read_dir_all(&map_dir, None);
         loop {
             match stream.try_next().await {
                 Ok(Some(meta)) => {
@@ -434,7 +439,6 @@ pub async fn collect_tagged_row_map_sources(
                     paths.push((
                         format!("{FRAG_REUSE_DIR}/{}/{relative}", reference.map_id),
                         base_root.clone(),
-                        reference.base_id,
                     ));
                 }
                 Ok(None) => break,

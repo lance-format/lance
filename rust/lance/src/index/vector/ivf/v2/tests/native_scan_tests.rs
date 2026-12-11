@@ -636,7 +636,6 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
     // Shallow cloning creates a new session. Reopen in the same cache pool
     // before checking whether physical file entries are shared.
     let mut cloned = crate::DatasetBuilder::from_uri(clone_dir.as_str())
-        .with_base_store_params(source.uri(), Default::default())
         .with_session(source.session.clone())
         .load()
         .await
@@ -671,11 +670,7 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
             );
         }
     }
-    let eager_clone = crate::DatasetBuilder::from_uri(clone_dir.as_str())
-        .with_base_store_params(source.uri(), Default::default())
-        .load()
-        .await
-        .unwrap();
+    let eager_clone = open_with_session(clone_dir.as_str(), Session::default()).await;
     let eager_clone_index = eager_clone
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await

@@ -306,7 +306,7 @@ impl<'a> CleanupTask<'a> {
         } else {
             false
         };
-        let snapshot = self.dataset.with_manifest_view(manifest.clone())?;
+        let snapshot = self.dataset.with_manifest_view(manifest.clone());
         let parent_base_ids = self.parent_base_ids(&manifest);
 
         // Resolve tagged FRI references into the parent before taking the

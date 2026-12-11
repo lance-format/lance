@@ -259,7 +259,6 @@ async fn test_extension_struct_with_blob_source_round_trips() {
     .await
     .unwrap();
 
-    let dataset = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
     // The struct keeps its name; its blob child keeps blob v2.
     assert_extension(&dataset, "media", MEDIA, "{}").await;
     assert!(dataset.schema().field("media.source").unwrap().is_blob_v2());

@@ -4,7 +4,7 @@
 use crate::{
     Dataset,
     blob::{BlobArrayBuilder, blob_field},
-    dataset::{DatasetRuntimeConfig, WriteParams},
+    dataset::WriteParams,
     utils::test::TestDatasetGenerator,
 };
 use arrow::datatypes::UInt64Type;
@@ -28,16 +28,6 @@ use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use std::collections::HashMap;
 use std::sync::Arc;
-
-pub async fn with_legacy_blob_reads(dataset: &Dataset) -> Dataset {
-    dataset
-        .reconfigure(DatasetRuntimeConfig {
-            allow_external_blob_outside_bases: Some(true),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-}
 
 pub fn managed_blob_schema(fields: Vec<Field>) -> Schema {
     Schema::new_with_metadata(
@@ -205,20 +195,10 @@ pub async fn create_multi_base_blob_v2_fixture(
     is_dataset_root: bool,
 ) -> MultiBaseBlobFixture {
     let test_dir = TempDir::default();
-    // A separate dataset root exercises an independently bound store. A
-    // data-only base can share the primary table store.
-    let primary_uri = if is_dataset_root {
-        url::Url::from_directory_path(test_dir.std_path().join("primary"))
-            .unwrap()
-            .to_string()
-    } else {
-        test_dir.path_str()
-    };
+    let primary_uri = test_dir.path_str();
     let base_dir = test_dir.std_path().join("blob_base");
     std::fs::create_dir_all(&base_dir).unwrap();
-    let base_uri = url::Url::from_directory_path(&base_dir)
-        .unwrap()
-        .to_string();
+    let base_uri = format!("file://{}", base_dir.display());
 
     let mut blob_builder = BlobArrayBuilder::new(2);
     blob_builder.push_bytes(payload.clone()).unwrap();

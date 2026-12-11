@@ -13,7 +13,6 @@ use lance::dataset::write::CommitBuilder;
 use lance_core::{Error, Result};
 use lance_file::reader::FileReader;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use object_store::path::Path;
@@ -29,35 +28,10 @@ async fn open_dataset(args: &LanceDatasetSourceArgs, version: Option<u64>) -> Re
         let options =
             serde_json::from_str::<HashMap<String, String>>(options).map_err(|error| {
                 Error::invalid_input(format!(
-                    "storage-options must be a JSON object with string values (line {}, column {})",
-                    error.line(),
-                    error.column()
+                    "storage-options must be a JSON object with string values: {error}"
                 ))
             })?;
         builder = builder.with_storage_options(options);
-    }
-    if let Some(options) = &args.base_storage_options {
-        let base_options = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(options)
-            .map_err(|error| {
-                Error::invalid_input(format!(
-                    "base-storage-options must be a JSON object mapping URI prefixes to objects with string values (line {}, column {})",
-                    error.line(),
-                    error.column()
-                ))
-            })?;
-        for (prefix, options) in base_options {
-            if prefix.is_empty() {
-                return Err(Error::invalid_input(
-                    "base-storage-options requires non-empty URI prefixes",
-                ));
-            }
-            let store_params = ObjectStoreParams {
-                storage_options_accessor: (!options.is_empty())
-                    .then(|| Arc::new(StorageOptionsAccessor::with_static_options(options))),
-                ..Default::default()
-            };
-            builder = builder.with_base_store_params(prefix, store_params);
-        }
     }
     if let Some(version) = version {
         builder = builder.with_version(version);
@@ -636,50 +610,25 @@ mod tests {
             .await
             .unwrap();
         assert!(cloned.fragments()[0].files[0].base_id.is_some());
-
-        let error = run_command("verify-data-files", cloned.uri(), &[])
+        let output = run_command("verify-data-files", cloned.uri(), &["--deep", "--fail"])
             .await
-            .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("is outside dataset"), "{error}");
-
-        let base_options = serde_json::json!({ (dataset.uri()): {} }).to_string();
-        let output = run_command(
-            "verify-data-files",
-            cloned.uri(),
-            &["--base-storage-options", &base_options, "--deep", "--fail"],
-        )
-        .await
-        .unwrap();
+            .unwrap();
         assert!(output.contains("checked_data_files: 2\nbad_data_files: 0"));
         let file = &cloned.fragments()[1].files[0];
         let (store, path) = cloned.resolve_data_file_location(file).await.unwrap();
         store.delete(&path).await.unwrap();
-        let output = run_command(
-            "verify-data-files",
-            cloned.uri(),
-            &["--base-storage-options", &base_options],
-        )
-        .await
-        .unwrap();
+        let output = run_command("verify-data-files", cloned.uri(), &[])
+            .await
+            .unwrap();
         assert!(output.contains("missing fragment=1"));
         run_command(
             "repair-manifest",
             cloned.uri(),
-            &[
-                "--base-storage-options",
-                &base_options,
-                "--remove-data-files",
-                &file.path,
-            ],
+            &["--remove-data-files", &file.path],
         )
         .await
         .unwrap();
-        let repaired = DatasetBuilder::from_uri(cloned.uri())
-            .with_base_store_params(dataset.uri(), ObjectStoreParams::default())
-            .load()
-            .await
-            .unwrap();
+        let repaired = Dataset::open(cloned.uri()).await.unwrap();
         assert_eq!(
             repaired.scan().try_into_batch().await.unwrap().num_rows(),
             2
@@ -743,57 +692,20 @@ mod tests {
         ));
     }
 
-    #[rstest]
-    #[case::primary_non_string("--storage-options", r#"{"region":1}"#, "must be a JSON object")]
-    #[case::primary_scalar(
-        "--storage-options",
-        r#""private-option-value""#,
-        "must be a JSON object"
-    )]
-    #[case::base_non_map(
-        "--base-storage-options",
-        r#"{"/source.lance":"private-option-value"}"#,
-        "must be a JSON object"
-    )]
-    #[case::base_non_string(
-        "--base-storage-options",
-        r#"{"/source.lance":{"region":1}}"#,
-        "must be a JSON object"
-    )]
-    #[case::base_invalid_json("--base-storage-options", "{", "must be a JSON object")]
-    #[case::base_empty_prefix(
-        "--base-storage-options",
-        r#"{"":{}}"#,
-        "requires non-empty URI prefixes"
-    )]
     #[tokio::test]
-    async fn test_storage_options_reject_invalid_maps(
-        #[case] flag: &str,
-        #[case] options: &str,
-        #[case] expected_error: &str,
-    ) {
-        let error = run_command("verify-data-files", "memory://", &[flag, options])
-            .await
-            .unwrap_err();
+    async fn test_storage_options_reject_non_string_values() {
+        let error = run_command(
+            "verify-data-files",
+            "memory://",
+            &["--storage-options", r#"{"region":1}"#],
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
-        let message = error.to_string();
-        let option = flag.trim_start_matches("--");
         assert!(
-            message.contains(&format!("{option} {expected_error}")),
-            "{message}"
+            error
+                .to_string()
+                .contains("storage-options must be a JSON object with string values")
         );
-        assert!(!message.contains("private-option-value"));
-    }
-
-    #[rstest]
-    #[case::verify("verify-data-files")]
-    #[case::repair("repair-manifest")]
-    #[case::locate("locate-data-file")]
-    #[case::restore("restore")]
-    fn test_dataset_help_lists_base_storage_options(#[case] command: &str) {
-        let help = LanceToolsArgs::try_parse_from(["lance-tools", "dataset", command, "--help"])
-            .unwrap_err();
-        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
-        assert!(help.to_string().contains("--base-storage-options"));
     }
 }

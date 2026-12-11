@@ -247,9 +247,6 @@ pub async fn ann_ivf_partition_exec_to_proto(
 }
 
 /// Reconstruct an [`ANNIvfPartitionExec`] from proto.
-///
-/// Pass an authorized `dataset` for snapshots with external registered bases.
-/// See [`resolve_dataset`] for the binding and snapshot checks.
 pub async fn ann_ivf_partition_exec_from_proto(
     proto: pb::AnnIvfPartitionExecProto,
     dataset: Option<Arc<Dataset>>,
@@ -328,9 +325,7 @@ pub async fn ann_ivf_sub_index_exec_to_proto(
 ///
 /// The caller (codec) is responsible for providing deserialized child inputs.
 /// The `prefilter_type` field from the proto determines which `PreFilterSource`
-/// variant wraps the optional second child input. Pass an authorized `dataset`
-/// for snapshots with external registered bases, as in
-/// [`ann_ivf_partition_exec_from_proto`].
+/// variant wraps the optional second child input.
 pub async fn ann_ivf_sub_index_exec_from_proto(
     proto: pb::AnnIvfSubIndexExecProto,
     dataset: Option<Arc<Dataset>>,

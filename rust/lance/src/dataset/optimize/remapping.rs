@@ -5302,10 +5302,7 @@ mod tests {
             .await
             .unwrap();
 
-        let reopened = crate::utils::test::reopen_with_base_bindings(&clone)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&clone_uri).await.unwrap();
         let kept = reopened.load_index_by_name("i_idx").await.unwrap().unwrap();
         assert_eq!(kept.uuid, cloned_index.uuid);
         assert!(kept.dataset_version > cloned_index.dataset_version);

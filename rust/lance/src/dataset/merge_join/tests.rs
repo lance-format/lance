@@ -507,7 +507,7 @@ async fn test_row_id_row_addr_and_reordered_fragments(
     // Reverse fragment order in manifest view to test non-ascending manifest ordering.
     frags.reverse();
     manifest.fragments = Arc::new(frags);
-    let ds_reordered = ds.with_manifest_view(Arc::new(manifest)).unwrap();
+    let ds_reordered = ds.with_manifest_view(Arc::new(manifest));
 
     let scanned = ds_reordered
         .scan()

@@ -806,18 +806,7 @@ async fn table_reads_blob_v2_handles_and_rejects_missing_rows() {
     manifest.next_row_id = 105;
     publish_manifest(&store, &base, &mut manifest).await;
 
-    let default_reader = Table::open(uri).await.unwrap();
-    let error = default_reader
-        .take_blobs_by_indices(&[3], "blob")
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(error.to_string().contains("base_store_params"), "{error}");
-    let table = crate::TableBuilder::from_uri(uri)
-        .with_allow_external_blob_outside_bases(true)
-        .load()
-        .await
-        .unwrap();
+    let table = Table::open(uri).await.unwrap();
     let handles = table
         .take_blobs_by_indices(&[3, 1, 0, 2, 0], "blob")
         .await
@@ -881,7 +870,6 @@ async fn table_reads_blob_v2_handles_and_rejects_missing_rows() {
         .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny);
     let restricted = crate::TableBuilder::from_uri(uri)
         .with_session(Arc::new(session))
-        .with_allow_external_blob_outside_bases(true)
         .load()
         .await
         .unwrap();

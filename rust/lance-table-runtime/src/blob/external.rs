@@ -424,7 +424,7 @@ mod tests {
         BlobArrayBuilder, BlobMaterializationContext, blob_field,
         materialize_blob_v2_binary_batch_with_admission,
     };
-    use crate::{InsertBuilder, TableBuilder, WriteParams};
+    use crate::{InsertBuilder, WriteParams};
 
     #[derive(Debug)]
     struct ReferenceProbeProvider;
@@ -636,11 +636,6 @@ mod tests {
             assert_eq!(desc.column(4).as_string::<i32>().value(0), expected_uri);
         }
 
-        let table = TableBuilder::from_uri(table.uri())
-            .with_allow_external_blob_outside_bases(true)
-            .load()
-            .await
-            .unwrap();
         let output_schema = Projection::empty(Arc::new(table.schema().clone()))
             .union_columns(["blob"], OnMissing::Error)
             .unwrap()

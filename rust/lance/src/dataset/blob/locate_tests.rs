@@ -50,11 +50,7 @@ fn descriptor(
 #[tokio::test]
 async fn test_blob_locator_locates_each_kind() {
     let fixture = create_multi_base_blob_v2_fixture(vec![1], None, false).await;
-    let dataset = crate::dataset::builder::DatasetBuilder::from_uri(fixture.dataset.uri())
-        .with_allow_external_blob_outside_bases(true)
-        .load()
-        .await
-        .unwrap();
+    let dataset = &fixture.dataset;
     let field_id = dataset.schema().field("blob").unwrap().id as u32;
     let data_file = dataset.get_fragment(0).unwrap().metadata().files[0].clone();
     let data_dir = dataset.data_file_dir(&data_file).unwrap();

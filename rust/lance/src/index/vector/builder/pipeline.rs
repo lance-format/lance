@@ -2600,14 +2600,14 @@ mod tests {
     #[tokio::test]
     async fn join_preserves_quantized_storage_fields(#[case] rq: bool) -> Result<()> {
         if rq {
-            Box::pin(check_join_storage::<HNSW, _>(
+            check_join_storage::<HNSW, _>(
                 lance_index::vector::bq::builder::RabitQuantizer::new_with_rotation::<Float32Type>(
                     3,
                     8,
                     lance_index::vector::bq::RQRotationType::Fast,
                 ),
                 HnswBuildParams::default().num_edges(4).ef_construction(8),
-            ))
+            )
             .await
         } else {
             check_join_storage::<FlatIndex, _>(

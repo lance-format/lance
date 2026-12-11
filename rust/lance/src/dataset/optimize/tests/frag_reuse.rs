@@ -225,7 +225,7 @@ async fn test_shallow_clone_loads_external_frag_reuse_details() {
                 Default::default(),
             )
         };
-        let fresh = crate::utils::test::reopen_with_base_bindings(&clone)
+        let fresh = crate::dataset::builder::DatasetBuilder::from_uri(clone_uri.as_str())
             .with_session(Arc::new(session))
             .load()
             .await

@@ -4488,11 +4488,7 @@ mod tests {
         };
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(error.to_string().contains(&fill(expected)), "{error}");
-        let reopened = crate::DatasetBuilder::from_uri(&dataset_uri)
-            .with_base_store_params(format!("{dir}/external"), Default::default())
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&dataset_uri).await.unwrap();
         assert_eq!(reopened.version().version, version);
     }
 
@@ -4542,11 +4538,7 @@ mod tests {
         if let Some(expected) = expected {
             assert!(error.to_string().contains(&fill(expected)), "{error}");
         }
-        let reopened = crate::DatasetBuilder::from_uri(&dataset_uri)
-            .with_base_store_params(format!("{dir}/external"), Default::default())
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&dataset_uri).await.unwrap();
         assert_eq!(reopened.version().version, version);
     }
 
@@ -4749,8 +4741,6 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        let dataset =
-            Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await);
         let ids = batch["id"].as_primitive::<Int64Type>();
         assert_eq!(batch.num_rows(), 2);
         for row in 0..batch.num_rows() {

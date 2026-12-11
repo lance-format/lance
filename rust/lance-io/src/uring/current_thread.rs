@@ -9,8 +9,7 @@
 
 use super::requests::{IoRequest, PendingRequests, RequestState};
 use super::{DEFAULT_URING_BLOCK_SIZE, DEFAULT_URING_IO_PARALLELISM, URING_BLOCK_SIZE};
-use crate::local::open_reader_file;
-use crate::object_store::rooted_local::RootedLocal;
+use crate::local::to_local_path;
 use crate::traits::{ByteStream, Reader, buffer_length, checked_usize};
 use crate::utils::tracking_store::IOTracker;
 use bytes::{Bytes, BytesMut};
@@ -22,6 +21,7 @@ use lance_core::{Error, Result};
 use object_store::path::Path;
 
 use std::cell::{LazyCell, RefCell};
+use std::fs::File;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::ops::Range;
@@ -310,20 +310,18 @@ impl UringCurrentThreadReader {
         known_size: Option<u64>,
         io_tracker: Arc<IOTracker>,
         io_parallelism: Option<usize>,
-        root: Option<Arc<RootedLocal>>,
     ) -> Result<Box<dyn Reader>> {
         // Determine block size with environment variable override
         let block_size = URING_BLOCK_SIZE.unwrap_or(block_size.max(DEFAULT_URING_BLOCK_SIZE));
 
         let path_clone = path.clone();
+        let local_path = to_local_path(path);
+
         tokio::task::spawn_blocking(move || {
-            let file =
-                open_reader_file(&path_clone, root.as_deref(), false).map_err(|e| {
-                    match e.kind() {
-                        ErrorKind::NotFound => Error::not_found(path_clone.to_string()),
-                        _ => e.into(),
-                    }
-                })?;
+            let file = File::open(&local_path).map_err(|e| match e.kind() {
+                ErrorKind::NotFound => Error::not_found(path_clone.to_string()),
+                _ => e.into(),
+            })?;
 
             // Get size from known_size or file metadata
             let size = match known_size {

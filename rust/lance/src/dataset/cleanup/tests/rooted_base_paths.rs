@@ -43,7 +43,14 @@ async fn cleanup_keeps_compacted_output_mapped_through_rooted_stores(#[case] out
     let alternate = secondary.join("rewrite");
     std::fs::create_dir_all(&archive).unwrap();
     std::fs::create_dir_all(&secondary).unwrap();
-    std::fs::create_dir(&alternate).unwrap();
+    match output {
+        RootedOutput::DirectoryAlias | RootedOutput::BranchDirectoryAlias => {
+            std::os::unix::fs::symlink(&archive, &alternate).unwrap();
+        }
+        RootedOutput::FileAlias | RootedOutput::BranchExternalDirectory => {
+            std::fs::create_dir(&alternate).unwrap();
+        }
+    }
 
     let registry = Arc::new(ObjectStoreRegistry::default());
     registry.insert(
@@ -113,30 +120,18 @@ async fn cleanup_keeps_compacted_output_mapped_through_rooted_stores(#[case] out
     assert_eq!(writer.fragments().len(), 1);
     let file = &writer.fragments()[0].files[0];
     assert_eq!(file.base_id, Some(base_id));
-    let file_name = file.path.clone();
-    assert_eq!(writer.scan().try_into_batch().await.unwrap(), rows);
-    let external_directory = matches!(output, RootedOutput::BranchExternalDirectory);
-    let live_path = if external_directory {
-        alternate.join(&file_name)
+    let live_path = if matches!(output, RootedOutput::BranchExternalDirectory) {
+        alternate.join(&file.path)
     } else {
-        archive.join(&file_name)
+        archive.join(&file.path)
     };
-    match output {
-        RootedOutput::FileAlias => {
-            let from = alternate.join(&file_name);
-            std::fs::rename(&from, &live_path).unwrap();
-            std::os::unix::fs::symlink(&live_path, &from).unwrap();
-        }
-        RootedOutput::DirectoryAlias | RootedOutput::BranchDirectoryAlias => {
-            std::fs::rename(&alternate, &archive).unwrap();
-            std::os::unix::fs::symlink(&archive, &alternate).unwrap();
-        }
-        RootedOutput::BranchExternalDirectory => {}
+    if matches!(output, RootedOutput::FileAlias) {
+        let from = alternate.join(&file.path);
+        std::fs::rename(&from, &live_path).unwrap();
+        std::os::unix::fs::symlink(&live_path, &from).unwrap();
     }
     assert!(live_path.is_file());
-    if !external_directory {
-        assert!(writer.scan().try_into_batch().await.is_err());
-    }
+    assert_eq!(writer.scan().try_into_batch().await.unwrap(), rows);
     let orphan = archive.join("unused.lance");
     std::fs::write(&orphan, b"unreferenced").unwrap();
     if matches!(output, RootedOutput::BranchExternalDirectory) {
@@ -163,21 +158,8 @@ async fn cleanup_keeps_compacted_output_mapped_through_rooted_stores(#[case] out
     assert!(!orphan.exists());
     assert!(live_path.is_file());
 
-    match output {
-        RootedOutput::FileAlias => {
-            let original = alternate.join(file_name);
-            std::fs::remove_file(&original).unwrap();
-            std::fs::rename(&live_path, original).unwrap();
-        }
-        RootedOutput::DirectoryAlias | RootedOutput::BranchDirectoryAlias => {
-            std::fs::remove_file(&alternate).unwrap();
-            std::fs::rename(&archive, &alternate).unwrap();
-        }
-        RootedOutput::BranchExternalDirectory => {}
-    }
     let reopened = DatasetBuilder::from_uri(uri)
         .with_session(session)
-        .with_base_store_params("file://secondary/rewrite", Default::default())
         .load()
         .await
         .unwrap();

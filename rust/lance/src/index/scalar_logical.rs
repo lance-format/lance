@@ -963,11 +963,8 @@ mod tests {
         #[case] local_source: bool,
     ) -> Result<()> {
         let dir = TempStrDir::default();
-        let local_clone_dir = TempStrDir::default();
-        let local_clone_url = url::Url::from_directory_path(local_clone_dir.as_str()).unwrap();
-        let object_store_clone_uri = format!("file-object-store://{}", local_clone_url.path());
         let (source_uri, clone_uri) = if local_source {
-            (dir.as_str(), object_store_clone_uri.as_str())
+            (dir.as_str(), "memory:///fanout-clone")
         } else {
             ("memory:///fanout-source", dir.as_str())
         };
