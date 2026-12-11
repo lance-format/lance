@@ -9,6 +9,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
@@ -20,16 +21,18 @@ use super::{
     InvertedIndex, PreparedBm25Query,
     document_tokenizer::{DocType, JsonTokenizer, LanceTokenizer},
     documents::{
-        CachedRowAddressOrder, DocId, DocLengths, DocVisibility, OrderedRowAddressProjection,
-        PartitionDocuments, ResidentAddressProjection, RowAddressProjectionOrderError,
+        AddressKeyedDocuments, CachedRowAddressOrder, DocId, DocLengths, DocVisibility,
+        OrderedRowAddressProjection, PartitionDocuments, ResidentAddressProjection,
+        RowAddressProjectionOrderError,
     },
     index::{DocSet, InvertedPartition},
     prepare_bm25_query_with_operator,
     query::{
-        FtsQuery, FtsSearchParams, FtsStableRowIdFn, MatchQuery, Operator, PhraseQuery, Tokens,
-        try_collect_query_tokens,
+        FtsQuery, FtsSearchParams, FtsStableRowIdFn, FtsStableRowIdResolver, MatchQuery, Operator,
+        PhraseQuery, Tokens, try_collect_query_tokens,
     },
     scorer::MemBM25Scorer,
+    search_memory::reserve_bytes,
     tokenizer::document_tokenizer::TextTokenizer,
     wand::{
         FLAT_SEARCH_PERCENT_THRESHOLD, LegacyWandDocuments, ModernWandDocuments, PostingIterator,
@@ -4156,12 +4159,18 @@ enum LoadedDocuments {
     },
 }
 
+struct StableCompoundSearch {
+    resolver: FtsStableRowIdResolver,
+    pool: Arc<dyn MemoryPool>,
+}
+
 struct LoadedPartition {
     segment_ordinal: usize,
     partition_ordinal: usize,
     partition: Arc<InvertedPartition>,
     documents: LoadedDocuments,
     leaves: Vec<LoadedLeaf>,
+    stable_row_id: Option<FtsStableRowIdFn>,
 }
 
 async fn load_compound_partition(
@@ -4171,11 +4180,10 @@ async fn load_compound_partition(
     leaves: &[PreparedLeaf],
     mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
-    require_projection: bool,
+    stable_order: Option<&StableCompoundSearch>,
 ) -> Result<Option<LoadedPartition>> {
-    // Resolve visibility BEFORE issuing posting reads so partitions filtered
     let io_stats = metrics.io_stats().map(|s| s.recorder());
-    // out by a selective prefilter skip 100% of posting and length I/O.
+    // Resolve visibility first so a selective prefilter can skip posting and length I/O.
     let modern_prep = if partition.docs.legacy().is_none() {
         let documents = partition.docs.modern().cloned().ok_or_else(|| {
             Error::internal("FTS partition contains neither legacy nor modern documents")
@@ -4185,18 +4193,56 @@ async fn load_compound_partition(
                 <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
                     .saturating_mul(documents.len() as u128)
         });
-        let visibility = match documents.immediate_visibility(mask.clone(), materialize_selected) {
-            Some(visibility) => visibility,
-            None => {
-                documents
-                    .visibility_with_io_stats(mask.clone(), materialize_selected, io_stats.clone())
-                    .await?
-            }
+        if mask.max_len() == Some(0) {
+            return Ok(None);
+        }
+        let (visibility, projection) = if let Some(stable) = stable_order {
+            // Reserve before resolving visibility, which can load the column.
+            let lookup_bytes = if materialize_selected && !mask.is_select_all() {
+                documents.reverse_lookup_build_bytes()
+            } else {
+                0
+            };
+            let lookup_reservation = if lookup_bytes > 0 {
+                let reservation =
+                    MemoryConsumer::new("FtsStableRowIdReverseLookup").register(&stable.pool);
+                reserve_bytes(Some(&reservation), lookup_bytes)?;
+                Some(Arc::new(reservation))
+            } else {
+                None
+            };
+            let (projection, _) = documents
+                .address_projection_for_search(Some(&stable.pool), io_stats.clone())
+                .await?;
+            let visibility = documents
+                .visibility_with_projection(
+                    projection.clone(),
+                    mask.clone(),
+                    materialize_selected,
+                    lookup_reservation,
+                )
+                .await?;
+            (visibility, Some(projection))
+        } else {
+            let visibility =
+                match documents.immediate_visibility(mask.clone(), materialize_selected) {
+                    Some(visibility) => visibility,
+                    None => {
+                        documents
+                            .visibility_with_io_stats(
+                                mask.clone(),
+                                materialize_selected,
+                                io_stats.clone(),
+                            )
+                            .await?
+                    }
+                };
+            (visibility, None)
         };
         if visibility.is_empty() {
             return Ok(None);
         }
-        Some((documents, visibility))
+        Some((documents, visibility, projection))
     } else {
         None
     };
@@ -4239,7 +4285,7 @@ async fn load_compound_partition(
         }
     });
 
-    let (leaves, documents) = if let Some((documents, visibility)) = modern_prep {
+    let (leaves, documents) = if let Some((documents, visibility, projection)) = modern_prep {
         let (leaves, lengths) =
             tokio::try_join!(futures::future::try_join_all(leaf_loads), async {
                 match documents.cached_lengths() {
@@ -4247,11 +4293,7 @@ async fn load_compound_partition(
                     None => documents.lengths_with_io_stats(io_stats.clone()).await,
                 }
             })?;
-        let projection = if require_projection {
-            Some(documents.address_projection_with_io_stats(io_stats).await?)
-        } else {
-            documents.resident_address_projection()
-        };
+        let projection = projection.or_else(|| documents.resident_address_projection());
         (
             leaves,
             LoadedDocuments::Modern {
@@ -4271,12 +4313,45 @@ async fn load_compound_partition(
         (leaves, LoadedDocuments::Legacy(docs))
     };
 
+    let stable_row_id = if let Some(stable) = stable_order {
+        if leaves.iter().all(|leaf| leaf.postings.is_empty()) {
+            return Ok(None);
+        }
+        let fragments = if stable.resolver.needs_fragment_scope() {
+            match &documents {
+                LoadedDocuments::Modern {
+                    projection: Some(projection),
+                    visibility,
+                    ..
+                } => projection.candidate_fragment_scope(visibility).await?,
+                LoadedDocuments::Legacy(docs) => {
+                    let mut fragments = roaring::RoaringBitmap::new();
+                    AddressKeyedDocuments::from_docset(docs.clone())
+                        .extend_candidate_fragments(mask.as_ref(), &mut fragments);
+                    fragments
+                }
+                LoadedDocuments::Modern {
+                    projection: None, ..
+                } => {
+                    return Err(Error::internal(
+                        "compound FTS lacks an address projection for stable row ordering",
+                    ));
+                }
+            }
+        } else {
+            roaring::RoaringBitmap::new()
+        };
+        Some(stable.resolver.prepare(fragments).await?)
+    } else {
+        None
+    };
     Ok(Some(LoadedPartition {
         segment_ordinal,
         partition_ordinal,
         partition,
         documents,
         leaves,
+        stable_row_id,
     }))
 }
 
@@ -4352,6 +4427,7 @@ fn collect_single_partition(
         partition: source,
         documents,
         leaves,
+        stable_row_id: _,
     } = partition;
     match documents {
         LoadedDocuments::Legacy(docs) => {
@@ -4453,8 +4529,10 @@ fn collect_stable_partition(
     metrics: &dyn MetricsCollector,
     limit: usize,
     competitive_score: Arc<CompetitiveScore>,
-    stable_row_id: &FtsStableRowIdFn,
 ) -> Result<SinglePartitionOutcome> {
+    let stable_row_id = partition
+        .stable_row_id
+        .ok_or_else(|| Error::internal("compound FTS is missing its scoped stable row lookup"))?;
     let mut collector = TopKCollector::with_competitive_score(limit, competitive_score);
     let rank = |stored| Ok(stable_row_id(stored)?.map(|id| (id, stored)));
     let status = match partition.documents {
@@ -4543,7 +4621,7 @@ async fn reload_compound_partition_with_projection(
         leaves,
         mask,
         metrics,
-        false,
+        None,
     )
     .await?
     .ok_or_else(|| {
@@ -4759,7 +4837,8 @@ pub async fn compound_search_with_stable_row_ids(
     metrics: Arc<dyn MetricsCollector>,
     base_scorer: Option<Arc<MemBM25Scorer>>,
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
-    stable_row_id: FtsStableRowIdFn,
+    stable_row_id: FtsStableRowIdResolver,
+    memory_pool: Arc<dyn MemoryPool>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     compound_search_impl(
         indices,
@@ -4770,7 +4849,10 @@ pub async fn compound_search_with_stable_row_ids(
         base_scorer,
         None,
         prepared_leaves,
-        Some(stable_row_id),
+        Some(StableCompoundSearch {
+            resolver: stable_row_id,
+            pool: memory_pool,
+        }),
     )
     .await
 }
@@ -4788,7 +4870,7 @@ async fn compound_search_impl(
     base_scorer: Option<Arc<MemBM25Scorer>>,
     initial_score_floor: Option<f32>,
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
-    stable_row_id: Option<FtsStableRowIdFn>,
+    stable_order: Option<StableCompoundSearch>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     let limit = params.limit.unwrap_or(usize::MAX);
     if limit == 0 {
@@ -4809,7 +4891,7 @@ async fn compound_search_impl(
     if let Some(score_floor) = initial_score_floor {
         competitive_score.raise(checked_score(score_floor, "initial compound score floor")?);
     }
-    let mut stable_collector = stable_row_id
+    let mut stable_collector = stable_order
         .as_ref()
         .map(|_| TopKCollector::with_competitive_score(limit, competitive_score.clone()));
     let stored_limit = if stable_collector.is_some() { 0 } else { limit };
@@ -4831,7 +4913,7 @@ async fn compound_search_impl(
                         &leaves,
                         mask.clone(),
                         metrics.clone(),
-                        stable_row_id.is_some(),
+                        stable_order.as_ref(),
                     )
                 });
         let mut partitions = stream::iter(loads)
@@ -4847,13 +4929,12 @@ async fn compound_search_impl(
             let cpu_metrics = metrics.clone();
             let shared_score = collector.competitive_score.clone();
             let cpu_limit = limit;
-            let cpu_stable_row_id = stable_row_id.clone();
             // Score all loaded partitions in parallel across CPU cores while
             // sharing one atomic `CompetitiveScore` floor so later blocks prune
             // against the global top-k threshold.
             let outcomes: Vec<SinglePartitionOutcome> = spawn_cpu(move || {
-                let collect = |partition| {
-                    if let Some(stable_row_id) = &cpu_stable_row_id {
+                let collect = |partition: LoadedPartition| {
+                    if partition.stable_row_id.is_some() {
                         collect_stable_partition(
                             partition,
                             &cpu_plan,
@@ -4861,7 +4942,6 @@ async fn compound_search_impl(
                             cpu_metrics.as_ref(),
                             cpu_limit,
                             shared_score.clone(),
-                            stable_row_id,
                         )
                     } else {
                         collect_single_partition(

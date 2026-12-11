@@ -12,23 +12,25 @@ use arrow_array::{Array, Float32Array, ListArray, PrimitiveArray, RecordBatch, U
 use arrow_buffer::{ArrowNativeType, Buffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::MemoryReservation;
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
-    FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
+    FtsQuery, FtsSearchParams, FtsStableRowIdFn, Operator, Tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, InvertedIndex,
     MemBM25Scorer, PreparedBm25Query, SCORE_COL, normalize_fts_score,
-    prepare_bm25_query_with_operator,
+    prepare_bm25_query_with_operator, reserve_bytes,
 };
 
 use super::segments::{cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank};
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
-use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
+use crate::dataset::rowids::{FragmentRowIdLookup, load_row_id_sequence};
 
 #[derive(Clone)]
 pub struct PreparedMatch {
@@ -216,15 +218,81 @@ pub(super) async fn native_scored_documents_batch(
     }
 }
 
-/// Only load row-id metadata for fragments that produced candidates.
+struct RetainedFragmentRowIds {
+    lookup: FragmentRowIdLookup,
+    _sequence: Option<Arc<MemoryReservation>>,
+    _deletions: Option<Arc<MemoryReservation>>,
+    _segment_index: Option<MemoryReservation>,
+}
+
+/// Only pin row-ID metadata for fragments that may produce candidates.
+pub(super) async fn stable_row_id_lookup_for_fragments(
+    dataset: &Dataset,
+    fragments: roaring::RoaringBitmap,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<FtsStableRowIdFn> {
+    let mut lookups = FtsSearchResults::with_capacity(fragments.len() as usize, memory)?;
+    // The metadata cache handles fetch and decode as usual. Each query admits
+    // the decoded backing immediately after acquisition, before retaining it
+    // across another read or sharing it with a scorer.
+    let loads = stream::iter(fragments)
+        .map(|id| async move {
+            let Some(fragment) = dataset.get_fragment(id as usize) else {
+                return Result::Ok(None);
+            };
+            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+            let sequence_pin = memory
+                .map(|memory| memory.pin_cached_metadata(&sequence))
+                .transpose()?;
+            let deletions = fragment.get_deletion_vector().await?;
+            let deletion_pin = memory
+                .zip(deletions.as_ref())
+                .map(|(memory, deletions)| memory.pin_cached_metadata(deletions))
+                .transpose()?;
+            let lookup = FragmentRowIdLookup::new(sequence, deletions);
+            // Reserve before the lookup is shared. Its search index is built
+            // lazily by the first scorer that needs it.
+            let index_bytes = lookup.segment_index_bytes();
+            let segment_index = memory
+                .filter(|_| index_bytes > 0)
+                .map(FtsSearchMemory::reservation);
+            reserve_bytes(segment_index.as_ref(), index_bytes)?;
+            Ok(Some((
+                id,
+                RetainedFragmentRowIds {
+                    lookup,
+                    _sequence: sequence_pin,
+                    _deletions: deletion_pin,
+                    _segment_index: segment_index,
+                },
+            )))
+        })
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+    futures::pin_mut!(loads);
+    while let Some(entry) = loads.try_next().await? {
+        if let Some(entry) = entry {
+            lookups.rows.push(entry);
+        }
+    }
+    lookups.rows.sort_unstable_by_key(|(id, _)| *id);
+    Ok(Arc::new(move |addr| {
+        let address = RowAddress::from(addr);
+        let Ok(index) = lookups.binary_search_by_key(&address.fragment_id(), |(id, _)| *id) else {
+            return Ok(None);
+        };
+        Ok(lookups[index].1.lookup.get(address.row_offset()))
+    }))
+}
+
 pub(super) async fn stable_row_id_lookup(
     dataset: &Dataset,
     row_addrs: impl Iterator<Item = u64> + Send,
-) -> Result<impl Fn(u64) -> Option<u64> + Send + Sync + 'static> {
-    let fragments: roaring::RoaringBitmap = row_addrs
+    memory: Option<&FtsSearchMemory>,
+) -> Result<FtsStableRowIdFn> {
+    let fragments = row_addrs
         .map(|addr| RowAddress::from(addr).fragment_id())
         .collect();
-    live_row_addr_to_row_id_lookup(dataset, fragments).await
+    stable_row_id_lookup_for_fragments(dataset, fragments, memory).await
 }
 
 /// Rank the completed candidates without changing the addresses in the output.
@@ -239,14 +307,14 @@ pub(super) async fn stable_row_id_rank_order<D: Sync>(
     if hits.is_empty() || limit == Some(0) {
         return Ok(FtsSearchResults::unaccounted(Vec::new()));
     }
-    let lookup = stable_row_id_lookup(dataset, hits.iter().map(|hit| key(hit).0)).await?;
+    let lookup = stable_row_id_lookup(dataset, hits.iter().map(|hit| key(hit).0), memory).await?;
     let mut order = FtsSearchResults::with_capacity(hits.len(), memory)?;
     // An address with no live ID denotes a stale hit, as in legacy FTS reads.
-    order.rows.extend(
-        hits.iter()
-            .enumerate()
-            .filter_map(|(index, hit)| lookup(key(hit).0).map(|row_id| (index, row_id))),
-    );
+    for (index, hit) in hits.iter().enumerate() {
+        if let Some(row_id) = lookup(key(hit).0)? {
+            order.rows.push((index, row_id));
+        }
+    }
     order
         .rows
         .sort_unstable_by(|&(left, left_id), &(right, right_id)| {

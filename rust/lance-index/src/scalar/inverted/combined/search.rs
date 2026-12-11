@@ -12,8 +12,9 @@ use futures::future::try_join_all;
 use lance_core::Result;
 use lance_core::utils::tokio::spawn_cpu;
 use rayon::prelude::*;
+use roaring::RoaringBitmap;
 
-use super::super::query::{CombinedFieldsScoring, FtsSearchParams, FtsStableRowIdFn, Tokens};
+use super::super::query::{CombinedFieldsScoring, FtsSearchParams, FtsStableRowIdResolver, Tokens};
 use super::super::scorer::CombinedFieldsBM25Scorer;
 use super::cursor::{LoadedSource, MaterializedTerm, build_materialized_term};
 use super::maxscore::{combined_maxscore, combined_maxscore_with_row_order};
@@ -97,7 +98,7 @@ pub async fn combined_fields_search_with_stable_row_ids(
     scorer: &CombinedFieldsBM25Scorer,
     prefilter: Arc<dyn PreFilter>,
     metrics: &dyn MetricsCollector,
-    stable_row_id: FtsStableRowIdFn,
+    stable_row_id: FtsStableRowIdResolver,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     combined_fields_search_impl(
         columns,
@@ -121,7 +122,7 @@ async fn combined_fields_search_impl(
     scorer: &CombinedFieldsBM25Scorer,
     prefilter: Arc<dyn PreFilter>,
     metrics: &dyn MetricsCollector,
-    stable_row_id: Option<FtsStableRowIdFn>,
+    stable_resolver: Option<FtsStableRowIdResolver>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     let terms = unique_terms(tokens);
     let limit = params.limit.unwrap_or(usize::MAX);
@@ -173,7 +174,28 @@ async fn combined_fields_search_impl(
             }
         }
     }
-    let partition_results = try_join_all(partition_tasks).await?;
+    let mut partition_results = try_join_all(partition_tasks).await?;
+    let stable_row_id = if let Some(resolver) = stable_resolver {
+        let fragments = if resolver.needs_fragment_scope() {
+            let (fragments, ready_partitions) = spawn_cpu(move || {
+                let mut fragments = RoaringBitmap::new();
+                for (_, docs, _, mask, postings) in &partition_results {
+                    if postings.iter().any(|(_, posting)| !posting.is_empty()) {
+                        docs.extend_candidate_fragments(mask.as_ref(), &mut fragments);
+                    }
+                }
+                Ok((fragments, partition_results))
+            })
+            .await?;
+            partition_results = ready_partitions;
+            fragments
+        } else {
+            RoaringBitmap::new()
+        };
+        Some(resolver.prepare(fragments).await?)
+    } else {
+        None
+    };
 
     let mut loaded: Vec<Vec<LoadedSource>> = (0..terms.len()).map(|_| Vec::new()).collect();
     let mut length_sources = Vec::with_capacity(partition_results.len());

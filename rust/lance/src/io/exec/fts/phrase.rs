@@ -40,7 +40,7 @@ use super::matches::{PreparedMatch, native_scored_documents_batch, native_search
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
-    fts_segments_are_address_domain, indexed_stable_row_id_lookup,
+    fts_segments_are_address_domain, indexed_stable_row_id_resolver,
     open_fts_segments_with_partitions, search_prepared_segments_with_stable_row_ids,
     search_segments, segments_the_prefilter_may_match, translate_legacy_row_ids,
     widen_limit_for_tie_rerank,
@@ -718,22 +718,18 @@ impl ExecutionPlan for PhraseQueryExec {
                 }
                 _ => params,
             };
-            let memory = indices
-                .iter()
-                .any(|index| !index.is_legacy())
+            let memory = (stable_bounded || indices.iter().any(|index| !index.is_legacy()))
                 .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
                 .flatten();
             let mut documents = if stable_bounded {
                 if uses_fuzzy_expansion(params.fuzziness) {
                     return Err(Error::invalid_input("fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents").into());
                 }
-                let rank_key = indexed_stable_row_id_lookup(
-                    &ds_for_scope,
-                    &segments,
-                    pre_filter.mask().as_ref(),
+                let rank_key = indexed_stable_row_id_resolver(
+                    ds_for_scope.clone(),
                     address_domain,
-                )
-                .await?;
+                    memory.clone(),
+                );
                 let query =
                     PreparedBm25Query::from_parts(tokens.clone(), base_scorer.clone(), true);
                 let prepared = Arc::new(PreparedMatch {

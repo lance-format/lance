@@ -29,7 +29,7 @@ use super::documents::{
     DocId, DocLengths, DocVisibility, PartitionDocuments, ResidentAddressProjection,
 };
 use super::index::{InvertedPartition, PostingLoadOptions};
-use super::query::{FtsQuery, FtsSearchParams, FtsStableRowIdFn, Operator};
+use super::query::{FtsQuery, FtsSearchParams, FtsStableRowIdFn, FtsStableRowIdResolver, Operator};
 use super::scorer::MemBM25Scorer;
 use super::wand::{
     FLAT_SEARCH_PERCENT_THRESHOLD, FlatDocuments, PostingIterator, WandCursor, WandDocuments,
@@ -1410,7 +1410,7 @@ pub async fn cross_column_compound_search_with_stable_row_ids(
     params: &FtsSearchParams,
     prefilter: Arc<dyn PreFilter>,
     metrics: Arc<dyn MetricsCollector>,
-    stable_row_id: FtsStableRowIdFn,
+    stable_row_id: FtsStableRowIdResolver,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     cross_column_compound_search_impl(
         columns,
@@ -1429,7 +1429,7 @@ async fn cross_column_compound_search_impl(
     params: &FtsSearchParams,
     prefilter: Arc<dyn PreFilter>,
     metrics: Arc<dyn MetricsCollector>,
-    stable_row_id: Option<FtsStableRowIdFn>,
+    stable_resolver: Option<FtsStableRowIdResolver>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     let mut leaf_queries = Vec::new();
     collect_leaf_queries(query, &mut leaf_queries)?;
@@ -1668,7 +1668,18 @@ async fn cross_column_compound_search_impl(
         None
     };
 
-    let (sources, materialized_leaves) = if let Some(candidates) = staged_candidates {
+    let staged_scope = stable_resolver
+        .as_ref()
+        .filter(|resolver| resolver.needs_fragment_scope())
+        .and_then(|_| staged_candidates.as_ref())
+        .map(|candidates| {
+            candidates
+                .addresses
+                .iter()
+                .map(|&addr| lance_core::utils::address::RowAddress::from(addr).fragment_id())
+                .collect()
+        });
+    let (mut sources, materialized_leaves) = if let Some(candidates) = staged_candidates {
         if candidates.addresses.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -1727,6 +1738,31 @@ async fn cross_column_compound_search_impl(
         (sources, Vec::new())
     };
 
+    let stable_row_id = if let Some(resolver) = stable_resolver {
+        let fragments = if let Some(scope) = staged_scope {
+            scope
+        } else if resolver.needs_fragment_scope() {
+            // Each source is already selected and projected; one pass covers
+            // all query leaves that use it.
+            let (fragments, ready_sources) = spawn_cpu(move || {
+                let mut fragments = RoaringBitmap::new();
+                for source in &sources {
+                    source
+                        .projection
+                        .extend_candidate_fragments(&source.visibility, &mut fragments);
+                }
+                Ok((fragments, sources))
+            })
+            .await?;
+            sources = ready_sources;
+            fragments
+        } else {
+            RoaringBitmap::new()
+        };
+        Some(resolver.prepare(fragments).await?)
+    } else {
+        None
+    };
     spawn_cpu(move || {
         score_cross_column_sources(
             sources,

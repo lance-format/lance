@@ -49,7 +49,7 @@ use super::matches::native_search_error;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_addrs_and_scores,
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_lookup,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
     open_fts_segments, translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
@@ -789,14 +789,15 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 }
                 _ => params.clone(),
             };
+            let memory = stable_row_id_tiebreak
+                .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                .flatten();
             let (doc_ids, scores) = if stable_bounded {
-                let rank_key = indexed_stable_row_id_lookup(
-                    &ds_for_scope,
-                    &all_segments,
-                    pre_filter.mask().as_ref(),
+                let rank_key = indexed_stable_row_id_resolver(
+                    ds_for_scope.clone(),
                     address_domain,
-                )
-                .await?;
+                    memory.clone(),
+                );
                 combined_fields_search_with_stable_row_ids(
                     &columns,
                     &tokens,
@@ -807,7 +808,8 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                     metrics.as_ref(),
                     rank_key,
                 )
-                .await?
+                .await
+                .map_err(native_search_error)?
             } else {
                 combined_fields_search(
                     &columns,
@@ -850,9 +852,6 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             } else {
                 translate_legacy_row_ids_and_scores(&ds_for_scope, doc_ids, scores).await?
             };
-            let memory = (stable_row_id_tiebreak && !stable_bounded)
-                .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
-                .flatten();
             let (doc_ids, scores) = finalize_row_addrs_and_scores(
                 doc_ids,
                 scores,

@@ -46,7 +46,7 @@ use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_lookup,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
     matching_segments, open_fts_segments_with_partitions, search_prepared_segments,
     search_prepared_segments_with_stable_row_ids, segments_the_prefilter_may_match,
     translate_legacy_hits, translate_legacy_row_ids,
@@ -937,19 +937,15 @@ impl ExecutionPlan for MatchQueryExec {
                     &metrics,
                 )
                 .await;
-                let memory = indices
-                    .iter()
-                    .any(|index| !index.is_legacy())
+                let memory = (stable_bounded || indices.iter().any(|index| !index.is_legacy()))
                     .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
                     .flatten();
                 let mut documents = if stable_bounded {
-                    let rank_key = indexed_stable_row_id_lookup(
-                        &ds_for_scope,
-                        &segments,
-                        pre_filter.mask().as_ref(),
+                    let rank_key = indexed_stable_row_id_resolver(
+                        ds_for_scope.clone(),
                         address_domain,
-                    )
-                    .await?;
+                        memory.clone(),
+                    );
                     search_prepared_segments_with_stable_row_ids(
                         &indices,
                         prepared,

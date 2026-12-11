@@ -134,6 +134,35 @@ pub type RowIdToAddrFn = std::sync::Arc<dyn Fn(u64) -> Result<Option<u64>> + Sen
 #[doc(hidden)]
 pub type FtsStableRowIdFn = std::sync::Arc<dyn Fn(u64) -> Result<Option<u64>> + Send + Sync>;
 
+type LoadStableRowIds = dyn Fn(roaring::RoaringBitmap) -> futures::future::BoxFuture<'static, Result<FtsStableRowIdFn>>
+    + Send
+    + Sync;
+
+/// Prepare a synchronous stable-row-ID lookup for the fragments a scorer can visit.
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum FtsStableRowIdResolver {
+    /// The postings already store stable row IDs.
+    StoredIds,
+    /// Resolve a scope of physical fragments before entering a CPU scorer.
+    RowAddresses(std::sync::Arc<LoadStableRowIds>),
+}
+
+impl FtsStableRowIdResolver {
+    /// Whether the scorer needs a scope of physical fragments.
+    pub fn needs_fragment_scope(&self) -> bool {
+        matches!(self, Self::RowAddresses(_))
+    }
+
+    /// Prepare a lookup for the given fragments of the pinned dataset version.
+    pub async fn prepare(&self, fragments: roaring::RoaringBitmap) -> Result<FtsStableRowIdFn> {
+        match self {
+            Self::StoredIds => Ok(std::sync::Arc::new(|id| Ok(Some(id)))),
+            Self::RowAddresses(prepare) => prepare(fragments).await,
+        }
+    }
+}
+
 /// Normalize negative zero (`-0.0`) to positive zero (`+0.0`) so FTS score
 /// ordering and [`FtsSearchAfter`] cursor bit comparisons are canonical.
 #[inline]

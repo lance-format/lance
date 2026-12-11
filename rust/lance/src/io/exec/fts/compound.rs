@@ -66,7 +66,7 @@ use super::query_tokens::{
 };
 use super::segments::{
     cutoff_tie_unresolved, exhaustive_limit, finalize_row_addrs_and_scores,
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_lookup,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
     open_fts_segments, open_fts_segments_with_partitions, search_prepared_segments,
     segments_the_prefilter_may_match, translate_legacy_row_ids_and_scores,
     widen_limit_for_tie_rerank,
@@ -844,6 +844,8 @@ impl ExecutionPlan for HybridCompoundQueryExec {
         let memory = stable_row_id_tiebreak
             .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
             .flatten();
+        let memory_pool = context.memory_pool().clone();
+        let residual_memory = memory.clone();
         let column = self.column.clone();
         let segments = self.segments.clone();
         let residual_input = self.residual_input.clone();
@@ -966,14 +968,11 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 )
                 .await?;
                 let (row_ids, scores) = if stable_bounded {
-                    prefilter.wait_for_ready().await?;
-                    let rank_key = indexed_stable_row_id_lookup(
-                        &dataset,
-                        &segments,
-                        prefilter.mask().as_ref(),
+                    let rank_key = indexed_stable_row_id_resolver(
+                        dataset.clone(),
                         address_domain,
-                    )
-                    .await?;
+                        memory.clone(),
+                    );
                     compound_search_with_stable_row_ids(
                         &indices,
                         &query,
@@ -983,8 +982,10 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                         Some(committed_scorer.clone()),
                         None,
                         rank_key,
+                        memory_pool.clone(),
                     )
-                    .await?
+                    .await
+                    .map_err(native_search_error)?
                 } else {
                     compound_search_with_base_scorer(
                         &indices,
@@ -1045,7 +1046,11 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 .await?;
                 let stable_row_ids = if let Some(dataset) = stable_row_id_dataset {
                     let row_addrs = residual_leaves.iter().flatten().map(|&(addr, _)| addr);
-                    Some(stable_row_id_lookup(dataset, row_addrs).await?)
+                    Some(
+                        stable_row_id_lookup(dataset, row_addrs, residual_memory.as_deref())
+                            .await
+                            .map_err(native_search_error)?,
+                    )
                 } else {
                     None
                 };
@@ -1056,7 +1061,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                             residual_leaves,
                             limit,
                             |addr| {
-                                lookup(addr).ok_or_else(|| {
+                                lookup(addr)?.ok_or_else(|| {
                                     Error::invalid_input(format!(
                                         "hybrid FTS residual row address {addr} has no live stable row ID"
                                     ))
@@ -1502,16 +1507,14 @@ impl ExecutionPlan for CompoundQueryExec {
                 _ => None,
             };
             let (row_ids, scores) = if stable_bounded {
-                prefilter.wait_for_ready().await?;
-                let rank_key = indexed_stable_row_id_lookup(
-                    &dataset_for_scope,
-                    &segments,
-                    prefilter.mask().as_ref(),
+                let rank_key = indexed_stable_row_id_resolver(
+                    dataset_for_scope.clone(),
                     address_domain,
-                )
-                .await?;
+                    memory.clone(),
+                );
                 let candidates;
                 let search_indices = if preset_prepared_leaves.is_some() {
+                    prefilter.wait_for_ready().await?;
                     candidates = segments_the_prefilter_may_match(
                         &dataset_for_scope,
                         &indices,
@@ -1537,8 +1540,10 @@ impl ExecutionPlan for CompoundQueryExec {
                     base_scorer,
                     preset_prepared_leaves.as_deref(),
                     rank_key,
+                    context.memory_pool().clone(),
                 )
-                .await?
+                .await
+                .map_err(native_search_error)?
             } else if let Some((match_query, limit, wand_limit)) = certificate_limit {
                 let wand_params = MatchQueryExec::effective_params(&match_query, params.clone())
                     .with_phrase_slop(None)
@@ -2306,14 +2311,8 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
 
             let search_columns = opened_columns;
             let (row_ids, scores) = if stable_bounded {
-                prefilter.wait_for_ready().await?;
-                let rank_key = indexed_stable_row_id_lookup(
-                    &dataset,
-                    &selected_segments,
-                    prefilter.mask().as_ref(),
-                    address_domain,
-                )
-                .await?;
+                let rank_key =
+                    indexed_stable_row_id_resolver(dataset.clone(), address_domain, memory.clone());
                 cross_column_compound_search_with_stable_row_ids(
                     &search_columns,
                     &query,
@@ -2322,7 +2321,8 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                     metrics.clone(),
                     rank_key,
                 )
-                .await?
+                .await
+                .map_err(native_search_error)?
             } else {
                 cross_column_compound_search(
                     &search_columns,

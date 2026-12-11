@@ -335,6 +335,255 @@ fn sort_final_order(rows: &mut [(u64, f32)]) {
     });
 }
 
+#[tokio::test]
+async fn test_cold_stable_compound_obeys_address_projection_budget() {
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+    let mut dataset = dataset_with_moved_stable_row(2).await;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = load_segments(&dataset, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    dataset.index_cache.clear().await;
+    let dataset = Arc::new(dataset);
+    let leaf = MatchQuery::new("quick".into())
+        .with_column(Some("text".into()))
+        .with_fuzziness(Some(0));
+    let exec = Arc::new(
+        CompoundQueryExec::new_with_segments(
+            dataset.clone(),
+            BooleanQuery::new([(Occur::Must, leaf.into())]).into(),
+            FtsSearchParams::default().with_limit(Some(1)),
+            PreFilterSource::None,
+            segments,
+        )
+        .with_stable_row_id_tiebreak(),
+    );
+    let pool = Arc::new(GreedyMemoryPool::new(size_of::<u64>() - 1));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool.clone())
+        .build_arc()
+        .unwrap();
+    let context = Arc::new(TaskContext::default().with_runtime(runtime));
+    let error = collect(exec.clone(), context).await.unwrap_err();
+    assert!(
+        matches!(&error, DataFusionError::ResourcesExhausted(message) if message.contains("FtsSearchAfterAddressProjection")),
+        "expected exhaustion while reserving the cold address projection, got {error}"
+    );
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(legacy_output_ids(&dataset, exec).await, [0]);
+}
+
+#[tokio::test]
+async fn test_stable_list_element_lookups_follow_partition_scope() {
+    use arrow_array::builder::{ListBuilder, StringBuilder};
+    use lance_core::ROW_ID_FIELD_ID;
+    use lance_index::progress::noop_progress;
+    use lance_index::scalar::inverted::builder::{FinalizeOptions, merge_index_files_with_options};
+    use lance_index::scalar::inverted::{DOC_INDEX_COL, FtsIdentityDomain, fts_schema};
+    use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_table_runtime::caches::RowIdSequenceKey;
+
+    use crate::dataset::index::LanceIndexStoreExt;
+
+    let tmp = TempStrDir::default();
+    let mut text = ListBuilder::new(StringBuilder::new());
+    for _ in 0..2 {
+        for element in ["quick fox", "lazy dog", "quick fox", "quick fox"] {
+            text.values().append_value(element);
+        }
+        text.append(true);
+    }
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1])) as arrow_array::ArrayRef,
+        ),
+        ("text", Arc::new(text.finish())),
+    ])
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &tmp,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let first_fragment = dataset.fragments()[0].id as u32;
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id = 0")
+        .unwrap()
+        .set("id", "0")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut dataset = updated.new_dataset.as_ref().clone();
+    let fragment_ids: Vec<u32> = dataset.fragments().iter().map(|f| f.id as u32).collect();
+    assert_eq!(fragment_ids.len(), 2);
+    let moved_fragment = *fragment_ids
+        .iter()
+        .find(|&&id| id != first_fragment)
+        .unwrap();
+    let moved_address = u64::from(RowAddress::new_from_parts(moved_fragment, 0));
+    let peer_address = u64::from(RowAddress::new_from_parts(first_fragment, 1));
+    assert!(moved_address > peer_address);
+
+    let uuid = Uuid::new_v4();
+    let granularity = DocumentGranularity::ListElement;
+    let params = InvertedIndexParams::default()
+        .document_granularity(granularity)
+        .num_workers(1);
+    let mut staged = Vec::new();
+    for &fragment_id in &fragment_ids {
+        staged.push(
+            dataset
+                .create_index_builder(&["text"], IndexType::Inverted, &params)
+                .name("text_idx".into())
+                .fragments(vec![fragment_id])
+                .index_uuid(uuid)
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    // Keep the workers' partitions disjoint even for this tiny fixture.
+    let store = Arc::new(LanceIndexStore::from_dataset_for_new(&dataset, &uuid).unwrap());
+    let files = merge_index_files_with_options(
+        &dataset.table_state.object_store,
+        &dataset.indices_dir().join(uuid.to_string()),
+        store.clone(),
+        FinalizeOptions::copy_only(),
+        noop_progress(),
+    )
+    .await
+    .unwrap();
+    let mut segment = staged.pop().unwrap();
+    segment.fragment_bitmap = Some(fragment_ids.iter().copied().collect());
+    segment.files = Some(store.enrich_table_index_files(files));
+    dataset
+        .commit_existing_index_segments("text_idx", "text", vec![segment])
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+    let segments = load_segments(&dataset, "text", granularity)
+        .await
+        .unwrap()
+        .unwrap();
+    let index =
+        open_inverted_index_partitions(&dataset, "text", &uuid, None, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+    let partitions = index.partition_ids();
+    assert_eq!(partitions.len(), 2);
+    let query = MatchQuery::new("quick".into())
+        .with_column(Some("text".into()))
+        .with_fuzziness(Some(0))
+        .with_document_granularity(granularity);
+    let make_plan = || {
+        MatchQueryExec::new_with_segments(
+            dataset.clone(),
+            query.clone(),
+            FtsSearchParams::default().with_limit(Some(2)),
+            PreFilterSource::None,
+            segments.clone(),
+        )
+        .unwrap()
+        .with_stable_row_id_tiebreak()
+    };
+    let cached_fragments = || async {
+        let mut cached = Vec::new();
+        for fragment in dataset.fragments().iter() {
+            let key = RowIdSequenceKey {
+                fragment_id: fragment.id,
+                row_id_meta: fragment.row_id_meta.as_ref().unwrap(),
+                lineage_file: fragment.row_lineage_file(ROW_ID_FIELD_ID).unwrap(),
+            };
+            if dataset
+                .table_state
+                .metadata_cache
+                .get_with_key(&key)
+                .await
+                .is_some()
+            {
+                cached.push(fragment.id as u32);
+            }
+        }
+        cached
+    };
+    let mut searched = Vec::new();
+    for partition in partitions {
+        dataset.table_state.metadata_cache.clear().await;
+        assert!(cached_fragments().await.is_empty());
+        let exec = make_plan()
+            .with_segment_partition_scopes(BTreeMap::from([(uuid, vec![partition])]))
+            .unwrap();
+        let hits = run_exec(Arc::new(exec)).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        let fragment = RowAddress::from(hits[0].0).fragment_id();
+        assert!(
+            hits.iter()
+                .all(|&(addr, _)| RowAddress::from(addr).fragment_id() == fragment)
+        );
+        assert_eq!(cached_fragments().await, [fragment]);
+        searched.push(fragment);
+    }
+    searched.sort_unstable();
+    assert_eq!(searched, [first_fragment, moved_fragment]);
+
+    let mask = RowAddrMask::from_block(RowAddrTreeMap::from_iter([0u64]));
+    let scoped = make_plan().with_external_mask(Some(Arc::new(mask)));
+    let hits = run_exec(Arc::new(scoped)).await.unwrap();
+    assert_eq!(
+        hits.iter().map(|&(addr, _)| addr).collect::<Vec<_>>(),
+        [peer_address; 2]
+    );
+
+    let plan = Arc::new(make_plan());
+    let schema = fts_schema(granularity, FtsIdentityDomain::RowAddr);
+    assert_eq!(plan.schema(), schema);
+    let hits = collect(plan, Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    let batch = arrow_select::concat::concat_batches(&schema, &hits).unwrap();
+    assert_eq!(
+        batch[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ref(),
+        &[moved_address; 2]
+    );
+    let coordinates = batch[DOC_INDEX_COL].as_list::<i32>();
+    for (index, expected) in [0, 2].into_iter().enumerate() {
+        let coordinate = coordinates.value(index);
+        assert_eq!(
+            coordinate
+                .as_primitive::<arrow_array::types::UInt32Type>()
+                .values()
+                .as_ref(),
+            &[expected]
+        );
+    }
+}
+
 fn merge_partition_results(
     per_scope: Vec<Vec<(u64, f32)>>,
     limit: Option<usize>,

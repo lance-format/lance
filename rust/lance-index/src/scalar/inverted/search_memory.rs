@@ -13,6 +13,7 @@ use arrow_array::Array;
 use datafusion_execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
+use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
 /// Accounting shared by the physical segments of one native FTS search.
@@ -37,6 +38,30 @@ impl FtsSearchMemory {
     /// A reservation owned by one scoring stage or result allocation.
     pub fn reservation(&self) -> MemoryReservation {
         self.consumer.new_empty()
+    }
+
+    /// Pin the decoded backing of a cached value for the lifetime of a query reader.
+    /// Concurrent readers in this query share its reservation. The cache owns
+    /// its separate resident entry, which may be evicted while a reader is live.
+    pub fn pin_cached_metadata<T: DeepSizeOf>(
+        &self,
+        value: &Arc<T>,
+    ) -> Result<Arc<MemoryReservation>> {
+        let address = Arc::as_ptr(value) as usize;
+        let mut backing = self
+            .backing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(pin) = backing.get(&address).and_then(Weak::upgrade) {
+            return Ok(pin);
+        }
+        if backing.len() == backing.capacity() {
+            backing.retain(|_, reservation| reservation.strong_count() != 0);
+        }
+        let pin = Arc::new(self.reservation());
+        reserve_bytes(Some(pin.as_ref()), value.as_ref().deep_size_of())?;
+        backing.insert(address, Arc::downgrade(&pin));
+        Ok(pin)
     }
 
     // The entire leaf is admitted together. The weak registrations allow
