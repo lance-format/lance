@@ -2013,6 +2013,7 @@ async fn test_count_rows_falls_back_to_files() {
     manifest.fragments = Arc::new(fragments);
     dataset.manifest = Arc::new(manifest);
     assert_eq!(dataset.count_rows(None).await.unwrap(), 24);
+    assert_eq!(dataset.count_deleted_rows().await.unwrap(), 6);
 
     // A fragment without data files is valid when the manifest carries a
     // trustworthy row count (as when the only physical column is dropped);
