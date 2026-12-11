@@ -23,6 +23,7 @@ use lance_core::{
 };
 use lance_datagen::{BatchCount, RowCount, array};
 use lance_file::version::LanceFileVersion;
+use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use std::collections::HashMap;
@@ -81,6 +82,51 @@ pub struct MultiBaseBlobFixture {
     pub _test_dir: TempDir,
     pub dataset: Arc<Dataset>,
     pub expected: Vec<u8>,
+}
+
+pub(crate) struct TrackedExternalBlob {
+    _directory: TempDir,
+    pub base: BasePath,
+    pub uri: String,
+    pub tracker: Arc<IOTracker>,
+}
+
+impl TrackedExternalBlob {
+    pub(crate) fn new(base_id: u32, name: &str, payload: &[u8]) -> Self {
+        let directory = TempDir::default();
+        std::fs::write(directory.std_path().join("payload.bin"), payload).unwrap();
+        // Route file access through the object store so the wrapper sees payload I/O.
+        let base_uri = url::Url::from_directory_path(directory.std_path())
+            .unwrap()
+            .as_str()
+            .replacen("file:", "file-object-store:", 1);
+        let uri = format!("{base_uri}payload.bin");
+        Self {
+            _directory: directory,
+            base: BasePath::new(base_id, base_uri, Some(name.to_string()), false),
+            uri,
+            tracker: Arc::new(IOTracker::default()),
+        }
+    }
+
+    pub(crate) fn store_params(&self) -> ObjectStoreParams {
+        ObjectStoreParams {
+            object_store_wrapper: Some(self.tracker.clone()),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn assert_no_payload_io(&self) {
+        let stats = self.tracker.incremental_stats();
+        assert!(
+            stats.requests.iter().all(|request| matches!(
+                request.method,
+                "head" | "list" | "list_with_offset" | "list_with_delimiter"
+            )),
+            "unexpected external payload I/O at {}: {stats:?}",
+            self.base.path
+        );
+    }
 }
 
 pub fn complete_blob_v2_field(name: &str, nullable: bool) -> Field {
