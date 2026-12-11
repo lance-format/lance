@@ -1047,7 +1047,7 @@ async fn test_a1_ddb_large_manifest_precondition_retry_enforces_expected_size() 
         .await
         .unwrap_err();
     assert!(
-        matches!(err, Error::CorruptFile { .. }),
+        matches!(err.find_root(), Error::CorruptFile { .. }),
         "large-manifest Precondition retry must still enforce DDB expected_size, got {err:?}"
     );
 }

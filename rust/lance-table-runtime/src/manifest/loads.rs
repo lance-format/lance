@@ -97,25 +97,11 @@ impl ManifestLoads {
         };
         // OnceCell lets a waiter take over if the initializing caller is
         // cancelled. A completed error is shared with the current waiters.
-        let mut original_error = None;
-        let original_error_slot = &mut original_error;
-        let result = pending
+        pending
             .cell
-            .get_or_init(|| async move {
-                match loader().await {
-                    Ok(manifest) => Ok(manifest),
-                    Err(error) => {
-                        let error = CloneableError(error);
-                        let shared_error = error.clone();
-                        *original_error_slot = Some(error.0);
-                        Err(shared_error)
-                    }
-                }
-            })
-            .await;
-        match result {
-            Ok(manifest) => Ok(manifest.clone()),
-            Err(error) => Err(original_error.unwrap_or_else(|| error.clone().0)),
-        }
+            .get_or_init(|| async { loader().await.map_err(CloneableError::new) })
+            .await
+            .clone()
+            .map_err(CloneableError::into_inner)
     }
 }
