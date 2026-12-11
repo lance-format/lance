@@ -970,8 +970,9 @@ change the result.</p>
 followed by the exact tag name to read its snapshot on the branch it names.
 For example, <code>'tag:2'</code> selects the tag named <code>2</code> and <code>'2'</code> selects version 2.
 A statement resolves each tag once per table. A subsequent execution observes
-tag updates or deletion. On REST namespaces, historical reads open the dataset
-directly.</p>
+tag updates or deletion. On managed REST tables, the namespace resolves the
+tag's branch and version. DuckDB opens the manifest registered for that
+snapshot, so reading the data requires access to its storage.</p>
 <p>Use <code>branch:&lt;name&gt;</code> to read the latest snapshot of a named branch. References to
 the same branch head on the same table share one snapshot within a statement.
 The next execution sees any intervening branch commits.
@@ -1592,13 +1593,20 @@ its <code>policy_interval</code>. Change that policy in Lance. SQL rejects <code
 <li>Select the virtual column <code>timestamp_ns</code> by name to read the commit time reported by Lance at nanosecond precision (<code>TIMESTAMPTZ_NS</code>). You can use it in <code>AT (TIMESTAMP =&gt; ...)</code>. It is <code>NULL</code> when DuckDB cannot represent the instant as a finite nanosecond timestamp. Use <code>AT (VERSION =&gt; ...)</code> to identify a specific version when commit times coincide or run out of order.</li>
 <li><code>lance_tags</code> returns <code>tag</code>, <code>version</code>, <code>branch</code> (<code>NULL</code> for the main branch), <code>created_at</code> and <code>updated_at</code>.</li>
 <li><code>lance_branches</code> returns <code>branch</code>, <code>parent_branch</code> (<code>NULL</code> when the parent is the main branch), <code>parent_version</code> (<code>BIGINT</code>), <code>created_at</code> (<code>TIMESTAMP WITH TIME ZONE</code>), <code>manifest_size</code> (<code>BIGINT</code>) and <code>metadata</code> (<code>MAP(VARCHAR, VARCHAR)</code>). Branches are ordered by name and metadata keys are ordered within each map; the main branch itself is not listed. <code>lance_tags.branch</code> uses the same spelling and joins on this column. A branch is identified by its lineage rather than a head version, so read its current data with <code>AT (VERSION =&gt; 'branch:dev')</code> on an attached table. <code>parent_version</code> is the version on the parent branch from which this branch was created, not the branch's latest version.</li>
-<li><code>lance_branches</code> lists branch refs from the dataset's storage, exactly as <code>lance_tags</code> does. A REST-catalog-only branch is not visible through this function.</li>
+<li><code>lance_branches</code> lists branch refs from the dataset's storage. A REST-catalog-only branch is not visible through this function.</li>
 <li>Tags are shared by every branch of a dataset. <code>lance_versions</code> lists only the tags on the opened branch.</li>
 </ul>
-<p>For a REST attachment, <code>lance_tags</code>, the <code>tags</code> column of <code>lance_versions</code>,
-and <code>AT (VERSION =&gt; 'tag:release')</code> read tags from the underlying Lance dataset and
-require access to its storage. A tag stored only in the REST catalog is
-unavailable through these SQL interfaces.</p>
+<p>On managed REST tables, <code>lance_tags</code>, the <code>tags</code> column of <code>lance_versions</code>,
+and <code>AT (VERSION =&gt; 'tag:release')</code> use the namespace's tag names and
+targets. A catalog tag takes precedence over a physical tag with the same
+name. Its creation and update times are <code>NULL</code> because the service does
+not supply them. A historical tag read uses the tag lookup and listing
+endpoints to verify the target and the exact spelling. Physical tags are also
+visible when their refs can be read,
+the namespace confirms the name is absent, and the target branch and
+version are registered. Namespace permission errors propagate to the query.
+Dataset paths, directory attachments and unmanaged REST tables read physical
+tags directly.</p>
 <p>On a writable directory attachment, use <code>ALTER TABLE</code> to tag a committed
 version or drop a tag. Both statements require autocommit.</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-47-1"><a id="__codelineno-47-1" name="__codelineno-47-1" href="#__codelineno-47-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">ns</span><span class="p">.</span><span class="n">main</span><span class="p">.</span><span class="n">my_table</span><span class="w"> </span><span class="k">CREATE</span><span class="w"> </span><span class="n">TAG</span><span class="w"> </span><span class="s1">'Release-2'</span><span class="w"> </span><span class="k">AT</span><span class="w"> </span><span class="k">VERSION</span><span class="w"> </span><span class="mi">7</span><span class="p">;</span>
