@@ -16,7 +16,7 @@ use lance_core::{Error, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERS
 use lance_encoding::decoder::{ColumnInfo, DecoderPlugins, FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
 use lance_file::LanceEncodingsIo;
-use lance_file::reader::{FileReader, ProjectedFileReader, ReaderProjection};
+use lance_file::reader::{FileReader, FileReaderOptions, ProjectedFileReader, ReaderProjection};
 use lance_file::{version::ConcreteFileVersion, versions};
 use lance_io::ReadBatchParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
@@ -38,6 +38,7 @@ const READ_BATCH_ROWS: u32 = 64 * 1024;
 const ROW_ID_METADATA_MAX_BYTES: usize = 256 * 1024;
 const ROW_ID_PAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const ROW_ID_PAGE_MAX_PADDING: u64 = 64;
+const ROW_ID_DIRECT_PAGE_MAX_ROWS: usize = 1024 * 1024;
 // Permit one wave for the common five-page carrier. At most 20 MiB of
 // encoded spans are prefetched per carrier, with the scan I/O budget below
 // further restricting individual GETs.
@@ -179,7 +180,7 @@ async fn read_spilled_column(
     let file = scheduler
         .open_file(&path, &data_file.file_size_bytes)
         .await?;
-    let options = table
+    let mut options = table
         .state
         .file_reader_options
         .as_deref()
@@ -225,6 +226,14 @@ async fn read_spilled_column(
                 .min(options.read_chunk_size)
                 .min(ROW_ID_PAGE_MAX_BYTES),
         );
+        let direct_projection = admit_direct_page_decode(
+            &mut options,
+            table.state.file_reader_options.is_some()
+                || std::env::var_os("LANCE_INLINE_SCHEDULING_THRESHOLD").is_some()
+                || std::env::var_os("LANCE_STRUCTURAL_BATCH_DECODE_SPAWN_MODE").is_some(),
+            page_ranges.as_deref(),
+        )
+        .then(|| projection.clone());
         let reader = FileReader::try_open_with_file_metadata(
             io,
             path,
@@ -236,7 +245,7 @@ async fn read_spilled_column(
         )
         .await?;
         let batches = if let Some(page_ranges) = page_ranges {
-            read_aligned_pages(&reader, page_ranges).boxed()
+            read_aligned_pages(&reader, page_ranges, direct_projection).boxed()
         } else {
             reader
                 .read_tasks(
@@ -369,23 +378,63 @@ fn aligned_page_ranges(
     (start as u64 == file_rows).then_some(ranges)
 }
 
+fn admit_direct_page_decode(
+    options: &mut FileReaderOptions,
+    has_explicit_options: bool,
+    ranges: Option<&[Range<usize>]>,
+) -> bool {
+    if has_explicit_options
+        || !ranges.is_some_and(|ranges| {
+            !ranges.is_empty()
+                && ranges
+                    .iter()
+                    .all(|range| range.len() <= ROW_ID_DIRECT_PAGE_MAX_ROWS)
+        })
+    {
+        return false;
+    }
+    options.decoder_config.inline_scheduling = Some(true);
+    true
+}
+
 fn read_aligned_pages(
     reader: &FileReader,
     page_ranges: Vec<Range<usize>>,
+    direct_projection: Option<ReaderProjection>,
 ) -> impl Stream<Item = Result<RecordBatch>> + '_ {
     stream::iter(page_ranges)
-        .map(move |range| async move {
-            reader
-                .read_stream(
-                    ReadBatchParams::Range(range),
-                    READ_BATCH_ROWS,
-                    2,
-                    FilterExpression::no_filter(),
-                )
-                .await
+        .map(move |range| {
+            let direct_projection = direct_projection.clone();
+            async move {
+                let filter = FilterExpression::no_filter();
+                let params = ReadBatchParams::Range(range);
+                if let Some(projection) = direct_projection {
+                    let stream = reader
+                        .read_stream_projected_with_inline_decode(
+                            params,
+                            READ_BATCH_ROWS,
+                            2,
+                            projection,
+                            filter,
+                        )
+                        .await?;
+                    Ok::<_, Error>(stream.and_then(cooperate_after_direct_decode).boxed())
+                } else {
+                    Ok(reader
+                        .read_stream(params, READ_BATCH_ROWS, 2, filter)
+                        .await?
+                        .boxed())
+                }
+            }
         })
         .buffered(ROW_ID_PAGES_IN_FLIGHT)
         .try_flatten()
+}
+
+async fn cooperate_after_direct_decode(batch: RecordBatch) -> Result<RecordBatch> {
+    // Direct batches can all be ready in this task's poll.
+    tokio::task::consume_budget().await;
+    Ok(batch)
 }
 
 async fn collect_spilled_values(
@@ -453,15 +502,96 @@ async fn collect_spilled_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use arrow_schema::Schema as ArrowSchema;
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
     use lance_core::cache::LanceCache;
+    use lance_core::deepsize::{Context, DeepSizeOf};
     use lance_core::utils::address::RowAddress;
     use lance_core::utils::deletion::DeletionVector;
     use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK};
     use lance_file::writer::FileWriterOptions;
     use lance_io::object_store::ObjectStore;
+    use lance_io::traits::Reader;
     use lance_table::rowids::{FragmentRowIdIndex, RowIdIndex, segment::U64Segment};
     use object_store::path::Path;
+
+    #[derive(Debug)]
+    struct ReorderedPageReader {
+        inner: Arc<dyn Reader>,
+        first: Range<u64>,
+        second: Range<u64>,
+        second_ready: Arc<tokio::sync::Notify>,
+        fail_second: Arc<AtomicBool>,
+    }
+
+    impl DeepSizeOf for ReorderedPageReader {
+        fn deep_size_of_children(&self, context: &mut Context) -> usize {
+            self.inner.deep_size_of_children(context)
+        }
+    }
+
+    impl Reader for ReorderedPageReader {
+        fn path(&self) -> &Path {
+            self.inner.path()
+        }
+
+        fn block_size(&self) -> usize {
+            self.inner.block_size()
+        }
+
+        fn io_parallelism(&self) -> usize {
+            self.inner.io_parallelism()
+        }
+
+        #[allow(deprecated)]
+        fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+            self.inner.size()
+        }
+
+        fn get_range(
+            &self,
+            range: Range<usize>,
+        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            self.get_range_u64(range.start as u64..range.end as u64)
+        }
+
+        fn get_range_u64(
+            &self,
+            range: Range<u64>,
+        ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+            let is_first = range == self.first;
+            let is_second = range == self.second;
+            let second_ready = self.second_ready.clone();
+            let read = self.inner.get_range_u64(range);
+            let reject = is_second && self.fail_second.load(Ordering::Relaxed);
+            let path = self.path().to_string();
+            async move {
+                if is_first {
+                    second_ready.notified().await;
+                }
+                let result = if reject {
+                    Err(object_store::Error::NotFound {
+                        path,
+                        source: Box::new(std::io::Error::other("second row-ID page failed")),
+                    })
+                } else {
+                    read.await
+                };
+                if is_second {
+                    second_ready.notify_one();
+                }
+                result
+            }
+            .boxed()
+        }
+
+        fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+            self.inner.get_all()
+        }
+    }
 
     async fn collect_row_id_batches(ids: &[u64]) -> Result<RowIdSequence> {
         let batches = ids.chunks(READ_BATCH_ROWS as usize).map(|batch| {
@@ -548,8 +678,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn direct_decode_requires_default_options_and_bounded_pages() {
+        let mut options = FileReaderOptions::default();
+        let mut ranges = vec![0..ROW_ID_DIRECT_PAGE_MAX_ROWS];
+        assert!(!admit_direct_page_decode(&mut options, false, None));
+        assert!(!admit_direct_page_decode(&mut options, false, Some(&[])));
+        assert!(!admit_direct_page_decode(&mut options, true, Some(&ranges)));
+        ranges.push(ROW_ID_DIRECT_PAGE_MAX_ROWS..2 * ROW_ID_DIRECT_PAGE_MAX_ROWS + 1);
+        assert!(!admit_direct_page_decode(
+            &mut options,
+            false,
+            Some(&ranges)
+        ));
+        assert_eq!(options.decoder_config.inline_scheduling, None);
+        ranges.pop();
+        assert!(admit_direct_page_decode(&mut options, false, Some(&ranges)));
+        assert_eq!(options.decoder_config.inline_scheduling, Some(true));
+    }
+
     #[tokio::test]
-    async fn aligned_row_id_pages_read_one_range_per_page() {
+    async fn ready_direct_batches_yield_to_other_tasks() {
+        let other_ran = Arc::new(AtomicBool::new(false));
+        let task_flag = other_ran.clone();
+        let other = tokio::spawn(async move { task_flag.store(true, Ordering::Relaxed) });
+        let schema = Arc::new(ArrowSchema::empty());
+        let batches = stream::repeat_with(|| Ok(RecordBatch::new_empty(schema.clone())))
+            .take(512)
+            .and_then(cooperate_after_direct_decode);
+        assert_eq!(batches.try_collect::<Vec<_>>().await.unwrap().len(), 512);
+        assert!(other_ran.load(Ordering::Relaxed));
+        other.await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::tasks(false)]
+    #[case::direct(true)]
+    #[tokio::test]
+    async fn aligned_row_id_pages_read_one_range_per_page(#[case] direct: bool) {
         const PAGE_ROWS: usize = 4_096;
         let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
         let path = Path::from("spilled-row-ids.lance");
@@ -612,33 +778,56 @@ mod tests {
                 buffers[0].0..buffers[1].0 + buffers[1].1
             })
             .collect();
+        let fail_second_page = Arc::new(AtomicBool::new(false));
+        let file = if direct {
+            scheduler.open_reader(Arc::new(ReorderedPageReader {
+                inner: file.reader().clone(),
+                first: expected_ranges[0].clone(),
+                second: expected_ranges[1].clone(),
+                second_ready: Arc::new(tokio::sync::Notify::new()),
+                fail_second: fail_second_page.clone(),
+            }))
+        } else {
+            file
+        };
+        let projection = ReaderProjection {
+            schema: Arc::new(schema),
+            column_indices: vec![0],
+        };
+        let mut options = FileReaderOptions::default();
+        assert_eq!(
+            admit_direct_page_decode(&mut options, !direct, Some(&ranges)),
+            direct
+        );
         let reader = FileReader::try_open_with_file_metadata(
             Arc::new(LanceEncodingsIo::new(file)),
             path,
-            Some(ReaderProjection {
-                schema: Arc::new(schema),
-                column_indices: vec![0],
-            }),
+            Some(projection.clone()),
             Arc::default(),
             metadata,
             &LanceCache::no_cache(),
-            Default::default(),
+            options,
         )
         .await
         .unwrap();
         store.io_tracker().incremental_stats();
         let mut fragment = Fragment::new(0);
         fragment.physical_rows = Some(ids.len());
-        let actual = collect_spilled_values(
-            read_aligned_pages(&reader, ranges.clone()).boxed(),
-            reader.num_rows(),
-            &fragment,
-            "spilled-row-ids.lance",
-            ROW_ID_FIELD_ID,
-            false,
-        )
-        .await
-        .unwrap();
+        let direct_projection = direct.then_some(projection);
+        let read = || {
+            collect_spilled_values(
+                read_aligned_pages(&reader, ranges.clone(), direct_projection.clone()).boxed(),
+                reader.num_rows(),
+                &fragment,
+                "spilled-row-ids.lance",
+                ROW_ID_FIELD_ID,
+                false,
+            )
+        };
+        let actual = tokio::time::timeout(std::time::Duration::from_secs(5), read())
+            .await
+            .expect("aligned page reads timed out")
+            .unwrap();
         assert_eq!(actual.into_raw(), ids);
         let mut actual_ranges = store
             .io_tracker()
@@ -650,14 +839,22 @@ mod tests {
         actual_ranges.sort_unstable_by_key(|range| range.start);
         assert_eq!(actual_ranges, expected_ranges);
 
-        let mut interrupted = read_aligned_pages(&reader, ranges.clone()).boxed();
+        if direct {
+            fail_second_page.store(true, Ordering::Relaxed);
+            let error = read().await.err().unwrap();
+            assert!(matches!(error, Error::NotFound { .. }), "{error:?}");
+            fail_second_page.store(false, Ordering::Relaxed);
+        }
+
+        let mut interrupted =
+            read_aligned_pages(&reader, ranges.clone(), direct_projection.clone()).boxed();
         assert_eq!(
             interrupted.try_next().await.unwrap().unwrap().num_rows(),
             PAGE_ROWS
         );
         drop(interrupted);
         let retried = collect_spilled_values(
-            read_aligned_pages(&reader, ranges).boxed(),
+            read_aligned_pages(&reader, ranges, direct_projection).boxed(),
             reader.num_rows(),
             &fragment,
             "spilled-row-ids.lance",
