@@ -2886,6 +2886,29 @@ public class Dataset implements Closeable {
   public class Tags {
 
     /**
+     * Observe a canonical tag for a later generation-checked update. Supported by native memory,
+     * supported Unix filesystems, and native GCS and Azure stores. Local writers must use Lance's
+     * inode coordination. Cloud updates must fit the single PUT threshold
+     * (LANCE_INITIAL_UPLOAD_SIZE). Keep the observation in a try-with-resources block to release
+     * any local file descriptor.
+     *
+     * <pre>{@code
+     * try (TagSnapshot release = dataset.tags().observe("release")) {
+     *   if (release.getContents().getVersion() == 1) {
+     *     release.update(Ref.ofMain(2));
+     *   }
+     * }
+     * }</pre>
+     */
+    public TagSnapshot observe(String tag) {
+      Preconditions.checkNotNull(tag, "tag");
+      try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+        Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+        return nativeObserveTag(tag);
+      }
+    }
+
+    /**
      * Create a new tag on the default branch. This is left for compatibility. We should use {@link
      * #create(String, Ref)} instead.
      *
@@ -3262,6 +3285,8 @@ public class Dataset implements Closeable {
   private native void nativeDeleteTag(String tag);
 
   private native void nativeUpdateTag(String tag, Ref ref);
+
+  private native TagSnapshot nativeObserveTag(String tag);
 
   private native void nativeReplaceTagMetadata(String tag, Map<String, String> metadata);
 

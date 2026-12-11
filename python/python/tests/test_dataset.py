@@ -1342,6 +1342,26 @@ def test_write_dataset_enable_non_reusable_field_ids(tmp_path: Path, enable: boo
     assert field_ids == {"a": 0, "c": 2 if enable else 1}
 
 
+def test_observed_tag_promotion():
+    uri = f"shared-memory://promotion-{uuid.uuid4()}/table"
+    ds = lance.write_dataset(pa.table({"value": [1]}), uri)
+    peer = lance.write_dataset(pa.table({"value": [2]}), uri, mode="append")
+    ds.tags.create("release", 1, metadata={"owner": "test"})
+    observed = ds.tags.observe("release")
+    assert observed.contents == ds.tags.get("release")
+    peer.tags.observe("release").update(2)
+    with pytest.raises(ValueError, match="release changed"):
+        observed.update(1)
+    assert lance.dataset(uri, version="release").to_table().to_pydict() == {
+        "value": [1, 2]
+    }
+    fresh = ds.tags.observe("release")
+    fresh.close()
+    fresh.close()
+    with pytest.raises(ValueError, match="closed"):
+        fresh.update(1)
+
+
 def test_tag(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"

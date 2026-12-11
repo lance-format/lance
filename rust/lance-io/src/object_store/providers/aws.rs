@@ -1080,6 +1080,13 @@ mod tests {
         .await
         .unwrap();
 
+        assert!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (bytes, version) = store.read_for_update(&path).await.unwrap().unwrap();
         assert_eq!(bytes.as_ref(), b"old");
         assert_eq!(version.e_tag.as_deref(), Some(old_etag));

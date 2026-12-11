@@ -297,7 +297,14 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
-            mutation_backend: None,
+            mutation_backend: (!use_opendal).then(|| {
+                (
+                    crate::object_store::MutationBackend::SinglePutGeneration {
+                        use_version_id: false,
+                    },
+                    Arc::downgrade(&inner),
+                )
+            }),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,

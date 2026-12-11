@@ -27,7 +27,7 @@ impl MemoryStoreProvider {
         let download_retry_count = storage_options.download_retry_count();
         let inner: Arc<dyn object_store::ObjectStore> = backend;
         Ok(ObjectStore {
-            mutation_backend: Some((MutationBackend::ETag, Arc::downgrade(&inner))),
+            mutation_backend: Some((MutationBackend::Memory, Arc::downgrade(&inner))),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
