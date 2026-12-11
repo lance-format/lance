@@ -2680,7 +2680,17 @@ async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
     });
     let error = leaf_reader.clone().load().await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(error.to_string().contains("base_store_params"), "{error}");
+    let message = error.to_string();
+    for hint in [
+        "is outside dataset",
+        "; authorize its prefix with base_store_params",
+        "Starting in Lance v16",
+        "including shallow clone sources",
+        "table root URI with a branch selector",
+        "For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters",
+    ] {
+        assert!(message.contains(hint), "missing {hint:?} in {error}");
+    }
     let inherited =
         lance_table::format::pb::Manifest::from(branch.manifest.as_ref()).encode_to_vec();
     let error = leaf_reader
