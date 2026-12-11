@@ -4,10 +4,10 @@
 //! Bridge common FRI address translation to scalar and vector index loading.
 use super::frag_reuse_reader::{FragmentReuseIndex, SegmentOwnership};
 use crate::Dataset;
-use async_trait::async_trait;
 use lance_core::Result;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::address::RowAddress;
+use lance_derive::async_trait;
 use lance_index::INDEX_FILE_NAME;
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;

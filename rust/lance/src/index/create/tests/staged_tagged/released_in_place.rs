@@ -167,7 +167,7 @@ impl Kind {
 async fn compact_groups(dataset: &mut Dataset, groups: &[&[u32]]) {
     struct Groups(CompactionPlan);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CompactionPlanner for Groups {
         async fn plan(&self, _dataset: &Dataset) -> crate::Result<CompactionPlan> {
             Ok(self.0.clone())

@@ -3319,7 +3319,7 @@ mod tests {
             pub(super) fail_suffix: &'static str,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl CommitHandler for FailingResolver {
             async fn resolve_latest_location(
                 &self,

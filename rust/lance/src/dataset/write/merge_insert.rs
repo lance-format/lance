@@ -58,7 +58,6 @@ use crate::{
 };
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Column as DFColumn, TableReference};
 use datafusion::error::DataFusionError;
@@ -86,6 +85,7 @@ use lance_core::{
     error::{InvalidInputSnafu, box_error},
 };
 use lance_datafusion::exec::{ExecutionAnalysis, LanceExecutionOptions, OneShotPartitionStream};
+use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use lance_select::RowAddrTreeMap;

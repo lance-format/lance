@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use async_trait::async_trait;
 use lance_core::cache::{CacheBackend, CacheCodec, CacheEntry, InternalCacheKey};
+use lance_derive::async_trait;
 use std::future::Future;
 use std::pin::Pin;
 

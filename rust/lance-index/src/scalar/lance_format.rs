@@ -6,12 +6,12 @@
 use super::{IndexBinaryReader, IndexFile, IndexReader, IndexStore, IndexWriter};
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, cache::LanceCache};
+use lance_derive::async_trait;
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::LanceEncodingsIo;
 use lance_file::reader::{
@@ -119,6 +119,9 @@ pub struct LanceIndexStore {
     format_version: ConcreteFileVersion,
     /// Base I/O priority for all requests this store submits to `scheduler`.
     io_priority: u64,
+    /// Whether this store was scoped with an explicit [`IndexStore::with_io_buffer_size`]
+    /// budget, in which case its readers must not be shared via the reader cache.
+    has_custom_io_budget: bool,
     /// None preserves the normal file-writer default; Some caps its configured column cache.
     write_buffer_size: Option<u64>,
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
@@ -197,6 +200,7 @@ impl LanceIndexStore {
             written_metadata_sizes: Arc::default(),
             format_version,
             io_priority: 0,
+            has_custom_io_budget: false,
             write_buffer_size: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
@@ -1077,6 +1081,25 @@ impl IndexReader for CurrentIndexReader {
         // at open, so it's already in metadata here (no extra I/O).
         Some(self.0.metadata().file_size())
     }
+
+    fn retained_size_bytes(&self) -> Option<usize> {
+        let metadata = self.0.metadata();
+        let total_pages: usize = metadata
+            .column_infos
+            .iter()
+            .map(|col| col.page_infos.len())
+            .sum();
+        // Precharge decoded file metadata plus the lazily built per-page
+        // scheduler pool slots (`RwLock<Weak<_>>` + `u64` row ends) and
+        // `SingleGetIndex` arrays (`page_starts`, `page_ends`, `page_buffers`).
+        let per_page_overhead = std::mem::size_of::<std::sync::RwLock<std::sync::Weak<()>>>()
+            + 4 * std::mem::size_of::<u64>();
+        Some(
+            std::mem::size_of_val(self)
+                .saturating_add(metadata.deep_size_of())
+                .saturating_add(total_pages.saturating_mul(per_page_overhead)),
+        )
+    }
 }
 
 impl LanceIndexStore {
@@ -1219,6 +1242,13 @@ impl IndexStore for LanceIndexStore {
         self.object_store.range_readers_may_pin_local_files()
     }
 
+    fn can_cache_readers_in(&self, cache: &lance_core::cache::WeakLanceCache) -> bool {
+        !self.readers_may_pin_local_files()
+            && !self.has_custom_io_budget
+            && self.io_priority == 0
+            && !cache.shares_backend_with(&self.metadata_cache)
+    }
+
     fn io_parallelism(&self) -> usize {
         self.object_store.io_parallelism()
     }
@@ -1277,6 +1307,7 @@ impl IndexStore for LanceIndexStore {
                     ..SchedulerConfig::max_bandwidth(&self.object_store)
                 },
             ),
+            has_custom_io_budget: true,
             ..self.clone()
         })
     }

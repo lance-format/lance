@@ -90,8 +90,11 @@ mod schema_evolution;
 mod snapshot_identity;
 pub mod sql;
 pub use snapshot_identity::SnapshotIdentity;
+mod staged;
 pub mod statistics;
 mod take;
+pub use staged::{StagedCommitBuilder, StagedTransaction};
+
 /// Transaction definitions for updating datasets
 ///
 /// Prior to creating a new manifest, a transaction must be created representing
@@ -265,6 +268,8 @@ pub struct Dataset {
     pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
+    /// Index metadata held in memory for an uncommitted staged dataset.
+    pub(crate) staged_indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -554,6 +559,7 @@ impl Dataset {
             index_cache,
             opened_vector_indices: Arc::default(),
             filter_schema: Default::default(),
+            staged_indices: None,
         }
     }
 
@@ -609,6 +615,7 @@ impl Dataset {
         // Drop any cached live index references tied to the previous snapshot.
         self.opened_vector_indices = Arc::default();
         self.filter_schema = Default::default();
+        self.staged_indices = None;
     }
 
     /// Check out the latest version of the branch.
@@ -1172,6 +1179,7 @@ impl Dataset {
     /// If there was no transaction file written for this version of the dataset
     /// then this will return None.
     pub async fn read_transaction(&self) -> Result<Option<Transaction>> {
+        self.ensure_published()?;
         self.table_view().read_transaction().await
     }
 
@@ -1660,7 +1668,7 @@ impl Dataset {
     }
 
     pub(crate) async fn count_all_rows(&self) -> Result<usize> {
-        self.table_view().to_table().count_rows().await
+        self.table_view().count_rows().await
     }
 
     /// Take rows by indices.
@@ -2154,11 +2162,7 @@ impl Dataset {
     }
 
     pub async fn count_deleted_rows(&self) -> Result<usize> {
-        futures::stream::iter(self.get_fragments())
-            .map(|f| async move { f.count_deletions().await })
-            .buffer_unordered(self.table_state.object_store.io_parallelism())
-            .try_fold(0, |acc, x| futures::future::ready(Ok(acc + x)))
-            .await
+        self.table_view().count_deleted_rows().await
     }
 
     /// Clone this dataset with a different object store binding.
@@ -2393,6 +2397,7 @@ impl Dataset {
         self.table_state.versions_dir()
     }
 
+    #[cfg(test)]
     pub(crate) fn data_file_dir(&self, data_file: &DataFile) -> Result<Path> {
         self.data_file_dir_for_base(data_file.base_id)
     }
@@ -2420,9 +2425,9 @@ impl Dataset {
         &self,
         data_file: &DataFile,
     ) -> Result<(Arc<ObjectStore>, Path)> {
-        let path = self.data_file_dir(data_file)?.join(data_file.path.as_str());
-        let store = self.object_store_for_data_file(data_file).await?;
-        Ok((store, path))
+        self.table_view()
+            .resolve_data_file_location(data_file)
+            .await
     }
 
     /// Create a [`DataFile`] by reading metadata from an existing lance file.
@@ -2434,13 +2439,14 @@ impl Dataset {
     ///
     /// # Arguments
     ///
-    /// * `path` - The path to the data file, relative to the dataset's data directory.
+    /// * `path` - The path relative to the data directory selected by `base_id`.
+    ///   OpenDAL-backed stores interpret `/` as a directory separator. Native
+    ///   stores percent-encode it within the object name for compatibility.
     /// * `base_id` - The base path ID if the file is outside the dataset directory.
     pub async fn create_data_file(&self, path: &str, base_id: Option<u32>) -> Result<DataFile> {
         let data_dir = self.data_file_dir_for_base(base_id)?;
-        let filepath = data_dir.clone().join(path);
-
         let object_store = self.object_store(base_id).await?;
+        let filepath = DataFile::resolve_path(data_dir, path, &object_store);
 
         // Get file size
         let file_size = object_store.size(&filepath).await?;
@@ -2694,13 +2700,6 @@ impl Dataset {
         cloned
     }
 
-    pub(crate) async fn object_store_for_data_file(
-        &self,
-        data_file: &DataFile,
-    ) -> Result<Arc<ObjectStore>> {
-        self.object_store(data_file.base_id).await
-    }
-
     pub(crate) async fn object_store_for_index(
         &self,
         index: &IndexMetadata,
@@ -2884,6 +2883,7 @@ impl Dataset {
 
     /// Return whether the dataset has a newer committed version.
     pub async fn is_stale(&self) -> Result<bool> {
+        self.ensure_published()?;
         self.table_view().is_stale().await
     }
 
@@ -2895,6 +2895,7 @@ impl Dataset {
     /// [`Self::is_stale`].
     #[doc(hidden)]
     pub async fn has_successor_version(&self) -> Result<bool> {
+        self.ensure_published()?;
         self.table_view().has_successor_version().await
     }
 
@@ -3028,40 +3029,23 @@ impl Dataset {
         Ok(counts.iter().sum())
     }
 
-    /// Resolves fragments for the given ids without scanning the manifest.
+    /// Resolves fragments for the given ids.
     ///
-    /// The ids do not need to be sorted or deduplicated. Each id is resolved
-    /// independently via the fragment bitmap.
+    /// The ids do not need to be sorted or deduplicated.
     pub fn get_frags_from_ordered_ids(&self, ordered_ids: &[u32]) -> Vec<Option<FileFragment>> {
         let dataset = Arc::new(self.clone());
-        let table = Arc::new(self.table_view().to_table());
-        ordered_ids
-            .iter()
-            .map(|id| {
-                if !self.table_state.fragment_bitmap.contains(*id) {
-                    return None;
-                }
-                let fragment_index = self.table_state.fragment_bitmap.rank(*id) as usize - 1;
-                let fragment = self.manifest.fragments.get(fragment_index)?;
-                debug_assert_eq!(
-                    fragment.id, *id as u64,
-                    "fragment_bitmap rank({id}) resolved to fragment {}, but fragment_bitmap and manifest.fragments are expected to stay in sync",
-                    fragment.id
-                );
-                Some(FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone()))
+        let view = self.table_view();
+        let table = Arc::new(view.to_table());
+        view.find_fragments(ordered_ids)
+            .map(|opt| {
+                opt.map(|frag| {
+                    FileFragment::from_table(dataset.clone(), table.clone(), frag.clone())
+                })
             })
             .collect()
     }
 
     /// Look up the fragment with `id` in the manifest.
-    ///
-    /// `Manifest::fragments` is kept sorted by id, so this binary searches
-    /// rather than scanning. Two kinds of manifest predate that invariant and
-    /// are still readable: those written before fragments were forced into id
-    /// order (Lance 0.10 and earlier), and those with duplicate fragment ids
-    /// (Lance 0.16 and earlier). Neither is rejected on read, so the search
-    /// result is checked and a scan takes over when it does not match --
-    /// returning some other fragment's data would be silent corruption.
     pub(crate) fn find_fragment(&self, id: u64) -> Option<&Fragment> {
         self.table_view().find_fragment(id)
     }
@@ -3618,10 +3602,6 @@ impl Dataset {
         // Before any file is copied into the target.
         refs::ensure_clone_source_attached(src_ds.manifest.version)?;
         ensure_can_write_manifest(&src_ds.manifest)?;
-        // Rejects a tagged FRI history this writer cannot fully interpret
-        // before anything is copied or written to the target.
-        let src_paths = src_ds.collect_paths().await?;
-
         // Prepare target object store and base path
         let (target_store, target_base) = ObjectStore::from_uri_and_params_for_table(
             self.session.store_registry(),
@@ -3629,6 +3609,9 @@ impl Dataset {
             &store_params.clone().unwrap_or_default(),
         )
         .await?;
+        // Resolve file keys for both backends and validate the tagged FRI
+        // history before copying anything into the target.
+        let src_paths = src_ds.collect_paths(&target_store).await?;
 
         ensure_clone_target_absent(
             self.table_state.commit_handler.as_ref(),
@@ -3649,16 +3632,6 @@ impl Dataset {
             target_path,
         )
         .await?;
-
-        let build_absolute_path = |relative_path: &str, base: &Path| -> Path {
-            let mut path = base.clone();
-            for seg in relative_path.split('/') {
-                if !seg.is_empty() {
-                    path = path.clone().join(seg);
-                }
-            }
-            path
-        };
 
         let configured_io_parallelism = src_ds.table_state.object_store.io_parallelism();
         // Provider-native copy can fall back to streaming for large objects, so every
@@ -3687,7 +3660,8 @@ impl Dataset {
             .map(|(relative_path, source_path, base_id)| {
                 let source = &src_ds;
                 let target_store = Arc::clone(&target_store);
-                let target_path = build_absolute_path(relative_path, &target_base);
+                let mut target_path = target_base.clone();
+                target_path.extend(relative_path.parts());
                 let lock = initial_history_lock.as_ref();
                 async move {
                     let source_store = source.object_store(*base_id).await?;
@@ -3740,17 +3714,22 @@ impl Dataset {
         self.table_view().resolve_reference(reference).await
     }
 
-    /// Collect the destination-relative path, physical source path and source base ID.
-    async fn collect_paths(&self) -> Result<Vec<(String, Path, Option<u32>)>> {
+    /// Collect the destination-relative key, source key and source base ID.
+    async fn collect_paths(
+        &self,
+        target_store: &ObjectStore,
+    ) -> Result<Vec<(Path, Path, Option<u32>)>> {
         let view = self.table_view();
+        let target_data_dir = Path::from(DATA_DIR);
         let mut file_paths = Vec::new();
         let mut blob_dirs = HashSet::new();
         for fragment in self.manifest.fragments.iter() {
             for data_file in fragment.referenced_lance_files() {
                 let data_dir = view.data_file_dir_for_base(data_file.base_id)?;
+                let store = view.object_store(data_file.base_id).await?;
                 file_paths.push((
-                    format!("{DATA_DIR}/{}", data_file.path),
-                    data_dir.clone().join(data_file.path.as_str()),
+                    data_file.path_in(target_data_dir.clone(), target_store),
+                    data_file.path_in(data_dir.clone(), &store),
                     data_file.base_id,
                 ));
                 if !data_file
@@ -3766,12 +3745,11 @@ impl Dataset {
                 let relative_blob_dir = format!("{DATA_DIR}/{data_file_key}");
                 let blob_dir = data_dir.join(data_file_key);
                 if blob_dirs.insert((data_file.base_id, blob_dir.clone())) {
-                    let store = view.object_store(data_file.base_id).await?;
                     let mut stream = store.read_dir_all(&blob_dir, None);
                     while let Some(meta) = stream.next().await.transpose()? {
                         if let Some(filename) = meta.location.filename() {
                             file_paths.push((
-                                format!("{relative_blob_dir}/{filename}"),
+                                Path::from(format!("{relative_blob_dir}/{filename}")),
                                 meta.location,
                                 data_file.base_id,
                             ));
@@ -3786,7 +3764,7 @@ impl Dataset {
             {
                 let base_root = view.dataset_dir_for_deletion(file)?;
                 file_paths.push((
-                    relative_deletion_file_path(fragment.id, file),
+                    Path::from(relative_deletion_file_path(fragment.id, file)),
                     deletion_file_path(&base_root, fragment.id, file),
                     file.base_id,
                 ));
@@ -3805,7 +3783,7 @@ impl Dataset {
                     .await?
                 {
                     let path = Path::from_iter(root.parts().chain(Path::parse(&relative)?.parts()));
-                    file_paths.push((relative, path, base_id));
+                    file_paths.push((Path::from(relative), path, base_id));
                 }
                 continue;
             }
@@ -3815,7 +3793,7 @@ impl Dataset {
             while let Some(meta) = stream.next().await.transpose()? {
                 if let Some(filename) = meta.location.filename() {
                     file_paths.push((
-                        format!("{INDICES_DIR}/{}/{filename}", index.uuid),
+                        Path::from(format!("{INDICES_DIR}/{}/{filename}", index.uuid)),
                         meta.location,
                         index.base_id,
                     ));
@@ -4219,7 +4197,7 @@ impl Dataset {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl DatasetTakeRows for Dataset {
     fn schema(&self) -> &Schema {
         Self::schema(self)

@@ -354,7 +354,7 @@ class BitmapLabelListIndex(UpgradeDowngradeTest):
         data = pa.table(
             {
                 "idx": pa.array(range(1000)),
-                "bitmap": pa.array(range(1000)),
+                "bitmap": pa.array([i % 10 for i in range(1000)]),
                 "label_list": pa.array([[f"label{i}"] for i in range(1000)]),
             }
         )
@@ -372,9 +372,17 @@ class BitmapLabelListIndex(UpgradeDowngradeTest):
         ds = lance.dataset(self.path)
 
         # Test BITMAP index
+        stats = ds.stats.index_stats("bitmap_idx")
+        values = ds.to_table(columns=["bitmap"])["bitmap"]
+        assert stats["num_indexed_rows"] == len(values)
+        assert stats["num_unindexed_rows"] == 0
+        # The appended key is absent from the original segment, so the bitmap
+        # counts add up to the distinct key count even before a segment merge.
+        num_bitmaps = sum(segment["num_bitmaps"] for segment in stats["indices"])
+        assert num_bitmaps == len(values.unique())
+
         table = ds.to_table(filter="bitmap == 7")
-        assert table.num_rows == 1
-        assert table.column("idx").to_pylist() == [7]
+        assert sorted(table.column("idx").to_pylist()) == list(range(7, 1000, 10))
 
         # Test LABEL_LIST index
         table = ds.to_table(filter="array_has_any(label_list, ['label7'])")

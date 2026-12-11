@@ -412,7 +412,7 @@ impl GooseFsStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for GooseFsStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
@@ -480,11 +480,15 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
         let operator = Operator::from_iter::<GooseFs>(config_map).map_err(|e| {
             Error::invalid_input(format!("Failed to create GooseFS operator: {:?}", e))
         })?;
-        let opendal_store = finish_opendal_store(operator, storage_options.client_max_retries());
+        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(finish_opendal_store(
+            operator,
+            storage_options.client_max_retries(),
+        ));
 
         Ok(ObjectStore {
             scheme: "goosefs".to_string(),
-            inner: Arc::new(opendal_store),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
+            inner,
             external_blob_inner: None,
             mutation_backend: None,
             _external_blob_origin: None,

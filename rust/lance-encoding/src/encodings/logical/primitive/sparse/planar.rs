@@ -507,6 +507,11 @@ pub(in crate::encodings::logical::primitive) fn encode(
         let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
         let bitpack =
             cfg!(feature = "bitpacking") && compression.default_integer_fsl_bitpacking(&ctx.field);
+        // Both bitpacking codecs need the valid slots to clear masked items, and
+        // compact rows for the zipped candidate.
+        let packs_bits = bitpack
+            || (cfg!(feature = "bitpacking")
+                && compression.allows_fsl_shifted_bitpacking(&ctx.field));
         let list_page = FixedSizeListPage {
             column_idx: ctx.column_idx,
             field: &ctx.field,
@@ -526,7 +531,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
             && compression
                 .fixed_size_list_miniblock_params(&ctx.field)
                 .is_some();
-        let (list_page, compact) = if dictionary.is_none() && (bitpack || try_leaf_codecs) {
+        let (list_page, compact) = if dictionary.is_none() && (packs_bits || try_leaf_codecs) {
             let all_slots;
             let slots = if !allows_chunked {
                 None
@@ -536,7 +541,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 all_slots = build_block(&arrays, plan.num_visible_items).remove_outer_validity();
                 Some(&all_slots)
             };
-            let validity = if bitpack && allows_chunked && has_omitted_slots {
+            let validity = if packs_bits && allows_chunked && has_omitted_slots {
                 let mut validity = BooleanBufferBuilder::new(usize_from_u64(
                     plan.num_visible_items,
                     "FSL terminal slots",
@@ -550,14 +555,17 @@ pub(in crate::encodings::logical::primitive) fn encode(
             } else {
                 None
             };
-            let compact = if has_omitted_slots && bitpack {
+            let compact = if has_omitted_slots && packs_bits {
                 Some(materialize_sparse_values(&arrays, &positions)?)
             } else {
                 None
             };
             if let Some(slots_ref) = slots
-                && let Some(bss_config) =
-                    list_page.deferred_bss_config(slots_ref, has_omitted_slots)?
+                && let Some(bss_config) = list_page.deferred_bss_config(
+                    slots_ref,
+                    has_omitted_slots,
+                    validity.as_ref(),
+                )?
             {
                 let data_block = match data {
                     Some(data) => data,

@@ -141,6 +141,34 @@ def test_jobs_in_the_recommended_order_leave_the_table_healthy(env, table, tmp_p
     assert sorted(ds.to_table()["id"].to_pylist()) == ids
 
 
+@pytest.mark.parametrize("has_report", [True, False], ids=["current", "older-pylance"])
+def test_budget_preview_planning_calls(tmp_path, monkeypatch, has_report):
+    from unittest.mock import Mock
+
+    import lance.optimize
+
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from backends.local import plan
+
+    ds = lance.write_dataset(
+        pa.table({"id": range(8)}), tmp_path / "ds", max_rows_per_file=2
+    )
+    ds.update_config({"lance.compaction.max_source_fragments": "3"})
+    native = lance.optimize.Compaction
+    methods = ["plan", "plan_with_budget"] if has_report else ["plan"]
+    planner = Mock(spec_set=methods, wraps=native)
+    monkeypatch.setattr(lance.optimize, "Compaction", planner)
+    result = plan(ds, {"target_rows_per_fragment": 4}, max_source_fragments=1)
+    assert (result["tasks"], result["tasks_without_budget"]) == (0, 2)
+    if has_report:
+        planner.plan_with_budget.assert_called_once_with(
+            ds, {"target_rows_per_fragment": 4, "max_source_fragments": 1}
+        )
+        planner.plan.assert_not_called()
+    else:
+        assert planner.plan.call_count == 2
+
+
 def test_compaction_preview_counts_overlay_data_files(
     env, table, tmp_path, monkeypatch
 ):

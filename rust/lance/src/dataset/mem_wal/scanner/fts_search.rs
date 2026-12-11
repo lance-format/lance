@@ -3033,7 +3033,7 @@ mod tests {
     #[rstest::rstest]
     #[case::fuzzy_and_matches_both_tiers("alphb beta", Some(1), 50, vec![1, 2])]
     #[case::auto_fuzziness_runs_exact("alphb beta", None, 50, vec![])]
-    #[case::explicit_fuzzy_keeps_stop_words("alpha the", Some(1), 50, vec![])]
+    #[case::fuzzy_drops_stop_words("ALPHA the", Some(1), 50, vec![1, 2])]
     #[case::expansion_budget_spans_the_leaf("alpha beta", Some(1), 1, vec![])]
     #[tokio::test]
     async fn fuzzy_and_matches_identically_on_base_and_active(

@@ -66,7 +66,7 @@ struct PauseFtsFinalization {
     receipt_allowed: tokio::sync::Notify,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl IndexBuildProgress for PauseFtsFinalization {
     async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
         if stage == "remap_partition_files" {

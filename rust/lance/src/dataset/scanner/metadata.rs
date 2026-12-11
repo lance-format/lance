@@ -940,7 +940,7 @@ mod tests {
 
     #[test]
     fn try_into_stream_with_metadata_is_general_send_in_async_trait() {
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         trait DownstreamTable: Send + Sync {
             async fn query_with_metadata(
                 &self,
@@ -951,7 +951,7 @@ mod tests {
 
         struct Wrapper;
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl DownstreamTable for Wrapper {
             async fn query_with_metadata(
                 &self,

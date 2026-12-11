@@ -27,7 +27,8 @@ impl MemoryStoreProvider {
         let download_retry_count = storage_options.download_retry_count();
         let inner: Arc<dyn object_store::ObjectStore> = backend;
         Ok(ObjectStore {
-            mutation_backend: Some((MutationBackend::ETag, Arc::downgrade(&inner))),
+            mutation_backend: Some((MutationBackend::Memory, Arc::downgrade(&inner))),
+            opendal_path_encoding: None,
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -54,7 +55,7 @@ impl MemoryStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for MemoryStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         self.new_store_with_backend(&base_path, params, Arc::new(InMemory::new()))

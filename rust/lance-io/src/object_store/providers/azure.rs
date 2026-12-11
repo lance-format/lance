@@ -238,7 +238,7 @@ impl AzureBlobStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for AzureBlobStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let scheme = base_path.scheme().to_string();
@@ -297,7 +297,15 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
-            mutation_backend: None,
+            mutation_backend: (!use_opendal && params.http_connector.is_none()).then(|| {
+                (
+                    crate::object_store::MutationBackend::SinglePutGeneration {
+                        use_version_id: false,
+                    },
+                    Arc::downgrade(&inner),
+                )
+            }),
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -881,6 +889,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(path.as_ref(), expected_path);
+        assert!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(!store.exists(&path).await.unwrap());
         assert!(connector.connects.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         assert_eq!(

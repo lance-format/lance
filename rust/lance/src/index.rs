@@ -83,7 +83,7 @@ pub fn register_scalar_index_plugin<
 }
 
 /// Builds an index.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait IndexBuilder {
     /// Return the concrete index type.
     fn index_type() -> IndexType;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::super::managed_blobs::BlobDescriptorFiles;
 use super::*;
 use crate::dataset::{InsertBuilder, NewColumnTransform};
 use lance_table::format::{DataFile, DeletionFile, DeletionFileType};
@@ -698,4 +699,93 @@ async fn cleanup_skips_removed_detached_manifests(#[values(false, true)] on_bran
     // The branch's source version expires, so cleanup also walks the branch.
     MockClock::set_system_time(TimeDelta::days(10).to_std().unwrap());
     fixture.run_cleanup(utc_now()).await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_collects_detached_staging_manifest() {
+    MockClock::set_system_time(std::time::Duration::from_secs(0));
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let dataset = fixture.open().await.unwrap();
+    let detached_version = lance_table::format::DETACHED_VERSION_MASK | 7;
+    let staging_manifest = dataset
+        .versions_dir()
+        .join(format!("d{detached_version}.manifest-{}", Uuid::new_v4()));
+    dataset
+        .table_state
+        .object_store
+        .put(&staging_manifest, b"orphan")
+        .await
+        .unwrap();
+    assert_eq!(
+        staging_manifest_version(&remove_prefix(&staging_manifest, &dataset.table_state.base)),
+        Some(detached_version)
+    );
+
+    cleanup_old_versions(
+        &dataset,
+        CleanupPolicyBuilder::default()
+            .delete_unverified(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .exists(&staging_manifest)
+            .await
+            .unwrap(),
+        "cleanup retained a detached staging manifest"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_rejects_a_detached_checkout() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.append_some_data().await.unwrap();
+    let dataset = Arc::new(*fixture.open().await.unwrap());
+    let delete = DeleteBuilder::new(dataset.clone(), "true")
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let detached = CommitBuilder::new(dataset.clone())
+        .with_detached(true)
+        .execute(delete.transaction)
+        .await
+        .unwrap();
+    assert!(is_detached_version(detached.version_id()));
+    let before = fixture.count_files().await.unwrap();
+
+    // Every attached version is older than the policy's cutoff.
+    let policy = CleanupPolicyBuilder::default()
+        .before_timestamp(utc_now() + TimeDelta::days(1))
+        .build();
+    let operation = detached.cleanup(policy.clone());
+    for error in [
+        operation.explain().await.unwrap_err(),
+        operation.execute().await.unwrap_err(),
+        detached
+            .cleanup_with_policy(policy.clone())
+            .await
+            .unwrap_err(),
+        detached
+            .cleanup_old_versions(TimeDelta::zero(), None, None)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert_contains!(error.to_string(), "detached version");
+    }
+
+    let after = fixture.count_files().await.unwrap();
+    assert_eq!(after.num_manifest_files, before.num_manifest_files);
+    assert_eq!(after.num_bytes, before.num_bytes);
+    assert_eq!(
+        fixture.open().await.unwrap().version_id(),
+        dataset.version_id()
+    );
 }

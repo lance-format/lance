@@ -335,6 +335,7 @@ impl HuggingfaceStoreProvider {
 
         Ok(ObjectStore {
             scheme: "hf".to_string(),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
@@ -386,7 +387,7 @@ impl HuggingfaceStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for HuggingfaceStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         self.new_store_impl(base_path, params, None, false).await

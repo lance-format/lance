@@ -121,7 +121,7 @@ impl TencentStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for TencentStoreProvider {
     fn calculate_object_store_prefix(
         &self,
@@ -168,6 +168,7 @@ impl ObjectStoreProvider for TencentStoreProvider {
         Ok(ObjectStore {
             scheme: "cos".to_string(),
             commit_handler_type: Some((CommitHandlerType::TencentCos, Arc::downgrade(&inner))),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
@@ -289,7 +290,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct RotatingCosCredentials(AtomicUsize);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl StorageOptionsProvider for RotatingCosCredentials {
         async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
             let mut options = vended_options();

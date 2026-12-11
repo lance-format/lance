@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, cast
 
 if TYPE_CHECKING:
-    from ..lance import _Dataset
+    from ..lance import TagSnapshot, _Dataset
 
 
 class Tag(TypedDict):
@@ -69,6 +69,33 @@ class Tags:
 
     def __init__(self, dataset: _Dataset):
         self._ds = dataset
+
+    def observe(self, tag: str) -> TagSnapshot:
+        """Read a tag and retain its generation while deciding whether to promote it.
+
+        Inspect ``contents``, then call ``update(reference)`` on the same observation.
+        An intervening write or deletion raises ValueError at update. Call ``close()``
+        to abandon an observation and release its local file descriptor.
+        Observations are process-local. Native memory, supported Unix filesystems,
+        and native GCS and Azure using the default HTTP transport support them.
+        Other stores raise NotImplementedError.
+        Local writers must use Lance's inode coordination. Cloud updates must fit
+        the configured single PUT threshold (``LANCE_INITIAL_UPLOAD_SIZE``).
+        If a cloud response is lost, the update may already be visible. Read the
+        tag again before deciding whether to promote it.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            release = ds.tags.observe("release")
+            try:
+                if release.contents["version"] == 1:
+                    release.update(2)
+            finally:
+                release.close()
+        """
+        return self._ds.observe_tag(tag)
 
     def get(self, tag: str) -> Tag:
         """

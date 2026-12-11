@@ -1939,7 +1939,7 @@ async fn test_overlay_stale_with_compound_index_expression(
 #[rstest]
 #[tokio::test]
 async fn test_nested_dependency_row_rewrite(
-    #[values(false, true)] replaces_parent: bool,
+    #[values("id", "s", "s.b")] assigned: &str,
     #[values(false, true)] has_carried_field: bool,
 ) {
     let nested = arrow_array::StructArray::from(vec![
@@ -1983,26 +1983,26 @@ async fn test_nested_dependency_row_rewrite(
         // fixture to exercise invalidation while projection reads current data.
         crate::utils::test::covering::declare_covering(&mut dataset, "s.a", "id").await;
     }
-    let Err(error) = UpdateBuilder::new(Arc::new(dataset.clone())).set("s.b", "99") else {
-        panic!("nested child updates must report their unsupported boundary");
+    // Each update moves row 2 to a new fragment: one assigns an unindexed
+    // column, one replaces the indexed field's parent and one assigns the
+    // indexed field's sibling.
+    let (value, filter, expected): (_, _, &[i32]) = match assigned {
+        "id" => ("100", "s.a LIKE '%thirty%'", &[100]),
+        "s" => ("named_struct('a', 'new', 'b', 3)", "s.a LIKE '%new%'", &[2]),
+        "s.b" => ("99", "s.a LIKE '%thirty%'", &[2]),
+        _ => unreachable!("no case assigns {assigned}"),
     };
-    assert!(matches!(error, crate::Error::NotSupported { .. }));
-    assert!(error.to_string().contains("Nested column references"));
-    let builder = UpdateBuilder::new(Arc::new(dataset))
+    let updated = UpdateBuilder::new(Arc::new(dataset))
         .update_where("id = 2")
-        .unwrap();
-    let updated = if replaces_parent {
-        builder.set("s", "named_struct('a', 'new', 'b', 3)")
-    } else {
-        builder.set("id", "100")
-    }
-    .unwrap()
-    .build()
-    .unwrap()
-    .execute()
-    .await
-    .unwrap()
-    .new_dataset;
+        .unwrap()
+        .set(assigned, value)
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
     let mut dataset = updated.as_ref().clone();
     let newest = dataset.fragments().last().unwrap().id as u32;
     let indices = dataset.load_indices_by_name("nested_idx").await.unwrap();
@@ -2017,16 +2017,10 @@ async fn test_nested_dependency_row_rewrite(
             .unwrap()
             .contains(newest)
     );
-    assert_ids_match_oracle(
-        &dataset,
-        if replaces_parent {
-            "s.a LIKE '%new%'"
-        } else {
-            "s.a LIKE '%thirty%'"
-        },
-        if replaces_parent { &[2] } else { &[100] },
-    )
-    .await;
+    assert_ids_match_oracle(&dataset, filter, expected).await;
+    if assigned == "s.b" {
+        assert_ids_match_oracle(&dataset, "s.b = 99", &[2]).await;
+    }
     if has_carried_field {
         return;
     }
@@ -2040,16 +2034,7 @@ async fn test_nested_dependency_row_rewrite(
     )
     .await
     .unwrap();
-    assert_ids_match_oracle(
-        &dataset,
-        if replaces_parent {
-            "s.a LIKE '%new%'"
-        } else {
-            "s.a LIKE '%thirty%'"
-        },
-        if replaces_parent { &[2] } else { &[100] },
-    )
-    .await;
+    assert_ids_match_oracle(&dataset, filter, expected).await;
 }
 
 /// A `RewriteRows` update (under stable row ids) that touches only a *non-indexed* column moves
@@ -5307,6 +5292,90 @@ async fn test_optimize_preserves_scalar_overlay_masking(
         assert_eq!(merged[0].dataset_version, built_from);
         assert_eq!(age_hits(&dataset, 999).await, 1);
         assert_eq!(age_hits(&dataset, 10).await, 0);
+    }
+}
+
+#[rstest]
+#[case::indexed_field(0, 1, Some(999), true)]
+#[case::null_value(0, 1, None, true)]
+#[case::unrelated_field(0, 0, Some(999), false)]
+#[case::unindexed_fragment(2, 1, Some(999), true)]
+#[tokio::test]
+async fn test_optimize_racing_overlay(
+    #[case] fragment_id: u64,
+    #[case] field_id: i32,
+    #[case] value: Option<i32>,
+    #[case] expects_conflict: bool,
+    #[values(false, true)] has_stable_row_ids: bool,
+) {
+    let mut dataset = create_base_dataset_with(has_stable_row_ids).await;
+    dataset
+        .create_index(
+            &["age"],
+            IndexType::Bitmap,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    append_age_fragment(&mut dataset, 12..14).await;
+    let mut stale = dataset.clone();
+    let mut current = commit_overlay(
+        dataset,
+        "concurrent_optimize",
+        fragment_id,
+        &[field_id],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+        vec![i32_array([value])],
+    )
+    .await;
+    let overlay_version = current.version().version;
+
+    let result = stale.optimize_indices(&OptimizeOptions::default()).await;
+    let optimized = if expects_conflict {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, crate::Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("unverified coverage"), "{error}");
+        current.checkout_latest().await.unwrap();
+        assert_eq!(current.version().version, overlay_version);
+        current
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        current
+    } else {
+        result.unwrap();
+        stale
+    };
+
+    assert_eq!(optimized.count_rows(None).await.unwrap(), 14);
+    for filter in [
+        "age = 10",
+        "age = 20",
+        "age = 999",
+        "age IS NULL",
+        "age = 130",
+    ] {
+        let indexed = optimized
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scanned = optimized
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(indexed, scanned, "{filter}");
     }
 }
 

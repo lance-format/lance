@@ -1336,7 +1336,7 @@ fn build_training_batch(
 }
 
 /// Answers filter comparisons exactly from the sorted values.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for BTreeMemIndex {
     fn columns(&self) -> &[String] {
         std::slice::from_ref(&self.column)
@@ -1519,7 +1519,7 @@ impl BTreeMemIndex {
 #[derive(Debug, Default)]
 pub struct BTreeMemIndexPlugin;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndexPlugin for BTreeMemIndexPlugin {
     fn name(&self) -> &str {
         "BTree"

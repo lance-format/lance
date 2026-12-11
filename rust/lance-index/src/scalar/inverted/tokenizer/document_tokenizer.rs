@@ -135,6 +135,19 @@ pub trait LanceTokenizer: Send + Sync + std::fmt::Debug {
     }
     /// Clone the tokenizer.
     fn box_clone(&self) -> Box<dyn LanceTokenizer>;
+    /// Return a tokenizer when explicit fuzzy queries require a different syntax.
+    /// Text reuses the configured analyzer. JSON restricts queries to triplets.
+    ///
+    /// ```
+    /// use lance_index::scalar::InvertedIndexParams;
+    ///
+    /// let tokenizer = InvertedIndexParams::code().split_identifiers(true).build()?;
+    /// assert!(tokenizer.explicit_fuzzy_query_tokenizer().is_none());
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn explicit_fuzzy_query_tokenizer(&self) -> Option<Box<dyn LanceTokenizer>> {
+        None
+    }
     /// Get document type.
     fn doc_type(&self) -> DocType;
     /// Get the JSON tokenization mode, if this tokenizer handles JSON documents.
@@ -359,6 +372,10 @@ impl LanceTokenizer for JsonTokenizer {
 
     fn doc_type(&self) -> DocType {
         DocType::Json
+    }
+
+    fn explicit_fuzzy_query_tokenizer(&self) -> Option<Box<dyn LanceTokenizer>> {
+        Some(Box::new(self.clone().with_legacy_query_syntax()))
     }
 
     fn json_tokenizer_mode(&self) -> Option<JsonTokenizerMode> {
@@ -907,22 +924,20 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_query_syntax_rejects_structured_input() {
+    fn test_fuzzy_json_keeps_analyzer_and_rejects_structured_input() {
         let query = MatchQuery::new("x;y".to_string())
             .with_json_path("a,b")
             .unwrap();
-        let mut tokenizer: Box<dyn LanceTokenizer> = Box::new(
-            JsonTokenizer::new(TextAnalyzer::builder(RawTokenizer::default()).build())
-                .with_legacy_query_syntax(),
-        );
+        let tokenizer = JsonTokenizer::new(TextAnalyzer::builder(RawTokenizer::default()).build());
+        let mut tokenizer = tokenizer.explicit_fuzzy_query_tokenizer().unwrap();
         let error = try_collect_query_tokens(&query.terms, &mut tokenizer)
             .err()
             .expect("legacy query syntax must reject structured queries");
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("json_path requires fuzziness=0"));
-        let tokens = try_collect_query_tokens("code,str,fox", &mut tokenizer).unwrap();
+        let tokens = try_collect_query_tokens("code,str,Fox Den", &mut tokenizer).unwrap();
         assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens.get_token(0), "code,str,fox");
+        assert_eq!(tokens.get_token(0), "code,str,Fox Den");
     }
 
     #[rstest]

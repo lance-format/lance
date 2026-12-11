@@ -5,7 +5,7 @@ use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::scanner::ExprFilter;
 use crate::{
     Dataset,
-    dataset::transaction::{Operation, Transaction},
+    dataset::transaction::{Operation, Transaction, TransactionBuilder},
     dataset::utils::make_rowid_capture_stream,
 };
 use datafusion::logical_expr::Expr;
@@ -16,7 +16,7 @@ use lance_core::{Error, ROW_ID, Result};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
 use roaring::RoaringTreemap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -107,10 +107,11 @@ async fn apply_deletions(
 /// ```
 /// # use lance::{Dataset, Result};
 /// # use lance::dataset::DeleteBuilder;
-/// # use std::sync::Arc;
+/// # use std::{collections::HashMap, sync::Arc};
 /// # async fn example(dataset: Arc<Dataset>) -> Result<()> {
 /// let result = DeleteBuilder::new(dataset, "age > 65")
 ///     .conflict_retries(5)
+///     .with_transaction_properties(HashMap::from([("reason".into(), "retention".into())]))
 ///     .execute()
 ///     .await?;
 /// println!("Deleted {} rows", result.num_deleted_rows);
@@ -124,6 +125,7 @@ pub struct DeleteBuilder {
     filter: ExprFilter,
     conflict_retries: u32,
     retry_timeout: Duration,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 impl DeleteBuilder {
@@ -134,6 +136,7 @@ impl DeleteBuilder {
             filter: ExprFilter::Sql(predicate.into()),
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
+            transaction_properties: None,
         }
     }
 
@@ -144,6 +147,7 @@ impl DeleteBuilder {
             filter: ExprFilter::Datafusion(expr),
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
+            transaction_properties: None,
         }
     }
 
@@ -161,12 +165,19 @@ impl DeleteBuilder {
         self
     }
 
+    /// Set the properties stored on the committed or staged delete transaction.
+    pub fn with_transaction_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.transaction_properties = Some(Arc::new(properties));
+        self
+    }
+
     /// Execute the delete operation
     pub async fn execute(self) -> Result<DeleteResult> {
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let job = DeleteJob {
             dataset: self.dataset.clone(),
             filter: self.filter,
+            transaction_properties: self.transaction_properties,
         };
 
         let config = RetryConfig {
@@ -210,6 +221,7 @@ impl DeleteBuilder {
         let job = DeleteJob {
             dataset: self.dataset,
             filter: self.filter,
+            transaction_properties: self.transaction_properties,
         };
         let stage = scope.stages().start("execute");
         let data = job.execute_impl().await?;
@@ -239,6 +251,7 @@ impl DeleteBuilder {
 struct DeleteJob {
     dataset: Arc<Dataset>,
     filter: ExprFilter,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 /// Data returned by delete operation
@@ -268,7 +281,9 @@ impl DeleteJob {
             deleted_fragment_ids,
             predicate,
         };
-        Transaction::new(dataset.manifest.version, operation, None)
+        TransactionBuilder::new(dataset.manifest.version, operation)
+            .transaction_properties(self.transaction_properties.clone())
+            .build()
     }
 }
 
@@ -1157,6 +1172,7 @@ mod tests {
         let delete_job = DeleteJob {
             dataset: dataset_arc.clone(),
             filter: ExprFilter::Sql("true".to_string()),
+            transaction_properties: None,
         };
         let delete_data = delete_job.execute_impl().await.unwrap();
 

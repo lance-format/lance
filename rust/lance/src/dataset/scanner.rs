@@ -26,6 +26,7 @@ mod pagination_fts;
 mod plan;
 mod sort_view;
 mod source;
+mod split;
 #[cfg(test)]
 pub mod test_dataset;
 mod vector;
@@ -46,6 +47,7 @@ pub use pagination::{
     decode_page_token_snapshot_version, encode_page_token,
 };
 pub use source::TakeOperation;
+pub use split::SplitOptions;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -1195,7 +1197,6 @@ mod tests {
         use arrow_array::types::UInt64Type;
         use arrow_array::{Int32Array, RecordBatchIterator, StringArray};
         use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
-        use async_trait::async_trait;
         use datafusion::logical_expr::Expr;
         use datafusion::scalar::ScalarValue;
         use futures::TryStreamExt;
@@ -1203,6 +1204,7 @@ mod tests {
         use lance_core::cache::LanceCache;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
+        use lance_derive::async_trait;
         use lance_file::version::LanceFileVersion;
         use lance_index::IndexType;
         use lance_index::metrics::NoOpMetricsCollector;

@@ -14,12 +14,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use itertools::Itertools;
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::with_compute_concurrency;
+use lance_derive::async_trait;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::scalar::bloomfilter::read_bloomfilter_zone_fragments;
 use lance_index::scalar::inverted::is_inverted_details_type;

@@ -120,6 +120,7 @@ pub struct LsmScanPlanner {
     warmer: Option<Arc<dyn SsTableWarmer>>,
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
     memtable_filter_indexes: bool,
+    is_prefix_count: bool,
     nested_btree: Option<NestedBTree>,
 }
 
@@ -147,6 +148,7 @@ impl LsmScanPlanner {
             sstable_cache: None,
             warmer: None,
             memtable_filter_indexes: false,
+            is_prefix_count: false,
             nested_btree: None,
         }
     }
@@ -159,6 +161,11 @@ impl LsmScanPlanner {
 
     pub(super) fn with_nested_btree(mut self, nested_btree: Option<NestedBTree>) -> Self {
         self.nested_btree = nested_btree;
+        self
+    }
+
+    pub(super) fn with_prefix_count(mut self, is_prefix_count: bool) -> Self {
+        self.is_prefix_count = is_prefix_count;
         self
     }
 
@@ -392,17 +399,23 @@ impl LsmScanPlanner {
         // A lone source can still have several partitions: a base table with
         // overlays plans its indexed rows and its overlay-corrected rows as
         // two, and reading partition 0 alone would drop the corrected rows.
-        let plan: Arc<dyn ExecutionPlan> = if source_plans.len() == 1 {
-            let plan = source_plans.remove(0);
+        let plan = if source_plans.len() == 1 {
+            source_plans.remove(0)
+        } else {
+            UnionExec::try_new(source_plans)?
+        };
+        let plan: Arc<dyn ExecutionPlan> =
             if plan.properties().output_partitioning().partition_count() > 1 {
-                Arc::new(OrderedConcatExec::new(plan))
+                let concat = OrderedConcatExec::new(plan);
+                let concat = if self.is_prefix_count {
+                    concat.without_read_ahead()
+                } else {
+                    concat
+                };
+                Arc::new(concat)
             } else {
                 plan
-            }
-        } else {
-            let union = UnionExec::try_new(source_plans)?;
-            Arc::new(OrderedConcatExec::new(union))
-        };
+            };
 
         // Project to the canonical output schema, dropping `_rowaddr` /
         // `_memtable_gen` unless the caller opted in.
@@ -521,6 +534,10 @@ impl LsmScanPlanner {
                 )
                 .await?;
                 let mut scanner = dataset.scan();
+
+                if self.is_prefix_count {
+                    scanner.batch_readahead(1).fragment_readahead(1);
+                }
 
                 // Asked of this generation under its own names, so an older
                 // file is only asked for columns it has. A column it never had
@@ -694,9 +711,11 @@ impl LsmScanPlanner {
                 } else {
                     None
                 };
-                let deduped =
-                    Box::pin(scanner.create_scoped_dedup_plan(&pk_columns, nested.as_ref()))
-                        .await?;
+                let deduped = if self.is_prefix_count {
+                    Box::pin(scanner.create_count_dedup_plan(&pk_columns)).await?
+                } else {
+                    Box::pin(scanner.create_scoped_dedup_plan(&pk_columns, nested.as_ref())).await?
+                };
                 match generation {
                     Some(generation) => self.reconcile_above(&generation, deduped, &above),
                     None => Ok(deduped),

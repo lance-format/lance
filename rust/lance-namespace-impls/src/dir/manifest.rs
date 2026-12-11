@@ -15,7 +15,6 @@ use arrow::array::builder::{ListBuilder, StringBuilder};
 use arrow::array::{Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use arrow_ipc::reader::StreamReader;
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::DataFusionError;
 use datafusion_physical_plan::{
@@ -36,6 +35,7 @@ use lance::{Dataset, dataset::scanner::Scanner};
 use lance_core::Error as LanceError;
 use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
 use lance_core::{Error, ROW_ADDR, Result, box_error};
+use lance_derive::async_trait;
 use lance_index::progress::noop_progress;
 use lance_index::registry::IndexPluginRegistry;
 use lance_index::scalar::lance_format::LanceIndexStore;
@@ -3582,7 +3582,11 @@ impl LanceNamespace for ManifestNamespace {
                     .await?;
                 let table_uri = Self::construct_full_uri(&self.root, &info.location)?;
 
-                // Delete from manifest first
+                // Keep the registration if the backend cannot address its directory.
+                self.object_store
+                    .preflight_remove_dir_all(&table_path)
+                    .boxed()
+                    .await?;
                 self.delete_from_manifest(&object_id).boxed().await?;
 
                 // Remove the table directory
@@ -5942,7 +5946,7 @@ mod tests {
             attempts: std::sync::Mutex<Vec<(String, u64, bool)>>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl CommitHandler for RecordingCommitHandler {
             async fn commit(
                 &self,

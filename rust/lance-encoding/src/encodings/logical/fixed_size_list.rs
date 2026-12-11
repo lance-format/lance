@@ -1032,7 +1032,7 @@ mod tests {
         } else {
             child.with_metadata(metadata)
         };
-        let is_supported = metadata_key == PACKED_STRUCT_META_KEY && !on_scalar;
+        let is_supported = metadata_key == PACKED_STRUCT_META_KEY;
         let decoder = StructuralFixedSizeListDecoder::new(
             Box::new(RepeatedChildDecoder {
                 data_type: child.data_type().clone(),

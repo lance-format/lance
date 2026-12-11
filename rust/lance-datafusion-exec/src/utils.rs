@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
-use async_trait::async_trait;
 use background_iterator::BackgroundIterator;
 use datafusion_common::DataFusionError;
 use datafusion_execution::RecordBatchStream;
@@ -20,6 +19,7 @@ use datafusion_physical_plan::{
 use futures::{StreamExt, TryStreamExt};
 use lance_core::Result;
 use lance_core::datatypes::Schema;
+use lance_derive::async_trait;
 use lance_io::stream::{
     RecordBatchStreamAdapter as LanceStreamAdapter, SendableRecordBatchStream as LanceBatchStream,
     infer_write_schema,

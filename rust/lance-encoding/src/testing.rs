@@ -1037,6 +1037,7 @@ fn tag(e: &Compression) -> &'static str {
         Alp(_) => "alp",
         Pcodec(_) => "pcodec",
         IntegerBitpacking(_) => "integer bitpacking",
+        ShiftedBitpacking(_) => "shifted bitpacking",
     }
 }
 

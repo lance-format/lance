@@ -107,7 +107,7 @@ fn workload_identity_error(
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CredentialProvider for WorkloadIdentityCredentialProvider {
     type Credential = GcpCredential;
 
@@ -295,7 +295,7 @@ impl GcsStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for GcsStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
@@ -347,7 +347,15 @@ impl ObjectStoreProvider for GcsStoreProvider {
 
         Ok(ObjectStore {
             // GCS XML multipart completion cannot check a destination generation.
-            mutation_backend: None,
+            mutation_backend: (!use_opendal && params.http_connector.is_none()).then(|| {
+                (
+                    crate::object_store::MutationBackend::SinglePutGeneration {
+                        use_version_id: true,
+                    },
+                    Arc::downgrade(&inner),
+                )
+            }),
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -758,6 +766,13 @@ mod tests {
 
         let url = Url::parse("gs://bucket/path").unwrap();
         let store = GcsStoreProvider.new_store(url, &params).await.unwrap();
+        assert!(
+            store
+                .read_for_generation_update(&object_store::path::Path::from("path/file"))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let found = object_store::ObjectStoreExt::get(
             store.inner.as_ref(),
             &object_store::path::Path::from("path/file"),

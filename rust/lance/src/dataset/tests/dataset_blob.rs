@@ -4080,7 +4080,7 @@ struct TestHfStoreProvider {
 }
 
 #[cfg(feature = "huggingface")]
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for TestHfStoreProvider {
     async fn new_store(
         &self,
@@ -4399,7 +4399,7 @@ impl std::fmt::Display for HeadProbeStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for HeadProbeStore {
     async fn put_opts(
         &self,

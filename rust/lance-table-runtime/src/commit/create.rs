@@ -14,10 +14,12 @@ use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
 };
 use lance_table::transaction::{Operation, Transaction, validate_operation};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use prost::Message;
 
 use crate::caches::{DSMetadataCache, ManifestTransactionKey};
+use crate::refs::MAIN_BRANCH;
 use crate::{Table, TableSession};
 
 use super::CommitHooks;
@@ -113,6 +115,7 @@ pub(super) async fn commit_new_dataset_with_source(
     mut publication: Option<&mut ManifestPublication>,
 ) -> Result<(Manifest, ManifestLocation)> {
     commit_handler.check_can_commit()?;
+    super::transaction::ensure_prepared_on_published(transaction)?;
     let build_config = build_config
         .clone()
         .with_timestamp_nanos(hooks.timestamp_nanos());
@@ -137,18 +140,40 @@ pub(super) async fn commit_new_dataset_with_source(
     let mut spilled_clone_files: Vec<Path> = Vec::new();
     let clone_source = if let Operation::Clone {
         is_shallow,
+        ref_name,
         ref_version,
         ref_path,
         ..
     } = &transaction.operation
     {
         let source = if let Some(source) = source {
-            if source.state.uri != *ref_path || source.manifest.version != *ref_version {
-                return Err(Error::invalid_input(
-                    "Clone source differs from the requested table snapshot",
-                ));
+            let source_branch = source.manifest.branch.as_deref().unwrap_or(MAIN_BRANCH);
+            let requested_branch = ref_name.as_deref().unwrap_or(MAIN_BRANCH);
+            if source.state.uri != *ref_path
+                || source.manifest.version != *ref_version
+                || source_branch != requested_branch
+            {
+                return Err(Error::invalid_input(format!(
+                    "Clone source differs from the requested table snapshot (branch {requested_branch}, version {ref_version})"
+                )));
             }
             source.view().validate_bases()?;
+            source.view().ensure_branch_exists_for_read().await?;
+            let location = &source.state.manifest_location;
+            // A retained snapshot can outlive its manifest after version cleanup.
+            let observed = source.state.object_store.inner.head(&location.path).await?;
+            if location
+                .e_tag
+                .as_ref()
+                .zip(observed.e_tag.as_ref())
+                .is_some_and(|(expected, actual)| expected != actual)
+            {
+                return Err(Error::RefConflict {
+                    message: format!(
+                        "Clone source manifest changed for branch {source_branch}, version {ref_version}; reopen the source snapshot"
+                    ),
+                });
+            }
             source.clone()
         } else {
             let source_base =

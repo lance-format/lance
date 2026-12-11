@@ -37,7 +37,6 @@ use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{UInt32Type, UInt64Type};
 use arrow_array::{BinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::{Future, FutureExt, Stream, StreamExt, TryStreamExt, stream};
@@ -53,6 +52,7 @@ use lance_core::utils::tempfile::TempDir;
 use lance_core::utils::tokio::{get_global_num_compute_intensive_cpus, limit_compute_concurrency};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
@@ -526,9 +526,9 @@ impl NGramIndex {
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
     ) -> Result<Self> {
-        let tokens = store.open_index_file(POSTINGS_FILENAME).await?;
-        let tokens = tokens
-            .read_range(0..tokens.num_rows(), Some(&[TOKENS_COL]))
+        let reader = store.open_index_file(POSTINGS_FILENAME).await?;
+        let tokens = reader
+            .read_range(0..reader.num_rows(), Some(&[TOKENS_COL]))
             .await?;
 
         let tokens_map = HashMap::from_iter(
@@ -543,7 +543,7 @@ impl NGramIndex {
         );
 
         let posting_reader = Arc::new(NGramPostingListReader {
-            reader: store.open_index_file(POSTINGS_FILENAME).await?,
+            reader,
             frag_reuse_index,
             batch_remapper: None,
             index_cache: WeakLanceCache::from(index_cache),
@@ -857,6 +857,8 @@ impl ScalarIndex for NGramIndex {
                 if row_offsets.is_empty() {
                     return Ok(SearchResult::at_least(RowAddrTreeMap::new()));
                 }
+                row_offsets.sort_unstable();
+                row_offsets.dedup();
                 let posting_lists = futures::stream::iter(
                     row_offsets
                         .into_iter()
@@ -1509,8 +1511,7 @@ impl NGramIndexBuilder {
             .column_by_name(ROW_ADDR)
             .expect_ok()?
             .as_primitive::<UInt64Type>();
-        // Guessing 1000 tokens per row to at least avoid some of the earlier allocations
-        let mut partitions = vec![Vec::with_capacity(batch.num_rows() * 1000); num_workers];
+        let mut partitions = vec![Vec::new(); num_workers];
         let divisor = (MAX_TOKEN - MIN_TOKEN) / num_workers;
         for (text, row_id) in text_iter.zip(row_id_col.values()) {
             if let Some(text) = text {
@@ -2392,7 +2393,6 @@ mod tests {
     use arrow::datatypes::{UInt32Type, UInt64Type};
     use arrow_array::{Array, RecordBatch, StringArray, UInt32Array, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
-    use async_trait::async_trait;
     use datafusion_common::DataFusionError;
     use datafusion_execution::SendableRecordBatchStream;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
@@ -2401,6 +2401,7 @@ mod tests {
     use lance_core::cache::{CacheDecode, CacheEntry, CacheKey};
     use lance_core::{Error, ROW_ADDR, Result, cache::LanceCache, utils::tempfile::TempDir};
     use lance_datagen::{BatchCount, ByteCount, RowCount};
+    use lance_derive::async_trait;
     use lance_file::version::ConcreteFileVersion;
     use lance_io::object_store::ObjectStore;
     use lance_io::stream::{
@@ -2681,16 +2682,15 @@ mod tests {
 
         assert_eq!(expected, res);
 
-        // Whitespace in query
+        // The same trigram on both sides of the space needs only one cold load.
+        let loads = PartLoads::default();
         let res = index
-            .search(
-                &TextQuery::StringContains("nos nos".to_string()),
-                &NoOpMetricsCollector,
-            )
+            .search(&TextQuery::StringContains("nos nos".to_string()), &loads)
             .await
             .unwrap();
         let expected = SearchResult::at_most(RowAddrTreeMap::from_iter([8]));
         assert_eq!(expected, res);
+        assert_eq!(loads.0.load(Ordering::Relaxed), 1);
 
         // No matches
         let res = index
@@ -3206,7 +3206,7 @@ mod tests {
         struct Recording {
             calls: Mutex<Vec<usize>>,
         }
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl BatchRowIdRemapper for Recording {
             async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
                 self.calls.lock().unwrap().push(row_ids.len());

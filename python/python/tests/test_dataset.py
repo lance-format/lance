@@ -1342,6 +1342,26 @@ def test_write_dataset_enable_non_reusable_field_ids(tmp_path: Path, enable: boo
     assert field_ids == {"a": 0, "c": 2 if enable else 1}
 
 
+def test_observed_tag_promotion():
+    uri = f"shared-memory://promotion-{uuid.uuid4()}/table"
+    ds = lance.write_dataset(pa.table({"value": [1]}), uri)
+    peer = lance.write_dataset(pa.table({"value": [2]}), uri, mode="append")
+    ds.tags.create("release", 1, metadata={"owner": "test"})
+    observed = ds.tags.observe("release")
+    assert observed.contents == ds.tags.get("release")
+    peer.tags.observe("release").update(2)
+    with pytest.raises(ValueError, match="release changed"):
+        observed.update(1)
+    assert lance.dataset(uri, version="release").to_table().to_pydict() == {
+        "value": [1, 2]
+    }
+    fresh = ds.tags.observe("release")
+    fresh.close()
+    fresh.close()
+    with pytest.raises(ValueError, match="closed"):
+        fresh.update(1)
+
+
 def test_tag(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
@@ -5426,6 +5446,35 @@ def test_scan_fragment_slices_rejected(tmp_path: Path, options, message):
         dataset.to_table(**options)
 
 
+@pytest.mark.parametrize(
+    "filter_options",
+    [{}, {"filter": "id % 3 = 0"}],
+    ids=["unfiltered", "filtered"],
+)
+def test_plan_splits(tmp_path: Path, filter_options):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(30)}), tmp_path, max_rows_per_file=10
+    )
+    dataset.delete("id < 5")
+    options = {"columns": ["id"], "with_row_address": True, **filter_options}
+    splits = dataset.scanner(**options).plan_splits(max_rows=7)
+    assert len(splits) > 1
+    for split in splits:
+        assert all(isinstance(s, lance.FragmentSlice) for s in split)
+        assert sum(s.row_count for s in split) <= 7
+
+    def row_addrs(**slice_options):
+        table = dataset.to_table(**options, **slice_options)
+        return table["_rowaddr"].to_pylist()
+
+    scanned = [a for split in splits for a in row_addrs(fragment_slices=split)]
+    assert sorted(scanned) == sorted(row_addrs())
+
+    for cap in ("max_rows", "max_bytes"):
+        with pytest.raises(ValueError, match=f"{cap}=0"):
+            dataset.scanner().plan_splits(**{cap: 0})
+
+
 def test_merge_data_legacy(tmp_path: Path):
     tab = pa.table({"a": range(100), "b": range(100)})
     lance.write_dataset(
@@ -6135,6 +6184,23 @@ def test_delete_data(tmp_path: Path):
     assert dataset.count_rows() > 0
     dataset.delete("true")
     assert dataset.count_rows() == 0
+
+
+@pytest.mark.parametrize(
+    "predicate", ["id = 1", pc.field("id") == 1], ids=["sql", "arrow"]
+)
+def test_delete_commit_message(tmp_path: Path, predicate):
+    dataset = lance.write_dataset(pa.table({"id": [0, 1, 2]}), tmp_path)
+
+    assert dataset.delete(predicate, commit_message="Remove row 1") == {
+        "num_deleted_rows": 1
+    }
+
+    reopened = lance.dataset(tmp_path)
+    assert reopened.to_table().to_pydict() == {"id": [0, 2]}
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Remove row 1"
+    }
 
 
 def test_delete_rejects_trailing_clause(tmp_path: Path):

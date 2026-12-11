@@ -17,7 +17,9 @@ use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, StorageOptions, StorageOptionsAccessor, WrappingObjectStore,
 };
 use lance_table::feature_flags::ensure_can_read_manifest;
-use lance_table::format::{BasePath, DataFile, Fragment, IndexMetadata, Manifest, pb};
+use lance_table::format::{
+    BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
+};
 use lance_table::io::{
     commit::{CommitHandler, ManifestLocation, VERSIONS_DIR},
     manifest::read_manifest,
@@ -673,24 +675,94 @@ impl<'a> TableView<'a> {
     }
 
     /// Look up the fragment with `id` in the manifest.
-    ///
-    /// `Manifest::fragments` is kept sorted by id, so this binary searches
-    /// rather than scanning. Two kinds of manifest predate that invariant and
-    /// are still readable: those written before fragments were forced into id
-    /// order (Lance 0.10 and earlier), and those with duplicate fragment ids
-    /// (Lance 0.16 and earlier). Neither is rejected on read, so the search
-    /// result is checked and a scan takes over when it does not match --
-    /// returning some other fragment's data would be silent corruption.
     pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
         if !u32::try_from(id).is_ok_and(|id| self.state.fragment_bitmap.contains(id)) {
             return None;
         }
-        let fragments = self.manifest.fragments.as_slice();
-        let index = fragments.partition_point(|fragment| fragment.id < id);
-        match fragments.get(index) {
-            Some(fragment) if fragment.id == id => Some(fragment),
-            _ => fragments.iter().find(|fragment| fragment.id == id),
+        self.manifest.find_present_fragment(id)
+    }
+
+    /// Look up fragments for the given ids.
+    ///
+    /// The ids do not need to be sorted or deduplicated.
+    pub fn find_fragments<'b>(
+        &'b self,
+        ids: &'b [u32],
+    ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
+        ids.iter().map(|&id| {
+            if !self.state.fragment_bitmap.contains(id) {
+                return None;
+            }
+            let index = self.state.fragment_bitmap.rank(id) as usize - 1;
+            self.manifest
+                .fragments
+                .get(index)
+                .filter(|fragment| fragment.id == u64::from(id))
+                .or_else(|| self.manifest.find_present_fragment(u64::from(id)))
+        })
+    }
+
+    /// Count live rows in this snapshot.
+    pub async fn count_rows(&self) -> Result<usize> {
+        let trust_metadata = self.manifest.writer_version.is_some();
+        let mut num_rows = 0;
+        let mut need_io = Vec::new();
+        for fragment in self.iter_fragments() {
+            if trust_metadata
+                && !fragment.files.is_empty()
+                && let Some(rows) = fragment.num_rows()
+            {
+                num_rows += rows;
+            } else {
+                need_io.push(fragment);
+            }
         }
+        if need_io.is_empty() {
+            return Ok(num_rows);
+        }
+        let table = Arc::new(self.to_table());
+        let fragments: Vec<FileFragment> = need_io
+            .into_iter()
+            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
+            .collect();
+        stream::iter(fragments)
+            .map(|fragment| async move { fragment.live_rows().await })
+            .buffer_unordered(16)
+            .try_fold(num_rows, |total, rows| {
+                futures::future::ready(Ok(total + rows))
+            })
+            .await
+    }
+
+    /// Count deleted rows in this snapshot.
+    pub async fn count_deleted_rows(&self) -> Result<usize> {
+        let mut deleted_rows = 0;
+        let mut need_io = Vec::new();
+        for fragment in self.iter_fragments() {
+            match &fragment.deletion_file {
+                None => {}
+                Some(DeletionFile {
+                    num_deleted_rows: Some(num_deleted),
+                    ..
+                }) => deleted_rows += *num_deleted,
+                Some(_) => need_io.push(fragment),
+            }
+        }
+        if need_io.is_empty() {
+            return Ok(deleted_rows);
+        }
+        let table = Arc::new(self.to_table());
+        let fragments: Vec<FileFragment> = need_io
+            .into_iter()
+            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
+            .collect();
+        stream::iter(fragments)
+            .map(|fragment| async move { fragment.count_deletions().await })
+            .buffer_unordered(self.state.object_store.io_parallelism())
+            .try_fold(deleted_rows, |total, count| {
+                futures::future::ready(Ok(total + count))
+            })
+            .await
     }
 
     /// Atomically reserve a branch name against an existing version.
@@ -717,7 +789,7 @@ impl<'a> TableView<'a> {
         refs::ensure_clone_source_attached(version_number)?;
         let root = self.refs.root()?;
         let branch_location = root.find_branch(Some(branch))?;
-        let branch_file = refs::branch_contents_path(&root.path, branch);
+        let branch_file = self.branches().contents_path(&root.path, branch);
         if self.state.object_store.exists(&branch_file).await? {
             return Err(Error::RefConflict {
                 message: format!("branch {branch} already exists"),
@@ -1379,25 +1451,12 @@ impl Table {
     /// Persisted counts are used when available and trustworthy. Older
     /// fragments can require I/O to read file metadata and deletions.
     pub async fn count_rows(&self) -> Result<usize> {
-        let trust_metadata = self.manifest.writer_version.is_some();
-        let table = Arc::new(self.clone());
-        let mut num_rows = 0;
-        let mut need_io = Vec::new();
-        for fragment in self.iter_fragments() {
-            if trust_metadata
-                && !fragment.files.is_empty()
-                && let Some(rows) = fragment.num_rows()
-            {
-                num_rows += rows;
-            } else {
-                need_io.push(FileFragment::new(table.clone(), fragment.clone()));
-            }
-        }
-        stream::iter(need_io)
-            .map(|fragment| async move { fragment.live_rows().await })
-            .buffer_unordered(16)
-            .try_fold(num_rows, |total, rows| async move { Ok(total + rows) })
-            .await
+        self.view().count_rows().await
+    }
+
+    /// Count deleted rows in this snapshot.
+    pub async fn count_deleted_rows(&self) -> Result<usize> {
+        self.view().count_deleted_rows().await
     }
 
     /// Ids of the fragments in this version.

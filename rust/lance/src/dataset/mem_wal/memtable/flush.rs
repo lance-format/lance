@@ -1652,7 +1652,7 @@ mod tests {
         fail: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl SsTableWarmer for CountingWarmer {
         async fn warm(&self, _path: &str) -> Result<()> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

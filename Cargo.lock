@@ -3282,7 +3282,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsst"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "rand 0.9.5",
@@ -4667,7 +4667,7 @@ checksum = "e037a2e1d8d5fdbd49b16a4ea09d5d6401c1f29eca5ff29d03d3824dba16256a"
 
 [[package]]
 name = "lance"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "all_asserts",
  "approx",
@@ -4721,6 +4721,7 @@ dependencies = [
  "lance-core",
  "lance-datafusion",
  "lance-datagen",
+ "lance-derive",
  "lance-encoding",
  "lance-file",
  "lance-geo",
@@ -4780,7 +4781,7 @@ dependencies = [
 
 [[package]]
 name = "lance-arrow"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4807,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "lance-bitpacking"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrayref",
  "bitpacking",
@@ -4818,7 +4819,7 @@ dependencies = [
 
 [[package]]
 name = "lance-core"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4862,7 +4863,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4888,6 +4889,7 @@ dependencies = [
  "lance-core",
  "lance-datafusion-exec",
  "lance-datagen",
+ "lance-derive",
  "lance-jsonb",
  "log",
  "pin-project",
@@ -4899,7 +4901,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion-exec"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4917,6 +4919,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datagen",
+ "lance-derive",
  "lance-io",
  "lance-jsonb",
  "log",
@@ -4928,7 +4931,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datagen"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4948,8 +4951,9 @@ dependencies = [
 
 [[package]]
 name = "lance-derive"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
+ "async-trait",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4957,7 +4961,7 @@ dependencies = [
 
 [[package]]
 name = "lance-encoding"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -5000,7 +5004,7 @@ dependencies = [
 
 [[package]]
 name = "lance-examples"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "all_asserts",
  "arrow",
@@ -5026,7 +5030,7 @@ dependencies = [
 
 [[package]]
 name = "lance-file"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -5044,6 +5048,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datagen",
+ "lance-derive",
  "lance-encoding",
  "lance-io",
  "lance-testing",
@@ -5065,7 +5070,7 @@ dependencies = [
 
 [[package]]
 name = "lance-geo"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5086,6 +5091,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datafusion-exec",
+ "lance-derive",
  "lance-index",
  "lance-index-core",
  "lance-io",
@@ -5106,7 +5112,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "approx",
  "arc-swap",
@@ -5149,9 +5155,11 @@ dependencies = [
  "lance-datafusion",
  "lance-datafusion-exec",
  "lance-datagen",
+ "lance-derive",
  "lance-encoding",
  "lance-file",
  "lance-index-core",
+ "lance-index-utils",
  "lance-io",
  "lance-jsonb",
  "lance-linalg",
@@ -5189,7 +5197,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index-core"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5201,6 +5209,7 @@ dependencies = [
  "datafusion-expr",
  "futures",
  "lance-core",
+ "lance-derive",
  "lance-io",
  "lance-select",
  "prost-types",
@@ -5211,8 +5220,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lance-index-utils"
+version = "16.0.0-beta.14"
+dependencies = [
+ "lance-index-core",
+ "lance-select",
+ "roaring",
+ "rstest",
+]
+
+[[package]]
 name = "lance-io"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5230,6 +5249,7 @@ dependencies = [
  "http 1.5.0",
  "io-uring",
  "lance-core",
+ "lance-derive",
  "lance-namespace",
  "lance-testing",
  "libc",
@@ -5269,7 +5289,7 @@ dependencies = [
 
 [[package]]
 name = "lance-jsonb"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -5290,7 +5310,7 @@ dependencies = [
 
 [[package]]
 name = "lance-linalg"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "approx",
  "argminmax",
@@ -5313,12 +5333,13 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow",
  "async-trait",
  "bytes",
  "lance-core",
+ "lance-derive",
  "lance-namespace-reqwest-client",
  "serde",
  "serde_json",
@@ -5327,7 +5348,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace-datafusion"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5335,6 +5356,7 @@ dependencies = [
  "dashmap",
  "datafusion",
  "lance",
+ "lance-derive",
  "lance-namespace",
  "lance-namespace-impls",
  "tempfile",
@@ -5343,7 +5365,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace-impls"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -5362,6 +5384,7 @@ dependencies = [
  "hmac 0.12.1",
  "lance",
  "lance-core",
+ "lance-derive",
  "lance-index",
  "lance-io",
  "lance-linalg",
@@ -5405,11 +5428,11 @@ dependencies = [
 
 [[package]]
 name = "lance-protos"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 
 [[package]]
 name = "lance-select"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -5426,7 +5449,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -5446,6 +5469,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datagen",
+ "lance-derive",
  "lance-file",
  "lance-io",
  "lance-select",
@@ -5475,7 +5499,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table-runtime"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -5496,6 +5520,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datagen",
+ "lance-derive",
  "lance-encoding",
  "lance-file",
  "lance-io",
@@ -5523,7 +5548,7 @@ dependencies = [
 
 [[package]]
 name = "lance-test-macros"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5532,7 +5557,7 @@ dependencies = [
 
 [[package]]
 name = "lance-testing"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5545,7 +5570,7 @@ dependencies = [
 
 [[package]]
 name = "lance-tokenizer"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "frostem",
  "icu_segmenter",
@@ -5559,7 +5584,7 @@ dependencies = [
 
 [[package]]
 name = "lance-tools"
-version = "16.0.0-beta.13"
+version = "16.0.0-beta.14"
 dependencies = [
  "arrow-array",
  "chrono",

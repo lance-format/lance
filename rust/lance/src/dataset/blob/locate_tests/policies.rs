@@ -8,9 +8,9 @@ use crate::dataset::{DatasetBuilder, ReadParams, WriteParams};
 use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use arrow_array::{RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema;
-use async_trait::async_trait;
 use futures::stream::BoxStream;
 use lance_core::utils::tempfile::TempStdDir;
+use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
 use lance_io::object_store::{
     ChainedWrappingObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
@@ -468,8 +468,27 @@ async fn test_unregistered_external_blob_policy(
                 .unwrap_err()
         };
         assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
-        assert!(err.to_string().contains("base_id=0"), "{err}");
-        assert!(err.to_string().contains("registered storage base"), "{err}");
+        let message = err.to_string();
+        assert!(
+            message.contains("External blob with base_id=0 is not allowed"),
+            "{err}"
+        );
+        assert!(message.contains("registered storage base"), "{err}");
+        if service_deny {
+            assert!(message.contains("not allowed by this session"), "{err}");
+            assert!(
+                !message.contains("allow_external_blob_outside_bases"),
+                "{err}"
+            );
+        } else {
+            for hint in [
+                "by default starting in Lance v16",
+                "authorize its prefix with base_store_params",
+                "For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters",
+            ] {
+                assert!(message.contains(hint), "missing {hint:?} in {err}");
+            }
+        }
     }
     assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
     assert_eq!(provider.tracker.stats().read_iops, 0);

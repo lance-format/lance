@@ -134,12 +134,7 @@ async fn read_spilled_column(
         column_indices: vec![column_index],
     };
 
-    // Resolved through `data_file_dir` rather than `data_dir` so a shallow
-    // clone, which rewrites `base_id` on every referenced file, still finds it.
-    let path = table
-        .data_file_dir(data_file)?
-        .join(data_file.path.as_str());
-    let object_store = table.object_store(data_file.base_id).await?;
+    let (object_store, path) = table.view().resolve_data_file_location(data_file).await?;
     let scheduler = ScanScheduler::new(
         object_store.clone(),
         SchedulerConfig::max_bandwidth(&object_store),

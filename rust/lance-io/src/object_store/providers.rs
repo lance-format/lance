@@ -70,7 +70,7 @@ pub enum CommitHandlerType {
     Unsafe,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
 
@@ -459,6 +459,7 @@ impl ObjectStoreRegistry {
             store.apply_table_scope(root, None)?;
         }
         let mutation_backend = store.selected_mutation_backend();
+        let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
         // Providers only know the explicit parameter; the storage option is
         // applied here so every store honours it the same way.
         if let Some(block_size) = params.resolved_block_size()? {
@@ -497,6 +498,7 @@ impl ObjectStoreRegistry {
             external.inner = store.io_tracker.wrap("", external.inner.clone());
         }
         store.inner = store.io_tracker.wrap("", store.inner);
+        store.set_opendal_path_encoding(uses_opendal_path_encoding);
         store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
         if let Some(kind) = mutation_backend
             && !store.has_wrapper()
@@ -922,7 +924,7 @@ mod tests {
     #[derive(Debug)]
     struct DummyProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for DummyProvider {
         async fn new_store(
             &self,
@@ -936,7 +938,7 @@ mod tests {
     #[derive(Debug)]
     struct StableStorageOptionsProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl StorageOptionsProvider for StableStorageOptionsProvider {
         async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
             Ok(None)
@@ -950,7 +952,7 @@ mod tests {
     #[derive(Debug)]
     struct SchedulerModeIgnoringStoreProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for SchedulerModeIgnoringStoreProvider {
         async fn new_store(
             &self,
@@ -964,7 +966,7 @@ mod tests {
     /// A lister that exists only to be handed to a wrapper.
     struct StubLister;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl PaginatedListStore for StubLister {
         async fn list_paginated(
             &self,
@@ -979,7 +981,7 @@ mod tests {
     #[derive(Debug)]
     struct PaginatedProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for PaginatedProvider {
         async fn new_store(
             &self,
@@ -1290,7 +1292,7 @@ mod tests {
         fail: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for SlowProvider {
         async fn new_store(
             &self,
@@ -1534,7 +1536,7 @@ mod tests {
             _registry: Arc<ObjectStoreRegistry>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl StorageOptionsProvider for RegistryHoldingStorageOptionsProvider {
             async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
                 Ok(None)
@@ -1593,7 +1595,7 @@ mod tests {
     #[derive(Debug)]
     struct UnsafeMemoryProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for UnsafeMemoryProvider {
         async fn new_store(
             &self,

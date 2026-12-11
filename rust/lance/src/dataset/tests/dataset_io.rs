@@ -12,13 +12,14 @@ use std::time::Duration;
 use std::vec;
 
 use super::dataset_common::{create_file, require_send};
+use super::dataset_versioning::FixedMemoryStoreProvider;
 
 use crate::dataset::WriteDestination;
 use crate::dataset::WriteMode::Overwrite;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
-use crate::dataset::transaction::Operation;
+use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
 use crate::dataset::{
     DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
@@ -525,6 +526,107 @@ async fn test_create_data_file_uses_base_object_store() {
 }
 
 #[tokio::test]
+async fn test_native_data_file_path_scan_and_cleanup() {
+    check_data_file_path_scan_and_cleanup(ObjectStore::memory(), false).await;
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn test_opendal_data_file_path_scan_and_cleanup() {
+    check_data_file_path_scan_and_cleanup(ObjectStore::opendal_memory_for_test(), true).await;
+}
+
+async fn check_data_file_path_scan_and_cleanup(store: ObjectStore, opendal: bool) {
+    let store = Arc::new(store);
+    let session = Arc::new(Session::default());
+    session
+        .store_registry()
+        .insert("memory", Arc::new(FixedMemoryStoreProvider(store.clone())));
+    let uri = "memory:///table";
+    let input = arrow_array::record_batch!(("id", Int32, [0, 1])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+        uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let nested = Path::parse("table/data/shard/part.lance").unwrap();
+    let flat = if opendal {
+        Path::parse("table/data/shard%252Fpart.lance").unwrap()
+    } else {
+        Path::parse("table/data/shard%2Fpart.lance").unwrap()
+    };
+    for (path, value) in [(&nested, 11), (&flat, 22)] {
+        let batch = arrow_array::record_batch!(("id", Int32, [value])).unwrap();
+        let mut writer = lance_file::versions::v2_2::create_writer(
+            store.create(path).await.unwrap(),
+            dataset.schema().clone(),
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+    }
+    let sidecar = Path::from("table/data/part/00000000000000000000000000000000.blob");
+    store.put(&sidecar, b"sidecar contents").await.unwrap();
+    let (live, orphan, value) = if opendal {
+        (&nested, &flat, 11)
+    } else {
+        (&flat, &nested, 22)
+    };
+    let file = dataset
+        .create_data_file("shard/part.lance", None)
+        .await
+        .unwrap();
+    assert_eq!(file.path, "shard/part.lance");
+    assert_eq!(
+        dataset.resolve_data_file_location(&file).await.unwrap().1,
+        *live
+    );
+    let read_version = dataset.version_id();
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(Transaction::new(
+            read_version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(0, file)],
+                data_change: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut dataset = DatasetBuilder::from_uri(uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+    let expected = arrow_array::record_batch!(("id", Int32, [value, 1])).unwrap();
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+    dataset
+        .cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
+        .await
+        .unwrap();
+    assert!(store.exists(live).await.unwrap());
+    assert!(!store.exists(orphan).await.unwrap());
+    assert!(store.exists(&sidecar).await.unwrap());
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+
+    let version = dataset.version_id();
+    let cloned = dataset
+        .deep_clone("memory:///clone", version, None)
+        .await
+        .unwrap();
+    assert_eq!(cloned.scan().try_into_batch().await.unwrap(), expected);
+}
+
+#[tokio::test]
 async fn test_create_data_file_rejects_nested_schema_mismatch() {
     let dataset_uri = format!(
         "memory://test_create_data_file_rejects_nested_schema_mismatch/{}",
@@ -975,7 +1077,7 @@ impl std::fmt::Display for DelayedDeletionReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for DelayedDeletionReadStore {
     async fn put_opts(
         &self,
@@ -3308,7 +3410,7 @@ struct RotatingStorageOptionsProvider {
     fetches: Arc<AtomicUsize>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl StorageOptionsProvider for RotatingStorageOptionsProvider {
     async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
@@ -3332,7 +3434,7 @@ struct CredentialCheckingProvider {
     expired: Arc<AtomicBool>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for CredentialCheckingProvider {
     async fn new_store(
         &self,
@@ -3398,7 +3500,7 @@ impl std::fmt::Display for CredentialCheckingStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for CredentialCheckingStore {
     async fn put_opts(
         &self,
@@ -5530,7 +5632,7 @@ async fn test_dataset_uri_roundtrips() {
 #[derive(Debug)]
 struct ErroringCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_table::io::commit::CommitHandler for ErroringCommitHandler {
     async fn resolve_latest_location(
         &self,
@@ -5676,6 +5778,60 @@ async fn test_get_fragment_on_legacy_manifest(#[case] ids: Vec<u64>) {
         );
     }
     assert!(dataset.get_fragment(4).is_none());
+}
+
+#[rstest]
+#[case::unsorted(vec![3, 1, 2, 0])]
+#[case::duplicate_ids(vec![0, 0, 2, 3])]
+#[tokio::test]
+async fn test_get_frags_from_ordered_ids_returns_requested_id_on_legacy_manifest(
+    #[case] ids: Vec<u64>,
+) {
+    let data = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(10), BatchCount::from(4));
+    let mut dataset = Dataset::write(
+        data,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let by_id: HashMap<u64, Fragment> = dataset
+        .manifest
+        .fragments
+        .iter()
+        .map(|fragment| (fragment.id, fragment.clone()))
+        .collect();
+    let fragments: Vec<Fragment> = ids.iter().map(|id| by_id[id].clone()).collect();
+    install_fragments(&mut dataset, fragments);
+
+    let rank_misses = ids.iter().any(|id| {
+        let index = dataset.table_state.fragment_bitmap.rank(*id as u32) as usize - 1;
+        dataset
+            .manifest
+            .fragments
+            .get(index)
+            .map(|fragment| fragment.id)
+            != Some(*id)
+    });
+    assert!(
+        rank_misses,
+        "fixture ids {ids:?} must put a requested id at a different position than bitmap rank"
+    );
+
+    let requested: Vec<u32> = ids.iter().map(|id| *id as u32).collect();
+    let resolved = dataset.get_frags_from_ordered_ids(&requested);
+    assert_eq!(resolved.len(), requested.len());
+    for (id, fragment) in requested.iter().zip(resolved) {
+        let fragment = fragment.expect("fragment id is present in the manifest");
+        assert_eq!(fragment.id(), *id as usize);
+    }
+    assert!(dataset.get_frags_from_ordered_ids(&[4])[0].is_none());
 }
 
 async fn write_tiny_dataset(uri: &str) -> Dataset {

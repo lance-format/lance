@@ -27,7 +27,7 @@ struct FileSystemDirOperations {
 }
 
 #[cfg(any(windows, test, feature = "test-util"))]
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl LocalDirOperations for FileSystemDirOperations {
     fn directory_to_filesystem(&self, path: &Path) -> Result<std::path::PathBuf> {
         // This maps directory prefixes, which may themselves end in '#<digits>'.
@@ -142,7 +142,7 @@ mod windows {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for FileStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
@@ -185,6 +185,7 @@ impl ObjectStoreProvider for FileStoreProvider {
                 },
                 Arc::downgrade(&inner),
             )),
+            opendal_path_encoding: None,
             commit_handler_type: cfg!(windows)
                 .then(|| (CommitHandlerType::Rename, Arc::downgrade(&inner))),
             inner,
