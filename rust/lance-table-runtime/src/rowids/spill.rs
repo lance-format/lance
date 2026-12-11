@@ -681,19 +681,28 @@ mod tests {
     #[test]
     fn direct_decode_requires_default_options_and_bounded_pages() {
         let mut options = FileReaderOptions::default();
-        let mut ranges = vec![0..ROW_ID_DIRECT_PAGE_MAX_ROWS];
+        let ranges = [
+            0..ROW_ID_DIRECT_PAGE_MAX_ROWS,
+            ROW_ID_DIRECT_PAGE_MAX_ROWS..2 * ROW_ID_DIRECT_PAGE_MAX_ROWS + 1,
+        ];
         assert!(!admit_direct_page_decode(&mut options, false, None));
         assert!(!admit_direct_page_decode(&mut options, false, Some(&[])));
-        assert!(!admit_direct_page_decode(&mut options, true, Some(&ranges)));
-        ranges.push(ROW_ID_DIRECT_PAGE_MAX_ROWS..2 * ROW_ID_DIRECT_PAGE_MAX_ROWS + 1);
+        assert!(!admit_direct_page_decode(
+            &mut options,
+            true,
+            Some(&ranges[..1])
+        ));
         assert!(!admit_direct_page_decode(
             &mut options,
             false,
             Some(&ranges)
         ));
         assert_eq!(options.decoder_config.inline_scheduling, None);
-        ranges.pop();
-        assert!(admit_direct_page_decode(&mut options, false, Some(&ranges)));
+        assert!(admit_direct_page_decode(
+            &mut options,
+            false,
+            Some(&ranges[..1])
+        ));
         assert_eq!(options.decoder_config.inline_scheduling, Some(true));
     }
 
