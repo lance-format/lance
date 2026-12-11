@@ -253,7 +253,7 @@ pub async fn relocate_tagged_entry_for_clone(
     }).await
 }
 
-pub(crate) async fn relocate_tagged_entry_from_table(
+pub async fn relocate_tagged_entry_from_table(
     source: &Table,
     entry: &IndexMetadata,
     base_remap: CloneBaseRemap,

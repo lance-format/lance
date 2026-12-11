@@ -84,7 +84,7 @@ pub async fn commit_new_dataset(
 /// store: a caller that wrote files before committing reclaims them only when
 /// this attempt's manifest is conclusively absent.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn commit_new_dataset_with_publication(
+pub async fn commit_new_dataset_with_publication(
     object_store: &ObjectStore,
     source_store: Option<&ObjectStore>,
     commit_handler: &Arc<dyn CommitHandler>,
@@ -258,7 +258,7 @@ pub(crate) async fn commit_new_dataset_with_publication(
                 .await?;
             let section: pb::IndexSection =
                 lance_io::utils::read_message(reader.as_ref(), index_section_pos).await?;
-            let contract = CoveringContract::of(&source_manifest);
+            let contract = CoveringContract::of(source_manifest);
             section
                 .indices
                 .into_iter()
