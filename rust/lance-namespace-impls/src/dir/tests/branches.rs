@@ -664,15 +664,13 @@ async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, br
         .await
         .unwrap();
     let fork_version = main.version_id();
-    let branch_ds = main
+    let mut branch_ds = main
         .create_branch(branch, fork_version, None)
         .await
         .unwrap();
-    let branch_uri = branch_ds.uri().to_string();
-    append_scalar_version(&branch_uri, 100).await;
+    append_scalar_version(&mut branch_ds, 100).await;
 
     // Stage a manifest by copying one of the branch's existing manifests.
-    let branch_ds = Dataset::open(&branch_uri).await.unwrap();
     let versions_dir = branch_ds.versions_dir();
     let store = branch_ds.object_store(None).await.unwrap();
     let existing = store
@@ -746,11 +744,10 @@ async fn test_external_manifest_store_resolves_branch_from_base_path() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await; // main: version 1
-    let branch_uri = create_branch_with_commits(&namespace, "users", "exp", 2).await;
+    let branch_ds = create_branch_with_commits(&namespace, "users", "exp", 2).await;
 
     let namespace = Arc::new(namespace);
     let table_id = vec!["users".to_string()];
-    let branch_ds = Dataset::open(&branch_uri).await.unwrap();
     let branch_base = branch_ds.branch_location().path;
     let root_base = branch_ds.branch_location().find_main().unwrap().path;
     let store = LanceNamespaceExternalManifestStore::new(
@@ -1435,9 +1432,9 @@ async fn test_batch_delete_table_versions_main_v2() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await; // version 1
-    let main_uri = open_dataset(&namespace, "users").await.uri().to_string();
-    append_scalar_version(&main_uri, 100).await; // version 2
-    append_scalar_version(&main_uri, 200).await; // version 3
+    let mut main = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main, 100).await; // version 2
+    append_scalar_version(&mut main, 200).await; // version 3
 
     let before = list_versions(&namespace, "users", None).await.unwrap();
     assert!(before.len() >= 3);
@@ -1479,9 +1476,9 @@ async fn test_batch_delete_end_is_exclusive() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await; // version 1
-    let main_uri = open_dataset(&namespace, "users").await.uri().to_string();
-    append_scalar_version(&main_uri, 100).await; // version 2
-    append_scalar_version(&main_uri, 200).await; // version 3
+    let mut main = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main, 100).await; // version 2
+    append_scalar_version(&mut main, 200).await; // version 3
 
     let before = list_versions(&namespace, "users", None).await.unwrap();
     let min_v = before.iter().map(|v| v.version).min().unwrap();
@@ -2383,8 +2380,8 @@ async fn test_create_branch_from_other_branch() {
     // dev: forked at v1, one append (ids 100, 101) -> dev v2
     create_branch_with_commits(&namespace, "users", "dev", 1).await;
     // Diverge main to the same version number with different content.
-    let main_ds = open_dataset(&namespace, "users").await;
-    append_scalar_version(main_ds.uri(), 500).await; // main v2: + ids [500, 501]
+    let mut main_ds = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main_ds, 500).await; // main v2: + ids [500, 501]
 
     namespace
         .create_table_branch(CreateTableBranchRequest {
