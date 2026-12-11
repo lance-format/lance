@@ -16,7 +16,11 @@ Pages are designed so readers can fetch contiguous row ranges with a small and p
 
 The file layer does not bundle table-level statistics or query-side indices into the base file structure. Those capabilities are defined as separate index formats so they can evolve independently of the core file container.
 
-The file layer only stores and decodes data; higher-level operations such as filtering and projection are the responsibility of the query engine. As an optimization, a reader may provide hints about the data before decoding it, which can be used to skip redundant work. It is up to the query engine to ensure its results are correct regardless of the presence of these hints.
+The file layer is also not involved in computation. Bringing a compute engine into the file reader would introduce significant complexity and be a poor separation of concerns.  However, applying compute to compressed (or partially decoded) data is often desired.
+
+For example, we may be able to look at a dictionary encoded page (or portion of a page), given a filter, and realize quickly (by looking at the dictionary) that the region cannot possibly satisfy the filter. This would allow us to skip the decode entirely.
+
+This can be achieved through various hooks in the decoding process. Compute engines can wire into these hooks to examine data before it is decoded and provide hints to the decoded (such as "you can skip this section"). For example, a pre-filtering hook in dictionary decoding allows for the optimization described in the previous paragraph. Since callers provide these hooks this allows the caller to continue to own computation of the data, while still allowing for efficient decoding.
 
 ### Encodings as Extensions, Not Built-Ins
 

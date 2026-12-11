@@ -769,9 +769,7 @@ opaque compression technique which would limit its usability (e.g. in a full zip
 it before any structural encoding takes place. This allows us to place the dictionary in the search cache for
 random access.
 
-It also lets a reader give the dictionary to the query engine as a hint before decoding the page, so the engine can
-skip pages where the dictionary does not contain values it is filtering for.
-See [Functional Decomposition](index.md#functional-decomposition) for how the responsibilities are split.
+Computing on the dictionary is often a way to accelerate certain filters. For example, if a filter is `X CONTAINS (1, 2, 3)` and the dictionary only has `[4, 5]` then we know the filter is false and we can skip the data. Since dictionaries are simply plain Arrow arrays a decoder may either return the data in dictionary form or prompt the caller with the dictionary as a hint (see [Functional Decomposition](index.md#functional-decomposition) for more details).
 
 ### Struct Packing
 
