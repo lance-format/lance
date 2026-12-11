@@ -428,9 +428,11 @@ impl Session {
     /// with, and the readers of one query share its permission to go over the
     /// limit, so give each execution its own task context.
     ///
-    /// Supported query-time index loads reserve their estimated size when they
-    /// miss the cache, and keep it while the query uses data the cache does
-    /// not keep in RAM. Entries already in RAM need no reservation.
+    /// Supported query-time index loads reserve their estimated size for entries
+    /// not already resident in RAM. If the cache does not retain the data in RAM,
+    /// the query holds the read reservation while using it. IVF partitions and
+    /// full-text posting lists release the read reservation after loading when
+    /// the task pool already accounts for them during scoring.
     ///
     /// It limits what reads admit, not the process's memory. It does not
     /// count operators after the scan such as sorts and joins, or output a
