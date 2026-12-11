@@ -8,10 +8,14 @@ use crate::dataset::transaction::{
 use crate::dataset::{CommitBuilder, DatasetBuilder, InsertBuilder, UncommittedMergeInsert};
 use crate::session::Session;
 use arrow_array::record_batch;
+use futures::future::BoxFuture;
 use lance_core::ROW_ADDR;
 use lance_core::utils::address::RowAddress;
+use lance_table::io::commit::{CommitError, CommitLease, CommitLock};
+use lance_table::rowids::version::write_dataset_versions;
 use lance_table::rowids::write_row_ids;
 use roaring::RoaringBitmap;
+use std::sync::Mutex;
 
 const REWRITTEN: i32 = 46;
 const OVERLAID: i32 = 47;
@@ -585,4 +589,216 @@ async fn row_rewrite_rebase_preserves_overlay_lineage(
         assert_column_value(&rewritten, REWRITTEN, "j", 101).await;
         rewritten.validate().await.unwrap();
     }
+}
+
+#[rstest]
+#[case::disjoint_rows(Some(UpdateMode::RewriteRows), false)]
+#[case::disjoint_legacy_rows(None, false)]
+#[case::overlapping_rows(Some(UpdateMode::RewriteRows), true)]
+#[tokio::test]
+async fn two_row_rewrites_rebase_over_an_overlay(
+    #[case] mode: Option<UpdateMode>,
+    #[case] overlap: bool,
+) {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dataset = spilled_parent(uri).await;
+    let target = dataset
+        .manifest
+        .fragments
+        .iter()
+        .map(|f| f.id)
+        .max()
+        .unwrap();
+    let keys = fragment_keys(&dataset, target, &[0, 1, 2]).await;
+    let first_key = keys[0];
+    let second_key = if overlap { first_key } else { keys[1] };
+    let overlaid_key = keys[2];
+    let mut expected = by_key(&collect_rows(&dataset).await);
+    let mut first = stage_update(&dataset, first_key, MergeInsertWriteMode::RewriteRows).await;
+    let mut second = stage_update(&dataset, second_key, MergeInsertWriteMode::RewriteRows).await;
+    for staged in [&mut first, &mut second] {
+        let Operation::Update {
+            update_mode,
+            updated_fragments,
+            ..
+        } = &mut staged.transaction.operation
+        else {
+            panic!("expected Update");
+        };
+        assert!(matches!(updated_fragments.as_slice(), [fragment] if fragment.id == target));
+        *update_mode = mode.clone();
+    }
+
+    let overlay = stage_overlay(&dataset, overlaid_key).await;
+    let overlaid = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version().version,
+            Operation::DataOverlay {
+                groups: vec![overlay],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    expected.get_mut(&overlaid_key).unwrap().2 = overlaid.version().version;
+
+    let first_result = commit_update(dataset.clone(), first).await.unwrap();
+    expected.get_mut(&first_key).unwrap().2 = first_result.version().version;
+    let second_result = commit_update(dataset, second).await;
+    let result = if overlap {
+        assert!(matches!(
+            second_result.unwrap_err(),
+            Error::RetryableCommitConflict { .. }
+        ));
+        fresh_parent(uri).await
+    } else {
+        let second_result = second_result.unwrap();
+        assert_eq!(
+            second_result.version().version,
+            first_result.version().version + 1
+        );
+        expected.get_mut(&second_key).unwrap().2 = second_result.version().version;
+        assert_column_value(&second_result, second_key, "j", 101).await;
+        second_result
+    };
+    assert_eq!(by_key(&collect_rows(&result).await), expected);
+    assert_column_value(&result, first_key, "j", 101).await;
+    assert_column_value(&result, overlaid_key, "k", 102).await;
+    result.validate().await.unwrap();
+}
+
+#[tokio::test]
+async fn row_rewrite_conflicts_with_an_independent_stamp_on_a_retained_row() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dataset = spilled_parent(uri).await;
+    let fragment = dataset.manifest.fragments.last().unwrap();
+    let offsets: Vec<_> = (0..fragment.physical_rows.unwrap() as u32).collect();
+    let keys = fragment_keys(&dataset, fragment.id, &offsets).await;
+    let mut expected = by_key(&collect_rows(&dataset).await);
+    let mut first = stage_update(&dataset, keys[0], MergeInsertWriteMode::RewriteRows).await;
+    let second = stage_update(&dataset, keys[1], MergeInsertWriteMode::RewriteRows).await;
+    let Operation::Update {
+        update_mode,
+        updated_fragments,
+        ..
+    } = &mut first.transaction.operation
+    else {
+        panic!("expected Update");
+    };
+    let [postimage] = updated_fragments.as_mut_slice() else {
+        panic!("expected one retained fragment");
+    };
+    assert_eq!(postimage.id, fragment.id);
+    assert_eq!(postimage.files, fragment.files);
+    let next_version = dataset.version().version + 1;
+    let mut stamps: Vec<_> = keys.iter().map(|key| expected[key].2).collect();
+    stamps[1] = next_version;
+    *update_mode = None;
+    postimage.last_updated_at_version_meta = Some(RowDatasetVersionMeta::Inline(
+        write_dataset_versions(&RowDatasetVersionSequence::from_versions(&stamps)).into(),
+    ));
+
+    let first_result = commit_update(dataset.clone(), first).await.unwrap();
+    assert_eq!(first_result.version().version, next_version);
+    expected.get_mut(&keys[0]).unwrap().2 = next_version;
+    expected.get_mut(&keys[1]).unwrap().2 = next_version;
+    assert_eq!(by_key(&collect_rows(&first_result).await), expected);
+
+    let error = commit_update(dataset, second).await.unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error:?}"
+    );
+    let latest = fresh_parent(uri).await;
+    assert_eq!(latest.version().version, next_version);
+    assert_eq!(by_key(&collect_rows(&latest).await), expected);
+}
+
+struct PublishRace(Mutex<Option<BoxFuture<'static, ()>>>);
+
+impl std::fmt::Debug for PublishRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishRace").finish_non_exhaustive()
+    }
+}
+
+struct TestLease;
+
+#[lance_derive::async_trait]
+impl CommitLease for TestLease {
+    async fn release(&self, _: bool) -> std::result::Result<(), CommitError> {
+        Ok(())
+    }
+}
+
+#[lance_derive::async_trait]
+impl CommitLock for PublishRace {
+    type Lease = TestLease;
+
+    async fn lock(&self, _: u64) -> std::result::Result<Self::Lease, CommitError> {
+        let race = self.0.lock().unwrap().take();
+        if let Some(race) = race {
+            race.await;
+            return Err(CommitError::CommitConflict);
+        }
+        Ok(TestLease)
+    }
+}
+
+async fn commit_overlay_for(dataset: &Dataset, key: i32) -> Dataset {
+    let group = stage_overlay(dataset, key).await;
+    CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version().version,
+            Operation::DataOverlay {
+                groups: vec![group],
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn row_rewrite_checks_the_concurrent_rewrites_parent_on_publication_retry() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dataset = spilled_parent(uri).await;
+    let read_version = dataset.version().version;
+    let fragment = dataset.manifest.fragments.last().unwrap();
+    let keys = fragment_keys(&dataset, fragment.id, &[0, 1, 2, 3]).await;
+    let (first_key, second_key, first_overlay, last_overlay) = (keys[0], keys[1], keys[2], keys[3]);
+    let mut expected = by_key(&collect_rows(&dataset).await);
+    let first = stage_update(&dataset, first_key, MergeInsertWriteMode::RewriteRows).await;
+    let second = stage_update(&dataset, second_key, MergeInsertWriteMode::RewriteRows).await;
+    let race = PublishRace(Mutex::new(Some(Box::pin(async move {
+        // B's publication loses to this sequence. A carries C's stamp. The
+        // latest parent also carries D's stamp, which A could never have read.
+        commit_overlay_for(&dataset, first_overlay).await;
+        let rewritten = commit_update(dataset, first).await.unwrap();
+        commit_overlay_for(&rewritten, last_overlay).await;
+    }))));
+    let racing = DatasetBuilder::from_uri(uri)
+        .with_version(read_version)
+        .with_session(Arc::new(Session::default()))
+        .with_commit_handler(Arc::new(race))
+        .load()
+        .await
+        .unwrap();
+
+    let result = commit_update(racing, second).await.unwrap();
+    assert_eq!(result.version().version, read_version + 4);
+    for (key, delta, field, value) in [
+        (first_overlay, 1, "k", 102),
+        (first_key, 2, "j", 101),
+        (last_overlay, 3, "k", 102),
+        (second_key, 4, "j", 101),
+    ] {
+        expected.get_mut(&key).unwrap().2 = read_version + delta;
+        assert_column_value(&result, key, field, value).await;
+    }
+    assert_eq!(by_key(&collect_rows(&result).await), expected);
+    result.validate().await.unwrap();
 }

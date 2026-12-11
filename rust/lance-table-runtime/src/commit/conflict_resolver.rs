@@ -419,10 +419,7 @@ fn overlay_group_coverage(group: &DataOverlayGroup) -> RoaringBitmap {
 }
 
 fn is_deletion_only_post_image(staged: &Fragment, read: &Fragment) -> bool {
-    staged.physical_rows == read.physical_rows
-        && staged.files == read.files
-        && staged.row_id_meta == read.row_id_meta
-        && staged.created_at_version_meta == read.created_at_version_meta
+    staged_update::same_row_layout(read, staged)
         && staged.last_updated_at_version_meta == read.last_updated_at_version_meta
 }
 

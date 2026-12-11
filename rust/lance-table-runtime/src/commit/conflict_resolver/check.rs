@@ -271,6 +271,18 @@ impl<'a> TransactionRebase<'a> {
         other: &Transaction,
         version: u64,
     ) -> Result<()> {
+        let moves_rows = |operation: &Operation| {
+            matches!(
+                operation,
+                Operation::Update {
+                    update_mode: Some(UpdateMode::RewriteRows) | None,
+                    new_fragments,
+                    ..
+                } if !new_fragments.is_empty()
+            )
+        };
+        let check_inherited_stamps =
+            moves_rows(&self.transaction.operation) && moves_rows(&other.operation);
         for id in removed_fragment_ids {
             if self.modified_fragment_ids.contains(id) {
                 return Err(self.retryable_conflict_err(other, version));
@@ -286,6 +298,16 @@ impl<'a> TransactionRebase<'a> {
             };
             if self.affected_rows.is_none() || !staged_update::same_row_layout(original, updated) {
                 return Err(self.retryable_conflict_err(other, version));
+            }
+            if original.last_updated_at_version_meta != updated.last_updated_at_version_meta {
+                let Some(history) = self
+                    .row_history
+                    .as_mut()
+                    .filter(|_| check_inherited_stamps && original.row_id_meta.is_some())
+                else {
+                    return Err(self.retryable_conflict_err(other, version));
+                };
+                history.require_inherited_stamp(version, updated);
             }
             *needs_rewrite |= updated.deletion_file != original.deletion_file;
         }
