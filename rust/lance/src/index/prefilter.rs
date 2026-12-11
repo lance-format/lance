@@ -600,7 +600,7 @@ impl DatasetPreFilter {
     /// `fragments`, blocking any row from a fragment not in the set.
     ///
     /// `force_address_domain` has the same meaning as in
-    /// [`Self::new_with_filter_future`].
+    /// `Self::new_with_filter_future`.
     pub fn create_restricted_deletion_mask(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
