@@ -378,12 +378,12 @@ impl BloomFilterIndex {
 
         for i in 0..num_blocks {
             let bloom_filter_bytes = if bloom_filter_data_col.is_valid(i) {
-                bloom_filter_data_col.value(i).to_vec()
+                bloom_filter_data_col.value(i)
             } else {
-                Vec::new()
+                &[]
             };
 
-            let bloom_filter = Sbbf::new(&bloom_filter_bytes).map_err(|e| {
+            let bloom_filter = Sbbf::new(bloom_filter_bytes).map_err(|e| {
                 Error::invalid_input(format!("Failed to deserialize bloom filter: {:?}", e))
             })?;
 
