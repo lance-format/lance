@@ -188,20 +188,40 @@ async fn read_catch_up_manifest(
     Ok(sections)
 }
 
+/// What the catch-up keeps of a version besides its transaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    Transaction,
+    /// Its manifest too, for a [`Tracer`].
+    Manifest,
+    /// The latest version's manifest, indices, and the snapshot binding them.
+    Snapshot,
+}
+
+impl Keep {
+    fn is_latest(self) -> bool {
+        self == Self::Snapshot
+    }
+
+    fn keeps_manifest(self) -> bool {
+        self != Self::Transaction
+    }
+}
+
 async fn load_transaction_input(
     dataset: &Table,
     location: &ManifestLocation,
     source: TransactionReadSource,
-    is_latest: bool,
-    keeps_manifest: bool,
+    keep: Keep,
 ) -> Result<TransactionInput> {
     let state = &dataset.state;
+    let is_latest = keep.is_latest();
     if let TransactionReadSource::SessionCache = source
         && let Some(key) = CatchUpTransactionKey::new(dataset, location)
         && let Some(cached) = state.metadata_cache.get_with_key(&key).await
         && cached.store.ptr_eq(&key.store)
     {
-        let manifest = if keeps_manifest {
+        let manifest = if keep.keeps_manifest() {
             cached.manifest.as_ref().and_then(Weak::upgrade)
         } else {
             None
@@ -304,10 +324,10 @@ async fn finish_transaction(
     location: &ManifestLocation,
     input: TransactionInput,
     source: TransactionReadSource,
-    is_latest: bool,
-    keeps_manifest: bool,
+    keep: Keep,
 ) -> Result<FinishedTransaction> {
     let state = &dataset.state;
+    let is_latest = keep.is_latest();
     let verified = match input {
         TransactionInput::Cached {
             transaction,
@@ -377,7 +397,7 @@ async fn finish_transaction(
             .session
             .observe_index_metadata(&sections.manifest, indices);
     }
-    let manifest = keeps_manifest.then(|| Arc::new(sections.manifest));
+    let manifest = keep.keeps_manifest().then(|| Arc::new(sections.manifest));
     if is_verified && matches!(source, TransactionReadSource::SessionCache) {
         // Ordinary cache keys can coincide across independent backing stores.
         // Keep read results under the key tied to this store allocation.
@@ -461,31 +481,21 @@ fn load_new_transactions(
         .map_ok(move |location| {
             let latest_tx = latest_tx.take();
             async move {
-                let is_latest = latest_tx.is_some();
-                let input = load_transaction_input(
-                    dataset,
-                    &location,
-                    source,
-                    is_latest,
-                    is_latest || keeps_manifests,
-                )
-                .await?;
-                Ok((location, input, latest_tx))
+                let keep = if latest_tx.is_some() {
+                    Keep::Snapshot
+                } else if keeps_manifests {
+                    Keep::Manifest
+                } else {
+                    Keep::Transaction
+                };
+                let input = load_transaction_input(dataset, &location, source, keep).await?;
+                Ok((location, input, keep, latest_tx))
             }
         })
         .try_buffer_unordered(stage_parallelism);
     let transactions = manifests
-        .map_ok(move |(location, input, latest_tx)| async move {
-            let is_latest = latest_tx.is_some();
-            let mut finished = finish_transaction(
-                dataset,
-                &location,
-                input,
-                source,
-                is_latest,
-                is_latest || keeps_manifests,
-            )
-            .await?;
+        .map_ok(move |(location, input, keep, latest_tx)| async move {
+            let mut finished = finish_transaction(dataset, &location, input, source, keep).await?;
             if let (Some(latest_tx), Some(latest)) = (latest_tx, finished.latest.take()) {
                 let _ = latest_tx.send(latest);
             }
