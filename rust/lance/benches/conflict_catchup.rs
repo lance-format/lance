@@ -8,7 +8,7 @@
 //! commits (appends, row and whole-fragment deletes, compactions, index
 //! optimizes; all named operations, half action sets, or all action sets),
 //! and the job commits through [`CommitBuilder`] from a process of its own:
-//! a fresh session with the default caches. Its first attempt loses a race
+//! a fresh session with no metadata cache (see `CATCHUP_CACHE`). Its first attempt loses a race
 //! to one more commit, so it also pays for a retry. The store is the local
 //! file system, so wall time leaves out object store latency; the reads it
 //! would pay for are counted instead.
@@ -1127,7 +1127,7 @@ impl Case {
             })),
             ..Default::default()
         };
-        // A process of its own, with the default caches.
+        // A process of its own.
         // Through the object store API, not the local file shortcut, so
         // every read is counted.
         let uri = format!("file-object-store://{}", self.fixture.uri);

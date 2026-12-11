@@ -47,9 +47,9 @@ const ROWS_PER_FRAGMENT: u32 = 16;
 /// deletes the last row of the first `JOB_DELETES`.
 const JOB_FRAGMENTS: Range<u64> = 0..8;
 const JOB_DELETES: u64 = 4;
-/// The reads of one manifest: its tail, the rest, the transaction and the
-/// index sections. What a named job over named commits, as before action
-/// sets, reads per version.
+/// The reads one version costs at most: its tail, the rest, and the
+/// transaction and index sections (a named job over named commits reads all
+/// four).
 const READS_PER_MANIFEST: u64 = 4;
 /// Index metadata reads, which do not grow with the versions caught up on.
 const INDEX_READS: u64 = 8;
@@ -701,7 +701,8 @@ impl History {
     }
 }
 
-/// What the job's commit read, held and repeated.
+/// What the job's commit read, how much it traced, and how often it checked
+/// the window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Cost {
     /// Manifests read through, by reads that reached the end of the file. A

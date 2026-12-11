@@ -1158,13 +1158,13 @@ async fn test_a_retry_repairs_coverage_as_one_attempt_would() {
         RemoveFragment::new_unchecked(ActionRef::Committed(0), true),
     )]);
     let read = dataset.manifest.clone();
-    let mut since = read.as_ref().clone();
-    since.version = 2;
-    Arc::make_mut(&mut since.fragments)[0]
+    let mut with_overlay = read.as_ref().clone();
+    with_overlay.version = 2;
+    Arc::make_mut(&mut with_overlay.fragments)[0]
         .overlays
         .push(overlay);
-    let since = Arc::new(since);
-    let mut latest = since.as_ref().clone();
+    let with_overlay = Arc::new(with_overlay);
+    let mut latest = with_overlay.as_ref().clone();
     latest.version = 3;
     latest.fragments = Arc::new(latest.fragments[1..].to_vec());
     let latest = Arc::new(latest);
@@ -1175,31 +1175,36 @@ async fn test_a_retry_repairs_coverage_as_one_attempt_would() {
         new_indices[0].fragment_bitmap.clone().unwrap()
     };
 
-    let mut once = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
+    let mut one_attempt = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
         .await
         .unwrap();
-    once.record_history(
-        CommittedHistory::of(vec![read.clone(), since.clone(), latest.clone()]).unwrap(),
+    one_attempt.record_history(
+        CommittedHistory::of(vec![read.clone(), with_overlay.clone(), latest.clone()]).unwrap(),
     );
-    once.check_txns(&read, &latest, &[(2, &overlaid), (3, &removed)])
+    one_attempt
+        .check_txns(&read, &latest, &[(2, &overlaid), (3, &removed)])
         .unwrap();
-    once.repair_index_coverage();
+    one_attempt.repair_index_coverage();
 
     let mut first = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
         .await
         .unwrap();
-    first.record_history(CommittedHistory::of(vec![read.clone(), since.clone()]).unwrap());
-    first.check_txns(&read, &since, &[(2, &overlaid)]).unwrap();
+    first.record_history(CommittedHistory::of(vec![read.clone(), with_overlay.clone()]).unwrap());
+    first
+        .check_txns(&read, &with_overlay, &[(2, &overlaid)])
+        .unwrap();
     first.repair_index_coverage();
     let mut retry = TransactionRebase::try_new(&dataset, first.transaction.clone(), None)
         .await
         .unwrap();
-    retry.record_history(CommittedHistory::of(vec![since.clone(), latest.clone()]).unwrap());
-    retry.check_txns(&since, &latest, &[(3, &removed)]).unwrap();
+    retry.record_history(CommittedHistory::of(vec![with_overlay.clone(), latest.clone()]).unwrap());
+    retry
+        .check_txns(&with_overlay, &latest, &[(3, &removed)])
+        .unwrap();
     retry.repair_index_coverage();
 
-    assert_eq!(coverage(&once), RoaringBitmap::from_iter([1u32]));
-    assert_eq!(coverage(&retry), coverage(&once));
+    assert_eq!(coverage(&one_attempt), RoaringBitmap::from_iter([1u32]));
+    assert_eq!(coverage(&retry), coverage(&one_attempt));
 }
 
 /// Commit each transaction in turn on top of `dataset`, each read at the

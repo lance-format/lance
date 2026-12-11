@@ -42,8 +42,7 @@ pub struct CommittedSince<'a> {
 /// That is all the repair reads of the versions between the read and the
 /// latest: a covered fragment still live is compared from where it first
 /// appears to the latest, and one removed is judged by what it carried when
-/// it left. So it holds what the commits touched, never a manifest per
-/// version.
+/// it left.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct FragmentTrace {
     created: HashMap<u64, Fragment>,
@@ -115,8 +114,8 @@ pub struct Tracer {
     since: Arc<Manifest>,
     latest: Arc<Manifest>,
     trace: FragmentTrace,
-    /// The manifests a neighbour of which is still to come, by version, with
-    /// whether the pair below and the pair above them have been folded.
+    /// Manifests still waiting on a neighbour, by version, with which of their
+    /// adjacent pairs are folded.
     pending: BTreeMap<u64, Pending>,
     /// The versions reported without their manifest, to arrive later.
     unseen: Vec<ManifestLocation>,
@@ -124,8 +123,8 @@ pub struct Tracer {
 
 struct Pending {
     manifest: Arc<Manifest>,
-    has_below: bool,
-    has_above: bool,
+    folded_below: bool,
+    folded_above: bool,
 }
 
 impl Tracer {
@@ -133,8 +132,9 @@ impl Tracer {
     pub fn new(since: Arc<Manifest>) -> Self {
         let pending = Pending {
             manifest: since.clone(),
-            has_below: true,
-            has_above: false,
+            // The window starts here: nothing below to fold.
+            folded_below: true,
+            folded_above: false,
         };
         Self {
             latest: since.clone(),
@@ -145,6 +145,7 @@ impl Tracer {
         }
     }
 
+    /// Fold in a manifest of the window, in any order.
     pub fn arrive(&mut self, manifest: Arc<Manifest>) {
         let version = manifest.version;
         if version > self.latest.version {
@@ -154,8 +155,8 @@ impl Tracer {
             version,
             Pending {
                 manifest,
-                has_below: false,
-                has_above: false,
+                folded_below: false,
+                folded_above: false,
             },
         );
         if let Some(below) = version.checked_sub(1) {
@@ -170,8 +171,8 @@ impl Tracer {
         self.unseen.push(location);
     }
 
-    /// Where the versions [missed](Self::miss) since the last call are, in
-    /// version order, so arriving them in turn folds each as it lands.
+    /// The locations of the versions [missed](Self::miss) since the last call,
+    /// sorted so arriving them in order folds each at once.
     pub fn take_unseen(&mut self) -> Vec<ManifestLocation> {
         let mut unseen = std::mem::take(&mut self.unseen);
         unseen.sort_by_key(|location| location.version);
@@ -185,16 +186,16 @@ impl Tracer {
         };
         self.trace.observe(&before.manifest, &after.manifest);
         if let Some(before) = self.pending.get_mut(&lower) {
-            before.has_above = true;
+            before.folded_above = true;
         }
         if let Some(after) = self.pending.get_mut(&upper) {
-            after.has_below = true;
+            after.folded_below = true;
         }
         for version in [lower, upper] {
             if self
                 .pending
                 .get(&version)
-                .is_some_and(|pending| pending.has_below && pending.has_above)
+                .is_some_and(|pending| pending.folded_below && pending.folded_above)
             {
                 self.pending.remove(&version);
             }
@@ -207,7 +208,7 @@ impl Tracer {
         let mut pending = self.pending.into_values();
         if let Some(mut before) = pending.next() {
             for after in pending {
-                if !after.has_below {
+                if !after.folded_below {
                     self.trace.observe(&before.manifest, &after.manifest);
                 }
                 before = after;

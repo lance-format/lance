@@ -322,10 +322,9 @@ mod init;
 pub(crate) mod message;
 mod staged_update;
 
-/// What a commit's conflict resolution held and repeated, for the catch-up
-/// cost tests, which drive it through the public commit path and so cannot
-/// inspect the rebase itself. Per thread: a test's commit runs on its own
-/// runtime thread.
+/// Counters for the catch-up cost tests, which commit through the public path
+/// and can't inspect the rebase. Thread-local because each test commits on its
+/// own runtime thread.
 #[cfg(any(test, feature = "test-util"))]
 pub mod probe {
     use std::cell::Cell;

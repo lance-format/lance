@@ -536,6 +536,8 @@ async fn tracing_a_catch_up_reads_no_evicted_manifest() {
         .try_collect()
         .await
         .unwrap();
+    // Keep each version's transaction but not its manifest, as a session that
+    // evicted the manifests would.
     read.state.metadata_cache.0.clear().await;
     for location in &locations {
         let (_, transaction) = committed

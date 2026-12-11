@@ -633,7 +633,8 @@ async fn check_commit_window<'a>(
         TransactionReadSource::SessionCache
     };
     // Traced as the catch-up reads each manifest, so the coverage repair need
-    // not load or hold them all again.
+    // not load or hold them all again. Whether the repair runs depends on what
+    // committed, known only after the catch-up.
     let mut tracer = conflict_resolver::adds_index_coverage(&transaction)
         .then(|| Tracer::new(checked_since.clone()));
     let (dataset, other_transactions, latest_location) =

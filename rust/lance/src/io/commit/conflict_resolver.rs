@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use lance_select::RowAddrTreeMap;
-use lance_table::transaction::coverage_repair::CommittedHistory;
+use lance_table::transaction::coverage_repair::Tracer;
 use lance_table::transaction::{TaggedRewriteAssembly, Transaction};
 use lance_table_runtime::commit::conflict_resolver as runtime;
 
@@ -84,16 +84,14 @@ impl<'a> TransactionRebase<'a> {
         committed: &[(u64, &Transaction)],
     ) -> Result<()> {
         if !committed.is_empty() && self.0.needs_committed_history(committed) {
-            let mut history = vec![since.manifest.clone()];
+            let mut tracer = Tracer::new(since.manifest.clone());
             for &(version, _) in committed {
                 if version != latest.manifest.version {
-                    history.push(latest.checkout_version(version).await?.manifest.clone());
+                    tracer.arrive(latest.checkout_version(version).await?.manifest.clone());
                 }
             }
-            history.push(latest.manifest.clone());
-            if let Some(history) = CommittedHistory::of(history) {
-                self.0.record_history(history);
-            }
+            tracer.arrive(latest.manifest.clone());
+            self.0.record_history(tracer.finish());
         }
         self.0
             .check_txns(&since.manifest, &latest.manifest, committed)
