@@ -767,7 +767,7 @@ async fn test_ivf_sq_and_ivf_flat_default_colocation_single_get_and_parity() {
                 vec![128, 128, 128, 128],
                 "{label}: deterministic centroids must yield 4 balanced 128-row partitions"
             );
-            let mut bss_lz4_pages = 0usize;
+            let mut compressed_pages = 0usize;
             for page in aux_reader.metadata().column_infos[1].page_infos.iter() {
                 if let PageEncoding::Planar(layout) = &page.encoding {
                     let mut enc = match layout.values.as_ref().unwrap().codec.as_ref() {
@@ -782,22 +782,28 @@ async fn test_ivf_sq_and_ivf_flat_default_colocation_single_get_and_parity() {
                     while let Some(Compression::FixedSizeList(list)) = &enc.compression {
                         enc = list.values.as_deref().unwrap();
                     }
-                    if let Some(Compression::General(g)) = &enc.compression
-                        && matches!(
-                            g.values.as_deref().and_then(|v| v.compression.as_ref()),
-                            Some(Compression::ByteStreamSplit(_))
-                        )
-                        && g.compression.as_ref().unwrap().scheme()
-                            == CompressionScheme::CompressionAlgorithmLz4
-                    {
-                        bss_lz4_pages += 1;
+                    let is_v23_compressed = match &enc.compression {
+                        Some(Compression::General(g)) => {
+                            matches!(
+                                g.values.as_deref().and_then(|v| v.compression.as_ref()),
+                                Some(Compression::ByteStreamSplit(_))
+                            ) && g.compression.as_ref().unwrap().scheme()
+                                == CompressionScheme::CompressionAlgorithmLz4
+                        }
+                        Some(Compression::ShiftedBitpacking(s)) => {
+                            s.compressed_bits_per_value < s.uncompressed_bits_per_value
+                        }
+                        _ => false,
+                    };
+                    if is_v23_compressed {
+                        compressed_pages += 1;
                     }
                 }
             }
             assert_eq!(
-                bss_lz4_pages,
+                compressed_pages,
                 aux_reader.metadata().column_infos[1].page_infos.len(),
-                "{label}: every v2.3 IVF_FLAT auxiliary.idx vector page must use BSS+LZ4, got {:?}",
+                "{label}: every v2.3 IVF_FLAT auxiliary.idx vector page must use v2.3 compression (BSS+LZ4 or ShiftedBitpacking), got {:?}",
                 aux_reader.metadata().column_infos[1]
                     .page_infos
                     .iter()
