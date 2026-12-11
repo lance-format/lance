@@ -189,6 +189,16 @@ fn validate_snapshot_range(
     Ok(())
 }
 
+#[cfg(any(
+    test,
+    feature = "aws",
+    feature = "azure",
+    feature = "gcp",
+    feature = "goosefs",
+    feature = "oss",
+    feature = "tencent",
+    feature = "tos",
+))]
 pub(in crate::object_store) fn finish_opendal_store(
     operator: Operator,
     max_retries: usize,

@@ -10,7 +10,9 @@ use lance_core::error::{Error, Result};
 use lance_derive::async_trait;
 use object_store::{CredentialProvider, Result as ObjectStoreResult};
 
-use crate::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
+use crate::object_store::StorageOptionsAccessor;
+#[cfg(any(test, feature = "aws"))]
+use crate::object_store::StorageOptionsProvider;
 
 #[cfg(feature = "aws")]
 use object_store::aws::AwsCredential as ObjectStoreAwsCredential;
@@ -58,13 +60,13 @@ impl<T> NamespaceCredentialsProvider<T> {
     }
 
     // Public through the `aws` alias `DynamicStorageOptionsCredentialProvider`.
-    #[cfg_attr(not(feature = "aws"), allow(dead_code))]
+    #[cfg(any(test, feature = "aws"))]
     pub fn from_provider(provider: Arc<dyn StorageOptionsProvider>) -> Self {
         Self::new(Arc::new(StorageOptionsAccessor::with_provider(provider)))
     }
 
     // Public through the `aws` alias `DynamicStorageOptionsCredentialProvider`.
-    #[cfg_attr(not(feature = "aws"), allow(dead_code))]
+    #[cfg(feature = "aws")]
     pub fn from_provider_with_initial(
         provider: Arc<dyn StorageOptionsProvider>,
         initial_options: HashMap<String, String>,
