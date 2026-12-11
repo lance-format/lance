@@ -374,6 +374,12 @@ enum MutationBackend {
         external_tag_coordination: bool,
     },
     ETag,
+    Memory,
+    // Requires Lance's transport: a custom connector could replay a write below the SDK guard.
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    SinglePutGeneration {
+        use_version_id: bool,
+    },
     #[cfg(feature = "aws")]
     OpenDalS3,
 }
@@ -1687,7 +1693,7 @@ impl ObjectStore {
         path: &Path,
     ) -> object_store::Result<Option<(Bytes, object_store::UpdateVersion)>> {
         let if_match: Option<String> = match self.selected_mutation_backend() {
-            Some(MutationBackend::ETag) => None,
+            Some(MutationBackend::ETag | MutationBackend::Memory) => None,
             #[cfg(feature = "aws")]
             Some(MutationBackend::OpenDalS3) => {
                 // The OpenDAL bridge can obtain metadata and bytes in separate
@@ -1705,6 +1711,45 @@ impl ObjectStore {
             }
             _ => return Ok(None),
         };
+        self.read_update_version(path, if_match).await.map(Some)
+    }
+
+    /// Read a document with a per-write generation for [Self::replace_if_current].
+    /// Returns `None` when a backend can reuse a validator for identical writes.
+    pub async fn read_for_generation_update(
+        &self,
+        path: &Path,
+    ) -> object_store::Result<Option<(Bytes, object_store::UpdateVersion)>> {
+        let use_version_id = match self.selected_mutation_backend() {
+            Some(MutationBackend::Memory) => false,
+            #[cfg(any(feature = "gcp", feature = "azure"))]
+            Some(MutationBackend::SinglePutGeneration { use_version_id }) => use_version_id,
+            _ => return Ok(None),
+        };
+        let (bytes, version) = self.read_update_version(path, None).await?;
+        let valid = if use_version_id {
+            version
+                .version
+                .as_deref()
+                .and_then(|s| s.parse::<std::num::NonZeroU64>().ok())
+                .is_some()
+        } else {
+            version.e_tag.as_deref().is_some_and(strong_etag)
+        };
+        if !valid {
+            return Err(object_store::Error::Generic {
+                store: "ObjectStore",
+                source: format!("missing or invalid generation for {path}").into(),
+            });
+        }
+        Ok(Some((bytes, version)))
+    }
+
+    async fn read_update_version(
+        &self,
+        path: &Path,
+        if_match: Option<String>,
+    ) -> object_store::Result<(Bytes, object_store::UpdateVersion)> {
         let options = object_store::GetOptions {
             if_match: if_match.clone(),
             ..Default::default()
@@ -1734,13 +1779,13 @@ impl ObjectStore {
                 source: format!("missing ETag for conditional update of {path}").into(),
             });
         }
-        Ok(Some((
+        Ok((
             bytes,
             object_store::UpdateVersion {
                 e_tag: meta.e_tag,
                 version: meta.version,
             },
-        )))
+        ))
     }
 
     /// Replace a document using the validator from [Self::read_for_update].
@@ -1753,6 +1798,24 @@ impl ObjectStore {
         version: object_store::UpdateVersion,
     ) -> object_store::Result<WriteResult> {
         let options = object_store::PutOptions::from(PutMode::Update(version));
+        #[cfg(any(feature = "gcp", feature = "azure"))]
+        if matches!(
+            self.selected_mutation_backend(),
+            Some(MutationBackend::SinglePutGeneration { .. })
+        ) {
+            // Multipart completion need not implement the single PUT's precondition.
+            let limit = crate::object_writer::initial_upload_size();
+            if payload.content_length() > limit {
+                return Err(object_store::Error::NotSupported {
+                    source: format!("conditional replacement of {path} exceeds the single PUT threshold of {limit} bytes").into(),
+                });
+            }
+            let mut options = options;
+            options
+                .extensions
+                .insert(throttle::GenerationPut::default());
+            return self.put_payload_opts(path, payload, options).await;
+        }
         #[cfg(feature = "aws")]
         if matches!(self.scheme(), "s3" | "s3+ddb") && self.selected_mutation_backend().is_some() {
             let mut options = options;
@@ -3260,6 +3323,27 @@ impl ObjectStore {
         self.inner.read_dir_all(dir_path, unmodified_since)
     }
 
+    /// Check that the backend can list a directory before a recursive delete.
+    /// Native directory deletion does not require a listing.
+    #[doc(hidden)]
+    pub async fn preflight_remove_dir_all(&self, path: &Path) -> Result<()> {
+        if let Some(scope) = &self.table_scope {
+            scope.check(path)?;
+        }
+        if self.local_dir_operations.is_some()
+            || (self.has_absolute_local_mapping() && self.is_local())
+        {
+            return Ok(());
+        }
+        match self.inner.list(Some(path)).try_next().await {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(object_store::Error::NotSupported { source }) => {
+                Err(Error::not_supported_source(source))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Remove a directory recursively.
     pub async fn remove_dir_all(&self, dir_path: impl Into<Path>) -> Result<()> {
         let path = dir_path.into();
@@ -4072,6 +4156,156 @@ mod tests {
     };
     use rstest::rstest;
     use serial_test::serial;
+
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    #[rstest]
+    #[cfg_attr(
+        feature = "gcp",
+        case::gcs("gs://bucket/tag", "x-goog-if-generation-match", "17")
+    )]
+    #[cfg_attr(
+        feature = "azure",
+        case::azure("az://container/tag", "if-match", "\"write-17\"")
+    )]
+    #[tokio::test]
+    async fn test_cloud_generation_update(
+        #[case] uri: &str,
+        #[case] condition: &str,
+        #[case] validator: &str,
+    ) {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method},
+        };
+        let server = MockServer::start().await;
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("google_base_url".into(), server.uri()),
+                    ("google_storage_token".into(), "token".into()),
+                    ("azure_storage_account_name".into(), "account".into()),
+                    ("azure_storage_endpoint".into(), server.uri()),
+                    ("azure_skip_signature".into(), "true".into()),
+                    ("allow_http".into(), "true".into()),
+                    ("use_opendal".into(), "false".into()),
+                    ("client_max_retries".into(), "2".into()),
+                    ("client_backoff_init_ms".into(), "1".into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let (store, path) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            uri,
+            &params,
+        )
+        .await
+        .unwrap();
+        let response = ResponseTemplate::new(200)
+            .insert_header("last-modified", "Tue, 05 Nov 2024 15:01:15 GMT")
+            .insert_header("etag", "\"write-17\"")
+            .insert_header("x-goog-generation", "17")
+            .set_body_bytes("old");
+        Mock::given(method("GET"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(header(condition, validator))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (body, version) = store
+            .read_for_generation_update(&path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.as_ref(), b"old");
+        let chunk = Bytes::from_static(&[0; 65536]);
+        let count = crate::object_writer::initial_upload_size() / chunk.len() + 1;
+        let large = std::iter::repeat_n(chunk, count).collect::<PutPayload>();
+        assert!(matches!(
+            store
+                .replace_if_current(&path, large, version.clone())
+                .await,
+            Err(object_store::Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            store
+                .replace_if_current(&path, "new".into(), version.clone())
+                .await,
+            Err(object_store::Error::Precondition { .. })
+        ));
+        server.verify().await;
+        server.reset().await;
+        // A gateway can lose the success response after the new generation is visible.
+        let published = Arc::new(AtomicBool::new(false));
+        let object = published.clone();
+        Mock::given(method("PUT"))
+            .and(header(condition, validator))
+            .respond_with(move |request: &wiremock::Request| {
+                assert_eq!(request.body.as_slice(), b"new");
+                if object.swap(true, Ordering::Relaxed) {
+                    ResponseTemplate::new(412)
+                } else {
+                    ResponseTemplate::new(504)
+                }
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(move |_: &wiremock::Request| {
+                assert!(published.load(Ordering::Relaxed));
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", "Tue, 05 Nov 2024 15:01:15 GMT")
+                    .insert_header("etag", "\"write-18\"")
+                    .insert_header("x-goog-generation", "18")
+                    .set_body_bytes("new")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = store
+            .replace_if_current(&path, "new".into(), version)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, object_store::Error::Generic { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .as_ref(),
+            b"new"
+        );
+        server.verify().await;
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", "Tue, 05 Nov 2024 15:01:15 GMT")
+                    .insert_header(
+                        "etag",
+                        if uri.starts_with("gs:") {
+                            "\"content\""
+                        } else {
+                            "*"
+                        },
+                    )
+                    .set_body_bytes("old"),
+            )
+            .mount(&server)
+            .await;
+        assert!(store.read_for_generation_update(&path).await.is_err());
+    }
     use std::env::set_current_dir;
     use std::fmt::{Display, Formatter};
     use std::fs::{create_dir_all, write};

@@ -3582,7 +3582,11 @@ impl LanceNamespace for ManifestNamespace {
                     .await?;
                 let table_uri = Self::construct_full_uri(&self.root, &info.location)?;
 
-                // Delete from manifest first
+                // Keep the registration if the backend cannot address its directory.
+                self.object_store
+                    .preflight_remove_dir_all(&table_path)
+                    .boxed()
+                    .await?;
                 self.delete_from_manifest(&object_id).boxed().await?;
 
                 // Remove the table directory
