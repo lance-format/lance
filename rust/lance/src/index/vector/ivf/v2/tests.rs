@@ -11475,3 +11475,136 @@ mod direct_consumers_report_row_ids {
         );
     }
 }
+
+/// A legacy row-id-domain vector index keeps taking new data incrementally,
+/// and everything it writes while doing so stays in its own domain.
+///
+/// Unlike the scalar types, a row-id-domain vector segment is extended rather
+/// than rebuilt -- retraining an IVF model is far more expensive than
+/// rebuilding a scalar index. The delta `optimize_indices` appends therefore
+/// joins a row-id-domain index and inherits its `index_version`, so it has to
+/// store row ids and name its identity column `_rowid` to match. Writing a
+/// fresh build's `_rowaddr` under that inherited version leaves a segment
+/// whose column contradicts its version, which
+/// `vector_segments_identity_column_matches_version` refuses at open time.
+///
+/// This is the Rust half of the Python compat case
+/// `VectorRowAddressDomainIndex`, which covers the same sequence against a
+/// segment a released build actually wrote. A precomputed partition map is
+/// what makes a genuine row-id-domain segment reachable in-process: an
+/// in-process relabel would store addresses while claiming ids, which is the
+/// shape this very check exists to reject.
+#[tokio::test]
+async fn legacy_vector_index_is_extended_in_its_own_domain() {
+    use lance_index::vector::ivf::IvfBuildParams;
+
+    const ROWS: usize = 512;
+    const PER_FRAGMENT: usize = 100;
+    let dir = TempStrDir::default();
+    let aux = TempStrDir::default();
+    let (batch, schema) = make_seeded_vector_batch(ROWS);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: PER_FRAGMENT,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(dataset.get_fragments().len() > 1);
+
+    let map = RecordBatch::try_from_iter(vec![
+        (
+            "row_id",
+            Arc::new(UInt64Array::from_iter_values(0..ROWS as u64)) as ArrayRef,
+        ),
+        (
+            "partition",
+            Arc::new(UInt32Array::from(vec![0u32; ROWS])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let map_schema = map.schema();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(map)], map_schema),
+        aux.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let centroids = Arc::new(batch["vector"].as_fixed_size_list().slice(0, 1));
+    let mut ivf = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    ivf.precomputed_partitions_file = Some(aux.as_str().to_owned());
+    let mut params = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+    params.stages[0] = crate::index::vector::StageParams::Ivf(ivf);
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".to_owned()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+
+    /// Every segment of the index must agree on the row-id domain, in both
+    /// what it announces and what its auxiliary file names.
+    async fn assert_all_segments_are_row_id_domain(dataset: &Dataset, stage: &str) {
+        let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+        assert!(!segments.is_empty());
+        for segment in &segments {
+            assert!(
+                !segment.results_are_row_addrs(),
+                "{stage}: segment {} was relabelled address-domain",
+                segment.uuid
+            );
+            let columns = aux_file_columns(dataset, &segment.uuid.to_string()).await;
+            assert!(
+                columns.contains(&ROW_ID.to_string()),
+                "{stage}: segment {} names its identity {columns:?}, not `{ROW_ID}`",
+                segment.uuid
+            );
+        }
+    }
+    assert_all_segments_are_row_id_domain(&dataset, "after create").await;
+
+    // New rows join the legacy index as a delta rather than forcing a retrain.
+    let (more, _) = make_seeded_vector_batch(64);
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(more)], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+        .await
+        .unwrap();
+    assert_all_segments_are_row_id_domain(&dataset, "after optimize").await;
+
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_all_segments_are_row_id_domain(&dataset, "after compact").await;
+
+    // Opening the index at all is the real assertion: a segment whose column
+    // contradicts its version is refused here rather than read as the wrong
+    // numbering system.
+    let query = batch["vector"].as_fixed_size_list().value(ROWS - 1);
+    let found = dataset
+        .scan()
+        .nearest("vector", query.as_ref(), 8)
+        .unwrap()
+        .minimum_nprobes(1)
+        .with_row_id()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(found.num_rows(), 8);
+}

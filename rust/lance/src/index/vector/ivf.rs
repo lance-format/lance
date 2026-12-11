@@ -938,6 +938,15 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
         progress: options.progress.clone(),
         optimize_options: Some(options.clone()),
         target_partition_size,
+        // A segment written here joins the index `existing_sources` belong to
+        // and stores what they store, whether it merges them or is appended
+        // beside them, so it takes their domain rather than a fresh build's.
+        // Appending a row-address delta to a row-id-domain index would leave
+        // one index holding both numbering systems, and -- because the delta
+        // inherits that index's `index_version` -- announcing the wrong one.
+        address_domain: existing_sources
+            .first()
+            .is_none_or(ExistingIndex::stores_row_addrs),
         ..BuildOptions::new(
             dataset.clone(),
             column.to_owned(),

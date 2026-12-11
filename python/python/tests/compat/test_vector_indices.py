@@ -452,7 +452,7 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
       a scalar index, so new rows are ingested as row ids and the merged
       segment keeps the version it had.
     - Stable readers that do not support the updated index must ignore it and
-      answer correctly via a flat KNN scan. Readers from 15.0.0 onward must
+      answer correctly via a flat KNN scan. Readers from 16.0.0 onward must
       use it. Stable writers without the row-address capability must reject
       inserts and unsafe updates without changing the dataset.
 
@@ -464,8 +464,18 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
         self.path = path
 
     def _supports_row_address_index(self) -> bool:
+        """Whether this release's reader understands a vector index stored in
+        the row-address domain.
+
+        Vector was the last builtin type to move, at
+        `VECTOR_ROW_ADDR_DOMAIN_VERSION` (index_version 4) in 16.0.0 -- the
+        same release that moved Inverted, and for the same reason (see
+        `_reader_supports_inverted_row_address_index` in
+        `test_scalar_indices.py`). A 15.x build handles every migrated scalar
+        type and still has to ignore this one as a format from the future.
+        """
         return not self._running_in_old_venv or Version(self.compat_version) >= Version(
-            "15.0.0"
+            "16.0.0"
         )
 
     def create(self):
