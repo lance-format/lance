@@ -513,7 +513,26 @@ async fn test_ivf_sq_and_ivf_flat_default_colocation_single_get_and_parity() {
                 file_version: LanceFileVersion::V2_3,
                 widened_f16: true,
             },
-            VectorIndexParams::ivf_flat(4, MetricType::L2),
+            {
+                let dim = 1024usize;
+                let mut cvals = vec![0.0f32; 4 * dim];
+                for (p, &center) in [-4.0f32, -1.0, 1.0, 4.0].iter().enumerate() {
+                    cvals[p * dim] = center;
+                }
+                let centroids = Arc::new(
+                    FixedSizeListArray::try_new(
+                        Arc::new(Field::new("item", DataType::Float32, false)),
+                        dim as i32,
+                        Arc::new(Float32Array::from(cvals)),
+                        None,
+                    )
+                    .unwrap(),
+                );
+                VectorIndexParams::with_ivf_flat_params(
+                    MetricType::L2,
+                    IvfBuildParams::try_with_centroids(4, centroids).unwrap(),
+                )
+            },
             MetricType::L2,
         ),
         (
@@ -557,17 +576,20 @@ async fn test_ivf_sq_and_ivf_flat_default_colocation_single_get_and_parity() {
                 for i in 0..n {
                     for d in 0..dim {
                         if widened_f16 {
-                            state = state
-                                .wrapping_mul(6_364_136_223_846_793_005)
-                                .wrapping_add(1_442_695_040_888_963_407);
-                            let unit = (state >> 40) as f32 / (1 << 24) as f32 - 0.5;
-                            let cluster_bias = ((i % 4) as f32 - 1.5) * 0.25;
-                            flat.push(
-                                <Float16Type as ArrowPrimitiveType>::Native::from_f32(
-                                    cluster_bias + unit * 0.1,
-                                )
-                                .to_f32(),
-                            );
+                            if d == 0 {
+                                flat.push([-4.0f32, -1.0, 1.0, 4.0][i % 4]);
+                            } else {
+                                state = state
+                                    .wrapping_mul(6_364_136_223_846_793_005)
+                                    .wrapping_add(1_442_695_040_888_963_407);
+                                let unit = (state >> 40) as f32 / (1 << 24) as f32 - 0.5;
+                                flat.push(
+                                    <Float16Type as ArrowPrimitiveType>::Native::from_f32(
+                                        unit * 0.2,
+                                    )
+                                    .to_f32(),
+                                );
+                            }
                         } else {
                             flat.push((((i * 31 + d * 17) % 101) as f32 - 50.0) / 50.0);
                         }
@@ -740,7 +762,12 @@ async fn test_ivf_sq_and_ivf_flat_default_colocation_single_get_and_parity() {
         );
 
         if expect_v23_bss_lz4 {
-            let mut saw_bss_lz4 = false;
+            assert_eq!(
+                rowid_pages,
+                vec![128, 128, 128, 128],
+                "{label}: deterministic centroids must yield 4 balanced 128-row partitions"
+            );
+            let mut bss_lz4_pages = 0usize;
             for page in aux_reader.metadata().column_infos[1].page_infos.iter() {
                 if let PageEncoding::Planar(layout) = &page.encoding {
                     let mut enc = match layout.values.as_ref().unwrap().codec.as_ref() {
@@ -763,13 +790,19 @@ async fn test_ivf_sq_and_ivf_flat_default_colocation_single_get_and_parity() {
                         && g.compression.as_ref().unwrap().scheme()
                             == CompressionScheme::CompressionAlgorithmLz4
                     {
-                        saw_bss_lz4 = true;
+                        bss_lz4_pages += 1;
                     }
                 }
             }
-            assert!(
-                saw_bss_lz4,
-                "{label}: v2.3 IVF_FLAT auxiliary.idx fixture must trigger BSS+LZ4 compression"
+            assert_eq!(
+                bss_lz4_pages,
+                aux_reader.metadata().column_infos[1].page_infos.len(),
+                "{label}: every v2.3 IVF_FLAT auxiliary.idx vector page must use BSS+LZ4, got {:?}",
+                aux_reader.metadata().column_infos[1]
+                    .page_infos
+                    .iter()
+                    .map(|p| &p.encoding)
+                    .collect::<Vec<_>>()
             );
         }
 
