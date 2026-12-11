@@ -32,8 +32,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use lance_core::Result;
+use lance_derive::async_trait;
 use lance_namespace::models::Identity;
 use log::debug;
 use sha2::{Digest, Sha256};

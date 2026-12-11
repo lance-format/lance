@@ -206,11 +206,16 @@ impl Writer {
         Ok(())
     }
 
-    fn ensure_usable(&self) -> Result<()> {
+    fn ensure_writer_healthy(&self) -> Result<()> {
         if self.failed || self.encoding.is_unusable() {
             return Err(unusable_writer_error());
         }
         self.sink.check_not_poisoned()
+    }
+
+    fn ensure_usable(&self) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        self.sink.check_no_active_gbo_stream()
     }
 
     pub fn prepare_for_flush(&mut self) {
@@ -252,6 +257,32 @@ impl Writer {
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
         self.flush_pending().await?;
         self.sink.add_global_buffer(buffer).await
+    }
+
+    /// Queue a global buffer to be written 64B-aligned inside the metadata tail
+    /// (after `FileDescriptor` `GBO[0]` and before column metadata) and return its
+    /// deterministic one-based index.
+    pub fn add_tail_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
+        self.ensure_usable()?;
+        self.sink.add_tail_global_buffer(buffer)
+    }
+
+    /// Begin streaming a 64B-aligned global buffer directly to the underlying writer.
+    pub async fn begin_global_buffer_stream(&mut self) -> Result<u64> {
+        self.flush_pending().await?;
+        self.sink.begin_global_buffer_stream().await
+    }
+
+    /// Append raw bytes to the currently open streamed global buffer.
+    pub async fn write_global_buffer_chunk(&mut self, bytes: &[u8]) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        self.sink.write_global_buffer_chunk(bytes).await
+    }
+
+    /// Finish the currently open streamed global buffer and return its one-based index.
+    pub async fn finish_global_buffer_stream(&mut self) -> Result<u32> {
+        self.ensure_writer_healthy()?;
+        self.sink.finish_global_buffer_stream().await
     }
 
     /// Finish the v2.2 file and close its object writer.

@@ -19,7 +19,7 @@ use object_store::ObjectStoreExt;
 #[derive(Debug)]
 struct RegisteredLatest(Option<ManifestLocation>);
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for RegisteredLatest {
     async fn resolve_latest_location(
         &self,

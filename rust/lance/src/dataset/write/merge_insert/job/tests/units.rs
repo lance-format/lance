@@ -3,13 +3,13 @@
 
 use super::*;
 use arrow_array::{UInt32Array, record_batch};
-use async_trait::async_trait;
 use datafusion::execution::{
     disk_manager::{DiskManagerBuilder, DiskManagerMode},
     memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool},
     runtime_env::RuntimeEnvBuilder,
 };
 use datafusion::{catalog::Session, logical_expr::TableType};
+use lance_derive::async_trait;
 use std::path::Path;
 use tokio::sync::oneshot;
 

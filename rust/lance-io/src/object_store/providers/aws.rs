@@ -328,7 +328,7 @@ impl AwsStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for AwsStoreProvider {
     async fn new_store(
         &self,
@@ -819,7 +819,7 @@ fn to_system_time(time: std::time::SystemTime) -> SystemTime {
     UNIX_EPOCH + duration_since_epoch
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CredentialProvider for AwsCredentialAdapter {
     type Credential = ObjectStoreAwsCredential;
 
@@ -1169,7 +1169,7 @@ mod tests {
         called: AtomicBool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CredentialProvider for MockAwsCredentialsProvider {
         type Credential = ObjectStoreAwsCredential;
 
@@ -2012,7 +2012,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl StorageOptionsProvider for MockStorageOptionsProvider {
         async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
             let count = {

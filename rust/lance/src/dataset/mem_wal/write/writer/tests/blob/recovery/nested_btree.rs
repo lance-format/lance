@@ -136,7 +136,7 @@ struct CachedWarmer {
     completed: AtomicBool,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl SsTableWarmer for CachedWarmer {
     async fn warm(&self, path: &str) -> Result<()> {
         self.cache
@@ -179,7 +179,7 @@ async fn keys(plan: Arc<dyn ExecutionPlan>) -> Vec<i32> {
 #[derive(Debug)]
 struct ScalarDisabled;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl DatasetCache for ScalarDisabled {
     async fn get_or_open(
         &self,

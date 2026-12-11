@@ -71,7 +71,9 @@ pub trait FieldExt {
     /// This is intended for display purposes and not for serialization
     fn to_compact_string(&self, indent: Indentation) -> String;
 
-    /// Check if the field is marked as a packed struct.
+    /// Check if the field is a struct marked as a packed struct.
+    ///
+    /// The packed key has no effect on any other data type.
     ///
     /// See [`FieldEncodingConfig::from_metadata`] for accepted keys and values.
     fn is_packed_struct(&self) -> bool;
@@ -130,7 +132,8 @@ impl FieldExt for Field {
     }
 
     fn is_packed_struct(&self) -> bool {
-        FieldEncodingConfig::from_metadata(self.metadata()).is_packed
+        matches!(self.data_type(), DataType::Struct(_))
+            && FieldEncodingConfig::from_metadata(self.metadata()).is_packed
     }
 
     fn is_blob(&self) -> bool {
@@ -249,6 +252,15 @@ mod tests {
         let field = Field::new("s", DataType::Struct(Default::default()), false)
             .with_metadata(HashMap::from([(key.to_owned(), value.to_owned())]));
         assert!(field.is_packed_struct());
+    }
+
+    #[test]
+    fn test_packed_metadata_on_non_struct() {
+        let item = Field::new("item", DataType::Struct(Default::default()), true);
+        let field = Field::new("l", DataType::List(std::sync::Arc::new(item)), true).with_metadata(
+            HashMap::from([("lance-encoding:packed".to_owned(), "true".to_owned())]),
+        );
+        assert!(!field.is_packed_struct());
     }
 
     #[rstest]

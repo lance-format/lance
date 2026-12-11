@@ -2861,7 +2861,7 @@ async fn legacy_row_id_segment(
         .unwrap()
     {
         Some(files) => lance_table::format::IndexMetadata {
-            files: Some(index_files_to_table(files)),
+            files: Some(files),
             ..segment
         },
         None => segment,
@@ -3942,7 +3942,7 @@ async fn test_fts_identity_column_survives_a_batch_remapped_merge() {
 
     #[derive(Debug)]
     struct IdentityRemapper;
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BatchRowIdRemapper for IdentityRemapper {
         async fn remap_row_ids(&self, ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
             Ok(ids.iter().copied().map(Some).collect())

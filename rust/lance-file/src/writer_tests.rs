@@ -2314,6 +2314,109 @@ mod tests {
         assert_eq!(actual.column(0), expected.column(0));
     }
 
+    /// Writers only pack structs, so the packed key on a list or map leaves
+    /// its children in their own columns. Readers must map columns the same
+    /// way, or the full read fails and projected columns read a neighbor's data.
+    #[rstest]
+    #[case::list_v2_1(ConcreteFileVersion::V2_1, false)]
+    #[case::list_v2_2(ConcreteFileVersion::V2_2, false)]
+    #[case::list_v2_3(ConcreteFileVersion::V2_3, false)]
+    #[case::map_v2_2(ConcreteFileVersion::V2_2, true)]
+    #[case::map_v2_3(ConcreteFileVersion::V2_3, true)]
+    #[tokio::test]
+    async fn test_packed_key_on_non_struct_field_is_ignored(
+        #[case] version: ConcreteFileVersion,
+        #[case] map: bool,
+    ) {
+        let entries = StructArray::new(
+            ArrowFields::from(vec![
+                ArrowField::new("keys", DataType::Int32, false),
+                ArrowField::new("values", DataType::Int32, true),
+            ]),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int32Array::from(vec![5, 6, 7, 8])),
+            ],
+            None,
+        );
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 3, 4]));
+        let nested: ArrayRef = if map {
+            Arc::new(arrow_array::MapArray::new(
+                Arc::new(ArrowField::new(
+                    "entries",
+                    entries.data_type().clone(),
+                    false,
+                )),
+                offsets,
+                entries,
+                None,
+                false,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                Arc::new(ArrowField::new("item", entries.data_type().clone(), true)),
+                offsets,
+                Arc::new(entries),
+                None,
+            ))
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", nested.data_type().clone(), true).with_metadata(packed_metadata()),
+            ArrowField::new("b", DataType::Int32, true),
+            ArrowField::new("c", DataType::Int32, true),
+        ]));
+        let expected = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                nested,
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+                Arc::new(Int32Array::from(vec![100, 200, 300])),
+            ],
+        )
+        .unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], schema.clone()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&schema, &output).unwrap();
+        assert_eq!(actual, expected);
+
+        let reader = crate::testing::open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        let projection =
+            reader_projection_from_column_names(version, reader.schema(), &["c"]).unwrap();
+        let batches: Vec<RecordBatch> = reader
+            .read_stream_projected(
+                ReadBatchParams::RangeFull,
+                1024,
+                16,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].column(0), expected.column(2));
+    }
+
     fn struct_array(fields: ArrowFields, nulls: Option<NullBuffer>) -> StructArray {
         StructArray::new(
             fields,
@@ -4550,7 +4653,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl Writer for FailingWriter {
         async fn tell(&mut self) -> lance_core::Result<usize> {
             Ok(self.written)

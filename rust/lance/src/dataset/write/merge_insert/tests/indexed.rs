@@ -2,13 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use async_trait::async_trait;
 use datafusion::execution::{
     disk_manager::{DiskManagerBuilder, DiskManagerMode},
     memory_pool::{FairSpillPool, PeakRecordingPool},
     runtime_env::RuntimeEnvBuilder,
 };
 use lance_datafusion::exec::{ExecutionMetricValue, new_session_context};
+use lance_derive::async_trait;
 
 #[tokio::test]
 async fn test_indexed_merge_insert_spills_wide_source() {

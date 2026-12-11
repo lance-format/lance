@@ -5,10 +5,10 @@ use std::{collections::HashMap, fmt::Debug, pin::Pin, sync::Arc};
 
 use arrow_array::{RecordBatch, cast::AsArray, types::UInt64Type};
 use arrow_schema::Schema;
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::stream::RecordBatchStream;
 use rangemap::RangeInclusiveMap;
 use tokio::sync::{Mutex, OnceCell};
@@ -24,15 +24,17 @@ use crate::scalar::{IndexReader, IndexStore};
 impl BTreeLookup {
     /// Partition `missing` pages into `(ids_only, full)` for cold page reads.
     ///
-    /// Keeps short `Matches::All` runs sandwiched next to `Matches::Some` pages in
-    /// `full` so contiguous page runs coalesce into a single storage read instead
-    /// of punching holes and multiplying object-store GET requests.
+    /// Keeps short `Matches::All` / `Matches::AllUnknown` runs sandwiched next to
+    /// `Matches::Some` pages in `full` so contiguous page runs coalesce into a
+    /// single storage read instead of punching holes and multiplying object-store
+    /// GET requests.
     pub(super) fn split_ids_only_pages(
         &self,
         mut missing: Vec<Matches>,
         can_project_all_ids: bool,
-    ) -> (Vec<u32>, Vec<Matches>) {
-        // Minimum contiguous `Matches::All` run length worth splitting out when
+        all_pages_include_nulls: bool,
+    ) -> (Vec<Matches>, Vec<Matches>) {
+        // Minimum contiguous ids-only run length worth splitting out when
         // `Matches::Some` pages are also present.
         const MIN_IDS_ONLY_RUN_PAGES: usize = 4;
 
@@ -41,12 +43,14 @@ impl BTreeLookup {
             return (Vec::new(), missing);
         }
 
-        let is_eligible =
-            |m: Matches| matches!(m, Matches::All(page_id) if self.page_has_no_nulls(page_id));
+        let is_eligible = |m: Matches| match m {
+            Matches::All(page_id) => all_pages_include_nulls || self.page_has_no_nulls(page_id),
+            Matches::AllUnknown(_) => true,
+            Matches::Some(_) => false,
+        };
 
         if missing.iter().copied().all(is_eligible) {
-            let ids_only = missing.iter().map(PageQuery::page_id).collect();
-            return (ids_only, Vec::new());
+            return (missing, Vec::new());
         }
 
         let mut ids_only = Vec::new();
@@ -67,7 +71,7 @@ impl BTreeLookup {
                 i += 1;
             }
             if i - start >= MIN_IDS_ONLY_RUN_PAGES {
-                ids_only.extend(missing[start..i].iter().map(PageQuery::page_id));
+                ids_only.extend_from_slice(&missing[start..i]);
             } else {
                 full.extend_from_slice(&missing[start..i]);
             }
@@ -76,21 +80,22 @@ impl BTreeLookup {
     }
 }
 
-/// Read `ids`-only projections for fully-matched, null-free cold BTree pages in
-/// bounded chunks without decoding the `values` column.
+/// Read `ids`-only projections for fully-matched (`Matches::All`) or
+/// all-unknown (`Matches::AllUnknown`) cold BTree pages in bounded chunks
+/// without decoding the `values` column, preserving each page's tag.
 pub(super) async fn read_ids_only_pages(
     page_reader: &LazyIndexReader,
-    page_ids: &[u32],
+    pages: &[Matches],
     batch_size: u64,
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<PageMatches>> {
-    let mut out = Vec::with_capacity(page_ids.len());
-    if page_ids.is_empty() {
+    let mut out = Vec::with_capacity(pages.len());
+    if pages.is_empty() {
         return Ok(out);
     }
     let reader = page_reader.get().await?;
-    for chunk in page_ids.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
-        let batch_numbers: Vec<u64> = chunk.iter().map(|&p| p as u64).collect();
+    for chunk in pages.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
+        let batch_numbers: Vec<u64> = chunk.iter().map(|m| m.page_id() as u64).collect();
         let batches = reader
             .read_record_batches_projected(&batch_numbers, batch_size, Some(&[BTREE_IDS_COLUMN]))
             .await?;
@@ -102,7 +107,8 @@ pub(super) async fn read_ids_only_pages(
                 chunk.len()
             )));
         }
-        for (&page_id, batch) in chunk.iter().zip(batches) {
+        for (&m, batch) in chunk.iter().zip(batches) {
+            let page_id = m.page_id();
             metrics.record_part_load();
             metrics.record_index_cache_miss();
             info!(
@@ -116,7 +122,15 @@ pub(super) async fn read_ids_only_pages(
                 .ok_or_else(|| Error::internal("projected BTree page missing ids column"))?
                 .as_primitive::<UInt64Type>()
                 .clone();
-            out.push(PageMatches::from_all_ids(ids));
+            match m {
+                Matches::All(_) => out.push(PageMatches::from_all_ids(ids)),
+                Matches::AllUnknown(_) => out.push(PageMatches::from_all_ids_as_nulls(ids)),
+                Matches::Some(_) => {
+                    return Err(Error::internal(format!(
+                        "unexpected Matches::Some({page_id}) in ids-only page reader"
+                    )));
+                }
+            }
         }
     }
     Ok(out)
@@ -509,7 +523,8 @@ mod tests {
         }
 
         // Sandwiched short All runs (< 4 contiguous pages) stay in `full` so
-        // contiguous storage reads stay coalesced; long runs (>= 4) split out.
+        // contiguous storage reads stay coalesced; long runs (>= 4) split out,
+        // preserving mixed `All` and `AllUnknown` tags.
         let (ids_only, full) = lookup.split_ids_only_pages(
             vec![
                 Matches::Some(10),
@@ -517,14 +532,23 @@ mod tests {
                 Matches::Some(12),
                 Matches::Some(20),
                 Matches::All(21),
-                Matches::All(22),
+                Matches::AllUnknown(22),
                 Matches::All(23),
-                Matches::All(24),
+                Matches::AllUnknown(24),
                 Matches::Some(25),
             ],
             true,
+            false,
         );
-        assert_eq!(ids_only, vec![21, 22, 23, 24]);
+        assert_eq!(
+            ids_only,
+            vec![
+                Matches::All(21),
+                Matches::AllUnknown(22),
+                Matches::All(23),
+                Matches::AllUnknown(24),
+            ]
+        );
         assert_eq!(
             full,
             vec![
@@ -538,14 +562,20 @@ mod tests {
 
         // When every missing page is eligible, all go to `ids_only` even if < 4.
         let (all_ids, no_full) =
-            lookup.split_ids_only_pages(vec![Matches::All(5), Matches::All(2)], true);
-        assert_eq!(all_ids, vec![2, 5]);
+            lookup.split_ids_only_pages(vec![Matches::All(5), Matches::AllUnknown(2)], true, false);
+        assert_eq!(all_ids, vec![Matches::AllUnknown(2), Matches::All(5)]);
         assert!(no_full.is_empty());
 
-        // Pages containing nulls stay in `full` even when marked `Matches::All`.
+        // Pages containing nulls stay in `full` when marked `Matches::All` unless
+        // `all_pages_include_nulls` is true (e.g. unbounded Range).
         let (no_null_ids, has_null_full) =
-            lookup.split_ids_only_pages(vec![Matches::All(1), Matches::All(2)], true);
+            lookup.split_ids_only_pages(vec![Matches::All(1), Matches::All(2)], true, false);
         assert!(no_null_ids.is_empty());
         assert_eq!(has_null_full, vec![Matches::All(1), Matches::All(2)]);
+
+        let (unbounded_ids, unbounded_full) =
+            lookup.split_ids_only_pages(vec![Matches::All(1), Matches::All(2)], true, true);
+        assert_eq!(unbounded_ids, vec![Matches::All(1), Matches::All(2)]);
+        assert!(unbounded_full.is_empty());
     }
 }

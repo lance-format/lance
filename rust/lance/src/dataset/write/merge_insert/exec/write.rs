@@ -1488,8 +1488,8 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
 mod tests {
     use super::*;
     use arrow_array::{UInt64Array, record_batch};
-    use async_trait::async_trait;
     use datafusion::physical_plan::empty::EmptyExec;
+    use lance_derive::async_trait;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     use tokio::sync::Notify;

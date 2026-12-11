@@ -489,7 +489,7 @@ impl lance_core::deepsize::DeepSizeOf for ProbeStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl IndexStore for ProbeStore {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -581,7 +581,7 @@ impl Drop for ProbeReader {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl IndexReader for ProbeReader {
     async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
         self.read_range(
@@ -654,7 +654,7 @@ struct ProbeWriter {
     probe: Arc<Probe>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl crate::scalar::IndexWriter for ProbeWriter {
     async fn write_record_batch(&mut self, batch: RecordBatch) -> Result<u64> {
         if self.probe.fault == Fault::Write {
@@ -796,7 +796,7 @@ impl TextPayload {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl crate::scalar::lance_format::FtsDocumentColumns for TextPayload {
     fn schema(&self, documents: &Schema) -> SchemaRef {
         let mut schema = documents.clone();

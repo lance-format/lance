@@ -3,7 +3,7 @@
 
 //! Set (replace) a fragment's deletion file.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{Footprint, Ref};
 use crate::format::{DeletionFile, pb, pb_actions};
@@ -113,7 +113,7 @@ impl SetDeletionFile {
         self.base
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let deletion_file = DeletionFile {
             base_id: self.base.map(|base| state.resolve_base(base)).transpose()?,
             ..self.deletion_file.clone()

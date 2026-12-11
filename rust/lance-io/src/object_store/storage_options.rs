@@ -21,7 +21,7 @@ use mock_instant::thread_local::{Instant, SystemTime, UNIX_EPOCH};
 #[cfg(not(test))]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
+use lance_derive::async_trait;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::DescribeTableRequest;
 use tokio::sync::{Mutex, RwLock};

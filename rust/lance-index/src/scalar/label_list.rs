@@ -16,7 +16,6 @@ use arrow_array::{
     Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, UInt64Array, types::UInt64Type,
 };
 use arrow_schema::{DataType, Field, Schema, SortOptions};
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::{DataFusionError, ScalarValue};
 use datafusion_physical_expr::{PhysicalSortExpr, expressions::Column};
@@ -37,6 +36,7 @@ use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion_exec::exec::{
     LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
 };
+use lance_derive::async_trait;
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
 use tracing::instrument;
