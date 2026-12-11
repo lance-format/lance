@@ -296,7 +296,9 @@ that sets only one is invalid. The reader flag for non-reusable field IDs must r
 feature does not change read behavior.
 
 A dataset changes to non-reusable field IDs through an explicit migration commit or atomically
-when allocating a clustering definition. Before activation,
+when allocating a clustering definition. The latter commit also sets `FLAG_OBJECT_METADATA`.
+Deployments that meet its [writer-compatibility requirement](clustering.md#reader-and-writer-compatibility)
+already satisfy the operator precondition for this implicit activation. Before activation,
 operators must ensure that all clients that can write to the dataset enforce writer feature flags,
 rejecting writes when they do not support a required flag. Clients that ignore these flags must no
 longer write to the dataset: they may discard the high-water mark and allow field IDs to be reused.

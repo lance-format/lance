@@ -432,28 +432,75 @@ mod tests {
     }
 
     #[rstest]
-    #[case::absent(None)]
-    #[case::committed(Some(Ref::Committed(7)))]
-    #[case::local(Some(Ref::Local(0)))]
-    fn test_clustering_refs_round_trip_on_the_wire(#[case] clustering_id: Option<Ref>) {
+    #[case::absent(None, false)]
+    #[case::committed(Some(Ref::Committed(7).into()), false)]
+    #[case::local(Some(Ref::Local(0).into()), false)]
+    #[case::zero(Some(Ref::Committed(0).into()), false)]
+    #[case::empty_ref(Some(pb_actions::Ref { kind: None }), false)]
+    #[case::metadata(None, true)]
+    #[case::both(Some(Ref::Committed(7).into()), true)]
+    fn test_object_metadata_is_rejected_until_implemented(
+        #[case] clustering_id: Option<pb_actions::Ref>,
+        #[case] has_metadata: bool,
+        #[values(false, true)] is_index_segment: bool,
+    ) {
+        let unsupported = clustering_id.is_some() || has_metadata;
+        let metadata = if has_metadata {
+            std::collections::HashMap::from([("provider.key".into(), String::new())])
+        } else {
+            Default::default()
+        };
         let fragment = pb_actions::AddFragment {
-            clustering_id: clustering_id.map(Into::into),
+            id: Some(Ref::Local(0).into()),
+            clustering_id,
+            metadata: metadata.clone(),
             ..Default::default()
         };
         let segment = pb_actions::AddIndexSegment {
-            clustering_id: clustering_id.map(Into::into),
-            minor_version: Some(2),
-            metadata: std::collections::HashMap::from([("key".into(), "value".into())]),
+            uuid: Some((&Uuid::from_u128(1)).into()),
+            name: "by_a".into(),
+            fields: vec![FieldRef::Committed(0).into()],
+            covered_fragments: Some(pb_actions::FragmentCoverage {
+                fragments: vec![Ref::Committed(0).into()],
+            }),
+            clustering_id,
+            metadata,
             ..Default::default()
         };
-        assert_eq!(
-            pb_actions::AddFragment::decode(fragment.encode_to_vec().as_slice()).unwrap(),
-            fragment,
-        );
-        assert_eq!(
-            pb_actions::AddIndexSegment::decode(segment.encode_to_vec().as_slice()).unwrap(),
-            segment,
-        );
+        let (action, name) = if is_index_segment {
+            (
+                pb_actions::action::Action::AddIndexSegment(segment),
+                "AddIndexSegment",
+            )
+        } else {
+            (
+                pb_actions::action::Action::AddFragment(fragment),
+                "AddFragment",
+            )
+        };
+        let message = pb_actions::CompositeOperation {
+            steps: vec![pb_actions::UserStep {
+                description: name.into(),
+                actions: vec![pb_actions::Action {
+                    action: Some(action),
+                }],
+            }],
+        };
+        let decoded =
+            pb_actions::CompositeOperation::decode(message.encode_to_vec().as_slice()).unwrap();
+        let result = CompositeOperation::try_from(decoded);
+        if unsupported {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::NotSupported { .. }),
+                "{name}: {error:?}"
+            );
+            assert!(error.to_string().contains(name), "{error}");
+            assert!(error.to_string().contains("clustering_id"), "{error}");
+            assert!(error.to_string().contains("metadata"), "{error}");
+        } else {
+            result.unwrap();
+        }
     }
 
     #[test]

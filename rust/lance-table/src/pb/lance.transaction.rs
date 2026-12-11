@@ -579,9 +579,10 @@ pub struct AddClustering {
     #[prost(uint32, tag = "1")]
     pub local: u32,
     ///
-    /// Ordered, non-empty list of distinct schema fields. Committed references
-    /// must retain their type identity across concurrent commits; Local references name
-    /// earlier AddField actions. Apply stores the resolved field IDs as columns.
+    /// Ordered, non-empty list of distinct schema fields. For Committed references,
+    /// apply must reject the action if a referenced field no longer exists or its
+    /// type changed since the read version; renames are allowed. Local references
+    /// name earlier AddField actions. Apply stores the resolved field IDs as columns.
     #[prost(message, repeated, tag = "2")]
     pub columns: ::prost::alloc::vec::Vec<FieldRef>,
     /// Non-empty, case-sensitive clustering implementation name.
@@ -1198,9 +1199,9 @@ impl ::prost::Name for TrimFragReuse {
 /// Drops the entire schema, schema metadata, all fragments, and all indices,
 /// including the fragment reuse history;
 /// preserves table config, table metadata, base paths, and clustering
-/// definitions. A concurrent change that
-/// landed before it is overwritten; one that read before it and lands after
-/// it conflicts.
+/// definitions (change those via ConfigUpdate / AddBase / AddClustering in the
+/// same operation). A concurrent change that landed before it is overwritten;
+/// one that read before it and lands after it conflicts.
 ///
 /// Actions before it in the same operation are allowed; it discards their
 /// changes to the schema, fragments, and indices. A committed reference after
