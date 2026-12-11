@@ -11,7 +11,6 @@ use std::{
 
 use arrow_array::{Array, ArrayRef, LargeBinaryArray, RecordBatch, StructArray, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SortOptions};
-use async_trait::async_trait;
 use datafusion_common::{
     Column as DFColumn, DataFusionError, ScalarValue,
     config::ConfigOptions,
@@ -42,6 +41,7 @@ use lance_datafusion_exec::udf::json::{
     JsonbType, json_extract_udf, json_get_bool_udf, json_get_float_udf, json_get_int_udf,
     json_get_string_udf,
 };
+use lance_derive::async_trait;
 use lance_table::format::IndexDetailsType;
 use prost::Message;
 use roaring::RoaringBitmap;

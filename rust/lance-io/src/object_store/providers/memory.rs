@@ -54,7 +54,7 @@ impl MemoryStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for MemoryStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         self.new_store_with_backend(&base_path, params, Arc::new(InMemory::new()))

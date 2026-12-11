@@ -3,7 +3,7 @@
 
 //! Apply config and metadata updates.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{ConfigMap, FieldRef, Footprint};
 use crate::feature_flags::{
@@ -123,7 +123,7 @@ impl ConfigUpdate {
         &self.field_metadata
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         if let Some(updates) = &self.config {
             if updates
                 .update_entries
@@ -247,7 +247,7 @@ impl ConfigUpdate {
     }
 }
 
-fn unenforced_primary_key(state: &ApplyState) -> Vec<i32> {
+fn unenforced_primary_key(state: &WorkingManifest) -> Vec<i32> {
     state
         .schema()
         .unenforced_primary_key()
@@ -256,7 +256,7 @@ fn unenforced_primary_key(state: &ApplyState) -> Vec<i32> {
         .collect()
 }
 
-fn unenforced_clustering_key(state: &ApplyState) -> Vec<i32> {
+fn unenforced_clustering_key(state: &WorkingManifest) -> Vec<i32> {
     state
         .schema()
         .unenforced_clustering_key()

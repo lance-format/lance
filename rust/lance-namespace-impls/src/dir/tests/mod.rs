@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::record_batch::RecordBatchIterator;
 use arrow_ipc::reader::{FileReader, StreamReader};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
@@ -17,6 +16,7 @@ use lance::index::DatasetIndexExt;
 use lance::index::vector::{StageParams, VectorIndexParams};
 use lance_core::utils::tempfile::{TempStdDir, TempStrDir};
 use lance_core::utils::testing::CountingObjectStore;
+use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::{FtsQuery, Operator};
 use lance_io::object_store::providers::local::FileStoreProvider;

@@ -2045,7 +2045,7 @@ impl SegmentPreFilter {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl PreFilter for SegmentPreFilter {
     async fn wait_for_ready(&self) -> Result<()> {
         self.base.wait_for_ready().await?;
@@ -2305,7 +2305,7 @@ struct RestrictedPreFilter {
     restriction: Arc<RowAddrMask>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl PreFilter for RestrictedPreFilter {
     async fn wait_for_ready(&self) -> Result<()> {
         self.inner.wait_for_ready().await
@@ -2364,7 +2364,7 @@ impl CachedRestrictedPreFilter {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl PreFilter for CachedRestrictedPreFilter {
     async fn wait_for_ready(&self) -> Result<()> {
         self.inner.wait_for_ready().await
@@ -4281,7 +4281,6 @@ mod tests {
         RecordBatchReader, StringArray, StructArray,
     };
     use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
-    use async_trait::async_trait;
     use datafusion::error::Result as DataFusionResult;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -4292,6 +4291,7 @@ mod tests {
     use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts};
     use lance_datafusion::utils::FIND_PARTITIONS_ELAPSED_METRIC;
     use lance_datagen::{BatchCount, RowCount, array};
+    use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::optimize::OptimizeOptions;
@@ -7833,7 +7833,7 @@ mod tests {
         assert_eq!(policy, expected(query.k));
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl PreFilter for FixedPreFilter {
         async fn wait_for_ready(&self) -> Result<()> {
             Ok(())
@@ -7925,7 +7925,7 @@ mod tests {
         let dataset = Arc::new(dataset);
         let indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
         struct MaskLoader(RowAddrMask);
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl FilterLoader for MaskLoader {
             async fn load(self: Box<Self>) -> Result<Arc<RowAddrMask>> {
                 Ok(Arc::new(self.0))
@@ -8256,7 +8256,7 @@ mod tests {
             mask_calls: AtomicUsize,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl PreFilter for CountingPreFilter {
             async fn wait_for_ready(&self) -> Result<()> {
                 Ok(())

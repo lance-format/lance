@@ -16,7 +16,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt16Type;
 use arrow_array::{Array, RecordBatch, UInt16Array};
 use arrow_schema::DataType;
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
@@ -26,6 +25,7 @@ use lance_core::utils::stable_partition::{
     CountsMatrix, DEFAULT_BLOCK_ROWS, SweepTranslator, translate_in_block,
 };
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_file::LanceEncodingsIo;
 use lance_file::reader::{CachedFileMetadata, FileReader, FileReaderOptions, FilterExpression};
 use lance_io::ReadBatchParams;

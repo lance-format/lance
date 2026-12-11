@@ -645,7 +645,7 @@ mod tests {
         direct_read_called: AtomicBool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ShuffleReader for PanicOnOversizedWindowReader {
         async fn read_partition(
             &self,
@@ -1916,7 +1916,7 @@ mod tests {
             partitions: Vec<Vec<RecordBatch>>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl ShuffleReader for MultiBatchShuffleReader {
             async fn read_partition(
                 &self,

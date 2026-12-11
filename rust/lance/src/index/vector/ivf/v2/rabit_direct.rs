@@ -1272,9 +1272,9 @@ mod tests {
     use super::*;
     use arrow_array::types::Float32Type;
     use arrow_array::{ArrayRef, Float32Array};
-    use async_trait::async_trait;
     use futures::TryStreamExt;
     use lance_datagen::{Dimension, array, gen_batch};
+    use lance_derive::async_trait;
     use lance_index::IndexType;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::prefilter::NoFilter;

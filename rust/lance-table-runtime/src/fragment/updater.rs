@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{collections::VecDeque, num::NonZeroU32, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU32,
+    sync::Arc,
+};
 
 use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::{StreamExt, join};
-use lance_core::datatypes::{BlobHandling, OnMissing, OnTypeMismatch};
+use lance_core::datatypes::{BlobHandling, Field as LanceField, OnMissing, OnTypeMismatch, Schema};
 use lance_core::utils::deletion::DeletionVector;
-use lance_core::{Error, ROW_ADDR, ROW_ID, Result, datatypes::Schema};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_table::format::{DataFile, Fragment};
@@ -15,7 +20,7 @@ use lance_table::utils::stream::ReadBatchFutStream;
 
 use crate::write::{
     GenericWriter, SchemaAdapter, SeedCollector, TargetBaseInfo, WriteSeedHook,
-    cleanup_data_fragments, open_update_writer_in_base_with_options,
+    cleanup_data_fragments, open_update_writer_in_base_with_options, writes_blob_v2,
 };
 use crate::{FileFragment, FragReadConfig, FragmentReader, Table};
 
@@ -503,8 +508,11 @@ impl Updater {
         Ok(batch_blank_row_bytes(sample_batch, &plans))
     }
 
-    fn ensure_write_schema(&mut self, output_schema: &arrow_schema::Schema) -> Result<Schema> {
-        if self.write_schema.is_none() {
+    fn ensure_write_schema(&mut self, output_schema: &ArrowSchema) -> Result<Schema> {
+        if let Some(write_schema) = &self.write_schema {
+            validate_output_layout(output_schema, write_schema, self.write_version)?;
+        } else {
+            // A leading deleted run may not produce any writable rows until a later batch.
             let mut final_schema = self.fragment.schema().merge(output_schema)?;
             final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
             final_schema.validate()?;
@@ -862,22 +870,34 @@ impl Updater {
         };
 
         let output_schema = first.schema();
-        if let Some(mismatch) = batches.iter().find(|batch| {
+        let concatenates = !self.deletion_restorer.can_defer() && batches.len() > 1;
+        if let Some(mismatch) = batches.iter().skip(1).find(|batch| {
             batch.num_columns() != first.num_columns()
                 || batch
-                    .columns()
+                    .schema_ref()
+                    .fields()
                     .iter()
-                    .zip(first.columns())
-                    .any(|(a, b)| a.data_type() != b.data_type())
+                    .zip(output_schema.fields())
+                    .any(|(actual, expected)| {
+                        actual.data_type() != expected.data_type()
+                            || (concatenates && actual.name() != expected.name())
+                    })
         }) {
             return Err(Error::invalid_input(format!(
-                "Fragment Updater: new batches have different column types: {:?} != {:?}",
-                mismatch.schema().fields(),
+                "Fragment Updater: new batches have different column types or names: {:?} != {:?}",
+                mismatch.schema_ref().fields(),
                 output_schema.fields()
             )));
         }
 
-        let batches = if !self.deletion_restorer.can_defer() && batches.len() > 1 {
+        let write_schema = self.ensure_write_schema(&output_schema)?;
+        for batch in batches.iter().skip(1) {
+            if !Arc::ptr_eq(batch.schema_ref(), &output_schema) {
+                validate_output_layout(batch.schema_ref(), &write_schema, self.write_version)?;
+            }
+        }
+
+        let batches = if concatenates {
             vec![arrow_select::concat::concat_batches(
                 &output_schema,
                 &batches,
@@ -893,30 +913,10 @@ impl Updater {
                 .collect::<Vec<_>>()
         };
 
-        if self.write_schema.is_none() {
-            // Infer from the caller's batch even when it has no rows. A leading
-            // deleted run may not produce anything writable until a later batch.
-            let mut final_schema = self.fragment.schema().merge(output_schema.as_ref())?;
-            final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
-            final_schema.validate()?;
-            let write_schema = final_schema.project_by_schema(
-                output_schema.as_ref(),
-                OnMissing::Error,
-                OnTypeMismatch::Error,
-            )?;
-            self.final_schema = Some(final_schema);
-            self.write_schema = Some(write_schema);
-        }
-
         let current_blank_source = batches
             .first()
             .filter(|batch| batch.num_rows() > 0)
             .map(|batch| batch.slice(0, 1));
-        let write_schema = self
-            .write_schema
-            .as_ref()
-            .ok_or_else(|| Error::internal("Fragment Updater: missing write schema"))?
-            .clone();
 
         // Add back deletions that belong to this input batch. Blanks deferred by
         // earlier empty batches are emitted separately below so each write stays
@@ -1116,6 +1116,87 @@ impl Updater {
     /// processed.
     pub fn schema(&self) -> Option<&Schema> {
         self.final_schema.as_ref()
+    }
+}
+
+fn validate_output_layout(
+    output: &ArrowSchema,
+    write_schema: &Schema,
+    write_version: ConcreteFileVersion,
+) -> Result<()> {
+    let expected = &write_schema.fields;
+    let actual = output.fields();
+    if actual.len() == expected.len() {
+        let matches = |actual: &ArrowField, expected: &LanceField| {
+            actual.name() == &expected.name && struct_children_match(actual, expected)
+        };
+        if actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| matches(actual, expected))
+        {
+            return Ok(());
+        }
+
+        // The V2 encoders select top-level columns by name. Blob preprocessing
+        // binds columns by position, including legacy blobs promoted on write.
+        if write_version != ConcreteFileVersion::V1
+            && !(writes_blob_v2(write_version)
+                && write_schema.fields_pre_order().any(LanceField::is_blob))
+        {
+            let by_name: HashMap<_, _> = actual.iter().map(|field| (field.name(), field)).collect();
+            if by_name.len() == expected.len()
+                && expected.iter().all(|field| {
+                    by_name
+                        .get(&field.name)
+                        .is_some_and(|actual| struct_children_match(actual, field))
+                })
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(Error::invalid_input(format!(
+        "Fragment Updater: output batch schema does not match write schema: \
+         expected {:?}, got {:?}",
+        ArrowSchema::from(write_schema).fields(),
+        actual
+    )))
+}
+
+// Struct encoders bind children by position. Physical types and Blob layouts
+// are validated by the adapters and file writer after conversion.
+fn struct_children_match(actual: &ArrowField, expected: &LanceField) -> bool {
+    if expected.is_blob_v2() {
+        return true;
+    }
+    match (actual.data_type(), expected.children.as_slice()) {
+        (DataType::Struct(children), expected_children) if expected.logical_type.is_struct() => {
+            children.len() == expected_children.len()
+                && children
+                    .iter()
+                    .zip(expected_children)
+                    .all(|(actual, expected)| {
+                        actual.name() == &expected.name && struct_children_match(actual, expected)
+                    })
+        }
+        (
+            DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _),
+            [expected_item],
+        ) => struct_children_match(item, expected_item),
+        (DataType::Map(entries, _), [expected_entries]) => {
+            if let DataType::Struct(children) = entries.data_type() {
+                children.len() == expected_entries.children.len()
+                    && children
+                        .iter()
+                        .zip(&expected_entries.children)
+                        .all(|(actual, expected)| struct_children_match(actual, expected))
+            } else {
+                false
+            }
+        }
+        _ => true,
     }
 }
 
@@ -1598,7 +1679,8 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, FixedSizeListArray,
         GenericListArray, Int32Array, LargeBinaryArray, LargeStringArray, MapArray,
-        OffsetSizeTrait, RecordBatch, StringArray, StringViewArray, StructArray, UInt64Array,
+        OffsetSizeTrait, RecordBatch, RecordBatchIterator, StringArray, StringViewArray,
+        StructArray, UInt64Array, record_batch,
     };
     use arrow_array::{cast::AsArray, types::Int32Type};
     use arrow_buffer::{NullBuffer, OffsetBuffer};
@@ -1609,8 +1691,11 @@ mod tests {
     use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_datagen::RowCount;
-    use lance_file::version::ConcreteFileVersion;
+    use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+    use lance_table::transaction::{Operation, Transaction};
     use rstest::rstest;
+
+    use crate::{CommitBuilder, FragReadConfig, InsertBuilder, Table, WriteParams};
 
     use super::{
         BlankPlan, DeletionRestorer, Error, add_blanks, blank_plans, compact_blank_source,
@@ -3212,5 +3297,310 @@ mod tests {
             ),
             None
         );
+    }
+
+    async fn int_table_with_deletions(
+        rows: i32,
+        deleted_offsets: &[u32],
+        version: LanceFileVersion,
+        max_rows_per_group: usize,
+    ) -> Table {
+        let batch = batch_of(
+            Field::new("id", DataType::Int32, false),
+            Arc::new(Int32Array::from((0..rows).collect::<Vec<_>>())),
+        );
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let params = WriteParams {
+            data_storage_version: Some(version),
+            max_rows_per_group,
+            ..Default::default()
+        };
+        let table = InsertBuilder::new("memory://")
+            .with_params(&params)
+            .execute_stream(reader)
+            .await
+            .unwrap();
+        if deleted_offsets.is_empty() {
+            return table;
+        }
+        let fragment = table.get_fragment(0).unwrap();
+        let deleted = fragment
+            .extend_deletions(deleted_offsets.iter().copied())
+            .await
+            .unwrap()
+            .unwrap();
+        let operation = Operation::Delete {
+            updated_fragments: vec![deleted.into()],
+            deleted_fragment_ids: vec![],
+            predicate: "physical offset".into(),
+        };
+        CommitBuilder::new(&table)
+            .execute(Transaction::new(table.version_id(), operation, None))
+            .await
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::different_name_deleted_in_second_batch(&[3], record_batch!(("b", Int32, [10])).unwrap())]
+    #[case::different_name_deleted_in_first_batch(&[0], record_batch!(("b", Int32, [10, 11])).unwrap())]
+    #[case::different_name_trailing_empty_batch(&[2, 3], record_batch!(("b", Int32, Vec::<i32>::new())).unwrap())]
+    #[case::extra_column(&[0], record_batch!(("a", Int32, [10, 11]), ("b", Int32, [20, 21])).unwrap())]
+    #[tokio::test]
+    async fn test_update_batches_rejects_cross_call_schema_drift(
+        #[case] deleted_offsets: &[u32],
+        #[case] second_batch: RecordBatch,
+    ) {
+        let table =
+            int_table_with_deletions(4, deleted_offsets, LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        let first_len = updater.next().await.unwrap().unwrap().num_rows();
+        let first_batch = batch_of(
+            Field::new("a", DataType::Int32, false),
+            Arc::new(Int32Array::from((0..first_len as i32).collect::<Vec<_>>())),
+        );
+        updater.update(first_batch).await.unwrap();
+        let row_id_after_first = updater.deletion_restorer.current_row_id;
+
+        let second_len = updater.next().await.unwrap().unwrap().num_rows();
+        assert_eq!(second_len, second_batch.num_rows());
+        let err = updater
+            .update_batches(vec![second_batch])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Fragment Updater") && msg.contains("schema"),
+            "expected Fragment Updater schema mismatch error, got: {msg}"
+        );
+        assert_eq!(
+            updater.deletion_restorer.current_row_id, row_id_after_first,
+            "rejected batch should fail before advancing the deletion restorer"
+        );
+    }
+
+    #[rstest]
+    #[case::v2(LanceFileVersion::V2_2, ConcreteFileVersion::V2_2)]
+    #[case::legacy(LanceFileVersion::Legacy, ConcreteFileVersion::V1)]
+    #[tokio::test]
+    async fn test_update_batches_rejects_within_call_field_name_mismatch(
+        #[case] storage_version: LanceFileVersion,
+        #[case] write_version: ConcreteFileVersion,
+    ) {
+        let table = int_table_with_deletions(4, &[], storage_version, 4).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(4),
+                None,
+                write_version,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 4);
+        let first = record_batch!(("a", Int32, [0, 1])).unwrap();
+        let second = record_batch!(("b", Int32, [2, 3])).unwrap();
+        let err = updater
+            .update_batches(vec![first, second])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Fragment Updater"),
+            "expected Fragment Updater validation error, got: {msg}"
+        );
+        assert!(
+            updater.writer.is_none(),
+            "within-call schema mismatch should fail before opening the writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_batches_rejects_mismatch_against_prespecified_write_schema() {
+        let table = int_table_with_deletions(4, &[0], LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let expected_arrow = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let mut final_schema = fragment.schema().merge(&expected_arrow).unwrap();
+        final_schema
+            .try_set_field_id(Some(table.manifest.max_field_id()))
+            .unwrap();
+        let write_schema = final_schema
+            .project_by_schema(
+                &expected_arrow,
+                lance_core::datatypes::OnMissing::Error,
+                lance_core::datatypes::OnTypeMismatch::Error,
+            )
+            .unwrap();
+
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                Some((write_schema, final_schema)),
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 1);
+        let err = updater
+            .update(record_batch!(("b", Int32, [42])).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("output batch schema does not match write schema")
+                && msg.contains("name: \"a\"")
+                && msg.contains("name: \"b\""),
+            "expected field names and types in error message, got: {msg}"
+        );
+        assert_eq!(updater.deletion_restorer.current_row_id, 0);
+        assert!(updater.writer.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_update_batches_accepts_view_and_json_with_reordered_columns() {
+        // Multi-call updates with Utf8View and Arrow JSON must continue to succeed
+        // because write_schema records their stored representations (Utf8 and lance.json).
+        let table = int_table_with_deletions(4, &[3], LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        let view_and_json_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, false),
+            arrow_json_field("j", DataType::Utf8, false),
+        ]));
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 2);
+        let batch1 = RecordBatch::try_new(
+            view_and_json_schema.clone(),
+            vec![
+                Arc::new(StringViewArray::from(vec!["one", "two"])),
+                Arc::new(StringArray::from(vec![r#"{"k":1}"#, r#"{"k":2}"#])),
+            ],
+        )
+        .unwrap();
+        updater.update(batch1).await.unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 1);
+        let reordered = Arc::new(Schema::new(vec![
+            view_and_json_schema.field(1).clone(),
+            view_and_json_schema.field(0).clone(),
+        ]));
+        let batch2 = RecordBatch::try_new(
+            reordered,
+            vec![
+                Arc::new(StringArray::from(vec![r#"{"k":3}"#])),
+                Arc::new(StringViewArray::from(vec!["three"])),
+            ],
+        )
+        .unwrap();
+        updater.update(batch2).await.unwrap();
+        assert!(updater.next().await.unwrap().is_none());
+        let updated = updater.finish().await.unwrap();
+        assert_eq!(updated.files.len(), 2);
+    }
+
+    #[rstest]
+    #[case::update(false)]
+    #[case::bounded_chunks(true)]
+    #[tokio::test]
+    async fn test_update_batches_rejects_nested_struct_child_name_drift(#[case] bounded: bool) {
+        let table = int_table_with_deletions(4, &[], LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        let batch = |name| {
+            let fields = Fields::from(vec![Field::new(name, DataType::Int32, false)]);
+            batch_of(
+                Field::new("s", DataType::Struct(fields.clone()), false),
+                Arc::new(StructArray::new(
+                    fields,
+                    vec![Arc::new(Int32Array::from(vec![1, 2]))],
+                    None,
+                )),
+            )
+        };
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 2);
+        let budget = 1024 * 1024;
+        if bounded {
+            updater
+                .write_batch_chunk_bounded(batch("x"), budget)
+                .await
+                .unwrap();
+            updater.finish_batch_chunks(budget).await.unwrap();
+        } else {
+            updater.update(batch("x")).await.unwrap();
+        }
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 2);
+        let row_id = updater.deletion_restorer.current_row_id;
+        let err = if bounded {
+            updater.write_batch_chunk_bounded(batch("y"), budget).await
+        } else {
+            updater.update(batch("y")).await
+        }
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("output batch schema does not match write schema"),
+            "{err}"
+        );
+        assert_eq!(updater.deletion_restorer.current_row_id, row_id);
     }
 }

@@ -6,7 +6,6 @@
 use crate::remapping::{RowAddrTranslator, materialize_remap};
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::scalar::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
@@ -19,6 +18,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::{RoaringBitmap, RoaringTreemap};

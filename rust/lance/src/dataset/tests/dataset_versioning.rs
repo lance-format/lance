@@ -1669,7 +1669,7 @@ struct PublishDuringTagResolution {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for PublishDuringTagResolution {
     async fn resolve_version_location(
         &self,
@@ -3640,7 +3640,7 @@ struct DeleteBranchOnCommit {
     inner: AmbiguousCommitHandler,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for DeleteBranchOnCommit {
     async fn commit(
         &self,
@@ -4587,7 +4587,7 @@ async fn test_create_branch_name_storage_limits(
 #[derive(Debug)]
 struct FixedMemoryStoreProvider(Arc<ObjectStore>);
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for FixedMemoryStoreProvider {
     async fn new_store(
         &self,
@@ -5181,7 +5181,7 @@ impl std::fmt::Display for DirectoryMarkerStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for DirectoryMarkerStore {
     async fn put_opts(
         &self,
@@ -5809,7 +5809,7 @@ impl std::fmt::Display for GateSpelledRefsStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for GateSpelledRefsStore {
     async fn put_opts(
         &self,
@@ -6757,7 +6757,7 @@ impl std::fmt::Display for ManifestReadProbeStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for ManifestReadProbeStore {
     async fn put_opts(
         &self,

@@ -6137,6 +6137,23 @@ def test_delete_data(tmp_path: Path):
     assert dataset.count_rows() == 0
 
 
+@pytest.mark.parametrize(
+    "predicate", ["id = 1", pc.field("id") == 1], ids=["sql", "arrow"]
+)
+def test_delete_commit_message(tmp_path: Path, predicate):
+    dataset = lance.write_dataset(pa.table({"id": [0, 1, 2]}), tmp_path)
+
+    assert dataset.delete(predicate, commit_message="Remove row 1") == {
+        "num_deleted_rows": 1
+    }
+
+    reopened = lance.dataset(tmp_path)
+    assert reopened.to_table().to_pydict() == {"id": [0, 2]}
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Remove row 1"
+    }
+
+
 def test_delete_rejects_trailing_clause(tmp_path: Path):
     data = pa.table({"a": [0, 1, 2, 3], "b": [10, 20, 30, 40]})
     dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=2)

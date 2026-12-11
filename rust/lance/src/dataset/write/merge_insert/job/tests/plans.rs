@@ -2451,7 +2451,7 @@ async fn test_structured_analysis_failure_after_writing() {
     struct FailAfterFile {
         completed: AtomicU32,
     }
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl crate::dataset::progress::WriteFragmentProgress for FailAfterFile {
         async fn begin(&self, _: &Fragment) -> Result<()> {
             if self.completed.load(Ordering::Relaxed) > 0 {

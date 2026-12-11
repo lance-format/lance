@@ -2975,7 +2975,7 @@ mod tests {
         partition_id: usize,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ShuffleReader for SingleBatchReader {
         async fn read_partition(
             &self,
@@ -3011,7 +3011,7 @@ mod tests {
         first_window_gate: Option<Arc<Notify>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ShuffleReader for WindowedBatchReader {
         async fn read_partition(
             &self,
@@ -5547,7 +5547,7 @@ mod tests {
             fail_once: Arc<AtomicBool>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl ShuffleReader for FaultyOversizedReader {
             async fn read_partition(
                 &self,

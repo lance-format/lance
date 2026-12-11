@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::prelude::*;
 use lance_core::deepsize::DeepSizeOf;
+use lance_derive::async_trait;
 use lance_file::datatypes::{Fields, FieldsWithMeta};
 use lance_file::version::{ConcreteFileVersion, stable_file_version};
 use lance_file::versions::v1::{
@@ -129,6 +129,9 @@ pub struct Manifest {
 
 // We use the most significant bit to indicate that a transaction is detached
 pub const DETACHED_VERSION_MASK: u64 = 0x8000_0000_0000_0000;
+
+/// Version carried by every uncommitted staged dataset.
+pub const STAGED_VERSION: u64 = u64::MAX;
 
 pub fn is_detached_version(version: u64) -> bool {
     version & DETACHED_VERSION_MASK != 0
@@ -557,6 +560,21 @@ impl Manifest {
             .binary_search_by_key(&id, |fragment| fragment.id)
             .ok()
             .map(|index| &self.fragments[index])
+    }
+
+    /// Returns the fragment with `id`, falling back to a linear scan for legacy
+    /// manifests that are unsorted (Lance <= 0.10) or contain duplicate IDs
+    /// (Lance <= 0.16).
+    ///
+    /// Callers should confirm `id` is present (for example via a fragment
+    /// bitmap) before calling this, because absent IDs trigger a linear scan.
+    pub fn find_present_fragment(&self, id: u64) -> Option<&Fragment> {
+        let fragments = self.fragments.as_slice();
+        let index = fragments.partition_point(|fragment| fragment.id < id);
+        match fragments.get(index) {
+            Some(fragment) if fragment.id == id => Some(fragment),
+            _ => fragments.iter().find(|fragment| fragment.id == id),
+        }
     }
 
     /// Get the highest field ID that may not be allocated again.
@@ -2571,5 +2589,58 @@ mod tests {
         let disabled = still_migrating.with_use_stable_row_ids(false);
         assert!(!disabled.use_stable_row_ids());
         assert_eq!(disabled.migration_next_row_id(), None);
+    }
+
+    fn manifest_with_fragments(fragments: Vec<Fragment>) -> Manifest {
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new("id", DataType::Int32, false)]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        Manifest::new(
+            schema,
+            Arc::new(fragments),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn test_find_present_fragment_sorted() {
+        let manifest =
+            manifest_with_fragments(vec![Fragment::new(1), Fragment::new(5), Fragment::new(9)]);
+        assert_eq!(manifest.find_present_fragment(1).map(|f| f.id), Some(1));
+        assert_eq!(manifest.find_present_fragment(5).map(|f| f.id), Some(5));
+        assert_eq!(manifest.find_present_fragment(9).map(|f| f.id), Some(9));
+        assert!(manifest.find_present_fragment(0).is_none());
+        assert!(manifest.find_present_fragment(6).is_none());
+    }
+
+    #[test]
+    fn test_find_present_fragment_unsorted() {
+        let manifest =
+            manifest_with_fragments(vec![Fragment::new(10), Fragment::new(2), Fragment::new(7)]);
+        assert_eq!(manifest.find_present_fragment(10).map(|f| f.id), Some(10));
+        assert_eq!(manifest.find_present_fragment(2).map(|f| f.id), Some(2));
+        assert_eq!(manifest.find_present_fragment(7).map(|f| f.id), Some(7));
+        assert!(manifest.find_present_fragment(5).is_none());
+    }
+
+    #[test]
+    fn test_find_present_fragment_duplicate() {
+        let mut first_dup = Fragment::new(4);
+        first_dup.physical_rows = Some(100);
+        let mut second_dup = Fragment::new(4);
+        second_dup.physical_rows = Some(200);
+        let manifest = manifest_with_fragments(vec![
+            Fragment::new(1),
+            first_dup,
+            second_dup,
+            Fragment::new(8),
+        ]);
+        assert_eq!(
+            manifest
+                .find_present_fragment(4)
+                .and_then(|f| f.physical_rows),
+            Some(100)
+        );
+        assert_eq!(manifest.find_present_fragment(8).map(|f| f.id), Some(8));
     }
 }

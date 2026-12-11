@@ -34,8 +34,8 @@ use std::any::Any;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use futures::Future;
+use lance_derive::async_trait;
 
 use crate::Result;
 use crate::deepsize::Context;

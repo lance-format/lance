@@ -4,7 +4,7 @@
 //! Shard writer lifecycle and write coordination.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -79,6 +79,43 @@ pub(super) struct FrozenMemTable {
     pub(super) flushed_at_ms: Option<u64>,
 }
 
+/// The two allocations a reader can retain independently after a flush.
+#[derive(Clone)]
+pub(super) struct RetiredMemTable {
+    batches: Weak<BatchStore>,
+    indexes: Option<Weak<IndexStore>>,
+}
+
+impl RetiredMemTable {
+    fn of(memtable: &MemTable) -> Self {
+        Self {
+            batches: Arc::downgrade(&memtable.batch_store()),
+            indexes: memtable.indexes_arc().as_ref().map(Arc::downgrade),
+        }
+    }
+
+    fn has_live_store(&self) -> bool {
+        self.batches.strong_count() > 0
+            || self
+                .indexes
+                .as_ref()
+                .is_some_and(|index| index.strong_count() > 0)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        let batches = self
+            .batches
+            .upgrade()
+            .map_or(0, |store| store.retained_bytes());
+        let indexes = self
+            .indexes
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0, |store| store.resident_bytes());
+        batches.saturating_add(indexes)
+    }
+}
+
 /// What one shard holds in memory: detached size handles, plus the flush a
 /// waiter should park on.
 ///
@@ -117,6 +154,8 @@ pub(super) struct ResidentMemTables {
     /// [`ShardMemory::retained_bytes`] alongside
     /// [`ShardMemory::unflushed_bytes`].
     pub(super) grace: Vec<InMemoryMemTableRef>,
+    /// No longer queryable by the writer; existing readers may still hold data.
+    pub(super) retired: Vec<RetiredMemTable>,
     /// The oldest flush still outstanding, or `None` when none is.
     ///
     /// Deliberately not backfilled with the active memtable's watcher. That
@@ -150,6 +189,12 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
         active: Some(in_memory_ref(&state.memtable)),
         frozen: refs(frozen),
         grace: refs(grace),
+        retired: state
+            .retired_memtables
+            .iter()
+            .filter(|memtable| memtable.has_live_store())
+            .cloned()
+            .collect(),
         // Oldest first, so the front of the queue is what a waiter parks on.
         oldest_flush: state.frozen_flush_watchers.front().cloned(),
     }));
@@ -292,6 +337,7 @@ pub(super) struct WriterState {
     /// flush or WAL replay on reopen); swept after the grace by
     /// [`sweep_expired_frozen`].
     pub(super) frozen_memtables: VecDeque<FrozenMemTable>,
+    retired_memtables: Vec<RetiredMemTable>,
     /// Flag to prevent duplicate memtable flush requests.
     flush_requested: bool,
     /// Current memtable's claimed WAL-size threshold crossings.
@@ -299,6 +345,28 @@ pub(super) struct WriterState {
     /// Last write-path interval trigger. Its boundary is resolved when handled,
     /// so this recovers sequential-write latency without defeating group commit.
     last_wal_flush_trigger_time: u64,
+}
+
+impl WriterState {
+    /// Move read allocations into weak accounting with the next memory publish.
+    pub(super) fn retire_frozen(
+        &mut self,
+        should_retire: impl Fn(&FrozenMemTable) -> bool,
+    ) -> bool {
+        let before = self.frozen_memtables.len();
+        self.retired_memtables
+            .retain(RetiredMemTable::has_live_store);
+        let retired = &mut self.retired_memtables;
+        self.frozen_memtables.retain(|frozen| {
+            if should_retire(frozen) {
+                retired.push(RetiredMemTable::of(&frozen.memtable));
+                false
+            } else {
+                true
+            }
+        });
+        self.frozen_memtables.len() != before
+    }
 }
 
 /// Capture a point-in-time handle to one in-memory memtable (active or frozen
@@ -1449,6 +1517,7 @@ impl ShardWriter {
             last_flushed_wal_entry_position: initial_covered_wal_entry_position,
             frozen_flush_watchers: VecDeque::new(),
             frozen_memtables: VecDeque::new(),
+            retired_memtables: Vec::new(),
             flush_requested: false,
             wal_flush_trigger_count: 0,
             last_wal_flush_trigger_time: 0,

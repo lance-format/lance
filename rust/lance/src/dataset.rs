@@ -90,8 +90,11 @@ mod schema_evolution;
 mod snapshot_identity;
 pub mod sql;
 pub use snapshot_identity::SnapshotIdentity;
+mod staged;
 pub mod statistics;
 mod take;
+pub use staged::{StagedCommitBuilder, StagedTransaction};
+
 /// Transaction definitions for updating datasets
 ///
 /// Prior to creating a new manifest, a transaction must be created representing
@@ -265,6 +268,8 @@ pub struct Dataset {
     pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
+    /// Index metadata held in memory for an uncommitted staged dataset.
+    pub(crate) staged_indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -554,6 +559,7 @@ impl Dataset {
             index_cache,
             opened_vector_indices: Arc::default(),
             filter_schema: Default::default(),
+            staged_indices: None,
         }
     }
 
@@ -609,6 +615,7 @@ impl Dataset {
         // Drop any cached live index references tied to the previous snapshot.
         self.opened_vector_indices = Arc::default();
         self.filter_schema = Default::default();
+        self.staged_indices = None;
     }
 
     /// Check out the latest version of the branch.
@@ -1172,6 +1179,7 @@ impl Dataset {
     /// If there was no transaction file written for this version of the dataset
     /// then this will return None.
     pub async fn read_transaction(&self) -> Result<Option<Transaction>> {
+        self.ensure_published()?;
         self.table_view().read_transaction().await
     }
 
@@ -2884,6 +2892,7 @@ impl Dataset {
 
     /// Return whether the dataset has a newer committed version.
     pub async fn is_stale(&self) -> Result<bool> {
+        self.ensure_published()?;
         self.table_view().is_stale().await
     }
 
@@ -2895,6 +2904,7 @@ impl Dataset {
     /// [`Self::is_stale`].
     #[doc(hidden)]
     pub async fn has_successor_version(&self) -> Result<bool> {
+        self.ensure_published()?;
         self.table_view().has_successor_version().await
     }
 
@@ -3028,40 +3038,23 @@ impl Dataset {
         Ok(counts.iter().sum())
     }
 
-    /// Resolves fragments for the given ids without scanning the manifest.
+    /// Resolves fragments for the given ids.
     ///
-    /// The ids do not need to be sorted or deduplicated. Each id is resolved
-    /// independently via the fragment bitmap.
+    /// The ids do not need to be sorted or deduplicated.
     pub fn get_frags_from_ordered_ids(&self, ordered_ids: &[u32]) -> Vec<Option<FileFragment>> {
         let dataset = Arc::new(self.clone());
-        let table = Arc::new(self.table_view().to_table());
-        ordered_ids
-            .iter()
-            .map(|id| {
-                if !self.table_state.fragment_bitmap.contains(*id) {
-                    return None;
-                }
-                let fragment_index = self.table_state.fragment_bitmap.rank(*id) as usize - 1;
-                let fragment = self.manifest.fragments.get(fragment_index)?;
-                debug_assert_eq!(
-                    fragment.id, *id as u64,
-                    "fragment_bitmap rank({id}) resolved to fragment {}, but fragment_bitmap and manifest.fragments are expected to stay in sync",
-                    fragment.id
-                );
-                Some(FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone()))
+        let view = self.table_view();
+        let table = Arc::new(view.to_table());
+        view.find_fragments(ordered_ids)
+            .map(|opt| {
+                opt.map(|frag| {
+                    FileFragment::from_table(dataset.clone(), table.clone(), frag.clone())
+                })
             })
             .collect()
     }
 
     /// Look up the fragment with `id` in the manifest.
-    ///
-    /// `Manifest::fragments` is kept sorted by id, so this binary searches
-    /// rather than scanning. Two kinds of manifest predate that invariant and
-    /// are still readable: those written before fragments were forced into id
-    /// order (Lance 0.10 and earlier), and those with duplicate fragment ids
-    /// (Lance 0.16 and earlier). Neither is rejected on read, so the search
-    /// result is checked and a scan takes over when it does not match --
-    /// returning some other fragment's data would be silent corruption.
     pub(crate) fn find_fragment(&self, id: u64) -> Option<&Fragment> {
         self.table_view().find_fragment(id)
     }
@@ -4219,7 +4212,7 @@ impl Dataset {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl DatasetTakeRows for Dataset {
     fn schema(&self) -> &Schema {
         Self::schema(self)

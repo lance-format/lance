@@ -17,7 +17,6 @@ use std::sync::Arc;
 use arrow::datatypes::UInt64Type;
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
@@ -29,6 +28,7 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 use lance_core::error::DataFusionResult;
 use lance_core::{ROW_ADDR, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_index::prefilter::FilterLoader;
 use lance_select::RowAddrMask;
 

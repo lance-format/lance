@@ -3488,7 +3488,7 @@ mod tests {
             buckets: std::collections::HashMap<String, lance_io::object_store::ObjectStore>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl lance_io::object_store::ObjectStoreProvider for MultiBucketMemoryProvider {
             async fn new_store(
                 &self,

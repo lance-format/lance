@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use async_trait::async_trait;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use log::{info, warn};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -398,16 +398,11 @@ pub(super) async fn sweep_expired_frozen(
     let now = now_millis();
     let grace_ms = grace.as_millis() as u64;
     let mut state = state.write().await;
-    let before = state.frozen_memtables.len();
-    state
-        .frozen_memtables
-        .retain(|frozen| match frozen.flushed_at_ms {
-            Some(flushed_at) => now.saturating_sub(flushed_at) < grace_ms,
-            None => true,
-        });
-    // Eviction is the only thing that reclaims a grace-retained generation,
-    // so this is where its bytes leave the memory view.
-    if state.frozen_memtables.len() != before {
+    if state.retire_frozen(|frozen| {
+        frozen
+            .flushed_at_ms
+            .is_some_and(|flushed_at| now.saturating_sub(flushed_at) >= grace_ms)
+    }) {
         publish_memory(memory, &state);
     }
 }
@@ -614,9 +609,7 @@ impl MemTableFlushHandler {
             if flush_result.is_ok() {
                 let sstable = memtable.generation();
                 if self.grace.is_zero() {
-                    state
-                        .frozen_memtables
-                        .retain(|frozen| frozen.memtable.generation() != sstable);
+                    state.retire_frozen(|frozen| frozen.memtable.generation() == sstable);
                 } else {
                     let now = now_millis();
                     for frozen in state.frozen_memtables.iter_mut() {

@@ -29,6 +29,7 @@ use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
 use super::conflict_resolver::AppendIdempotencyKey;
 use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
+use super::transaction::ensure_prepared_on_published;
 use super::{
     CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
     ManifestPublication, commit_transaction, ensure_clone_target_absent,
@@ -128,6 +129,7 @@ pub struct CommitBuilder<'a> {
     inherited_field_ids: bool,
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
+    expected_latest_version: Option<u64>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -163,6 +165,7 @@ impl<'a> CommitBuilder<'a> {
             deep_clone_files_copied: false,
             inherited_field_ids: false,
             allow_composite_operations: false,
+            expected_latest_version: None,
         }
     }
 
@@ -569,6 +572,15 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Publish only if `version` is still the latest version, with no rebase or retry.
+    ///
+    /// `version` must equal the transaction's read version. Detached commits and
+    /// new datasets ignore it.
+    pub fn with_expected_latest_version(mut self, version: u64) -> Self {
+        self.expected_latest_version = Some(version);
+        self
+    }
+
     /// Use the supplied user index implementation during this commit.
     pub fn with_index_hook(mut self, hook: Arc<dyn CommitIndexHook>) -> Self {
         self.index_hook = Some(hook);
@@ -655,6 +667,7 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: Option<&mut ManifestPublication>,
     ) -> Result<Table> {
+        ensure_prepared_on_published(&transaction)?;
         let hooks = CommitHooks {
             index: self.index_hook.as_deref(),
             lifecycle,
@@ -965,6 +978,9 @@ impl<'a> CommitBuilder<'a> {
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);
                 options.publication = publication;
+                if let Some(version) = self.expected_latest_version {
+                    options = options.with_expected_latest_version(version);
+                }
                 commit_transaction(
                     dataset,
                     object_store.as_ref(),
@@ -1092,6 +1108,10 @@ impl<'a> CommitBuilder<'a> {
             return Err(Error::not_supported_source(
                 "Only append transactions are supported in batch commits".into(),
             ));
+        }
+
+        for tx in &transactions {
+            ensure_prepared_on_published(tx)?;
         }
 
         // A keyed batch extends the keyed-append mechanism to the merged

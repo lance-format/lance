@@ -12,18 +12,25 @@ use arrow_array::{Array, Float32Array, ListArray, PrimitiveArray, RecordBatch, U
 use arrow_buffer::{ArrowNativeType, Buffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::MemoryReservation;
+use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
+use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
-    FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
+    FtsQuery, FtsSearchParams, FtsStableRowIdFn, Operator, Tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, InvertedIndex,
-    MemBM25Scorer, PreparedBm25Query, SCORE_COL, prepare_bm25_query_with_operator,
+    MemBM25Scorer, PreparedBm25Query, SCORE_COL, normalize_fts_score,
+    prepare_bm25_query_with_operator, reserve_bytes,
 };
 
 use super::segments::{cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank};
 use super::selection::FtsIndexMetrics;
+use crate::Dataset;
+use crate::dataset::rowids::{FragmentRowIdLookup, load_row_id_sequence};
 
 #[derive(Clone)]
 pub struct PreparedMatch {
@@ -94,7 +101,7 @@ where
             memory,
         )?;
         // The search may have skipped its final sort. If a tie still reaches
-        // the widened cutoff, search without a bound before ranking by row address.
+        // the widened cutoff, search without a bound before applying the plan's tie order.
         scores
             .rows
             .sort_unstable_by(|left, right| right.total_cmp(left));
@@ -180,13 +187,25 @@ pub(super) fn build_scored_documents_batch<'a>(
     Ok(RecordBatch::try_new(schema, columns)?)
 }
 
-pub(super) fn native_scored_documents_batch(
+pub(super) async fn native_scored_documents_batch(
     schema: SchemaRef,
     documents: FtsSearchResults<ScoredDoc>,
     rerank: bool,
     limit: Option<usize>,
     memory: Option<&FtsSearchMemory>,
+    stable_row_id_dataset: Option<&Dataset>,
 ) -> Result<RecordBatch> {
+    if let Some(dataset) = stable_row_id_dataset {
+        let order = stable_row_id_rank_order(dataset, &documents.rows, limit, memory, |doc| {
+            (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index)
+        })
+        .await?;
+        let selected = order.iter().map(|&(index, _)| &documents[index]);
+        return match memory {
+            Some(memory) => build_reserved_documents_batch(schema, selected, memory),
+            None => build_scored_documents_batch(schema, selected),
+        };
+    }
     let Some(memory) = memory else {
         return scored_documents_batch(schema, documents.rows, rerank, limit);
     };
@@ -197,6 +216,120 @@ pub(super) fn native_scored_documents_batch(
     } else {
         build_reserved_documents_batch(schema, documents.iter(), memory)
     }
+}
+
+struct RetainedFragmentRowIds {
+    lookup: FragmentRowIdLookup,
+    _sequence: Option<Arc<MemoryReservation>>,
+    _deletions: Option<Arc<MemoryReservation>>,
+    _segment_index: Option<MemoryReservation>,
+}
+
+/// Only pin row-ID metadata for fragments that may produce candidates.
+pub(super) async fn stable_row_id_lookup_for_fragments(
+    dataset: &Dataset,
+    fragments: roaring::RoaringBitmap,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<FtsStableRowIdFn> {
+    let mut lookups = FtsSearchResults::with_capacity(fragments.len() as usize, memory)?;
+    // The metadata cache handles fetch and decode as usual. Each query admits
+    // the decoded backing immediately after acquisition, before retaining it
+    // across another read or sharing it with a scorer.
+    let loads = stream::iter(fragments)
+        .map(|id| async move {
+            let Some(fragment) = dataset.get_fragment(id as usize) else {
+                return Result::Ok(None);
+            };
+            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+            let sequence_pin = memory
+                .map(|memory| memory.pin_cached_metadata(&sequence))
+                .transpose()?;
+            let deletions = fragment.get_deletion_vector().await?;
+            let deletion_pin = memory
+                .zip(deletions.as_ref())
+                .map(|(memory, deletions)| memory.pin_cached_metadata(deletions))
+                .transpose()?;
+            let lookup = FragmentRowIdLookup::new(sequence, deletions);
+            // Reserve before the lookup is shared. Its search index is built
+            // lazily by the first scorer that needs it.
+            let index_bytes = lookup.segment_index_bytes();
+            let segment_index = memory
+                .filter(|_| index_bytes > 0)
+                .map(FtsSearchMemory::reservation);
+            reserve_bytes(segment_index.as_ref(), index_bytes)?;
+            Ok(Some((
+                id,
+                RetainedFragmentRowIds {
+                    lookup,
+                    _sequence: sequence_pin,
+                    _deletions: deletion_pin,
+                    _segment_index: segment_index,
+                },
+            )))
+        })
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+    futures::pin_mut!(loads);
+    while let Some(entry) = loads.try_next().await? {
+        if let Some(entry) = entry {
+            lookups.rows.push(entry);
+        }
+    }
+    lookups.rows.sort_unstable_by_key(|(id, _)| *id);
+    Ok(Arc::new(move |addr| {
+        let address = RowAddress::from(addr);
+        let Ok(index) = lookups.binary_search_by_key(&address.fragment_id(), |(id, _)| *id) else {
+            return Ok(None);
+        };
+        Ok(lookups[index].1.lookup.get(address.row_offset()))
+    }))
+}
+
+pub(super) async fn stable_row_id_lookup(
+    dataset: &Dataset,
+    row_addrs: impl Iterator<Item = u64> + Send,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<FtsStableRowIdFn> {
+    let fragments = row_addrs
+        .map(|addr| RowAddress::from(addr).fragment_id())
+        .collect();
+    stable_row_id_lookup_for_fragments(dataset, fragments, memory).await
+}
+
+/// Rank the completed candidates without changing the addresses in the output.
+/// The legacy merge orders tied list elements of one row by coordinate.
+pub(super) async fn stable_row_id_rank_order<D: Sync>(
+    dataset: &Dataset,
+    hits: &[D],
+    limit: Option<usize>,
+    memory: Option<&FtsSearchMemory>,
+    key: impl Fn(&D) -> (u64, f32, &[u32]) + Send + Sync,
+) -> Result<FtsSearchResults<(usize, u64)>> {
+    if hits.is_empty() || limit == Some(0) {
+        return Ok(FtsSearchResults::unaccounted(Vec::new()));
+    }
+    let lookup = stable_row_id_lookup(dataset, hits.iter().map(|hit| key(hit).0), memory).await?;
+    let mut order = FtsSearchResults::with_capacity(hits.len(), memory)?;
+    // An address with no live ID denotes a stale hit, as in legacy FTS reads.
+    for (index, hit) in hits.iter().enumerate() {
+        if let Some(row_id) = lookup(key(hit).0)? {
+            order.rows.push((index, row_id));
+        }
+    }
+    order
+        .rows
+        .sort_unstable_by(|&(left, left_id), &(right, right_id)| {
+            let (_, left_score, left_coord) = key(&hits[left]);
+            let (_, right_score, right_coord) = key(&hits[right]);
+            right_score
+                .total_cmp(&left_score)
+                .then_with(|| left_id.cmp(&right_id))
+                .then_with(|| left_coord.cmp(right_coord))
+                .then_with(|| left.cmp(&right))
+        });
+    if let Some(limit) = limit {
+        order.rows.truncate(limit);
+    }
+    Ok(order)
 }
 
 /// Keep the input in place and charge the tie-breaking sort order to the query pool.
@@ -389,7 +522,7 @@ pub(super) fn batch_scored_document_keys_sum_scores(
 /// `values` are already in the caller's chosen order and already cut to its
 /// limit (the boolean and multi-match fusers sort and truncate themselves), so
 /// this neither re-ranks nor truncates.
-pub(super) fn document_key_scores_batch(
+fn document_key_scores_batch(
     schema: SchemaRef,
     values: impl IntoIterator<Item = (DocumentKey, f32)>,
 ) -> Result<RecordBatch> {
@@ -404,13 +537,39 @@ pub(super) fn document_key_scores_batch(
     )
 }
 
-pub(super) fn compare_scored_documents(
-    (left_key, left_score): &(DocumentKey, f32),
-    (right_key, right_score): &(DocumentKey, f32),
-) -> Ordering {
-    right_score
-        .total_cmp(left_score)
-        .then_with(|| left_key.cmp(right_key))
+pub(super) async fn fused_documents_batch(
+    schema: SchemaRef,
+    documents: impl Iterator<Item = (DocumentKey, f32)> + Send,
+    limit: Option<usize>,
+    stable_row_id_dataset: Option<&Dataset>,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<RecordBatch> {
+    if let Some(dataset) = stable_row_id_dataset {
+        let mut documents = documents.collect::<Vec<_>>();
+        let order = stable_row_id_rank_order(dataset, &documents, limit, memory, |(doc, score)| {
+            (doc.row_id, *score, &doc.doc_index)
+        })
+        .await?;
+        return document_key_scores_batch(
+            schema,
+            order.iter().map(|&(index, _)| {
+                let (key, score) = &mut documents[index];
+                let selected = DocumentKey {
+                    row_id: key.row_id,
+                    doc_index: std::mem::take(&mut key.doc_index),
+                };
+                (selected, *score)
+            }),
+        );
+    }
+    let documents = documents
+        .sorted_unstable_by(|(left_key, left_score), (right_key, right_score)| {
+            right_score
+                .total_cmp(left_score)
+                .then_with(|| left_key.cmp(right_key))
+        })
+        .take(limit.unwrap_or(usize::MAX));
+    document_key_scores_batch(schema, documents)
 }
 
 pub(super) fn count_fts_leaves(query: &FtsQuery) -> usize {

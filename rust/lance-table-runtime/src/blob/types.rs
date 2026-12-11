@@ -1543,11 +1543,11 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::{Array, StringArray};
     use arrow_schema::{Fields, Schema as ArrowSchema};
-    use async_trait::async_trait;
     use futures::task::noop_waker;
     use lance_core::datatypes::BLOB_V2_PREPARED_FIELDS;
     use lance_core::datatypes::{BLOB_V2_DESC_FIELDS, BLOB_V2_LOGICAL_FIELDS};
     use lance_core::utils::tempfile::TempDir;
+    use lance_derive::async_trait;
     use lance_io::object_writer::WriteResult;
     use rstest::rstest;
     use tokio::io::AsyncWrite;

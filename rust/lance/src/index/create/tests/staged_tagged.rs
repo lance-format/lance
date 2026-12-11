@@ -11,6 +11,7 @@
 //! live coverage the reader derives for the group (the destinations it covers
 //! completely), never a destination the group cannot serve.
 
+mod destination_merge;
 mod merge_claim;
 mod released_in_place;
 

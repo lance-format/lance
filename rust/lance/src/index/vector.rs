@@ -3394,7 +3394,7 @@ mod tests {
         read_iops: std::sync::Mutex<Option<u64>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl IndexBuildProgress for TrainQuantizerReads {
         async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
             if stage == "train_quantizer" {
@@ -4569,7 +4569,7 @@ mod tests {
             saw_train_ivf_progress_after_complete: AtomicBool,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for RecordingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())
