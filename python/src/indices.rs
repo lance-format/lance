@@ -12,7 +12,7 @@ use arrow_data::ArrayData;
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use lance::dataset::Dataset as LanceDataset;
-use lance::dataset::rowids::get_row_id_index;
+use lance::dataset::rowids::load_row_id_sequence;
 use lance::index::vector::ivf::builder::write_vector_storage;
 use lance::index::vector::pq::build_pq_model_in_fragments;
 use lance::index::{
@@ -567,31 +567,41 @@ pub fn shuffle_transformed_vectors(
     }
 }
 
-/// The fragments of `dataset` that hold at least one of `row_ids`.
+/// The fragments of `dataset` whose every live row is in `row_ids`.
 ///
 /// Rows written after the vectors were transformed, or in fragments that were
 /// not transformed, are missing from the shuffled files. Marking their
-/// fragments as indexed would hide those rows from every vector search.
+/// fragments as indexed would hide those rows from every vector search. With
+/// stable row IDs, compaction can merge shuffled and unshuffled rows into one
+/// fragment, so one shuffled row does not show that the whole fragment is.
 async fn fragments_of_row_ids(
     dataset: &LanceDataset,
     row_ids: &RoaringTreemap,
 ) -> lance::Result<RoaringBitmap> {
     let mut fragments = RoaringBitmap::new();
-    match get_row_id_index(dataset).await? {
-        Some(row_id_index) => {
-            for row_id in row_ids.iter() {
-                if let Some(address) = row_id_index.get(row_id)? {
-                    fragments.insert(address.fragment_id());
-                }
-            }
-        }
-        None => {
-            for row_id in row_ids.iter() {
-                fragments.insert((row_id >> 32) as u32);
-            }
+    for fragment in dataset.get_fragments() {
+        let deletions = fragment.get_deletion_vector().await?;
+        let is_live = |offset: usize| {
+            deletions
+                .as_ref()
+                .is_none_or(|deleted| !deleted.contains(offset as u32))
+        };
+        let is_covered = if dataset.manifest.uses_stable_row_ids() {
+            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+            sequence
+                .iter()
+                .enumerate()
+                .all(|(offset, row_id)| !is_live(offset) || row_ids.contains(row_id))
+        } else {
+            let base = (fragment.id() as u64) << 32;
+            (0..fragment.physical_rows().await?)
+                .all(|offset| !is_live(offset) || row_ids.contains(base + offset as u64))
+        };
+        if is_covered {
+            fragments.insert(fragment.id() as u32);
         }
     }
-    Ok(fragments & dataset.fragment_bitmap().as_ref())
+    Ok(fragments)
 }
 
 async fn do_load_shuffled_vectors(

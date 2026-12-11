@@ -786,12 +786,14 @@ def test_load_shuffled_vectors(
 
 
 @pytest.mark.parametrize("stable_row_ids", [False, True])
+@pytest.mark.parametrize("compact", [False, True])
 def test_load_shuffled_vectors_after_append(
-    tmpdir, small_float32_dataset, stable_row_ids
+    tmpdir, small_float32_dataset, stable_row_ids, compact
 ):
     # Rows appended between transform_vectors and load_shuffled_vectors are not
     # in the shuffled files, so the index must not claim their fragment, or
-    # vector search never reads those rows.
+    # vector search never reads those rows. Compaction can merge them into a
+    # fragment that also holds shuffled rows.
     uri = str(tmpdir / "appended")
     ds = lance.write_dataset(
         small_float32_dataset.to_table(),
@@ -814,14 +816,22 @@ def test_load_shuffled_vectors_after_append(
         uri,
         mode="append",
     )
+    if compact:
+        appended.optimize.compact_files(target_rows_per_fragment=1_000_000)
+        appended = lance.dataset(uri)
+        assert len(appended.get_fragments()) == 1
     IndicesBuilder(appended, "vectors").load_shuffled_vectors(
         filenames, str(tmpdir), ivf, pq
     )
 
     ds = lance.dataset(uri)
     stats = ds.stats.index_stats("vectors_idx")
-    assert stats["num_indexed_fragments"] == NUM_FRAGMENTS
-    assert stats["num_unindexed_rows"] == 1
+    if compact:
+        assert stats["num_indexed_fragments"] == 0
+        assert stats["num_unindexed_rows"] == ds.count_rows()
+    else:
+        assert stats["num_indexed_fragments"] == NUM_FRAGMENTS
+        assert stats["num_unindexed_rows"] == 1
     result = ds.to_table(
         nearest={"column": "vectors", "q": new_vector, "k": 1}, columns=["vectors"]
     )
