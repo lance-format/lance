@@ -52,10 +52,10 @@ impl Scanner {
     /// Each worker scans a split with [`Self::with_fragment_slices`] on a scanner
     /// with the same dataset version, filter and columns, and a scope must hold
     /// that version's fragment metadata. Searches, limits, offsets, ordering,
-    /// aggregates, physical row selections, filters calling functions such as
-    /// `now()` that can change between planning and the scans, legacy (v1)
-    /// storage and candidate fragments that share an ID are refused, as is a
-    /// plan of more than 100,000 splits.
+    /// aggregates, row masks, physical row selections, filters or projections
+    /// calling functions such as `now()` that can change between planning and
+    /// the scans, legacy (v1) storage and candidate fragments that share an ID
+    /// are refused, as is a plan of more than 100,000 splits.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -98,6 +98,10 @@ impl Scanner {
             ("aggregate", self.aggregate.is_some()),
             ("paginate", self.pagination.is_some()),
             (
+                "a row mask (row_id_prefilter)",
+                self.external_row_mask.is_some(),
+            ),
+            (
                 "a physical row selection (fragment_slices)",
                 self.physical_row_addr_prefilter.is_some(),
             ),
@@ -117,16 +121,20 @@ impl Scanner {
         }
 
         // The planner and each worker would fold `now()` at different times.
-        if let Some(filter) = self.get_raw_expr_filter()?
-            && filter.exists(|node| {
+        let raw_filter = self.get_raw_expr_filter()?;
+        for expr in raw_filter
+            .iter()
+            .chain(self.projection_plan.raw_output_exprs())
+        {
+            if expr.exists(|node| {
                 Ok(matches!(node, Expr::ScalarFunction(f)
                     if f.func.signature().volatility != Volatility::Immutable))
-            })?
-        {
-            return Err(Error::not_supported(format!(
-                "cannot plan splits of a scan that evaluates {filter}: it calls a function \
-                 whose result can change before the workers scan; bind its value as a literal"
-            )));
+            })? {
+                return Err(Error::not_supported(format!(
+                    "cannot plan splits of a scan that evaluates {expr}: it calls a function \
+                     whose result can change before the workers scan; bind its value as a literal"
+                )));
+            }
         }
 
         let mut candidates = match &self.fragments {
@@ -373,7 +381,9 @@ mod tests {
 
     use super::*;
     use crate::Dataset;
-    use crate::dataset::scanner::{AggregateExpr, ColumnOrdering, PageRequest, RowAddrTreeMap};
+    use crate::dataset::scanner::{
+        AggregateExpr, ColumnOrdering, PageRequest, RowAddrMask, RowAddrTreeMap,
+    };
     use crate::dataset::{NewColumnTransform, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
@@ -797,12 +807,25 @@ mod tests {
     #[case::paginate(LanceFileVersion::Stable, |scanner: &mut Scanner| {
         scanner.paginate(PageRequest::new(NonZeroUsize::MIN));
     }, "paginate")]
+    #[case::row_mask(LanceFileVersion::Stable, |scanner: &mut Scanner| {
+        scanner.with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::new()));
+    }, "a row mask")]
     #[case::physical_row_selection(LanceFileVersion::Stable, |scanner: &mut Scanner| {
         scanner.with_physical_row_addr_prefilter(RowAddrTreeMap::new());
     }, "a physical row selection")]
     #[case::time_dependent_filter(LanceFileVersion::Stable, |scanner: &mut Scanner| {
         scanner.filter("id < 5 AND now() IS NOT NULL").unwrap();
     }, "now()")]
+    #[case::time_dependent_projection(LanceFileVersion::Stable, |scanner: &mut Scanner| {
+        scanner.project_with_transform(&[("id", "id"), ("started_at", "now()")]).unwrap();
+    }, "now()")]
+    #[case::time_dependent_projection_named_like_a_column(
+        LanceFileVersion::Stable,
+        |scanner: &mut Scanner| {
+            scanner.project_with_transform(&[("id", "now()")]).unwrap();
+        },
+        "now()"
+    )]
     #[case::legacy_storage(LanceFileVersion::Legacy, |_: &mut Scanner| {}, "legacy storage")]
     #[tokio::test]
     async fn refuses_what_splitting_would_change(

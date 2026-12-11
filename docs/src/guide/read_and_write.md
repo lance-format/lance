@@ -672,10 +672,11 @@ filter and columns. Bind values such as `now()` as literals first.
     let splits = planner.plan_splits(&options).await?;
     ```
 
-Searches, limits, offsets, pagination, ordering, aggregates, existing
-fragment slices and legacy storage are not supported. Neither are
-candidate fragments that share an ID, which manifests from Lance 0.16 and
-earlier can contain. A plan holds at most 100,000 splits.
+Searches, limits, offsets, pagination, ordering, aggregates, row
+allowlists and blocklists, existing fragment slices and legacy storage are
+not supported. Neither are candidate fragments that share an ID, which
+manifests from Lance 0.16 and earlier can contain. A plan holds at most
+100,000 splits.
 
 ### Count matches while reading a page in Rust
 
