@@ -4465,13 +4465,15 @@ pub(crate) trait SharedQuantizedPartition: Send + Sync {
 /// what it loaded until every query sharing it is scored.
 struct HeldQuantizedPartition<'a> {
     partition: Box<dyn SharedQuantizedPartition + 'a>,
-    _holder: Arc<PartitionReservation>,
+    holder: Arc<PartitionReservation>,
 }
 
 #[async_trait]
 impl SharedQuantizedPartition for HeldQuantizedPartition<'_> {
     async fn search(&self, query: &Query) -> Result<RecordBatch> {
-        self.partition.search(query).await
+        // In scope, CPU work the search dispatches keeps the holder until it
+        // finishes, even when this search is cancelled first.
+        with_partition_memory(Some(self.holder.clone()), self.partition.search(query)).await
     }
 }
 
@@ -4492,7 +4494,7 @@ pub(crate) async fn load_shared_quantized_partition<'a>(
     .await;
     Ok(Box::new(HeldQuantizedPartition {
         partition: partition?,
-        _holder: holder,
+        holder,
     }))
 }
 

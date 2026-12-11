@@ -43,7 +43,8 @@ use crate::index::vector::details::{
 };
 use crate::index::vector::ivf::compatibility::{VectorQueryContract, vector_segment_contract};
 use crate::index::vector::ivf::search_memory::{
-    PartitionSearchMemory, SegmentSearchMemory, with_search_memory,
+    PartitionReservation, PartitionSearchMemory, SegmentSearchMemory, partition_memory,
+    with_search_memory,
 };
 use crate::index::vector::ivf::v2::rabit_scan::RabitCacheLayout;
 use crate::index::vector::ivf::v2::{
@@ -10636,4 +10637,57 @@ async fn test_shared_partition_load_keeps_each_query_to_its_own_reservation() {
     .expect("a query waited on a reservation another query held");
     drop((a_entry, a_holder));
     assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// Records the partition holder in scope while it searches.
+struct ScopeProbe(Arc<std::sync::Mutex<Option<Arc<PartitionReservation>>>>);
+
+#[lance_derive::async_trait]
+impl super::SharedQuantizedPartition for ScopeProbe {
+    async fn search(&self, _query: &Query) -> Result<RecordBatch> {
+        *self.0.lock().unwrap() = partition_memory();
+        Ok(RecordBatch::new_empty(Arc::new(
+            arrow_schema::Schema::empty(),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn test_shared_quantized_search_runs_in_its_holder_scope() {
+    // CPU work a search dispatches keeps the holder in scope, so a cancelled
+    // search cannot release the charge before that work ends.
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let holder = PartitionReservation::unpooled();
+    let partition = super::HeldQuantizedPartition {
+        partition: Box::new(ScopeProbe(seen.clone())),
+        holder: holder.clone(),
+    };
+    let query = Query {
+        column: "vector".to_owned(),
+        key: Arc::new(Float32Array::from(vec![0.0_f32; 4])),
+        k: 1,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: Some(1),
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(DistanceType::L2),
+        use_index: true,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    };
+    super::SharedQuantizedPartition::search(&partition, &query)
+        .await
+        .unwrap();
+    let seen = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("search ran outside a holder scope");
+    assert!(Arc::ptr_eq(&seen, &holder));
 }

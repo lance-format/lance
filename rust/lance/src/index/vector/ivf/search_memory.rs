@@ -216,8 +216,8 @@ pub fn search_memory() -> Option<SegmentSearchMemory> {
     SEARCH_MEMORY.try_with(Clone::clone).ok().flatten()
 }
 
-/// Runs `search` for one partition with `reservation`, or without a task-pool
-/// limit, with a holder of its own.
+/// Runs `search` for one partition in `reservation`'s scope, or, when no task
+/// pool limits the search, in the scope of a new holder.
 pub async fn with_partition_memory<F: Future>(
     reservation: Option<Arc<PartitionReservation>>,
     search: F,
