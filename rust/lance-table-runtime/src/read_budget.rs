@@ -22,11 +22,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result, utils::memory::MemoryReserver};
-use lance_datafusion::resources::{
+use lance_datafusion_exec::resources::{
     DataFusionMemoryReserver, flat_batch_allowance, retain_batch_backing,
 };
 use lance_encoding::decoder::DecodeResources;

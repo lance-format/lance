@@ -14,7 +14,7 @@ rust-version.workspace = true
 [dependencies]
 lance-arrow.workspace = true
 lance-core.workspace = true
-lance-datafusion.workspace = true
+lance-datafusion-exec.workspace = true
 lance-encoding.workspace = true
 lance-file.workspace = true
 lance-io.workspace = true
@@ -35,7 +35,7 @@ blake3.workspace = true
 byteorder.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-datafusion.workspace = true
+datafusion-execution.workspace = true
 futures.workspace = true
 humantime.workspace = true
 itertools.workspace = true
