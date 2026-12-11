@@ -1082,8 +1082,18 @@ can continue reading it without interference from concurrent writers, providing
 snapshot isolation. Old versions also enable time travel queries, letting you
 read snapshots from the retained version history.
 
-`cleanup_old_versions` deletes old version metadata and any data files that are
-no longer referenced by any version, reclaiming the accumulated storage.
+`cleanup_old_versions` deletes old version metadata and data files no longer
+needed by retained versions or descendant branches in the same dataset root,
+reclaiming the accumulated storage.
+
+!!! warning "Shallow-clone sources need explicit retention"
+
+    Cleanup cannot discover shallow clones at separate dataset URIs. Cleaning
+    their source, including through automatic cleanup, can delete shared files
+    and cause not-found errors when reading the clones. Before creating a shallow
+    clone, tag the cloned version on the source and keep that tag while the clone
+    needs its files. See [Shallow clones and cleanup](tags_and_branches.md#shallow-clones-and-cleanup)
+    for the retention workflow and its limits.
 
 !!! warning
 
