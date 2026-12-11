@@ -463,17 +463,37 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
     def __init__(self, path: Path):
         self.path = path
 
-    def _supports_row_address_index(self) -> bool:
-        """Whether this release's reader understands a vector index stored in
-        the row-address domain.
+    @property
+    def _marker(self) -> Path:
+        return self.path.parent / "created_by_row_address_build"
 
-        Vector was the last builtin type to move, at
+    def _index_is_row_address_domain(self) -> bool:
+        """Whether the index on disk stores row addresses.
+
+        A vector index keeps the domain it was created in: unlike every scalar
+        type, a legacy row-id-domain segment is extended rather than rebuilt
+        (see the class docstring), and the delta appended to it inherits its
+        `index_version`. So the build that ran `create` decides this for the
+        whole test, and the marker it left is what every later phase reads --
+        in whichever venv, without needing an API that release may not have.
+        """
+        return self._marker.exists()
+
+    def _supports_row_address_index(self) -> bool:
+        """Whether the reader running now will use the index on disk.
+
+        A row-id-domain index stays readable by every release that understood
+        it when it was created, which is the point of extending it in place.
+        Only a row-address index has to be ignored, and only by a release that
+        predates it: vector was the last builtin type to move, at
         `VECTOR_ROW_ADDR_DOMAIN_VERSION` (index_version 4) in 16.0.0 -- the
         same release that moved Inverted, and for the same reason (see
         `_reader_supports_inverted_row_address_index` in
         `test_scalar_indices.py`). A 15.x build handles every migrated scalar
         type and still has to ignore this one as a format from the future.
         """
+        if not self._index_is_row_address_domain():
+            return True
         return not self._running_in_old_venv or Version(self.compat_version) >= Version(
             "16.0.0"
         )
@@ -499,6 +519,13 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
             enable_stable_row_ids=True,
         )
         dataset.create_index("vec", "IVF_PQ", num_partitions=2, num_sub_vectors=4)
+        # Only a build that has the migration writes a row-address index; an
+        # older one writes the row-id domain and the current build preserves
+        # it. See `_index_is_row_address_domain`.
+        if self._running_in_old_venv:
+            self._marker.unlink(missing_ok=True)
+        else:
+            self._marker.touch()
 
     def _assert_queryable(self, expect_index_used: bool):
         ds = lance.dataset(self.path)
@@ -538,8 +565,12 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
                 ),
             }
         )
-        if self._running_in_old_venv and not _writer_supports_row_address_indices(
-            self.compat_version
+        # Only a row-address index fences an older writer. A row-id-domain one
+        # is the format that writer already produced, so it keeps writing.
+        if (
+            self._running_in_old_venv
+            and self._index_is_row_address_domain()
+            and not _writer_supports_row_address_indices(self.compat_version)
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
@@ -549,9 +580,11 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
         ds.optimize.optimize_indices()
         ds.optimize.compact_files()
 
-        # A row count alone would still pass if the rebuild silently left the
+        # A row count alone would still pass if the update silently left the
         # column unindexed (a flat scan gives the same counts), so also check
-        # the rebuilt index is actually used.
-        self._assert_queryable(expect_index_used=True)
+        # the index is used wherever this writer can read it. A 15.x writer
+        # reaches here -- it maintains coverage safely -- but cannot read
+        # index_version 4, so against one it keeps answering by scan.
+        self._assert_queryable(expect_index_used=self._supports_row_address_index())
         ds = lance.dataset(self.path)
         assert ds.count_rows() == new_key + 1
