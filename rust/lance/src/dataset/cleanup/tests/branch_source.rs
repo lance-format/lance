@@ -182,3 +182,78 @@ async fn cleanup_keeps_files_read_by_legacy_branches() {
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
     assert_contains!(error.to_string(), "legacy/child");
 }
+
+#[rstest]
+#[case::head_error(Some(0))]
+#[case::read_error(Some(1))]
+#[case::missing_source(None)]
+#[tokio::test]
+async fn cleanup_preserves_child_after_source_manifest_failure(
+    #[case] fail_request: Option<usize>,
+) {
+    MockClock::set_system_time(std::time::Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let mut parent = fixture.open().await.unwrap();
+    let source_manifest = parent.table_state.manifest_location.path.clone();
+    let child = fixture
+        .create_branch_and_load(&mut parent, "child", (None, None))
+        .await
+        .unwrap();
+    let expected = child.scan().try_into_batch().await.unwrap();
+    MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+    fixture.overwrite_some_data().await.unwrap();
+
+    let source_reads = Arc::new(AtomicUsize::new(0));
+    if let Some(fail_request) = fail_request {
+        let source_reads = source_reads.clone();
+        fixture.mock_store.policy.lock().unwrap().set_before_policy(
+            "fail_branch_source",
+            Arc::new(move |operation, path| {
+                // get_opts serves both HEAD (first) and the subsequent range read.
+                if operation == "get_opts"
+                    && path == &source_manifest
+                    && source_reads.fetch_add(1, Ordering::SeqCst) == fail_request
+                {
+                    return Err(Error::internal("transient branch source read"));
+                }
+                Ok(())
+            }),
+        );
+    } else {
+        parent
+            .table_state
+            .object_store
+            .inner
+            .delete(&source_manifest)
+            .await
+            .unwrap();
+    }
+    let before = fixture.count_files().await.unwrap();
+    let policy = CleanupPolicy {
+        before_version: Some(2),
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    };
+    let result = fixture.run_cleanup_with_policy(policy.clone()).await;
+    if let Some(fail_request) = fail_request {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert_contains!(error.to_string(), "transient branch source read");
+        assert_eq!(source_reads.load(Ordering::SeqCst), fail_request + 1);
+        let after = fixture.count_files().await.unwrap();
+        assert_eq!(after.num_data_files, before.num_data_files);
+        assert_eq!(after.num_manifest_files, before.num_manifest_files);
+        fixture
+            .mock_store
+            .policy
+            .lock()
+            .unwrap()
+            .clear_before_policy("fail_branch_source");
+        let retried = fixture.run_cleanup_with_policy(policy).await.unwrap();
+        assert_eq!(retried.data_files_removed, 0);
+    } else {
+        assert_eq!(result.unwrap().data_files_removed, 0);
+    }
+    assert_eq!(child.scan().try_into_batch().await.unwrap(), expected);
+}
