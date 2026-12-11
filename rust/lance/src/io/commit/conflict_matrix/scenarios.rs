@@ -24,9 +24,9 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::{DataFile, Fragment};
 use lance_table::transaction::action::{
     Action, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
-    AddIndexSegmentParts, AlterField, AssertUniqueKeys, CompositeOperation, ConfigUpdate, FieldRef,
-    Ref, RefreshRowVersionMetadata, RemoveFragment, RowSelection, SelectedRows, SetDeletionFile,
-    TombstoneFieldData, UserStep,
+    AddIndexSegmentParts, AlterField, AssertCellsUnchanged, AssertUniqueKeys, CompositeOperation,
+    ConfigUpdate, FieldRef, Ref, RefreshRowVersionMetadata, RemoveFragment, RowSelection,
+    SelectedRows, SetDeletionFile, TombstoneFieldData, UserStep,
 };
 use lance_table::transaction::{UpdateMap, UpdateMapEntry};
 
@@ -785,7 +785,9 @@ async fn stage_action_create_index(dataset: &Arc<Dataset>, with_append: bool) ->
 /// Rows removed from a fragment in place become a `SetDeletionFile`, a
 /// fragment emptied a `RemoveFragment`, and an update's new fragments an
 /// `AddFragment` + `AddDataFile`, keeping the moved rows' ids and versions.
-/// The inserted-key filter becomes an `AssertUniqueKeys`.
+/// The inserted-key filter becomes an `AssertUniqueKeys`. Every delete and
+/// update here picks its rows by `a`, so that read becomes an
+/// `AssertCellsUnchanged` over `a` on each fragment it touched.
 pub(super) fn as_action_set(dataset: &Dataset, staged: Staged) -> Result<Staged> {
     let (updated, removed, added, filter) = match staged.transaction.operation {
         Operation::Delete {
@@ -811,7 +813,19 @@ pub(super) fn as_action_set(dataset: &Dataset, staged: Staged) -> Result<Staged>
             )));
         }
     };
-    let mut actions = Vec::new();
+    let read_rows = updated
+        .iter()
+        .map(|fragment| fragment.id)
+        .chain(removed.iter().copied())
+        .map(|fragment| RowSelection {
+            fragment_id: u32::try_from(fragment).expect("fixture fragment ids fit in u32"),
+            rows: SelectedRows::Full,
+        })
+        .collect();
+    let mut actions = vec![Action::AssertCellsUnchanged(AssertCellsUnchanged::try_new(
+        vec![FieldRef::Committed(field_id(dataset, "a")?)],
+        read_rows,
+    )?)];
     // A deletion file cannot be cleared, so a fragment restated without one
     // deleted nothing.
     for fragment in updated {

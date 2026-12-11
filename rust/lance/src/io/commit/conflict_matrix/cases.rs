@@ -71,7 +71,7 @@ action_replace_column        | L  L  R  R  R  R* R  R  R  R  R  L  R  R  R  L  L
 action_rename_column         | L  L  L  L  L  L  L  R  R  R  R  L  L  R  R  L  L  L  L  L  L  R  L  L  L  L  L
 action_create_index          | L  L  L  L  L  L  L  L  L  L  L  R  R  R  R  L  L  L  L  L  L  L  R  R  L  L  L
 action_append_and_index      | L  L  L  L  L  L  L  L  L  L  L  R  R  R  R  L  L  L  L  L  L  L  R  R  L  L  L
-action_delete                | L  R  R  L  L  L  L  L  L  L  L  L  R  R  R  L  L  L  L  L  L  L  L  L  R  R  L
+action_delete                | L  R  R  R* L  L  L  L  L  L  L  L  R  R  R  L  L  L  L  L  L  L  L  L  R  R  R*
 action_delete_whole_fragment | L  R  R  R  R  L  R  L  L  L  L  L  R  R  R  L  L  L  L  R  R  L  L  L  R  R  R
 action_update                | L  L  R  R  R  R  R  L  L  L  L  L  R  R  R  L  L  L  L  R  R  L  L  L  L  R  R
 ";
@@ -201,12 +201,18 @@ pub(super) fn known_bug(ours: Scenario, theirs: Scenario) -> Option<&'static str
 /// Keyed by scenario rather than by cell because a gap comes from how the
 /// resolver treats a kind of operation, not from one particular pairing. When
 /// the last `*` cell involving a scenario is closed, its entry goes too.
-const PARITY_GAPS: &[(Scenario, &str)] =
-    &[(Scenario::ActionReplaceColumn, REWRITE_DROPS_NEWER_OVERLAY)];
+const PARITY_GAPS: &[(Scenario, &str)] = &[
+    (Scenario::ActionReplaceColumn, REWRITE_DROPS_NEWER_OVERLAY),
+    (Scenario::ActionDelete, READ_FORBIDS_ANY_RELOCATION),
+];
 
 const REWRITE_DROPS_NEWER_OVERLAY: &str = "an action column replacement's AddDataFile tombstones \
      every overlay on the column, including one committed after it read, so it is kept from \
      commuting with an overlay; legacy DataReplacement keeps the newer overlay and lands";
+
+const READ_FORBIDS_ANY_RELOCATION: &str = "an action delete asserts the predicate column it read, \
+     and that assertion forbids rows moving out of the fragment at all, since the footprint does \
+     not record which rows moved; legacy compares the moved rows with the deleted ones and lands";
 
 fn parity_gap_reason(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
     [ours, theirs].into_iter().find_map(|scenario| {
@@ -800,7 +806,9 @@ impl RowChange {
 
 /// Two changes that delete different rows of one fragment both land, whether
 /// each side is a legacy operation or an action set, and the fragment's
-/// deletion vector ends up holding both sides' rows.
+/// deletion vector ends up holding both sides' rows. The one exception, an
+/// action delete over a row-moving update, is the parity gap
+/// [`READ_FORBIDS_ANY_RELOCATION`].
 #[rstest]
 #[tokio::test]
 async fn deletions_of_different_rows_merge(
@@ -823,6 +831,14 @@ async fn deletions_of_different_rows_merge(
         .await
         .unwrap();
 
+    if ours_as_actions && matches!((ours, theirs), (RowChange::Delete(_), RowChange::Update(_))) {
+        let result = staged.commit(&base).await;
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "{result:?}"
+        );
+        return;
+    }
     let committed = staged.commit(&base).await.unwrap();
 
     let deleted = committed
