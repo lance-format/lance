@@ -448,7 +448,8 @@ fn normalize_deprecated_timestamp_literal(lit: &mut Literal) {
     lit.type_variation_reference = 0;
 }
 
-/// A cast target can hold the deprecated types too, also inside list, struct and map types.
+/// Cast targets and base schemas hold the deprecated types too, also inside list, struct and
+/// map types.
 #[allow(deprecated)]
 fn normalize_deprecated_timestamp_type(ty: &mut Type) {
     match ty.kind.as_mut() {
@@ -954,7 +955,7 @@ pub async fn parse_substrait(
     input_schema: Arc<ArrowSchema>,
     state: &SessionState,
 ) -> Result<Expr> {
-    let envelope = ExtendedExpression::decode(expr)?;
+    let mut envelope = ExtendedExpression::decode(expr)?;
     if envelope.referred_expr.is_empty() {
         return Err(Error::invalid_input_source(
             "the provided substrait expression is empty (contains no expressions)".into(),
@@ -984,14 +985,15 @@ pub async fn parse_substrait(
     // schema and we may have removed some fields)
     // `base_schema` is optional in the Substrait proto, and a filter without
     // one used to panic here instead of reporting the malformed input.
-    let Some(base_schema) = envelope.base_schema.as_ref() else {
+    let Some(base_schema) = envelope.base_schema.as_mut() else {
         return Err(Error::invalid_input_source(
             "the provided substrait expression was missing its base schema".into(),
         ));
     };
-    let substrait_schema = if let Some(struct_type) = &base_schema.r#struct {
-        for field in &struct_type.types {
+    let substrait_schema = if let Some(struct_type) = &mut base_schema.r#struct {
+        for field in &mut struct_type.types {
             validate_schema_types(field)?;
+            normalize_deprecated_timestamp_type(field);
         }
         let (substrait_schema, _, index_mapping) =
             remove_extension_types(base_schema, input_schema.clone())?;
@@ -1735,6 +1737,65 @@ mod tests {
             panic!("expected a cast, got {expr:?}");
         };
         assert_eq!(cast.field.data_type(), &expected);
+    }
+
+    /// PyArrow before 16 declares `timestamp[us]` and `timestamp[us, UTC]` fields with the
+    /// deprecated types, so they must decode even when the filter ignores them.
+    #[rstest]
+    #[case::timestamp(
+        Kind::Timestamp(r#type::Timestamp {
+            type_variation_reference: 0,
+            nullability: Nullability::Nullable as i32,
+        }),
+        ScalarValue::TimestampMicrosecond(Some(1), None)
+    )]
+    #[case::timestamp_tz(
+        Kind::TimestampTz(r#type::TimestampTz {
+            type_variation_reference: 0,
+            nullability: Nullability::Nullable as i32,
+        }),
+        ScalarValue::TimestampMicrosecond(Some(1), Some("UTC".into()))
+    )]
+    #[case::list_of_timestamp_tz(
+        Kind::List(Box::new(r#type::List {
+            r#type: Some(Box::new(substrait_type(Kind::TimestampTz(r#type::TimestampTz {
+                type_variation_reference: 0,
+                nullability: Nullability::Nullable as i32,
+            })))),
+            type_variation_reference: 0,
+            nullability: Nullability::Nullable as i32,
+        })),
+        ScalarValue::List(ScalarValue::new_list_nullable(
+            &[ScalarValue::TimestampMicrosecond(Some(1), Some("UTC".into()))],
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        ))
+    )]
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_deprecated_timestamp_base_schema(
+        #[case] declared: Kind,
+        #[case] value: ScalarValue,
+    ) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("ts", value.data_type(), true),
+        ]));
+        for expr in [col("x").gt(lit(1)), col("ts").gt(lit(value))] {
+            let bytes = encode_substrait(expr.clone(), schema.clone(), &session_state()).unwrap();
+            let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+            envelope
+                .base_schema
+                .as_mut()
+                .unwrap()
+                .r#struct
+                .as_mut()
+                .unwrap()
+                .types[1] = substrait_type(declared.clone());
+            let bytes = envelope.encode_to_vec();
+
+            let decoded = parse_substrait(&bytes, schema.clone(), &session_state()).await;
+            assert_eq!(decoded.unwrap(), expr);
+        }
     }
 
     /// Optional message fields that a producer may legitimately omit must not panic the walker.
