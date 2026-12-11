@@ -35,7 +35,10 @@ use std::sync::{
 };
 use url::Url;
 #[cfg(feature = "huggingface")]
-use {lance_io::object_store::StorageOptionsAccessor, lance_table::format::BasePath};
+use {
+    lance_io::object_store::StorageOptionsAccessor,
+    lance_table::{format::BasePath, io::commit::ConditionalPutCommitHandler},
+};
 
 #[derive(Debug, Default)]
 struct BlobProvider {
@@ -1370,6 +1373,7 @@ async fn test_loaded_hf_base_inherits_primary_revision(
             primary_uri,
             Some(WriteParams {
                 store_params: Some(params_with_revision("pinned", None)),
+                commit_handler: Some(Arc::new(ConditionalPutCommitHandler)),
                 ..Default::default()
             }),
         )
@@ -1388,11 +1392,13 @@ async fn test_loaded_hf_base_inherits_primary_revision(
     let builder = || {
         DatasetBuilder::from_uri(primary_uri)
             .with_store_params(params_with_revision("pinned", scoped_revision))
+            .with_commit_handler(Arc::new(ConditionalPutCommitHandler))
     };
     let opened = if inherited {
         builder().load().await.unwrap()
     } else {
         let error = builder().load().await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         let reason = if scoped_revision.is_some() {
             "change its storage authority"
         } else {
