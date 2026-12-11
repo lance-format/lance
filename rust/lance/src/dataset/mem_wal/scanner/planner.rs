@@ -484,6 +484,17 @@ impl LsmScanPlanner {
         Ok(Arc::new(Schema::new(fields)))
     }
 
+    pub(super) fn memtable_generation(
+        &self,
+        schema: &Schema,
+        columns: Vec<String>,
+    ) -> Option<GenerationRead> {
+        // Only memtables created before a schema change need reconciliation.
+        (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
+            GenerationRead::for_memtable(schema, &self.identity_schema, &self.pk_columns, columns)
+        })
+    }
+
     /// Build scan plan for a single data source.
     pub(super) async fn build_source_scan(
         &self,
@@ -668,17 +679,7 @@ impl LsmScanPlanner {
                 let cols =
                     build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
 
-                // `Some` only for a memtable created before a schema change;
-                // it resolves like a flushed generation.
-                let mut generation =
-                    (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
-                        GenerationRead::for_memtable(
-                            schema,
-                            &self.identity_schema,
-                            &self.pk_columns,
-                            cols.clone(),
-                        )
-                    });
+                let mut generation = self.memtable_generation(schema, cols.clone());
                 let (stored_filter, above) = match &mut generation {
                     Some(generation) => generation.split_filter(filter),
                     None => (filter.cloned(), None),

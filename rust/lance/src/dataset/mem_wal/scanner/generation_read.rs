@@ -289,12 +289,23 @@ impl GenerationRead {
     }
 
     /// A table field whose values this generation does not store.
-    pub(super) fn missing_filter_field(&self, name: &str) -> Option<&Field> {
+    fn missing_filter_field(&self, name: &str) -> Option<&Field> {
         if self.stored_filter_field(name).is_none() && self.stored_system_column(name).is_none() {
             self.table_schema.field_with_name(name).ok()
         } else {
             None
         }
+    }
+
+    /// Whether a count can replace a null test without examining row data.
+    pub(super) fn is_missing_nullable_count_field(&self, name: &str) -> bool {
+        self.missing_filter_field(name).is_some_and(|field| {
+            field.is_nullable() && self.stored_schema.field_with_name(name).ok().is_none_or(|stored| {
+                // A namesake is only definitely a different field when both
+                // sides have explicit identities.
+                matches!((field_id_of(stored), field_id_of(field)), (Some(a), Some(b)) if a != b)
+            })
+        })
     }
 
     /// An expression names one top-level Arrow field. The mapping uses paths,

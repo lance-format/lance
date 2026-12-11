@@ -163,17 +163,25 @@ impl<'a> CountRead<'a> {
                     }
                     // The writer accounts for the retained source itself.
                     // Charge only the largest possible per-batch workspace.
-                    let mut generation = GenerationRead::for_memtable(
-                        schema,
-                        identity_schema,
-                        self.keys,
-                        self.keys.to_vec(),
-                    );
-                    let read_filter = bind_missing_count_null_tests(&generation, filter)?;
-                    let (stored, above) = generation.split_filter(read_filter.as_ref());
+                    let mut generation = planner.memtable_generation(schema, self.keys.to_vec());
+                    let read_filter = match &generation {
+                        Some(generation) => bind_missing_count_null_tests(generation, filter)?,
+                        None => filter.cloned(),
+                    };
+                    let (stored, above, projection) = match &mut generation {
+                        Some(generation) => {
+                            let (stored, above) = generation.split_filter(read_filter.as_ref());
+                            (stored, above, generation.stored_projection())
+                        }
+                        None => (
+                            read_filter.clone(),
+                            None,
+                            self.keys.iter().map(String::as_str).collect(),
+                        ),
+                    };
                     check_count_reconciliation(identity_schema, above.as_ref())?;
                     let columns = count_projection(
-                        &generation,
+                        projection,
                         stored.as_ref(),
                         schema.column_with_name(TOMBSTONE).is_some(),
                     );
@@ -245,7 +253,7 @@ impl<'a> CountRead<'a> {
         } else {
             stored
         };
-        let columns = count_projection(&reader, stored.as_ref(), tombstone);
+        let columns = count_projection(reader.stored_projection(), stored.as_ref(), tombstone);
         let Some(mut batches) = generation.open_rows(&columns, &self.budget).await? else {
             return Ok(0);
         };
@@ -311,9 +319,7 @@ fn bind_missing_count_null_tests(
                         _ => return Ok(Transformed::no(expr)),
                     };
                     if let Expr::Column(column) = operand.as_ref()
-                        && generation
-                            .missing_filter_field(&column.name)
-                            .is_some_and(|field| field.is_nullable())
+                        && generation.is_missing_nullable_count_field(&column.name)
                     {
                         // Every row in this generation has NULL here. Resolve the
                         // test without materializing a batch of the missing type.
@@ -353,11 +359,10 @@ fn check_count_reconciliation(schema: &SchemaRef, deferred: Option<&Expr>) -> Re
 }
 
 fn count_projection<'a>(
-    generation: &'a GenerationRead,
+    mut columns: Vec<&'a str>,
     stored: Option<&'a Expr>,
     tombstone: bool,
 ) -> Vec<&'a str> {
-    let mut columns = generation.stored_projection();
     if tombstone && !columns.contains(&TOMBSTONE) {
         columns.push(TOMBSTONE);
     }
@@ -663,6 +668,98 @@ mod tests {
             "a IN ('east', 'west', 'north', 'south')",
         ] {
             assert!(AdmittedCountPredicate::new(&parse(filter), &schema, &budget).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_count_reads_nullable_memtable_columns_without_field_ids() {
+        use arrow_array::Int32Array;
+        use lance_core::datatypes::LANCE_FIELD_ID_KEY;
+
+        use super::super::collector::{InMemoryMemTableRef, InMemoryMemTables};
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let identity_schema = Arc::new(Schema::new(
+            schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(idx, field)| {
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_metadata(std::collections::HashMap::from([(
+                            LANCE_FIELD_ID_KEY.into(),
+                            idx.to_string(),
+                        )]))
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["x"])),
+            ],
+        )
+        .unwrap();
+        let store = BatchStore::with_capacity(8);
+        let mut index = IndexStore::new();
+        index.enable_pk_index(&[("id".into(), 0)]);
+        let (position, offset, _) = store.append(batch.clone()).unwrap();
+        index
+            .insert_with_batch_position(&batch, offset, Some(position))
+            .unwrap();
+        let memtables = InMemoryMemTables {
+            active: InMemoryMemTableRef {
+                batch_store: Arc::new(store),
+                index_store: Arc::new(index),
+                schema: schema.clone(),
+                generation: 1,
+            },
+            frozen: vec![],
+        };
+        let shard = Uuid::new_v4();
+        let (_caller, cancellation) = watch::channel(());
+        for (filter, expected) in [("name IS NULL", 0), ("name IS NOT NULL", 1)] {
+            let scanner = LsmScanner::without_base_table(
+                schema.clone(),
+                "memory://memtable-count",
+                vec![],
+                vec!["id".into()],
+            )
+            .with_identity_schema(identity_schema.clone())
+            .with_in_memory_memtables(shard, memtables.clone())
+            .with_fresh_tier_watermark(
+                shard,
+                FreshTierWatermark {
+                    active_generation: 1,
+                    active_batch_count: 1,
+                },
+            )
+            .with_session(Arc::new(Session::default().with_read_memory_limit(1 << 20)))
+            .filter(filter)
+            .unwrap();
+            assert_eq!(
+                scanner.count_rows().await.unwrap(),
+                expected,
+                "ordinary: {filter}"
+            );
+            assert_eq!(
+                scanner
+                    .with_bounded_wal_count(cancellation.clone())
+                    .unwrap()
+                    .count_rows()
+                    .await
+                    .unwrap(),
+                expected,
+                "bounded: {filter}"
+            );
         }
     }
 
