@@ -54,8 +54,9 @@ use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
     normalize_staged_coverage, normalize_staged_publication, prune_stale_segment_coverage,
-    record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, with_local_optimize_coverage,
+    record_built_coverage, record_written_coverage, remap_merged_segment_coverage,
+    replay_staged_segments, restore_staged_v0_sources, validate_srid_fri_merge_sources,
+    with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -341,7 +342,7 @@ impl Dataset {
     /// rather than from its sources' contents.
     async fn merge_segments_unstamped(
         &self,
-        source_segments: Vec<IndexMetadata>,
+        mut source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<(IndexMetadata, bool)> {
         validate_segment_metadata("uncommitted", &source_segments)?;
@@ -354,6 +355,16 @@ impl Dataset {
                 segment.uuid, segment.dataset_version, self.manifest.version
             )));
         }
+        let has_srid_fri = if self.manifest.uses_stable_row_ids() {
+            let registered = self.table_view().to_table().load_index_metadata().await?;
+            let has_srid_fri = has_frag_reuse_with_stable_row_ids(&self.manifest, &registered);
+            if has_srid_fri {
+                validate_srid_fri_merge_sources(self, &mut source_segments, &registered).await?;
+            }
+            has_srid_fri
+        } else {
+            false
+        };
         let source_ids: HashSet<_> = source_segments.iter().map(|segment| segment.uuid).collect();
         // On a tagged table the staged segments are validated against this
         // snapshot before anything reads their addresses or projects their
@@ -538,6 +549,31 @@ impl Dataset {
                 .map(|segment| (segment, true));
         }
 
+        let v0_remapped = staged.is_none() && has_remapped_source_coverage;
+        // Keep physical admission for each source before it opens through v0.
+        // Its projected fragments can contain rows from other sources as well.
+        let staged = if has_srid_fri && v0_remapped {
+            Some(
+                source_segments
+                    .iter()
+                    .zip(staged_coverage)
+                    .map(|(segment, coverage)| {
+                        let physical = coverage.ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "Index segment {} lacks physical coverage",
+                                segment.uuid
+                            ))
+                        })?;
+                        Ok((
+                            segment.uuid,
+                            frag_reuse::SegmentRemappingPlan::V0Merge(physical),
+                        ))
+                    })
+                    .collect::<Result<_>>()?,
+            )
+        } else {
+            staged
+        };
         let staged = staged.as_ref();
         let mut built_from_rows = false;
         let mut merged_segment = if all_json {
@@ -560,7 +596,6 @@ impl Dataset {
             // V0 remapping checks that every carried fragment's indexed values
             // are current. A tagged plan can be identity and says nothing about
             // newer overlays on those fragments.
-            let v0_remapped = staged.is_none() && has_remapped_source_coverage;
             let dataset_version = if v0_remapped {
                 merged_dataset_version
             } else {
@@ -609,7 +644,14 @@ impl Dataset {
         }
         if !source_ids.contains(&merged_segment.uuid) {
             super::fts_covering::record_population(&mut merged_segment, self);
-            record_written_coverage(self, &merged_segment).await?;
+            if all_zonemap && has_srid_fri {
+                // Merged zones can retain prior boundaries within a live
+                // fragment, including when merging an earlier remap again.
+                // Bind the verified output to the snapshot for publication.
+                record_built_coverage(self, &merged_segment).await?;
+            } else {
+                record_written_coverage(self, &merged_segment).await?;
+            }
         }
         Ok((merged_segment, built_from_rows))
     }

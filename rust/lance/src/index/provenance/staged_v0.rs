@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::{
     History, Snapshot, fresh_fragments_in_history, has_overlay_newer_than,
-    read_staged_coverage_record, validate_staged_coverage_record,
+    read_staged_coverage_record, same_physical_segment, validate_staged_coverage_record,
 };
 use crate::index::frag_reuse_remapping::{
     inverted_supports_batch_remapping, vector_supports_batch_remapping,
@@ -21,7 +21,7 @@ use crate::index::frag_reuse_remapping::{
 use crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse;
 use crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY;
 use crate::index::segment::index_is_usable;
-use crate::{Dataset, Result};
+use crate::{Dataset, Error, Result};
 
 /// Keep pre-compaction fragment IDs for finalized staged files that can still
 /// serve their translated rows. The live bitmap used to plan publication is
@@ -122,6 +122,151 @@ pub(in crate::index) async fn restore_staged_v0_sources(
         restored = true;
     }
     Ok(restored)
+}
+
+/// A saved listing may contain a projection from any earlier point in the
+/// retained v0 history. Recover the selected physical sources before the
+/// merge uses this bitmap to admit addresses from the files.
+pub(super) async fn restore_v0_merge_coverage<'a>(
+    dataset: &'a Dataset,
+    source: &mut IndexMetadata,
+    registered: &[IndexMetadata],
+    reuse: &CompactFragReuseIndex,
+    history: &mut Option<History<'a, Dataset>>,
+) -> Result<Option<IndexMetadata>> {
+    let Some(claimed) = &source.fragment_bitmap else {
+        return Ok(None);
+    };
+    let versions = &reuse.details.versions;
+    let mut projected: RoaringBitmap = versions
+        .iter()
+        .filter(|version| version.dataset_version >= source.dataset_version)
+        .flat_map(|version| &version.groups)
+        .flat_map(|group| group.new_frags.iter().map(|fragment| fragment.id as u32))
+        .collect();
+    if claimed.is_disjoint(&projected) {
+        return Ok(None);
+    }
+
+    let matches_source = |stored: &IndexMetadata| {
+        same_physical_segment(stored, source)
+            && stored.local_fragment_aliases == source.local_fragment_aliases
+            && stored.minor_version == source.minor_version
+    };
+    let stored = registered.iter().find(|stored| matches_source(stored));
+    let physical = stored.and_then(|stored| stored.fragment_bitmap.as_ref());
+    if let Some(physical) = physical
+        && physical.is_disjoint(&projected)
+        && let Some(restored) = restore_v0_merge_sources(versions, physical, claimed, &projected)
+    {
+        source.fragment_bitmap = Some(restored);
+        return Ok(None);
+    }
+    // The declared version can belong to an older input of a staged merge
+    // whose output files physically contain later fragments.
+    if source.local_fragment_aliases.is_empty()
+        && let Some((record, snapshot)) = read_staged_coverage_record(dataset, source).await?
+        && record.fragments.iter().any(|id| projected.contains(*id))
+        && validate_staged_coverage_record(dataset, source, &record, snapshot, None)
+            .await?
+            .is_some()
+    {
+        projected -= record.fragments.into_iter().collect::<RoaringBitmap>();
+    }
+    if claimed.is_disjoint(&projected) {
+        return Ok(None);
+    }
+
+    if let Some(physical) = physical
+        && let Some(restored) = restore_v0_merge_sources(versions, physical, claimed, &projected)
+    {
+        source.fragment_bitmap = Some(restored);
+        return Ok(None);
+    }
+    if stored.is_none() {
+        // Drop and replacement remove the current entry without removing its
+        // files. Look for the same files immediately before a retained rewrite.
+        let history = match history {
+            Some(history) => history,
+            None => history.insert(History::new(dataset).await?),
+        };
+        for version in versions
+            .iter()
+            .filter(|version| version.dataset_version >= source.dataset_version)
+        {
+            let Some(prior) = history.at(version.dataset_version).await? else {
+                continue;
+            };
+            let indices = prior
+                .table
+                .table_view()
+                .to_table()
+                .load_index_metadata()
+                .await?;
+            if let Some(original) = indices
+                .iter()
+                .find(|original| original.base_id.is_none() && matches_source(original))
+                && let Some(physical) = original.fragment_bitmap.as_ref()
+                && let Some(restored) =
+                    restore_v0_merge_sources(versions, physical, claimed, &projected)
+            {
+                source.fragment_bitmap = Some(restored);
+                return Ok(Some(original.clone()));
+            }
+        }
+    }
+    let unresolved = claimed & &projected;
+    Err(Error::invalid_input(format!(
+        "Cannot recover physical coverage for projected fragments {unresolved:?} of index segment {}. Rebuild it from version {}",
+        source.uuid,
+        dataset.version_id(),
+    )))
+}
+
+fn restore_v0_merge_sources(
+    versions: &[FragReuseVersion],
+    physical: &RoaringBitmap,
+    claimed: &RoaringBitmap,
+    projected: &RoaringBitmap,
+) -> Option<RoaringBitmap> {
+    // Stored coverage can itself retain projected IDs after only some of a
+    // rewrite group's destinations survive. These cannot prove physical rows.
+    let mut reachable = physical - projected;
+    let mut applied = Vec::new();
+    for group in versions.iter().flat_map(|version| &version.groups) {
+        let sources: RoaringBitmap = group
+            .old_frags
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        if reachable.is_disjoint(&sources) {
+            continue;
+        }
+        let covers_sources = sources.is_subset(&reachable);
+        reachable -= &sources;
+        // A partial source group cannot claim its destinations.
+        if covers_sources {
+            let destinations: RoaringBitmap = group
+                .new_frags
+                .iter()
+                .map(|fragment| fragment.id as u32)
+                .collect();
+            let projected_only = &destinations - &reachable;
+            reachable |= &destinations;
+            applied.push((sources, destinations, projected_only));
+        }
+    }
+
+    let mut restored = claimed.clone();
+    for (sources, destinations, projected_only) in applied.into_iter().rev() {
+        // Replacing just some destinations with all their sources could
+        // reintroduce coverage the caller withdrew.
+        if !projected_only.is_empty() && destinations.is_subset(&restored) {
+            restored -= projected_only;
+            restored |= sources;
+        }
+    }
+    restored.is_disjoint(projected).then_some(restored)
 }
 
 async fn supports_v0_translation(dataset: &Dataset, segment: &IndexMetadata) -> Result<bool> {
@@ -258,6 +403,38 @@ mod tests {
             old_frags: digests(old),
             new_frags: digests(new),
         }
+    }
+
+    #[rstest]
+    #[case::saved_projection(&[0, 1, 2], &[10, 11, 2], Some(&[0, 1, 2][..]))]
+    #[case::selected_group(&[0, 1, 2], &[10, 11], Some(&[0, 1][..]))]
+    #[case::current_projection(&[0, 1, 2], &[10, 20], Some(&[0, 1, 2][..]))]
+    #[case::split_destination(&[0, 1, 2], &[10], None)]
+    #[case::missing_source(&[0, 2], &[10, 11], None)]
+    fn test_v0_merge_restores_only_complete_selected_sources(
+        #[case] physical: &[u32],
+        #[case] claimed: &[u32],
+        #[case] expected: Option<&[u32]>,
+    ) {
+        let versions = [
+            FragReuseVersion {
+                dataset_version: 2,
+                groups: vec![group(&[0, 1], &[10, 11])],
+            },
+            FragReuseVersion {
+                dataset_version: 4,
+                groups: vec![group(&[2, 11], &[20])],
+            },
+        ];
+        assert_eq!(
+            restore_v0_merge_sources(
+                &versions,
+                &physical.iter().copied().collect(),
+                &claimed.iter().copied().collect(),
+                &RoaringBitmap::from_iter([10, 11, 20]),
+            ),
+            expected.map(|ids| ids.iter().copied().collect()),
+        );
     }
 
     #[rstest]
