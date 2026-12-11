@@ -107,7 +107,10 @@ use std::time::Instant;
 use tracing::{info, instrument};
 use uuid::Uuid;
 
-use super::search_memory::{partition_memory, search_memory, with_partition_memory};
+use super::search_memory::{
+    PartitionReservation, partition_memory, search_memory, with_partition_holder,
+    with_partition_memory,
+};
 use super::{IvfIndexPartitionStatistics, IvfIndexStatistics, maybe_centroids_for_stats};
 
 mod partition_bytes;
@@ -4458,7 +4461,42 @@ pub(crate) trait SharedQuantizedPartition: Send + Sync {
     async fn search(&self, query: &Query) -> Result<RecordBatch>;
 }
 
+/// A shared partition with the holder that keeps the read reservations of
+/// what it loaded until every query sharing it is scored.
+struct HeldQuantizedPartition<'a> {
+    partition: Box<dyn SharedQuantizedPartition + 'a>,
+    _holder: Arc<PartitionReservation>,
+}
+
+#[async_trait]
+impl SharedQuantizedPartition for HeldQuantizedPartition<'_> {
+    async fn search(&self, query: &Query) -> Result<RecordBatch> {
+        self.partition.search(query).await
+    }
+}
+
 pub(crate) async fn load_shared_quantized_partition<'a>(
+    index: &'a dyn VectorIndex,
+    partition_id: usize,
+    pre_filter: Arc<dyn PreFilter>,
+    metrics: &'a dyn MetricsCollector,
+    candidate_limit: Option<usize>,
+) -> Result<Box<dyn SharedQuantizedPartition + 'a>> {
+    let (partition, holder) = with_partition_holder(load_unheld_quantized_partition(
+        index,
+        partition_id,
+        pre_filter,
+        metrics,
+        candidate_limit,
+    ))
+    .await;
+    Ok(Box::new(HeldQuantizedPartition {
+        partition: partition?,
+        _holder: holder,
+    }))
+}
+
+async fn load_unheld_quantized_partition<'a>(
     index: &'a dyn VectorIndex,
     partition_id: usize,
     pre_filter: Arc<dyn PreFilter>,
@@ -5225,7 +5263,7 @@ impl RabitIndex {
             {
                 let part_id = partitions.value(idx) as usize;
                 let reservation = match &memory {
-                    None => None,
+                    None => Some(PartitionReservation::unpooled()),
                     Some(memory) if chunk.is_empty() => Some(memory.reserve(part_id).await),
                     Some(memory) => {
                         let Some(reservation) = memory.try_reserve(part_id).await else {

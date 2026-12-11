@@ -216,11 +216,23 @@ pub fn search_memory() -> Option<SegmentSearchMemory> {
     SEARCH_MEMORY.try_with(Clone::clone).ok().flatten()
 }
 
+/// Runs `search` for one partition with `reservation`, or without a task-pool
+/// limit, with a holder of its own.
 pub async fn with_partition_memory<F: Future>(
     reservation: Option<Arc<PartitionReservation>>,
     search: F,
 ) -> F::Output {
-    PARTITION_MEMORY.scope(reservation, search).await
+    let reservation = reservation.unwrap_or_else(PartitionReservation::unpooled);
+    PARTITION_MEMORY.scope(Some(reservation), search).await
+}
+
+/// Runs `load` with a new partition holder and returns the holder too, for a
+/// caller that scores what it loaded after `load` returns: dropping the holder
+/// releases the read reservations it keeps.
+pub async fn with_partition_holder<F: Future>(load: F) -> (F::Output, Arc<PartitionReservation>) {
+    let holder = PartitionReservation::unpooled();
+    let output = with_partition_memory(Some(holder.clone()), load).await;
+    (output, holder)
 }
 
 pub fn partition_memory() -> Option<Arc<PartitionReservation>> {
