@@ -167,7 +167,9 @@ pub use update_compacted_sstables::UpdateCompactedSsTables;
 
 use apply::ApplyResult;
 use lance_core::FieldId;
+use lance_core::datatypes::Schema;
 use lance_core::deepsize::DeepSizeOf;
+use std::collections::HashSet;
 
 /// A reference to a counter-allocated fragment id or base id that may not have
 /// been assigned yet. Field ids use [`FieldRef`].
@@ -355,6 +357,37 @@ impl CompositeOperation {
     /// Every action in every step, in application order.
     pub fn iter_actions(&self) -> impl Iterator<Item = &Action> {
         self.steps.iter().flat_map(|step| step.actions.iter())
+    }
+
+    /// Unbind the fields dropped between `read` and `latest` from the files of
+    /// fragments this operation mints, removing any file left binding nothing.
+    ///
+    /// A drop tombstones the field out of every fragment it finds, so the new
+    /// fragments end up as the drop would have left them, and as a legacy
+    /// `Append` landing over a `Project` leaves them. The column written for
+    /// the field stays in the file, unread. Fields dropped from committed
+    /// fragments are no concern of this: writing one conflicts.
+    pub fn forget_dropped_fields(&mut self, read: &Schema, latest: &Schema) {
+        let kept: HashSet<i32> = latest.fields_pre_order().map(|field| field.id).collect();
+        let dropped_ids: HashSet<i32> = read
+            .fields_pre_order()
+            .map(|field| field.id)
+            .filter(|id| !kept.contains(id))
+            .collect();
+        if dropped_ids.is_empty() {
+            return;
+        }
+        let dropped = |field: &FieldRef| {
+            field
+                .committed()
+                .is_some_and(|id| dropped_ids.contains(&id))
+        };
+        for step in &mut self.steps {
+            step.actions.retain_mut(|action| match action {
+                Action::AddDataFile(file) => file.forget_dropped(dropped),
+                _ => true,
+            });
+        }
     }
 }
 

@@ -5,11 +5,10 @@
 //!
 //! A named operation has no actions to ask, so its footprint is read straight
 //! off the operation. Several carry post-images -- a fragment restated whole,
-//! as `Delete` and `Update` do -- and applying one replaces everything it
-//! names, not just the part the operation meant to change. So whatever an
-//! operation restates, it reads whole: any change to it since conflicts. An
-//! operation whose post-image is the whole schema, as `Merge` and `Project`
-//! carry, is not described yet and fails closed.
+//! as `Delete` and `Update` do, or the whole schema, as `Merge` and `Project`
+//! do -- and applying one replaces everything it names, not just the part the
+//! operation meant to change. So whatever an operation restates, it reads
+//! whole: any change to it since conflicts.
 //!
 //! Of a committed operation only what it did is read (see [`Footprint`]),
 //! and a named operation states that as an action set does.
@@ -22,6 +21,8 @@ use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use crate::transaction::action::{AddOverlays, ConfigUpdate};
 use crate::transaction::{Operation, RewriteGroup, RewrittenIndex};
+use lance_core::datatypes::Schema;
+use std::collections::HashSet;
 
 impl Footprint {
     /// What the named `operation` reads and writes; see [`Footprint::of`].
@@ -175,13 +176,38 @@ impl Footprint {
             // A clone commits into a dataset of its own, and legacy finds it
             // compatible with every operation.
             Operation::Clone { .. } => {}
-            // A merge or projection restates the whole schema, and the MemWAL
-            // state is checked against the data it compacted; neither is
-            // described by parts yet. An unknown operation may touch anything.
-            Operation::Merge { .. }
-            | Operation::Project { .. }
-            | Operation::UpdateMemWalState { .. }
-            | Operation::Unknown { .. } => footprint.mark_opaque(),
+            // A merge installs the schema and the fragment list it carries,
+            // built from what it read: every fragment it read is restated,
+            // and one added since is dropped, as is every field added since.
+            // Committed, it wrote the values of every field whose files or
+            // overlays it changed in a fragment it read.
+            Operation::Merge {
+                fragments, schema, ..
+            } => {
+                footprint.touch(Part::Schema);
+                footprint.touch(Part::Fragments);
+                footprint.add_required_column();
+                footprint.tightenings(&read.schema, schema);
+                let (merged, added) = split_merged(fragments, read);
+                footprint.append(&added);
+                footprint
+                    .did
+                    .wrote_values
+                    .extend(merged_values_written(&merged, &read.schema));
+                footprint.schema_installed(&read.schema, schema);
+            }
+            // A projection installs the schema it carries, but prunes the files
+            // of the fields it drops from the fragments as they are at commit.
+            Operation::Project { schema, .. } => {
+                footprint.touch(Part::Schema);
+                footprint.tightenings(&read.schema, schema);
+                footprint.schema_installed(&read.schema, schema);
+            }
+            // The MemWAL state is checked against the data it compacted, which
+            // no part describes yet. An unknown operation may touch anything.
+            Operation::UpdateMemWalState { .. } | Operation::Unknown { .. } => {
+                footprint.mark_opaque()
+            }
         }
         footprint
     }
@@ -220,6 +246,33 @@ impl Footprint {
                 self.write_field_data(Ref::Local(0), field_refs(&file.fields), true);
             }
         }
+    }
+
+    /// The fields a schema installed over `read` tightens to non-nullable. A
+    /// tightening was checked against the values the operation read, so it
+    /// holds only if none were written since.
+    fn tightenings(&mut self, read: &Schema, installed: &Schema) {
+        for field in read.fields_pre_order() {
+            if let Some(kept) = installed.field_by_id(field.id)
+                && field.nullable
+                && !kept.nullable
+            {
+                self.require_no_values_written(FieldRef::Committed(field.id));
+                self.add_required_column();
+            }
+        }
+    }
+
+    /// The fields `installed` removes from `read` and whether it adds any.
+    /// A merge that does both is taken for a cast, which may rename too.
+    fn schema_installed(&mut self, read: &Schema, installed: &Schema) {
+        let read_ids: HashSet<i32> = read.fields_pre_order().map(|field| field.id).collect();
+        let installed_ids: HashSet<i32> =
+            installed.fields_pre_order().map(|field| field.id).collect();
+        self.did
+            .removed_fields
+            .extend(read_ids.difference(&installed_ids));
+        self.did.adds_field |= !installed_ids.is_subset(&read_ids);
     }
 
     /// The key assertion and MemWAL compaction an `Update` carries.
@@ -288,4 +341,48 @@ impl Footprint {
             self.rewrite_index(FRAG_REUSE_INDEX_NAME.to_string());
         }
     }
+}
+
+/// A merge's list split as the apply reads it: the first occurrence of a read
+/// id is that fragment merged, paired with it as read, and everything else is
+/// new.
+fn split_merged<'a>(
+    fragments: &'a [Fragment],
+    read: &'a Manifest,
+) -> (Vec<(&'a Fragment, &'a Fragment)>, Vec<Fragment>) {
+    let mut seen = HashSet::new();
+    let mut merged = vec![];
+    let mut added = vec![];
+    for fragment in fragments {
+        match read.fragment_by_id(fragment.id) {
+            Some(was) if seen.insert(fragment.id) => merged.push((fragment, was)),
+            _ => added.push(fragment.clone()),
+        }
+    }
+    (merged, added)
+}
+
+/// The fields `schema` holds whose values a merge rewrote in a fragment it
+/// read: those of a file or overlay it added to or removed from the fragment.
+fn merged_values_written(merged: &[(&Fragment, &Fragment)], schema: &Schema) -> HashSet<i32> {
+    let mut fields: HashSet<i32> = merged
+        .iter()
+        .flat_map(|(merged, was)| {
+            let files = changed(&merged.files, &was.files);
+            let overlays =
+                changed(&merged.overlays, &was.overlays).map(|overlay| &overlay.data_file);
+            files.chain(overlays)
+        })
+        .flat_map(|file| file.fields.iter().copied())
+        .collect();
+    fields.retain(|field| *field >= 0 && schema.field_by_id(*field).is_some());
+    fields
+}
+
+/// What is in only one of `merged` and `was`. A field unbound from its file
+/// reads as null, so losing a binding changes values as gaining one does.
+fn changed<'a, T: PartialEq>(merged: &'a [T], was: &'a [T]) -> impl Iterator<Item = &'a T> {
+    let added = merged.iter().filter(|item| !was.contains(item));
+    let removed = was.iter().filter(|item| !merged.contains(item));
+    added.chain(removed)
 }

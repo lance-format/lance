@@ -837,23 +837,7 @@ fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
 #[case::data_replacement(Operation::DataReplacement { replacements: vec![], data_change: true }, false)]
 #[case::data_overlay(Operation::DataOverlay { groups: vec![] }, false)]
 #[case::reserve_fragments(Operation::ReserveFragments { num_fragments: 1 }, false)]
-// Opaque: these restate the whole schema or the MemWAL state, which no
-// coordinates describe yet.
-#[case::merge(
-    Operation::Merge {
-        fragments: vec![],
-        schema: lance_core::datatypes::Schema::default(),
-        preserves_nullability: true,
-    },
-    true
-)]
-#[case::project(
-    Operation::Project {
-        schema: lance_core::datatypes::Schema::default(),
-        preserves_nullability: true,
-    },
-    true
-)]
+// Opaque: it restates the MemWAL state, which no part describes yet.
 #[case::update_mem_wal_state(
     Operation::UpdateMemWalState {
         compacted_sstables: vec![],
@@ -877,7 +861,10 @@ async fn test_a_legacy_operation_against_an_action_txn(
 
 /// Operations whose verdict depends on the order. A reset that landed
 /// first conflicts with the action set, and one landing second wins over
-/// it.
+/// it. A committed merge or projection is judged by what it changed, which
+/// here is nothing. A pending merge restates the fragments it read; a
+/// pending projection prunes files as they are at commit, so a column
+/// rewrite landed first is kept.
 #[rstest::rstest]
 #[case::overwrite(
     Operation::Overwrite {
@@ -890,6 +877,23 @@ async fn test_a_legacy_operation_against_an_action_txn(
     false
 )]
 #[case::restore(Operation::Restore { version: 1 }, true, false)]
+#[case::merge(
+    Operation::Merge {
+        fragments: vec![],
+        schema: lance_core::datatypes::Schema::default(),
+        preserves_nullability: true,
+    },
+    false,
+    true
+)]
+#[case::project(
+    Operation::Project {
+        schema: lance_core::datatypes::Schema::default(),
+        preserves_nullability: true,
+    },
+    false,
+    false
+)]
 #[tokio::test]
 async fn test_a_legacy_operation_against_an_action_txn_by_order(
     #[case] legacy: Operation,
@@ -1141,9 +1145,9 @@ async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
     let read = test_dataset(10, 2).await;
     let named = Transaction::new_from_version(
         read.manifest.version,
-        Operation::Project {
-            schema: read.manifest.schema.clone(),
-            preserves_nullability: true,
+        Operation::UpdateMemWalState {
+            compacted_sstables: vec![],
+            dir_id: String::new(),
         },
     );
     let actions = action_table_metadata_txn(read.manifest.version + 1, "b");
@@ -1166,7 +1170,7 @@ async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
             version, source, ..
         }) => {
             assert_eq!(version, named_version);
-            assert!(source.to_string().contains("Project"), "{source}");
+            assert!(source.to_string().contains("UpdateMemWalState"), "{source}");
         }
         other => panic!("expected a retryable conflict, got {other:?}"),
     }
