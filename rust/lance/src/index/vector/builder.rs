@@ -1810,7 +1810,9 @@ struct MergeTarget<'a> {
 
 /// Heuristic ceiling on estimated `auxiliary.idx` page descriptors
 /// (`num_partitions * num_storage_cols`) for default-on per-partition page
-/// colocation on `IVF_PQ` and `IVF_RQ` indexes.
+/// colocation on flat-subindex `IVF_PQ`, `IVF_RQ`, `IVF_SQ`, and `IVF_FLAT`
+/// indexes. Wide vector columns may emit multiple contiguous pages when a
+/// partition exceeds `FileWriterOptions::data_cache_bytes`.
 const MAX_COLOCATED_AUX_PAGES: usize = 65_536;
 
 fn should_colocate_partition_pages(
@@ -1818,10 +1820,10 @@ fn should_colocate_partition_pages(
     num_partitions: usize,
     num_storage_cols: usize,
 ) -> bool {
-    // Strictly scoped to flat-subindex IVF_PQ and IVF_RQ; HNSW variants
-    // (IVF_HNSW_PQ, IVF_HNSW_RQ, etc.) and IVF_FLAT stay excluded even under
-    // env override.
-    if !matches!(index_type, "IVF_PQ" | "IVF_RQ") {
+    // Strictly scoped to flat-subindex IVF_PQ, IVF_RQ, IVF_SQ, and IVF_FLAT;
+    // HNSW variants (IVF_HNSW_PQ, IVF_HNSW_RQ, IVF_HNSW_SQ, IVF_HNSW_FLAT)
+    // stay excluded even under env override.
+    if !matches!(index_type, "IVF_PQ" | "IVF_RQ" | "IVF_SQ" | "IVF_FLAT") {
         return false;
     }
     match std::env::var("LANCE_IVF_COLOCATE_PARTITION_PAGES") {
@@ -2701,27 +2703,36 @@ mod tests {
         unsafe {
             std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
         }
-        // IVF_PQ and IVF_RQ obey the heuristic page cap (65,536).
+        // Flat-subindex IVF_PQ, IVF_RQ, IVF_SQ, and IVF_FLAT obey the heuristic page cap (65,536).
         assert!(should_colocate_partition_pages("IVF_RQ", 4096, 8));
         assert!(should_colocate_partition_pages("IVF_RQ", 8192, 8));
         assert!(!should_colocate_partition_pages("IVF_RQ", 8193, 8));
         assert!(should_colocate_partition_pages("IVF_PQ", 32768, 2));
         assert!(!should_colocate_partition_pages("IVF_PQ", 32769, 2));
+        assert!(should_colocate_partition_pages("IVF_SQ", 32768, 2));
+        assert!(!should_colocate_partition_pages("IVF_SQ", 32769, 2));
+        assert!(should_colocate_partition_pages("IVF_FLAT", 32768, 2));
+        assert!(!should_colocate_partition_pages("IVF_FLAT", 32769, 2));
 
-        // HNSW variants and IVF_FLAT stay excluded below threshold by default.
+        // All HNSW variants stay excluded below threshold by default.
         assert!(!should_colocate_partition_pages("IVF_HNSW_PQ", 128, 2));
         assert!(!should_colocate_partition_pages("IVF_HNSW_RQ", 128, 8));
-        assert!(!should_colocate_partition_pages("IVF_FLAT", 128, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_SQ", 128, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_FLAT", 128, 2));
 
-        // Env override = 1 forces IVF_PQ/IVF_RQ above cap, but STILL excludes HNSW variants.
+        // Env override = 1 forces flat-subindex IVF variants above cap, but STILL excludes HNSW.
         // SAFETY: Serialized via #[serial_test::serial].
         unsafe {
             std::env::set_var("LANCE_IVF_COLOCATE_PARTITION_PAGES", "1");
         }
         assert!(should_colocate_partition_pages("IVF_RQ", 65536, 8));
         assert!(should_colocate_partition_pages("IVF_PQ", 65536, 2));
+        assert!(should_colocate_partition_pages("IVF_SQ", 65536, 2));
+        assert!(should_colocate_partition_pages("IVF_FLAT", 65536, 2));
         assert!(!should_colocate_partition_pages("IVF_HNSW_PQ", 128, 2));
         assert!(!should_colocate_partition_pages("IVF_HNSW_RQ", 128, 8));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_SQ", 128, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_FLAT", 128, 2));
 
         // Env override = 0 disables colocation even below cap.
         // SAFETY: Serialized via #[serial_test::serial].
@@ -2730,6 +2741,8 @@ mod tests {
         }
         assert!(!should_colocate_partition_pages("IVF_RQ", 4096, 8));
         assert!(!should_colocate_partition_pages("IVF_PQ", 4096, 2));
+        assert!(!should_colocate_partition_pages("IVF_SQ", 4096, 2));
+        assert!(!should_colocate_partition_pages("IVF_FLAT", 4096, 2));
         // SAFETY: Serialized via #[serial_test::serial].
         unsafe {
             std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
