@@ -348,7 +348,8 @@ variants!(
     [Flat, Variable, Constant, InlineBitpacking, Fsst, Dictionary,
      Rle, General, FixedSizeList, PackedStruct, VariablePackedStruct],
     unboxed: [OutOfLineBitpacking, ByteStreamSplit],
-    unsupported: [Range, MonotonicDelta, AxisDelta, Alp, Pcodec, IntegerBitpacking]
+    unsupported: [Range, MonotonicDelta, AxisDelta, Alp, Pcodec, IntegerBitpacking,
+                  ShiftedBitpacking]
 );
 variants!(
     pb21::page_layout::Layout,

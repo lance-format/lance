@@ -356,35 +356,12 @@ impl Table {
         let (meta, _, body) = object_store
             .read_snapshot_stream(&listed.path, Default::default())
             .await?;
-        let expected = listed.e_tag.as_deref().filter(|etag| strong_etag(etag));
-        let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));
-        if listed.size.is_some_and(|size| size != meta.size) {
-            return Err(snapshot_conflict(listed));
-        }
-        let mut expected_lfs_oid = None;
-        if let (Some(expected), Some(observed)) = (expected, observed)
-            && expected != observed
-        {
-            // The Hub lists an LFS SHA-256 OID. Its HTTP download can report
-            // the Xet storage hash for the same object instead.
-            if object_store.scheme() == "hf"
-                && expected.len() == 64
-                && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
-                expected_lfs_oid = Some(expected);
-            } else {
-                return Err(snapshot_conflict(listed));
-            }
-        }
-        let mut location = listed.clone();
-        location.size = Some(meta.size);
-        if expected.is_none() || expected != observed {
-            location.e_tag = None;
-            location.last_modified = None;
-        }
+        let size = meta.size;
+        let (location, expected_lfs_oid) =
+            catch_up_snapshot_location(object_store.scheme(), listed, meta)?;
         let reader = buffer_catch_up_snapshot(
             &location,
-            meta.size,
+            size,
             object_store.block_size(),
             body,
             session,
@@ -1444,6 +1421,55 @@ fn decode_inline_transaction(message_data: &[u8], version: u64) -> Option<Transa
     }
 }
 
+fn unquote_etag(etag: &str) -> &str {
+    etag.strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(etag)
+}
+
+fn catch_up_snapshot_location<'a>(
+    scheme: &str,
+    listed: &'a ManifestLocation,
+    meta: ObjectMeta,
+) -> Result<(ManifestLocation, Option<&'a str>)> {
+    if listed.size.is_some_and(|size| size != meta.size) {
+        return Err(snapshot_conflict(listed));
+    }
+    let expected = listed.e_tag.as_deref().filter(|etag| strong_etag(etag));
+    let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));
+    let mut expected_lfs_oid = None;
+    let same_etag = match (expected, observed) {
+        (Some(expected), Some(observed)) if expected == observed => true,
+        // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
+        (Some(expected), Some(observed))
+            if matches!(scheme, "az" | "abfss")
+                && unquote_etag(expected) == unquote_etag(observed) =>
+        {
+            true
+        }
+        // The Hub lists an LFS SHA-256 OID. Its download can report a Xet hash instead.
+        (Some(expected), Some(_))
+            if scheme == "hf"
+                && expected.len() == 64
+                && expected.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            expected_lfs_oid = Some(expected);
+            false
+        }
+        (Some(_), Some(_)) => return Err(snapshot_conflict(listed)),
+        _ => false,
+    };
+    let mut location = listed.clone();
+    location.size = Some(meta.size);
+    if same_etag {
+        location.e_tag = meta.e_tag;
+    } else {
+        location.e_tag = None;
+        location.last_modified = None;
+    }
+    Ok((location, expected_lfs_oid))
+}
+
 async fn buffer_catch_up_snapshot(
     location: &ManifestLocation,
     size: u64,
@@ -1484,8 +1510,53 @@ fn snapshot_conflict(location: &ManifestLocation) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use futures::StreamExt;
     use lance_table::transaction::Operation;
+
+    #[rstest::rstest]
+    #[case::azure("az", "0x123", "\"0x123\"", 8, Ok(Some("\"0x123\"")))]
+    #[case::adls("abfss", "0x123", "\"0x123\"", 8, Ok(Some("\"0x123\"")))]
+    #[case::replaced("az", "0x123", "\"0x456\"", 8, Err(()))]
+    #[case::different_size("az", "0x123", "\"0x123\"", 9, Err(()))]
+    #[case::other_provider("s3", "0x123", "\"0x123\"", 8, Err(()))]
+    #[case::weak("az", "W/\"0x123\"", "\"0x123\"", 8, Ok(None))]
+    fn test_catch_up_snapshot_metadata(
+        #[case] scheme: &str,
+        #[case] listed_etag: &str,
+        #[case] get_etag: &str,
+        #[case] get_size: u64,
+        #[case] expected_etag: std::result::Result<Option<&str>, ()>,
+    ) {
+        let mut listed =
+            ManifestLocation::from_external_path(7, "table/_versions/7.manifest").unwrap();
+        let modified = Utc::now();
+        listed.size = Some(8);
+        listed.e_tag = Some(listed_etag.to_owned());
+        listed.last_modified = Some(modified);
+        let fetched = ObjectMeta {
+            location: listed.path.clone(),
+            last_modified: modified,
+            size: get_size,
+            e_tag: Some(get_etag.to_owned()),
+            version: None,
+        };
+        let result = catch_up_snapshot_location(scheme, &listed, fetched);
+        match expected_etag {
+            Ok(expected_etag) => {
+                let (location, expected_lfs_oid) = result.unwrap();
+                assert_eq!(location.e_tag.as_deref(), expected_etag);
+                assert_eq!(location.size, Some(get_size));
+                assert_eq!(location.last_modified, expected_etag.map(|_| modified));
+                assert_eq!(expected_lfs_oid, None);
+            }
+            Err(()) => {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::CommitConflict { .. }));
+                assert!(error.to_string().contains("changed during commit catch-up"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_catch_up_snapshot_spills_above_maximum_buffer_size() {

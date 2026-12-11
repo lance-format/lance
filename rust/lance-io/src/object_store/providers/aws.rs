@@ -410,6 +410,7 @@ impl ObjectStoreProvider for AwsStoreProvider {
                 };
                 (kind, Arc::downgrade(&inner))
             }),
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -1080,6 +1081,13 @@ mod tests {
         .await
         .unwrap();
 
+        assert!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (bytes, version) = store.read_for_update(&path).await.unwrap().unwrap();
         assert_eq!(bytes.as_ref(), b"old");
         assert_eq!(version.e_tag.as_deref(), Some(old_etag));

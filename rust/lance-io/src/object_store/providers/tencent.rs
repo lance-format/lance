@@ -168,6 +168,7 @@ impl ObjectStoreProvider for TencentStoreProvider {
         Ok(ObjectStore {
             scheme: "cos".to_string(),
             commit_handler_type: Some((CommitHandlerType::TencentCos, Arc::downgrade(&inner))),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
