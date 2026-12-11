@@ -9,10 +9,11 @@ use std::sync::{Arc, Weak};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::DataFusionError;
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::{Expr, SessionContext};
 use futures::TryStreamExt;
@@ -129,6 +130,16 @@ impl<'a> CountRead<'a> {
         identity_schema: &SchemaRef,
         filter: Option<&Expr>,
     ) -> Result<u64> {
+        let filter = filter
+            .map(|expr| {
+                // SQL predicates may arrive before literal types are bound.
+                // Coerce once in the table schema without folding constants.
+                let schema = DFSchema::try_from(identity_schema.as_ref().clone())?;
+                let simplifier = ExprSimplifier::new(SimplifyContext::default());
+                simplifier.coerce(expr.clone(), &schema)
+            })
+            .transpose()?;
+        let filter = filter.as_ref();
         let context = self
             .session
             .datafusion_session()
