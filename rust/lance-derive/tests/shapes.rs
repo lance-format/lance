@@ -17,7 +17,7 @@ fn ready<T>(mut future: Pin<Box<dyn Future<Output = T> + Send + '_>>) -> T {
     }
 }
 
-#[lance_derive::async_trait]
+#[async_trait::async_trait]
 trait Describe {
     async fn describe(&self, prefix: &str, ignored: u32) -> String;
 }

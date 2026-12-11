@@ -17,7 +17,7 @@ impl Drop for Noisy {
     }
 }
 
-#[lance_derive::async_trait]
+#[async_trait::async_trait]
 trait Observe {
     /// Returns what had been dropped by the time the body ran.
     async fn run(
@@ -26,12 +26,20 @@ trait Observe {
         second: Noisy,
         log: Arc<Mutex<Vec<&'static str>>>,
     ) -> Vec<&'static str>;
+
+    /// The same, with the second argument bound to `_`.
+    async fn run_wild(
+        &self,
+        first: Noisy,
+        _: Noisy,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    ) -> Vec<&'static str>;
 }
 
 struct Original;
 struct Rewritten;
 
-#[lance_derive::async_trait]
+#[async_trait::async_trait]
 impl Observe for Original {
     async fn run(
         &self,
@@ -41,6 +49,17 @@ impl Observe for Original {
     ) -> Vec<&'static str> {
         let seen = log.lock().unwrap().clone();
         drop(second);
+        seen
+    }
+
+    async fn run_wild(
+        &self,
+        first: Noisy,
+        _: Noisy,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    ) -> Vec<&'static str> {
+        let seen = log.lock().unwrap().clone();
+        drop(first);
         seen
     }
 }
@@ -57,6 +76,17 @@ impl Observe for Rewritten {
         drop(second);
         seen
     }
+
+    async fn run_wild(
+        &self,
+        first: Noisy,
+        _: Noisy,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    ) -> Vec<&'static str> {
+        let seen = log.lock().unwrap().clone();
+        drop(first);
+        seen
+    }
 }
 
 fn ready<T>(mut future: Pin<Box<dyn Future<Output = T> + Send + '_>>) -> T {
@@ -70,24 +100,29 @@ fn ready<T>(mut future: Pin<Box<dyn Future<Output = T> + Send + '_>>) -> T {
 }
 
 /// What the body saw dropped, then the full drop order once the future is gone.
-fn observe(subject: &dyn Observe) -> (Vec<&'static str>, Vec<&'static str>) {
+fn observe(subject: &dyn Observe, wild: bool) -> (Vec<&'static str>, Vec<&'static str>) {
     let log = Arc::new(Mutex::new(Vec::new()));
-    let seen = ready(subject.run(
-        Noisy("first", log.clone()),
-        Noisy("second", log.clone()),
-        log.clone(),
-    ));
+    let (first, second) = (Noisy("first", log.clone()), Noisy("second", log.clone()));
+    let seen = if wild {
+        ready(subject.run_wild(first, second, log.clone()))
+    } else {
+        ready(subject.run(first, second, log.clone()))
+    };
     let order = log.lock().unwrap().clone();
     (seen, order)
 }
 
 #[test]
 fn unused_owned_argument_lives_until_the_body_has_run() {
-    let (seen, _) = observe(&Rewritten);
-    assert!(seen.is_empty(), "dropped before the body ran: {seen:?}");
+    for wild in [false, true] {
+        let (seen, _) = observe(&Rewritten, wild);
+        assert!(seen.is_empty(), "dropped before the body ran: {seen:?}");
+    }
 }
 
 #[test]
 fn arguments_drop_in_the_same_order_as_async_trait() {
-    assert_eq!(observe(&Original), observe(&Rewritten));
+    for wild in [false, true] {
+        assert_eq!(observe(&Original, wild), observe(&Rewritten, wild));
+    }
 }

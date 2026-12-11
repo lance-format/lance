@@ -9,7 +9,8 @@
 //! method body into a function that has one lifetime and no where-clauses, where the
 //! proof is cached. The trait method becomes a plain function returning that future, so
 //! a call still allocates once. Anything the macro does not handle is passed to
-//! `async_trait` unchanged.
+//! `async_trait` unchanged. Remove it once rustc caches these proofs:
+//! <https://github.com/rust-lang/rust/issues/157595>.
 
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
@@ -154,7 +155,7 @@ fn names_associated_item(tokens: TokenStream2) -> bool {
     false
 }
 
-fn shim(method: &ImplItemFn, index: usize, ty_generics: &syn::TypeGenerics<'_>) -> Option<Shimmed> {
+fn shim(method: &ImplItemFn, ty_generics: &syn::TypeGenerics<'_>) -> Option<Shimmed> {
     let sig = &method.sig;
     if names_associated_item(quote!(#method)) {
         return None;
@@ -247,7 +248,7 @@ fn shim(method: &ImplItemFn, index: usize, ty_generics: &syn::TypeGenerics<'_>) 
     }
 
     let lifetime = Lifetime::new(LIFETIME, Span::call_site());
-    let shim_name = format_ident!("__shim_{}_{}", index, sig.ident);
+    let shim_name = format_ident!("__shim_{}", sig.ident);
     // Lint levels and cfgs written on the method apply to its body, which moves.
     let carried: Vec<_> = method
         .attrs
@@ -307,6 +308,15 @@ fn shim(method: &ImplItemFn, index: usize, ty_generics: &syn::TypeGenerics<'_>) 
     };
 
     let mut forwarder = method.clone();
+    // The body, where the lint fires, moved to the helper; an `expect` left here would be
+    // unfulfilled.
+    for attr in &mut forwarder.attrs {
+        if attr.path().is_ident("expect")
+            && let syn::Meta::List(list) = &mut attr.meta
+        {
+            list.path = parse_quote!(allow);
+        }
+    }
     let ident = &sig.ident;
     let lifetimes = &fresh.names;
     forwarder.attrs.push(parse_quote!(
@@ -338,11 +348,11 @@ fn expand(mut item: ItemImpl) -> TokenStream2 {
     let mut definitions = Vec::new();
     let generics = item.generics.clone();
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-    for (index, member) in item.items.iter_mut().enumerate() {
+    for member in &mut item.items {
         let ImplItem::Fn(method) = member else {
             continue;
         };
-        if let Some(shimmed) = shim(method, index, &ty_generics) {
+        if let Some(shimmed) = shim(method, &ty_generics) {
             declarations.push(shimmed.declaration);
             definitions.push(shimmed.definition);
             *method = shimmed.forwarder;
