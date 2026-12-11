@@ -150,16 +150,17 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
             .map(Some)
     }
 
-    /// Return the backend selected explicitly by these options, when the URI
-    /// alone does not identify it. Omitted options and credentials select none.
-    /// Used to detect conflicting catalog updates before applying caller defaults.
+    /// Whether a changed namespace option is known to keep the opened storage location.
+    /// Maintenance must reopen the table if the provider cannot establish this.
     #[doc(hidden)]
-    fn explicit_store_route(
+    fn storage_option_preserves_route(
         &self,
         _url: &Url,
-        _options: &HashMap<String, String>,
-    ) -> Option<String> {
-        None
+        _opened: &HashMap<String, String>,
+        _key: &str,
+        _value: &str,
+    ) -> bool {
+        false
     }
 }
 

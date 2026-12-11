@@ -123,6 +123,25 @@ impl TencentStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for TencentStoreProvider {
+    fn storage_option_preserves_route(
+        &self,
+        _url: &Url,
+        _opened: &HashMap<String, String>,
+        key: &str,
+        _value: &str,
+    ) -> bool {
+        matches!(
+            key,
+            "secret_id"
+                | "cos_secret_id"
+                | "secret_key"
+                | "cos_secret_key"
+                | "token"
+                | "security_token"
+                | "cos_security_token"
+        )
+    }
+
     fn calculate_object_store_prefix(
         &self,
         url: &Url,

@@ -3438,8 +3438,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         Open a table with managed versioning through its namespace to protect
         both storage tags and catalog tags. Cleanup stops before deleting files
-        if the catalog cannot list all table tags. Opening a storage URI directly
-        gives cleanup access only to storage tags.
+        if the catalog cannot list all table tags. If its current storage options
+        cannot be matched to the opened location, reopen the table through the
+        namespace before retrying. Opening a storage URI directly gives cleanup
+        access only to storage tags.
 
         Parameters
         ----------
@@ -3574,6 +3576,8 @@ class LanceDataset(pa.dataset.Dataset):
 
         When a table with managed versioning is opened through its namespace,
         expiry also requires the complete catalog tag list before removing manifests.
+        Reopen the table if the catalog changes the storage location or supplies
+        options whose location cannot be verified.
 
         Parameters
         ----------

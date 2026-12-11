@@ -7,6 +7,7 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
+use lance_io::object_store::storage_options::{EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY};
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, normalized_storage_location, uri_to_url,
 };
@@ -253,21 +254,16 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
         let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
         let mut effective_options = opened_options.cloned().unwrap_or_default();
         let updates = table.storage_options.unwrap_or_default();
-        // A newly vended alias can select a different account or endpoint even
-        // when a canonical key retained from the opening response masks it.
-        let changed_route = if let Some(fresh) = provider.explicit_store_route(&url, &updates)
-            && let Some(opened) = provider.explicit_store_route(&url, &effective_options)
-            && fresh != opened
-        {
-            let changed = updates
-                .iter()
-                .filter(|(key, value)| effective_options.get(*key) != Some(*value))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            provider.explicit_store_route(&url, &changed).is_some()
-        } else {
-            false
-        };
+        // Compare each changed option before merging aliases. Even indirect
+        // configuration such as an AWS profile can select another endpoint.
+        let changed_route = updates.iter().any(|(key, value)| {
+            effective_options.get(key) != Some(value)
+                && !matches!(
+                    key.as_str(),
+                    EXPIRES_AT_MILLIS_KEY | REFRESH_OFFSET_MILLIS_KEY
+                )
+                && !provider.storage_option_preserves_route(&url, &effective_options, key, value)
+        });
         effective_options.extend(updates);
         if changed_route
             || provider.extract_path(&url)? != self.table_root
@@ -277,7 +273,7 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
                 != normalized_storage_location(table_uri, opened_options)?
         {
             return Err(Error::invalid_input(format!(
-                "Cannot resolve retention tags: table {:?} no longer refers to the opened location",
+                "Cannot resolve retention tags: table {:?} no longer refers to the opened location or its storage options changed; reopen the table before maintenance",
                 self.table_id
             )));
         }
@@ -489,28 +485,72 @@ mod tests {
                 ("account_key", "b2xk"),
             ],
             ("account_key", "bmV3"),
-            ("account_name", "first", "second"),
+            "account_name",
+            [(None, true), (Some("first"), true), (Some("second"), false)],
+        )
+        .await;
+    }
+
+    #[cfg(feature = "azure")]
+    #[rstest::rstest]
+    #[case::native("false")]
+    #[case::opendal("true")]
+    #[tokio::test]
+    async fn retention_checks_the_namespace_azure_endpoint(#[case] use_opendal: &str) {
+        check_namespace_route(
+            "az://tables/history",
+            &[
+                ("azure_storage_account_name", "first"),
+                ("account_key", "b2xk"),
+                ("azure_storage_endpoint", "https://first.example"),
+                ("use_opendal", use_opendal),
+            ],
+            ("account_key", "bmV3"),
+            "azure_storage_endpoint",
+            [
+                (None, true),
+                (Some("https://first.example"), true),
+                (Some("https://second.example"), false),
+            ],
         )
         .await;
     }
 
     #[cfg(feature = "aws")]
+    #[rstest::rstest]
+    #[case::explicit(Some(("aws_endpoint", "https://first.example")), "endpoint", "https://first.example", "https://second.example")]
+    #[case::default(
+        None,
+        "aws_endpoint",
+        "https://first.example",
+        "https://second.example"
+    )]
+    #[case::new_profile(None, "aws_profile", "first", "second")]
     #[tokio::test]
-    async fn retention_checks_the_namespace_s3_endpoint() {
+    async fn retention_checks_the_namespace_s3_route(
+        #[case] opened_route: Option<(&str, &str)>,
+        #[case] update_key: &str,
+        #[case] first: &str,
+        #[case] second: &str,
+    ) {
+        let mut opened = vec![
+            ("aws_region", "us-east-1"),
+            ("aws_access_key_id", "id"),
+            ("aws_secret_access_key", "old"),
+        ];
+        if let Some(route) = opened_route {
+            opened.push(route);
+        }
         check_namespace_route(
             "s3://tables/history",
-            &[
-                ("aws_endpoint", "https://first.example"),
-                ("aws_region", "us-east-1"),
-                ("aws_access_key_id", "id"),
-                ("aws_secret_access_key", "old"),
-            ],
+            &opened,
             ("aws_secret_access_key", "new"),
-            (
-                "endpoint",
-                "https://first.example",
-                "https://second.example",
-            ),
+            update_key,
+            [
+                (None, true),
+                (Some(first), opened_route.is_some()),
+                (Some(second), false),
+            ],
         )
         .await;
     }
@@ -520,7 +560,8 @@ mod tests {
         uri: &str,
         opened: &[(&str, &str)],
         credential: (&str, &str),
-        (route_key, same, moved): (&str, &str, &str),
+        route_key: &str,
+        updates: [(Option<&str>, bool); 3],
     ) {
         use lance_io::object_store::StorageOptionsAccessor;
         use lance_namespace::models::{DescribeTableResponse, ListTableTagsResponse};
@@ -570,8 +611,11 @@ mod tests {
             ObjectStore::from_uri_and_params_for_table(registry.clone(), uri, &params)
                 .await
                 .unwrap();
-        for route in [None, Some(same), Some(moved)] {
-            let mut options = HashMap::from([(credential.0.to_owned(), credential.1.to_owned())]);
+        for (route, can_list_tags) in updates {
+            let mut options = HashMap::from([
+                (credential.0.to_owned(), credential.1.to_owned()),
+                (EXPIRES_AT_MILLIS_KEY.to_owned(), "2000000000000".to_owned()),
+            ]);
             if let Some(route) = route {
                 options.insert(route_key.to_owned(), route.to_owned());
             }
@@ -588,7 +632,7 @@ mod tests {
             let result = store
                 .resolve_version_tags(uri, &opened_store, &registry, Some(&params), vec![])
                 .await;
-            if route != Some(moved) {
+            if can_list_tags {
                 assert!(result.unwrap().is_empty());
                 assert_eq!(catalog.lists.load(Ordering::Relaxed), 1);
             } else {

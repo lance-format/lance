@@ -106,6 +106,24 @@ impl OssStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for OssStoreProvider {
+    fn storage_option_preserves_route(
+        &self,
+        _url: &Url,
+        _opened: &HashMap<String, String>,
+        key: &str,
+        _value: &str,
+    ) -> bool {
+        matches!(
+            key,
+            "access_key_id"
+                | "oss_access_key_id"
+                | "access_key_secret"
+                | "oss_secret_access_key"
+                | "security_token"
+                | "oss_security_token"
+        )
+    }
+
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =

@@ -337,11 +337,38 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
         Self::calculate_object_store_prefix_with_env(url, storage_options, &ENV_OPTIONS.0)
     }
 
-    fn explicit_store_route(&self, url: &Url, options: &HashMap<String, String>) -> Option<String> {
-        if url.authority().contains('@') {
-            return None;
+    fn storage_option_preserves_route(
+        &self,
+        url: &Url,
+        opened: &HashMap<String, String>,
+        key: &str,
+        value: &str,
+    ) -> bool {
+        match key.to_ascii_lowercase().parse::<AzureConfigKey>() {
+            Ok(
+                AzureConfigKey::AccessKey
+                | AzureConfigKey::SasKey
+                | AzureConfigKey::Token
+                | AzureConfigKey::ClientSecret,
+            ) => true,
+            Ok(kind @ (AzureConfigKey::Endpoint | AzureConfigKey::AccountName))
+                if !opened.get("use_opendal").is_some_and(|v| str_is_truthy(v)) =>
+            {
+                let options = StorageOptions(opened.clone()).as_azure_options();
+                match options.get(&kind) {
+                    Some(opened_value) => opened_value == value,
+                    // With this URI form the bound store prefix verifies the ambient account.
+                    None => {
+                        kind == AzureConfigKey::AccountName
+                            && !url.authority().contains('@')
+                            && StorageOptions::find_configured_storage_account(&ENV_OPTIONS.0)
+                                .as_deref()
+                                == Some(value)
+                    }
+                }
+            }
+            _ => false,
         }
-        StorageOptions::find_configured_storage_account(options)
     }
 }
 

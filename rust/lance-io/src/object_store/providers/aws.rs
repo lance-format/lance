@@ -330,13 +330,27 @@ impl AwsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for AwsStoreProvider {
-    fn explicit_store_route(
+    fn storage_option_preserves_route(
         &self,
         _url: &Url,
-        options: &HashMap<String, String>,
-    ) -> Option<String> {
-        let options = StorageOptions(options.clone()).as_s3_options();
-        effective_s3_endpoint(&options).map(str::to_owned)
+        opened: &HashMap<String, String>,
+        key: &str,
+        value: &str,
+    ) -> bool {
+        match key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() {
+            Ok(
+                AmazonS3ConfigKey::AccessKeyId
+                | AmazonS3ConfigKey::SecretAccessKey
+                | AmazonS3ConfigKey::Token,
+            ) => true,
+            Ok(AmazonS3ConfigKey::S3Endpoint | AmazonS3ConfigKey::Endpoint)
+                if !opened.get("use_opendal").is_some_and(|v| str_is_truthy(v)) =>
+            {
+                effective_s3_endpoint(&StorageOptions(opened.clone()).as_s3_options())
+                    == Some(value)
+            }
+            _ => key == "aws_security_token",
+        }
     }
 
     async fn new_store(
@@ -1449,10 +1463,19 @@ mod tests {
              region = us-west-004\n\
              endpoint_url = https://s3.us-west-004.backblazeb2.com\n\
              aws_access_key_id = test-key\n\
-             aws_secret_access_key = test-secret",
+             aws_secret_access_key = test-secret\n\
+             [profile alternate]\n\
+             endpoint_url = https://alternate.example",
         )
         .await;
         let url = Url::parse("s3://test-bucket/path").unwrap();
+        let opened = HashMap::from([("aws_profile".to_string(), "selected".to_string())]);
+        assert!(!AwsStoreProvider.storage_option_preserves_route(
+            &url,
+            &opened,
+            "aws_profile",
+            "alternate"
+        ));
 
         let resolved_s3_options =
             ResolvedS3StorageOptions::new(HashMap::new(), Some(&profile_config), None).unwrap();

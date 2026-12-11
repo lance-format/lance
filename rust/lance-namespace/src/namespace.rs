@@ -495,6 +495,10 @@ pub trait LanceNamespace: Send + Sync + std::fmt::Debug {
     }
 
     /// List all tags for a table.
+    ///
+    /// Cleanup and expiry of namespace-managed versions require a complete tag
+    /// listing. Return an empty tag map with no next page when the table has no
+    /// catalog tags. An unsupported operation or a failed page stops maintenance.
     async fn list_table_tags(
         &self,
         _request: ListTableTagsRequest,

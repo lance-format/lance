@@ -389,6 +389,16 @@ impl HuggingfaceStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for HuggingfaceStoreProvider {
+    fn storage_option_preserves_route(
+        &self,
+        _url: &Url,
+        _opened: &HashMap<String, String>,
+        key: &str,
+        _value: &str,
+    ) -> bool {
+        matches!(key, "hf_token" | "token")
+    }
+
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         self.new_store_impl(base_path, params, None, false).await
     }
