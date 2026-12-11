@@ -101,7 +101,7 @@ struct Wrapped {
     key_probes: Option<Arc<AtomicUsize>>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndexPlugin for Wrapped {
     fn name(&self) -> &str {
         self.inner.name()
@@ -164,7 +164,7 @@ fn is_probe(query: &dyn MemQuery) -> bool {
         )
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for WrappedIndex {
     fn columns(&self) -> &[String] {
         self.inner.columns()

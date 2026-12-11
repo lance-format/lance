@@ -37,7 +37,6 @@ use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{UInt32Type, UInt64Type};
 use arrow_array::{BinaryArray, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::{Future, FutureExt, Stream, StreamExt, TryStreamExt, stream};
@@ -53,6 +52,7 @@ use lance_core::utils::tempfile::TempDir;
 use lance_core::utils::tokio::{get_global_num_compute_intensive_cpus, limit_compute_concurrency};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
@@ -2392,7 +2392,6 @@ mod tests {
     use arrow::datatypes::{UInt32Type, UInt64Type};
     use arrow_array::{Array, RecordBatch, StringArray, UInt32Array, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
-    use async_trait::async_trait;
     use datafusion_common::DataFusionError;
     use datafusion_execution::SendableRecordBatchStream;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
@@ -2401,6 +2400,7 @@ mod tests {
     use lance_core::cache::{CacheDecode, CacheEntry, CacheKey};
     use lance_core::{Error, ROW_ADDR, Result, cache::LanceCache, utils::tempfile::TempDir};
     use lance_datagen::{BatchCount, ByteCount, RowCount};
+    use lance_derive::async_trait;
     use lance_file::version::ConcreteFileVersion;
     use lance_io::object_store::ObjectStore;
     use lance_io::stream::{
@@ -3206,7 +3206,7 @@ mod tests {
         struct Recording {
             calls: Mutex<Vec<usize>>,
         }
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl BatchRowIdRemapper for Recording {
             async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
                 self.calls.lock().unwrap().push(row_ids.len());

@@ -1419,7 +1419,7 @@ mod tests {
         completed: AtomicUsize,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl IndexBuildProgress for FailAfterStage {
         async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
             Ok(())
@@ -2871,7 +2871,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl IndexBuildProgress for IoRecordingProgress {
         async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
             self.record("start", stage);

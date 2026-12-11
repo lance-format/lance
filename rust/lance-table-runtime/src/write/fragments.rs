@@ -983,7 +983,7 @@ mod tests {
         data_dir: Path,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl GenericWriter for FailOnFinish {
         async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
             self.writer.write(batches).await
@@ -1058,7 +1058,7 @@ mod tests {
     #[derive(Debug)]
     struct FailOnComplete;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl WriteFragmentProgress for FailOnComplete {
         async fn begin(&self, _fragment: &Fragment) -> Result<()> {
             Ok(())

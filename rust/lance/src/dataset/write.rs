@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use async_trait::async_trait;
 use datafusion::physical_plan::SendableRecordBatchStream as DataFusionRecordBatchStream;
 use futures::Stream;
 use lance_core::{Result, datatypes::Schema};
 use lance_datafusion::utils::{StreamingWriteSource, from_datafusion_stream};
+use lance_derive::async_trait;
 use lance_file::{version::ConcreteFileVersion, writer::FileWriterOptions};
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource as RuntimeWriteSource};
@@ -484,7 +484,6 @@ mod tests {
         StringViewArray, StructArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
-    use async_trait::async_trait;
     use datafusion::{error::DataFusionError, physical_plan::stream::RecordBatchStreamAdapter};
     use datafusion_physical_plan::RecordBatchStream;
     #[cfg(feature = "aws")]
@@ -493,6 +492,7 @@ mod tests {
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datafusion::chunker::chunk_stream;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+    use lance_derive::async_trait;
     use lance_file::version::ConcreteFileVersion;
     use lance_file::versions::v1::reader::FileReader as V1FileReader;
     use lance_index::IndexType;
@@ -2962,8 +2962,8 @@ mod tests {
         use std::io::{self, ErrorKind};
         use std::sync::Arc;
 
-        use async_trait::async_trait;
         use futures::stream::BoxStream;
+        use lance_derive::async_trait;
         use object_store::{
             CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
             PutMultipartOptions, PutOptions, PutPayload, PutResult,

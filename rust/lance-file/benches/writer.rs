@@ -32,7 +32,6 @@ use std::{
 
 use arrow_array::{ArrayRef, FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
-use async_trait::async_trait;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::{
@@ -42,6 +41,7 @@ use lance_core::{
         tokio::{get_num_compute_intensive_cpus, spawn_cpu},
     },
 };
+use lance_derive::async_trait;
 use lance_file::{
     version::ConcreteFileVersion, versions as file_versions, writer::FileWriterOptions,
 };

@@ -16,10 +16,10 @@ use crate::index::frag_reuse::{
 use crate::index::frag_reuse_reader::{CachedMapping, open_mapping};
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::{Dataset, index};
-use async_trait::async_trait;
 use lance_core::Error;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_derive::async_trait;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 #[cfg(test)]
 use lance_index::frag_reuse::FragDigest;

@@ -358,7 +358,7 @@ impl IndexSeedWriter for TestSeed {
 #[derive(Default)]
 struct TestSeedHook(AtomicUsize);
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl WriteSeedHook for TestSeedHook {
     async fn seed_writers(
         &self,

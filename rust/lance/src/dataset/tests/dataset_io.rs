@@ -975,7 +975,7 @@ impl std::fmt::Display for DelayedDeletionReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for DelayedDeletionReadStore {
     async fn put_opts(
         &self,
@@ -3308,7 +3308,7 @@ struct RotatingStorageOptionsProvider {
     fetches: Arc<AtomicUsize>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl StorageOptionsProvider for RotatingStorageOptionsProvider {
     async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
@@ -3332,7 +3332,7 @@ struct CredentialCheckingProvider {
     expired: Arc<AtomicBool>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for CredentialCheckingProvider {
     async fn new_store(
         &self,
@@ -3398,7 +3398,7 @@ impl std::fmt::Display for CredentialCheckingStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for CredentialCheckingStore {
     async fn put_opts(
         &self,
@@ -5530,7 +5530,7 @@ async fn test_dataset_uri_roundtrips() {
 #[derive(Debug)]
 struct ErroringCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_table::io::commit::CommitHandler for ErroringCommitHandler {
     async fn resolve_latest_location(
         &self,

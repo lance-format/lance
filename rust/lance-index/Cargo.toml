@@ -22,6 +22,7 @@ arrow-select.workspace = true
 arrow-arith.workspace = true
 async-recursion.workspace = true
 async-trait.workspace = true
+lance-derive.workspace = true
 bitvec.workspace = true
 datafusion-common.workspace = true
 datafusion-execution.workspace = true

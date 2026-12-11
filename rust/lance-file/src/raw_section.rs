@@ -13,11 +13,11 @@ use std::sync::Arc;
 #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "crc"))))]
 use std::sync::LazyLock;
 
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
 

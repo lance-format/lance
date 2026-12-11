@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use async_trait::async_trait;
 use datafusion::{
     catalog::TableProvider,
     execution::SessionState,
@@ -11,6 +10,7 @@ use datafusion::{
         registry::FunctionRegistry,
     },
 };
+use lance_derive::async_trait;
 
 use crate::aggregate::Aggregate;
 use crate::signed_zero::COMPARE_FLOATS_UDF;

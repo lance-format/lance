@@ -3154,9 +3154,9 @@ mod tests {
 
     use arrow_array::{ArrayRef, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
-    use async_trait::async_trait;
     use lance_core::cache::{LanceCache, QuickCacheBackend};
     use lance_core::utils::tempfile::TempObjDir;
+    use lance_derive::async_trait;
     use lance_io::object_store::ObjectStore;
     use lance_select::RowAddrTreeMap;
     use roaring::RoaringTreemap;

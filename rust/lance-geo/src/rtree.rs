@@ -9,7 +9,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, BinaryArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use async_trait::async_trait;
 use datafusion_common::DataFusionError;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
@@ -28,6 +27,7 @@ use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tempfile::TempDir;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion_exec::chunker::chunk_concat_stream;
+use lance_derive::async_trait;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::progress::{
     IndexBuildProgress, NoopIndexBuildProgress, noop_progress, stage_until_first_batch,

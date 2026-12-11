@@ -33,7 +33,7 @@ impl PauseNewHistory {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitLifecycleHook for PauseNewHistory {
     async fn copy_managed_blobs(
         &self,
@@ -145,7 +145,7 @@ async fn local_initial_create_has_one_winner(#[case] winner_v2: bool, #[case] lo
 #[derive(Debug)]
 struct SlowCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for SlowCommitHandler {
     async fn commit(
         &self,

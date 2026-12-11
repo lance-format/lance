@@ -209,7 +209,7 @@ impl Default for ConflictHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for ConflictHandler {
     fn is_version_not_found_definitive(&self) -> bool {
         true
@@ -356,7 +356,7 @@ impl Display for PagedManifestStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for PagedManifestStore {
     async fn put_opts(
         &self,

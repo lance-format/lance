@@ -211,7 +211,7 @@ async fn test_abort_wakes_flush_waiting_for_index_apply() {
         started: Arc<tokio::sync::Notify>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl MessageHandler<TriggerMemTableFlush> for NotifyWhenEntered {
         async fn handle(&mut self, message: TriggerMemTableFlush) -> Result<()> {
             let pending = self.handler.handle(message);

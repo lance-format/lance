@@ -99,7 +99,7 @@ async fn test_poison_interrupts_write_admission(#[case] release_admission: bool)
         exited: tokio::sync::Notify,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BackpressureController for ParkedController {
         async fn maybe_apply_backpressure(&self, _shard: ShardMemory) -> Result<()> {
             self.entered.notify_one();

@@ -45,11 +45,11 @@ use crate::scalar::{
 };
 use crate::{Index, IndexType};
 use arrow_array::{ArrayRef, RecordBatch};
-use async_trait::async_trait;
 use lance_core::Error;
 use lance_core::Result;
 use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
+use lance_derive::async_trait;
 use roaring::RoaringBitmap;
 
 use super::zoned::{
@@ -3496,7 +3496,7 @@ mod tests {
     #[derive(Debug)]
     struct MappedRows(HashMap<u64, Option<u64>>);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BatchRowIdRemapper for MappedRows {
         async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
             Ok(row_ids
@@ -4059,7 +4059,7 @@ mod tests {
     #[derive(Debug)]
     struct UnchangedFragments(RoaringBitmap);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BatchRowIdRemapper for UnchangedFragments {
         async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
             Ok(row_ids.iter().copied().map(Some).collect())

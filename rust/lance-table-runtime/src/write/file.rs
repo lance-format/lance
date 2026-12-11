@@ -43,7 +43,7 @@ use crate::blob::{
 use crate::fragment::write::generate_random_filename;
 use crate::paths::DATA_DIR;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait GenericWriter: Send {
     /// Write the given batches to the file
     async fn write(&mut self, batches: &[RecordBatch]) -> Result<()>;
@@ -120,7 +120,7 @@ where
     base_id: Option<u32>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl<M> GenericWriter for V1WriterAdapter<M>
 where
     M: V1ManifestProvider + Send + Sync,
@@ -418,7 +418,7 @@ impl V2WriterAdapter {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl GenericWriter for V2WriterAdapter {
     async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
         for batch in batches {

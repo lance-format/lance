@@ -18,7 +18,7 @@ use datafusion::scalar::ScalarValue;
 use futures::{Stream, StreamExt};
 use lance_arrow::RecordBatchExt;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait DataFrameExt {
     /// Execute the query and return as a grouped stream.
     ///
@@ -26,7 +26,7 @@ pub trait DataFrameExt {
     async fn group_by_stream(self, partition_columns: &[&str]) -> DFResult<BatchStreamGrouper>;
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl DataFrameExt for DataFrame {
     async fn group_by_stream(self, partition_columns: &[&str]) -> DFResult<BatchStreamGrouper> {
         if partition_columns.is_empty() {

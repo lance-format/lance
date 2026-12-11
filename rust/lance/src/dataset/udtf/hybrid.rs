@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Float16Array, Float32Array, Float64Array, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{
@@ -27,6 +26,7 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use lance_core::datatypes::{BlobHandling, OnMissing, Projection, format_field_path_minimal};
 use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD};
 use lance_datafusion::expr::safe_coerce_scalar;
+use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::parser::from_json;
