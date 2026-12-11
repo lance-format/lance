@@ -1939,7 +1939,7 @@ async fn test_overlay_stale_with_compound_index_expression(
 #[rstest]
 #[tokio::test]
 async fn test_nested_dependency_row_rewrite(
-    #[values(false, true)] replaces_parent: bool,
+    #[values("id", "s", "s.b")] assigned: &str,
     #[values(false, true)] has_carried_field: bool,
 ) {
     let nested = arrow_array::StructArray::from(vec![
@@ -1983,26 +1983,26 @@ async fn test_nested_dependency_row_rewrite(
         // fixture to exercise invalidation while projection reads current data.
         crate::utils::test::covering::declare_covering(&mut dataset, "s.a", "id").await;
     }
-    let Err(error) = UpdateBuilder::new(Arc::new(dataset.clone())).set("s.b", "99") else {
-        panic!("nested child updates must report their unsupported boundary");
+    // Each update moves row 2 to a new fragment: one assigns an unindexed
+    // column, one replaces the indexed field's parent and one assigns the
+    // indexed field's sibling.
+    let (value, filter, expected): (_, _, &[i32]) = match assigned {
+        "id" => ("100", "s.a LIKE '%thirty%'", &[100]),
+        "s" => ("named_struct('a', 'new', 'b', 3)", "s.a LIKE '%new%'", &[2]),
+        "s.b" => ("99", "s.a LIKE '%thirty%'", &[2]),
+        _ => unreachable!("no case assigns {assigned}"),
     };
-    assert!(matches!(error, crate::Error::NotSupported { .. }));
-    assert!(error.to_string().contains("Nested column references"));
-    let builder = UpdateBuilder::new(Arc::new(dataset))
+    let updated = UpdateBuilder::new(Arc::new(dataset))
         .update_where("id = 2")
-        .unwrap();
-    let updated = if replaces_parent {
-        builder.set("s", "named_struct('a', 'new', 'b', 3)")
-    } else {
-        builder.set("id", "100")
-    }
-    .unwrap()
-    .build()
-    .unwrap()
-    .execute()
-    .await
-    .unwrap()
-    .new_dataset;
+        .unwrap()
+        .set(assigned, value)
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
     let mut dataset = updated.as_ref().clone();
     let newest = dataset.fragments().last().unwrap().id as u32;
     let indices = dataset.load_indices_by_name("nested_idx").await.unwrap();
@@ -2017,16 +2017,10 @@ async fn test_nested_dependency_row_rewrite(
             .unwrap()
             .contains(newest)
     );
-    assert_ids_match_oracle(
-        &dataset,
-        if replaces_parent {
-            "s.a LIKE '%new%'"
-        } else {
-            "s.a LIKE '%thirty%'"
-        },
-        if replaces_parent { &[2] } else { &[100] },
-    )
-    .await;
+    assert_ids_match_oracle(&dataset, filter, expected).await;
+    if assigned == "s.b" {
+        assert_ids_match_oracle(&dataset, "s.b = 99", &[2]).await;
+    }
     if has_carried_field {
         return;
     }
@@ -2040,16 +2034,7 @@ async fn test_nested_dependency_row_rewrite(
     )
     .await
     .unwrap();
-    assert_ids_match_oracle(
-        &dataset,
-        if replaces_parent {
-            "s.a LIKE '%new%'"
-        } else {
-            "s.a LIKE '%thirty%'"
-        },
-        if replaces_parent { &[2] } else { &[100] },
-    )
-    .await;
+    assert_ids_match_oracle(&dataset, filter, expected).await;
 }
 
 /// A `RewriteRows` update (under stable row ids) that touches only a *non-indexed* column moves
