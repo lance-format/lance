@@ -963,20 +963,23 @@ impl ZoneMapIndex {
     /// error.
     ///
     /// ```
+    /// # use std::collections::BTreeMap;
     /// # use lance_index::scalar::IndexStore;
     /// # use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexVersion};
     /// # use lance_core::Result;
     /// # async fn zone_count(store: &dyn IndexStore, index_version: i32) -> Result<usize> {
     /// let version = ZoneMapIndexVersion::from_metadata(index_version as u32)?;
-    /// let zones = ZoneMapIndex::load_zone_statistics(store, version).await?;
+    /// let zones = ZoneMapIndex::load_zone_statistics(store, version, &BTreeMap::new()).await?;
     /// Ok(zones.num_rows())
     /// # }
     /// ```
     pub async fn load_zone_statistics(
         store: &dyn IndexStore,
         version: ZoneMapIndexVersion,
+        aliases: &std::collections::BTreeMap<u32, u32>,
     ) -> Result<RecordBatch> {
-        let (soa, rows_per_zone) = Self::read_zone_soa(store, version).await?;
+        let (mut soa, rows_per_zone) = Self::read_zone_soa(store, version).await?;
+        soa.remap_fragment_ids(aliases)?;
         soa.to_record_batch(rows_per_zone)
     }
 
@@ -1198,14 +1201,13 @@ impl Index for ZoneMapIndex {
     }
 
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
-        let mut frag_ids = RoaringBitmap::new();
-
-        // Loop through zones and add unique fragment IDs to the bitmap
-        for &fragment_id in self.soa.fragment_ids() {
-            frag_ids.insert(fragment_id as u32);
-        }
-
-        Ok(frag_ids)
+        let bounds: Vec<ZoneBound> = self.soa.zone_bounds().collect();
+        super::zoned::zone_bounds_included_frags(
+            bounds.iter(),
+            self.fri.as_deref(),
+            self.batch_remapper.as_deref(),
+        )
+        .await
     }
 }
 
