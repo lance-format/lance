@@ -64,6 +64,7 @@ impl DeepSizeOf for GlobalMetadataCache {
 
 /// A type-safe wrapper around a LanceCache that enforces namespaces and keys
 /// for dataset metadata.
+#[derive(Debug)]
 pub struct DSMetadataCache(pub(crate) LanceCache);
 
 impl Deref for DSMetadataCache {
