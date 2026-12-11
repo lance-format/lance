@@ -99,9 +99,10 @@ jobs:
         shell: bash
         working-directory: python
     env:
-      # Need up-to-date compilers for kernels
-      CC: clang-18
-      CXX: clang++-18
+      # Need up-to-date compilers for kernels. Use the image default (clang 18 on
+      # ubuntu-24.04, newer on later images) since larger runners may use a newer image.
+      CC: clang
+      CXX: clang++
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Set up Python
@@ -135,9 +136,10 @@ jobs:
         shell: bash
         working-directory: python
     env:
-      # Need up-to-date compilers for kernels
-      CC: clang-18
-      CXX: clang++-18
+      # Need up-to-date compilers for kernels. Use the image default (clang 18 on
+      # ubuntu-24.04, newer on later images) since larger runners may use a newer image.
+      CC: clang
+      CXX: clang++
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Set up Python
