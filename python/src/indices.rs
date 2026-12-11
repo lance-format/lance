@@ -12,7 +12,6 @@ use arrow_data::ArrayData;
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use lance::dataset::Dataset as LanceDataset;
-use lance::dataset::fragment::FileFragment;
 use lance::dataset::rowids::load_row_id_sequence;
 use lance::index::vector::ivf::builder::write_vector_storage;
 use lance::index::vector::pq::build_pq_model_in_fragments;
@@ -620,7 +619,7 @@ async fn fragments_of_row_ids(
 }
 
 async fn has_indexable_vector(
-    fragment: &FileFragment,
+    fragment: &lance::dataset::fragment::FileFragment,
     positions: &[u32],
     projection: &Schema,
 ) -> lance::Result<bool> {
