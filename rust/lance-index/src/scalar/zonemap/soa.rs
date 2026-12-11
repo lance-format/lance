@@ -518,6 +518,41 @@ impl ZoneMapSoa {
         &self.fragment_ids
     }
 
+    pub(super) fn remap_fragment_ids(
+        &mut self,
+        aliases: &std::collections::BTreeMap<u32, u32>,
+    ) -> Result<()> {
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        let mut remapped = Vec::with_capacity(self.fragment_ids.len());
+        for &fragment_id in self.fragment_ids.iter() {
+            let frag_id = u32::try_from(fragment_id).map_err(|_| {
+                Error::corrupt_file_named(
+                    ZONEMAP_FILENAME,
+                    format!("zone fragment id {} overflows u32", fragment_id),
+                )
+            })?;
+            remapped.push(
+                aliases
+                    .get(&frag_id)
+                    .copied()
+                    .map(u64::from)
+                    .unwrap_or(fragment_id),
+            );
+        }
+        self.fragment_ids = ScalarBuffer::from(remapped);
+        Ok(())
+    }
+
+    pub(super) fn zone_bounds(&self) -> impl Iterator<Item = ZoneBound> + '_ {
+        (0..self.fragment_ids.len()).map(|i| ZoneBound {
+            fragment_id: self.fragment_ids[i],
+            start: self.zone_starts[i],
+            length: self.zone_lengths[i] as usize,
+        })
+    }
+
     #[inline]
     pub(super) fn null_counts(&self) -> &[u32] {
         &self.null_counts

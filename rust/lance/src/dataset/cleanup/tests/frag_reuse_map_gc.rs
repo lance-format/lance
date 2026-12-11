@@ -513,6 +513,7 @@ async fn reference_resolution_reads_external_entries() {
         base_id: None,
         files: None,
         clustering_id: None,
+        local_fragment_aliases: Default::default(),
         metadata: Default::default(),
     };
 

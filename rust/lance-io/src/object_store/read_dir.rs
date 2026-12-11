@@ -166,11 +166,12 @@ impl ObjectStore {
     ) -> Option<BoxStream<'static, object_store::Result<ObjectMeta>>> {
         // S3 Standard supports ordered keys and continuing a listing with a
         // different MaxKeys. The generic paginated API makes no such guarantees.
-        // The registered commit policy is bound to `inner`. Assigning `inner`
-        // directly invalidates the binding and may replace listing behavior too.
+        // The native S3 capability is bound to `inner`. A registered custom
+        // provider may reuse the scheme or even replace a native store's backend.
         if self.scheme() != "s3"
             || !self.list_is_lexically_ordered
             || self.commit_handler_type().is_none()
+            || !self.has_native_s3_lister()
         {
             return None;
         }

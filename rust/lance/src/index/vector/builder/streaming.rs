@@ -904,6 +904,7 @@ mod tests {
             metadata: Default::default(),
             clustering_id: None,
             covering_fields: vec![],
+            local_fragment_aliases: Default::default(),
         }
     }
 

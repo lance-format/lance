@@ -1902,7 +1902,17 @@ where
         let index_store = uncached_index_store_for_existing(state.dataset, segment)
             .await
             .map_err(|err| (state.map_error)(segment, err))?;
-        let (frag_reuse_index, batch_remapping) = split_resolved_remapping(resolved);
+        let super::PreparedScalarOpen {
+            frag_reuse_index,
+            batch_remapping,
+            ..
+        } = super::prepare_scalar_open_state(
+            state.dataset,
+            segment,
+            &resolved,
+            &InvertedIndexPlugin,
+        )
+        .map_err(|err| (state.map_error)(segment, err))?;
         let index_version = u32::try_from(segment.index_version).unwrap_or(0);
 
         match read_fts_segment_metadata(index_store.as_ref())
@@ -2475,6 +2485,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
         let details =
             normalize_inverted_details(&metadata, InvertedIndexDetails::default()).unwrap();
@@ -2501,6 +2512,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
         let posting_format_version = details.posting_format_version;
@@ -2526,6 +2538,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
 

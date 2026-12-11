@@ -86,6 +86,7 @@ impl IndexMergeResults<'_> {
             files: Some(self.files),
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         }
     }
 }
@@ -1164,9 +1165,15 @@ async fn merge_scalar_indices<'a>(
             .iter()
             .any(|segment| migrated_to_row_addrs(segment) && !segment.results_are_row_addrs());
 
+    let zonemap_has_aliases = index_type == IndexType::ZoneMap
+        && selected_old_indices
+            .iter()
+            .any(|segment| !segment.local_fragment_aliases.is_empty());
+
     // Leave tagged and pending-remap maintenance on the existing update/rebuild path.
     let zonemap_merges_by_zones = index_type == IndexType::ZoneMap
         && !is_remappable
+        && !zonemap_has_aliases
         && tagged_coverage.is_none()
         && !effective_old_frags.is_empty()
         && selected_old_indices
@@ -1176,7 +1183,9 @@ async fn merge_scalar_indices<'a>(
             fragment_reuse_affects_segments(reuse, selected_old_indices.iter().copied())
         });
 
-    let zonemap_requires_rebuild = if index_type == IndexType::ZoneMap
+    let zonemap_requires_rebuild = if zonemap_has_aliases {
+        true
+    } else if index_type == IndexType::ZoneMap
         && let [segment] = selected_old_indices.as_slice()
     {
         // An old file version lacks statistics required by the current writer.
@@ -1199,6 +1208,11 @@ async fn merge_scalar_indices<'a>(
         false
     };
 
+    let bloomfilter_requires_rebuild = index_type == IndexType::BloomFilter
+        && selected_old_indices
+            .iter()
+            .any(|segment| !segment.local_fragment_aliases.is_empty());
+
     // LabelList must rebuild if a nullable source predates list-null support
     // or the sources disagree on their row identifier domain.
     let label_list_requires_rebuild = index_type == IndexType::LabelList
@@ -1211,6 +1225,7 @@ async fn merge_scalar_indices<'a>(
     // merge keeps the oldest source version, or a segment without null rows)
     // or the merge would refuse them (a tagged history, other parameters).
     let is_bloomfilter_mergeable = if index_type == IndexType::BloomFilter
+        && !bloomfilter_requires_rebuild
         && selected_old_indices.len() >= 2
         && !is_remappable
         && tagged_coverage.is_none()
@@ -1255,6 +1270,7 @@ async fn merge_scalar_indices<'a>(
         && !ngram_requires_rebuild
         && !legacy_domain_mismatch
         && !zonemap_requires_rebuild
+        && !bloomfilter_requires_rebuild
         && !label_list_requires_rebuild
         && (has_segment_merge_primitive(index_type)
             || is_bloomfilter_mergeable
@@ -2806,6 +2822,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
         let frag_reuse_index = CompactFragReuseIndex::from_row_id_maps(
             Uuid::new_v4(),

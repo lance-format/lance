@@ -181,6 +181,7 @@ impl<'a> SegmentMerge<'a> {
             files: Some(created_index.files),
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         }
     }
 }

@@ -396,6 +396,9 @@ pub struct ObjectStore {
     opendal_path_encoding: Option<std::sync::Weak<dyn OSObjectStore>>,
     // Bind the provider's commit policy to the selected inner store as well.
     commit_handler_type: Option<(CommitHandlerType, std::sync::Weak<dyn OSObjectStore>)>,
+    // Preserve provenance through known store layers. A custom provider can
+    // replace `inner` directly without clearing the native S3 lister.
+    native_s3_lister_backend: Option<std::sync::Weak<dyn OSObjectStore>>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     // Whether local writes sync file data and directory entries before returning.
@@ -1352,6 +1355,7 @@ impl ObjectStore {
                 mutation_backend: None,
                 opendal_path_encoding: None,
                 commit_handler_type: None,
+                native_s3_lister_backend: None,
                 local_dir_operations: None,
                 local_fsync: false,
                 scheme: path.scheme().to_string(),
@@ -1889,7 +1893,7 @@ impl ObjectStore {
     /// Whether the backing adapter percent-decodes path parts for storage.
     ///
     /// This follows the selected OpenDAL implementation through Lance wrappers
-    /// and table scopes. It is independent of the store URI scheme.
+    /// and is independent of the store URI scheme.
     #[doc(hidden)]
     pub fn uses_opendal_path_encoding(&self) -> bool {
         self.opendal_path_encoding
@@ -1902,6 +1906,17 @@ impl ObjectStore {
             uses_opendal_path_encoding.then(|| Arc::downgrade(&self.inner));
     }
 
+    fn has_native_s3_lister(&self) -> bool {
+        self.native_s3_lister_backend
+            .as_ref()
+            .is_some_and(|inner| inner.ptr_eq(&Arc::downgrade(&self.inner)))
+    }
+
+    fn set_native_s3_lister(&mut self, native_s3_lister_backend: bool) {
+        self.native_s3_lister_backend =
+            native_s3_lister_backend.then(|| Arc::downgrade(&self.inner));
+    }
+
     /// Apply a [`WrappingObjectStore`] to both `inner` and `paginated_lister` together.
     ///
     /// Keeps both halves in sync: a wrapper returning `None` from
@@ -1910,6 +1925,7 @@ impl ObjectStore {
     pub fn apply_wrapper(&mut self, wrapper: &dyn WrappingObjectStore) {
         let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
+        let native_s3_lister_backend = self.has_native_s3_lister();
         let external = self
             .external_blob_inner
             .as_ref()
@@ -1927,6 +1943,7 @@ impl ObjectStore {
             .paginated_lister
             .take()
             .and_then(|lister| wrapper.wrap_paginated(&self.store_prefix, lister));
+        self.set_native_s3_lister(native_s3_lister_backend && self.paginated_lister.is_some());
     }
 
     /// Derive an external-blob read view without reopening the provider.
@@ -3848,6 +3865,7 @@ impl ObjectStore {
             mutation_backend: None,
             opendal_path_encoding: None,
             commit_handler_type: None,
+            native_s3_lister_backend: None,
             local_dir_operations: None,
             local_fsync: false,
             scheme: scheme.into(),

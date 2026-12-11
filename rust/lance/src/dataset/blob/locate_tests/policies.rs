@@ -1137,8 +1137,14 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
     );
 }
 
+#[rstest]
+#[case::longest_prefix(false, "specific")]
+#[case::exact_uri(true, "exact")]
 #[tokio::test]
-async fn test_explicit_base_store_params_override_same_store_and_pick_longest_prefix() {
+async fn test_explicit_base_store_params_override_same_store(
+    #[case] exact_grant: bool,
+    #[case] expected_account: &str,
+) {
     let provider = Arc::new(BlobProvider::default());
     let registry = Arc::new(ObjectStoreRegistry::default());
     registry.insert("probe", provider.clone());
@@ -1162,11 +1168,12 @@ async fn test_explicit_base_store_params_override_same_store_and_pick_longest_pr
         .await
         .unwrap(),
     );
+    let base_uri = "probe://container/dir/sub/base";
     dataset
         .add_bases(
             vec![lance_table::format::BasePath::new(
                 1,
-                "probe://container/dir/sub/base".to_string(),
+                base_uri.to_string(),
                 None,
                 false,
             )],
@@ -1175,41 +1182,36 @@ async fn test_explicit_base_store_params_override_same_store_and_pick_longest_pr
         .await
         .unwrap();
 
-    let broad_opts = HashMap::from([("account".to_string(), "broad".to_string())]);
-    let specific_opts = HashMap::from([("account".to_string(), "specific".to_string())]);
+    let params_for_account = |account: &str| ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(
+            lance_io::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([(
+                "account".to_string(),
+                account.to_string(),
+            )])),
+        )),
+        ..Default::default()
+    };
     provider.params.lock().unwrap().clear();
-    let opened = DatasetBuilder::from_uri(dataset.uri())
+    let mut builder = DatasetBuilder::from_uri(dataset.uri())
         .with_session(session)
-        .with_base_store_params(
-            "probe://container/dir",
-            ObjectStoreParams {
-                storage_options_accessor: Some(Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(broad_opts),
-                )),
-                ..Default::default()
-            },
-        )
-        .with_base_store_params(
-            "probe://container/dir/sub",
-            ObjectStoreParams {
-                storage_options_accessor: Some(Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                        specific_opts.clone(),
-                    ),
-                )),
-                ..Default::default()
-            },
-        )
-        .load()
-        .await
-        .unwrap();
+        .with_base_store_params("probe://container/dir", params_for_account("broad"))
+        .with_base_store_params("probe://container/dir/sub", params_for_account("specific"));
+    if exact_grant {
+        builder = builder
+            .with_base_store_params(format!("{base_uri}/"), params_for_account("same-prefix"))
+            .with_base_store_params(base_uri, params_for_account("exact"));
+    }
+    let opened = builder.load().await.unwrap();
     let base_store = opened.object_store(Some(1)).await.unwrap();
     assert!(!Arc::ptr_eq(&base_store, &opened.table_state.object_store));
-    let recorded = provider.params.lock().unwrap().clone();
+    let recorded = provider.params.lock().unwrap();
     assert!(
-        recorded
-            .iter()
-            .any(|p| p.storage_options() == Some(&specific_opts)),
+        recorded.iter().any(|params| {
+            params
+                .storage_options()
+                .and_then(|options| options.get("account"))
+                .is_some_and(|account| account == expected_account)
+        }),
         "{recorded:?}"
     );
 }
