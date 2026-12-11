@@ -85,6 +85,7 @@ use tracing::info;
 #[derive(Clone, Debug, Default)]
 struct ReferencedFiles {
     data_paths: HashSet<Path>,
+    sidecar_owners: HashSet<Path>,
     managed_blob_paths: HashSet<Path>,
     delete_paths: HashSet<Path>,
     tx_paths: HashSet<Path>,
@@ -98,6 +99,7 @@ struct ReferencedFiles {
 #[derive(Default)]
 struct BaseDataReferences {
     directories: HashMap<u32, Path>,
+    bases_with_different_path_encoding: HashMap<u32, Arc<ObjectStore>>,
     local_external_data: Vec<((String, u32), LocalExternalData)>,
     skip_local_data_gc: bool,
 }

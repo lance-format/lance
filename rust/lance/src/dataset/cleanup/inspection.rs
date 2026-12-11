@@ -389,13 +389,13 @@ impl<'a> CleanupTask<'a> {
         manifest: &Manifest,
         indexes: &Vec<IndexMetadata>,
         in_working_set: bool,
-        base_data: BaseDataReferences,
+        mut base_data: BaseDataReferences,
         inspection: &mut MutexGuard<CleanupInspection>,
     ) -> Result<()> {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
-        inspection.retain_external_local_data(base_data.local_external_data);
+        inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
         let referenced_files = if in_working_set {
             &mut inspection.referenced_files
         } else {
@@ -410,9 +410,12 @@ impl<'a> CleanupTask<'a> {
                     Some(id) => base_data.directories.get(&id),
                 };
                 if let Some(directory) = directory {
-                    referenced_files
-                        .data_paths
-                        .insert(directory.clone().join(file.path.as_str()));
+                    base_data.record_data_file(
+                        referenced_files,
+                        file,
+                        directory,
+                        &self.dataset.table_state.object_store,
+                    )?;
                 }
             }
             let delpath = fragment

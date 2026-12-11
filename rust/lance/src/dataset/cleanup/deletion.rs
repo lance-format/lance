@@ -137,6 +137,7 @@ impl<'a> CleanupTask<'a> {
                 .referenced_files
                 .data_paths
                 .iter()
+                .chain(&inspection.referenced_files.sidecar_owners)
                 .filter_map(|path| path.as_ref().strip_suffix(".lance"))
                 .map(|path| Path::parse(format!("{}/{path}", self.dataset.table_state.base)))
                 .collect::<std::result::Result<HashSet<_>, _>>()?

@@ -5,12 +5,14 @@
 
 use super::{
     BaseDataReferences, CleanupInspection, CleanupTask, LocalDataReferences, LocalExternalData,
+    ReferencedFiles,
 };
+use crate::dataset::blob::data_file_key_from_path;
 use crate::dataset::refs::normalize_branch;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry, uri_to_url};
-use lance_table::format::{BasePath, Fragment, Manifest};
+use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -113,6 +115,50 @@ fn directory_identity(path: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+impl BaseDataReferences {
+    pub(super) fn record_data_file(
+        &self,
+        referenced: &mut ReferencedFiles,
+        file: &DataFile,
+        directory: &Path,
+        listing_store: &ObjectStore,
+    ) -> Result<()> {
+        let file_store = file
+            .base_id
+            .and_then(|id| self.bases_with_different_path_encoding.get(&id));
+        let path_in_listing = |name: &str| {
+            let Some(file_store) = file_store else {
+                return Ok(DataFile::resolve_path(
+                    directory.clone(),
+                    name,
+                    listing_store,
+                ));
+            };
+            // Two storage configurations can address the same bucket through
+            // different adapters. Match the listing's spelling of the file's key.
+            let relative = DataFile::resolve_path(Path::ROOT, name, file_store);
+            let relative = if listing_store.uses_opendal_path_encoding() {
+                Path::from(relative.as_ref())
+            } else {
+                Path::from_url_path(relative)?
+            };
+            let mut path = directory.clone();
+            path.extend(relative.parts());
+            Ok::<_, Error>(path)
+        };
+        referenced.data_paths.insert(path_in_listing(&file.path)?);
+        if file.path.contains('/') {
+            // Sidecars use the data file's basename under the base data
+            // directory, including when the Lance file is in a subdirectory.
+            let stem = data_file_key_from_path(&file.path);
+            referenced
+                .sidecar_owners
+                .insert(path_in_listing(&format!("{stem}.lance"))?);
+        }
+        Ok(())
+    }
+}
+
 impl<'a> CleanupTask<'a> {
     /// Locate data referenced through registered bases within the primary listing.
     /// A foreign base must not verify an identically named primary-store object.
@@ -140,6 +186,10 @@ impl<'a> CleanupTask<'a> {
         } else {
             RoaringBitmap::new()
         };
+        let bases_with_nested_paths: RoaringBitmap = data_files()
+            .filter(|file| file.path.contains('/'))
+            .filter_map(|file| file.base_id)
+            .collect();
         let snapshot = self
             .dataset
             .table_view()
@@ -217,6 +267,16 @@ impl<'a> CleanupTask<'a> {
                 {
                     let relative = Path::from_iter(std::iter::once("data".into()).chain(parts));
                     references.directories.insert(id, relative);
+                    if bases_with_nested_paths.contains(id) {
+                        let base_store = snapshot.object_store(Some(id)).await?;
+                        if base_store.uses_opendal_path_encoding()
+                            != store.uses_opendal_path_encoding()
+                        {
+                            references
+                                .bases_with_different_path_encoding
+                                .insert(id, base_store);
+                        }
+                    }
                 }
             }
         }
@@ -230,7 +290,7 @@ impl<'a> CleanupTask<'a> {
                 {
                     files
                         .paths
-                        .insert(directory.clone().join(file.path.as_str()));
+                        .insert(file.path_in(directory.clone(), &files.store));
                 }
             }
             references.local_external_data.extend(

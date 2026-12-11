@@ -672,9 +672,7 @@ impl<'a> SeedHarvester<'a> {
             return Ok(None);
         };
 
-        let path = dataset
-            .data_file_dir(data_file)?
-            .join(data_file.path.as_str());
+        let (_, path) = dataset.resolve_data_file_location(data_file).await?;
         let scheduler = self.scheduler(data_file.base_id).await?;
         // The manifest's size for the serving file, when it has one; the
         // scheduler probes and caches it otherwise.

@@ -351,7 +351,7 @@ impl<'a> CleanupTask<'a> {
         }
 
         let primary_data_dir = Path::from("data");
-        let base_data = self.base_data_references(&manifest, true).await?;
+        let mut base_data = self.base_data_references(&manifest, true).await?;
         let external_local_bases: RoaringBitmap = base_data
             .local_external_data
             .iter()
@@ -360,7 +360,7 @@ impl<'a> CleanupTask<'a> {
         let mut inspection = inspection.lock().unwrap();
         let mut is_referenced = managed_referenced || base_data.skip_local_data_gc;
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
-        inspection.retain_external_local_data(base_data.local_external_data);
+        inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
 
         for fragment in manifest.fragments.iter() {
             for file in fragment.referenced_lance_files() {
@@ -377,10 +377,12 @@ impl<'a> CleanupTask<'a> {
                         .then_some(&primary_data_dir)
                     });
                 if let Some(directory) = directory {
-                    inspection
-                        .referenced_files
-                        .data_paths
-                        .insert(directory.clone().join(file.path.as_str()));
+                    base_data.record_data_file(
+                        &mut inspection.referenced_files,
+                        file,
+                        directory,
+                        &self.dataset.table_state.object_store,
+                    )?;
                     is_referenced = true;
                 }
             }

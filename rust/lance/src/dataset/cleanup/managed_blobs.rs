@@ -47,7 +47,7 @@ impl BlobDescriptorFiles {
             .map(|file| {
                 file.base_id
                     .is_none()
-                    .then(|| dataset.data_dir().join(file.path.as_str()))
+                    .then(|| file.path_in(dataset.data_dir(), &dataset.table_state.object_store))
             })
             .collect();
         Self { data }

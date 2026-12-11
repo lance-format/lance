@@ -11,6 +11,7 @@ use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, StructArray, UInt64Array};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_io::object_store::ObjectStore;
+use lance_table::format::DataFile;
 use object_store::path::Path;
 
 use super::file::{BlobFile, BlobSource, BlobSourceKey, shared_blob_source};
@@ -214,10 +215,7 @@ pub(super) async fn collect_blob_files_v1(
                     blob_field_id, frag_id, row_addr
                 ))
             })?;
-        let data_file_path = table
-            .data_file_dir(&data_file)?
-            .join(data_file.path.as_str());
-        let store = table.object_store(data_file.base_id).await?;
+        let (store, data_file_path) = table.view().resolve_data_file_location(&data_file).await?;
         files.push(Some(
             BlobFile::with_source(
                 shared_blob_source(&mut source_cache, store, &data_file_path),
@@ -269,7 +267,7 @@ struct BlobReadLocation {
     base_id: Option<u32>,
     data_file_dir: Path,
     data_file_key: String,
-    data_file_path: Path,
+    data_file_relative_path: String,
 }
 
 /// Resolves [`StoredBlob`]s of one blob field to physical locations.
@@ -486,15 +484,13 @@ impl<'a> BlobLocator<'a> {
     async fn locate_inline(&mut self, row_addr: u64, position: u64, size: u64) -> Result<BlobFile> {
         let location = self.data_file(row_addr)?.clone();
         let store = self.store(location.base_id).await?;
+        let path = DataFile::resolve_path(
+            location.data_file_dir,
+            &location.data_file_relative_path,
+            &store,
+        );
         Ok(self
-            .file(
-                store,
-                &location.data_file_path,
-                position,
-                size,
-                BlobKind::Inline,
-                None,
-            )
+            .file(store, &path, position, size, BlobKind::Inline, None)
             .with_base_id(location.base_id))
     }
 
@@ -544,7 +540,7 @@ impl<'a> BlobLocator<'a> {
             let data_file_dir = self.table.data_file_dir(data_file)?;
             let location = BlobReadLocation {
                 base_id: data_file.base_id,
-                data_file_path: data_file_dir.clone().join(data_file.path.as_str()),
+                data_file_relative_path: data_file.path.clone(),
                 data_file_key: data_file_key_from_path(data_file.path.as_str()).to_string(),
                 data_file_dir,
             };
