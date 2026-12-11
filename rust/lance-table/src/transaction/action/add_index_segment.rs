@@ -169,6 +169,14 @@ impl AddIndexSegment {
         self.parts
     }
 
+    /// Stop covering committed fragment `fragment`; a reader scans its rows
+    /// instead.
+    pub(super) fn forget_covered_fragment(&mut self, fragment: u64) {
+        if let Some(covered) = &mut self.parts.covered_fragments {
+            covered.retain(|covered| *covered != Ref::Committed(fragment));
+        }
+    }
+
     pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         reject_frag_reuse_history("AddIndexSegment", &self.parts.name)?;
         let fields = self
@@ -329,7 +337,7 @@ impl AddIndexSegment {
     }
 
     /// A claim on the logical index (what it is, and which fragments the new
-    /// segment describes), plus a record of the data it was built from.
+    /// segment describes), plus the fields it depends on.
     ///
     /// An index is derived state whose segments the query path unions, so two
     /// writers may extend the same index at once. What they may not do is
@@ -338,10 +346,10 @@ impl AddIndexSegment {
     ///
     /// A rewrite prunes the fragment from every segment the manifest carries,
     /// but a segment landing after it is not pruned and a reader cannot tell,
-    /// so it conflicts (see
-    /// [`Part::IndexedFieldData`](super::footprint::Part::IndexedFieldData)).
-    /// Deletions, overlays and whole-fragment removals leave a trace a reader
-    /// can act on, so they may still run alongside a build.
+    /// so the resolver withdraws the rewritten fragments after the check (see
+    /// `transaction::coverage_repair`). Deletions, overlays and whole-fragment
+    /// removals leave a trace a reader can act on, so they may still run
+    /// alongside a build.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.claim_index_segment(
             self.parts.name.clone(),
@@ -353,30 +361,17 @@ impl AddIndexSegment {
             self.parts.covered_fragments.clone(),
         );
 
-        // Keyed and carried columns alike: a carried column can be rewritten
-        // while the keyed one is untouched, and the segment would then answer
-        // from an obsolete carried value.
-        let dependencies: Vec<FieldRef> = self
-            .parts
-            .fields
-            .iter()
-            .chain(self.parts.covering_fields.iter())
-            .copied()
-            .collect();
         // A drop landing first would leave the segment over a field the
         // manifest no longer has. Landing second, it discards the segment as it
         // applies.
-        for field in dependencies.iter().copied() {
-            footprint.require_field(field);
-        }
-        for fragment in self
+        for field in self
             .parts
-            .covered_fragments
+            .fields
             .iter()
-            .flatten()
-            .filter_map(|fragment| fragment.committed())
+            .chain(&self.parts.covering_fields)
+            .copied()
         {
-            footprint.require_indexed_field_data(fragment, dependencies.iter().copied());
+            footprint.require_field(field);
         }
     }
 }
@@ -1460,5 +1455,48 @@ mod tests {
         )
         .unwrap();
         assert!(indices.is_empty(), "{indices:?}");
+    }
+
+    /// Withdrawing coverage drops the fragment from the one segment named and
+    /// leaves the rest of the set as it was; a segment the set does not add
+    /// has nothing to withdraw.
+    #[test]
+    fn test_withdrawing_coverage_rewrites_only_that_segment() {
+        let segment = covering("by_a", Some(vec![0, 1]));
+        let uuid = segment.uuid;
+        let other = AddIndexSegment::try_new_unchecked(covering("by_b", Some(vec![0, 1]))).unwrap();
+        let mut operation = CompositeOperation::new(vec![UserStep::new(
+            "build",
+            vec![
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(segment.clone()).unwrap(),
+                ),
+                Action::AddIndexSegment(other.clone()),
+            ],
+        )]);
+
+        operation.withdraw_index_coverage(uuid, 0);
+        operation.withdraw_index_coverage(Uuid::new_v4(), 1);
+
+        let expected = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            covered_fragments: Some(vec![Ref::Committed(1)]),
+            ..segment
+        })
+        .unwrap();
+        assert_eq!(
+            operation.iter_actions().cloned().collect::<Vec<_>>(),
+            vec![
+                Action::AddIndexSegment(expected),
+                Action::AddIndexSegment(other)
+            ]
+        );
+    }
+
+    fn covering(name: &str, fragments: Option<Vec<u64>>) -> AddIndexSegmentParts {
+        AddIndexSegmentParts {
+            covered_fragments: fragments
+                .map(|ids| ids.into_iter().map(Ref::Committed).collect::<Vec<_>>()),
+            ..segment(name, vec![FieldRef::Committed(0)]).into_parts()
+        }
     }
 }

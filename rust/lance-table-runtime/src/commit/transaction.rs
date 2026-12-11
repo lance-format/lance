@@ -711,6 +711,16 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
+    if !committed.is_empty() && rebase.needs_committed_history(&committed) {
+        let mut history = vec![checked_since.clone()];
+        for &(version, _) in &committed {
+            if version != dataset.manifest.version {
+                history.push(dataset.checkout_version(version).await?.manifest.clone());
+            }
+        }
+        history.push(dataset.manifest.clone());
+        rebase.record_history(history);
+    }
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.
     rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;

@@ -75,14 +75,6 @@ pub enum Part {
     Deletions(u64),
     /// The data file and column backing one field in one fragment.
     FieldData { fragment: u64, field: i32 },
-    /// The data an index segment was built from: the backing, in one fragment,
-    /// of an indexed field and every field nested in or containing it. A
-    /// fragment removed since is no change, since the segment then reaches its
-    /// rows through the fragment reuse history or loses that coverage.
-    ///
-    /// TODO: replace with repairing index coverage after the check, which
-    /// withdraws rewritten fragments instead of conflicting.
-    IndexedFieldData { fragment: u64, field: i32 },
     /// What a reader sees of one field in one fragment: its data and the
     /// overlays over it.
     Cells { fragment: u64, field: i32 },
@@ -156,6 +148,10 @@ struct Did {
     /// cast, renaming or not: a writer that bound the old id in a fragment of
     /// its own wrote values the new field would read back as null.
     adds_field: bool,
+    /// Committed fragments a compaction moved the rows of into fragments of
+    /// its own. Whether the latest fragment reuse index still records the move
+    /// is for the resolver to read (see [`Footprint::compacted_fragments`]).
+    compacted_fragments: HashSet<u64>,
     /// Rewrote the table wholesale, preempting everything that read before
     /// it. Read only on the committed side: a pending reset touches no part
     /// itself, so it wins over what landed since it read.
@@ -188,7 +184,9 @@ enum Forbid {
     RelocationFrom(u64),
     /// No index coverage was added over these fragments, whose rows the
     /// transaction moves and remaps the indices for as of its read version.
-    /// Dropping an index adds no coverage, so the remap misses nothing.
+    /// An index built before the move is repaired after the check instead, by
+    /// `transaction::coverage_repair`. Dropping an index adds no coverage, so
+    /// the remap misses nothing.
     IndexOver(HashSet<u64>),
     /// No new fragment carries any of these row ids: one id names one row.
     RowIds(RoaringTreemap),
@@ -467,6 +465,12 @@ impl Footprint {
         }
     }
 
+    /// The committed fragments this transaction, committed, compacted: moved
+    /// the rows of into fragments of its own, recording the move or not.
+    pub fn compacted_fragments(&self) -> &HashSet<u64> {
+        &self.did.compacted_fragments
+    }
+
     /// Whether what this transaction touches cannot be stated, so it
     /// conflicts with everything.
     pub fn is_opaque(&self) -> bool {
@@ -698,18 +702,6 @@ impl Footprint {
             adds: Some(committed_fragments(fragments)),
             replaces: false,
         });
-    }
-
-    /// Record that this transaction indexes committed `fragment` from the
-    /// data of `fields` as it read it; see [`Part::IndexedFieldData`].
-    pub(super) fn require_indexed_field_data(
-        &mut self,
-        fragment: u64,
-        fields: impl IntoIterator<Item = FieldRef>,
-    ) {
-        for field in fields.into_iter().filter_map(committed_field) {
-            self.touch(Part::IndexedFieldData { fragment, field });
-        }
     }
 
     /// Record that this transaction removes or edits the segment `uuid`.

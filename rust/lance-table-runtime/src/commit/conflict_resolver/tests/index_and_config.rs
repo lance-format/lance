@@ -3,8 +3,8 @@
 
 use super::*;
 use lance_table::transaction::action::{
-    Action as TxnAction, CompositeOperation, FieldRef, Ref as ActionRef, TombstoneFieldData,
-    UserStep,
+    Action as TxnAction, AddFragment, AddFragmentParts, AddIndexSegment, AddIndexSegmentParts,
+    CompositeOperation, FieldRef, Ref as ActionRef, RemoveFragment, TombstoneFieldData, UserStep,
 };
 
 #[test]
@@ -67,6 +67,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            coverage_repair: Default::default(),
         };
         let result = rebase.check_txn(&merge, 1);
         assert_eq!(result.is_err(), conflicts, "{result:?}");
@@ -97,6 +98,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
     let result = rebase.check_txn(&install, 1);
     assert!(
@@ -153,6 +155,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let same_name = Transaction::new(
@@ -220,6 +223,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
     let different_name_result = rebase.check_txn(&different_name, 1);
     assert!(
@@ -290,6 +294,7 @@ fn test_create_index_conflicts_with_concurrent_drop(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
     let result = rebase.check_txn(&Transaction::new(0, committed_operation, None), 1);
 
@@ -342,6 +347,7 @@ fn test_concurrent_index_drops_are_compatible() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&Transaction::new(0, drop_operation, None), 1);
@@ -396,6 +402,7 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&Transaction::new(0, removal_operation, None), 1);
@@ -480,6 +487,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            coverage_repair: Default::default(),
         };
         let result = rebase.check_txn(&rewrite, 2);
         if expect_conflict {
@@ -580,6 +588,7 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&rewrite, 2);
@@ -668,6 +677,7 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
             reuse: Default::default(),
 
             staged_replay: false,
+            coverage_repair: Default::default(),
         };
         // Disjoint from the rewritten fragment, so this only exercises the
         // stable-row-ids check and not the group-straddling check below it.
@@ -1016,28 +1026,122 @@ fn create_index_txn(fragments: impl IntoIterator<Item = u32>) -> Transaction {
 }
 
 /// A legacy index build landing over an action set that rewrote an indexed
-/// column in a fragment it covers conflicts; a rewrite of another column
-/// leaves it be.
-///
-/// TODO: a stand-in until the build gives up the rewritten fragment
-/// instead, as it does over a legacy `Update` in
-/// `test_create_index_rebase_prunes_updated_field_coverage`.
+/// column gives up the rewritten fragment, as it does over a legacy
+/// `Update` in `test_create_index_rebase_prunes_updated_field_coverage`.
 #[rstest::rstest]
-#[case::indexed_field_rewritten(0, true)]
-#[case::other_field_rewritten(1, false)]
+#[case::indexed_field_rewritten(0, vec![1])]
+#[case::other_field_rewritten(1, vec![0, 1])]
 #[tokio::test]
-async fn test_a_legacy_index_build_over_a_column_an_action_set_rewrote(
+async fn test_a_legacy_index_build_prunes_a_column_an_action_set_rewrote(
     #[case] field: i32,
-    #[case] expected: bool,
+    #[case] expected_fragment_ids: Vec<u32>,
 ) {
     let dataset = test_dataset(10, 2).await;
-    assert_retryable_or_ok(
-        &dataset,
-        create_index_txn([0, 1]),
-        &tombstone_txn(0, field),
-        expected,
-    )
-    .await;
+    let rewrite = tombstone_txn(0, field);
+    let latest = committed_manifest(&dataset, &rewrite);
+    let fragment_bitmap =
+        repaired_coverage(&dataset, create_index_txn([0, 1]), &rewrite, latest).await;
+    assert_eq!(
+        fragment_bitmap,
+        RoaringBitmap::from_iter(expected_fragment_ids)
+    );
+}
+
+/// An action set moving a covered fragment's rows records no fragment
+/// reuse index, so nothing translates the build's coverage of it. Unlike
+/// over an eager legacy compaction, the build still lands: it keeps naming
+/// the removed fragment, which a reader drops, and the moved rows are
+/// scanned.
+#[tokio::test]
+async fn test_a_legacy_index_build_lands_over_an_action_compaction() {
+    let dataset = test_dataset(10, 2).await;
+    let compaction = action_txn(vec![
+        TxnAction::RemoveFragment(RemoveFragment::new_unchecked(
+            ActionRef::Committed(0),
+            false,
+        )),
+        TxnAction::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: ActionRef::Local(0),
+            physical_rows: 5,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            data_change: false,
+        })),
+    ]);
+    let mut latest = committed_manifest(&dataset, &compaction);
+    latest.fragments = Arc::new(latest.fragments[1..].to_vec());
+    let fragment_bitmap =
+        repaired_coverage(&dataset, create_index_txn([0]), &compaction, latest).await;
+    assert_eq!(fragment_bitmap, RoaringBitmap::from_iter([0]));
+}
+
+/// Coverage of only the fragments the set adds has nothing committed to
+/// withdraw, so the manifests since the read are not worth loading.
+#[rstest::rstest]
+#[case::new_fragments_only(ActionRef::Local(0), false)]
+#[case::a_committed_fragment(ActionRef::Committed(0), true)]
+#[tokio::test]
+async fn test_history_is_needed_only_for_committed_coverage(
+    #[case] covered: ActionRef,
+    #[case] needed: bool,
+) {
+    let dataset = test_dataset(10, 2).await;
+    let append_and_index = action_txn(vec![
+        TxnAction::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: ActionRef::Local(0),
+            physical_rows: 5,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            data_change: true,
+        })),
+        TxnAction::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid: uuid::Uuid::new_v4(),
+                name: "idx".into(),
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: vec![],
+                index_details: None,
+                index_version: 1,
+                covered_fragments: Some(vec![covered]),
+                files: vec![],
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                data_change: false,
+            })
+            .unwrap(),
+        ),
+    ]);
+    let theirs = tombstone_txn(1, 1);
+    let rebase = TransactionRebase::try_new(&dataset, append_and_index, None)
+        .await
+        .unwrap();
+    assert_eq!(rebase.needs_committed_history(&[(2, &theirs)]), needed);
+}
+
+/// The coverage of `create_index`'s one index once it is checked against
+/// `theirs`, committed as version 2 leaving `latest`, and repaired.
+async fn repaired_coverage(
+    dataset: &Table,
+    create_index: Transaction,
+    theirs: &Transaction,
+    latest: Manifest,
+) -> RoaringBitmap {
+    let latest = Arc::new(latest);
+    let mut rebase = TransactionRebase::try_new(dataset, create_index, None)
+        .await
+        .unwrap();
+    rebase.record_history(vec![dataset.manifest.clone(), latest.clone()]);
+    rebase
+        .check_txns(&dataset.manifest, &latest, &[(2, theirs)])
+        .unwrap();
+    rebase.repair_index_coverage();
+    let Operation::CreateIndex { new_indices, .. } = &rebase.transaction.operation else {
+        panic!("expected CreateIndex operation");
+    };
+    new_indices[0].fragment_bitmap.clone().unwrap()
 }
 
 /// Commit each transaction in turn on top of `dataset`, each read at the
@@ -1512,6 +1616,7 @@ fn test_compacted_sstables_conflict_lower_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1561,6 +1666,7 @@ fn test_compacted_sstables_conflict_equal_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1611,6 +1717,7 @@ fn test_compacted_sstables_conflict_higher_generation_retryable() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1661,6 +1768,7 @@ fn test_compacted_sstables_different_shards_ok() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1721,6 +1829,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1756,6 +1865,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     let result_higher = rebase_higher.check_txn(&committed_txn, 1);
@@ -1812,6 +1922,7 @@ fn test_create_index_vs_update_mem_wal_state_rebase() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        coverage_repair: Default::default(),
     };
 
     // CreateIndex of MemWalIndex should be compatible with UpdateMemWalState
