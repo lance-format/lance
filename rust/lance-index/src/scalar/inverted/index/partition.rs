@@ -716,6 +716,10 @@ pub struct InvertedPartition {
     /// documents use typed, independently-loaded lengths and addresses.
     pub(in super::super) docs: PartitionDocumentStore,
     pub(super) token_set_format: TokenSetFormat,
+    /// Test oracle: merge same-position postings up front, as legacy lists
+    /// must, so tests can compare the lazy group with the eager union.
+    #[cfg(test)]
+    pub(super) is_same_position_union_eager: bool,
 }
 
 impl InvertedPartition {
@@ -971,6 +975,8 @@ impl InvertedPartition {
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
+            #[cfg(test)]
+            is_same_position_union_eager: false,
         })
     }
 
@@ -1019,6 +1025,8 @@ impl InvertedPartition {
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
+            #[cfg(test)]
+            is_same_position_union_eager: false,
         })
     }
 
@@ -1585,9 +1593,19 @@ impl InvertedPartition {
             }
         }
 
-        // Only AND and phrase merge same-position postings; OR scores each
-        // expansion separately and never needs union lengths.
-        let docs_for_union = if has_same_position && (is_and_query || is_phrase_query) {
+        // Only legacy lists are still merged up front for AND and phrase; OR
+        // and compressed lists iterate each alternative separately.
+        #[cfg(not(test))]
+        let is_same_position_union_eager = false;
+        #[cfg(test)]
+        let is_same_position_union_eager = self.is_same_position_union_eager;
+        let docs_for_union = if has_same_position
+            && (is_and_query || is_phrase_query)
+            && (is_same_position_union_eager
+                || loaded_postings
+                    .iter()
+                    .any(|(_, _, _, posting)| matches!(posting, PostingList::Plain(_))))
+        {
             let io_stats = metrics.io_stats().map(|s| s.recorder());
             Some(match &self.docs {
                 PartitionDocumentStore::Legacy(docs) => LoadedDocLengths::Legacy(docs.clone()),
@@ -1606,6 +1624,8 @@ impl InvertedPartition {
             is_phrase_query,
             exact_scoring_required,
             docs_for_union,
+            #[cfg(test)]
+            is_same_position_union_eager,
         }))
     }
 
@@ -2082,8 +2102,10 @@ pub(super) struct FetchedPostings {
     is_phrase_query: bool,
     exact_scoring_required: bool,
     /// Scoring lengths for unioning same-position postings. Present only for
-    /// AND and phrase leaves that have same-position postings.
+    /// AND and phrase leaves whose same-position postings are merged up front.
     docs_for_union: Option<LoadedDocLengths>,
+    #[cfg(test)]
+    is_same_position_union_eager: bool,
 }
 
 impl FetchedPostings {
@@ -2168,6 +2190,8 @@ impl FetchedPostings {
             is_phrase_query,
             exact_scoring_required,
             docs_for_union,
+            #[cfg(test)]
+            is_same_position_union_eager,
         } = self;
         let has_same_position = loaded_postings
             .windows(2)
@@ -2280,8 +2304,23 @@ impl FetchedPostings {
             });
         }
 
-        // WAND's AND mode treats every iterator as required, so expansions from
-        // one original query position must be merged before scoring.
+        // WAND's AND mode treats every iterator as required, so the
+        // alternatives at one query position form one clause that is on a
+        // document when any of them is. Compressed alternatives are iterated
+        // lazily, each with its own block skipping and bounds; legacy lists
+        // are merged into one posting up front.
+        #[cfg(not(test))]
+        let is_same_position_union_eager = false;
+        // Each alternative of a group records its frequency on a candidate
+        // under its own term index, numbered after every query position.
+        let mut next_term_index = loaded_postings
+            .iter()
+            .map(|(_, _, position, _)| *position)
+            .max()
+            .map_or(Some(0), |position| position.checked_add(1))
+            .ok_or_else(|| {
+                Error::index("same-position query positions exceed the u32 term index range")
+            })?;
         let mut grouped_postings = Vec::new();
         let mut grouped_expansions = Vec::new();
         let mut iter = loaded_postings.into_iter().peekable();
@@ -2296,21 +2335,91 @@ impl FetchedPostings {
 
             let (token_id, token_index, posting) = if group.len() == 1 {
                 group.pop().expect("single-item group must exist")
-            } else {
-                let token_id = group[0].0;
+            } else if !is_same_position_union_eager
+                && group
+                    .iter()
+                    .all(|(_, _, posting)| matches!(posting, PostingList::Compressed(_)))
+            {
                 let token = tokens.get_token(group[0].1).to_owned();
-                let mut terms = FtsSearchResults::with_capacity(group.len(), memory)?;
-                for (_, token_index, posting) in &group {
-                    terms.rows.push(GroupedTermScorer::for_query(
-                        impact_scorer.query_weight(tokens.get_token(*token_index)),
+                let first_term_index = next_term_index;
+                let mut query_weights = FtsSearchResults::with_capacity(group.len(), memory)?;
+                let mut members = FtsSearchResults::with_capacity(group.len(), memory)?;
+                for (member_token_id, member_token_index, posting) in group {
+                    if posting.is_empty() {
+                        continue;
+                    }
+                    let member_token = tokens.get_token(member_token_index);
+                    let query_weight = impact_scorer.query_weight(member_token);
+                    let needs_scorer_upper_bound = !posting.has_impacts();
+                    let member = PostingIterator::with_query_weight(
+                        member_token.to_owned(),
+                        member_token_id,
+                        next_term_index,
+                        query_weight,
                         posting,
-                        memory,
-                    )?);
+                        num_docs,
+                    )
+                    .with_memory(memory)?;
+                    next_term_index = next_term_index.checked_add(1).ok_or_else(|| {
+                        Error::index("same-position alternatives exceed the u32 term index range")
+                    })?;
+                    query_weights.rows.push(query_weight);
+                    members.rows.push(if needs_scorer_upper_bound {
+                        member.with_scorer_upper_bound()
+                    } else {
+                        member
+                    });
                 }
+                // The rescore reads the weights after the group's iterators are
+                // dropped, so they keep their own reservation; the group's
+                // `with_memory` reserves the slice that holds its members.
                 let terms_memory = memory.map(FtsSearchMemory::reservation);
                 reserve_bytes(
                     terms_memory.as_ref(),
-                    2 * size_of::<usize>() + terms.len() * size_of::<GroupedTermScorer>(),
+                    2 * size_of::<usize>() + query_weights.len() * size_of::<f32>(),
+                )?;
+                let (query_weights, _weights_memory) = query_weights.into_parts();
+                let (members, _members_memory) = members.into_parts();
+                let Some(posting) =
+                    PostingIterator::same_position_union(token, token_id, position, members)
+                else {
+                    return Ok(LoadedPostings::empty());
+                };
+                grouped_expansions.push(GroupedExpansionTerms {
+                    position,
+                    first_term_index,
+                    query_weights: query_weights.into(),
+                    _terms_memory: terms_memory,
+                });
+                grouped_postings.push(posting.with_memory(memory)?);
+                continue;
+            } else {
+                let token_id = group[0].0;
+                let token = tokens.get_token(group[0].1).to_owned();
+                let first_term_index = next_term_index;
+                let mut terms = FtsSearchResults::with_capacity(group.len(), memory)?;
+                for (_, token_index, posting) in &group {
+                    terms.rows.push(
+                        GroupedTermScorer::for_query(
+                            impact_scorer.query_weight(tokens.get_token(*token_index)),
+                            posting,
+                            memory,
+                        )?
+                        .with_term_index(next_term_index),
+                    );
+                    next_term_index = next_term_index.checked_add(1).ok_or_else(|| {
+                        Error::index("same-position alternatives exceed the u32 term index range")
+                    })?;
+                }
+                // Two `Arc` slices: the term scorers the union posting scores
+                // with, and the query weights the rescore reads.
+                let terms_memory = memory.map(FtsSearchMemory::reservation);
+                reserve_bytes(
+                    terms_memory.as_ref(),
+                    2 * size_of::<usize>()
+                        + terms.len() * size_of::<GroupedTermScorer>()
+                        + 2 * size_of::<usize>()
+                        + terms.len() * size_of::<f32>(),
                 )?;
                 let (terms, _vec_memory) = terms.into_parts();
                 let terms = Arc::<[GroupedTermScorer]>::from(terms);
@@ -2319,7 +2428,8 @@ impl FetchedPostings {
                 let query_weight = score_upper_bound.query_weight;
                 grouped_expansions.push(GroupedExpansionTerms {
                     position,
-                    terms: terms.clone(),
+                    first_term_index,
+                    query_weights: terms.iter().map(GroupedTermScorer::query_weight).collect(),
                     _terms_memory: terms_memory,
                 });
                 let postings = group
@@ -2431,6 +2541,7 @@ mod tests {
             is_phrase_query: false,
             exact_scoring_required: false,
             docs_for_union: None,
+            is_same_position_union_eager: false,
         };
         let retained = fetched.retained_bytes();
         assert!(retained >= backing);

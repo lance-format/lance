@@ -33,7 +33,6 @@ use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 
 use super::MatchQueryExec;
-use super::query_tokens::tokenizer_for_match_query;
 use super::segments::{
     fts_segments_are_address_domain, open_fts_segments, segments_the_prefilter_may_match,
 };
@@ -221,7 +220,7 @@ impl<'a> IndexedFtsSearch<'a> {
                     query,
                     FtsSearchParams::new().with_limit(Some(limit)),
                 );
-                let mut tokenizer = tokenizer_for_match_query(first_index, query.fuzziness);
+                let mut tokenizer = first_index.tokenizer_for_match_query(query.fuzziness);
                 let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
                 (tokens, params, query.operator, query.boost)
             }

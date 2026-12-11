@@ -1390,15 +1390,21 @@ async fn test_ngram_regex_classes(#[case] filter: &str, #[case] expected: &str) 
 #[case::partly_tokenizable("_k77", vec![6], true)]
 #[case::only_punctuation("!!!", vec![9], true)]
 #[case::no_matches("_x7", vec![], true)]
+#[case::missing_trigram("ababaz9", vec![], true)]
+#[case::repeated_trigrams("abababa", vec![13], true)]
 #[tokio::test]
-async fn test_ngram_contains_untokenizable_needle(
+async fn test_ngram_contains_indexed_scan_matches_full_scan(
     #[case] needle: &str,
     #[case] expected_ids: Vec<u32>,
     #[case] is_index_used: bool,
     #[values(false, true)] has_stable_row_ids: bool,
 ) {
     let batch = arrow_array::record_batch!(
-        ("id", UInt32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        (
+            "id",
+            UInt32,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        ),
         (
             "text",
             Utf8,
@@ -1415,6 +1421,9 @@ async fn test_ngram_contains_untokenizable_needle(
                 Some("!!!"),
                 Some(""),
                 None,
+                Some("ababa"),
+                Some("abababa"),
+                Some("ABABABA"),
             ]
         )
     )
@@ -1428,7 +1437,7 @@ async fn test_ngram_contains_untokenizable_needle(
     let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
         .await
         .unwrap();
-    assert_eq!(dataset.get_fragments().len(), 3);
+    assert_eq!(dataset.get_fragments().len(), 4);
     dataset
         .create_index(
             &["text"],

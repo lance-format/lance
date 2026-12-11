@@ -44,7 +44,7 @@ use crate::encoder::{
 use crate::encodings::logical::primitive::fullzip::{PerValueCompressor, PerValueDataBlock};
 use crate::encodings::logical::primitive::miniblock::{
     MAX_LARGE_MINIBLOCK_BYTES, MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext,
-    MiniBlockCompressor, MiniBlockLevelSizes,
+    MiniBlockCompressor, MiniBlockLevelSizer, MiniBlockLevelSizes,
 };
 use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
 use crate::format::metadata::CompressiveEncoding;
@@ -303,6 +303,102 @@ fn fixed_width_chunk_size_is_configurable(encoding: &metadata::CompressiveEncodi
             .as_deref()
             .is_some_and(fixed_width_chunk_size_is_configurable),
         _ => false,
+    }
+}
+
+/// Sizes the levels of candidate mini-block partitions and keeps the
+/// compressed levels, so the selected partition does not compress them again.
+///
+/// Levels are cached by the full chunk-count sequence of a partition. Chunks
+/// may hold different numbers of values, so a partition is only reused when
+/// every chunk count matches.
+struct MiniBlockLevelCache<R, S> {
+    repdef: R,
+    strategy: S,
+    sized: std::sync::Mutex<Vec<(Vec<u64>, CompressedMiniBlockLevels)>>,
+}
+
+impl<R, S> MiniBlockLevelCache<R, S>
+where
+    R: std::borrow::Borrow<SerializedRepDefs>,
+    S: AsStrategy,
+{
+    fn new(repdef: R, strategy: S) -> Self {
+        Self {
+            repdef,
+            strategy,
+            sized: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The compressed levels for the partition of `chunks`, if a candidate
+    /// with exactly these chunk counts was sized.
+    fn take_for(
+        &self,
+        num_items: u64,
+        chunks: &[MiniBlockChunk],
+    ) -> Option<CompressedMiniBlockLevels> {
+        let mut values_before = 0;
+        let chunk_counts = chunks
+            .iter()
+            .map(|chunk| {
+                let count = chunk.num_values(values_before, num_items);
+                values_before += count;
+                count
+            })
+            .collect::<Vec<_>>();
+        let mut sized = self.sized.lock().ok()?;
+        let index = sized
+            .iter()
+            .position(|(counts, _)| *counts == chunk_counts)?;
+        Some(sized.swap_remove(index).1)
+    }
+}
+
+/// A borrowed or shared compression strategy, for the synchronous and
+/// asynchronous mini-block writers.
+trait AsStrategy {
+    fn strategy(&self) -> &dyn CompressionStrategy;
+}
+
+impl AsStrategy for &dyn CompressionStrategy {
+    fn strategy(&self) -> &dyn CompressionStrategy {
+        *self
+    }
+}
+
+impl AsStrategy for Arc<dyn CompressionStrategy> {
+    fn strategy(&self) -> &dyn CompressionStrategy {
+        self.as_ref()
+    }
+}
+
+impl<R, S> MiniBlockLevelSizer for MiniBlockLevelCache<R, S>
+where
+    R: std::borrow::Borrow<SerializedRepDefs>,
+    S: AsStrategy,
+{
+    fn level_sizes(&self, chunk_counts: &[u64]) -> Result<MiniBlockLevelSizes> {
+        let mut sized = self
+            .sized
+            .lock()
+            .map_err(|_| Error::internal("Mini-block level sizing panicked"))?;
+        if let Some((_, levels)) = sized.iter().find(|(counts, _)| counts == chunk_counts) {
+            return Ok(levels.sizes());
+        }
+        let levels = PrimitiveStructuralEncoder::compress_miniblock_levels_for_counts(
+            self.repdef.borrow(),
+            self.strategy.strategy(),
+            chunk_counts.iter().copied(),
+        )?;
+        if !levels.fits_chunk_header() {
+            return Err(Error::invalid_input(
+                "Mini-block repetition or definition levels exceed the chunk header limits",
+            ));
+        }
+        let sizes = levels.sizes();
+        sized.push((chunk_counts.to_vec(), levels));
+        Ok(sizes)
     }
 }
 
@@ -1592,42 +1688,20 @@ impl PrimitiveStructuralEncoder {
             (minichunk_size.is_some() && common_chunk_buffers > 0).then(|| data.clone());
         let mut data = data;
         let (compressed_data, value_encoding, levels) = loop {
-            let mut sized_levels = Vec::<(u64, CompressedMiniBlockLevels)>::new();
-            let (compressed_data, value_encoding) = if common_chunk_buffers == 0 {
-                compressor.compress(compression_context, data)?
+            let (compressed_data, value_encoding, cached) = if common_chunk_buffers == 0 {
+                let (compressed, encoding) = compressor.compress(compression_context, data)?;
+                (compressed, encoding, None)
             } else {
-                compressor.compress_with_level_sizes(compression_context, data, &mut |stride| {
-                    let stride = num_items.min(stride);
-                    if let Some((_, levels)) = sized_levels.iter().find(|(count, _)| *count == stride) {
-                        return Ok(levels.sizes());
-                    }
-                    let counts = (0..num_items.div_ceil(stride) as usize)
-                        .map(|i| stride.min(num_items - i as u64 * stride));
-                    let levels = Self::compress_miniblock_levels_for_counts(&repdef, compression_strategy, counts)?;
-                    if !levels.fits_chunk_header() {
-                        return Err(Error::invalid_input(
-                            "Mini-block repetition or definition levels exceed the chunk header limits",
-                        ));
-                    }
-                    let sizes = levels.sizes();
-                    sized_levels.push((stride, levels));
-                    Ok(sizes)
-                })?
+                let level_cache = MiniBlockLevelCache::new(&repdef, compression_strategy);
+                let (compressed, encoding) = compressor.compress_with_chunk_levels(
+                    compression_context,
+                    data,
+                    &level_cache,
+                )?;
+                let cached = level_cache.take_for(num_items, &compressed.chunks);
+                (compressed, encoding, cached)
             };
-
-            // Only the integer codec supplies uniform partitions for sizing.
             let chunks = &compressed_data.chunks;
-            let cached = sized_levels.into_iter().find_map(|(stride, levels)| {
-                let nonfinal = &chunks[..chunks.len().saturating_sub(1)];
-                let candidate_stride = nonfinal
-                    .first()
-                    .map_or(num_items, |chunk| chunk.num_values(0, num_items));
-                (candidate_stride == stride
-                    && nonfinal
-                        .iter()
-                        .all(|chunk| chunk.num_values(0, num_items) == stride))
-                .then_some(levels)
-            });
             let levels = match cached {
                 Some(levels) => levels,
                 None => Self::compress_miniblock_levels(
@@ -1705,19 +1779,44 @@ impl PrimitiveStructuralEncoder {
             (minichunk_size.is_some() && common_chunk_buffers > 0).then(|| data.clone());
 
         loop {
-            let (compressed_data, value_encoding) = compressor
-                .clone()
-                .compress_async(compression_context, data)
-                .await?;
+            let level_cache = (common_chunk_buffers > 0).then(|| {
+                Arc::new(MiniBlockLevelCache::new(
+                    repdef.clone(),
+                    compression_strategy.clone(),
+                ))
+            });
+            let (compressed_data, value_encoding) = match &level_cache {
+                Some(level_cache) => {
+                    compressor
+                        .clone()
+                        .compress_async_with_chunk_levels(
+                            compression_context,
+                            data,
+                            level_cache.clone(),
+                        )
+                        .await?
+                }
+                None => {
+                    compressor
+                        .clone()
+                        .compress_async(compression_context, data)
+                        .await?
+                }
+            };
             let strategy = compression_strategy.clone();
             let has_retry = retry_data.is_some();
             let step = spawn_cpu(move || -> Result<_> {
-                let levels = Self::compress_miniblock_levels(
-                    &repdef,
-                    num_items,
-                    strategy.as_ref(),
-                    &compressed_data.chunks,
-                )?;
+                let cached = level_cache
+                    .and_then(|cache| cache.take_for(num_items, &compressed_data.chunks));
+                let levels = match cached {
+                    Some(levels) => levels,
+                    None => Self::compress_miniblock_levels(
+                        &repdef,
+                        num_items,
+                        strategy.as_ref(),
+                        &compressed_data.chunks,
+                    )?,
+                };
                 if has_retry
                     && fixed_width_chunk_size_is_configurable(&value_encoding)
                     && !levels.fits_chunk_header()
@@ -3287,7 +3386,9 @@ impl PrimitiveStructuralEncoder {
                 layouts,
                 is_sparse: false,
             };
-            if let Some(bss_config) = list_page.deferred_bss_config(&data_block, false)? {
+            if let Some(bss_config) =
+                list_page.deferred_bss_config(&data_block, false, leaf_validity.as_ref())?
+            {
                 return Ok(DensePageEncoding::FixedSizeList(Box::new(
                     FixedSizeListRequest {
                         column_idx,

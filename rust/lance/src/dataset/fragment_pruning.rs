@@ -1169,6 +1169,94 @@ mod tests {
         .await;
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_bloomfilter_scan_and_pruning_after_compaction(
+        #[values(false, true)] stable_row_ids: bool,
+    ) {
+        let mut dataset = write_dataset(stable_row_ids).await;
+        build_segments(
+            &mut dataset,
+            "price",
+            BuiltinIndexType::BloomFilter,
+            &[&[0, 1]],
+        )
+        .await;
+
+        let before = dataset.clone();
+        dataset.delete("price = 11").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                defer_index_remap: true,
+                target_rows_per_fragment: 6,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        // Compaction keeps the separately covered unindexed fragment in place.
+        let fragment_ids = dataset
+            .fragments()
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect::<RoaringBitmap>();
+        assert_eq!(fragment_ids.len(), 2);
+        assert!(fragment_ids.contains(2));
+        let compacted_fragment = fragment_ids.iter().find(|&id| id != 2).unwrap();
+        assert!(compacted_fragment > 2);
+
+        for (snapshot, expected_counts, is_compacted) in
+            [(&before, [1, 3, 1], false), (&dataset, [1, 2, 1], true)]
+        {
+            for (filter, expected, indexed_fragment) in [
+                ("price = 10", expected_counts[0], 1),
+                ("price IN (10, 11, 20)", expected_counts[1], 1),
+                ("price IS NULL", expected_counts[2], 0),
+            ] {
+                let mut row_ids = Vec::new();
+                for use_index in [false, true] {
+                    let batch = snapshot
+                        .scan()
+                        .use_scalar_index(use_index)
+                        .with_row_id()
+                        .filter(filter)
+                        .unwrap()
+                        .try_into_batch()
+                        .await
+                        .unwrap();
+                    let mut rows = batch[lance_core::ROW_ID]
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .unwrap()
+                        .values()
+                        .to_vec();
+                    rows.sort_unstable();
+                    row_ids.push(rows);
+                }
+                assert_eq!(row_ids[0].len(), expected, "{filter}");
+                assert_eq!(row_ids[1], row_ids[0], "{filter}");
+
+                let fragments = snapshot
+                    .candidate_fragment_ids(ExprFilter::Sql(filter.into()))
+                    .await
+                    .unwrap();
+                let indexed_candidate = if is_compacted {
+                    compacted_fragment
+                } else {
+                    indexed_fragment
+                };
+                let expected_fragments = [indexed_candidate, 2];
+                assert_eq!(
+                    fragments,
+                    expected_fragments.into_iter().collect(),
+                    "{filter}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_fragment_pruning_after_compaction() {
         let mut dataset = write_dataset(false).await;

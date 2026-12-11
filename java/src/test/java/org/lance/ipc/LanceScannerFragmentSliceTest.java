@@ -13,13 +13,16 @@
  */
 package org.lance.ipc;
 
+import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.FragmentOperation;
 import org.lance.LanceConstants;
 import org.lance.TestUtils;
+import org.lance.Transaction;
 import org.lance.WriteParams;
+import org.lance.operation.ReserveFragments;
 import org.lance.update.UpdateParams;
 
 import com.google.common.collect.ImmutableMap;
@@ -39,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -59,7 +63,6 @@ class LanceScannerFragmentSliceTest {
     assertEquals(slice.hashCode(), new FragmentSlice(7, 11, 13).hashCode());
     assertTrue(slice.toString().contains("fragmentId=7"));
 
-    assertThrows(IllegalArgumentException.class, () -> new FragmentSlice(-1, 0, 1));
     assertThrows(IllegalArgumentException.class, () -> new FragmentSlice(0, -1, 1));
     assertThrows(IllegalArgumentException.class, () -> new FragmentSlice(0, 0, -1));
     assertThrows(IllegalArgumentException.class, () -> new FragmentSlice(0, Long.MAX_VALUE, 1));
@@ -333,6 +336,174 @@ class LanceScannerFragmentSliceTest {
       UnsupportedOperationException error =
           assertThrows(UnsupportedOperationException.class, scanner::scanBatches);
       assertTrue(error.getMessage().contains("legacy-storage"));
+    }
+  }
+
+  @Test
+  void testPlanSplitsPackFragmentsWithinScope(@TempDir Path tempDir) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            createDataset(allocator, tempDir, stableStorageWriteParams(false), 9, 2, 1)) {
+      List<Fragment> fragments = dataset.getFragments();
+      int first = fragments.get(0).getId();
+      int second = fragments.get(1).getId();
+      int third = fragments.get(2).getId();
+      SplitOptions noCaps = SplitOptions.builder().build();
+      SplitOptions fourRows = SplitOptions.builder().maxRows(4).build();
+      assertEquals(Optional.empty(), noCaps.getMaxRows());
+      assertEquals(Optional.empty(), noCaps.getMaxBytes());
+      assertEquals(Optional.of(4L), fourRows.getMaxRows());
+
+      try (LanceScanner scanner = dataset.newScan(new ScanOptions.Builder().build())) {
+        assertEquals(
+            Arrays.asList(
+                Collections.singletonList(new FragmentSlice(first, 0, 9)),
+                Collections.singletonList(new FragmentSlice(second, 0, 2)),
+                Collections.singletonList(new FragmentSlice(third, 0, 1))),
+            scanner.planSplits(noCaps));
+        assertEquals(
+            Arrays.asList(
+                Collections.singletonList(new FragmentSlice(first, 0, 4)),
+                Collections.singletonList(new FragmentSlice(first, 4, 4)),
+                Arrays.asList(
+                    new FragmentSlice(first, 8, 1),
+                    new FragmentSlice(second, 0, 2),
+                    new FragmentSlice(third, 0, 1))),
+            scanner.planSplits(fourRows));
+        // Every row's share of its data file exceeds one byte.
+        assertEquals(12, scanner.planSplits(SplitOptions.builder().maxBytes(1).build()).size());
+      }
+
+      ScanOptions scoped =
+          new ScanOptions.Builder().fragmentIds(Arrays.asList(first, third)).build();
+      try (LanceScanner scanner = dataset.newScan(scoped)) {
+        assertEquals(
+            Arrays.asList(
+                Collections.singletonList(new FragmentSlice(first, 0, 4)),
+                Collections.singletonList(new FragmentSlice(first, 4, 4)),
+                Arrays.asList(new FragmentSlice(first, 8, 1), new FragmentSlice(third, 0, 1))),
+            scanner.planSplits(fourRows));
+      }
+    }
+  }
+
+  @Test
+  void testPlannedSplitsReturnUnsplitScan(@TempDir Path tempDir) throws Exception {
+    // One write cut into fragments of 5, 5 and 2 rows keeps IDs distinct across fragments.
+    WriteParams writeParams =
+        new WriteParams.Builder()
+            .withDataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_STABLE)
+            .withMaxRowsPerFile(5)
+            .build();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDataset(allocator, tempDir, writeParams, 12)) {
+      assertEquals(3, dataset.getFragments().size());
+      dataset.delete("id = 6");
+      ScanOptions scan =
+          new ScanOptions.Builder()
+              .columns(Collections.singletonList("id"))
+              .filter("id >= 2")
+              .build();
+      List<List<FragmentSlice>> splits;
+      List<Integer> unsplit;
+      try (LanceScanner planner = dataset.newScan(scan)) {
+        splits = planner.planSplits(SplitOptions.builder().maxRows(4).build());
+        unsplit = readIds(planner);
+      }
+
+      List<Integer> fromSplits = new ArrayList<>();
+      for (List<FragmentSlice> split : splits) {
+        ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(split).build();
+        try (LanceScanner worker = dataset.newScan(task)) {
+          fromSplits.addAll(readIds(worker));
+        }
+      }
+      assertEquals(Arrays.asList(2, 3, 4, 5, 7, 8, 9, 10, 11), unsplit);
+      assertEquals(unsplit, fromSplits);
+    }
+  }
+
+  @Test
+  void testPlanSplitsRejectsInvalidCapsAndRefusedScans(@TempDir Path tempDir) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDataset(allocator, tempDir, stableStorageWriteParams(false), 5)) {
+      SplitOptions noCaps = SplitOptions.builder().build();
+      SplitOptions zero = SplitOptions.builder().maxRows(0).build();
+      SplitOptions negative = SplitOptions.builder().maxRows(-1).build();
+      try (LanceScanner scanner = dataset.newScan(new ScanOptions.Builder().build())) {
+        String zeroError =
+            assertThrows(IllegalArgumentException.class, () -> scanner.planSplits(zero))
+                .getMessage();
+        assertTrue(zeroError.contains("max_rows=0"), zeroError);
+        String negativeError =
+            assertThrows(IllegalArgumentException.class, () -> scanner.planSplits(negative))
+                .getMessage();
+        assertTrue(negativeError.contains("maxRows=-1"), negativeError);
+        scanner.close();
+        assertThrows(IllegalArgumentException.class, () -> scanner.planSplits(noCaps));
+      }
+
+      FragmentSlice slice = new FragmentSlice(dataset.getFragments().get(0).getId(), 0, 2);
+      Map<String, ScanOptions> refused =
+          ImmutableMap.of(
+              "limit",
+              new ScanOptions.Builder().limit(2).build(),
+              "fragment_slices",
+              new ScanOptions.Builder().fragmentSlices(Collections.singletonList(slice)).build());
+      for (Map.Entry<String, ScanOptions> option : refused.entrySet()) {
+        try (LanceScanner refusedScanner = dataset.newScan(option.getValue())) {
+          String error =
+              assertThrows(
+                      UnsupportedOperationException.class, () -> refusedScanner.planSplits(noCaps))
+                  .getMessage();
+          assertTrue(error.contains(option.getKey()), error);
+        }
+      }
+    }
+  }
+
+  @Test
+  void testPlannedSplitsKeepHighBitFragmentIds(@TempDir Path tempDir) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.toString());
+      // Reserving IDs puts the second fragment at 2^31, which Java sees as a negative int.
+      try (Dataset empty = testDataset.createEmptyDataset();
+          Dataset first = testDataset.write(empty.version(), 5);
+          Transaction reserve =
+              new Transaction.Builder()
+                  .readVersion(first.version())
+                  .operation(ReserveFragments.builder().numFragments(Integer.MAX_VALUE).build())
+                  .build();
+          Dataset reserved = new CommitBuilder(first).execute(reserve);
+          Dataset dataset = testDataset.write(reserved.version(), 5)) {
+        int highBitId = dataset.candidateFragmentIds("id >= 0")[1];
+        assertEquals(Integer.MIN_VALUE, highBitId);
+        ScanOptions scan =
+            new ScanOptions.Builder()
+                .columns(Collections.singletonList("id"))
+                .filter("id >= 0")
+                .fragmentIds(Collections.singletonList(highBitId))
+                .build();
+        List<List<FragmentSlice>> splits;
+        try (LanceScanner planner = dataset.newScan(scan)) {
+          splits = planner.planSplits(SplitOptions.builder().maxRows(3).build());
+        }
+        assertEquals(
+            Arrays.asList(
+                Collections.singletonList(new FragmentSlice(highBitId, 0, 3)),
+                Collections.singletonList(new FragmentSlice(highBitId, 3, 2))),
+            splits);
+
+        List<Integer> ids = new ArrayList<>();
+        for (List<FragmentSlice> split : splits) {
+          ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(split).build();
+          try (LanceScanner worker = dataset.newScan(task)) {
+            ids.addAll(readIds(worker));
+          }
+        }
+        assertEquals(Arrays.asList(0, 1, 2, 3, 4), ids);
+      }
     }
   }
 

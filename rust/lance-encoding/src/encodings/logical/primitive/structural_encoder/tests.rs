@@ -3238,7 +3238,7 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
             },
             is_sparse: false,
         })
-        .deferred_bss_config(&data_block_probe, false)
+        .deferred_bss_config(&data_block_probe, false, None)
         .unwrap()
         .is_some(),
         expect_deferred,
@@ -3570,7 +3570,7 @@ async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
     };
     assert!(
         list_page
-            .deferred_bss_config(&data_block, true)
+            .deferred_bss_config(&data_block, true, None)
             .unwrap()
             .is_some()
     );

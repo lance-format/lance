@@ -117,7 +117,6 @@ mod tests {
     };
 
     use super::corpus::SharedFtsScorerProducer;
-    use super::query_tokens::tokenizer_for_match_query;
     use super::segments::open_fts_segments;
     use super::selection::FtsSegmentSelection;
     use super::{
@@ -759,7 +758,7 @@ mod tests {
         let indices = open_fts_segments(&dataset, "text", &segments, &metrics)
             .await
             .unwrap();
-        let mut tokenizer = tokenizer_for_match_query(&indices[0], query.fuzziness);
+        let mut tokenizer = indices[0].tokenizer_for_match_query(query.fuzziness);
         let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer).unwrap();
         let prepared = Arc::new(
             prepare_bm25_query(
@@ -2740,16 +2739,12 @@ mod tests {
             indices.len()
         );
 
-        let mut auto_tokenizer = tokenizer_for_match_query(&indices[0], None);
-        let auto_tokens = collect_query_tokens("THE LANCE", &mut auto_tokenizer);
-        assert_eq!(auto_tokens.len(), 1);
-        assert_eq!(auto_tokens.get_token(0), "lance");
-        let mut explicit_fuzzy_tokenizer = tokenizer_for_match_query(&indices[0], Some(1));
-        let explicit_fuzzy_tokens =
-            collect_query_tokens("THE LANCE", &mut explicit_fuzzy_tokenizer);
-        assert_eq!(explicit_fuzzy_tokens.len(), 2);
-        assert_eq!(explicit_fuzzy_tokens.get_token(0), "THE");
-        assert_eq!(explicit_fuzzy_tokens.get_token(1), "LANCE");
+        for fuzziness in [None, Some(1)] {
+            let mut tokenizer = indices[0].tokenizer_for_match_query(fuzziness);
+            let tokens = collect_query_tokens("THE LANCE", &mut tokenizer);
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(tokens.get_token(0), "lance");
+        }
 
         let auto_query = |terms: &str| {
             MatchQuery::new(terms.to_owned())
@@ -2849,7 +2844,7 @@ mod tests {
             .clone()
             .with_fuzziness(Some(1))
             .with_max_expansions(1);
-        let mut tokenizer = tokenizer_for_match_query(&indices[0], fuzzy_query.fuzziness);
+        let mut tokenizer = indices[0].tokenizer_for_match_query(fuzzy_query.fuzziness);
         let fuzzy_tokens = collect_query_tokens(&fuzzy_query.terms, &mut tokenizer);
         let prepared = Arc::new(
             prepare_bm25_query(&indices, fuzzy_tokens, &fuzzy_params, None, None)
@@ -3672,7 +3667,7 @@ mod tests {
             .await
             .unwrap();
         let query = MatchQuery::new("hello".to_string()).with_column(Some("text".to_string()));
-        let mut tokenizer = tokenizer_for_match_query(&indices[0], query.fuzziness);
+        let mut tokenizer = indices[0].tokenizer_for_match_query(query.fuzziness);
         let tokens = collect_query_tokens(&query.terms, &mut tokenizer);
         let userid = |query: SargableQuery| {
             ScalarIndexExpr::Query(ScalarIndexSearch {
