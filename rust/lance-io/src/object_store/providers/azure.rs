@@ -298,6 +298,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
 
         Ok(ObjectStore {
             mutation_backend: None,
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,

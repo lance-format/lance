@@ -348,6 +348,7 @@ impl ObjectStoreProvider for GcsStoreProvider {
         Ok(ObjectStore {
             // GCS XML multipart completion cannot check a destination generation.
             mutation_backend: None,
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,

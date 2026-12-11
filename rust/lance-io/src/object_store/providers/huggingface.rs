@@ -335,6 +335,7 @@ impl HuggingfaceStoreProvider {
 
         Ok(ObjectStore {
             scheme: "hf".to_string(),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
