@@ -1429,6 +1429,10 @@ fn parse_flag(name: &str, value: &str) -> Result<bool> {
 /// Bytes a cached ex-plane row stores besides its codes: add and scale factors.
 const EX_PLANE_FACTOR_BYTES: usize = 2 * size_of::<f32>();
 
+/// The planes a RaBitQ partition read through the plane cache loads: the sign
+/// plane first, then the ex plane.
+pub const RABIT_PARTITION_PLANES: [u8; 2] = [0, 1];
+
 /// Where to read an ex plane of a partition from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaneSource {
@@ -2541,6 +2545,38 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         )
     }
 
+    /// The bytes [`Self::read_partition_codes`] loads and decodes.
+    pub async fn estimate_partition_codes(&self, part_id: usize) -> Result<u64> {
+        let columns = self.partition_code_columns()?;
+        let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+        self.estimate_file_columns(part_id, &columns).await
+    }
+
+    /// The bytes reading plane `plane` of partition `part_id` from the file
+    /// loads and decodes; its resident columns are in memory already.
+    pub async fn estimate_plane(&self, part_id: usize, plane: u8) -> Result<u64> {
+        let columns: Vec<_> = self
+            .rabit_plane_columns(plane)?
+            .iter()
+            .copied()
+            .filter(|name| super::bq::resident::is_file_column(name))
+            .collect();
+        self.estimate_file_columns(part_id, &columns).await
+    }
+
+    async fn estimate_file_columns(&self, part_id: usize, columns: &[&str]) -> Result<u64> {
+        let range = self.ivf.row_range(part_id);
+        if range.is_empty() {
+            return Ok(0);
+        }
+        let (projection, _) = self.read_projection(columns)?;
+        let estimate = self
+            .reader
+            .estimate_read(&[range.start as u64..range.end as u64], Some(projection))
+            .await?;
+        Ok(estimate.total_bytes())
+    }
+
     /// Read the code-only entry of native partition `part_id` from the file,
     /// through a reader that also records into `io_stats`: its code columns
     /// alone, which an object store serves in one request each.
@@ -2837,7 +2873,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         cache: &WeakLanceCache,
         io_stats: Option<IoStats>,
     ) -> Result<Q::Storage> {
-        let after_sign = [1];
+        let after_sign = &RABIT_PARTITION_PLANES[1..];
         let load_plane = |plane| self.load_plane(part_id, plane, cache, io_stats.clone());
         let planes = if sequential_plane_loads()? || cache.plane_admission_gated() {
             // Admit the sign dependency first. The other reads can then
@@ -2850,7 +2886,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             // Admission does not depend on the sign plane's residency, so a
             // missed partition reads its planes in one round trip.
             // `try_join_all` returns them in the order requested.
-            futures::future::try_join_all(std::iter::once(0).chain(after_sign).map(load_plane))
+            futures::future::try_join_all(RABIT_PARTITION_PLANES.iter().copied().map(load_plane))
                 .await?
         };
         let mut fields = Vec::new();

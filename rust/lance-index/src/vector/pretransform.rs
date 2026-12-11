@@ -312,6 +312,10 @@ impl VectorIndex for PreTransformIndex {
         self.inner.ivf_partition_payload_bytes()
     }
 
+    async fn ivf_partition_load_bytes(&self, partition: usize) -> Result<Option<u64>> {
+        self.inner.ivf_partition_load_bytes(partition).await
+    }
+
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {
         self.inner.sub_index_type()
     }

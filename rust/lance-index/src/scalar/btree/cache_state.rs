@@ -1139,7 +1139,7 @@ mod tests {
             .await;
         assert!(
             btree
-                .get_cached_page(overflow_page)
+                .get_cached_page(overflow_page, &crate::metrics::NoOpMetricsCollector)
                 .await
                 .unwrap()
                 .is_some(),
