@@ -38,17 +38,19 @@ use lance_index::scalar::inverted::query::{
 };
 use lance_index::scalar::inverted::{
     CombinedCorpusStats, CombinedFieldColumn, CombinedFieldsBM25Scorer, DocumentGranularity,
-    FTS_SCHEMA, InvertedIndexParams, build_combined_bm25_scorer, combined_fields_search,
+    FTS_SCHEMA, FtsSearchMemory, InvertedIndexParams, build_combined_bm25_scorer,
+    combined_fields_search, combined_fields_search_with_stable_row_ids,
 };
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use tracing::instrument;
 
 use super::corpus::SharedFtsScorer;
+use super::matches::native_search_error;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_addrs_and_scores,
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, open_fts_segments,
-    translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
+    open_fts_segments, translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -100,6 +102,7 @@ pub struct CombinedFieldsQueryExec {
     /// requires them to share a tokenizer, so the scan tokenizes once.
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
+    stable_row_id_tiebreak: bool,
     prefilter_source: PreFilterSource,
     /// When set, `execute()` skips `build_combined_bm25_scorer` and threads this
     /// blended scorer down to the merged scan (distributed corpus-global stats).
@@ -162,6 +165,7 @@ impl CombinedFieldsQueryExec {
             index_name: None,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
+            stable_row_id_tiebreak: false,
             prefilter_source,
             base_scorer: None,
             shared_scorer: None,
@@ -171,6 +175,13 @@ impl CombinedFieldsQueryExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Break score ties by stable row ID before applying the limit.
+    /// See [`super::MatchQueryExec::with_stable_row_id_tiebreak`].
+    pub fn with_stable_row_id_tiebreak(mut self) -> Self {
+        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self
     }
 
     /// See [`super::MatchQueryExec::with_external_mask`].
@@ -295,6 +306,7 @@ impl CombinedFieldsQueryExec {
             index_name: self.index_name.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             prefilter_source,
             base_scorer: self.base_scorer.clone(),
             shared_scorer: self.shared_scorer.clone(),
@@ -625,6 +637,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
+        let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
         let ds = self.dataset.clone();
         let prefilter_source = self.prefilter_source.clone();
         let preset_base_scorer = self.base_scorer.clone();
@@ -764,7 +777,11 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // Hold a tie group at the cutoff whole so the survivors can be
             // ordered on the `_rowaddr` the plan sorts by; see
             // `fts_completes_cutoff_ties`.
-            let search_params = match widen_limit_for_tie_rerank(params.limit, completing_ties) {
+            let stable_bounded = stable_row_id_tiebreak && params.limit.is_some();
+            let search_params = match widen_limit_for_tie_rerank(
+                params.limit,
+                completing_ties && !stable_bounded,
+            ) {
                 widened if widened != params.limit => {
                     let mut widened_params = params.clone();
                     widened_params.limit = widened;
@@ -772,36 +789,60 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 }
                 _ => params.clone(),
             };
-            let (doc_ids, scores) = combined_fields_search(
-                &columns,
-                &tokens,
-                &search_params,
-                &query,
-                scorer.as_ref(),
-                pre_filter.clone(),
-                metrics.as_ref(),
-            )
-            .await?;
+            let memory = stable_row_id_tiebreak
+                .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                .flatten();
+            let (doc_ids, scores) = if stable_bounded {
+                let rank_key = indexed_stable_row_id_resolver(
+                    ds_for_scope.clone(),
+                    address_domain,
+                    memory.clone(),
+                );
+                combined_fields_search_with_stable_row_ids(
+                    &columns,
+                    &tokens,
+                    &search_params,
+                    &query,
+                    scorer.as_ref(),
+                    pre_filter.clone(),
+                    metrics.as_ref(),
+                    rank_key,
+                )
+                .await
+                .map_err(native_search_error)?
+            } else {
+                combined_fields_search(
+                    &columns,
+                    &tokens,
+                    &search_params,
+                    &query,
+                    scorer.as_ref(),
+                    pre_filter.clone(),
+                    metrics.as_ref(),
+                )
+                .await?
+            };
             // A tie larger than the widened cap cannot be ordered from what
             // came back, so complete it exactly rather than truncating it at an
             // arbitrary address.
-            let (doc_ids, scores) =
-                if cutoff_tie_unresolved(&scores, params.limit, search_params.limit) {
-                    let mut exact_params = params.clone();
-                    exact_params.limit = None;
-                    combined_fields_search(
-                        &columns,
-                        &tokens,
-                        &exact_params,
-                        &query,
-                        scorer.as_ref(),
-                        pre_filter,
-                        metrics.as_ref(),
-                    )
-                    .await?
-                } else {
-                    (doc_ids, scores)
-                };
+            let (doc_ids, scores) = if !stable_bounded
+                && cutoff_tie_unresolved(&scores, params.limit, search_params.limit)
+            {
+                let mut exact_params = params.clone();
+                exact_params.limit = None;
+                combined_fields_search(
+                    &columns,
+                    &tokens,
+                    &exact_params,
+                    &query,
+                    scorer.as_ref(),
+                    pre_filter,
+                    metrics.as_ref(),
+                )
+                .await?
+            } else {
+                (doc_ids, scores)
+            };
             // The one conversion boundary for this node: legacy segments
             // searched and merged in the row ids they store, and everything
             // above here -- the re-rank, the emitted `_rowaddr` column, the
@@ -811,8 +852,16 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             } else {
                 translate_legacy_row_ids_and_scores(&ds_for_scope, doc_ids, scores).await?
             };
-            let (doc_ids, scores) =
-                finalize_row_addrs_and_scores(doc_ids, scores, completing_ties, params.limit);
+            let (doc_ids, scores) = finalize_row_addrs_and_scores(
+                doc_ids,
+                scores,
+                completing_ties && !stable_bounded,
+                params.limit,
+                (stable_row_id_tiebreak && !stable_bounded).then_some(ds_for_scope.as_ref()),
+                memory.as_deref(),
+            )
+            .await
+            .map_err(native_search_error)?;
             metrics.baseline_metrics.record_output(doc_ids.len());
 
             let batch = RecordBatch::try_new(

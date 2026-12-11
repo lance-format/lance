@@ -7781,7 +7781,7 @@ impl SingleScalarContainerCacheBackend {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CacheBackend for SingleScalarContainerCacheBackend {
     async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
         self.inner.get(key, codec).await
@@ -11719,4 +11719,31 @@ async fn test_compaction_withdraws_a_covered_index_without_failing() {
         "a withdrawn covered index must stop covering fragments, got {:?}",
         after[0].fragment_bitmap
     );
+}
+
+/// An append that leaves the index stale must be visible in the plan: the
+/// query and index name stay the same, so row-level coverage is the only
+/// signal that explains why the filtered read got slower.
+#[tokio::test]
+async fn test_scalar_index_plan_reports_row_coverage() {
+    let test_uri = TempStrDir::default();
+    let mut dataset = covering::write_three_int_column_dataset(&test_uri).await;
+    covering::create_btree_index(&mut dataset, "a", Some("a_idx")).await;
+
+    let mut scan = dataset.scan();
+    scan.filter("a = 7").unwrap();
+    let full = scan.explain_plan(false).await.unwrap();
+    assert!(full.contains("ScalarIndexQuery"), "{full}");
+    assert!(full.contains("indexed_rows=64/64"), "{full}");
+
+    covering::append_three_int_column_rows(&mut dataset, 64).await;
+    let mut scan = dataset.scan();
+    scan.filter("a = 7").unwrap();
+    let stale = scan.explain_plan(false).await.unwrap();
+    assert!(stale.contains("ScalarIndexQuery"), "{stale}");
+    assert!(stale.contains("indexed_rows=64/128"), "{stale}");
+    assert!(stale.contains("num_fragments=2"), "{stale}");
+
+    let analyzed = scan.analyze_plan().await.unwrap();
+    assert!(analyzed.contains("indexed_rows=64/128"), "{analyzed}");
 }

@@ -14,6 +14,9 @@ use crate::scalar::inverted::{DocInfo, DocSet};
 #[derive(Debug)]
 pub struct DocCandidate<C> {
     pub document: C,
+    /// The document key used by the posting lists: doc_id for compressed
+    /// postings, row_id for legacy plain postings.
+    pub posting_doc_id: u64,
     /// (term_index, freq)
     pub freqs: Vec<(u32, u32)>,
     pub doc_length: u32,

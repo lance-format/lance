@@ -13,6 +13,7 @@ rust-version.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+lance-derive.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 arrow-select.workspace = true

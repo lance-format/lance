@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use arrow_array::{RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
-use async_trait::async_trait;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, stream};
 use lance_core::cache::LanceCache;
@@ -19,6 +18,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempDir;
 use lance_core::utils::tokio::with_compute_concurrency;
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
 use roaring::RoaringBitmap;
 

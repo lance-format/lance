@@ -351,6 +351,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
                  document,
                  freqs,
                  doc_length,
+                 ..
              }| {
                 position_scores.fill(0.0);
                 let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();
@@ -392,6 +393,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
              document,
              freqs,
              doc_length,
+             ..
          }| {
             position_scores.fill(0.0);
             next_member.fill(0);

@@ -174,7 +174,14 @@ fn test_bulk_and_matches_classic(
     let normalize = |result: Vec<DocCandidate<u64>>| {
         let mut rows = result
             .into_iter()
-            .map(|candidate| (candidate.doc_length, candidate.freqs, candidate.document))
+            .map(|candidate| {
+                (
+                    candidate.posting_doc_id,
+                    candidate.doc_length,
+                    candidate.freqs,
+                    candidate.document,
+                )
+            })
             .collect::<Vec<_>>();
         rows.sort_unstable();
         rows

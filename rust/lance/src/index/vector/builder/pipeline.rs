@@ -1751,7 +1751,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl IndexBuildProgress for FailStageOnce {
         async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
             if !self.on_complete && stage == self.stage && !self.failed.swap(true, Ordering::SeqCst)
@@ -3258,7 +3258,7 @@ mod tests {
 
     struct MissingPartition;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ShuffleReader for MissingPartition {
         async fn read_partition(
             &self,

@@ -198,7 +198,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
         metadata: HashMap<String, String>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CompactionPlanner for Stamping {
         async fn plan(&self, dataset: &Dataset) -> Result<CompactionPlan> {
             let mut plan = self.inner.plan(dataset).await?;
@@ -703,7 +703,7 @@ async fn grouped_compaction_rejects_blob_v2_for_a_target_base() {
 async fn grouped_compaction_replaces_only_the_selected_fragments() {
     struct Groups(Vec<CompactionGroup>, CompactionOptions);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CompactionPlanner for Groups {
         async fn plan(&self, dataset: &Dataset) -> Result<CompactionPlan> {
             DefaultCompactionPlanner::new(self.1.clone())?

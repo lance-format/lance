@@ -1707,7 +1707,7 @@ FilterExec: _distance@... IS NOT NULL
               SortExec: TopK(fetch=11), expr=...
                 KNNVectorDistance: metric=l2
                   LanceRead: uri=..., projection=[vec], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-                    ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
+                    ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=10/10
           LanceRead: uri=..., projection=[vec], source=stream(_rowid)
             SortExec: TopK(fetch=11), expr=...
               ANNSubIndex: name=..., k=11, deltas=1, metric=L2
@@ -1738,7 +1738,7 @@ CoalesceBatchesExec: target_batch_size=8192
     } else {
         "LanceRead: uri=..., projection=[s], num_fragments=4, range_before=None, \
         range_after=None, row_id=false, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-          ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+          ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/420"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1772,7 +1772,7 @@ MaterializeIndex: query=[i > 10]@i_idx(BTree)"
     } else {
         "LanceRead: uri=..., projection=[], num_fragments=4, range_before=None, \
         range_after=None, row_id=false, row_addr=true, full_filter=i > Int32(10), refine_filter=--
-          ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+          ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/420"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1800,7 +1800,7 @@ ProjectionExec: expr=[_rowid@2 as _rowid, s@1 as s]
     } else {
         "LanceRead: uri=..., projection=[s], num_fragments=5, range_before=None, \
         range_after=None, row_id=false, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-          ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+          ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1821,7 +1821,7 @@ ProjectionExec: expr=[_rowaddr@2 as _rowaddr, _rowid@1 as _rowid]
     } else {
         "LanceRead: uri=..., projection=[], num_fragments=5, range_before=None, \
         range_after=None, row_id=false, row_addr=true, full_filter=i > Int32(10), refine_filter=--
-          ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+          ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1851,7 +1851,7 @@ ProjectionExec: expr=[_rowid@2 as _rowid, s@1 as s]
         "ProjectionExec: expr=[regexp_match(s@0, .*) as matches]
   LanceRead: uri=..., projection=[s], num_fragments=5, range_before=None, \
   range_after=None, row_id=false, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
     };
     assert_plan_equals(
         &dataset.dataset,

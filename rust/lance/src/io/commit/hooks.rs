@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
@@ -139,10 +139,32 @@ impl CommitIndexHook for LanceCommitHook {
                 )
                 .await?;
                 if !unverified.is_empty() {
-                    return Err(Error::invalid_input(format!(
+                    let message = format!(
                         "CreateIndex: cannot publish unverified coverage {:?} for segment {}. Rebuild it from the current dataset",
                         unverified, index.uuid
-                    )));
+                    );
+                    // A segment valid at the writer's read snapshot can lose
+                    // its coverage proof when rebased over concurrent changes.
+                    // That is a commit conflict, rather than invalid input.
+                    if let Some(read_dataset) = self
+                        .read_dataset
+                        .as_deref()
+                        .filter(|read| rebased_from == Some(read.version_id()))
+                        && unverified_coverage_at_commit(
+                            read_dataset,
+                            index,
+                            Some(read_dataset),
+                            None,
+                        )
+                        .await?
+                        .is_empty()
+                    {
+                        return Err(Error::retryable_commit_conflict_source(
+                            table.version_id(),
+                            message.into(),
+                        ));
+                    }
+                    return Err(Error::invalid_input(message));
                 }
             }
         }

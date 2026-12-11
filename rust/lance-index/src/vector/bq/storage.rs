@@ -20,13 +20,13 @@ use arrow_array::{
     UInt64Array, make_array,
 };
 use arrow_schema::{DataType, Field, SchemaRef};
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use itertools::{Itertools, izip};
 use lance_arrow::{ArrowFloatType, FixedSizeListArrayExt, FloatArray, RecordBatchExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_linalg::distance::{DistanceType, Dot, dot};
 use lance_linalg::simd::{
@@ -7567,7 +7567,7 @@ mod tests {
         mask: Arc<lance_select::RowAddrMask>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl crate::prefilter::PreFilter for AllowedRowsPreFilter {
         async fn wait_for_ready(&self) -> Result<()> {
             Ok(())

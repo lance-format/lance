@@ -15,7 +15,6 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Expr;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
@@ -23,6 +22,7 @@ use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::tracing::{
     IO_TYPE_OPEN_FRAG_REUSE, IO_TYPE_OPEN_MEM_WAL, IO_TYPE_OPEN_VECTOR, TRACE_IO_EVENTS,
 };
+use lance_derive::async_trait;
 use lance_file::reader::{FOOTER_LEN, FileReader, FileReaderOptions};
 use lance_file::versions::OpenedFileReader;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
@@ -427,6 +427,9 @@ pub(crate) fn warn_about_unsupported_indices(manifest: &Manifest, indices: &[Ind
 /// reservation, replace and removal selection, explicit drop - answers that
 /// second question too: a name it cannot see is a name it will hand out twice.
 pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
+    if let Some(staged) = &dataset.staged_indices {
+        return Ok(staged.clone());
+    }
     let hook = crate::io::commit::LanceCommitHook::new(dataset.session.clone());
     lance_table_runtime::commit::load_all_indices(&dataset.table_view().to_table(), Some(&hook))
         .await

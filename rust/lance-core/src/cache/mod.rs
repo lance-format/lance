@@ -2228,7 +2228,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CacheBackend for AccountingBackend {
         async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
             self.inner.get_resident(key).await
@@ -2377,7 +2377,7 @@ mod tests {
         lookup_contexts: tokio::sync::Mutex<Vec<CacheOperationContext>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CacheBackend for HashMapBackend {
         async fn get_with_context(
             &self,
@@ -2446,7 +2446,7 @@ mod tests {
     #[derive(Debug)]
     struct WrongTypeBackend;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CacheBackend for WrongTypeBackend {
         async fn get(
             &self,

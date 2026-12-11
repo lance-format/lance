@@ -1652,7 +1652,7 @@ mod tests {
         fail: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl SsTableWarmer for CountingWarmer {
         async fn warm(&self, _path: &str) -> Result<()> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2331,7 +2331,7 @@ mod tests {
         crate::utils::test::assert_plan_node_equals(
             plan,
             "LanceRead: ...full_filter=id = Int32(5)...
-  ScalarIndexQuery: query=[id = 5]@id_btree(BTree)",
+  ScalarIndexQuery: query=[id = 5]@id_btree(BTree), indexed_rows=10/10",
         )
         .await
         .unwrap();

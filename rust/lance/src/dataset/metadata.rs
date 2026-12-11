@@ -254,9 +254,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use async_trait::async_trait;
     use lance_core::Error;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+    use lance_derive::async_trait;
     use lance_io::object_store::ObjectStore;
     use lance_table::format::{IndexMetadata, Manifest, Transaction as ManifestTransaction};
     use lance_table::io::commit::{

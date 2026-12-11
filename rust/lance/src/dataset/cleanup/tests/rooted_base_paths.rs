@@ -8,7 +8,7 @@ struct RootedLocalProvider {
     roots: HashMap<String, PathBuf>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_io::object_store::ObjectStoreProvider for RootedLocalProvider {
     async fn new_store(&self, uri: url::Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let root = self

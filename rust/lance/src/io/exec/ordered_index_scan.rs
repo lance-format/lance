@@ -51,7 +51,7 @@ use lance_datafusion::utils::{
     SCALAR_INDEX_SEARCH_TIME_METRIC,
 };
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
-use lance_index::scalar::btree::DEFAULT_BTREE_BATCH_SIZE;
+use lance_index::scalar::btree::{BTreeIndex, DEFAULT_BTREE_BATCH_SIZE};
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::{AnyQuery, ScalarIndex};
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
@@ -400,6 +400,21 @@ impl OrderedIndexScanExec {
         self.cached_filter_mask = Arc::new(tokio::sync::OnceCell::new());
         self.take_sparse_matches = take_sparse_matches;
         self
+    }
+
+    /// A conservative bound on ties after merging the index segments.
+    pub(crate) fn max_equal_key_rows(&self) -> Result<Option<u64>> {
+        let mut total = 0_u64;
+        for segment in &self.segments {
+            let Some(index) = segment.index.as_any().downcast_ref::<BTreeIndex>() else {
+                return Ok(None);
+            };
+            let Some(rows) = index.max_equal_key_rows()? else {
+                return Ok(None);
+            };
+            total = total.saturating_add(rows);
+        }
+        Ok(Some(total))
     }
 
     /// Merge additional sorted inputs (such as bounded `SortExec` streams over

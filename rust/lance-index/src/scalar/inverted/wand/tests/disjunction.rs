@@ -663,7 +663,10 @@ fn or_search_finds_parked_union_hit_in_a_later_block_of_the_window() {
             &NoOpMetricsCollector,
         )
         .unwrap();
-    let found = hits.iter().map(|hit| hit.document).collect::<Vec<_>>();
+    let found = hits
+        .iter()
+        .map(|hit| hit.posting_doc_id)
+        .collect::<Vec<_>>();
     assert_eq!(
         found, expected,
         "WAND OR top-{limit} must match exhaustive scoring"

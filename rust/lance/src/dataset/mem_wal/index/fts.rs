@@ -5720,7 +5720,7 @@ impl<'a> PostingCursor<'a> {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for FtsMemIndex {
     fn columns(&self) -> &[String] {
         std::slice::from_ref(&self.column)
@@ -5826,7 +5826,7 @@ impl From<RankedMatch> for FtsEntry {
 #[derive(Debug, Default)]
 pub struct FtsMemIndexPlugin;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndexPlugin for FtsMemIndexPlugin {
     fn name(&self) -> &str {
         "Inverted"

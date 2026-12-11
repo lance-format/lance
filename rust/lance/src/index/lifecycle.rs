@@ -14,15 +14,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use itertools::Itertools;
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::with_compute_concurrency;
+use lance_derive::async_trait;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::scalar::bloomfilter::read_bloomfilter_zone_fragments;
-use lance_index::scalar::index_files_to_table;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{
@@ -234,6 +233,18 @@ pub(super) async fn build_index_metadata_from_segments(
         ) = segment.into_parts();
         let is_inverted_index = is_inverted_details_type(&index_details.type_url);
         let finalized = if is_inverted_index {
+            let staged_files = (!file_metadata_sizes.is_empty()).then(|| {
+                file_metadata_sizes
+                    .iter()
+                    .map(
+                        |(path, &(size_bytes, meta_size))| lance_table::format::IndexFile {
+                            path: path.clone(),
+                            size_bytes,
+                            file_metadata_size_bytes: Some(meta_size),
+                        },
+                    )
+                    .collect()
+            });
             let metadata = IndexMetadata {
                 uuid,
                 name: index_name.to_string(),
@@ -245,7 +256,7 @@ pub(super) async fn build_index_metadata_from_segments(
                 index_version,
                 created_at: Some(chrono::Utc::now()),
                 base_id: None,
-                files: None,
+                files: staged_files,
                 clustering_id,
                 metadata: metadata.clone(),
             };
@@ -255,7 +266,7 @@ pub(super) async fn build_index_metadata_from_segments(
             None
         };
         let mut files = match finalized {
-            Some(files) => index_files_to_table(files),
+            Some(files) => files,
             None => {
                 let index_dir = dataset.indices_dir().join(uuid.to_string());
                 list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?
@@ -263,7 +274,8 @@ pub(super) async fn build_index_metadata_from_segments(
         };
         files.retain(|file| file.path != super::provenance::STAGED_COVERAGE_FILE);
         for file in &mut files {
-            if let Some(&(expected_size, meta_size)) = file_metadata_sizes.get(&file.path)
+            if file.file_metadata_size_bytes.is_none()
+                && let Some(&(expected_size, meta_size)) = file_metadata_sizes.get(&file.path)
                 && file.size_bytes == expected_size
             {
                 file.file_metadata_size_bytes = Some(meta_size);

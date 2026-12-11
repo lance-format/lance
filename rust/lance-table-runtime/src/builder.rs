@@ -913,7 +913,7 @@ mod tests {
     use crate::paths::DATA_DIR;
     use crate::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 
-    use async_trait::async_trait;
+    use lance_derive::async_trait;
     use lance_io::object_store::providers::memory::MemoryStoreProvider;
     use lance_io::object_store::{
         CommitHandlerType, ObjectStoreProvider, ObjectStoreRegistry, StorageOptionsProvider,

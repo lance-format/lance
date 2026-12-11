@@ -1188,6 +1188,60 @@ impl ResidentAddressProjection {
         }
     }
 
+    /// Add only fragments containing a visible document in this projection.
+    pub(super) fn extend_candidate_fragments(
+        &self,
+        visibility: &DocVisibility,
+        fragments: &mut RoaringBitmap,
+    ) {
+        match visibility {
+            DocVisibility::All => self.extend_fragments_where(fragments, |_| true),
+            DocVisibility::Selected(selected) => {
+                fragments.extend(
+                    selected
+                        .iter()
+                        .filter_map(|doc| self.address(DocId::new(doc)))
+                        .map(|addr| RowAddress::from(addr).fragment_id()),
+                );
+            }
+            DocVisibility::Filtered { mask, .. } => {
+                self.extend_fragments_where(fragments, |addr| mask.selected(addr));
+            }
+        }
+    }
+
+    pub(super) async fn candidate_fragment_scope(
+        &self,
+        visibility: &DocVisibility,
+    ) -> Result<RoaringBitmap> {
+        let find_fragments = |projection: &Self, visibility: &DocVisibility| {
+            let mut scope = RoaringBitmap::new();
+            projection.extend_candidate_fragments(visibility, &mut scope);
+            scope
+        };
+        if visibility.len(self.len()) < 4096 {
+            return Ok(find_fragments(self, visibility));
+        }
+        let projection = self.clone();
+        let visibility = visibility.clone();
+        spawn_cpu(move || Ok(find_fragments(&projection, &visibility))).await
+    }
+
+    fn extend_fragments_where(&self, fragments: &mut RoaringBitmap, visible: impl Fn(u64) -> bool) {
+        let mut include = |doc| {
+            let address = self.stored_address(doc as usize);
+            let fragment = RowAddress::from(address).fragment_id();
+            if !fragments.contains(fragment) && visible(address) {
+                fragments.insert(fragment);
+            }
+        };
+        if let Some(live) = &self.projection.live_docs {
+            live.iter().for_each(&mut include);
+        } else {
+            (0..self.len() as u32).for_each(include);
+        }
+    }
+
     fn live_doc_ids(&self) -> Arc<RoaringBitmap> {
         self.projection
             .live_docs
@@ -1685,6 +1739,30 @@ impl AddressKeyedDocuments {
             AddressKeyedSource::Modern { projection, .. } => projection
                 .address(DocId::new(doc_id))
                 .unwrap_or(RowAddress::TOMBSTONE_ROW),
+        }
+    }
+
+    /// Add the fragments that can contribute a hit under this source's mask.
+    pub(super) fn extend_candidate_fragments(
+        &self,
+        mask: &RowAddrMask,
+        fragments: &mut RoaringBitmap,
+    ) {
+        match &self.0 {
+            AddressKeyedSource::Modern { projection, .. } => {
+                projection.extend_fragments_where(fragments, |addr| mask.selected(addr));
+            }
+            AddressKeyedSource::Legacy(docs) => {
+                for (&addr, _) in docs.iter() {
+                    let fragment = RowAddress::from(addr).fragment_id();
+                    if addr != RowAddress::TOMBSTONE_ROW
+                        && !fragments.contains(fragment)
+                        && mask.selected(addr)
+                    {
+                        fragments.insert(fragment);
+                    }
+                }
+            }
         }
     }
 
@@ -2359,6 +2437,33 @@ impl PartitionDocuments {
             .map(|(proj, _)| proj)
     }
 
+    /// Pin the existing projection, charging its shared buffer to the query
+    /// pool, or reserve the cold decode before acquiring it.
+    pub(super) async fn address_projection_for_search(
+        &self,
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<(ResidentAddressProjection, Option<Arc<MemoryReservation>>)> {
+        if let Some(resident) = self.acquire_resident_address_projection(memory_pool)? {
+            return Ok(resident);
+        }
+        let bytes = self.address_projection_decode_bytes();
+        let reservation = if bytes > 0
+            && let Some(pool) = memory_pool
+        {
+            let reservation = datafusion_execution::memory_pool::MemoryConsumer::new(
+                "FtsSearchAfterAddressProjection",
+            )
+            .register(pool);
+            reserve_bytes(Some(&reservation), bytes)?;
+            Some(Arc::new(reservation))
+        } else {
+            None
+        };
+        self.address_projection_with_pool_reservation(memory_pool.zip(reservation), io_stats)
+            .await
+    }
+
     pub(super) async fn address_projection_with_pool_reservation(
         &self,
         pool_reservation: Option<(
@@ -2835,6 +2940,57 @@ impl PartitionDocuments {
             <= (SPARSE_DOCUMENT_READ_PERCENT as u128).saturating_mul(self.num_docs as u128)
     }
 
+    /// Load the coordinate key for a partition that ranks list elements during scoring.
+    pub(super) async fn tiebreak_coordinates(
+        &self,
+        memory: Option<&FtsSearchMemory>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<(Vec<UInt32Array>, Option<MemoryReservation>)> {
+        if self.coordinate_rank == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let reservation = memory.map(FtsSearchMemory::reservation);
+        reserve_bytes(
+            reservation.as_ref(),
+            self.num_docs
+                .saturating_mul(self.coordinate_rank)
+                .saturating_mul(size_of::<u32>()),
+        )?;
+        let names = (0..self.coordinate_rank)
+            .map(doc_index_storage_column)
+            .collect::<Vec<_>>();
+        let projection = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let batch = self
+            .reader_with_io_stats(io_stats)
+            .await?
+            .read_ranges(&[0..self.num_docs], Some(&projection))
+            .await?;
+        if batch.num_rows() != self.num_docs {
+            return Err(corrupt_docs(
+                &self.path,
+                format!(
+                    "expected {} FTS coordinates, found {}",
+                    self.num_docs,
+                    batch.num_rows()
+                ),
+            ));
+        }
+        let coordinates = names
+            .iter()
+            .map(|name| {
+                let values = required_u32_column(&batch, name, &self.path)?;
+                if values.null_count() != 0 {
+                    return Err(corrupt_docs(
+                        &self.path,
+                        format!("document coordinate column {name} contains null values"),
+                    ));
+                }
+                Ok(values.clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((coordinates, reservation))
+    }
+
     /// Resolve final global top-k DocIds to their logical FTS document keys,
     /// attributing any cold document file reads to `io_stats` when provided.
     pub(crate) async fn resolve_document_keys(
@@ -3154,9 +3310,9 @@ mod tests {
 
     use arrow_array::{ArrayRef, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
-    use async_trait::async_trait;
     use lance_core::cache::{LanceCache, QuickCacheBackend};
     use lance_core::utils::tempfile::TempObjDir;
+    use lance_derive::async_trait;
     use lance_io::object_store::ObjectStore;
     use lance_select::RowAddrTreeMap;
     use roaring::RoaringTreemap;

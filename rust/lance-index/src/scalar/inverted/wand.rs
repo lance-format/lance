@@ -366,6 +366,7 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     shared_threshold: Option<Arc<AtomicU32>>,
     shared_norm_addends: Option<SharedNormAddends>,
     search_after: Option<SearchAfterConfig<'a>>,
+    tiebreak_coordinates: &'a [arrow_array::UInt32Array],
     memory: Option<&'a FtsSearchMemory>,
     candidate_memory: Option<&'a MemoryReservation>,
     scratch: Option<MemoryReservation>,
@@ -490,6 +491,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             shared_threshold: None,
             shared_norm_addends: None,
             search_after: None,
+            tiebreak_coordinates: &[],
             memory: None,
             candidate_memory: None,
             scratch: None,
@@ -596,6 +598,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         self.search_after = Some(config);
         self.floor_mode = CompetitiveFloorMode::Inclusive;
         self.requested_floor_mode = CompetitiveFloorMode::Inclusive;
+        self
+    }
+
+    pub(crate) fn with_tiebreak_coordinates(
+        mut self,
+        coordinates: &'a [arrow_array::UInt32Array],
+    ) -> Self {
+        self.tiebreak_coordinates = coordinates;
         self
     }
 
@@ -755,6 +765,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             limit,
             std::cmp::min(limit, BLOCK_SIZE * 10),
             self.search_after,
+            self.tiebreak_coordinates,
             self.memory,
             self.candidate_memory,
         );
@@ -895,6 +906,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             limit,
             0,
             self.search_after,
+            self.tiebreak_coordinates,
             self.memory,
             self.candidate_memory,
         );

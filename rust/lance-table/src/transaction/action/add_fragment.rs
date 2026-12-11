@@ -3,7 +3,7 @@
 
 //! Add a new, empty fragment.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{Footprint, Ref};
 use crate::format::{Fragment, RowIdMeta, pb, pb_actions};
@@ -112,7 +112,7 @@ impl AddFragment {
         self.parts
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         if !self.parts.data_change && state.uses_stable_row_ids() {
             self.check_carries_lineage()?;
         }

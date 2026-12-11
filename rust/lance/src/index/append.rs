@@ -19,7 +19,7 @@ use lance_index::{
     optimize::OptimizeOptions,
     progress::{IndexBuildProgress, NoopIndexBuildProgress},
     scalar::{
-        CreatedIndex, OldIndexDataFilter, ScalarIndex, index_files_to_table,
+        OldIndexDataFilter, ScalarIndex,
         inverted::{InvertedIndex, METADATA_FILE},
         json,
         lance_format::LanceIndexStore,
@@ -819,7 +819,7 @@ async fn rebuild_scalar_segment(
     uuid: Uuid,
     fragment_ids: Vec<u32>,
     progress: Arc<dyn IndexBuildProgress>,
-) -> Result<CreatedIndex> {
+) -> Result<super::scalar::BuiltScalarIndex> {
     let params = reference_index.derive_index_params()?;
     let update_criteria = reference_index.update_criteria();
     // A zone map rebuild goes through the metadata-aware builder with the
@@ -831,7 +831,7 @@ async fn rebuild_scalar_segment(
             params.params.as_deref().unwrap_or("{}"),
         )?;
         let index_store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
-        return crate::index::scalar::zonemap::build_segment_with_seeds(
+        let created = crate::index::scalar::zonemap::build_segment_with_seeds(
             dataset,
             field_path,
             zone_map_params,
@@ -841,7 +841,11 @@ async fn rebuild_scalar_segment(
             &index_store,
             progress.as_ref(),
         )
-        .await;
+        .await?;
+        return Ok(super::scalar::BuiltScalarIndex::from_created(
+            created,
+            &index_store,
+        ));
     }
     let training_data = load_training_data(
         dataset,
@@ -960,7 +964,7 @@ async fn merge_scalar_indices<'a>(
         Uuid,
         Vec<&'a IndexMetadata>,
         RoaringBitmap,
-        CreatedIndex,
+        super::scalar::BuiltScalarIndex,
         u64,
     )>,
 > {
@@ -1539,7 +1543,10 @@ async fn merge_scalar_indices<'a>(
                 .min()
                 .unwrap_or(dataset.manifest.version)
         };
-        (created_index, new_dataset_version)
+        (
+            super::scalar::BuiltScalarIndex::from_created(created_index, &new_store),
+            new_dataset_version,
+        )
     };
 
     Ok(Some((
@@ -2363,7 +2370,7 @@ async fn merge_indices_impl<'a>(
                 (
                     created_index.index_details,
                     created_index.index_version,
-                    index_files_to_table(created_index.files),
+                    created_index.files,
                 ),
                 dataset.manifest.version,
             ))
@@ -2499,7 +2506,7 @@ async fn merge_indices_impl<'a>(
                             new_dataset_version: dataset.manifest.version,
                             new_index_version: created_index.index_version as i32,
                             new_index_details: created_index.index_details,
-                            files: index_files_to_table(created_index.files),
+                            files: created_index.files,
                         }));
                     }
 
@@ -2643,25 +2650,26 @@ async fn merge_indices_impl<'a>(
                             &reference_idx.covering_fields,
                         )
                         .await?;
-                        (
-                            InvertedIndex::merge_source_stream(
-                                super::scalar::inverted::stream_fts_source_partitions(
-                                    dataset.as_ref(),
-                                    &field_path,
-                                    selected_old_indices
-                                        .iter()
-                                        .copied()
-                                        .zip(old_data_filters)
-                                        .collect(),
-                                    None,
-                                    open_error,
-                                ),
+                        let created = InvertedIndex::merge_source_stream(
+                            super::scalar::inverted::stream_fts_source_partitions(
+                                dataset.as_ref(),
+                                &field_path,
+                                selected_old_indices
+                                    .iter()
+                                    .copied()
+                                    .zip(old_data_filters)
+                                    .collect(),
                                 None,
-                                new_data_stream,
-                                &new_store,
-                                options.progress.clone(),
-                            )
-                            .await?,
+                                open_error,
+                            ),
+                            None,
+                            new_data_stream,
+                            &new_store,
+                            options.progress.clone(),
+                        )
+                        .await?;
+                        (
+                            super::scalar::BuiltScalarIndex::from_created(created, &new_store),
                             selected_old_indices
                                 .iter()
                                 .map(|index| index.dataset_version)
@@ -2677,7 +2685,7 @@ async fn merge_indices_impl<'a>(
                         (
                             created_index.index_details,
                             created_index.index_version,
-                            index_files_to_table(created_index.files),
+                            created_index.files,
                         ),
                         new_dataset_version,
                     ))
@@ -2709,7 +2717,7 @@ async fn merge_indices_impl<'a>(
                         (
                             created_index.index_details,
                             created_index.index_version,
-                            index_files_to_table(created_index.files),
+                            created_index.files,
                         ),
                         new_dataset_version,
                     ))
@@ -8368,5 +8376,112 @@ mod tests {
             .await
             .unwrap();
         assert!(seeds.is_some(), "the seed in the repacked file is found");
+    }
+
+    #[rstest]
+    #[case::ivf_pq(VectorIndexParams::ivf_pq(4, 8, 8, MetricType::Dot, 10))]
+    #[case::ivf_pq_legacy(VectorIndexParams::ivf_pq(4, 8, 8, MetricType::Dot, 10)
+        .version(crate::index::vector::IndexFileVersion::Legacy)
+        .clone())]
+    #[case::ivf_hnsw_pq(VectorIndexParams::with_ivf_hnsw_pq_params(
+        MetricType::Dot,
+        IvfBuildParams::new(4),
+        HnswBuildParams::default(),
+        PQBuildParams::new(8, 8),
+    ))]
+    #[case::control_l2(VectorIndexParams::ivf_pq(4, 8, 8, MetricType::L2, 10))]
+    #[case::control_cosine(VectorIndexParams::ivf_pq(4, 8, 8, MetricType::Cosine, 10))]
+    #[tokio::test]
+    async fn test_optimize_dot_pq_encodes_appended_rows_like_the_build(
+        #[case] params: VectorIndexParams,
+    ) {
+        use lance_index::vector::DIST_COL;
+
+        const NUM_ROWS: usize = 1000;
+        const DIM: usize = 32;
+        let vectors = Arc::new(
+            FixedSizeListArray::try_new_from_values(
+                generate_random_array_with_seed::<Float32Type>(NUM_ROWS * DIM, [7; 32]),
+                DIM as i32,
+            )
+            .unwrap(),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    DIM as i32,
+                ),
+                true,
+            ),
+        ]));
+        let batch = |offset: i32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(
+                        offset..offset + NUM_ROWS as i32,
+                    )),
+                    vectors.clone(),
+                ],
+            )
+            .unwrap()
+        };
+
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch(0))], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        // The same vectors again, indexed by optimize as a delta segment.
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(batch(NUM_ROWS as i32))], schema.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(dataset.load_indices().await.unwrap().len(), 2);
+
+        let query = Float32Array::from_iter_values((0..DIM).map(|d| (d % 5) as f32 / 5.0 - 0.4));
+        let mut scanner = dataset.scan();
+        scanner
+            .nearest("vector", &query, 2 * NUM_ROWS)
+            .unwrap()
+            .nprobes(4)
+            .project(&["i"])
+            .unwrap();
+        let results = scanner.try_into_batch().await.unwrap();
+        assert_eq!(results.num_rows(), 2 * NUM_ROWS);
+        let mut distances = vec![f32::NAN; 2 * NUM_ROWS];
+        for (id, distance) in results["i"]
+            .as_primitive::<arrow::datatypes::Int32Type>()
+            .values()
+            .iter()
+            .zip(results[DIST_COL].as_primitive::<Float32Type>().values())
+        {
+            distances[*id as usize] = *distance;
+        }
+        // Row i and row i + NUM_ROWS hold the same vector in the same
+        // partition, so with one codebook they must get the same codes.
+        let differing = (0..NUM_ROWS)
+            .filter(|&i| distances[i] != distances[i + NUM_ROWS])
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{differing} of {NUM_ROWS} appended rows score unlike the identical built row"
+        );
     }
 }

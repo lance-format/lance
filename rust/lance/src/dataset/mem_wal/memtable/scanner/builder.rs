@@ -1172,6 +1172,24 @@ impl MemTableScanner {
         pk_columns: &[String],
         scope: Option<&NestedBTree>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.plan_dedup_scan(pk_columns, scope, false).await
+    }
+
+    /// Use the captured PK index for incremental count scans. Scalar index
+    /// plans can accumulate all matches before yielding any results.
+    pub(crate) async fn create_count_dedup_plan(
+        &self,
+        pk_columns: &[String],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.plan_dedup_scan(pk_columns, None, true).await
+    }
+
+    async fn plan_dedup_scan(
+        &self,
+        pk_columns: &[String],
+        scope: Option<&NestedBTree>,
+        is_count: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let pk_columns = &self.key_columns(pk_columns)?;
         validate_pk_types(&self.schema, pk_columns)?;
 
@@ -1208,7 +1226,7 @@ impl MemTableScanner {
             (None, None, None)
         };
 
-        let dedup_scan: Arc<dyn ExecutionPlan> = Arc::new(MemTableDedupScanExec::new(
+        let dedup_scan = MemTableDedupScanExec::new(
             self.batch_store.clone(),
             self.readable_count,
             projection_indices.clone(),
@@ -1218,7 +1236,16 @@ impl MemTableScanner {
             self.with_row_address,
             filter_predicate.clone(),
             filter_expr,
-        ));
+        );
+        if is_count {
+            let scan = if self.indexes.has_pk_index() {
+                dedup_scan.with_count_pk_index(self.indexes.clone())
+            } else {
+                dedup_scan
+            };
+            return Ok(Arc::new(scan));
+        }
+        let dedup_scan: Arc<dyn ExecutionPlan> = Arc::new(dedup_scan);
 
         // The newest-version check needs the primary-key index.
         let (true, Some(filter), true) = (
@@ -4285,12 +4312,18 @@ mod tests {
         let mut scanner = MemTableScanner::new(batch_store, indexes, schema);
         scanner.filter(filter).unwrap();
         scanner.with_memtable_filter_indexes(true);
-        let plan = scanner.create_dedup_plan(&reordered).await.unwrap();
         let ctx = SessionContext::new();
-        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
-            .await
-            .unwrap();
-        newest_of_3(&arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap());
+        for plan in [
+            scanner.create_dedup_plan(&reordered).await.unwrap(),
+            scanner.create_count_dedup_plan(&reordered).await.unwrap(),
+        ] {
+            let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .unwrap();
+            newest_of_3(
+                &arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap(),
+            );
+        }
     }
 
     /// Key columns naming another key than the key index's are rejected.

@@ -3334,6 +3334,7 @@ mod tests {
     #[tokio::test]
     async fn test_btree_publication_from_latest_checks_overlay_watermark(
         #[case] restore_older_overlay: bool,
+        #[values(false, true)] has_concurrent_append: bool,
     ) {
         use crate::dataset::transaction::Transaction;
         use crate::dataset::write::CommitBuilder;
@@ -3361,9 +3362,12 @@ mod tests {
         };
         let read_version = latest.version_id();
         assert_eq!(ids_where(&latest, "value = 999").await, vec![53]);
+        if has_concurrent_append {
+            append(&mut latest.clone(), 50, 50).await;
+        }
 
-        // The transaction already reads the latest version, so rebase will
-        // not have compared it with the build snapshot.
+        // The transaction already read the overlay. An unrelated append
+        // must not turn invalid coverage into a retryable conflict.
         let result = CommitBuilder::new(Arc::new(latest))
             .execute(Transaction::new_from_version(
                 read_version,

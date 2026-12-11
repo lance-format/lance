@@ -468,6 +468,59 @@ def test_sharded_batch_sampler_filter_sparse_shard(tmp_path: Path, randomize):
     assert [batch["id"].to_pylist() for batch in batches] == [[1]]
 
 
+@pytest.mark.parametrize("filter", [None, "id >= 0"])
+def test_sharded_batch_sampler_with_row_id(tmp_path: Path, filter):
+    ds = lance.write_dataset(
+        pa.table({"id": range(12)}), tmp_path / "data.lance", max_rows_per_file=5
+    )
+    ds.delete("id = 3")
+    expected = ds.to_table(columns=["id"], with_row_id=True)
+    row_ids = dict(zip(expected["id"].to_pylist(), expected["_rowid"].to_pylist()))
+
+    seen = []
+    for rank in range(2):
+        sampler = ShardedBatchSampler(rank=rank, world_size=2)
+        for batch in sampler(
+            ds, columns=["id"], filter=filter, batch_size=2, with_row_id=True
+        ):
+            assert batch.schema.names == ["id", "_rowid"]
+            seen.extend(zip(batch["id"].to_pylist(), batch["_rowid"].to_pylist()))
+    assert sorted(seen) == sorted(row_ids.items())
+
+
+@pytest.mark.parametrize("with_row_id", [False, True])
+@pytest.mark.parametrize("filter", [None, "id >= 0"])
+def test_sharded_batch_sampler_dict_columns(tmp_path: Path, filter, with_row_id):
+    ds = lance.write_dataset(
+        pa.table({"id": range(12)}), tmp_path / "data.lance", max_rows_per_file=5
+    )
+    expected = ds.to_table(columns=["id"], with_row_id=True)
+    row_ids = dict(zip(expected["id"].to_pylist(), expected["_rowid"].to_pylist()))
+
+    # The output name is also a stored column, so the expression must not be
+    # replaced by the raw column.
+    seen = []
+    for rank in range(2):
+        sampler = ShardedBatchSampler(rank=rank, world_size=2)
+        for batch in sampler(
+            ds,
+            columns={"id": "id * 10"},
+            filter=filter,
+            batch_size=2,
+            with_row_id=with_row_id,
+        ):
+            if with_row_id:
+                assert batch.schema.names == ["id", "_rowid"]
+                seen.extend(zip(batch["id"].to_pylist(), batch["_rowid"].to_pylist()))
+            else:
+                assert batch.schema.names == ["id"]
+                seen.extend(batch["id"].to_pylist())
+    if with_row_id:
+        assert sorted(seen) == sorted((i * 10, r) for i, r in row_ids.items())
+    else:
+        assert sorted(seen) == [i * 10 for i in range(12)]
+
+
 def test_sharded_batch_sampler_filter_one_row_fragments(tmp_path: Path):
     # One row per fragment makes every scan batch shorter than the world size, so
     # a rank's initial offset has to carry across several batches.

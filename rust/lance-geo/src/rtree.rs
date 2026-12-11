@@ -9,28 +9,25 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, BinaryArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use async_trait::async_trait;
 use datafusion_common::DataFusionError;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use geo_types::Coord;
+use geoarrow_array::GeoArrowArray;
 use geoarrow_array::array::{RectArray, from_arrow_array};
 use geoarrow_array::builder::RectBuilder;
-use geoarrow_array::{GeoArrowArray, GeoArrowArrayAccessor};
 use geoarrow_schema::{Dimension, RectType};
 use lance_arrow::RecordBatchExt;
-use lance_core::cache::{
-    CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema,
-    CacheLoadOrigin, KeyBuilder, LanceCache, WeakLanceCache,
-};
+use lance_core::cache::{CacheLoadOrigin, LanceCache, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tempfile::TempDir;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion_exec::chunker::chunk_concat_stream;
+use lance_derive::async_trait;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::progress::{
     IndexBuildProgress, NoopIndexBuildProgress, noop_progress, stage_until_first_batch,
@@ -60,7 +57,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
+mod cache;
 mod sort;
+
+pub use cache::{RTreeCacheKey, RTreeCacheValue};
 
 pub const DEFAULT_RTREE_PAGE_SIZE: u32 = 4096;
 /// RTree index format version 0: the index stores row ids (`_rowid`).
@@ -422,69 +422,6 @@ struct BboxStreamStats {
     num_items: usize,
 }
 
-#[derive(Debug, Clone)]
-pub enum RTreeCacheKey {
-    Page(u64),
-    Nulls,
-}
-
-#[derive(Debug)]
-pub struct RTreeCacheValue(Arc<RecordBatch>);
-
-impl DeepSizeOf for RTreeCacheValue {
-    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        self.0.deep_size_of_children(context)
-    }
-}
-
-impl CacheCodecImpl for RTreeCacheValue {
-    const TYPE_ID: &'static str = "lance.scalar.RTreeCacheValue";
-    const CURRENT_VERSION: u32 = 1;
-
-    fn serialize(&self, writer: &mut CacheEntryWriter<'_>) -> Result<()> {
-        // Preserve the GeoArrow field metadata on pages and the binary bitmap
-        // column on the null entry using the same Arrow IPC representation.
-        writer.write_ipc(&self.0)
-    }
-
-    fn deserialize(reader: &mut CacheEntryReader<'_>) -> Result<Self> {
-        Ok(Self(Arc::new(reader.read_ipc()?)))
-    }
-}
-
-impl CacheKey for RTreeCacheKey {
-    type ValueType = RTreeCacheValue;
-
-    fn key(&self) -> std::borrow::Cow<'_, str> {
-        match self {
-            Self::Page(page_id) => format!("page-{}", page_id).into(),
-            Self::Nulls => "nulls".into(),
-        }
-    }
-
-    fn type_name() -> &'static str {
-        "RTree"
-    }
-
-    fn codec() -> Option<CacheCodec> {
-        Some(CacheCodec::from_impl::<RTreeCacheValue>())
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.scalar.rtree-entry-key", 1)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        match self {
-            Self::Page(page_id) => {
-                builder.write_variant(0);
-                builder.write_u64(*page_id);
-            }
-            Self::Nulls => builder.write_variant(1),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct RTreeIndex {
     pub(crate) metadata: Arc<RTreeMetadata>,
@@ -619,27 +556,16 @@ impl RTreeIndex {
             let Some(result) = pending_pages.next().await else {
                 break;
             };
-            let (is_leaf, batch) = result?;
-
-            let bbox_array =
-                extract_bounding_boxes(batch.column(0).as_ref(), batch.schema().field(0))?;
-            let rowaddr_or_pageid_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap();
-
-            for i in 0..bbox_array.len() {
-                let rect = bbox_array.value(i).unwrap();
-                if bbox.rect_intersects(&rect) {
-                    if is_leaf {
-                        let row_addr = rowaddr_or_pageid_array.value(i);
-                        row_addrs.insert(row_addr);
-                    } else {
-                        let page_id = rowaddr_or_pageid_array.value(i);
-                        deferred_pages.push(page_id);
-                    }
-                }
+            let (is_leaf, cached) = result?;
+            let page = cached.as_page()?;
+            if is_leaf {
+                page.scan_intersects(&bbox, |row_addr| {
+                    row_addrs.insert(row_addr);
+                });
+            } else {
+                page.scan_intersects(&bbox, |page_id| {
+                    deferred_pages.push(page_id);
+                });
             }
 
             while pending_pages.len() < io_parallelism {
@@ -655,12 +581,12 @@ impl RTreeIndex {
 
     /// Fetch one page through the per-page cache, recording the part-load and
     /// cache hit/miss metrics every visited page owes. Returns the page's
-    /// leaf flag alongside the decoded batch.
+    /// leaf flag alongside the cached decoded entry.
     async fn fetch_page(
         &self,
         page_idx: u64,
         metrics: &dyn MetricsCollector,
-    ) -> Result<(bool, Arc<RecordBatch>)> {
+    ) -> Result<(bool, Arc<RTreeCacheValue>)> {
         let range = self.page_range(page_idx).await?;
         let is_leaf = range.start < self.metadata.num_items;
         let result = self
@@ -668,48 +594,36 @@ impl RTreeIndex {
             .get_or_insert_with_key_hit(RTreeCacheKey::Page(page_idx), move || async move {
                 let batch = self.pages_reader.read_range(range, None).await?;
                 metrics.record_part_load();
-                Ok(RTreeCacheValue(Arc::new(batch)))
+                RTreeCacheValue::from_page_batch(&batch)
             })
             .await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
         }
-        Ok((is_leaf, result?.0.0.clone()))
+        Ok((is_leaf, result?.0))
     }
 
-    async fn search_null(&self, metrics: &dyn MetricsCollector) -> Result<RowAddrTreeMap> {
+    async fn search_null_arc(&self, metrics: &dyn MetricsCollector) -> Result<Arc<RowAddrTreeMap>> {
         let result = self
             .index_cache
             .get_or_insert_with_key_hit(RTreeCacheKey::Nulls, move || async move {
                 // Only one row
                 let batch = self.nulls_reader.read_range(0..1, None).await?;
                 metrics.record_part_load();
-                Ok(RTreeCacheValue(Arc::new(batch)))
+                RTreeCacheValue::from_nulls_batch(&batch)
             })
             .await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
         }
-        let batch = result.map(|(v, _)| v.0.clone())?;
+        result?.0.as_nulls().map(Arc::clone)
+    }
 
-        let null_map = match batch.num_rows() {
-            0 => RowAddrTreeMap::default(),
-            1 => {
-                let bytes = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .unwrap()
-                    .value(0);
-                RowAddrTreeMap::deserialize_from(bytes)?
-            }
-            _ => {
-                unreachable!()
-            }
-        };
-        Ok(null_map)
+    async fn search_null(&self, metrics: &dyn MetricsCollector) -> Result<RowAddrTreeMap> {
+        let null_map = self.search_null_arc(metrics).await?;
+        Ok(Arc::unwrap_or_clone(null_map))
     }
 
     async fn remap_row_addrs(&self, row_addrs: RowAddrTreeMap) -> Result<RowAddrTreeMap> {
@@ -719,6 +633,16 @@ impl RTreeIndex {
             remap_row_addrs_tree_map_async(remapper.as_ref(), &row_addrs).await
         } else {
             Ok(row_addrs)
+        }
+    }
+
+    async fn remap_row_addrs_ref(&self, row_addrs: &RowAddrTreeMap) -> Result<RowAddrTreeMap> {
+        if let Some(remapper) = &self.frag_reuse_index {
+            Ok(remapper.remap_row_addrs_tree_map(row_addrs))
+        } else if let Some(remapper) = &self.batch_remapper {
+            remap_row_addrs_tree_map_async(remapper.as_ref(), row_addrs).await
+        } else {
+            Ok(row_addrs.clone())
         }
     }
 
@@ -1146,13 +1070,11 @@ impl Index for RTreeIndex {
         let mut page_reads = stream::iter(0..self.metadata.num_pages)
             .map(|page_id| async move {
                 let range = self.page_range(page_id).await?;
-                let batch = Arc::new(self.pages_reader.read_range(range, None).await?);
+                let batch = self.pages_reader.read_range(range, None).await?;
+                let entry = Arc::new(RTreeCacheValue::from_page_batch(&batch)?);
                 self.index_cache
                     .with_load_origin(CacheLoadOrigin::Warm)
-                    .insert_with_key(
-                        &RTreeCacheKey::Page(page_id),
-                        Arc::new(RTreeCacheValue(batch)),
-                    )
+                    .insert_with_key(&RTreeCacheKey::Page(page_id), entry)
                     .await;
                 Ok::<(), Error>(())
             })
@@ -1162,12 +1084,10 @@ impl Index for RTreeIndex {
         }
 
         let batch = self.nulls_reader.read_range(0..1, None).await?;
+        let entry = Arc::new(RTreeCacheValue::from_nulls_batch(&batch)?);
         self.index_cache
             .with_load_origin(CacheLoadOrigin::Warm)
-            .insert_with_key(
-                &RTreeCacheKey::Nulls,
-                Arc::new(RTreeCacheValue(Arc::new(batch))),
-            )
+            .insert_with_key(&RTreeCacheKey::Nulls, entry)
             .await;
 
         Ok(())
@@ -1211,16 +1131,16 @@ impl ScalarIndex for RTreeIndex {
                     extract_bounding_boxes(query.value.to_array()?.as_ref(), &query.field)?;
                 let bbox = total_bounds(&geo_array)?;
                 let rowids = self.search_bbox(bbox, metrics).await?;
-                let null_map = self.search_null(metrics).await?;
+                let null_map = self.search_null_arc(metrics).await?;
                 let rowids = self.remap_row_addrs(rowids).await?;
-                let null_map = self.remap_row_addrs(null_map).await?;
+                let null_map = self.remap_row_addrs_ref(null_map.as_ref()).await?;
                 Ok(SearchResult::AtMost(NullableRowAddrSet::new(
                     rowids, null_map,
                 )))
             }
             GeoQuery::IsNull => {
-                let null_map = self.search_null(metrics).await?;
-                let null_map = self.remap_row_addrs(null_map).await?;
+                let null_map = self.search_null_arc(metrics).await?;
+                let null_map = self.remap_row_addrs_ref(null_map.as_ref()).await?;
                 Ok(SearchResult::Exact(NullableRowAddrSet::new(
                     null_map,
                     RowAddrTreeMap::default(),
@@ -1745,9 +1665,10 @@ mod tests {
     use arrow_array::ArrayRef;
     use arrow_schema::Schema;
     use geo_types::{LineString, Rect, coord, line_string};
+    use geoarrow_array::GeoArrowArrayAccessor;
     use geoarrow_array::builder::{LineStringBuilder, PointBuilder, RectBuilder};
     use geoarrow_schema::{Dimension, LineStringType, PointType, RectType};
-    use lance_core::cache::{CacheDecode, CacheEntry, CacheMissReason};
+    use lance_core::cache::{CacheDecode, CacheEntry, CacheKey, CacheMissReason};
     use lance_core::utils::tempfile::TempObjDir;
     use lance_index::frag_reuse::{FragReuseIndex, FragReuseIndexDetails, FragReuseIndexHandle};
     use lance_index::metrics::NoOpMetricsCollector;
@@ -1800,8 +1721,12 @@ mod tests {
         } else {
             batch
         };
-        let expected = Arc::new(batch);
-        let entry: CacheEntry = Arc::new(RTreeCacheValue(expected.clone()));
+        let expected = if kind.ends_with("nulls") {
+            Arc::new(RTreeCacheValue::from_nulls_batch(&batch).unwrap())
+        } else {
+            Arc::new(RTreeCacheValue::from_page_batch(&batch).unwrap())
+        };
+        let entry: CacheEntry = expected.clone();
         let dir = TempDir::default();
         let path = dir.std_path().join("rtree.cache");
         codec
@@ -1811,15 +1736,13 @@ mod tests {
         let bytes = bytes::Bytes::from(std::fs::read(path).unwrap());
         let restored = codec.deserialize(&bytes).hit().unwrap();
         let restored = restored.downcast_ref::<RTreeCacheValue>().unwrap();
-        assert_eq!(restored.0, expected);
+        assert_eq!(restored, expected.as_ref());
         if !kind.ends_with("nulls") {
-            let boxes =
-                extract_bounding_boxes(restored.0.column(0).as_ref(), restored.0.schema().field(0))
-                    .unwrap();
-            assert_eq!(boxes.len(), expected.num_rows());
+            assert_eq!(restored.as_page().unwrap().len(), batch.num_rows());
         }
-        // The complete envelope ends at byte 39; the IPC section starts at byte 64.
-        for len in (39..=64).chain(std::iter::once(bytes.len() / 2)) {
+        // The complete envelope ends at byte 39; truncating anywhere inside the
+        // body must fail as a BodyError cache miss.
+        for len in (39..bytes.len()).step_by((bytes.len().saturating_sub(39) / 16).max(1)) {
             assert!(
                 matches!(
                     codec.deserialize(&bytes.slice(..len)),
@@ -2966,7 +2889,7 @@ mod tests {
                 .await
                 .expect("prewarm must cache every page");
             assert_eq!(
-                cached.0.num_rows(),
+                cached.as_page().unwrap().len(),
                 rtree_index.page_range(page_id).await.unwrap().len()
             );
         }

@@ -23,7 +23,6 @@ use crate::{
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
 use arrow_schema::{Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::{
@@ -55,6 +54,7 @@ use lance_datafusion::{
         SCALAR_INDEX_SER_TIME_METRIC,
     },
 };
+use lance_derive::async_trait;
 use lance_index::{
     Index, IndexType,
     metrics::MetricsCollector,
@@ -401,16 +401,28 @@ pub struct ScalarIndexExec {
     result_format: IndexExprResultWireFormat,
     fragment_scope: Option<Arc<RoaringBitmap>>,
     segment_uuids: Option<Arc<HashSet<uuid::Uuid>>>,
+    /// Row-level index coverage over the scan scope, as
+    /// `(indexed_rows, scan_rows)`. `None` when the planner did not supply
+    /// coverage (e.g. an exec constructed directly in a test).
+    row_coverage: Option<(u64, u64)>,
 }
 
 impl DisplayAs for ScalarIndexExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
-                write!(f, "ScalarIndexQuery: query={}", self.expr)
+                write!(f, "ScalarIndexQuery: query={}", self.expr)?;
+                if let Some((indexed, total)) = self.row_coverage {
+                    write!(f, ", indexed_rows={indexed}/{total}")?;
+                }
+                Ok(())
             }
             DisplayFormatType::TreeRender => {
-                write!(f, "ScalarIndexQuery\nquery={}", self.expr)
+                write!(f, "ScalarIndexQuery\nquery={}", self.expr)?;
+                if let Some((indexed, total)) = self.row_coverage {
+                    write!(f, "\nindexed_rows={indexed}/{total}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -436,6 +448,7 @@ impl ScalarIndexExec {
             result_format,
             fragment_scope: None,
             segment_uuids: None,
+            row_coverage: None,
         }
     }
 
@@ -457,6 +470,25 @@ impl ScalarIndexExec {
     /// ```
     pub fn with_fragment_scope(mut self, fragments: RoaringBitmap) -> Self {
         self.fragment_scope = Some(Arc::new(fragments));
+        self
+    }
+
+    /// Report row-level index coverage in `explain_plan`.
+    ///
+    /// `indexed_rows` is the number of live rows in fragments the index can
+    /// answer for; `scan_rows` is the number of live rows in the scan scope.
+    /// Both come from manifest row counts at plan time, so no extra I/O is
+    /// needed and no format change is involved.
+    ///
+    /// ```
+    /// # use lance::io::exec::scalar_index::ScalarIndexExec;
+    /// # fn covered(exec: ScalarIndexExec) {
+    /// let exec = exec.with_row_coverage(64, 10064);
+    /// assert_eq!(exec.row_coverage(), Some((64, 10064)));
+    /// # }
+    /// ```
+    pub fn with_row_coverage(mut self, indexed_rows: u64, scan_rows: u64) -> Self {
+        self.row_coverage = Some((indexed_rows, scan_rows));
         self
     }
 
@@ -497,6 +529,12 @@ impl ScalarIndexExec {
     /// how the scope affects leaf results.
     pub fn fragment_scope(&self) -> Option<&RoaringBitmap> {
         self.fragment_scope.as_deref()
+    }
+
+    /// Index coverage reported in `explain_plan`, as
+    /// `(indexed_rows, scan_rows)`.
+    pub fn row_coverage(&self) -> Option<(u64, u64)> {
+        self.row_coverage
     }
 
     /// Explicit scalar segment selection to preserve across a codec round trip.

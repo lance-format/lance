@@ -312,6 +312,7 @@ mod tests {
             grouped_expansions: Vec::new(),
             candidates: vec![DocCandidate {
                 document: doc_id,
+                posting_doc_id: 0,
                 freqs: vec![(0, 2)],
                 doc_length: 2,
             }],

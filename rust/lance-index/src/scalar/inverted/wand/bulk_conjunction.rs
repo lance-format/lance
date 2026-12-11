@@ -527,6 +527,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             limit,
             std::cmp::min(limit, BLOCK_SIZE * 10),
             self.search_after,
+            self.tiebreak_coordinates,
             self.memory,
             self.candidate_memory,
         );

@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lance::dataset::statistics::DatasetStatisticsExt;
 use lance::dataset::{
@@ -13,6 +12,7 @@ use lance::dataset::{
 };
 use lance::index::DatasetIndexExt;
 use lance_core::{Error, Result, box_error};
+use lance_derive::async_trait;
 use lance_index::is_system_index;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_linalg::distance::MetricType;

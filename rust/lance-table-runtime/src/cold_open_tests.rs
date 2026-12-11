@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::record_batch;
-use async_trait::async_trait;
 use futures::stream::BoxStream;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheMetricsKind, InternalCacheKey,
@@ -15,6 +14,7 @@ use lance_core::cache::{
 };
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
 use lance_table::format::{DataStorageFormat, IndexMetadata, Manifest};
