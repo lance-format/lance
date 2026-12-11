@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use lance_select::RowAddrTreeMap;
+use lance_table::transaction::coverage_repair::CommittedHistory;
 use lance_table::transaction::{TaggedRewriteAssembly, Transaction};
 use lance_table_runtime::commit::conflict_resolver as runtime;
 
@@ -90,7 +91,7 @@ impl<'a> TransactionRebase<'a> {
                 }
             }
             history.push(latest.manifest.clone());
-            if let Some(history) = runtime::CommittedHistory::of(history) {
+            if let Some(history) = CommittedHistory::of(history) {
                 self.0.record_history(history);
             }
         }

@@ -173,7 +173,7 @@ impl<'a> TransactionRebase<'a> {
     /// [`Self::needs_committed_history`].
     pub fn record_history(&mut self, history: CommittedHistory) {
         #[cfg(any(test, feature = "test-util"))]
-        super::probe::traced(history.trace.len());
+        super::probe::traced(history.trace().len());
         self.coverage_repair.history = Some(history);
     }
 
@@ -1569,9 +1569,7 @@ impl<'a> TransactionRebase<'a> {
         };
         let moved_to = |fragment| self.moved_to(fragment);
         let since = CommittedSince {
-            read: &history.since,
-            latest: &history.latest,
-            trace: &history.trace,
+            history,
             moved_to: &moved_to,
         };
         let withdrawals: Vec<(uuid::Uuid, Vec<u64>)> =

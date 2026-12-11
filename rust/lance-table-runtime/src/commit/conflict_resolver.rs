@@ -28,7 +28,7 @@ use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
 use lance_table::transaction::action::{Action, CompositeOperation, Ref as ActionRef};
-use lance_table::transaction::coverage_repair::FragmentTrace;
+use lance_table::transaction::coverage_repair::CommittedHistory;
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
 };
@@ -137,35 +137,6 @@ struct CoverageRepair {
     /// its own checks settle what a named operation did. `None` otherwise,
     /// and then nothing is repaired.
     history: Option<CommittedHistory>,
-}
-
-/// The manifest a window starts from, the latest, and the fragments the
-/// commits between them created and removed.
-#[derive(Debug)]
-pub struct CommittedHistory {
-    pub since: Arc<Manifest>,
-    pub latest: Arc<Manifest>,
-    pub trace: FragmentTrace,
-}
-
-impl CommittedHistory {
-    /// The history of `manifests`, the one a window starts from followed by
-    /// every one committed since in version order. `None` without any.
-    pub fn of(manifests: impl IntoIterator<Item = Arc<Manifest>>) -> Option<Self> {
-        let mut manifests = manifests.into_iter();
-        let since = manifests.next()?;
-        let mut trace = FragmentTrace::default();
-        let mut latest = since.clone();
-        for manifest in manifests {
-            trace.observe(&latest, &manifest);
-            latest = manifest;
-        }
-        Some(Self {
-            since,
-            latest,
-            trace,
-        })
-    }
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements

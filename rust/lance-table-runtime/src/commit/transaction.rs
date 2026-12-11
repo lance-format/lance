@@ -32,7 +32,7 @@ use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::rowids::load_spilled_row_lineage;
 
-use super::conflict_resolver::{self, AppendIdempotencyKey, CommittedHistory, TransactionRebase};
+use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{
     finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
 };
@@ -43,10 +43,10 @@ use super::publish::{
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
 use super::transactions::{
-    Tracer, TransactionReadSource, cache_catch_up_transaction,
-    load_and_sort_new_transactions_with_location,
+    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
+use lance_table::transaction::coverage_repair::Tracer;
 
 const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
 
@@ -720,14 +720,10 @@ async fn check_commit_window<'a>(
         && !committed.is_empty()
         && rebase.needs_committed_history(&committed)
     {
-        for version in std::mem::take(&mut tracer.unseen) {
+        for version in tracer.take_unseen() {
             tracer.arrive(dataset.checkout_version(version).await?.manifest.clone());
         }
-        rebase.record_history(CommittedHistory {
-            since: checked_since.clone(),
-            latest: dataset.manifest.clone(),
-            trace: tracer.finish(),
-        });
+        rebase.record_history(tracer.finish());
     }
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.

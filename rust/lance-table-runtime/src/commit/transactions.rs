@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
@@ -18,7 +17,7 @@ use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{IndexMetadata, Manifest, pb};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
 use lance_table::transaction::Transaction;
-use lance_table::transaction::coverage_repair::FragmentTrace;
+use lance_table::transaction::coverage_repair::Tracer;
 
 use crate::Table;
 use crate::manifest::{ManifestSections, decode_index_metadata};
@@ -559,7 +558,7 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
             if let Some(tracer) = &mut tracer {
                 match finished.manifest {
                     Some(manifest) => tracer.arrive(manifest),
-                    None => tracer.unseen.push(finished.version),
+                    None => tracer.miss(finished.version),
                 }
             }
             txns.push((finished.version, finished.transaction));
@@ -569,158 +568,4 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
     let ((new_ds, location), mut txns) = futures::future::try_join(new_ds, collect).await?;
     txns.sort_by_key(|(version, _)| *version);
     Ok((new_ds, txns, location))
-}
-
-/// Folds manifests, arriving in any order, into a [`FragmentTrace`] one
-/// adjacent pair at a time, dropping each once both its neighbours are folded.
-pub(super) struct Tracer {
-    trace: FragmentTrace,
-    /// The manifests a neighbour of which is still to come, by version, with
-    /// whether the pair below and the pair above them have been folded.
-    pending: BTreeMap<u64, Pending>,
-    /// The versions whose transaction the session held without the manifest,
-    /// which the catch-up therefore did not read.
-    pub(super) unseen: Vec<u64>,
-}
-
-struct Pending {
-    manifest: Arc<Manifest>,
-    has_below: bool,
-    has_above: bool,
-}
-
-impl Tracer {
-    pub(super) fn new(since: Arc<Manifest>) -> Self {
-        let since = Pending {
-            manifest: since,
-            has_below: true,
-            has_above: false,
-        };
-        let pending = BTreeMap::from([(since.manifest.version, since)]);
-        Self {
-            trace: FragmentTrace::default(),
-            pending,
-            unseen: Vec::new(),
-        }
-    }
-
-    pub(super) fn arrive(&mut self, manifest: Arc<Manifest>) {
-        let version = manifest.version;
-        self.pending.insert(
-            version,
-            Pending {
-                manifest,
-                has_below: false,
-                has_above: false,
-            },
-        );
-        if let Some(below) = version.checked_sub(1) {
-            self.fold(below, version);
-        }
-        self.fold(version, version + 1);
-    }
-
-    fn fold(&mut self, lower: u64, upper: u64) {
-        let (Some(before), Some(after)) = (self.pending.get(&lower), self.pending.get(&upper))
-        else {
-            return;
-        };
-        self.trace.observe(&before.manifest, &after.manifest);
-        if let Some(before) = self.pending.get_mut(&lower) {
-            before.has_above = true;
-        }
-        if let Some(after) = self.pending.get_mut(&upper) {
-            after.has_below = true;
-        }
-        for version in [lower, upper] {
-            if self
-                .pending
-                .get(&version)
-                .is_some_and(|pending| pending.has_below && pending.has_above)
-            {
-                self.pending.remove(&version);
-            }
-        }
-    }
-
-    /// Fold the pairs left across versions missing from the listing; a
-    /// fragment created and removed inside such a gap goes unseen.
-    pub(super) fn finish(mut self) -> FragmentTrace {
-        let mut pending = self.pending.into_values();
-        if let Some(mut before) = pending.next() {
-            for after in pending {
-                if !after.has_below {
-                    self.trace.observe(&before.manifest, &after.manifest);
-                }
-                before = after;
-            }
-        }
-        self.trace
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-    use lance_core::datatypes::Schema;
-    use lance_file::version::ConcreteFileVersion;
-    use lance_table::format::{DataStorageFormat, Fragment};
-
-    use super::*;
-
-    /// A manifest at `version` holding `(id, physical rows)` fragments.
-    fn manifest(version: u64, fragments: &[(u64, usize)]) -> Arc<Manifest> {
-        let schema = ArrowSchema::new(vec![Field::new("a", DataType::Int32, false)]);
-        let fragments = fragments
-            .iter()
-            .map(|(id, rows)| {
-                let mut fragment = Fragment::new(*id);
-                fragment.physical_rows = Some(*rows);
-                fragment
-            })
-            .collect();
-        let mut manifest = Manifest::new(
-            Schema::try_from(&schema).unwrap(),
-            Arc::new(fragments),
-            DataStorageFormat::new(ConcreteFileVersion::V2_0),
-            HashMap::new(),
-        );
-        manifest.version = version;
-        Arc::new(manifest)
-    }
-
-    /// Manifests arriving in any order fold into the trace an ordered walk
-    /// gives, holding only those still missing a neighbour. Version 5 is
-    /// missing, so whatever it alone carried goes unseen either way.
-    #[test]
-    fn test_tracer_folds_arrivals_in_any_order() {
-        let since = manifest(1, &[(0, 1), (1, 1)]);
-        let arrivals = [
-            manifest(2, &[(0, 1), (1, 1), (2, 1)]),
-            manifest(3, &[(0, 1), (1, 1), (2, 2)]),
-            manifest(4, &[(0, 1), (2, 2)]),
-            manifest(6, &[(0, 1), (2, 2), (4, 1)]),
-        ];
-        let mut walked = FragmentTrace::default();
-        let mut before = &since;
-        for after in &arrivals {
-            walked.observe(before, after);
-            before = after;
-        }
-
-        for order in [[0, 1, 2, 3], [3, 1, 0, 2], [2, 3, 1, 0]] {
-            let mut tracer = Tracer::new(since.clone());
-            for position in order {
-                tracer.arrive(arrivals[position].clone());
-            }
-            assert_eq!(
-                tracer.pending.keys().copied().collect::<Vec<_>>(),
-                vec![4, 6],
-                "arrival order {order:?}"
-            );
-            assert_eq!(tracer.finish(), walked, "arrival order {order:?}");
-        }
-    }
 }
