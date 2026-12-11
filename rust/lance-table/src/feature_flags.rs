@@ -1431,7 +1431,13 @@ mod tests {
         apply_index_object_metadata_flag(&mut manifest, std::slice::from_ref(&index));
         assert_eq!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
         index.covering_fields.push(1);
-        apply_index_object_metadata_flag(&mut manifest, &[index]);
+        apply_index_object_metadata_flag(&mut manifest, std::slice::from_ref(&index));
+        assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
+
+        // v5 keeps v4's row-address postings, so it fences old writers too.
+        index.index_version = 5;
+        let mut manifest = empty_manifest();
+        apply_index_object_metadata_flag(&mut manifest, std::slice::from_ref(&index));
         assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
     }
 
