@@ -43,7 +43,7 @@ use tokio_stream::wrappers::IntervalStream;
 
 use super::Dataset;
 use super::cleanup::calculate_duration;
-use super::version_retention::{ProtectedVersions, thin_to_one_per};
+use super::version_retention::{ProtectedVersions, RetentionTags, thin_to_one_per};
 use crate::{Error, Result};
 
 /// Smallest bucket width [`ExpireVersionsPolicy::keep_one_per`] accepts.
@@ -223,16 +223,17 @@ pub async fn plan_expire_versions(
         )));
     }
 
-    let protected = ProtectedVersions::resolve(dataset).await?;
+    let tags = RetentionTags::resolve(dataset).await?;
+    let protected = ProtectedVersions::from_tags(dataset, &tags).await?;
 
-    let locations: Vec<ManifestLocation> = dataset
-        .table_state
-        .commit_handler
-        .list_manifest_locations(
-            &dataset.table_state.base,
-            &dataset.table_state.object_store,
-            false,
-        )
+    let listed = dataset.table_state.commit_handler.list_manifest_locations(
+        &dataset.table_state.base,
+        &dataset.table_state.object_store,
+        false,
+    );
+    let locations: Vec<ManifestLocation> = tags
+        .include_manifests(dataset.manifest.branch.as_deref(), listed)
+        .try_filter(|location| std::future::ready(!is_detached_version(location.version)))
         .try_collect()
         .await?;
 
@@ -263,9 +264,24 @@ pub async fn plan_expire_versions(
         ..protected
     };
 
-    let (expirable, retained): (Vec<_>, Vec<_>) = locations
-        .into_iter()
-        .partition(|l| !protected.contains(l.version) && policy.is_expirable(l));
+    let mut expirable = Vec::new();
+    let mut retained = Vec::new();
+    for location in locations {
+        if policy.is_expirable(&location)
+            && !protected.contains(location.version)
+            && !tags
+                .protects_file(
+                    &dataset.table_state.object_store,
+                    &location.path,
+                    location.size,
+                )
+                .await?
+        {
+            expirable.push(location);
+        } else {
+            retained.push(location);
+        }
+    }
 
     let tagged_but_kept: Vec<u64> = {
         let mut v: Vec<u64> = protected
@@ -277,6 +293,7 @@ pub async fn plan_expire_versions(
             .into_iter()
             .collect();
         v.sort_unstable();
+        v.dedup();
         v
     };
 
@@ -315,9 +332,16 @@ pub async fn plan_expire_versions(
     let mut versions: Vec<u64> = to_delete.iter().map(|l| l.version).collect();
     versions.sort_unstable();
 
+    let mut counted_pins = HashSet::new();
+    let retained_count = retained
+        .iter()
+        .filter(|location| {
+            !protected.tagged.contains(&location.version) || counted_pins.insert(location.version)
+        })
+        .count();
     let stats = ExpireVersionsStats {
         versions_removed: to_delete.len() as u64,
-        versions_retained: (retained.len() + thinned_back.len()) as u64,
+        versions_retained: (retained_count + thinned_back.len()) as u64,
         bytes_removed: to_delete.iter().filter_map(|l| l.size).sum(),
         failed_deletes: 0,
     };

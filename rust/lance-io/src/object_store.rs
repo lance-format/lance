@@ -2059,6 +2059,29 @@ impl ObjectStore {
             .is_some_and(|inner| inner.ptr_eq(&Arc::downgrade(&self.inner)))
     }
 
+    /// Returns the key used by this adapter for comparisons within the same store.
+    /// OpenDAL may accept multiple request paths for the same object.
+    #[doc(hidden)]
+    pub fn object_key<'a>(&self, path: &'a Path) -> Cow<'a, str> {
+        let raw = path.as_ref();
+        #[cfg(any(
+            feature = "aws",
+            feature = "gcp",
+            feature = "azure",
+            feature = "oss",
+            feature = "tencent",
+            feature = "huggingface",
+            feature = "tos",
+            feature = "goosefs",
+        ))]
+        if self.uses_opendal_path_encoding() && (raw.contains('%') || raw.trim() != raw) {
+            return Cow::Owned(opendal::raw::normalize_path(
+                &opendal::raw::percent_decode_path(raw),
+            ));
+        }
+        Cow::Borrowed(raw)
+    }
+
     fn set_opendal_path_encoding(&mut self, uses_opendal_path_encoding: bool) {
         self.opendal_path_encoding =
             uses_opendal_path_encoding.then(|| Arc::downgrade(&self.inner));

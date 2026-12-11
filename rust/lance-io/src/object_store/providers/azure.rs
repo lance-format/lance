@@ -336,6 +336,13 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
     ) -> Result<String> {
         Self::calculate_object_store_prefix_with_env(url, storage_options, &ENV_OPTIONS.0)
     }
+
+    fn explicit_store_route(&self, url: &Url, options: &HashMap<String, String>) -> Option<String> {
+        if url.authority().contains('@') {
+            return None;
+        }
+        StorageOptions::find_configured_storage_account(options)
+    }
 }
 
 static ENV_OPTIONS: LazyLock<StorageOptions> = LazyLock::new(StorageOptions::from_env);

@@ -3436,6 +3436,11 @@ class LanceDataset(pa.dataset.Dataset):
         Once this cleanup task has run you will not be able to checkout or restore
         these older versions.
 
+        Open a table with managed versioning through its namespace to protect
+        both storage tags and catalog tags. Cleanup stops before deleting files
+        if the catalog cannot list all table tags. Opening a storage URI directly
+        gives cleanup access only to storage tags.
+
         Parameters
         ----------
 
@@ -3566,6 +3571,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         The newest version, tags on the current branch, and versions a branch is rooted
         at are never removed.
+
+        When a table with managed versioning is opened through its namespace,
+        expiry also requires the complete catalog tag list before removing manifests.
 
         Parameters
         ----------

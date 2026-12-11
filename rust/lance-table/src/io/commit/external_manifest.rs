@@ -15,7 +15,7 @@ use lance_core::utils::tracing::{
 };
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use log::warn;
 use object_store::ObjectMeta;
 use object_store::ObjectStoreExt;
@@ -29,7 +29,7 @@ use super::{
 };
 use crate::format::{IndexMetadata, Manifest, Transaction};
 use crate::io::commit::{
-    CommitError, CommitHandler, PredecessorIdentity, default_list_manifest_locations,
+    CommitError, CommitHandler, PredecessorIdentity, VersionTag, default_list_manifest_locations,
     default_list_manifest_locations_since,
 };
 
@@ -163,6 +163,18 @@ pub enum Reservation {
 
 #[async_trait]
 pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
+    /// Resolve retention roots for [`CommitHandler::resolve_version_tags`].
+    async fn resolve_version_tags(
+        &self,
+        _table_uri: &str,
+        _object_store: &ObjectStore,
+        _registry: &ObjectStoreRegistry,
+        _store_params: Option<&ObjectStoreParams>,
+        storage_tags: Vec<VersionTag>,
+    ) -> Result<Vec<VersionTag>> {
+        Ok(storage_tags)
+    }
+
     /// Get the manifest path for a given base_uri and version
     async fn get(&self, base_uri: &str, version: u64) -> Result<String>;
 
@@ -815,6 +827,25 @@ impl ExternalManifestCommitHandler {
 
 #[async_trait]
 impl CommitHandler for ExternalManifestCommitHandler {
+    async fn resolve_version_tags(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        storage_tags: Vec<VersionTag>,
+    ) -> Result<Vec<VersionTag>> {
+        self.external_manifest_store
+            .resolve_version_tags(
+                table_uri,
+                object_store,
+                registry,
+                store_params,
+                storage_tags,
+            )
+            .await
+    }
+
     async fn version_exists(
         &self,
         base_path: &Path,

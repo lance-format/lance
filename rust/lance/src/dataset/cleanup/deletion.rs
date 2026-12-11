@@ -7,7 +7,7 @@ use super::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use super::locations::{is_local_scheme, relative_local_data_path, remove_prefix};
 use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
-    DeleteExecution, ExpiredManifest, LocalDataReferences,
+    DeleteExecution, ExpiredManifest, LocalDataReferences, RetentionTags,
 };
 use crate::dataset::refs::REFS_DIR;
 use chrono::{DateTime, Utc};
@@ -109,6 +109,7 @@ impl<'a> CleanupTask<'a> {
         &self,
         mut inspection: CleanupInspection,
         verification_threshold: DateTime<Utc>,
+        tags: &RetentionTags,
     ) -> Result<CleanupRunResult> {
         let collect_frag_reuse_maps = !inspection.skip_frag_reuse_gc
             && self.resolve_frag_reuse_map_ids(&mut inspection).await;
@@ -325,12 +326,19 @@ impl<'a> CleanupTask<'a> {
             .buffer_unordered(self.dataset.table_state.object_store.io_parallelism())
             .boxed();
 
+        let store = &self.dataset.table_state.object_store;
         let all_files = stream::iter(vec![
             unreferenced_files,
             local_staging_files,
             manifest_files,
         ])
-        .flatten();
+        .flatten()
+        .try_filter_map(|file| async move {
+            let pinned = tags
+                .protects_file(store, &file.path, Some(file.size_bytes))
+                .await?;
+            Ok((!pinned).then_some(file))
+        });
         let all_files_to_remove = all_files.map(|file| -> Result<CleanupFile> {
             let file = file?;
             if deletes_files {

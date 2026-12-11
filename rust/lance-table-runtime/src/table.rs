@@ -501,24 +501,36 @@ impl<'a> TableView<'a> {
             self.ensure_branch_exists_for_read().await?;
             self.to_table()
         } else {
-            Table::checkout_manifest_with_read_options(
-                self.state.object_store.clone(),
-                new_location.path,
-                new_location.uri,
-                manifest,
-                manifest_location,
-                self.state.session.clone(),
-                self.state.commit_handler.clone(),
-                self.state.file_reader_options.as_deref().cloned(),
-                self.state.store_params.as_deref().cloned(),
-                self.state.base_store_params.clone(),
-                self.state.allow_external_blob_outside_bases,
-            )
-            .await?
+            self.open_manifest_at(manifest, manifest_location).await?
         };
         table.verify_branch_checkout(&branch_identifier)?;
         table.state.tagged_manifest = transaction.map(Arc::new);
         Ok(Some(table))
+    }
+
+    /// Read a previously inspected manifest through its branch's storage bindings.
+    /// This avoids resolving its numeric version to another manifest location.
+    #[doc(hidden)]
+    pub async fn open_manifest_at(
+        &self,
+        manifest: Arc<Manifest>,
+        location: ManifestLocation,
+    ) -> Result<Table> {
+        let branch = self.refs.location_for_branch(manifest.branch.as_deref())?;
+        Table::checkout_manifest_with_read_options(
+            self.state.object_store.clone(),
+            branch.path,
+            branch.uri,
+            manifest,
+            location,
+            self.state.session.clone(),
+            self.state.commit_handler.clone(),
+            self.state.file_reader_options.as_deref().cloned(),
+            self.state.store_params.as_deref().cloned(),
+            self.state.base_store_params.clone(),
+            self.state.allow_external_blob_outside_bases,
+        )
+        .await
     }
 
     /// Resolve the requested snapshot. A matching manifest needs no replacement.

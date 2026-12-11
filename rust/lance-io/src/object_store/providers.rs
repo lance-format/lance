@@ -149,6 +149,18 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
         self.calculate_object_store_prefix(url, storage_options)
             .map(Some)
     }
+
+    /// Return the backend selected explicitly by these options, when the URI
+    /// alone does not identify it. Omitted options and credentials select none.
+    /// Used to detect conflicting catalog updates before applying caller defaults.
+    #[doc(hidden)]
+    fn explicit_store_route(
+        &self,
+        _url: &Url,
+        _options: &HashMap<String, String>,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Default smallest cache size at which [`ObjectStoreRegistry::get_store()`]

@@ -606,8 +606,7 @@ impl lance_io::object_store::ObjectStoreProvider for OpendalMemoryProvider {
 }
 
 #[cfg(feature = "dir-aws")]
-#[tokio::test]
-async fn test_create_table_version_on_opendal_branch() {
+async fn opendal_memory_namespace() -> DirectoryNamespace {
     let registry = Arc::new(ObjectStoreRegistry::default());
     registry.insert(
         "memory",
@@ -615,13 +614,52 @@ async fn test_create_table_version_on_opendal_branch() {
             lance_io::object_store::ObjectStore::opendal_memory_for_test(),
         )),
     );
-    let namespace = DirectoryNamespaceBuilder::new("memory:///catalog")
+    DirectoryNamespaceBuilder::new("memory:///catalog")
         .session(Arc::new(Session::new(0, 0, registry)))
         .manifest_enabled(false)
         .build()
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
+async fn test_create_table_version_on_opendal_branch() {
+    let namespace = opendal_memory_namespace().await;
     check_create_table_version_on_branch(&namespace, "exp/nested").await;
+}
+
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
+async fn opendal_version_lookup_preserves_reopenable_path() {
+    let namespace = opendal_memory_namespace().await;
+    let uri = "memory:///catalog/hash%2523";
+    let table = namespace.object_store_path_from_uri(uri).unwrap();
+    let path = ManifestNamingScheme::V2.manifest_path(&table, 1);
+    namespace.object_store.put(&path, b"first").await.unwrap();
+
+    let listed = namespace
+        .list_table_versions_from_storage(uri, false, None)
+        .await
+        .unwrap();
+    let record = namespace
+        .find_stored_version(uri, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].manifest_path, record.manifest_path);
+    assert_eq!(record.manifest_path, path.as_ref());
+    let reopened = object_store::path::Path::parse(&record.manifest_path).unwrap();
+    assert_eq!(
+        namespace
+            .object_store
+            .read_one_all(&reopened)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"first"
+    );
 }
 
 async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, branch: &str) {

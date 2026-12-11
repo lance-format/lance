@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lance_core::Result;
+use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::{Error, Result};
 use lance_derive::async_trait;
+use lance_io::object_store::{
+    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, normalized_storage_location, uri_to_url,
+};
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
-    CreateTableVersionRequest, DescribeTableVersionRequest, ListTableVersionsRequest, TableVersion,
+    CreateTableVersionRequest, DescribeTableRequest, DescribeTableVersionRequest,
+    ListTableTagsRequest, ListTableVersionsRequest, TableVersion,
 };
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
-use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
-use object_store::ObjectStore as OSObjectStore;
+use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, VersionTag};
+use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
+use object_store::{ObjectStore as OSObjectStore, ObjectStoreExt};
 
 use lance_namespace::error::NamespaceError;
 
@@ -147,10 +154,213 @@ impl LanceNamespaceExternalManifestStore {
         }
         Ok(location)
     }
+
+    async fn tagged_manifest(
+        &self,
+        root: &BranchLocation,
+        branch: Option<&str>,
+        version: i64,
+        catalog_tag: bool,
+        store: &ObjectStore,
+    ) -> Result<Option<ManifestLocation>> {
+        if matches!(version, -1 | 0) {
+            return Err(Error::invalid_input(format!(
+                "Namespace tag has an invalid zero or negative version {version}"
+            )));
+        }
+        if let Some(branch) = branch {
+            crate::refs::check_valid_branch(branch)?;
+        }
+        let base = root.find_branch(branch)?;
+        let record = match self
+            .describe_version(base.path.as_ref(), version as u64)
+            .await
+        {
+            Ok(record) => record,
+            // A storage tag can predate onboarding. A detached ID corroborated
+            // by storage can likewise exist only in the native version directory.
+            Err(Error::NotFound { .. }) if !catalog_tag || version < -1 => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if record.version != version {
+            return Err(Error::invalid_input(format!(
+                "Namespace returned version {} for tagged version {version}",
+                record.version
+            )));
+        }
+        let mut location = Self::manifest_location(version as u64, record)?;
+        let meta = store.inner.head(&location.path).await?;
+        if let Some(size) = location.size
+            && size != meta.size
+        {
+            return Err(Error::invalid_input(format!(
+                "Catalog manifest {} has size {size}, storage reports {}",
+                location.path, meta.size
+            )));
+        }
+        location.size = Some(meta.size);
+        location.last_modified = Some(meta.last_modified);
+        // Noncanonical files are not identified by the storage layout. Check the
+        // selected snapshot before any branch can start deleting files.
+        if location.path != ManifestNamingScheme::V1.manifest_path(&base.path, location.version)
+            && location.path != ManifestNamingScheme::V2.manifest_path(&base.path, location.version)
+        {
+            let manifest = read_manifest(store, &location.path, location.size).await?;
+            if manifest.version != location.version || manifest.branch != base.branch {
+                return Err(Error::invalid_input(format!(
+                    "Catalog tag expected {:?} version {version} at {}, found {:?} version {}",
+                    base.branch, location.path, manifest.branch, manifest.version
+                )));
+            }
+        }
+        Ok(Some(location))
+    }
 }
 
 #[async_trait]
 impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
+    async fn resolve_version_tags(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        storage_tags: Vec<VersionTag>,
+    ) -> Result<Vec<VersionTag>> {
+        // Reject a visible relocation before consulting the catalog for retention roots.
+        let table = self
+            .namespace_client
+            .describe_table(DescribeTableRequest {
+                id: Some(self.table_id.clone()),
+                vend_credentials: Some(true),
+                ..Default::default()
+            })
+            .await?;
+        let location = table.location.ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Namespace returned no location for table {:?}",
+                self.table_id
+            ))
+        })?;
+        let url = uri_to_url(&location)?;
+        let provider = registry.get_provider(url.scheme()).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Cannot verify namespace table location for scheme {}",
+                url.scheme()
+            ))
+        })?;
+        // Namespace options override caller options, just as they do at open.
+        let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
+        let mut effective_options = opened_options.cloned().unwrap_or_default();
+        let updates = table.storage_options.unwrap_or_default();
+        // A newly vended alias can select a different account or endpoint even
+        // when a canonical key retained from the opening response masks it.
+        let changed_route = if let Some(fresh) = provider.explicit_store_route(&url, &updates)
+            && let Some(opened) = provider.explicit_store_route(&url, &effective_options)
+            && fresh != opened
+        {
+            let changed = updates
+                .iter()
+                .filter(|(key, value)| effective_options.get(*key) != Some(*value))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            provider.explicit_store_route(&url, &changed).is_some()
+        } else {
+            false
+        };
+        effective_options.extend(updates);
+        if changed_route
+            || provider.extract_path(&url)? != self.table_root
+            || provider.calculate_object_store_prefix(&url, Some(&effective_options))?
+                != object_store.store_prefix
+            || normalized_storage_location(&location, Some(&effective_options))?
+                != normalized_storage_location(table_uri, opened_options)?
+        {
+            return Err(Error::invalid_input(format!(
+                "Cannot resolve retention tags: table {:?} no longer refers to the opened location",
+                self.table_id
+            )));
+        }
+
+        let mut targets = HashMap::<_, (HashSet<String>, bool)>::new();
+        for tag in storage_tags {
+            let branch = tag.branch.filter(|b| b != crate::refs::MAIN_BRANCH);
+            targets
+                .entry((branch, tag.version as i64))
+                .or_default()
+                .0
+                .insert(tag.name);
+        }
+        let mut page_token = None;
+        let mut seen = HashSet::new();
+        loop {
+            let page = self
+                .namespace_client
+                .list_table_tags(ListTableTagsRequest {
+                    id: Some(self.table_id.clone()),
+                    page_token,
+                    ..Default::default()
+                })
+                .await?;
+            for (name, tag) in page.tags {
+                let branch = tag
+                    .branch
+                    .filter(|branch| branch != crate::refs::MAIN_BRANCH);
+                let target = targets.entry((branch, tag.version)).or_default();
+                if tag.version < -1 && !target.0.contains(&name) {
+                    return Err(Error::invalid_input(format!(
+                        "Namespace tag {name:?} has an unverified negative version {}",
+                        tag.version
+                    )));
+                }
+                target.0.insert(name);
+                target.1 = true;
+            }
+            let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
+                break;
+            };
+            if !seen.insert(next.clone()) {
+                return Err(Error::invalid_input(format!(
+                    "Namespace repeated a page token while listing retention tags for table {:?}",
+                    self.table_id
+                )));
+            }
+            page_token = Some(next);
+        }
+        let root = BranchLocation {
+            path: self.table_root.clone(),
+            uri: table_uri.into(),
+            branch: None,
+        };
+        let mut resolved = stream::iter(targets)
+            .map(|((branch, version), (names, catalog_tag))| {
+                let root = &root;
+                async move {
+                    let location = self
+                        .tagged_manifest(
+                            root,
+                            branch.as_deref(),
+                            version,
+                            catalog_tag,
+                            object_store,
+                        )
+                        .await?;
+                    Ok::<_, Error>((branch, version as u64, names, location))
+                }
+            })
+            .buffer_unordered(object_store.io_parallelism());
+        let mut tags = Vec::new();
+        while let Some((branch, version, names, manifest)) = resolved.try_next().await? {
+            tags.extend(names.into_iter().map(|name| VersionTag {
+                name,
+                branch: branch.clone(),
+                version,
+                manifest: manifest.clone(),
+            }));
+        }
+        Ok(tags)
+    }
+
     async fn get(&self, base_uri: &str, version: u64) -> Result<String> {
         Ok(self
             .describe_version(base_uri, version)
@@ -268,6 +478,130 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
 mod tests {
     use super::*;
     use lance_namespace::models::{DescribeTableVersionResponse, ListTableVersionsResponse};
+
+    #[cfg(feature = "azure")]
+    #[tokio::test]
+    async fn retention_checks_the_namespace_storage_account() {
+        check_namespace_route(
+            "az://tables/history",
+            &[
+                ("azure_storage_account_name", "first"),
+                ("account_key", "b2xk"),
+            ],
+            ("account_key", "bmV3"),
+            ("account_name", "first", "second"),
+        )
+        .await;
+    }
+
+    #[cfg(feature = "aws")]
+    #[tokio::test]
+    async fn retention_checks_the_namespace_s3_endpoint() {
+        check_namespace_route(
+            "s3://tables/history",
+            &[
+                ("aws_endpoint", "https://first.example"),
+                ("aws_region", "us-east-1"),
+                ("aws_access_key_id", "id"),
+                ("aws_secret_access_key", "old"),
+            ],
+            ("aws_secret_access_key", "new"),
+            (
+                "endpoint",
+                "https://first.example",
+                "https://second.example",
+            ),
+        )
+        .await;
+    }
+
+    #[cfg(any(feature = "aws", feature = "azure"))]
+    async fn check_namespace_route(
+        uri: &str,
+        opened: &[(&str, &str)],
+        credential: (&str, &str),
+        (route_key, same, moved): (&str, &str, &str),
+    ) {
+        use lance_io::object_store::StorageOptionsAccessor;
+        use lance_namespace::models::{DescribeTableResponse, ListTableTagsResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct Catalog {
+            uri: String,
+            options: HashMap<String, String>,
+            lists: AtomicUsize,
+        }
+        #[async_trait]
+        impl LanceNamespace for Catalog {
+            fn namespace_id(&self) -> String {
+                "test".into()
+            }
+            async fn describe_table(
+                &self,
+                request: DescribeTableRequest,
+            ) -> Result<DescribeTableResponse> {
+                assert_eq!(request.vend_credentials, Some(true));
+                Ok(DescribeTableResponse {
+                    location: Some(self.uri.clone()),
+                    storage_options: Some(self.options.clone()),
+                    ..Default::default()
+                })
+            }
+            async fn list_table_tags(
+                &self,
+                _: ListTableTagsRequest,
+            ) -> Result<ListTableTagsResponse> {
+                self.lists.fetch_add(1, Ordering::Relaxed);
+                Ok(ListTableTagsResponse::new(HashMap::new()))
+            }
+        }
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                opened
+                    .iter()
+                    .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+            ))),
+            ..Default::default()
+        };
+        let (opened_store, root) =
+            ObjectStore::from_uri_and_params_for_table(registry.clone(), uri, &params)
+                .await
+                .unwrap();
+        for route in [None, Some(same), Some(moved)] {
+            let mut options = HashMap::from([(credential.0.to_owned(), credential.1.to_owned())]);
+            if let Some(route) = route {
+                options.insert(route_key.to_owned(), route.to_owned());
+            }
+            let catalog = Arc::new(Catalog {
+                uri: uri.to_owned(),
+                options,
+                lists: AtomicUsize::new(0),
+            });
+            let store = LanceNamespaceExternalManifestStore::new(
+                catalog.clone(),
+                vec!["history".into()],
+                root.clone(),
+            );
+            let result = store
+                .resolve_version_tags(uri, &opened_store, &registry, Some(&params), vec![])
+                .await;
+            if route != Some(moved) {
+                assert!(result.unwrap().is_empty());
+                assert_eq!(catalog.lists.load(Ordering::Relaxed), 1);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("no longer refers to the opened location")
+                );
+                assert_eq!(catalog.lists.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
 
     /// A namespace whose list_table_versions and describe_table_version always
     /// fail with the configured error, to pin how the store classifies

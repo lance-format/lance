@@ -330,6 +330,15 @@ impl AwsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for AwsStoreProvider {
+    fn explicit_store_route(
+        &self,
+        _url: &Url,
+        options: &HashMap<String, String>,
+    ) -> Option<String> {
+        let options = StorageOptions(options.clone()).as_s3_options();
+        effective_s3_endpoint(&options).map(str::to_owned)
+    }
+
     async fn new_store(
         &self,
         mut base_path: Url,
