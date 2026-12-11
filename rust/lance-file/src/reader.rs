@@ -8751,6 +8751,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_get_index_built_lazily() {
+        let _guard = super::single_get::tests::ENV_LOCK.lock().await;
         let fs = FsFixture::default();
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "x",

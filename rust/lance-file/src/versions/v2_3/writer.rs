@@ -41,6 +41,18 @@ pub struct Writer {
     compression: CompressionParams,
     /// Batches whose pages are being encoded but are not yet written.
     pending: VecDeque<FuturesOrdered<EncodeTask>>,
+    /// Parallel flags indicating whether each pending batch ended a
+    /// `prepare_for_flush()` boundary.
+    pending_tail_flushes: VecDeque<bool>,
+    /// Set by `prepare_for_flush()` and consumed by the next non-empty batch.
+    pending_tail_flush: bool,
+    /// Set once a `prepare_for_flush()` batch's pages are written to `sink`.
+    /// When a subsequent non-empty batch arrives (multi-partition colocation),
+    /// flush the staged tail inline and disable further tail deferral before
+    /// writing the next batch. If `finish()` arrives instead (e.g. a normal
+    /// table fragment calling `prepare_for_flush()` on its final batch before
+    /// writing index seeds), the tail remains clustered at `finish()`.
+    flush_tail_before_next_batch: bool,
     /// Set when pending pages were discarded after a failed write.
     failed: bool,
 }
@@ -84,6 +96,9 @@ impl Writer {
             encoding: EncodingPipeline::new(options),
             compression,
             pending: VecDeque::new(),
+            pending_tail_flushes: VecDeque::new(),
+            pending_tail_flush: false,
+            flush_tail_before_next_batch: false,
             failed: false,
         }
     }
@@ -126,7 +141,23 @@ impl Writer {
     pub async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         self.flush_pending().await?;
         self.ensure_initialized(batch)?;
-        self.encoding.write_batch(batch, &mut self.sink).await
+        let flush_tail_before = self.flush_tail_before_next_batch;
+        let Some(tasks) = self
+            .encoding
+            .schedule_batch_flushing_tail(batch, &mut self.sink, false, false, flush_tail_before)
+            .await?
+        else {
+            return Ok(());
+        };
+        if flush_tail_before {
+            self.flush_tail_before_next_batch = false;
+        }
+        let flush_after = std::mem::take(&mut self.pending_tail_flush);
+        self.sink.write_pages(tasks).await?;
+        if flush_after {
+            self.flush_tail_before_next_batch = true;
+        }
+        Ok(())
     }
 
     /// Schedule one record batch and defer writing its pages.
@@ -152,21 +183,34 @@ impl Writer {
         self.ensure_usable()?;
         self.ensure_initialized(batch)?;
         let pages_pending = !self.pending.is_empty();
+        let flush_tail_before = !pages_pending && self.flush_tail_before_next_batch;
         let scheduled = match self
             .encoding
-            .schedule_batch(batch, &mut self.sink, pages_pending, true)
+            .schedule_batch_flushing_tail(
+                batch,
+                &mut self.sink,
+                pages_pending,
+                true,
+                flush_tail_before,
+            )
             .await
         {
             Ok(scheduled) => scheduled,
             Err(err) => {
                 if self.encoding.is_unusable() {
+                    self.pending_tail_flushes.clear();
                     drain_pending_encodes(&mut self.pending).await;
                 }
                 return Err(err);
             }
         };
         if let Some(tasks) = scheduled {
+            if flush_tail_before {
+                self.flush_tail_before_next_batch = false;
+            }
+            let flush_after = std::mem::take(&mut self.pending_tail_flush);
             self.pending.push_back(tasks);
+            self.pending_tail_flushes.push_back(flush_after);
         }
         self.write_pending_beyond(max_pending).await
     }
@@ -197,14 +241,29 @@ impl Writer {
     /// Write the oldest pending batches until at most `keep` remain.
     async fn write_pending_beyond(&mut self, keep: usize) -> Result<()> {
         while self.pending.len() > keep {
+            if self.flush_tail_before_next_batch {
+                if let Err(err) = self.sink.flush_page_buffer_tail().await {
+                    self.failed = true;
+                    self.pending_tail_flushes.clear();
+                    drain_pending_encodes(&mut self.pending).await;
+                    return Err(err);
+                }
+                self.sink.disable_page_buffer_tail_deferral();
+                self.flush_tail_before_next_batch = false;
+            }
             let Some(tasks) = self.pending.pop_front() else {
                 break;
             };
+            let flush_after = self.pending_tail_flushes.pop_front().unwrap_or(false);
             if let Err(err) = self.sink.write_pages(tasks).await {
                 // The file now lacks these pages and the ones still pending.
                 self.failed = true;
+                self.pending_tail_flushes.clear();
                 drain_pending_encodes(&mut self.pending).await;
                 return Err(err);
+            }
+            if flush_after {
+                self.flush_tail_before_next_batch = true;
             }
         }
         Ok(())
@@ -224,6 +283,7 @@ impl Writer {
 
     pub fn prepare_for_flush(&mut self) {
         self.encoding.prepare_for_flush();
+        self.pending_tail_flush = true;
     }
 
     /// Write one top-level field, advancing only that field's row count.
@@ -712,5 +772,341 @@ mod tests {
             .unwrap();
             assert_eq!(actual, expected);
         }
+    }
+
+    #[rstest]
+    #[case::sync_resident(false, false)]
+    #[case::deferred_spilled(true, true)]
+    #[tokio::test]
+    async fn prepare_for_flush_colocates_page_buffer_tail(
+        #[case] deferred: bool,
+        #[case] spill: bool,
+    ) {
+        use arrow_array::UInt64Array;
+        use arrow_schema::DataType;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("_rowid", DataType::UInt64, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let make_batch = |base: u64, n: usize| -> RecordBatch {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(UInt64Array::from_iter_values(base..base + n as u64)) as ArrayRef,
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..n).map(|i| (base as i32 + i as i32) * 7),
+                    )) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("colocated_tail.lance");
+        let mut writer = Writer::new_lazy(
+            store.create(&path).await.unwrap(),
+            FileWriterOptions {
+                data_cache_bytes: Some(2048),
+                ..Default::default()
+            },
+        );
+        if spill {
+            writer = writer.with_page_metadata_spill(store.clone(), Path::from("pages.spill"));
+        }
+
+        // Partition 0: two batches (first triggers deferral, second has prepare_for_flush
+        // with an interleaved 0-row batch that must not consume pending_tail_flush).
+        let b0 = make_batch(0, 64);
+        let empty = make_batch(64, 0);
+        let b1 = make_batch(64, 64);
+        let b2 = make_batch(128, 64);
+        if deferred {
+            writer.write_batch_deferred(&b0, 2).await.unwrap();
+            writer.prepare_for_flush();
+            writer.write_batch_deferred(&empty, 2).await.unwrap();
+            writer.write_batch_deferred(&b1, 2).await.unwrap();
+            writer.prepare_for_flush();
+            writer.write_batch_deferred(&b2, 2).await.unwrap();
+            writer.write_pending().await.unwrap();
+        } else {
+            writer.write_batch(&b0).await.unwrap();
+            writer.prepare_for_flush();
+            writer.write_batch(&empty).await.unwrap();
+            writer.write_batch(&b1).await.unwrap();
+            writer.prepare_for_flush();
+            writer.write_batch(&b2).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+        // Partition 0 (rows 0..128) must end physically BEFORE Partition 1 (rows 128..192) begins.
+        let mut p0_max_end = 0u64;
+        let mut p1_min_start = u64::MAX;
+        for col in &reader.metadata().column_infos {
+            let mut row = 0u64;
+            for page in col.page_infos.iter() {
+                let page_end = row + page.num_rows;
+                for &(off, sz) in page.buffer_offsets_and_sizes.iter() {
+                    if sz == 0 {
+                        continue;
+                    }
+                    if page_end <= 128 {
+                        p0_max_end = p0_max_end.max(off + sz);
+                    } else if row >= 128 {
+                        p1_min_start = p1_min_start.min(off);
+                    }
+                }
+                row = page_end;
+            }
+        }
+        assert!(
+            p0_max_end <= p1_min_start,
+            "partition 0 buffers (end={p0_max_end}) must not trail past partition 1 start ({p1_min_start})"
+        );
+
+        let batches: Vec<RecordBatch> = reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                192,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let got = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+        let expected = arrow_select::concat::concat_batches(&schema, &[b0, b1, b2]).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    /// Regression for normal table fragments (`fragments.rs` + `seeds.rs`):
+    /// when `prepare_for_flush()` is called on the final batch before writing a
+    /// large global buffer (e.g. a 128 KiB index seed) and calling `finish()`,
+    /// `PageBufferTail` must remain clustered right before `FileDescriptor`
+    /// (after the seed global buffer), NOT flushed prematurely before the seed.
+    #[tokio::test]
+    async fn prepare_for_flush_final_batch_keeps_seeded_tail_at_finish() {
+        use arrow_schema::DataType;
+
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..2048)) as ArrayRef],
+        )
+        .unwrap();
+
+        let lance_schema = Schema::try_from(schema.as_ref()).unwrap();
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("seeded_rollover.lance");
+        let mut writer = Writer::try_new(
+            store.create(&path).await.unwrap(),
+            lance_schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.prepare_for_flush();
+        writer.write_batch(&batch).await.unwrap();
+
+        let after_batch = writer.tell().await.unwrap();
+        assert!(
+            writer.pending_encoded_bytes(after_batch) > 0,
+            "tail init buffers must remain pending after a single final prepare_for_flush() batch"
+        );
+
+        let seed = Bytes::from(vec![0x5Au8; 128 * 1024]);
+        let seed_idx = writer.add_global_buffer(seed.clone()).await.unwrap();
+        assert_eq!(seed_idx, 1);
+        let after_seed = writer.tell().await.unwrap();
+        assert!(after_seed >= after_batch + 128 * 1024);
+        writer.finish().await.unwrap();
+
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+        let meta = reader.metadata();
+        let seed_buf = &meta.file_buffers[1];
+        let seed_end = seed_buf.position + seed_buf.size;
+        let descriptor_pos = meta.file_buffers[0].position;
+        let init_buf_pos = meta.column_infos[0].page_infos[0].buffer_offsets_and_sizes[0].0;
+        assert!(
+            init_buf_pos >= seed_end && init_buf_pos < descriptor_pos,
+            "expected clustered init buffer ({init_buf_pos}) after seed global buffer ({seed_end}) and immediately before FileDescriptor ({descriptor_pos})"
+        );
+        assert_eq!(reader.read_global_buffer(1).await.unwrap(), seed);
+    }
+
+    /// Regression for deferred tail-flush failure: if flushing batch A's
+    /// staged `PageBufferTail` fails before popping queued batch B, batch B's
+    /// encode tasks must still be drained to completion before the error
+    /// returns and subsequent writes/finish must be rejected.
+    #[tokio::test]
+    async fn deferred_tail_flush_failure_drains_head_pending_batch() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll};
+
+        use arrow_schema::DataType;
+        use futures::FutureExt;
+        use lance_derive::async_trait;
+        use lance_io::object_writer::WriteResult;
+        use tokio::io::AsyncWrite;
+        use tokio::sync::Notify;
+
+        struct FailOnceTailWriter {
+            inner: Box<dyn ObjectWriter>,
+            fail_next_write: Arc<AtomicBool>,
+            error_injected: Arc<Notify>,
+        }
+
+        impl AsyncWrite for FailOnceTailWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.fail_next_write.swap(false, Ordering::AcqRel) {
+                    self.error_injected.notify_one();
+                    return Poll::Ready(Err(std::io::Error::other(
+                        "injected deferred tail flush failure",
+                    )));
+                }
+                Pin::new(self.inner.as_mut()).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(self.inner.as_mut()).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(self.inner.as_mut()).poll_shutdown(cx)
+            }
+        }
+
+        #[async_trait]
+        impl ObjectWriter for FailOnceTailWriter {
+            async fn tell(&mut self) -> Result<usize> {
+                self.inner.tell().await
+            }
+
+            async fn shutdown(&mut self) -> Result<WriteResult> {
+                self.inner.shutdown().await
+            }
+        }
+
+        let store = Arc::new(ObjectStore::memory());
+        let inner = store
+            .create(&Path::from("deferred_tail_fail.lance"))
+            .await
+            .unwrap();
+        let fail_next_write = Arc::new(AtomicBool::new(false));
+        let error_injected = Arc::new(Notify::new());
+        let wrapped: Box<dyn ObjectWriter> = Box::new(FailOnceTailWriter {
+            inner,
+            fail_next_write: fail_next_write.clone(),
+            error_injected: error_injected.clone(),
+        });
+
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let lance_schema = Schema::try_from(schema.as_ref()).unwrap();
+        let mut writer =
+            Writer::try_new(wrapped, lance_schema, FileWriterOptions::default()).unwrap();
+
+        let batch_a = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..1024)) as ArrayRef],
+        )
+        .unwrap();
+        let batch_b = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from_iter_values(1024..2048)) as ArrayRef],
+        )
+        .unwrap();
+
+        // Pipeline depth 1: submitting B writes A (staging A's tail and setting
+        // `flush_tail_before_next_batch = true`) while leaving B queued in `pending`.
+        writer.prepare_for_flush();
+        writer.write_batch_deferred(&batch_a, 1).await.unwrap();
+        writer.prepare_for_flush();
+        writer.write_batch_deferred(&batch_b, 1).await.unwrap();
+
+        assert_eq!(writer.pending.len(), 1);
+        assert!(writer.flush_tail_before_next_batch);
+        let pos = writer.sink.tell().await.unwrap();
+        assert!(writer.pending_encoded_bytes(pos) > 0);
+
+        // Attach a gated encode task to queued batch B that can only complete
+        // after the tail-flush I/O error fires, proving B stays in `pending`
+        // and is drained before `write_pending()` returns the error.
+        let b_drained = Arc::new(AtomicBool::new(false));
+        let b_drained_task = b_drained.clone();
+        let error_injected_task = error_injected.clone();
+        writer.pending[0].push_back(
+            async move {
+                error_injected_task.notified().await;
+                b_drained_task.store(true, Ordering::SeqCst);
+                Err(Error::internal("synthetic drained encode"))
+            }
+            .boxed(),
+        );
+
+        fail_next_write.store(true, Ordering::Release);
+        let err = writer.write_pending().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("injected deferred tail flush failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            b_drained.load(Ordering::SeqCst),
+            "queued batch B encode must be drained to completion before write_pending returns Err"
+        );
+        assert!(writer.pending.is_empty());
+        assert!(writer.pending_tail_flushes.is_empty());
+
+        // Subsequent writes and finish() must be rejected.
+        assert!(writer.finish().await.is_err());
     }
 }
