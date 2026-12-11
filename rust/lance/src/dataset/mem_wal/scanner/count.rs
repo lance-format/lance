@@ -33,18 +33,6 @@ mod index;
 mod metadata;
 mod page;
 
-fn count_caller(session: &Session) -> Option<Arc<watch::Receiver<()>>> {
-    session.datafusion_session().and_then(|context| {
-        context
-            .copied_config()
-            .get_extension::<watch::Receiver<()>>()
-    })
-}
-
-pub(super) fn opted_in(session: &Session) -> bool {
-    session.read_budget().is_some() && count_caller(session).is_some()
-}
-
 pub(super) struct CountRead<'a> {
     session: &'a Session,
     params: Option<&'a ObjectStoreParams>,
@@ -57,12 +45,13 @@ pub(super) struct CountRead<'a> {
 impl<'a> CountRead<'a> {
     pub(super) fn new(
         session: &'a Session,
+        caller: watch::Receiver<()>,
         params: Option<&'a ObjectStoreParams>,
         mut sources: Vec<LsmDataSource>,
         keys: &'a [String],
     ) -> Option<Self> {
         let indexes = Arc::new(index::CountIndexCache::default());
-        let budget = CountBudget::with_indexes(session, Arc::downgrade(&indexes))?;
+        let budget = CountBudget::with_indexes(session, Some(caller), Arc::downgrade(&indexes))?;
         sources.sort_by_key(|source| (source.shard_id(), std::cmp::Reverse(source.generation())));
         Some(Self {
             session,
@@ -333,7 +322,7 @@ fn expression_workspace(bytes: usize, rows: usize, nodes: u64) -> u64 {
 struct CountBudget {
     limit: u64,
     used: AtomicU64,
-    caller: Option<Arc<watch::Receiver<()>>>,
+    caller: Option<watch::Receiver<()>>,
     indexes: Weak<index::CountIndexCache>,
 }
 
@@ -346,14 +335,18 @@ struct Reservation {
 impl CountBudget {
     #[cfg(test)]
     fn from_session(session: &Session) -> Option<Arc<Self>> {
-        Self::with_indexes(session, Weak::new())
+        Self::with_indexes(session, None, Weak::new())
     }
 
-    fn with_indexes(session: &Session, indexes: Weak<index::CountIndexCache>) -> Option<Arc<Self>> {
+    fn with_indexes(
+        session: &Session,
+        caller: Option<watch::Receiver<()>>,
+        indexes: Weak<index::CountIndexCache>,
+    ) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             limit: session.read_budget()?.limit(),
             used: AtomicU64::new(0),
-            caller: count_caller(session),
+            caller,
             indexes,
         }))
     }
@@ -513,11 +506,7 @@ mod tests {
             .with_sstable(3, "third".into());
         let (caller, cancellation) = watch::channel(());
         let scan = |limit| {
-            let cfg = datafusion::prelude::SessionConfig::new()
-                .with_extension(Arc::new(cancellation.clone()));
-            let session = Session::default()
-                .with_read_memory_limit(limit)
-                .with_datafusion_session(SessionContext::new_with_config(cfg));
+            let session = Session::default().with_read_memory_limit(limit);
             LsmScanner::without_base_table(
                 identity.clone(),
                 &uri,
@@ -547,7 +536,9 @@ mod tests {
             ]))],
         )
         .unwrap();
-        let scanner = scan(128 << 20);
+        let scanner = scan(128 << 20)
+            .with_bounded_wal_count(cancellation.clone())
+            .unwrap();
         let lookup = format!(
             "/third/{}/{}",
             crate::dataset::mem_wal::util::PK_INDEX_DIR,
@@ -567,7 +558,7 @@ mod tests {
         );
         let session = Session::default().with_read_memory_limit(16 << 20);
         let cache = Arc::new(index::CountIndexCache::default());
-        let budget = CountBudget::with_indexes(&session, Arc::downgrade(&cache)).unwrap();
+        let budget = CountBudget::with_indexes(&session, None, Arc::downgrade(&cache)).unwrap();
         let newest = sstable_uri(&uri, "count-test", &shard, "third");
         let (store, base) = generation::scoped_store(&newest, &session, Some(&params))
             .await
@@ -590,7 +581,30 @@ mod tests {
         assert_eq!(reopened.contains(&keep).await.unwrap(), [true]);
         drop(reopened);
         assert_eq!(budget.available(), budget.limit);
-        assert!(scan(32).count_rows().await.is_err());
+        assert!(
+            scan(32)
+                .with_bounded_wal_count(cancellation.clone())
+                .unwrap()
+                .count_rows()
+                .await
+                .is_err()
+        );
+        assert!(
+            scan(128 << 20)
+                .with_session(Arc::new(Session::default()))
+                .with_bounded_wal_count(cancellation.clone())
+                .is_err()
+        );
+        assert!(
+            scan(128 << 20)
+                .with_bounded_wal_count(cancellation.clone())
+                .unwrap()
+                .limit(Some(1), None)
+                .unwrap()
+                .count_rows()
+                .await
+                .is_err()
+        );
         drop(caller);
         assert!(
             scanner
@@ -600,6 +614,158 @@ mod tests {
                 .to_string()
                 .contains("stream closed")
         );
+
+        // A DataFusion extension of the same type has no bearing on a
+        // regular pinned read, and explicit cuts still use normal membership.
+        let ordinary_config =
+            datafusion::prelude::SessionConfig::new().with_extension(Arc::new(cancellation));
+        let ordinary_session = Session::default()
+            .with_read_memory_limit(128 << 20)
+            .with_datafusion_session(SessionContext::new_with_config(ordinary_config));
+        let cut = std::collections::HashMap::from([(
+            shard,
+            FreshTierWatermark {
+                active_generation: 4,
+                active_batch_count: 0,
+            },
+        )]);
+        assert_eq!(
+            scan(128 << 20)
+                .with_session(Arc::new(ordinary_session))
+                .count_rows()
+                .await
+                .unwrap(),
+            3 * groups as u64
+        );
+        assert_eq!(
+            scanner.contains_pks_at(&keys, Some(&cut)).await.unwrap(),
+            [true, true, true, false]
+        );
+    }
+
+    #[rstest]
+    #[case::lz4_miniblock("miniblock", "lz4", DataType::Utf8, LanceFileVersion::V2_2)]
+    #[case::zstd_miniblock("miniblock", "zstd", DataType::Binary, LanceFileVersion::V2_2)]
+    #[case::zstd_fullzip("fullzip", "zstd", DataType::Utf8, LanceFileVersion::V2_2)]
+    #[case::lz4_fullzip("fullzip", "lz4", DataType::Binary, LanceFileVersion::V2_3)]
+    #[tokio::test]
+    async fn bounded_count_reads_compressed_variable_pages(
+        #[case] layout_name: &str,
+        #[case] codec: &str,
+        #[case] value_type: DataType,
+        #[case] version: LanceFileVersion,
+    ) {
+        use arrow_array::{ArrayRef, BinaryArray, Int64Array};
+        use lance_encoding::constants::{
+            COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY, DICT_SIZE_RATIO_META_KEY,
+            STRUCTURAL_ENCODING_META_KEY,
+        };
+        use lance_encoding::decoder::PageEncoding;
+        use lance_encoding::format::metadata::{
+            CompressionScheme, compressive_encoding::Compression, page_layout::Layout,
+        };
+        use object_store::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let shard = Uuid::new_v4();
+        let path = sstable_uri(uri, "count-test", &shard, "compressed");
+        let metadata = std::collections::HashMap::from([
+            (COMPRESSION_META_KEY.into(), codec.into()),
+            (STRUCTURAL_ENCODING_META_KEY.into(), layout_name.into()),
+            (DICT_DIVISOR_META_KEY.into(), "100000".into()),
+            (DICT_SIZE_RATIO_META_KEY.into(), "0.0001".into()),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", value_type.clone(), true).with_metadata(metadata),
+        ]));
+        let num_rows = 2305;
+        let values: Vec<_> = (0..num_rows)
+            .map(|row| (row % 3 != 0).then(|| format!("{}-{row}", "count".repeat(75))))
+            .collect();
+        let expected = values.iter().filter(|value| value.is_some()).count() as u64;
+        let column: ArrayRef = match value_type {
+            DataType::Utf8 => Arc::new(StringArray::from_iter(values.iter().map(|v| v.as_deref()))),
+            DataType::Binary => Arc::new(BinaryArray::from_iter(
+                values.iter().map(|v| v.as_deref().map(str::as_bytes)),
+            )),
+            _ => unreachable!(),
+        };
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(0..num_rows)), column],
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema.clone()),
+            &path,
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let session = Arc::new(Session::default().with_read_memory_limit(32 << 20));
+        let budget = CountBudget::from_session(&session).unwrap();
+        let generation = generation::Generation::open(&path, &session, None, &budget)
+            .await
+            .unwrap();
+        let file = &generation.manifest.fragments[0].files[0];
+        let file_path = Path::parse(format!("{}/data/{}", generation.base, file.path)).unwrap();
+        let metadata = metadata::read_current(generation.store.clone(), &file_path, &budget)
+            .await
+            .unwrap();
+        let expected_codec = if codec == "lz4" {
+            CompressionScheme::CompressionAlgorithmLz4
+        } else {
+            CompressionScheme::CompressionAlgorithmZstd
+        };
+        assert!(metadata.data.column_infos[1].page_infos.iter().any(|page| {
+            let dense;
+            let layout = match &page.encoding {
+                PageEncoding::Structural(layout) => layout.as_ref(),
+                PageEncoding::Planar(planar) => {
+                    dense = planar.dense_execution_layout().unwrap();
+                    &dense
+                }
+                PageEncoding::Legacy(_) => return false,
+            };
+            let value_compression = match &layout.layout {
+                Some(Layout::MiniBlockLayout(layout)) if layout_name == "miniblock" && layout.dictionary.is_none() => &layout.value_compression,
+                Some(Layout::FullZipLayout(layout)) if layout_name == "fullzip" => &layout.value_compression,
+                _ => return false,
+            };
+            matches!(
+                value_compression.as_ref().and_then(|encoding| encoding.compression.as_ref()),
+                Some(Compression::General(general))
+                    if general.compression.is_some_and(|settings| settings.scheme() == expected_codec)
+            )
+        }), "fixture must contain a compressed {layout_name} page using {codec}");
+        drop((metadata, generation));
+
+        let snapshot = ShardSnapshot::new(shard)
+            .with_current_generation(2)
+            .with_sstable(1, "compressed".into());
+        let (_caller, cancellation) = watch::channel(());
+        let scanner =
+            LsmScanner::without_base_table(schema, uri, vec![snapshot], vec!["id".into()])
+                .with_mem_wal_dir_id("count-test")
+                .with_fresh_tier_watermark(
+                    shard,
+                    FreshTierWatermark {
+                        active_generation: 2,
+                        active_batch_count: 0,
+                    },
+                )
+                .with_session(session)
+                .with_bounded_wal_count(cancellation)
+                .unwrap()
+                .filter("value IS NOT NULL")
+                .unwrap();
+        assert_eq!(scanner.count_rows().await.unwrap(), expected);
     }
 
     #[tokio::test]
@@ -656,12 +822,7 @@ mod tests {
         .unwrap();
 
         let (_caller, cancelled) = watch::channel(());
-        let config = datafusion::prelude::SessionConfig::new().with_extension(Arc::new(cancelled));
-        let session = Arc::new(
-            Session::default()
-                .with_read_memory_limit(32 << 20)
-                .with_datafusion_session(SessionContext::new_with_config(config)),
-        );
+        let session = Arc::new(Session::default().with_read_memory_limit(32 << 20));
         let budget = CountBudget::from_session(&session).unwrap();
         let generation = generation::Generation::open(&path, &session, None, &budget)
             .await
@@ -705,6 +866,8 @@ mod tests {
                     },
                 )
                 .with_session(session)
+                .with_bounded_wal_count(cancelled)
+                .unwrap()
                 .filter(&format!("value = '{}'", values[0]))
                 .unwrap();
         assert_eq!(scanner.count_rows().await.unwrap(), 32);

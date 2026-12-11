@@ -2,12 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_schema::DataType;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::future::{BoxFuture, ready};
@@ -15,16 +13,9 @@ use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_encoding::EncodingsIo;
-use lance_encoding::buffer::LanceBuffer;
-use lance_encoding::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
-use lance_encoding::data::DataBlock;
-use lance_encoding::decoder::{DecoderPlugins, FilterExpression, PageEncoding, PageInfo};
-use lance_encoding::encodings::logical::primitive::MiniBlockBuffers;
-use lance_encoding::encodings::physical::block::{
-    CompressionConfig, CompressionScheme, GeneralBufferCompressor,
+use lance_encoding::decoder::{
+    DecoderPlugins, FilterExpression, PageInfo, bounded_page_decode_bytes,
 };
-use lance_encoding::format::metadata::page_layout::Layout;
-use lance_encoding::format::metadata::{CompressiveEncoding, compressive_encoding::Compression};
 use lance_file::reader::{FileReader, FileReaderOptions, ReaderProjection};
 use lance_io::ReadBatchParams;
 use lance_io::object_store::ObjectStore;
@@ -92,7 +83,7 @@ pub(super) async fn read_projected_batch(
         let (page_index, page) = selected.ok_or_else(|| {
             Error::corrupt_file(path.clone(), "count projection starts after the column")
         })?;
-        pages.push((field, column, page_index, page));
+        pages.push((field, column, page_index, page, position - page.num_rows));
         end = end.min(position);
     }
     if pages.len() != projection.schema.fields.len() {
@@ -104,9 +95,9 @@ pub(super) async fn read_projected_batch(
     cache.0.retain(|column, (index, _)| {
         pages
             .iter()
-            .any(|(_, projected, page, _)| column == projected && *index == *page)
+            .any(|(_, projected, page, _, _)| column == projected && *index == *page)
     });
-    for (field, column, page_index, page) in pages {
+    for (field, column, page_index, page, page_start) in pages {
         let schema = Arc::new(projection.schema.project_by_ids(&[field.id], false));
         let read = ColumnRead {
             store,
@@ -116,6 +107,7 @@ pub(super) async fn read_projected_batch(
             column,
             page_index,
             page,
+            page_start,
             rows: rows.start..end,
         };
         columns.push(read.read(budget, cache).await?);
@@ -179,6 +171,7 @@ pub(super) struct ColumnRead<'a> {
     pub(super) column: u32,
     pub(super) page_index: usize,
     pub(super) page: &'a PageInfo,
+    page_start: u64,
     pub(super) rows: Range<u64>,
 }
 
@@ -232,8 +225,30 @@ impl ColumnRead<'_> {
             }
         };
         let rows = self.rows.end - self.rows.start;
-        let (decoded, output) =
-            decoded_bytes(&data_type, self.page, &input, rows, input.bytes, budget)?;
+        let page_rows = self.rows.start - self.page_start..self.rows.end - self.page_start;
+        let (decoded, output) = loop {
+            let available = budget.available();
+            let inspection = budget.reserve(available, "count page inspection")?;
+            let measured = bounded_page_decode_bytes(
+                &data_type,
+                self.page,
+                page_rows.clone(),
+                input.bytes,
+                available,
+                |range| input.slice(range),
+                || budget.check_caller(),
+            );
+            drop(inspection);
+            match measured {
+                Ok(bytes) => break bytes,
+                Err(Error::Backpressure { message, .. }) => {
+                    if !budget.evict_index() {
+                        return Err(exhausted(message));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let output = budget.reserve(output, "count decoded column")?;
         let _workspace = budget.reserve(decoded, "count page decode workspace")?;
 
@@ -293,291 +308,5 @@ impl ColumnRead<'_> {
             _output: output,
             _input: input,
         })
-    }
-}
-
-fn decoded_bytes(
-    data_type: &DataType,
-    page: &PageInfo,
-    input: &EncodedPage,
-    rows: u64,
-    encoded: u64,
-    budget: &Arc<CountBudget>,
-) -> Result<(u64, u64)> {
-    let width = data_type.primitive_width().or_else(|| match data_type {
-        DataType::Boolean => Some(1),
-        DataType::FixedSizeBinary(width) => usize::try_from(*width).ok(),
-        _ => None,
-    });
-    let levels = page.num_rows.saturating_mul(8);
-    let (variable_output, dictionary) = match &page.encoding {
-        PageEncoding::Legacy(_) if width.is_some() => (0, 0),
-        PageEncoding::Legacy(encoding) => (legacy_variable_bytes(encoding, encoded)?, 0),
-        PageEncoding::Structural(layout) => match &layout.layout {
-            Some(Layout::MiniBlockLayout(layout))
-                if layout.repetition_index_depth == 0 && layout.num_items <= page.num_rows =>
-            {
-                if width.is_some() && layout.dictionary.is_none() {
-                    (0, 0)
-                } else if let Some(dictionary) = layout.dictionary.as_ref() {
-                    let buffers =
-                        MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, layout)?;
-                    let (start, size) = buffers.dictionary.ok_or_else(|| {
-                        Error::corrupt_file_named("count data page", "missing dictionary")
-                    })?;
-                    let bytes = input.slice(start..start + size)?;
-                    let (decoded, largest) = count_dictionary(
-                        dictionary,
-                        bytes,
-                        layout.num_dictionary_items,
-                        width,
-                        budget,
-                    )?;
-                    (largest.saturating_mul(rows), decoded)
-                } else {
-                    (
-                        variable_bytes(layout.value_compression.as_ref(), encoded)?,
-                        0,
-                    )
-                }
-            }
-            Some(Layout::FullZipLayout(layout))
-                if layout.bits_rep == 0 && u64::from(layout.num_items) <= page.num_rows =>
-            {
-                let output = if width.is_some() {
-                    0
-                } else {
-                    variable_bytes(layout.value_compression.as_ref(), encoded)?
-                };
-                (output, 0)
-            }
-            Some(Layout::ConstantLayout(layout))
-                if layout.num_rep_values == 0 && layout.num_def_values <= page.num_rows =>
-            {
-                (0, 0)
-            }
-            _ => return Err(exhausted("count cannot bound the selected page layout")),
-        },
-        PageEncoding::Planar(_) => {
-            return Err(exhausted(
-                "count cannot bound the selected planar page layout",
-            ));
-        }
-    };
-    let row_bytes = width.map_or(9, |width| width as u64 + 1);
-    let output = rows
-        .saturating_add(1)
-        .saturating_mul(row_bytes)
-        .saturating_add(variable_output);
-    // Whole-page codec input, levels, expansion scratch, and a temporary
-    // copy while Arrow materializes the selected output.
-    let scratch = page
-        .num_rows
-        .saturating_mul(row_bytes)
-        .saturating_mul(3)
-        .saturating_add(levels.saturating_mul(3))
-        .saturating_add(dictionary)
-        .saturating_add(encoded.saturating_mul(2))
-        .saturating_add(output.saturating_mul(2));
-    Ok((scratch, output))
-}
-
-fn variable_bytes(encoding: Option<&CompressiveEncoding>, encoded: u64) -> Result<u64> {
-    match encoding.and_then(|value| value.compression.as_ref()) {
-        Some(Compression::Variable(layout)) if layout.values.is_none() => Ok(encoded),
-        // Each FSST code expands to one symbol of at most eight bytes.
-        Some(Compression::Fsst(_)) => Ok(encoded.saturating_mul(8)),
-        _ => Err(exhausted(
-            "count cannot bound this variable-width page codec",
-        )),
-    }
-}
-
-fn legacy_variable_bytes(
-    encoding: &lance_encoding::format::pb::ArrayEncoding,
-    encoded: u64,
-) -> Result<u64> {
-    use lance_encoding::format::pb::{array_encoding::ArrayEncoding, nullable::Nullability};
-    let missing = || exhausted("count legacy page has no value encoding");
-    match encoding.array_encoding.as_ref() {
-        Some(ArrayEncoding::Binary(layout))
-            if matches!(
-                layout.bytes.as_deref().and_then(|bytes| bytes.array_encoding.as_ref()),
-                Some(ArrayEncoding::Flat(bytes)) if bytes.compression.is_none()
-            ) =>
-        {
-            Ok(encoded)
-        }
-        Some(ArrayEncoding::Fsst(layout)) => {
-            legacy_variable_bytes(layout.binary.as_deref().ok_or_else(missing)?, encoded)
-                .map(|raw| raw.saturating_mul(8))
-        }
-        Some(ArrayEncoding::Nullable(layout)) => match layout.nullability.as_ref() {
-            Some(Nullability::NoNulls(values)) => {
-                legacy_variable_bytes(values.values.as_deref().ok_or_else(missing)?, encoded)
-            }
-            Some(Nullability::SomeNulls(values)) => {
-                legacy_variable_bytes(values.values.as_deref().ok_or_else(missing)?, encoded)
-            }
-            Some(Nullability::AllNulls(_)) => Ok(0),
-            None => Err(missing()),
-        },
-        _ => Err(exhausted(
-            "count cannot bound this legacy variable-width page codec",
-        )),
-    }
-}
-
-fn count_dictionary(
-    encoding: &CompressiveEncoding,
-    bytes: Bytes,
-    entries: u64,
-    fixed_width: Option<usize>,
-    budget: &Arc<CountBudget>,
-) -> Result<(u64, u64)> {
-    let (decoded, codec_memory) = match encoding.compression.as_ref() {
-        Some(Compression::General(general)) => {
-            let compression = general.compression.ok_or_else(|| {
-                Error::corrupt_file_named("count dictionary", "missing block compressor")
-            })?;
-            let scheme = CompressionScheme::try_from(compression.scheme())?;
-            let compressor = GeneralBufferCompressor::get_compressor(CompressionConfig::new(
-                scheme,
-                compression.level,
-            ))?;
-            if scheme == CompressionScheme::Zstd
-                && compressor
-                    .exact_decompressed_size_of_value(&bytes)
-                    .is_none()
-            {
-                raw_zstd_size(&bytes, budget)?
-            } else {
-                (
-                    compressor
-                        .decompressed_size_of_value(&bytes)
-                        .ok_or_else(|| exhausted("count cannot bound the dictionary frame"))?,
-                    0,
-                )
-            }
-        }
-        _ => match fixed_width {
-            Some(width) => (entries.saturating_mul(width as u64), 0),
-            None => (variable_bytes(Some(encoding), bytes.len() as u64)?, 0),
-        },
-    };
-    let dictionary_workspace = decoded
-        .saturating_mul(4)
-        .saturating_add(entries.saturating_add(1).saturating_mul(32))
-        .saturating_add(codec_memory);
-    if fixed_width.is_some() {
-        return Ok((dictionary_workspace, 0));
-    }
-    let _memory = budget.reserve(dictionary_workspace, "count dictionary inspection")?;
-    let decoder = DefaultDecompressionStrategy::default().create_block_decompressor(encoding)?;
-    let dictionary = decoder.decompress(Some(LanceBuffer::from_bytes(bytes, 1)), entries)?;
-    let DataBlock::VariableWidth(dictionary) = dictionary else {
-        return Err(exhausted(
-            "count cannot bound the decoded dictionary layout",
-        ));
-    };
-    let offset_width = match dictionary.bits_per_offset {
-        32 => 4,
-        64 => 8,
-        _ => return Err(exhausted("count cannot bound dictionary offsets")),
-    };
-    let expected = entries
-        .saturating_add(1)
-        .saturating_mul(offset_width as u64);
-    if dictionary.offsets.len() as u64 != expected {
-        return Err(Error::corrupt_file_named(
-            "count dictionary",
-            "invalid offset buffer",
-        ));
-    }
-    let mut offsets = dictionary
-        .offsets
-        .as_ref()
-        .chunks_exact(offset_width)
-        .map(|offset| {
-            if offset_width == 4 {
-                u64::from(u32::from_le_bytes(offset.try_into().unwrap()))
-            } else {
-                u64::from_le_bytes(offset.try_into().unwrap())
-            }
-        });
-    let mut last = offsets.next().unwrap_or(0);
-    if last != 0 {
-        return Err(Error::corrupt_file_named(
-            "count dictionary",
-            "nonzero first offset",
-        ));
-    }
-    let mut largest = 0;
-    for offset in offsets {
-        if offset < last || offset > dictionary.data.len() as u64 {
-            return Err(Error::corrupt_file_named(
-                "count dictionary",
-                "invalid value offset",
-            ));
-        }
-        largest = largest.max(offset - last);
-        last = offset;
-    }
-    Ok((dictionary_workspace, largest))
-}
-
-fn raw_zstd_size(bytes: &[u8], budget: &Arc<CountBudget>) -> Result<(u64, u64)> {
-    // Legacy frames may omit decoded length. Verify the window and count
-    // output through a bounded buffer before the normal decoder allocates.
-    const WINDOW_LOG: u32 = 23;
-    const CODEC_MEMORY: u64 = 4 << WINDOW_LOG;
-    let _workspace = budget.reserve(CODEC_MEMORY, "count Zstd frame inspection")?;
-    let limit = budget.available() / 4;
-    let mut decoder = zstd::stream::read::Decoder::new(bytes)?;
-    decoder.window_log_max(WINDOW_LOG)?;
-    let mut buffer = [0u8; 32 * 1024];
-    let mut decoded = 0u64;
-    loop {
-        budget.check_caller()?;
-        let read = decoder
-            .read(&mut buffer)
-            .map_err(|_| exhausted("count could not bound the Zstd frame window"))?;
-        if read == 0 {
-            return Ok((decoded, CODEC_MEMORY));
-        }
-        decoded = decoded.saturating_add(read as u64);
-        if decoded > limit {
-            return Err(exhausted("count Zstd frame exceeds the read budget"));
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn raw_zstd_frames_without_content_size_have_a_bounded_size_pass() {
-        let payload = vec![b'a'; 128 * 1024];
-        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
-        encoder.include_contentsize(false).unwrap();
-        encoder.write_all(&payload).unwrap();
-        let encoded = encoder.finish().unwrap();
-        assert_eq!(
-            zstd::zstd_safe::get_frame_content_size(&encoded).unwrap(),
-            None
-        );
-
-        let session = crate::session::Session::default().with_read_memory_limit(64 << 20);
-        let budget = CountBudget::from_session(&session).unwrap();
-        assert_eq!(
-            raw_zstd_size(&encoded, &budget).unwrap().0,
-            payload.len() as u64
-        );
-
-        let memory = budget.reserve(32 << 20, "another count unit").unwrap();
-        assert!(raw_zstd_size(&encoded, &budget).is_err());
-        drop(memory);
     }
 }

@@ -270,7 +270,6 @@ mod tests {
     #[tokio::test]
     async fn native_metadata_read_drains_submitted_chunks_on_error() {
         use arrow_array::{Int32Array, RecordBatch};
-        use datafusion::prelude::{SessionConfig, SessionContext};
         use lance_file::version::ConcreteFileVersion;
         use lance_file::versions::v2_0::Writer;
         use lance_file::writer::FileWriterOptions;
@@ -313,9 +312,8 @@ mod tests {
         let (first, fail_first) = controls.hold_range_at(schema_start);
         let (second, release_second) = controls.hold_range_at(schema_start + (1 << 20));
         let (caller, cancellation) = watch::channel(());
-        let config = SessionConfig::new().with_extension(Arc::new(cancellation));
-        let session = session.with_datafusion_session(SessionContext::new_with_config(config));
-        let budget = CountBudget::from_session(&session).unwrap();
+        let budget =
+            CountBudget::with_indexes(&session, Some(cancellation), Default::default()).unwrap();
         let mut read = tokio::spawn({
             let budget = budget.clone();
             async move { read_current(store, &path, &budget).await }
@@ -341,8 +339,6 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_count_drains_stat_without_starting_the_footer_read() {
-        use datafusion::prelude::{SessionConfig, SessionContext};
-
         let (store, base, controls) = failing_memory_store().await;
         let path = base.join("count.lance");
         store
@@ -353,11 +349,9 @@ mod tests {
         let (entered, release) = controls.hold_next_head();
 
         let (caller, cancellation) = watch::channel(());
-        let cfg = SessionConfig::new().with_extension(Arc::new(cancellation));
-        let session = Session::default()
-            .with_read_memory_limit(1024)
-            .with_datafusion_session(SessionContext::new_with_config(cfg));
-        let budget = CountBudget::from_session(&session).unwrap();
+        let session = Session::default().with_read_memory_limit(1024);
+        let budget =
+            CountBudget::with_indexes(&session, Some(cancellation), Default::default()).unwrap();
         let read = tokio::spawn({
             let budget = budget.clone();
             async move { read_current(store, &path, &budget).await }

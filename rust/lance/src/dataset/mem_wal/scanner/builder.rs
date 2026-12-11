@@ -22,6 +22,7 @@ use lance_core::{Error, Result, is_system_column};
 use lance_datafusion::expr::safe_coerce_scalar;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_linalg::distance::DistanceType;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::collector::{InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceCollector};
@@ -235,6 +236,7 @@ pub struct LsmScanner {
     /// Session for opening SSTables (shares the base's caches).
     /// Defaults to the base table's session.
     session: Option<Arc<Session>>,
+    bounded_count_caller: Option<watch::Receiver<()>>,
     /// Store params for opening SSTables, reusing the base dataset's
     /// store. Defaults to the base table's params.
     store_params: Option<ObjectStoreParams>,
@@ -293,6 +295,7 @@ impl LsmScanner {
             with_memtable_gen: false,
             pk_columns,
             session,
+            bounded_count_caller: None,
             store_params,
             sstable_cache: None,
             warmer: None,
@@ -342,6 +345,7 @@ impl LsmScanner {
             with_memtable_gen: false,
             pk_columns,
             session: None,
+            bounded_count_caller: None,
             store_params: None,
             sstable_cache: None,
             warmer: None,
@@ -416,6 +420,18 @@ impl LsmScanner {
     pub fn with_session(mut self, session: Arc<Session>) -> Self {
         self.session = Some(session);
         self
+    }
+
+    /// Enable budgeted count and membership on a pinned fresh-tier view.
+    ///
+    /// Set the session read budget and the watermark for each shard first.
+    /// The caller closes the channel when the operation can no longer return
+    /// a result. Existing scan plans and explicit membership cuts are unchanged.
+    #[doc(hidden)]
+    pub fn with_bounded_wal_count(mut self, caller: watch::Receiver<()>) -> Result<Self> {
+        self.bounded_count_caller = Some(caller);
+        self.strict_count_session()?;
+        Ok(self)
     }
 
     /// Set the store params used to open SSTables. Defaults to the
@@ -939,12 +955,13 @@ impl LsmScanner {
 
     /// Count the number of rows that match the query.
     pub async fn count_rows(&self) -> Result<u64> {
-        if let Some(session) = self.strict_count_session() {
+        if let Some((session, caller)) = self.strict_count_session()? {
             let collector = self.build_collector();
             let schema = self.schema();
             validate_projection_names(self.projection.as_deref(), &schema, &[])?;
             let read = super::count::CountRead::new(
                 session,
+                caller.clone(),
                 self.store_params.as_ref(),
                 collector.collect()?,
                 &self.pk_columns,
@@ -1003,10 +1020,11 @@ impl LsmScanner {
     ) -> Result<Vec<bool>> {
         let sources = self.build_collector().collect()?;
         if watermarks.is_none()
-            && let Some(session) = self.strict_count_session()
+            && let Some((session, caller)) = self.strict_count_session()?
         {
             let read = super::count::CountRead::new(
                 session,
+                caller.clone(),
                 self.store_params.as_ref(),
                 sources,
                 &self.pk_columns,
@@ -1060,16 +1078,39 @@ impl LsmScanner {
         Ok(contained)
     }
 
-    fn strict_count_session(&self) -> Option<&Session> {
-        let session = self.session.as_deref()?;
-        (matches!(&self.base, BaseSource::PathOnly(_))
-            && !self.watermarks.is_empty()
-            && !self.pk_columns.is_empty()
-            && !self.search.has_search()
-            && self.limit.is_none()
-            && self.offset.is_none()
-            && super::count::opted_in(session))
-        .then_some(session)
+    fn strict_count_session(&self) -> Result<Option<(&Session, &watch::Receiver<()>)>> {
+        let Some(caller) = &self.bounded_count_caller else {
+            return Ok(None);
+        };
+        let Some(session) = self
+            .session
+            .as_deref()
+            .filter(|session| session.read_budget().is_some())
+        else {
+            return Err(Error::invalid_input(
+                "bounded WAL count requires a session read budget",
+            ));
+        };
+        if !matches!(&self.base, BaseSource::PathOnly(_))
+            || self.watermarks.is_empty()
+            || self
+                .shard_snapshots
+                .iter()
+                .any(|shard| !self.watermarks.contains_key(&shard.shard_id))
+            || self
+                .in_memory_memtables
+                .keys()
+                .any(|shard| !self.watermarks.contains_key(shard))
+            || self.pk_columns.is_empty()
+            || self.search.has_search()
+            || self.limit.is_some()
+            || self.offset.is_some()
+        {
+            return Err(Error::invalid_input(
+                "bounded WAL count requires a pinned keyed fresh-tier scan without search, limit or offset",
+            ));
+        }
+        Ok(Some((session, caller)))
     }
 
     /// Build the data source collector.
