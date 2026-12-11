@@ -365,7 +365,7 @@ mod tests {
     use datafusion_common::ScalarValue;
     use lance_core::cache::{
         CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema, KeyBuilder,
-        LanceCache, WeakLanceCache,
+        LanceCache, QuickCacheBackend, WeakLanceCache,
     };
     use lance_core::deepsize::DeepSizeOf;
     use lance_datafusion_exec::datagen::DatafusionDatagenExt;
@@ -825,8 +825,14 @@ mod tests {
         }
 
         const PARTS: u32 = 32;
+        // Use Quick for the ownership check because Moka can defer dropping
+        // invalidated entries even after the cache is dropped.
+        let index_cache =
+            LanceCache::with_backend(Arc::new(QuickCacheBackend::with_shared_capacity(64 << 20)));
+        let metadata_cache = Arc::new(LanceCache::with_backend(Arc::new(
+            QuickCacheBackend::with_capacity(64 << 20),
+        )));
         let object_store = Arc::new(ObjectStore::memory());
-        let metadata_cache = Arc::new(LanceCache::with_capacity(64 << 20));
         let store = Arc::new(LanceIndexStore::new(
             object_store.clone(),
             Path::default(),
@@ -863,10 +869,8 @@ mod tests {
         .await
         .unwrap();
 
-        // 1) With a large index_cache, partition readers are cached as weighted entries
-        //    outside BTreeIndexState, and clearing index_cache + metadata_cache releases all
-        //    file metadata even while BTreeIndexState stays alive.
-        let index_cache = LanceCache::with_capacity(64 << 20);
+        // With a large index cache, partition readers have their own weighted
+        // entries, and file metadata is released while BTreeIndexState stays alive.
         let index = BTreeIndex::load(store.clone(), None, &index_cache, true)
             .await
             .unwrap();
@@ -911,9 +915,6 @@ mod tests {
         index_cache.clear().await;
         metadata_cache.clear().await;
         assert_eq!(index_cache.size_bytes().await, 0);
-        // Drop both caches and the store while keeping `state` alive so moka's
-        // lazy invalidation cannot retain entries and only `state` could hold
-        // any metadata references.
         drop(index_cache);
         drop(store);
         drop(metadata_cache);
@@ -923,13 +924,12 @@ mod tests {
             .count();
         assert_eq!(
             retained_after_drop, 0,
-            "BTreeIndexState must not retain file metadata once caches are dropped"
+            "partition metadata must be released while BTreeIndexState is still alive"
         );
         // Keep `state` alive across the assertion to prove it holds no readers.
         assert_eq!(state.deep_size_of(), state_size_before);
 
-        // 2) With a small bounded index_cache, scanning all 32 partitions evicts older
-        //    partition readers rather than growing beyond the cache capacity.
+        // A small Moka index cache must stay within its budget across all partitions.
         let small_budget = (total_metadata_bytes / 4).max(4096);
         let small_cache = LanceCache::with_capacity(small_budget);
         let store = Arc::new(LanceIndexStore::new(
