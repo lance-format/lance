@@ -21,7 +21,6 @@ use arrow_array::{
     UInt64Array,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use async_trait::async_trait;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -32,6 +31,7 @@ use lance_core::{
     ROW_ADDR, ROW_ID,
     datatypes::{Field, LogicalType, Schema, format_field_path, parse_field_path},
 };
+use lance_derive::async_trait;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::progress::IndexBuildProgress;
@@ -150,7 +150,7 @@ pub(crate) async fn bind_document_columns(
     )
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_index::scalar::lance_format::FtsDocumentColumns for DatasetDocumentColumns {
     fn schema(&self, documents: &ArrowSchema) -> Arc<ArrowSchema> {
         let mut fields = documents.fields.iter().cloned().collect::<Vec<_>>();
@@ -2701,7 +2701,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl IndexBuildProgress for PauseBeforePartitionWrites {
         fn copy_observer(&self) -> Option<&dyn lance_io::object_store::CopyObserver> {
             Some(self)

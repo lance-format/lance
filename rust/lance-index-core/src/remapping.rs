@@ -15,9 +15,9 @@ use std::sync::Arc;
 use roaring::RoaringBitmap;
 
 use arrow_array::{Array, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
-use async_trait::async_trait;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_select::{RowAddrSelection, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringTreemap;
 

@@ -9,7 +9,7 @@ use arrow_array::builder::StringDictionaryBuilder;
 use arrow_array::types::{Int8Type, Int32Type};
 use arrow_array::{ArrayRef, Int32Array, LargeBinaryArray, ListArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-use async_trait::async_trait;
+use lance_derive::async_trait;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_encoding::encoder::{EncodingOptions, default_encoding_strategy, encode_batch};
 use lance_file::previous::writer::{

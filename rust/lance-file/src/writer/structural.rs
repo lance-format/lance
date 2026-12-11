@@ -1778,7 +1778,7 @@ mod eager_tests {
 
         use arrow_array::{Int32Array, RecordBatch};
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-        use async_trait::async_trait;
+        use lance_derive::async_trait;
         use lance_io::object_writer::WriteResult;
         use lance_io::traits::Writer as ObjectWriterTrait;
         use tokio::io::AsyncWrite;
@@ -1883,7 +1883,7 @@ mod eager_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::task::{Context, Poll};
 
-        use async_trait::async_trait;
+        use lance_derive::async_trait;
         use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
         use lance_io::traits::Writer as ObjectWriterTrait;
@@ -2028,7 +2028,7 @@ mod eager_tests {
 
         use arrow_array::Int32Array;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-        use async_trait::async_trait;
+        use lance_derive::async_trait;
         use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
         use lance_io::traits::Writer as ObjectWriterTrait;

@@ -4910,6 +4910,7 @@ dependencies = [
  "lance-core",
  "lance-datafusion",
  "lance-datagen",
+ "lance-derive",
  "lance-encoding",
  "lance-file",
  "lance-geo",
@@ -5077,6 +5078,7 @@ dependencies = [
  "lance-core",
  "lance-datafusion-exec",
  "lance-datagen",
+ "lance-derive",
  "lance-jsonb",
  "log",
  "pin-project",
@@ -5106,6 +5108,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datagen",
+ "lance-derive",
  "lance-io",
  "lance-jsonb",
  "log",
@@ -5139,6 +5142,7 @@ dependencies = [
 name = "lance-derive"
 version = "16.0.0-beta.13"
 dependencies = [
+ "async-trait",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5233,6 +5237,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datagen",
+ "lance-derive",
  "lance-encoding",
  "lance-io",
  "lance-testing",
@@ -5275,6 +5280,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datafusion-exec",
+ "lance-derive",
  "lance-index",
  "lance-index-core",
  "lance-io",
@@ -5338,9 +5344,11 @@ dependencies = [
  "lance-datafusion",
  "lance-datafusion-exec",
  "lance-datagen",
+ "lance-derive",
  "lance-encoding",
  "lance-file",
  "lance-index-core",
+ "lance-index-utils",
  "lance-io",
  "lance-jsonb",
  "lance-linalg",
@@ -5390,6 +5398,7 @@ dependencies = [
  "datafusion-expr",
  "futures",
  "lance-core",
+ "lance-derive",
  "lance-io",
  "lance-select",
  "prost-types",
@@ -5397,6 +5406,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "lance-index-utils"
+version = "16.0.0-beta.13"
+dependencies = [
+ "lance-index-core",
+ "lance-select",
+ "roaring",
+ "rstest",
 ]
 
 [[package]]
@@ -5419,6 +5438,7 @@ dependencies = [
  "http 1.5.0",
  "io-uring",
  "lance-core",
+ "lance-derive",
  "lance-namespace",
  "lance-testing",
  "libc",
@@ -5510,6 +5530,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "lance-core",
+ "lance-derive",
  "lance-namespace-reqwest-client",
  "serde",
  "serde_json",
@@ -5526,6 +5547,7 @@ dependencies = [
  "dashmap",
  "datafusion",
  "lance",
+ "lance-derive",
  "lance-namespace",
  "lance-namespace-impls",
  "tempfile",
@@ -5553,6 +5575,7 @@ dependencies = [
  "hmac 0.12.1",
  "lance",
  "lance-core",
+ "lance-derive",
  "lance-index",
  "lance-io",
  "lance-linalg",
@@ -5637,6 +5660,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datagen",
+ "lance-derive",
  "lance-file",
  "lance-io",
  "lance-select",
@@ -5687,6 +5711,7 @@ dependencies = [
  "lance-arrow",
  "lance-core",
  "lance-datagen",
+ "lance-derive",
  "lance-encoding",
  "lance-file",
  "lance-io",

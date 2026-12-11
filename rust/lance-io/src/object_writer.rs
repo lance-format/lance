@@ -10,10 +10,10 @@ use std::time::Instant;
 
 use crate::object_store::ObjectStore as LanceObjectStore;
 use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use lance_derive::async_trait;
 use object_store::{MultipartUpload, ObjectStoreExt, PutMode};
 use object_store::{ObjectStore, path::Path};
 use tokio::io::{AsyncWrite, AsyncWriteExt};

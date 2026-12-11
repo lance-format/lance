@@ -2847,6 +2847,7 @@ class LanceDataset(pa.dataset.Dataset):
         *,
         conflict_retries: int = 10,
         retry_timeout: timedelta = timedelta(seconds=30),
+        commit_message: Optional[str] = None,
     ) -> DeleteResult:
         """
         Delete rows from the dataset.
@@ -2867,6 +2868,9 @@ class LanceDataset(pa.dataset.Dataset):
             the operation before giving up. At least one attempt will be made,
             regardless of how long it takes to complete. Subsequent attempts will be
             cancelled once this timeout is reached. Default is 30 seconds.
+        commit_message : str, optional
+            Message to store on the delete transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Returns
         -------
@@ -2880,7 +2884,7 @@ class LanceDataset(pa.dataset.Dataset):
         >>> import pyarrow as pa
         >>> table = pa.table({"a": [1, 2, 3], "b": ["a", "b", "c"]})
         >>> dataset = lance.write_dataset(table, "example")
-        >>> dataset.delete("a = 1 or b in ('a', 'b')")
+        >>> dataset.delete("a = 1 or b in ('a', 'b')", commit_message="Remove matches")
         {'num_deleted_rows': 2}
         """
         _check_non_negative("conflict_retries", conflict_retries)
@@ -2889,7 +2893,9 @@ class LanceDataset(pa.dataset.Dataset):
             if isinstance(predicate, pa.compute.Expression)
             else predicate
         )
-        return self._ds.delete(encoded_predicate, conflict_retries, retry_timeout)
+        return self._ds.delete(
+            encoded_predicate, conflict_retries, retry_timeout, commit_message
+        )
 
     def truncate_table(self) -> None:
         """

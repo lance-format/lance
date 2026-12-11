@@ -12,6 +12,82 @@ use lance_core::FenceReason;
 use rstest::rstest;
 
 #[rstest]
+#[case::flush_commit(Duration::ZERO)]
+#[case::grace_sweep(Duration::from_secs(600))]
+#[tokio::test]
+async fn reader_bytes_remain_accounted_after_retirement(#[case] grace: Duration) {
+    let (store, base_path, base_uri, _temp) = create_local_store().await;
+    let config = freeze_fence_test_config(Uuid::new_v4()).with_frozen_memtable_grace(grace);
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        config,
+        create_pk_test_schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    writer.put(vec![null_name_batch()]).await.unwrap();
+    let InMemoryMemTableRef {
+        batch_store,
+        index_store,
+        ..
+    } = writer.active_memtable_ref().await.unwrap();
+    let batch_bytes = batch_store.retained_bytes();
+    let index_bytes = index_store.resident_bytes();
+    assert!(batch_bytes > 0 && index_bytes > 0);
+    let batch_reader = tokio::spawn(async move {
+        std::future::pending::<()>().await;
+        drop(batch_store);
+    });
+
+    writer
+        .force_freeze_active()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    writer.wait_for_flush_drain().await.unwrap();
+    let memory = writer.memory();
+    let unflushed = memory.unflushed_bytes();
+    if !grace.is_zero() {
+        assert!(memory.grace_bytes() >= batch_bytes + index_bytes);
+        let WriterMode::MemTable {
+            state,
+            writer_state,
+            ..
+        } = &writer.mode
+        else {
+            unreachable!();
+        };
+        // Run the sweeper at expiration without waiting out the window.
+        sweep_expired_frozen(state, &writer_state.memory, Duration::ZERO).await;
+    }
+    assert!(
+        writer
+            .in_memory_memtable_refs()
+            .await
+            .unwrap()
+            .frozen
+            .is_empty()
+    );
+    assert_eq!(memory.grace_bytes(), 0);
+    assert_eq!(
+        memory.retained_bytes(),
+        unflushed + batch_bytes + index_bytes
+    );
+
+    batch_reader.abort();
+    assert!(batch_reader.await.unwrap_err().is_cancelled());
+    assert_eq!(memory.retained_bytes(), unflushed + index_bytes);
+    drop(index_store);
+    assert_eq!(memory.retained_bytes(), unflushed);
+    writer.close().await.unwrap();
+}
+
+#[rstest]
 #[case::parked_in_controller(false)]
 #[case::waiting_for_state_lock(true)]
 #[tokio::test]
@@ -23,7 +99,7 @@ async fn test_poison_interrupts_write_admission(#[case] release_admission: bool)
         exited: tokio::sync::Notify,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BackpressureController for ParkedController {
         async fn maybe_apply_backpressure(&self, _shard: ShardMemory) -> Result<()> {
             self.entered.notify_one();

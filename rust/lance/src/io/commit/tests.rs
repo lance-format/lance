@@ -920,7 +920,7 @@ async fn test_custom_commit() {
         locked_version: Arc<Mutex<Option<u64>>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLock for CustomCommitHandler {
         type Lease = CustomCommitLease;
 
@@ -941,7 +941,7 @@ async fn test_custom_commit() {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLease for CustomCommitLease {
         async fn release(&self, _success: bool) -> std::result::Result<(), CommitError> {
             let mut locked_version = self.locked_version.lock().unwrap();
@@ -967,7 +967,7 @@ struct InjectForeignCommitHandler {
     foreign: Mutex<Option<(Manifest, lance_table::format::Transaction)>>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for InjectForeignCommitHandler {
     fn is_manifest_write_once(&self) -> bool {
         RenameCommitHandler.is_manifest_write_once()
@@ -1724,7 +1724,7 @@ async fn test_bad_concurrent_config_writes() {
 #[derive(Debug)]
 struct FailingCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for FailingCommitHandler {
     fn is_version_not_found_definitive(&self) -> bool {
         true
@@ -1905,7 +1905,7 @@ struct ConcurrentCommitHandler {
     barrier: tokio::sync::Barrier,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for ConcurrentCommitHandler {
     fn is_manifest_write_once(&self) -> bool {
         RenameCommitHandler.is_manifest_write_once()
@@ -2429,7 +2429,7 @@ async fn foreign_create_keeps_files_when_a_delayed_write_can_still_land(#[case] 
         lock_backed: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitHandler for CompetingCreate {
         fn is_manifest_write_once(&self) -> bool {
             self.pending.is_manifest_write_once()
@@ -2632,7 +2632,7 @@ struct TransactionIdRecordingCommitHandler {
     conflict_first_attempt: bool,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for TransactionIdRecordingCommitHandler {
     fn is_version_not_found_definitive(&self) -> bool {
         true
@@ -2705,7 +2705,7 @@ struct ForwardingCommitHandler {
     inner: Arc<dyn CommitHandler>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for ForwardingCommitHandler {
     async fn commit(
         &self,
@@ -2897,7 +2897,7 @@ struct InlineRecordingCommitHandler {
     inline: Mutex<Vec<bool>>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for InlineRecordingCommitHandler {
     async fn commit(
         &self,
@@ -3456,7 +3456,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
 #[derive(Debug)]
 struct ConflictOnFailedWrite;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitLock for ConflictOnFailedWrite {
     type Lease = Self;
 
@@ -3465,7 +3465,7 @@ impl CommitLock for ConflictOnFailedWrite {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitLease for ConflictOnFailedWrite {
     async fn release(&self, success: bool) -> std::result::Result<(), CommitError> {
         if success {
@@ -3483,7 +3483,7 @@ fn delayed_manifest_path(path: &Path) -> Path {
 #[derive(Debug)]
 struct LockWithDelayedManifestWrite;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for LockWithDelayedManifestWrite {
     fn is_version_not_found_definitive(&self) -> bool {
         ConflictOnFailedWrite.is_version_not_found_definitive()

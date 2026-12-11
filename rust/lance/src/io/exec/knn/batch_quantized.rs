@@ -117,7 +117,7 @@ fn prefer_independent(assignments: usize, cold_partitions: usize, workers: usize
 /// segment's ready mask across every partition and query chunk.
 struct PreparedSegmentMask(Arc<RowAddrMask>);
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl PreFilter for PreparedSegmentMask {
     async fn wait_for_ready(&self) -> crate::Result<()> {
         Ok(())

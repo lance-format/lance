@@ -1090,7 +1090,7 @@ async fn test_recovered_blob_target_requires_freeze_admission_before_delete() {
     #[derive(Debug)]
     struct DenyFreeze;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BackpressureController for DenyFreeze {
         async fn maybe_apply_backpressure(&self, shard: ShardMemory) -> Result<()> {
             assert!(shard.freeze_required());

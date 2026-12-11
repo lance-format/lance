@@ -7,7 +7,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use async_trait::async_trait;
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::RequestId;
@@ -18,6 +17,7 @@ use aws_sdk_dynamodb::operation::{
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, DeleteRequest, KeyType, WriteRequest,
 };
+use lance_derive::async_trait;
 use object_store::path::Path;
 use snafu::OptionExt;
 use tokio::sync::RwLock;

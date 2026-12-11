@@ -64,6 +64,7 @@ serde = { workspace = true, optional = true }
 
 # Common dependencies
 async-trait.workspace = true
+lance-derive.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 serde_json = { workspace = true }

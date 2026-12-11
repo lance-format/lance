@@ -2219,13 +2219,14 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature=(predicate, conflict_retries=None, retry_timeout=None))]
+    #[pyo3(signature=(predicate, conflict_retries=None, retry_timeout=None, commit_message=None))]
     fn delete(
         &mut self,
         py: Python<'_>,
         predicate: &Bound<'_, PyAny>,
         conflict_retries: Option<u32>,
         retry_timeout: Option<std::time::Duration>,
+        commit_message: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         let mut builder = if let Ok(sql) = predicate.cast::<PyString>() {
             DeleteBuilder::new(self.ds.clone(), sql.to_str()?)
@@ -2244,6 +2245,13 @@ impl Dataset {
 
         if let Some(timeout) = retry_timeout {
             builder = builder.retry_timeout(timeout);
+        }
+
+        if let Some(message) = commit_message {
+            builder = builder.with_transaction_properties(HashMap::from([(
+                LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                message,
+            )]));
         }
 
         let result = rt()

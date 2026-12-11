@@ -3,7 +3,7 @@
 
 //! Add an index segment.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState, reject_frag_reuse_history};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest, reject_frag_reuse_history};
 use super::footprint::IndexIdentity;
 use super::proto::{non_empty, required};
 use super::{FieldRef, Footprint, Ref};
@@ -169,7 +169,7 @@ impl AddIndexSegment {
         self.parts
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         reject_frag_reuse_history("AddIndexSegment", &self.parts.name)?;
         let fields = self
             .parts
@@ -302,7 +302,7 @@ impl AddIndexSegment {
     fn resolve_coverage(
         &self,
         fragments: &[Ref],
-        state: &ApplyState,
+        state: &WorkingManifest,
     ) -> ApplyResult<RoaringBitmap> {
         fragments
             .iter()

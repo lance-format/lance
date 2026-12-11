@@ -70,7 +70,7 @@ pub enum CommitHandlerType {
     Unsafe,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
 
@@ -922,7 +922,7 @@ mod tests {
     #[derive(Debug)]
     struct DummyProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for DummyProvider {
         async fn new_store(
             &self,
@@ -936,7 +936,7 @@ mod tests {
     #[derive(Debug)]
     struct StableStorageOptionsProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl StorageOptionsProvider for StableStorageOptionsProvider {
         async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
             Ok(None)
@@ -950,7 +950,7 @@ mod tests {
     #[derive(Debug)]
     struct SchedulerModeIgnoringStoreProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for SchedulerModeIgnoringStoreProvider {
         async fn new_store(
             &self,
@@ -964,7 +964,7 @@ mod tests {
     /// A lister that exists only to be handed to a wrapper.
     struct StubLister;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl PaginatedListStore for StubLister {
         async fn list_paginated(
             &self,
@@ -979,7 +979,7 @@ mod tests {
     #[derive(Debug)]
     struct PaginatedProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for PaginatedProvider {
         async fn new_store(
             &self,
@@ -1290,7 +1290,7 @@ mod tests {
         fail: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for SlowProvider {
         async fn new_store(
             &self,
@@ -1534,7 +1534,7 @@ mod tests {
             _registry: Arc<ObjectStoreRegistry>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl StorageOptionsProvider for RegistryHoldingStorageOptionsProvider {
             async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
                 Ok(None)
@@ -1593,7 +1593,7 @@ mod tests {
     #[derive(Debug)]
     struct UnsafeMemoryProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for UnsafeMemoryProvider {
         async fn new_store(
             &self,

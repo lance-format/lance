@@ -977,7 +977,7 @@ pub enum InitialManifestPublication {
 /// This trait is also responsible for resolving where the manifests live.
 ///
 // TODO: pub(crate)
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
     /// A successful commit returns the generation from the final-path write.
@@ -1789,7 +1789,7 @@ static WARNED_ON_UNSAFE_COMMIT: AtomicBool = AtomicBool::new(false);
 /// This will log a warning the first time it is used.
 pub struct UnsafeCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 impl CommitHandler for UnsafeCommitHandler {
     fn is_version_not_found_definitive(&self) -> bool {
@@ -1854,7 +1854,7 @@ impl Debug for UnsafeCommitHandler {
 }
 
 /// A commit implementation that uses a lock to prevent conflicting writes.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait CommitLock: Debug {
     type Lease: CommitLease;
 
@@ -1873,7 +1873,7 @@ pub trait CommitLock: Debug {
     async fn lock(&self, version: u64) -> std::result::Result<Self::Lease, CommitError>;
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait CommitLease: Send + Sync {
     /// Return the lease, indicating whether the commit was successful.
     ///
@@ -1934,7 +1934,7 @@ impl<L: CommitLease + 'static> Drop for LeaseGuard<L> {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl<T: CommitLock + Send + Sync> CommitHandler for T
 where
     T::Lease: 'static,
@@ -1999,7 +1999,7 @@ where
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl<T: CommitLock + Send + Sync> CommitHandler for Arc<T>
 where
     T::Lease: 'static,
@@ -2041,7 +2041,7 @@ where
 /// This only works for object stores that support atomic rename if not exist.
 pub struct RenameCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for RenameCommitHandler {
     fn uses_native_initial_publication(&self) -> bool {
         true
@@ -2131,7 +2131,7 @@ impl Debug for RenameCommitHandler {
 
 pub struct ConditionalPutCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
     fn uses_native_initial_publication(&self) -> bool {
         true
@@ -2243,7 +2243,7 @@ impl TencentCosCommitHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for TencentCosCommitHandler {
     fn check_can_commit(&self) -> Result<()> {
         Err(Self::write_error())
@@ -2316,12 +2316,12 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use async_trait::async_trait;
     use bytes::Bytes;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_core::utils::testing::{
         CountingObjectStore, ProxyObjectStore, ProxyObjectStorePolicy,
     };
+    use lance_derive::async_trait;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
         PutOptions, PutPayload, PutResult,
@@ -3076,7 +3076,7 @@ mod tests {
         released: Arc<AtomicBool>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLock for TrackingLock {
         type Lease = TrackingLease;
         async fn lock(&self, _version: u64) -> std::result::Result<Self::Lease, CommitError> {
@@ -3086,7 +3086,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLease for TrackingLease {
         async fn release(&self, _success: bool) -> std::result::Result<(), CommitError> {
             self.released
@@ -3109,7 +3109,7 @@ mod tests {
         released: Arc<AtomicBool>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLock for HangingReleaseLock {
         type Lease = HangingReleaseLease;
         async fn lock(&self, _version: u64) -> std::result::Result<Self::Lease, CommitError> {
@@ -3120,7 +3120,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLease for HangingReleaseLease {
         async fn release(&self, _success: bool) -> std::result::Result<(), CommitError> {
             // The first release (the explicit one) hangs, simulating a release

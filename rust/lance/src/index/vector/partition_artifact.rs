@@ -855,7 +855,7 @@ fn partition_artifact_read_batch_rows(code_width: usize, memory_limit: Option<u6
     byte_bounded_rows.min(BUCKET_BUFFER_ROWS as u32).max(1)
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ShuffleReader for PartitionArtifactShuffleReader {
     async fn read_partition(
         &self,

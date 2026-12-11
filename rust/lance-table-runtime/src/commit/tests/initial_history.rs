@@ -334,7 +334,7 @@ async fn local_initial_cannot_reuse_pruned_version(#[case] winner_v2: bool) {
 #[derive(Debug)]
 struct LandedWithDurabilityError;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for LandedWithDurabilityError {
     fn propagate_commit_error_after_success(&self) -> bool {
         false
@@ -422,7 +422,7 @@ async fn local_initial_reports_durability_error_without_reclaiming() {
 #[derive(Debug)]
 struct AlternateSchemeThenConflict;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for AlternateSchemeThenConflict {
     fn is_manifest_write_once(&self) -> bool {
         true

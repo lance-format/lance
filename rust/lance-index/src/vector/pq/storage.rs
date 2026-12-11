@@ -20,11 +20,11 @@ use arrow_array::{
     types::{Float32Type, UInt64Type},
 };
 use arrow_schema::{DataType, SchemaRef};
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::{
     reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
 };
@@ -2604,7 +2604,7 @@ mod tests {
     async fn test_async_remap_preserves_transposed_codes() {
         #[derive(Debug)]
         struct Mapping(RowAddrRemap);
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl lance_index_core::remapping::BatchRowIdRemapper for Mapping {
             async fn remap_row_ids(&self, ids: &[u64]) -> Result<Vec<Option<u64>>> {
                 Ok(ids

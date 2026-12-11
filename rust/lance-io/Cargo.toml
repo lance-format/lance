@@ -26,6 +26,7 @@ arrow = { workspace = true, features = ["ffi"] }
 arrow-array.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
+lance-derive.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 aws-smithy-runtime-api = { version = "1", optional = true, features = ["client"] }
