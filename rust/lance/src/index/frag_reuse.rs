@@ -30,7 +30,6 @@ pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_fr
 
 #[cfg(test)]
 use lance_table::transaction::RewriteGroup;
-use object_store::path::Path;
 #[cfg(test)]
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -1357,6 +1356,7 @@ mod tests {
     use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
     use lance_table::system_index::frag_reuse::metadata::is_tagged;
     use lance_table::transaction::{Operation, Transaction};
+    use object_store::path::Path;
     use roaring::RoaringTreemap;
     use std::collections::HashSet;
 
