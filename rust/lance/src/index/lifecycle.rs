@@ -55,7 +55,7 @@ use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments
 use crate::index::provenance::{
     normalize_staged_coverage, normalize_staged_publication, prune_stale_segment_coverage,
     record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    with_local_optimize_coverage,
+    restore_staged_v0_sources, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -1334,9 +1334,28 @@ pub(in crate::index) async fn decide_segment_commit(
         .into_iter()
         .map(IntoIndexSegment::into_index_segment)
         .collect::<Result<Vec<_>>>()?;
+    let retired_by_segment: HashMap<_, _> = segments
+        .iter()
+        .filter_map(|segment| {
+            let retired = segment.fragment_bitmap() - &dataset_fragments;
+            (!retired.is_empty()).then_some((segment.uuid(), retired))
+        })
+        .collect();
     let mut new_indices =
         build_index_metadata_from_segments(dataset, index_name, field.id, segments).await?;
-    let recovered_v0 = normalize_staged_publication(dataset, &mut new_indices).await?;
+    let mut recovered_v0 = normalize_staged_publication(dataset, &mut new_indices).await?;
+    if !retired_by_segment.is_empty() {
+        let reuse = match &recovered_v0 {
+            Some(reuse) => Some(reuse.clone()),
+            None => dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?,
+        };
+        if let Some(reuse) = reuse
+            && restore_staged_v0_sources(dataset, &reuse, &retired_by_segment, &mut new_indices)
+                .await?
+        {
+            recovered_v0 = Some(reuse);
+        }
+    }
     validate_segment_metadata(index_name, &new_indices)?;
     validate_segment_index_details(index_name, &new_indices)?;
 
@@ -1350,6 +1369,14 @@ pub(in crate::index) async fn decide_segment_commit(
             let mut bitmap = fragment_bitmap.clone();
             if let Some(reuse) = &recovered_v0 {
                 reuse.remap_fragment_bitmap(&mut bitmap)?;
+                bitmap &= &dataset_fragments;
+                if !incoming_fragments.is_disjoint(&bitmap) {
+                    let overlap = &incoming_fragments & &bitmap;
+                    return Err(Error::invalid_input(format!(
+                        "CreateIndex: segment {} for '{index_name}' overlaps fragments {overlap:?} after fragment reuse remapping",
+                        segment.uuid,
+                    )));
+                }
             }
             incoming_fragments |= bitmap;
         }

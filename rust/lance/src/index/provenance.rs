@@ -44,6 +44,9 @@ use crate::index::segment::{
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
 
+mod staged_v0;
+pub(super) use staged_v0::restore_staged_v0_sources;
+
 /// Move a caller-defined segment group's coverage into the current fragment space.
 ///
 /// A deferred compaction can combine several independently built segments into one
@@ -1522,9 +1525,44 @@ async fn check_staged_coverage_record(
     read_dataset: Option<&Dataset>,
     comparison: CoverageComparison,
 ) -> Result<RoaringBitmap> {
-    let empty = RoaringBitmap::new();
+    let Some(built) =
+        validate_staged_coverage_record(dataset, segment, &record, snapshot, read_dataset).await?
+    else {
+        return Ok(RoaringBitmap::new());
+    };
+    let CoverageComparison::Endpoints { overlay_watermark } = comparison else {
+        // The recorded snapshot really supplied these files. Rebase already
+        // dealt with changes after it and cannot enlarge that proven bitmap.
+        return Ok(record
+            .fragments
+            .into_iter()
+            .filter(|id| ambiguous.contains(*id))
+            .collect());
+    };
+    let built = Snapshot::new(built);
+    let current = Snapshot::new(dataset.clone());
+    let mut verified = RoaringBitmap::new();
+    for id in record.fragments {
+        if ambiguous.contains(id)
+            && !indexed_data_differs(&built, &current, id, indexed, overlay_watermark).await?
+        {
+            verified.insert(id);
+        }
+    }
+    Ok(verified)
+}
+
+/// Verify that this receipt's data snapshot and file identities belong to the
+/// exact segment that will be published.
+async fn validate_staged_coverage_record(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    record: &StagedCoverageRecord,
+    snapshot: Option<Arc<Dataset>>,
+    read_dataset: Option<&Dataset>,
+) -> Result<Option<Dataset>> {
     if !record.matches_segment(segment) || record.snapshot_version > dataset.manifest.version {
-        return Ok(empty);
+        return Ok(None);
     }
     let store = dataset.object_store_for_index(segment).await?;
     let directory = dataset
@@ -1532,7 +1570,7 @@ async fn check_staged_coverage_record(
         .join(segment.uuid.to_string());
     let built = match snapshot {
         Some(snapshot) if snapshot.uri() == dataset.uri() => Arc::unwrap_or_clone(snapshot),
-        Some(_) => return Ok(empty),
+        Some(_) => return Ok(None),
         None => {
             let built = match read_dataset.filter(|read| {
                 read.version_id() == record.snapshot_version && read.uri() == dataset.uri()
@@ -1541,7 +1579,7 @@ async fn check_staged_coverage_record(
                 None => match dataset.checkout_version(record.snapshot_version).await {
                     Ok(built) => built,
                     Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
-                        return Ok(empty);
+                        return Ok(None);
                     }
                     Err(error) => return Err(error),
                 },
@@ -1555,13 +1593,13 @@ async fn check_staged_coverage_record(
                 }
             };
             if !same_snapshot {
-                return Ok(empty);
+                return Ok(None);
             }
             built
         }
     };
     if built.manifest_location().path.as_ref() != record.snapshot_path {
-        return Ok(empty);
+        return Ok(None);
     }
     let actual_files = staged_index_file_identities(
         &store,
@@ -1583,34 +1621,15 @@ async fn check_staged_coverage_record(
                 "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
             )));
         }
-        return Ok(empty);
+        return Ok(None);
     }
     if actual_files
         .iter()
         .any(|file| file.etag().is_none() && file.version().is_none())
     {
-        return Ok(empty);
+        return Ok(None);
     }
-    let CoverageComparison::Endpoints { overlay_watermark } = comparison else {
-        // The recorded snapshot really supplied these files. Rebase already
-        // dealt with changes after it and cannot enlarge that proven bitmap.
-        return Ok(record
-            .fragments
-            .into_iter()
-            .filter(|id| ambiguous.contains(*id))
-            .collect());
-    };
-    let built = Snapshot::new(built);
-    let current = Snapshot::new(dataset.clone());
-    let mut verified = RoaringBitmap::new();
-    for id in record.fragments {
-        if ambiguous.contains(id)
-            && !indexed_data_differs(&built, &current, id, indexed, overlay_watermark).await?
-        {
-            verified.insert(id);
-        }
-    }
-    Ok(verified)
+    Ok(Some(built))
 }
 
 pub(crate) async fn normalize_staged_coverage(
@@ -1834,18 +1853,26 @@ pub(crate) async fn fresh_fragments<T: TableVersion>(
     frag_reuse_index: &CompactFragReuseIndex,
     segments: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
+    let mut history = History::new(dataset).await?;
+    fresh_fragments_in_history(&mut history, frag_reuse_index, segments).await
+}
+
+async fn fresh_fragments_in_history<T: TableVersion>(
+    history: &mut History<'_, T>,
+    frag_reuse_index: &CompactFragReuseIndex,
+    segments: &[IndexMetadata],
+) -> Result<RoaringBitmap> {
     let mut indexed = HashSet::new();
     for segment in segments {
         indexed.extend(indexed_field_ids(
-            &dataset.manifest().schema,
+            &history.table.manifest().schema,
             &segment.fields,
             &segment.covering_fields,
         )?);
     }
-    let mut history = History::new(dataset).await?;
     // Every followed fragment's contributing versions; a `None` contribution
     // prevents it from being shown fresh.
-    let mut following = build_provenance(&mut history, frag_reuse_index, segments).await?;
+    let mut following = build_provenance(history, frag_reuse_index, segments).await?;
 
     let mut versions = frag_reuse_index.details.versions.iter().collect::<Vec<_>>();
     versions.sort_by_key(|version| version.dataset_version);
