@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 
-use arrow::datatypes::UInt64Type;
+use arrow::datatypes::{DataType, UInt64Type};
 use arrow::pyarrow::{PyArrowType, ToPyArrow};
-use arrow_array::{Array, FixedSizeListArray, cast::AsArray};
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray};
 use arrow_data::ArrayData;
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
@@ -22,6 +22,7 @@ use lance::index::{
     IndexScanStatistics, IndexSegment, IndexTermStatistics, IntoIndexSegment,
 };
 use lance::io::ObjectStore;
+use lance_arrow::list::ListArrayExt;
 use lance_core::ROW_ID;
 use lance_core::datatypes::Schema;
 use lance_index::progress::NoopIndexBuildProgress;
@@ -34,6 +35,7 @@ use lance_index::vector::{
     quantizer::QuantizerBuildParams,
 };
 use lance_linalg::distance::DistanceType;
+use lance_linalg::kernels::normalize_fsl;
 use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
 use pyo3::Bound;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -577,11 +579,13 @@ pub fn shuffle_transformed_vectors(
 /// fragments as indexed would hide those rows from every vector search. With
 /// stable row IDs, compaction can merge shuffled and unshuffled rows into one
 /// fragment, so one shuffled row does not show that the whole fragment is.
-/// The transform drops null and non-finite vectors, which no search returns,
-/// so those rows do not leave their fragment unindexed.
+/// The transform drops vectors that are null or not finite after cosine
+/// normalization, and null or empty multivectors, which no indexed search
+/// returns, so those rows do not leave their fragment unindexed.
 async fn fragments_of_row_ids(
     dataset: &LanceDataset,
     column: &str,
+    distance_type: DistanceType,
     row_ids: &RoaringTreemap,
 ) -> lance::Result<RoaringBitmap> {
     let projection = dataset.schema().project(&[column])?;
@@ -611,23 +615,52 @@ async fn fragments_of_row_ids(
             .filter(|(_, (_, row_id))| !row_ids.contains(*row_id))
             .map(|(position, _)| position as u32)
             .collect();
-        if missing.is_empty() || !has_indexable_vector(&fragment, &missing, &projection).await? {
+        if !has_indexable_vector(&fragment, &missing, &projection, distance_type).await? {
             fragments.insert(fragment.id() as u32);
         }
     }
     Ok(fragments)
 }
 
+/// Rows read at a time, so the check does not decode a whole fragment's vectors.
+const COVERAGE_CHECK_BATCH_ROWS: usize = 1024;
+
+/// Whether any of the rows at `positions` has a vector the index build keeps.
 async fn has_indexable_vector(
     fragment: &lance::dataset::fragment::FileFragment,
     positions: &[u32],
     projection: &Schema,
+    distance_type: DistanceType,
 ) -> lance::Result<bool> {
-    let batch = fragment.take(positions, projection).await?;
-    let Some(vectors) = batch.column(0).as_fixed_size_list_opt() else {
-        return Ok(true);
+    for chunk in positions.chunks(COVERAGE_CHECK_BATCH_ROWS) {
+        let batch = fragment.take(chunk, projection).await?;
+        if keeps_any_vector(batch.column(0), distance_type)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Applies the eligibility rule of the IVF transform: flatten multivectors,
+/// normalize for cosine, then keep finite vectors.
+fn keeps_any_vector(vectors: &ArrayRef, distance_type: DistanceType) -> lance::Result<bool> {
+    let vectors = match vectors.data_type() {
+        DataType::FixedSizeList(_, _) => vectors.as_fixed_size_list().clone(),
+        DataType::List(_) => vectors
+            .as_list::<i32>()
+            .filter_garbage_nulls()
+            .trimmed_values()
+            .as_fixed_size_list()
+            .clone(),
+        // Not a shape the transform reads; keep the fragment searchable.
+        _ => return Ok(true),
     };
-    Ok(is_finite(vectors).true_count() > 0)
+    let vectors = if distance_type == DistanceType::Cosine {
+        normalize_fsl(&vectors)?
+    } else {
+        vectors
+    };
+    Ok(is_finite(&vectors).true_count() > 0)
 }
 
 async fn do_load_shuffled_vectors(
@@ -660,6 +693,7 @@ async fn do_load_shuffled_vectors(
         .collect::<Vec<_>>();
 
     let index_id = Uuid::new_v4();
+    let distance_type = pq_model.distance_type;
 
     write_ivf_pq_file_from_existing_index(
         &dataset.ds,
@@ -680,7 +714,7 @@ async fn do_load_shuffled_vectors(
         .await
         .infer_error()?;
     let row_ids = std::mem::take(&mut *row_ids.lock().unwrap());
-    let fragment_bitmap = fragments_of_row_ids(&ds, column, &row_ids)
+    let fragment_bitmap = fragments_of_row_ids(&ds, column, distance_type, &row_ids)
         .await
         .infer_error()?;
     let metadata = IndexMetadata {
