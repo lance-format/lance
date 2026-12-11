@@ -1394,7 +1394,8 @@ pub(super) mod tests {
                 "version={version}: expected >= 2 vector pages for partition 0, got {vec_pages:?}"
             );
 
-            // On v2.3, explicitly verify the vector pages actually used ByteStreamSplit + LZ4!
+            // On v2.3, explicitly verify the vector pages actually used v2.3 compression
+            // (ByteStreamSplit + LZ4 or ShiftedBitpacking, not uncompressed Flat).
             if version == ConcreteFileVersion::V2_3 {
                 let first_vec_page = &reader.metadata().column_infos[1].page_infos[0];
                 let PageEncoding::Planar(layout) = &first_vec_page.encoding else {
@@ -1426,7 +1427,15 @@ pub(super) mod tests {
                             lance_encoding::format::metadata::CompressionScheme::CompressionAlgorithmLz4
                         );
                     }
-                    other => panic!("v2.3 expected General(BSS+LZ4), got {other:?}"),
+                    Compression::ShiftedBitpacking(s) => {
+                        assert!(
+                            s.compressed_bits_per_value < s.uncompressed_bits_per_value,
+                            "v2.3 ShiftedBitpacking must compress values, got {s:?}"
+                        );
+                    }
+                    other => {
+                        panic!("v2.3 expected General(BSS+LZ4) or ShiftedBitpacking, got {other:?}")
+                    }
                 }
             }
 
