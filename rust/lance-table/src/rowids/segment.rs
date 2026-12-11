@@ -888,15 +888,19 @@ impl U64Segment {
             }
             return;
         }
-        let count = (len - positions.len()) as u64;
-        let sorted = match self {
-            Self::Range(_) => true,
-            Self::RangeWithHoles { .. } => true,
-            Self::RangeWithBitmap { .. } => true,
-            Self::Ranges { .. } => true,
-            Self::SortedArray(_) => true,
-            Self::Array(_) => false,
-        };
+        let mut masked = positions.iter().copied().peekable();
+        let sequence = self.iter().enumerate().filter_map(move |(i, val)| {
+            if masked.next_if_eq(&(i as u32)).is_some() {
+                return None;
+            }
+            Some(val)
+        });
+        // An unordered segment can have extrema inside the surviving rows.
+        if matches!(self, Self::Array(_)) {
+            *self = Self::Array(EncodedU64Array::from_iter(sequence));
+            return;
+        }
+
         // To get minimum, need to find the first value that is not masked.
         let first_unmasked = (0..self.len())
             .zip(positions.iter().cycle())
@@ -917,20 +921,9 @@ impl U64Segment {
         let stats = SegmentStats {
             min,
             max,
-            count,
-            sorted,
+            count: (len - positions.len()) as u64,
+            sorted: true,
         };
-
-        let mut positions = positions.iter().copied().peekable();
-        let sequence = self.iter().enumerate().filter_map(move |(i, val)| {
-            if let Some(next_pos) = positions.peek()
-                && *next_pos == i as u32
-            {
-                positions.next();
-                return None;
-            }
-            Some(val)
-        });
         *self = Self::from_stats_and_sequence(stats, sequence)
     }
 }
@@ -1864,6 +1857,19 @@ mod test {
         let higher = runs.clone().with_new_high(2500).unwrap();
         assert_eq!(higher.iter().last(), Some(2500));
         assert_eq!(higher.len(), values.len() + 1);
+    }
+
+    #[test]
+    fn mask_unsorted_determines_width_from_surviving_values() {
+        for outlier in [70_000, u64::from(u32::MAX) + 11] {
+            let mut segment = U64Segment::from_slice(&[10, outlier, 12, 11]);
+            segment.mask(&[2]);
+            assert_eq!(segment.iter().collect::<Vec<_>>(), [10, outlier, 11]);
+        }
+
+        let mut segment = U64Segment::from_slice(&[20, 2, 12, 21]);
+        segment.mask(&[2]);
+        assert_eq!(segment.iter().collect::<Vec<_>>(), [20, 2, 21]);
     }
 
     #[test]

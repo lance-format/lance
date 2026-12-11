@@ -96,7 +96,7 @@ mod tests {
     };
     use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
     use lance_table::format::{
-        Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
+        Fragment, ManifestBuildConfig, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
         ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta, RowIdMeta,
     };
     use lance_table::rowids::write_row_ids;
@@ -944,6 +944,65 @@ mod tests {
                 .into_iter()
                 .map(|row| (row.0, row.1))
                 .eq((0..ROWS).map(|key| (key, key as u64)))
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_unsorted_spilled_ids_after_deletion() {
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let mut dataset = tiny_dataset_with_version(uri, LanceFileVersion::V2_2).await;
+        spill_everything(&mut dataset).await;
+
+        let lineage = RowLineage {
+            row_ids: RowIdSequence::from([10, 70_000, 12, 11].as_slice()),
+            created_at: RowDatasetVersionSequence::from_uniform_row_count(4, 1),
+            last_updated_at: RowDatasetVersionSequence::from_uniform_row_count(4, 1),
+        };
+        let placed = place_row_lineage(&dataset, &lineage).await.unwrap();
+        assert!(matches!(placed.row_ids, RowIdMeta::Column));
+        let mut manifest = dataset.manifest.as_ref().clone();
+        manifest.version += 1;
+        manifest.next_row_id = 70_001;
+        placed.apply(&mut Arc::make_mut(&mut manifest.fragments)[0]);
+        crate::dataset::write_manifest_file(
+            dataset.table_state.object_store.as_ref(),
+            dataset.table_state.commit_handler.as_ref(),
+            &dataset.table_state.base,
+            &mut manifest,
+            None,
+            &ManifestBuildConfig::default(),
+            dataset.manifest_location().naming_scheme,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut dataset = Dataset::open(uri).await.unwrap();
+        dataset.delete("i = 3").await.unwrap();
+        let metrics = compact_files(&mut dataset, one_fragment(), None)
+            .await
+            .unwrap();
+        assert_eq!(metrics.fragments_removed, 1);
+
+        let reopened = Dataset::open(uri).await.unwrap();
+        assert!(reopened.manifest.fragments[0].has_spilled_row_lineage());
+        assert!(
+            collect_rows(&reopened)
+                .await
+                .into_iter()
+                .map(|(key, id, _, _)| (key, id))
+                .eq([(1, 10), (2, 70_000), (4, 11)])
+        );
+        let projection = crate::dataset::ProjectionRequest::from_columns(["i"], reopened.schema());
+        let batch = reopened
+            .take_rows(&[70_000, 10, 12, 11, 4_464], projection)
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["i"].as_primitive::<Int32Type>().values().as_ref(),
+            &[2, 1, 4]
         );
     }
 
