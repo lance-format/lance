@@ -33,6 +33,7 @@ use lance_table::transaction::action::{
     Action, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref,
     SetDeletionFile, TombstoneFieldData, UserStep,
 };
+use lance_table::transaction::coverage_repair::FragmentTrace;
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
 use object_store::path::Path;
 use object_store::{
@@ -343,11 +344,13 @@ fn assert_conflict_log(log: &(log::Level, String), level: log::Level, prefix: &s
     );
 }
 
-/// Model a lazy backend with two keys per listing request.
+/// Model a lazy backend with two keys per listing request, counting manifest
+/// listing pages and manifest reads.
 #[derive(Debug)]
 struct PagedManifestStore {
     inner: Arc<dyn object_store::ObjectStore>,
     pages: Arc<AtomicU32>,
+    manifest_gets: Arc<AtomicU32>,
 }
 
 impl Display for PagedManifestStore {
@@ -380,6 +383,9 @@ impl object_store::ObjectStore for PagedManifestStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if location.parts().any(|part| part.as_ref() == "_versions") {
+            self.manifest_gets.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -464,6 +470,7 @@ async fn standalone_v1_commit_lists_history_once(
     store.inner = Arc::new(PagedManifestStore {
         inner: store.inner.clone(),
         pages: pages.clone(),
+        manifest_gets: Default::default(),
     });
     let table = table.checkout_version(read_version).await.unwrap();
     let transaction = append_transaction(&table, "staged.lance", &[9]).await;
@@ -493,6 +500,77 @@ async fn standalone_v1_commit_lists_history_once(
         3,
         "five V1 manifests need one scan of three pages"
     );
+}
+
+/// Tracing the catch-up for coverage repair reads no manifest the untraced
+/// catch-up would not. A session can keep a version's transaction after
+/// evicting its manifest; the trace then waits for the repair to need it.
+#[tokio::test]
+async fn tracing_a_catch_up_reads_no_evicted_manifest() {
+    let mut table = test_commit_table(4, 2).await;
+    let read_version = table.version_id();
+    for version in 0..4 {
+        let transaction = append_transaction(&table, &format!("{version}.lance"), &[1]).await;
+        table = CommitBuilder::new(Arc::new(table))
+            .execute(transaction)
+            .await
+            .unwrap();
+    }
+    let mut read = table.checkout_version(read_version).await.unwrap();
+    let manifest_gets = Arc::new(AtomicU32::new(0));
+    let store = Arc::make_mut(&mut read.state.object_store);
+    store.inner = Arc::new(PagedManifestStore {
+        inner: store.inner.clone(),
+        pages: Default::default(),
+        manifest_gets: manifest_gets.clone(),
+    });
+    let source = super::TransactionReadSource::Storage;
+    let (_, committed, _) =
+        super::transactions::load_and_sort_new_transactions_with_location(&read, source, None)
+            .await
+            .unwrap();
+    let locations: Vec<ManifestLocation> = read
+        .state
+        .commit_handler
+        .list_manifest_locations_since(&read.state.base, &read.state.object_store, read_version)
+        .try_collect()
+        .await
+        .unwrap();
+    read.state.metadata_cache.0.clear().await;
+    for location in &locations {
+        let (_, transaction) = committed
+            .iter()
+            .find(|(version, _)| *version == location.version)
+            .unwrap();
+        super::transactions::cache_catch_up_transaction(
+            &read,
+            location,
+            transaction.clone(),
+            None,
+            None,
+        )
+        .await;
+    }
+
+    let source = super::TransactionReadSource::SessionCache;
+    manifest_gets.store(0, Ordering::Relaxed);
+    let (_, untraced, _) =
+        super::transactions::load_and_sort_new_transactions_with_location(&read, source, None)
+            .await
+            .unwrap();
+    let untraced_gets = manifest_gets.swap(0, Ordering::Relaxed);
+    let mut trace = FragmentTrace::default();
+    let (_, traced, _) = super::transactions::load_and_sort_new_transactions_with_location(
+        &read,
+        source,
+        Some(&mut trace),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(untraced, committed);
+    assert_eq!(traced, committed);
+    assert_eq!(manifest_gets.load(Ordering::Relaxed), untraced_gets);
 }
 
 #[rstest::rstest]
