@@ -1196,8 +1196,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(dataset.fragments().len(), 1);
-        assert_ne!(dataset.fragments()[0].id, before.fragments()[0].id);
+        // Compaction keeps the separately covered unindexed fragment in place.
+        let fragment_ids = dataset
+            .fragments()
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect::<RoaringBitmap>();
+        assert_eq!(fragment_ids.len(), 2);
+        assert!(fragment_ids.contains(2));
+        let compacted_fragment = fragment_ids.iter().find(|&id| id != 2).unwrap();
+        assert!(compacted_fragment > 2);
 
         for (snapshot, expected_counts, is_compacted) in
             [(&before, [1, 3, 1], false), (&dataset, [1, 2, 1], true)]
@@ -1234,13 +1242,12 @@ mod tests {
                     .candidate_fragment_ids(ExprFilter::Sql(filter.into()))
                     .await
                     .unwrap();
-                let expected_fragments = if is_compacted {
-                    // Remapped segment coverage contains the live compacted fragment.
-                    vec![dataset.fragments()[0].id as u32]
+                let indexed_candidate = if is_compacted {
+                    compacted_fragment
                 } else {
-                    // The last original fragment is unindexed and stays in scope.
-                    vec![indexed_fragment, 2]
+                    indexed_fragment
                 };
+                let expected_fragments = [indexed_candidate, 2];
                 assert_eq!(
                     fragments,
                     expected_fragments.into_iter().collect(),
