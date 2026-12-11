@@ -63,6 +63,9 @@ mod read_estimate;
 pub(crate) mod single_get;
 pub(crate) mod structural;
 
+#[cfg(test)]
+mod blocking_list_tests;
+
 pub use read_estimate::{ReadEstimate, ReadEstimates};
 
 /// Default chunk size for reading large pages (8MiB)
