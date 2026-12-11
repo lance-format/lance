@@ -12,6 +12,10 @@ use std::ops::AddAssign;
 use std::sync::Arc;
 
 use super::binary_copy;
+use super::budget::{
+    ActiveBatchReservation, ConstrainedCompactionPolicy, acquire_compaction_permit,
+    estimate_metadata_batch_size,
+};
 use super::planning::{
     CompactionMode, CompactionOptions, CompactionPlan, CompactionPlanWithOutputBases,
     CompactionTaskKind, TaskData, needs_row_addrs, validate_rewrite_output_base,
@@ -600,6 +604,28 @@ async fn rewrite_files(
     created_blob_payloads: Option<BlobPayloadInventory>,
     target_base: Option<&TargetBaseInfo>,
 ) -> Result<RewriteResult> {
+    rewrite_files_with_policy(
+        dataset,
+        task,
+        options,
+        hooks,
+        created_blob_payloads,
+        target_base,
+        ConstrainedCompactionPolicy::current(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn rewrite_files_with_policy(
+    dataset: &Table,
+    task: &TaskData,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+    created_blob_payloads: Option<BlobPayloadInventory>,
+    target_base: Option<&TargetBaseInfo>,
+    constrained_policy: Option<ConstrainedCompactionPolicy>,
+) -> Result<RewriteResult> {
     let mut metrics = CompactionMetrics::default();
     let write_version = options.write_version(dataset);
     validate_write_version(
@@ -618,6 +644,11 @@ async fn rewrite_files(
             repacked_files: None,
         });
     }
+
+    let _compaction_permit = match constrained_policy {
+        Some(policy) => Some(acquire_compaction_permit(policy.max_concurrent_tasks).await),
+        None => None,
+    };
 
     let previous_writer_version = &dataset.manifest.writer_version;
     // The versions of Lance prior to when we started writing the writer version
@@ -678,6 +709,7 @@ async fn rewrite_files(
     }
     let mut row_ids_rx: Option<std::sync::mpsc::Receiver<CapturedRowIds>> = None;
     let mut reader: Option<SendableRecordBatchStream> = None;
+    let mut active_reservation = ActiveBatchReservation::default();
 
     let mut sidecars = None;
     if !can_binary_copy {
@@ -685,14 +717,17 @@ async fn rewrite_files(
             batches,
             row_ids,
             has_blob_v2,
+            active_reservation: reader_reservation,
         } = prepare_reader(
             dataset,
             &fragments,
             options.batch_size,
             options.io_buffer_size,
             capture_row_addrs,
+            constrained_policy,
         )?;
         row_ids_rx = row_ids;
+        active_reservation = reader_reservation;
 
         let mut rows_read = 0;
         let schema = batches.schema();
@@ -717,7 +752,8 @@ async fn rewrite_files(
                 schema.as_ref(),
                 false,
                 supports_prepared,
-            )?;
+            )?
+            .with_batch_reservation(active_reservation.clone());
             if supports_prepared && !managed_blobs_enabled(dataset.schema())? {
                 let context = Arc::new(SidecarRewrite::default());
                 rewrite_plan = rewrite_plan.with_sidecar_rewrite(context.clone());
@@ -725,10 +761,17 @@ async fn rewrite_files(
             }
             let rewrite_plan = Arc::new(rewrite_plan);
             let transformed_schema = rewrite_plan.output_schema().clone();
+            let batch_reservation = active_reservation.clone();
             let transformed = reader_with_progress.and_then(move |batch| {
                 let dataset = dataset_arc.clone();
                 let rewrite_plan = rewrite_plan.clone();
-                async move { rewrite_plan.transform_batch(&dataset, batch).await }
+                let batch_reservation = batch_reservation.clone();
+                async move {
+                    let transformed = rewrite_plan.transform_batch(&dataset, batch).await?;
+                    batch_reservation
+                        .update_bytes(crate::blob::unique_batch_memory_size(&transformed) as u64);
+                    Ok(transformed)
+                }
             });
             reader = Some(Box::pin(RecordBatchStreamAdapter::new(
                 transformed_schema,
@@ -789,16 +832,36 @@ async fn rewrite_files(
     };
     let max_rows_per_file = file_row_counts.first().copied().unwrap_or(1);
 
+    let mut file_writer_options = options.file_writer_options();
+    if file_writer_options.data_cache_bytes.is_none()
+        && let Some(policy) = constrained_policy
+    {
+        file_writer_options.data_cache_bytes = Some(policy.writer_data_cache_bytes);
+    }
+    let max_rows_per_group = if write_version == ConcreteFileVersion::V1
+        && let Some(policy) = constrained_policy
+    {
+        let metadata_rows = estimate_metadata_batch_size(
+            &fragments,
+            dataset.schema(),
+            options.max_rows_per_group,
+            policy.batch_size_bytes,
+        );
+        options.max_rows_per_group.min(metadata_rows).max(1)
+    } else {
+        options.max_rows_per_group
+    };
+
     let mut params = WriteParams {
         max_rows_per_file,
-        max_rows_per_group: options.max_rows_per_group,
+        max_rows_per_group,
         mode: WriteMode::Append,
         // External blobs may reference URIs outside the dataset's base_paths
         // (e.g. absolute file:// URIs with base_id == 0). Without this flag
         // the writer would reject such blobs.
         allow_external_blob_outside_bases: true,
         data_storage_version: Some(write_version.to_selector()),
-        file_writer_options: Some(options.file_writer_options()),
+        file_writer_options: Some(file_writer_options),
         ..Default::default()
     };
     if let Some(max_bytes_per_file) = options.max_bytes_per_file {
@@ -810,12 +873,21 @@ async fn rewrite_files(
     }
 
     let lineage_plan = if can_binary_copy {
+        let constrained_binary_copy_cap = constrained_policy.map(|policy| {
+            options
+                .binary_copy_read_batch_bytes
+                .unwrap_or(16 * 1024 * 1024)
+                .min(policy.io_buffer_bytes as usize)
+        });
+        let binary_copy_read_batch_bytes =
+            constrained_binary_copy_cap.or(options.binary_copy_read_batch_bytes);
         new_fragments = binary_copy::rewrite_files_binary_copy(
             write_version,
             dataset,
             &fragments,
             &params,
-            options.binary_copy_read_batch_bytes,
+            binary_copy_read_batch_bytes,
+            constrained_binary_copy_cap,
             hooks.write_seeds.as_deref(),
         )
         .await?;
@@ -874,7 +946,12 @@ async fn rewrite_files(
                 {
                     let fields = spill.schema_fields()?;
                     let columns = spill.take_columns(&mut lineages);
-                    stream = append_row_lineage_columns(stream, &fields, columns);
+                    stream = append_row_lineage_columns_with_reservation(
+                        stream,
+                        &fields,
+                        columns,
+                        Some(active_reservation.clone()),
+                    );
                     // The writer stores only the columns its schema lists.
                     write_schema.fields.extend(fields);
                 }
@@ -1323,6 +1400,15 @@ pub fn append_row_lineage_columns(
     fields: &[LanceField],
     columns: Vec<Vec<u64>>,
 ) -> SendableRecordBatchStream {
+    append_row_lineage_columns_with_reservation(stream, fields, columns, None)
+}
+
+fn append_row_lineage_columns_with_reservation(
+    stream: SendableRecordBatchStream,
+    fields: &[LanceField],
+    columns: Vec<Vec<u64>>,
+    batch_reservation: Option<ActiveBatchReservation>,
+) -> SendableRecordBatchStream {
     let mut arrow_fields = stream.schema().fields().to_vec();
     arrow_fields.extend(fields.iter().map(|field| Arc::new(ArrowField::from(field))));
     let schema = Arc::new(ArrowSchema::new(arrow_fields));
@@ -1346,7 +1432,11 @@ pub fn append_row_lineage_columns(
             arrays.push(Arc::new(arrow_array::UInt64Array::from(batch_values)) as ArrayRef);
         }
         offset += rows;
-        Ok(RecordBatch::try_new(batch_schema.clone(), arrays)?)
+        let output = RecordBatch::try_new(batch_schema.clone(), arrays)?;
+        if let Some(reservation) = &batch_reservation {
+            reservation.update_bytes(crate::blob::unique_batch_memory_size(&output) as u64);
+        }
+        Ok(output)
     });
     Box::pin(RecordBatchStreamAdapter::new(schema, batches))
 }

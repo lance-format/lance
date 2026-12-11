@@ -1,21 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, mpsc};
+use std::task::{Context, Poll};
 
-use arrow_schema::Schema as ArrowSchema;
-use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, stream};
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType as ArrowDataType, Schema as ArrowSchema};
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use lance_core::datatypes::BlobHandling;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn};
 use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
+use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
-use lance_io::read_budget::QueryId;
+use lance_io::read_budget::{QueryId, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::format::Fragment;
 
-use crate::blob::split_batch_by_bytes;
+use super::budget::{
+    ActiveBatchReservation, BatchReservation, ConstrainedCompactionPolicy,
+    estimate_metadata_batch_size,
+};
+use crate::blob::{
+    collect_batch_buffers, split_batch_by_bytes_with_observer, unique_batch_memory_size,
+};
 use crate::fragment::read_defaults::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, LEGACY_DEFAULT_FRAGMENT_READAHEAD,
     fragment_readahead_for_budget, get_default_batch_size, get_default_io_buffer_size_override,
@@ -48,6 +59,207 @@ pub(super) struct RewriteReader {
     pub batches: SendableRecordBatchStream,
     pub row_ids: Option<mpsc::Receiver<CapturedRowIds>>,
     pub has_blob_v2: bool,
+    pub active_reservation: ActiveBatchReservation,
+}
+
+/// Holds the `ReadMemoryBudget` reservation of the batch most recently yielded
+/// to the compaction writer and releases it before polling upstream for the
+/// next batch (and on drop).
+struct HeldReservationStream<S> {
+    inner: Pin<Box<S>>,
+    active: ActiveBatchReservation,
+}
+
+impl<S> HeldReservationStream<S> {
+    fn new(inner: S, active: ActiveBatchReservation) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            active,
+        }
+    }
+}
+
+impl<S> Drop for HeldReservationStream<S> {
+    fn drop(&mut self) {
+        self.active.clear();
+    }
+}
+
+impl<S> Stream for HeldReservationStream<S>
+where
+    S: Stream<Item = Result<(RecordBatch, Option<BatchReservation>)>> + Send,
+{
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Release the previous batch's reservation before polling upstream so a
+        // reader waiting for memory/overdraft can make forward progress.
+        self.active.clear();
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok((batch, reservation)))) => {
+                self.active.set(reservation);
+                Poll::Ready(Some(Ok(batch)))
+            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RewriteSplitStats {
+    pub split_batches: usize,
+    pub split_pieces: usize,
+    pub max_decoded_batch_bytes: usize,
+    pub max_coexisting_split_bytes: usize,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_REWRITE_SPLIT_STATS: Arc<std::sync::Mutex<RewriteSplitStats>>;
+}
+
+#[cfg(test)]
+pub async fn with_rewrite_split_stats<F, T>(fut: F) -> (T, RewriteSplitStats)
+where
+    F: std::future::Future<Output = T>,
+{
+    let stats = Arc::new(std::sync::Mutex::new(RewriteSplitStats::default()));
+    let out = TEST_REWRITE_SPLIT_STATS.scope(stats.clone(), fut).await;
+    let snapshot = *stats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (out, snapshot)
+}
+
+#[cfg(test)]
+fn record_test_rewrite_split(pieces: usize, decoded_bytes: usize, coexisting_bytes: usize) {
+    let _ = TEST_REWRITE_SPLIT_STATS.try_with(|stats| {
+        let mut guard = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.split_batches += 1;
+        guard.split_pieces += pieces;
+        guard.max_decoded_batch_bytes = guard.max_decoded_batch_bytes.max(decoded_bytes);
+        guard.max_coexisting_split_bytes = guard.max_coexisting_split_bytes.max(coexisting_bytes);
+    });
+}
+
+pub fn split_accounted_batch(
+    batch: RecordBatch,
+    reservation: Option<Reservation>,
+    max_bytes: usize,
+) -> Result<Vec<(RecordBatch, Option<BatchReservation>)>> {
+    let mut seen_buffers = collect_batch_buffers(&batch);
+    let source_unique_bytes: usize = seen_buffers.iter().map(|(_, len)| *len).sum();
+    let mut live_unique_bytes = source_unique_bytes;
+    let mut peak_coexisting_bytes = source_unique_bytes;
+
+    let pieces = split_batch_by_bytes_with_observer(batch, max_bytes, &mut |copied| {
+        let mut newly_allocated: usize = 0;
+        for buf_key in collect_batch_buffers(copied) {
+            if seen_buffers.insert(buf_key) {
+                newly_allocated = newly_allocated.saturating_add(buf_key.1);
+            }
+        }
+        if newly_allocated > 0 {
+            live_unique_bytes = live_unique_bytes.saturating_add(newly_allocated);
+            peak_coexisting_bytes = peak_coexisting_bytes.max(live_unique_bytes);
+            if let Some(res) = reservation.as_ref() {
+                res.resize(res.bytes().saturating_add(newly_allocated as u64));
+            }
+        }
+    })?;
+
+    if pieces.len() <= 1 {
+        return Ok(pieces
+            .into_iter()
+            .zip(std::iter::once(
+                reservation.map(BatchReservation::from_reservation),
+            ))
+            .collect());
+    }
+
+    #[cfg(test)]
+    record_test_rewrite_split(pieces.len(), source_unique_bytes, peak_coexisting_bytes);
+
+    let Some(reservation) = reservation else {
+        return Ok(pieces.into_iter().map(|piece| (piece, None)).collect());
+    };
+
+    // Deduplicate buffers shared across multiple split pieces (for example,
+    // `DictionaryArray` values buffers) so shared memory is charged once and
+    // held until the last piece referencing it drops.
+    let piece_buffers: Vec<_> = pieces.iter().map(collect_batch_buffers).collect();
+    let mut ref_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    for bufs in &piece_buffers {
+        for &buf_key in bufs {
+            *ref_counts.entry(buf_key).or_insert(0) += 1;
+        }
+    }
+    let shared_bytes: u64 = ref_counts
+        .iter()
+        .filter(|&(_, &count)| count >= 2)
+        .map(|(&(_, len), _)| len as u64)
+        .sum();
+    let shared_res = (shared_bytes > 0).then(|| Arc::new(reservation.split_off(shared_bytes, 0)));
+
+    let accounted = pieces
+        .into_iter()
+        .zip(piece_buffers)
+        .map(|(piece, bufs)| {
+            let mut exclusive_bytes: u64 = 0;
+            let mut uses_shared = false;
+            for buf_key in bufs {
+                if ref_counts.get(&buf_key).copied().unwrap_or(0) >= 2 {
+                    uses_shared = true;
+                } else {
+                    exclusive_bytes = exclusive_bytes.saturating_add(buf_key.1 as u64);
+                }
+            }
+            let exclusive_res = reservation.split_off(exclusive_bytes, 0);
+            let batch_res = BatchReservation::new(
+                exclusive_res,
+                if uses_shared {
+                    shared_res.clone()
+                } else {
+                    None
+                },
+            );
+            (piece, Some(batch_res))
+        })
+        .collect();
+    // `reservation` drops here so the source batch's non-shared buffers (and any
+    // intermediate recursive split copies) are released immediately.
+    drop(reservation);
+    Ok(accounted)
+}
+
+pub fn schema_contains_dictionary(schema: &ArrowSchema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|field| contains_dictionary(field.data_type()))
+}
+
+fn contains_dictionary(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Dictionary(_, _) => true,
+        ArrowDataType::List(field)
+        | ArrowDataType::LargeList(field)
+        | ArrowDataType::FixedSizeList(field, _)
+        | ArrowDataType::Map(field, _) => contains_dictionary(field.data_type()),
+        ArrowDataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_dictionary(field.data_type())),
+        ArrowDataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_dictionary(field.data_type())),
+        ArrowDataType::RunEndEncoded(_, values) => contains_dictionary(values.data_type()),
+        _ => false,
+    }
 }
 
 /// Read the task's fragments in order with the fragment reader, which applies
@@ -59,6 +271,7 @@ pub(super) fn prepare_reader(
     batch_size: Option<usize>,
     io_buffer_size: Option<u64>,
     capture_row_ids: bool,
+    constrained_policy: Option<ConstrainedCompactionPolicy>,
 ) -> Result<RewriteReader> {
     let has_blob_v2 = table
         .schema()
@@ -88,11 +301,26 @@ pub(super) fn prepare_reader(
     let schema = Arc::new(ArrowSchema::from(&output));
 
     let store = &table.state.object_store;
-    let is_legacy =
-        table.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1;
+    let file_version = table.manifest.data_storage_format.lance_file_format();
+    let is_legacy = file_version == ConcreteFileVersion::V1;
     let default_batch_size = || {
-        get_default_batch_size()
-            .unwrap_or_else(|| (store.block_size() / 4).max(BATCH_SIZE_FALLBACK))
+        get_default_batch_size().unwrap_or_else(|| {
+            let base = (store.block_size() / 4).max(BATCH_SIZE_FALLBACK);
+            if matches!(
+                file_version,
+                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
+            ) && let Some(policy) = constrained_policy
+            {
+                estimate_metadata_batch_size(
+                    fragments,
+                    table.schema(),
+                    base,
+                    policy.batch_size_bytes,
+                )
+            } else {
+                base
+            }
+        })
     };
     let batch_size = if is_legacy {
         get_default_batch_size()
@@ -102,7 +330,11 @@ pub(super) fn prepare_reader(
         batch_size.unwrap_or_else(default_batch_size)
     };
     let batch_size = validate_batch_size(batch_size)?;
-    let fragment_readahead = if is_legacy {
+    let fragment_readahead = if let Some(policy) = constrained_policy {
+        DEFAULT_FRAGMENT_READAHEAD
+            .unwrap_or(policy.fragment_readahead)
+            .max(1)
+    } else if is_legacy {
         LEGACY_DEFAULT_FRAGMENT_READAHEAD
     } else {
         DEFAULT_FRAGMENT_READAHEAD
@@ -114,6 +346,9 @@ pub(super) fn prepare_reader(
             })
             .max(1)
     };
+    let decode_concurrency = constrained_policy
+        .map(|policy| policy.decode_concurrency.max(1))
+        .unwrap_or_else(|| get_num_compute_intensive_cpus().max(1));
 
     // Under a read memory limit each fragment is one unit: the rewrite reads
     // whole fragments and keeps their batch size, so a fragment larger than
@@ -126,12 +361,45 @@ pub(super) fn prepare_reader(
         .with_row_id(capture_row_ids)
         .with_row_address(has_blob_v2);
     let mut batch_size_bytes = None;
+    let has_dictionary = schema_contains_dictionary(&schema);
     if !is_legacy {
-        let io_buffer_size = read_io_buffer_size(io_buffer_size, scan_budget.is_some());
+        let io_buffer_size = read_io_buffer_size(io_buffer_size, scan_budget.is_some())
+            .or_else(|| constrained_policy.map(|policy| policy.io_buffer_bytes));
         config = with_io_schedulers(config, store, io_buffer_size);
-        if let Some(file_options) = table.file_reader_options() {
-            batch_size_bytes = file_options.batch_size_bytes;
-            config = config.with_file_reader_options(file_options.clone());
+        match table.file_reader_options() {
+            Some(file_options) => {
+                if file_options.batch_size_bytes.is_some() {
+                    batch_size_bytes = file_options.batch_size_bytes;
+                    config = config.with_file_reader_options(file_options.clone());
+                } else if let Some(policy) = constrained_policy {
+                    batch_size_bytes = Some(policy.batch_size_bytes);
+                    // Shared dictionary buffers are charged per batch by decoder
+                    // feedback, so skip decoder byte-target rechunking when a
+                    // dictionary is present and rely on `split_accounted_batch`
+                    // to bound only splittable columns.
+                    if has_dictionary {
+                        config = config.with_file_reader_options(file_options.clone());
+                    } else {
+                        let mut opts = file_options.clone();
+                        opts.batch_size_bytes = Some(policy.batch_size_bytes);
+                        config = config.with_file_reader_options(opts);
+                    }
+                } else {
+                    config = config.with_file_reader_options(file_options.clone());
+                }
+            }
+            None => {
+                if let Some(policy) = constrained_policy {
+                    batch_size_bytes = Some(policy.batch_size_bytes);
+                    if !has_dictionary {
+                        let opts = FileReaderOptions {
+                            batch_size_bytes: Some(policy.batch_size_bytes),
+                            ..Default::default()
+                        };
+                        config = config.with_file_reader_options(opts);
+                    }
+                }
+            }
         }
     }
 
@@ -150,7 +418,12 @@ pub(super) fn prepare_reader(
                 let open = spawn(async move {
                     let reader = fragment.open(&projection, config).await?;
                     let Some(admission) = admission else {
-                        return reader.read_all(batch_size).await;
+                        let tasks = reader.read_all(batch_size).await?;
+                        return lance_core::Result::Ok(
+                            tasks
+                                .map(|task| task.map_ok(|batch| (batch, None)).boxed())
+                                .boxed(),
+                        );
                     };
                     let rows = fragment.physical_rows().await? as u64;
                     let estimate = reader
@@ -161,13 +434,19 @@ pub(super) fn prepare_reader(
                         .with_io_stats(unit.clone())
                         .read_all(batch_size)
                         .await?;
-                    // Each batch measures the unit, which is released once the
-                    // fragment's last batch is decoded.
+                    // Each decoded batch splits its output reservation off the unit
+                    // so decoded bytes remain accounted while queued in
+                    // `try_buffered` and until the writer finishes consuming them.
                     Ok(tasks
                         .map(move |task| {
                             let unit = unit.clone();
-                            task.inspect_ok(move |batch| unit.observe_decoded(batch))
-                                .boxed()
+                            task.map_ok(move |batch| {
+                                unit.observe_decoded(&batch);
+                                let reservation = unit
+                                    .charge_output(unique_batch_memory_size(&batch).max(1) as u64);
+                                (batch, Some(reservation))
+                            })
+                            .boxed()
                         })
                         .boxed())
                 });
@@ -183,19 +462,24 @@ pub(super) fn prepare_reader(
         .buffered(fragment_readahead)
         .map_ok(|tasks| tasks.map(Ok))
         .try_flatten()
-        .try_buffered(get_num_compute_intensive_cpus().max(1))
-        .try_filter(|batch| std::future::ready(batch.num_rows() > 0));
+        .try_buffered(decode_concurrency)
+        .try_filter(|(batch, _)| std::future::ready(batch.num_rows() > 0));
 
     let reads = reads
-        .and_then(move |batch| {
+        .and_then(move |(batch, reservation)| {
             std::future::ready(match batch_size_bytes {
-                Some(budget) => split_batch_by_bytes(batch, (budget * 2) as usize),
-                None => Ok(vec![batch]),
+                Some(budget) => split_accounted_batch(batch, reservation, (budget * 2) as usize),
+                None => Ok(vec![(
+                    batch,
+                    reservation.map(BatchReservation::from_reservation),
+                )]),
             })
         })
         .map_ok(|batches| stream::iter(batches.into_iter().map(Ok)))
         .try_flatten();
-    let batches = Box::pin(RecordBatchStreamAdapter::new(schema, reads));
+    let active_reservation = ActiveBatchReservation::default();
+    let held = HeldReservationStream::new(reads, active_reservation.clone());
+    let batches = Box::pin(RecordBatchStreamAdapter::new(schema, held));
     let (batches, row_ids) = if capture_row_ids {
         let (batches, row_ids) =
             make_rowid_capture_stream(batches, table.manifest.uses_stable_row_ids())?;
@@ -207,6 +491,7 @@ pub(super) fn prepare_reader(
         batches,
         row_ids,
         has_blob_v2,
+        active_reservation,
     })
 }
 
