@@ -852,22 +852,33 @@ pub(super) async fn search_prepared_segments_with_stable_row_ids(
             )
             .await;
     }
-    let searches = indices.iter().map(|index| {
-        index
-            .bm25_search_prepared_with_stable_row_ids(
-                prepared.query.clone(),
-                prepared.params.clone(),
-                prepared.operator,
-                pre_filter.clone(),
-                metrics.clone(),
-                boost,
-                stable_row_id.clone(),
-                Some(pool.clone()),
-                memory.clone(),
-                |doc, stored| (doc, stored),
-            )
-            .boxed()
-    });
+    let mut searches = Vec::with_capacity(indices.len());
+    for index in indices.iter().cloned() {
+        let prepared = prepared.clone();
+        let pre_filter = pre_filter.clone();
+        let metrics = metrics.clone();
+        let stable_row_id = stable_row_id.clone();
+        let pool = pool.clone();
+        let memory = memory.clone();
+        let search: BoxFuture<'static, _> = async move {
+            index
+                .bm25_search_prepared_with_stable_row_ids(
+                    prepared.query.clone(),
+                    prepared.params.clone(),
+                    prepared.operator,
+                    pre_filter,
+                    metrics,
+                    boost,
+                    stable_row_id,
+                    Some(pool),
+                    memory,
+                    |doc, stored| (doc, stored),
+                )
+                .await
+        }
+        .boxed();
+        searches.push(search);
+    }
     let mut searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
     let mut ranked = FtsRankedDocumentHeap::new(limit, memory.as_deref());
     while let Some(documents) = searches.try_next().await? {

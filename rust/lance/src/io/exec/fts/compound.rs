@@ -1436,7 +1436,7 @@ impl ExecutionPlan for CompoundQueryExec {
                 tokenized_query.get_or_init(|| snapshot);
             }
             let mut prefilter = build_prefilter_in_domain(
-                context,
+                context.clone(),
                 partition,
                 &prefilter_source,
                 dataset,

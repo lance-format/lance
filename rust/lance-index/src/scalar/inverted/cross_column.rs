@@ -1671,7 +1671,7 @@ async fn cross_column_compound_search_impl(
     let staged_scope = stable_resolver
         .as_ref()
         .filter(|resolver| resolver.needs_fragment_scope())
-        .and_then(|_| staged_candidates.as_ref())
+        .and(staged_candidates.as_ref())
         .map(|candidates| {
             candidates
                 .addresses
