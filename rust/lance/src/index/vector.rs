@@ -463,6 +463,13 @@ impl<'a> LogicalIvfView<'a> {
     ///
     /// The returned stream preserves segment boundaries only implicitly through
     /// concatenation order; callers should treat it as a merged partition view.
+    ///
+    /// This reports what the partitions physically hold, so its `_rowid`
+    /// column is in the index's own identity domain: row addresses when
+    /// [`LogicalVectorIndex::results_are_row_addrs`] is true, and row ids
+    /// otherwise. A caller that needs row ids on an address-domain index must
+    /// translate them, as a search does at the exec boundary; translating here
+    /// would deny the other callers the physical identifiers they came for.
     pub async fn read_partition(
         &self,
         partition_id: usize,
