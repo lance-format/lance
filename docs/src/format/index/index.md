@@ -362,8 +362,13 @@ when the segment also stores 42 and leaves 42 unmapped.
 A nonempty map requires `FLAG_LOCAL_FRAGMENT_ALIASES` (`2^20`) in both reader
 and writer [feature flags](../table/versioning.md#feature-flags). Both bits
 are set while any retained segment has a nonempty map, including when
-`fragment_bitmap` is empty, and cleared when none do. The flag is reserved.
-Readers and writers reject it until alias support lands.
+`fragment_bitmap` is empty, and cleared when none do.
+
+A reader must translate every fragment ID it decodes from a segment's files
+through the segment's map before applying fragment reuse. A reader that cannot
+apply the map for a segment's index type or stored row-ID domain must fail to
+open that segment. It must not ignore the map, because the segment would then
+return rows from the wrong fragments.
 
 ### Index Segment Metadata
 
