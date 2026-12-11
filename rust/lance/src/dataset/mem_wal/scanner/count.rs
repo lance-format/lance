@@ -9,11 +9,11 @@ use std::sync::{Arc, Weak};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
-use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::Operator;
+use datafusion::logical_expr::{ExprSchemable, Operator};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::{Expr, SessionContext};
 use futures::TryStreamExt;
@@ -264,7 +264,13 @@ impl<'a> CountRead<'a> {
             if let Some(predicate) = &stored {
                 plan = filter_above(plan, predicate)?;
             }
-            let plan = reader.reconcile_above(plan, &above)?;
+            // The count predicate has already been normalized before the
+            // split. Compile the deferred part against the reconciled columns.
+            let plan = reader.reconcile(plan)?;
+            let plan = match &above {
+                Some(predicate) => filter_above(plan, predicate)?,
+                None => plan,
+            };
             let mut filtered = execute_stream(plan, context.task_ctx())?;
             while let Some(batch) = filtered.try_next().await? {
                 count += self.count_batch(newer, &batch).await?;
@@ -384,6 +390,21 @@ impl AdmittedCountPredicate {
         // Admission precedes constant folding. Use the ordinary scan rewrites
         // before choosing where to evaluate the predicate.
         let expr = Planner::new(schema.clone()).optimize_expr(expr.clone())?;
+        let schema = DFSchema::try_from(schema.as_ref().clone())?;
+        expr.apply(|node| {
+            if let Expr::InList(list) = node
+                && !matches!(list.expr.as_ref(), Expr::Column(_))
+                && !bounded_count_cast(&list.expr.get_type(&schema)?)
+                && list.list.iter().any(|value| !value.column_refs().is_empty())
+            {
+                // A dynamic IN materializes its probe as an array. A wide
+                // scalar would be copied once per row before comparisons.
+                return Err(DataFusionError::ResourcesExhausted(
+                    "count predicate cannot broadcast a variable-width probe into a dynamic IN list".into(),
+                ));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
         Ok(Self {
             expr,
             _planning: planning,
@@ -561,6 +582,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn count_rejects_wide_scalar_probes_for_dynamic_in() {
+        let schema = Arc::new(Schema::new(
+            ["a", "b", "c", "d"]
+                .map(|name| Field::new(name, DataType::Utf8, true))
+                .to_vec(),
+        ));
+        let budget =
+            CountBudget::from_session(&Session::default().with_read_memory_limit(1 << 20)).unwrap();
+        let parse = |filter| super::super::parse_filter_expr(schema.as_ref(), filter).unwrap();
+        let probe = parse("'region-west' IN (a, b, c, d)");
+        let Err(error) = AdmittedCountPredicate::new(&probe, &schema, &budget) else {
+            panic!("unexpectedly admitted a variable-width scalar probe");
+        };
+        assert!(error.to_string().contains("variable-width probe"));
+        assert_eq!(budget.available(), budget.limit);
+        for filter in [
+            "a IN (a, b, c, d)",
+            "a IN ('east', 'west', 'north', 'south')",
+        ] {
+            assert!(AdmittedCountPredicate::new(&parse(filter), &schema, &budget).is_ok());
+        }
+    }
+
     #[tokio::test]
     async fn bounded_sstable_count_preserves_float_predicate_semantics() {
         use arrow_array::{Float64Array, Int32Array};
@@ -605,14 +650,20 @@ mod tests {
             .with_current_generation(2)
             .with_sstable(1, name.into());
         let (_caller, cancellation) = watch::channel(());
-        for (filter, expected) in [
-            ("value = 0.0", 2),
-            ("value IN (0.0, 2.0, 3.0, 4.0)", 2),
-            ("value >= 0.0", 5),
-            ("value = CAST('NaN' AS DOUBLE)", 2),
+        let evolved = Arc::new(Schema::new(vec![
+            schema.field(0).clone(),
+            schema.field(1).clone(),
+            Field::new("tag", DataType::Utf8, true),
+        ]));
+        for (table_schema, filter, expected) in [
+            (&schema, "value = 0.0", 2),
+            (&schema, "value IN (0.0, 2.0, 3.0, 4.0)", 2),
+            (&schema, "value >= 0.0", 5),
+            (&schema, "value = CAST('NaN' AS DOUBLE)", 2),
+            (&evolved, "tag IS NULL AND value IN (0.0, 2.0, 3.0, 4.0)", 2),
         ] {
             let scanner = LsmScanner::without_base_table(
-                schema.clone(),
+                table_schema.clone(),
                 uri,
                 vec![snapshot.clone()],
                 vec!["id".into()],

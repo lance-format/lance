@@ -25,6 +25,7 @@ use datafusion_physical_expr::create_physical_expr;
 use lance_core::datatypes::format_field_path_minimal;
 use lance_core::is_system_column;
 use lance_core::{Error, Result};
+use lance_datafusion::planner::Planner;
 
 use super::exec::ReconcileExec;
 use super::projection::{is_auto_managed, resolve_data_fields_or_drop, top_level_of};
@@ -306,7 +307,10 @@ impl GenerationRead {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let reconciled = self.reconcile(scan)?;
         match above {
-            Some(expr) => filter_above(reconciled, expr),
+            Some(expr) => {
+                let expr = Planner::new(reconciled.schema()).optimize_expr(expr.clone())?;
+                filter_above(reconciled, &expr)
+            }
             None => Ok(reconciled),
         }
     }
