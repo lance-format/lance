@@ -2331,8 +2331,8 @@ impl FetchedPostings {
                     .all(|(_, _, posting)| matches!(posting, PostingList::Compressed(_)))
             {
                 let token = tokens.get_token(group[0].1).to_owned();
-                let mut query_weights = Vec::with_capacity(group.len());
-                let mut members = Vec::with_capacity(group.len());
+                let mut query_weights = FtsSearchResults::with_capacity(group.len(), memory)?;
+                let mut members = FtsSearchResults::with_capacity(group.len(), memory)?;
                 for (member_token_id, member_token_index, posting) in group {
                     if posting.is_empty() {
                         continue;
@@ -2349,13 +2349,23 @@ impl FetchedPostings {
                         num_docs,
                     )
                     .with_memory(memory)?;
-                    query_weights.push(query_weight);
-                    members.push(if needs_scorer_upper_bound {
+                    query_weights.rows.push(query_weight);
+                    members.rows.push(if needs_scorer_upper_bound {
                         member.with_scorer_upper_bound()
                     } else {
                         member
                     });
                 }
+                // The rescore reads the weights after the group's iterators are
+                // dropped, so they keep their own reservation; the group's
+                // `with_memory` reserves the slice that holds its members.
+                let terms_memory = memory.map(FtsSearchMemory::reservation);
+                reserve_bytes(
+                    terms_memory.as_ref(),
+                    2 * size_of::<usize>() + query_weights.len() * size_of::<f32>(),
+                )?;
+                let (query_weights, _weights_memory) = query_weights.into_parts();
+                let (members, _members_memory) = members.into_parts();
                 let Some(posting) =
                     PostingIterator::same_position_union(token, token_id, position, members)
                 else {
@@ -2364,7 +2374,7 @@ impl FetchedPostings {
                 grouped_expansions.push(GroupedExpansionTerms {
                     position,
                     query_weights: query_weights.into(),
-                    _terms_memory: None,
+                    _terms_memory: terms_memory,
                 });
                 grouped_postings.push(posting.with_memory(memory)?);
                 continue;
@@ -2379,10 +2389,15 @@ impl FetchedPostings {
                         memory,
                     )?);
                 }
+                // Two `Arc` slices: the term scorers the union posting scores
+                // with, and the query weights the rescore reads.
                 let terms_memory = memory.map(FtsSearchMemory::reservation);
                 reserve_bytes(
                     terms_memory.as_ref(),
-                    2 * size_of::<usize>() + terms.len() * size_of::<GroupedTermScorer>(),
+                    2 * size_of::<usize>()
+                        + terms.len() * size_of::<GroupedTermScorer>()
+                        + 2 * size_of::<usize>()
+                        + terms.len() * size_of::<f32>(),
                 )?;
                 let (terms, _vec_memory) = terms.into_parts();
                 let terms = Arc::<[GroupedTermScorer]>::from(terms);

@@ -843,7 +843,13 @@ impl PostingIterator {
                 let state = state.get_mut();
                 (state.doc_ids.capacity() + state.freqs.capacity()) * size_of::<u32>()
             });
-            reserve_bytes(Some(&reservation), block_bytes + self.token.capacity())?;
+            // A same-position group owns the slice that holds its members;
+            // each member reserved its own buffers when it was created.
+            let member_bytes = self.members.as_deref().map_or(0, size_of_val);
+            reserve_bytes(
+                Some(&reservation),
+                block_bytes + member_bytes + self.token.capacity(),
+            )?;
             self.memory = Some(reservation);
         }
         Ok(self)
