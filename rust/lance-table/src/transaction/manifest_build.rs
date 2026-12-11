@@ -1221,14 +1221,6 @@ impl Transaction {
                     })
                     .collect();
 
-                // Update version metadata for updated fragments if stable row IDs are enabled
-                // Note: We don't update version metadata for fragments with deletion vectors
-                // because the version sequences are indexed by physical row position, not logical position.
-                // Version metadata for deleted rows will be filtered out during scan using the deletion vector.
-                if next_row_id.is_some() {
-                    // Version metadata will be properly set during compaction when deletions are materialized
-                }
-
                 final_fragments.extend(updated_frags);
 
                 if next_row_id.is_some()
@@ -1251,17 +1243,23 @@ impl Transaction {
                         if bitmap.is_empty() {
                             continue;
                         }
+                        let current = existing_fragments.iter().find(|f| f.id == fragment.id);
+                        // A concurrent overlay can have stamped other rows on
+                        // this fragment since the writer staged its post-image.
+                        // An older fragment can lack a stamp while its writer
+                        // has already prepared one; keep that fallback.
+                        if let Some(current) =
+                            current.and_then(|f| f.last_updated_at_version_meta.as_ref())
+                        {
+                            fragment.last_updated_at_version_meta = Some(current.clone());
+                        }
                         // Skip fragments with no existing version metadata: the helper
                         // would fill unmatched rows with prev_version, fabricating a
                         // last_updated stamp for rows that never had one.
                         if fragment.last_updated_at_version_meta.is_none() {
                             continue;
                         }
-                        let max_allowed = existing_fragments
-                            .iter()
-                            .find(|f| f.id == fragment.id)
-                            .and_then(|f| f.physical_rows)
-                            .unwrap_or(1 << 24);
+                        let max_allowed = current.and_then(|f| f.physical_rows).unwrap_or(1 << 24);
                         if bitmap.len() as usize > max_allowed {
                             return Err(Error::invalid_input(format!(
                                 "updatedFragmentOffsets cardinality {} exceeds fragment {} limit {}",
@@ -1305,18 +1303,13 @@ impl Transaction {
                     });
                 }
 
-                // Assign row IDs to any fragments that don't have them yet
-                // (e.g., inserted rows from merge_insert operations)
                 if let Some(next_row_id) = &mut next_row_id {
-                    Self::assign_row_ids(next_row_id, new_fragments.as_mut_slice())?;
-                }
-
-                if next_row_id.is_some() {
                     resolve_update_version_metadata(
                         existing_fragments,
                         new_fragments.as_mut_slice(),
                         new_version,
                         config.spilled_row_lineage(),
+                        next_row_id,
                     )?;
                 }
 
@@ -5313,11 +5306,10 @@ mod tests {
         );
     }
 
-    /// When a fragment has no existing last_updated_at_version_meta (None), a
-    /// partial RewriteColumns refresh must leave it as None rather than fabricating
-    /// prev_version for unmatched rows.
-    #[test]
-    fn test_partial_rewrite_skips_fragment_with_no_version_meta() {
+    #[rstest]
+    #[case::no_staged_stamp(false)]
+    #[case::writer_prepared_stamp(true)]
+    fn test_partial_rewrite_missing_current_version_meta(#[case] has_staged_stamp: bool) {
         let row_ids = RowIdSequence::from([10u64, 11, 12, 13, 14].as_slice());
         let row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&row_ids).into()));
 
@@ -5330,7 +5322,7 @@ mod tests {
             None,
         );
 
-        let fragment = Fragment {
+        let mut fragment = Fragment {
             id: 1,
             files: vec![data_file],
             overlays: vec![],
@@ -5344,6 +5336,14 @@ mod tests {
         };
 
         let manifest = make_stable_row_id_manifest(vec![fragment.clone()]);
+        if has_staged_stamp {
+            fragment.last_updated_at_version_meta = Some(
+                RowDatasetVersionMeta::from_sequence(&RowDatasetVersionSequence::from_versions(
+                    &[1; 5],
+                ))
+                .unwrap(),
+            );
+        }
 
         // Simulate a RewriteColumns update that matched offsets 1 and 3
         let off_map = HashMap::from([(1u64, RoaringBitmap::from_iter([1u32, 3]))]);
@@ -5368,10 +5368,19 @@ mod tests {
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
 
-        assert!(
-            out.fragments[0].last_updated_at_version_meta.is_none(),
-            "fragment with no prior version metadata must not have fabricated prev_version stamped on unmatched rows"
-        );
+        let stamps = out.fragments[0].last_updated_at_version_meta.as_ref();
+        if has_staged_stamp {
+            let stamps = stamps.unwrap().load_sequence().unwrap();
+            assert_eq!(
+                stamps.versions().collect::<Vec<_>>(),
+                [1, out.version, 1, out.version, 1],
+            );
+        } else {
+            assert!(
+                stamps.is_none(),
+                "must not invent versions for unmatched rows"
+            );
+        }
     }
 
     #[test]
