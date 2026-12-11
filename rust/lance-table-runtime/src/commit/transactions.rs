@@ -484,6 +484,7 @@ pub async fn load_and_sort_new_transactions(
 /// Also return the first authoritative location observed by the listing.
 /// It can be the current version after migration; it is absent if no retained
 /// manifest satisfies the listing bound, so a commit must use its resolver.
+#[tracing::instrument(level = "debug", skip_all)]
 pub(super) async fn load_and_sort_new_transactions_with_location(
     dataset: &Table,
     source: TransactionReadSource,

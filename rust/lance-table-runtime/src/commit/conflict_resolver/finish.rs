@@ -24,6 +24,7 @@ impl<'a> TransactionRebase<'a> {
     }
 
     /// Finish the rebase with an index implementation for file inspection.
+    #[tracing::instrument(level = "debug", skip_all)]
     pub async fn finish_with_index_hook(
         self,
         dataset: &Table,
