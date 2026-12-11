@@ -17,7 +17,7 @@ use crate::TableView;
 /// A resolved schema for a point take, preserving the requested column order.
 ///
 /// Use this to validate a projection before executing a take with
-/// [`Table::take_with_options`].
+/// [`Table::take_with_options`](crate::Table::take_with_options).
 #[derive(Clone, Debug)]
 pub struct TakeProjection {
     physical: Projection,
