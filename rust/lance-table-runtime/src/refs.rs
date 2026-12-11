@@ -1066,7 +1066,26 @@ impl Branches<'_> {
                     }
                 }
             }
-            self.object_store().delete(&branch_file).await?;
+            let store = self.object_store();
+            // Local deletion and replacement must lock the same file generation.
+            #[cfg(unix)]
+            let needs_storage_delete = match store.open_local_mutation(&branch_file).await {
+                Ok(Some(local)) => {
+                    local
+                        .publish(None)
+                        .await
+                        .map_err(|error| branch_io_error(error, branch))?;
+                    false
+                }
+                Ok(None) => true,
+                Err(error) if force && error.kind() == ErrorKind::NotFound => false,
+                Err(error) => return Err(branch_io_error(error, branch)),
+            };
+            #[cfg(not(unix))]
+            let needs_storage_delete = true;
+            if needs_storage_delete {
+                store.delete(&branch_file).await?;
+            }
         }
 
         // A clone may have reserved a name since the first listing.
@@ -3081,14 +3100,12 @@ mod tests {
         );
     }
 
-    /// Two concurrent `replace_metadata` calls on one branch must not both
-    /// win: the branch contents file is written through an update bound to
-    /// the generation it read, so the second writer reports a conflict
-    /// instead of silently dropping one update. On a store without
-    /// conditional writes both writers succeed and one update is lost.
     #[cfg(unix)]
+    #[rstest]
+    #[case::replace(false)]
+    #[case::delete(true)]
     #[tokio::test]
-    async fn test_concurrent_branch_metadata_replace_has_single_winner() {
+    async fn test_branch_metadata_mutation_respects_local_lock(#[case] delete: bool) {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let (store, base) = ObjectStore::from_uri(uri).await.unwrap();
@@ -3097,7 +3114,13 @@ mod tests {
             uri: uri.to_string(),
             branch: None,
         };
-        let branch_file = branch_contents_path(&root.path, "dev");
+        let refs = Refs::new(
+            store.clone(),
+            Arc::new(ConditionalPutCommitHandler),
+            root.clone(),
+        );
+        let branches = refs.branches();
+        let branch_file = branches.contents_path(&root.path, "dev");
         let contents = BranchContents {
             parent_branch: None,
             identifier: BranchIdentifier::main(),
@@ -3111,38 +3134,41 @@ mod tests {
             .await
             .unwrap();
 
-        let refs = Refs::new(
-            store.clone(),
-            Arc::new(ConditionalPutCommitHandler),
-            root.clone(),
-        );
-        let peer_refs = Refs::new(store, Arc::new(ConditionalPutCommitHandler), root);
-        let ours_meta = HashMap::from([("owner".to_string(), "ours".to_string())]);
-        let peer_meta = HashMap::from([("owner".to_string(), "peer".to_string())]);
-
-        let branches = refs.branches();
-        let peer_branches = peer_refs.branches();
-        let (ours, peer) = tokio::join!(
-            branches.replace_metadata("dev", ours_meta.clone()),
-            peer_branches.replace_metadata("dev", peer_meta.clone()),
-        );
-
-        let winner_meta = match (&ours, &peer) {
-            (Ok(()), Err(error)) => {
-                assert!(matches!(error, Error::RefConflict { .. }), "{error}");
-                ours_meta.clone()
-            }
-            (Err(error), Ok(())) => {
-                assert!(matches!(error, Error::RefConflict { .. }), "{error}");
-                peer_meta.clone()
-            }
-            (Ok(()), Ok(())) => panic!(
-                "both concurrent branch metadata writes succeeded; one update was silently lost"
-            ),
-            (Err(_), Err(_)) => panic!("both branch metadata writes failed: {ours:?}, {peer:?}"),
+        let object = store
+            .inner
+            .get_opts(
+                &branch_file,
+                object_store::GetOptions::default().with_head(true),
+            )
+            .await
+            .unwrap();
+        let object_store::GetResultPayload::File(local, _) = object.payload else {
+            panic!("the local store should return a file descriptor");
         };
-        let current = branches.get("dev").await.unwrap();
-        assert_eq!(current.metadata, winner_meta);
+        local.try_lock().unwrap();
+        let metadata = HashMap::from([("owner".to_string(), "new".to_string())]);
+        let result = if delete {
+            branches.delete("dev", false).await
+        } else {
+            branches.replace_metadata("dev", metadata.clone()).await
+        };
+        assert!(
+            matches!(result, Err(Error::RefConflict { .. })),
+            "{result:?}"
+        );
+        assert!(branches.get("dev").await.unwrap().metadata.is_empty());
+
+        drop(local);
+        if delete {
+            branches.delete("dev", false).await.unwrap();
+            assert!(!store.exists(&branch_file).await.unwrap());
+        } else {
+            branches
+                .replace_metadata("dev", metadata.clone())
+                .await
+                .unwrap();
+            assert_eq!(branches.get("dev").await.unwrap().metadata, metadata);
+        }
     }
 
     /// Mirrors the tag stale-update test: the branch contents update handle is
