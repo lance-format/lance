@@ -4160,6 +4160,11 @@ class LanceDataset(pa.dataset.Dataset):
             Lance releases do not read: they ignore it and scan the column
             instead. Updating or optimizing an index keeps its policy; changing
             the policy means rebuilding the index with ``replace=True``.
+            An ``INVERTED`` index built here with ``fragment_ids`` defaults to
+            ``"historical"``, because the commit that follows
+            :meth:`merge_index_metadata` records no index details; use
+            :meth:`create_index_uncommitted` for distributed builds that
+            keep the new default.
         analyzer: str, optional
             This is for the ``INVERTED`` index. Selects an analyzer profile:
             ``"text"`` (the default) or ``"code"``. The ``"code"`` profile sets
@@ -4246,6 +4251,15 @@ class LanceDataset(pa.dataset.Dataset):
         # Add fragment_ids and index_uuid to kwargs if provided
         if fragment_ids is not None:
             kwargs["fragment_ids"] = fragment_ids
+            # This path returns no metadata: its callers merge the files with
+            # merge_index_metadata and commit an Index that names no index
+            # details or version. Such a commit can only describe a segment
+            # with the historical folding, so that stays the default here.
+            if (
+                str(logical_index_type).upper() in ("INVERTED", "FTS")
+                and kwargs.get("ascii_folding_policy") is None
+            ):
+                kwargs["ascii_folding_policy"] = "historical"
         if index_uuid is not None:
             kwargs["index_uuid"] = index_uuid
         if progress_callback is not None:

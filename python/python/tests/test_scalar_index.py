@@ -1075,6 +1075,7 @@ def test_code_analyzer_does_not_split_identifiers_by_default(tmp_path, block_siz
         index_type="INVERTED",
         analyzer="code",
         block_size=block_size,
+        ascii_folding_policy="historical",
     )
     assert ds.describe_indices()[0].segments[0].index_version == 3
 
@@ -1680,6 +1681,7 @@ def test_code_analyzer_distributed_segments_merge_and_commit(tmp_path, config):
             name="code_dist",
             fragment_ids=[fragment_id],
             analyzer="code",
+            ascii_folding_policy="historical",
             **config,
         )
         for fragment_id in fragment_ids
@@ -1797,7 +1799,14 @@ dataset = lance.write_dataset(
     max_rows_per_file=1,
 )
 assert len(dataset.get_fragments()) == 2
-dataset.create_scalar_index("code", index_type="INVERTED", **json.loads(sys.argv[2]))
+# The segment's index version names its posting format only under the
+# historical folding policy; the newer policy writes version 5.
+dataset.create_scalar_index(
+    "code",
+    index_type="INVERTED",
+    ascii_folding_policy="historical",
+    **json.loads(sys.argv[2]),
+)
 expected = json.loads(sys.argv[3])
 if expected is not None:
     actual = dataset.describe_indices()[0].segments[0].index_version
@@ -2033,7 +2042,11 @@ def test_create_scalar_index_fts_alias(dataset):
 
 def test_create_scalar_index_fts_block_size(dataset):
     dataset.create_scalar_index(
-        "doc", index_type="INVERTED", with_position=False, block_size=256
+        "doc",
+        index_type="INVERTED",
+        with_position=False,
+        block_size=256,
+        ascii_folding_policy="historical",
     )
     indices = dataset.describe_indices()
     doc_index = next(index for index in indices if index.name == "doc_idx")
@@ -3754,6 +3767,34 @@ def test_ngram_ascii_folding_policy(tmp_path: Path, policy, expected_version):
     assert table.column("text").to_pylist() == ["xa\u00bdby"]
     table = dataset.to_table(filter="contains(text, 'a12b')")
     assert table.column("text").to_pylist() == ["xa12by"]
+
+
+def test_fts_ascii_folding_policy_distributed_builds(tmp_path: Path):
+    """A segment committed after merge_index_metadata carries no index details,
+    so fragment builds on that path stay historical, while segments staged with
+    create_index_uncommitted record the policy they were built with."""
+    tbl = pa.table({"text": ["\u00bd cup", "12 cup", "a cup", "b cup"]})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset", max_rows_per_file=2)
+    legacy = build_distributed_fts_index(dataset, "text", index_name="legacy_idx")
+    assert all(version < 5 for version in _segment_versions(legacy, "legacy_idx"))
+    hits = legacy.to_table(
+        columns=["text"], full_text_query={"query": "\u00bd", "columns": ["text"]}
+    )
+    assert sorted(hits.column("text").to_pylist()) == ["12 cup", "\u00bd cup"]
+
+    dataset = lance.write_dataset(tbl, tmp_path / "staged", max_rows_per_file=2)
+    staged = [
+        dataset.create_index_uncommitted(
+            "text", "INVERTED", name="staged_idx", fragment_ids=[fragment.fragment_id]
+        )
+        for fragment in dataset.get_fragments()
+    ]
+    dataset = dataset.commit_existing_index_segments("staged_idx", "text", staged)
+    assert _segment_versions(dataset, "staged_idx") == [5, 5]
+    hits = dataset.to_table(
+        columns=["text"], full_text_query={"query": "\u00bd", "columns": ["text"]}
+    )
+    assert hits.column("text").to_pylist() == ["\u00bd cup"]
 
 
 @pytest.mark.parametrize("index_type", ["INVERTED", "NGRAM"])
@@ -7169,7 +7210,9 @@ def test_fts_covering_docs_are_in_document_order(tmp_path, stable):
     original = ds.to_table(
         columns=["text", "id", "tenant"], with_row_id=True, with_row_address=True
     ).to_pylist()
-    identity = "_rowaddr" if stable else "_rowid"
+    # A new FTS segment names its documents by row address, with or without
+    # stable row ids.
+    identity = "_rowaddr"
     expected = {r[identity]: (r["id"], r["tenant"]) for r in original}
     logical_ids = {r["text"]: r["_rowid"] for r in original}
     if stable:
@@ -8166,7 +8209,12 @@ def test_describe_indices(tmp_path, format_version, expected_format_version):
         }
     )
     ds = lance.write_dataset(data, tmp_path)
-    ds.create_scalar_index("text", index_type="INVERTED", format_version=format_version)
+    ds.create_scalar_index(
+        "text",
+        index_type="INVERTED",
+        format_version=format_version,
+        ascii_folding_policy="historical",
+    )
     indices = ds.describe_indices()
     assert len(indices) == 1
 
@@ -8256,9 +8304,10 @@ def test_describe_indices(tmp_path, format_version, expected_format_version):
     ]
     # BTree only stores row addresses (bumping its on-disk format version to
     # 1) on a dataset with stable row ids; this dataset doesn't enable them,
-    # so BTree stays at version 0. New ZoneMap segments are written as
-    # version 1 (ordinary bounds plus the NaN sign split).
-    index_versions = [0, 0, 0, 0, 0, 1]
+    # so BTree stays at version 0. A new NGram index folds with the
+    # preserving ASCII policy, which version 2 gates. New ZoneMap segments are
+    # written as version 1 (ordinary bounds plus the NaN sign split).
+    index_versions = [0, 0, 0, 0, 2, 1]
 
     for i in range(len(indices)):
         assert indices[i].name == names[i]
@@ -8298,8 +8347,13 @@ import pyarrow as pa
 dataset = lance.write_dataset(
     pa.table({"text": ["document about lance database"]}), sys.argv[1]
 )
+# The segment's index version names its posting format only under the
+# historical folding policy; the newer policy writes version 5.
 dataset.create_scalar_index(
-    "text", index_type="INVERTED", **json.loads(sys.argv[2])
+    "text",
+    index_type="INVERTED",
+    ascii_folding_policy="historical",
+    **json.loads(sys.argv[2]),
 )
 expected_format_version = json.loads(sys.argv[3])
 if expected_format_version is not None:
