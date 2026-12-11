@@ -343,11 +343,15 @@ impl ObjectStoreProvider for AwsStoreProvider {
                 | AmazonS3ConfigKey::SecretAccessKey
                 | AmazonS3ConfigKey::Token,
             ) => true,
-            Ok(AmazonS3ConfigKey::S3Endpoint | AmazonS3ConfigKey::Endpoint)
+            Ok(kind @ (AmazonS3ConfigKey::S3Endpoint | AmazonS3ConfigKey::Endpoint))
                 if !opened.get("use_opendal").is_some_and(|v| str_is_truthy(v)) =>
             {
-                effective_s3_endpoint(&StorageOptions(opened.clone()).as_s3_options())
-                    == Some(value)
+                // The service-specific endpoint can override a generic endpoint
+                // through the environment. Compare aliases of the same option.
+                StorageOptions(opened.clone())
+                    .as_s3_options()
+                    .get(&kind)
+                    .is_some_and(|opened| opened == value)
             }
             _ => key == "aws_security_token",
         }
@@ -1454,6 +1458,40 @@ mod tests {
         let requests = connector.requests.lock().unwrap();
         assert_eq!(requests.len(), 1, "{requests:?}");
         assert!(requests[0].ends_with("/file"), "{requests:?}");
+    }
+
+    #[test]
+    fn retention_preserves_s3_endpoint_precedence() {
+        let uri = Url::parse("s3://tables/history").unwrap();
+        let opened = HashMap::from([(
+            "aws_endpoint".to_string(),
+            "https://generic.example".to_string(),
+        )]);
+        let mut configured = StorageOptions(opened.clone());
+        configured.merge_env_options(
+            [("AWS_ENDPOINT_URL_S3", "https://service.example")],
+            |key| {
+                key.parse::<AmazonS3ConfigKey>()
+                    .ok()
+                    .map(|kind| kind.as_ref().to_owned())
+            },
+        );
+        assert_eq!(
+            effective_s3_endpoint(&configured.as_s3_options()),
+            Some("https://service.example")
+        );
+        assert!(AwsStoreProvider.storage_option_preserves_route(
+            &uri,
+            &opened,
+            "endpoint",
+            "https://generic.example"
+        ));
+        assert!(!AwsStoreProvider.storage_option_preserves_route(
+            &uri,
+            &opened,
+            "aws_endpoint_url_s3",
+            "https://generic.example"
+        ));
     }
 
     #[tokio::test]
