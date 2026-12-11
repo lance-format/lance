@@ -367,7 +367,7 @@ impl ::prost::Name for InvertedIndexDetails {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum AsciiFoldingPolicy {
-    /// The folding of every index written before this policy was recorded: the
+    /// The historical folding, defined by the algorithm in the specification: the
     /// non-ASCII parts of such a decomposition are dropped, so U+321C folds to "()"
     /// and U+00BD VULGAR FRACTION ONE HALF folds to "12".
     Historical = 0,

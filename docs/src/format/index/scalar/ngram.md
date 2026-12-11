@@ -33,8 +33,8 @@ After lowercasing and before splitting into trigrams, the indexed text and the
 query text are folded with the algorithm in
 [Full Text Search Index: ASCII Folding](fts.md#ascii-folding), using the
 segment's `ascii_folding_policy`. N-gram segments always fold, so the policy
-always applies. An absent value selects `ASCII_FOLDING_POLICY_HISTORICAL`, the
-folding of every segment written before the field existed; readers treat a
+always applies. An absent value selects `ASCII_FOLDING_POLICY_HISTORICAL`, as
+defined by that algorithm; readers treat a
 present `ASCII_FOLDING_POLICY_HISTORICAL` the same way, and writers leave the
 field absent for it.
 

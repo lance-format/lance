@@ -276,7 +276,7 @@ Token filters are applied in sequence after the base tokenizer:
 
 ### ASCII Folding
 
-When `ascii_folding` is true, the AsciiFolding filter rewrites every token whose text contains a non-ASCII character. A token whose text is all ASCII (U+0000 to U+007F) is left unchanged. `InvertedIndexDetails.ascii_folding_policy` selects one of two policies. An absent value selects `ASCII_FOLDING_POLICY_HISTORICAL`, the folding of every segment written before the field existed. When `ascii_folding` is false the field has no meaning, and writers leave it absent.
+When `ascii_folding` is true, the AsciiFolding filter rewrites every token whose text contains a non-ASCII character. A token whose text is all ASCII (U+0000 to U+007F) is left unchanged. `InvertedIndexDetails.ascii_folding_policy` selects one of two policies. An absent value selects `ASCII_FOLDING_POLICY_HISTORICAL`, defined by the algorithm below. Segments written before the field existed have it absent. Some of them were written by older releases that folded with a different algorithm, which kept a character with no mapping unchanged; the historical policy is the algorithm below, not a description of every such segment. When `ascii_folding` is false the field has no meaning, and writers leave it absent.
 
 The filter builds the folded text by reading the token's Unicode scalar values in order. For each value `c`:
 

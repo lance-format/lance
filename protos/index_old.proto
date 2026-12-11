@@ -80,7 +80,7 @@ message BTreeKeyLayout {
  * specification.
  */
 enum AsciiFoldingPolicy {
-  /* The folding of every index written before this policy was recorded: the
+  /* The historical folding, defined by the algorithm in the specification: the
    * non-ASCII parts of such a decomposition are dropped, so U+321C folds to "()"
    * and U+00BD VULGAR FRACTION ONE HALF folds to "12".
    */
