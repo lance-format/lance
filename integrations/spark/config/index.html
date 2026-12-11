@@ -644,13 +644,18 @@ and namespace-specific options:</p>
 </tr>
 </tbody>
 </table>
-<h2 id="distributed-vector-search">Distributed Vector Search<a class="headerlink" href="#distributed-vector-search" title="Permanent link">&para;</a></h2>
-<p>Set <code>spark.sql.lance.search.distributed.enabled=true</code> to execute <code>VECTOR_SEARCH</code> with Spark tasks
-instead of through the namespace server's <code>queryTable</code> endpoint. The default is <code>false</code>.</p>
+<h2 id="distributed-search">Distributed Search<a class="headerlink" href="#distributed-search" title="Permanent link">&para;</a></h2>
+<p>Set <code>spark.sql.lance.search.distributed.enabled=true</code> to execute search with Spark tasks instead
+of through the namespace server's <code>queryTable</code> endpoint. The default is <code>false</code>. This flag applies
+to both <code>VECTOR_SEARCH</code> and full-text search (<code>lance_match</code>, <code>lance_match_phrase</code>,
+<code>lance_multi_match</code> and <code>SEARCH</code>). It is read from the active Spark session, so it can be set per
+query — toggle it with <code>SET spark.sql.lance.search.distributed.enabled=true</code> (or
+<code>spark.conf.set(...)</code>) between statements to choose the route for the next search.</p>
 <p>Distributed search opens the Lance dataset from executors, so each executor must have network
 access to the backing object store. Storage credentials may come from the configured namespace;
 the <code>executor_credential_refresh</code> catalog option controls whether executors reconstruct the
 namespace client and refresh credentials when opening the dataset.</p>
+<h3 id="vector_search">VECTOR_SEARCH<a class="headerlink" href="#vector_search" title="Permanent link">&para;</a></h3>
 <p>The planner creates one task for every selected vector-index segment and one flat-search task for
 each unindexed fragment. <code>bypass_vector_index=true</code> uses only flat-search tasks, while
 <code>fast_search=true</code> searches only indexed fragments.</p>
@@ -662,6 +667,15 @@ silently changing what the filter means.</p>
 <p><code>lower_bound</code> and <code>upper_bound</code> are not supported either, because lance-core's Java scanner cannot
 apply them yet. Disable <code>spark.sql.lance.search.distributed.enabled</code> to run any of these through
 the namespace.</p>
+<h3 id="full-text-search">Full-Text Search<a class="headerlink" href="#full-text-search" title="Permanent link">&para;</a></h3>
+<p>The same flag also routes full-text search through Spark tasks. Each task runs a local per-fragment
+scan: it opens the committed FTS index segments and scores every matching row. The <code>ORDER BY
+_score DESC LIMIT k</code> top-k push into <code>queryTable</code> is only available on the namespace route, so the
+distributed path has no top-k pushdown and evaluates all matches before Spark applies the limit.
+See the <a href="../operations/dql/fts/#cost-model">FTS Cost Model</a>.</p>
+<p>Because each task scores over the committed index segments it sees, enabling the flag can also
+change <code>_score</code> values and ranking on a query-capable namespace; see
+<a href="../operations/dql/fts/#index-coverage-affects-relevance-scores">Index coverage affects relevance scores</a>.</p>
 <h2 id="cache-backends">Cache Backends<a class="headerlink" href="#cache-backends" title="Permanent link">&para;</a></h2>
 <p>Each Spark catalog owns an isolated Lance <code>Session</code>. Select registered native cache backends for
 the index and metadata cache independently by setting backend URIs:</p>
@@ -1371,7 +1385,9 @@ shown above, or use the <code>DataFrameWriterV2</code> API:</p>
       <a class="ld-toc__h3" href="#features-requiring-extensions">Features Requiring Extensions</a>
       <a class="ld-toc__h2" href="#per-write-transaction-properties">Per-write Transaction Properties</a>
       <a class="ld-toc__h2" href="#basic-setup">Basic Setup</a>
-      <a class="ld-toc__h2" href="#distributed-vector-search">Distributed Vector Search</a>
+      <a class="ld-toc__h2" href="#distributed-search">Distributed Search</a>
+      <a class="ld-toc__h3" href="#vector_search">VECTOR_SEARCH</a>
+      <a class="ld-toc__h3" href="#full-text-search">Full-Text Search</a>
       <a class="ld-toc__h2" href="#cache-backends">Cache Backends</a>
       <a class="ld-toc__h2" href="#opentelemetry-metrics">OpenTelemetry Metrics</a>
       <a class="ld-toc__h2" href="#example-namespace-implementations">Example Namespace Implementations</a>

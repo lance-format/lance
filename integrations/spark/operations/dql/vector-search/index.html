@@ -615,9 +615,10 @@
 <p>The result includes the requested table columns and a nullable <code>_distance</code> float column. If <code>with_row_id =&gt; true</code>, or if <code>_rowid</code> is listed in <code>columns</code>, the result also includes Lance row ids.</p>
 <h2 id="execution">Execution<a class="headerlink" href="#execution" title="Permanent link">&para;</a></h2>
 <p>By default, Spark plans <code>VECTOR_SEARCH</code> with one input partition and calls the Lance namespace
-<code>queryTable</code> API. When <code>spark.sql.lance.search.distributed.enabled=true</code>, Spark instead opens the
-dataset from its executors, searches vector-index segments and uncovered fragments in parallel,
-and globally merges their candidates. The merge sorts by the distance each task reported, so each
+<code>queryTable</code> API. When <code>spark.sql.lance.search.distributed.enabled=true</code> (see
+<a href="../../../config/#distributed-search">Distributed Search</a>), Spark instead opens the dataset from its
+executors, searches vector-index segments and uncovered fragments in parallel, and globally merges
+their candidates. The merge sorts by the distance each task reported, so each
 task returns only its own top <code>num_results + offset</code> rows: a row outside a task's local top k
 cannot enter the global top k. <code>nprobes</code> and <code>refine_factor</code> apply per task.</p>
 <p>Distributed execution treats <code>nprobes</code> as an exact probe count. A namespace server can instead
