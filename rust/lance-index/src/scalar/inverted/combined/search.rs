@@ -184,7 +184,7 @@ async fn combined_fields_search_impl(
                         docs.extend_candidate_fragments(mask.as_ref(), &mut fragments);
                     }
                 }
-                Ok((fragments, partition_results))
+                Result::Ok((fragments, partition_results))
             })
             .await?;
             partition_results = ready_partitions;

@@ -1751,7 +1751,7 @@ async fn cross_column_compound_search_impl(
                         .projection
                         .extend_candidate_fragments(&source.visibility, &mut fragments);
                 }
-                Ok((fragments, sources))
+                Result::Ok((fragments, sources))
             })
             .await?;
             sources = ready_sources;
