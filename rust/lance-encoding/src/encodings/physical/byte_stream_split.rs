@@ -80,6 +80,11 @@ use crate::format::EncodingUtils;
 use crate::format::metadata::CompressiveEncoding;
 use crate::statistics::{GetStat, Stat};
 
+/// Number of chunk windows [`ByteStreamSplitEncoder::probe_rows_with_general`] compresses.
+const PROBE_WINDOWS: usize = 4;
+/// Largest window the probe compresses per chunk, bounding a probe to 32 KiB of input.
+const PROBE_WINDOW_BYTES: usize = 8 * 1024;
+
 /// Byte Stream Split encoder for floating point values
 ///
 /// This encoding splits floating point values by byte position and stores
@@ -143,6 +148,50 @@ impl ByteStreamSplitEncoder {
             });
         }
         Ok((compressed, chunks))
+    }
+
+    /// Estimate the savings of [`Self::compress_rows_with_general`] from a few chunks.
+    ///
+    /// Splits and compresses up to [`PROBE_WINDOWS`] windows taken at evenly spaced
+    /// chunk starts, each at most [`PROBE_WINDOW_BYTES`] of the chunk, and returns
+    /// `(raw_bytes, compressed_bytes)` over those windows. Sampling across the page
+    /// keeps a skewed first row from deciding for the whole page.
+    pub(crate) fn probe_rows_with_general(
+        &self,
+        data: &FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+        compressor: &dyn BufferCompressor,
+    ) -> Result<(usize, usize)> {
+        let bytes_per_value = self.bytes_per_value();
+        let bytes_per_chunk = rows_per_chunk * items_per_row * bytes_per_value;
+        let num_chunks = data.data.len().div_ceil(bytes_per_chunk);
+        let window_bytes =
+            bytes_per_chunk.min(PROBE_WINDOW_BYTES) / bytes_per_value * bytes_per_value;
+        let num_windows = num_chunks.min(PROBE_WINDOWS);
+        let mut split = vec![0; window_bytes];
+        let mut compressed = Vec::with_capacity(num_windows * window_bytes);
+        let mut raw_bytes = 0;
+        for window in 0..num_windows {
+            let start = window * num_chunks / num_windows * bytes_per_chunk;
+            let end = (start + window_bytes).min(data.data.len());
+            let input = &data.data[start..end];
+            let output = &mut split[..input.len()];
+            // SAFETY: input and output are separate buffers of equal length. Chunk
+            // starts and the window length are multiples of the value width, and so
+            // is the page length, so the window holds whole values.
+            unsafe {
+                split_streams(
+                    input.as_ptr(),
+                    output.as_mut_ptr(),
+                    input.len() / bytes_per_value,
+                    bytes_per_value,
+                );
+            }
+            compressor.compress(output, &mut compressed)?;
+            raw_bytes += input.len();
+        }
+        Ok((raw_bytes, compressed.len()))
     }
 
     /// Split whole FSL rows into byte streams, then compress each split chunk independently.
@@ -1243,6 +1292,48 @@ mod tests {
                 assert_eq!(rebuilt, input);
             }
         }
+    }
+
+    /// The probe compresses one bounded window from each of four chunks spread
+    /// across the page, so a compressible prefix cannot decide for the page.
+    #[test]
+    #[cfg(feature = "lz4")]
+    fn test_probe_rows_samples_spread_windows() {
+        let rows_per_chunk = 2;
+        let dimension = 2048;
+        let num_chunks = 16;
+        let chunk_values = rows_per_chunk * dimension;
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let values: Vec<u32> = (0..num_chunks * chunk_values)
+            .map(|index| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                // Only the first chunk is constant.
+                if index < chunk_values {
+                    0
+                } else {
+                    state as u32
+                }
+            })
+            .collect();
+        let data = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(values),
+            bits_per_value: 32,
+            num_values: (num_chunks * chunk_values) as u64,
+            block_info: BlockInfo::new(),
+        };
+        let compressor = GeneralBufferCompressor::get_compressor(CompressionConfig::new(
+            CompressionScheme::Lz4,
+            None,
+        ))
+        .unwrap();
+        let (raw, compressed) = ByteStreamSplitEncoder::new(32)
+            .probe_rows_with_general(&data, rows_per_chunk, dimension, compressor.as_ref())
+            .unwrap();
+        assert_eq!(raw, PROBE_WINDOWS * PROBE_WINDOW_BYTES);
+        // Three of four windows are noise, so the probe sees little savings.
+        assert!(compressed * 100 > raw * 70, "{compressed} of {raw}");
     }
 
     #[test]

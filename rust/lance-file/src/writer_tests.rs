@@ -83,7 +83,8 @@ mod tests {
     use lance_encoding::constants::{
         ALP_META_KEY, BSS_META_KEY, COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY,
         MINICHUNK_SIZE_META_KEY, PACKED_STRUCT_META_KEY, RLE_THRESHOLD_META_KEY,
-        STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
+        STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+        STRUCTURAL_ENCODING_SPARSE,
     };
     use lance_encoding::decoder::{DecoderPlugins, FilterExpression, PageEncoding, PageInfo};
     use lance_encoding::encoder::{
@@ -729,6 +730,235 @@ mod tests {
             minichunk_value_encoding(page),
             metadata::compressive_encoding::Compression::FixedSizeList(_)
         ));
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// Float tensor shapes for default codec selection of fixed-size lists.
+    #[derive(Clone, Copy, Debug)]
+    enum FloatTensor {
+        /// f16 values widened to f32, as in Cohere embeddings.
+        WidenedF16,
+        /// bf16 values widened to f32.
+        WidenedBf16,
+        /// Full-precision f32 noise that general compression cannot shrink.
+        FullPrecision,
+        /// Two-decimal values that ALP encodes exactly.
+        Decimal,
+        /// One-decimal values with periodic NaNs in component 0 (1.17% overall)
+        /// that used to alias with a fixed-stride 32-value ALP sample.
+        DecimalWithFirstComponentNans,
+    }
+
+    impl FloatTensor {
+        fn values(self, count: usize) -> Vec<f32> {
+            if matches!(self, Self::DecimalWithFirstComponentNans) {
+                let mut x = 57u64;
+                return (0..count)
+                    .map(|i| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        if i % 64 == 0 && (i / 2048) % 4 != 0 {
+                            f32::NAN
+                        } else {
+                            (x % 256) as f32 / 10.0
+                        }
+                    })
+                    .collect();
+            }
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut unit = move || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 40) as f32 / (1 << 24) as f32 - 0.5
+            };
+            (0..count)
+                .map(|index| match self {
+                    Self::WidenedF16 => {
+                        <Float16Type as ArrowPrimitiveType>::Native::from_f32(unit() * 0.2).to_f32()
+                    }
+                    Self::WidenedBf16 => f32::from_bits(unit().to_bits() & 0xffff_0000),
+                    Self::FullPrecision => (unit() + unit() + unit() + unit()) * 0.05,
+                    // Distinct across the page so dictionary encoding does not apply.
+                    Self::Decimal => (index % 100_000) as f32 / 100.0 + (unit() * 4.0).round(),
+                    Self::DecimalWithFirstComponentNans => unreachable!(),
+                })
+                .collect()
+        }
+    }
+
+    /// The leaf codec of a fixed-size-list value plane.
+    #[derive(Debug, PartialEq)]
+    enum FloatLeaf {
+        Split(metadata::CompressionScheme),
+        Alp,
+        Flat,
+        Other,
+    }
+
+    fn float_leaf(page: &PageInfo) -> (FloatLeaf, bool) {
+        let PageEncoding::Planar(layout) = &page.encoding else {
+            panic!("expected a planar page, got {:?}", page.encoding);
+        };
+        let (mut encoding, chunked) = match layout.values.as_ref().unwrap().codec.as_ref() {
+            Some(pb23::value_plane::Codec::Chunked(values)) => {
+                (values.compression.as_ref().unwrap(), true)
+            }
+            Some(pb23::value_plane::Codec::Zipped(values)) => {
+                (values.compression.as_ref().unwrap(), false)
+            }
+            other => panic!("unexpected value plane {other:?}"),
+        };
+        while let Some(Compression::FixedSizeList(list)) = &encoding.compression {
+            encoding = list.values.as_deref().unwrap();
+        }
+        let leaf = match encoding.compression.as_ref().unwrap() {
+            Compression::General(general)
+                if matches!(
+                    general
+                        .values
+                        .as_deref()
+                        .and_then(|v| v.compression.as_ref()),
+                    Some(Compression::ByteStreamSplit(_))
+                ) =>
+            {
+                FloatLeaf::Split(general.compression.as_ref().unwrap().scheme())
+            }
+            Compression::Alp(_) => FloatLeaf::Alp,
+            Compression::Flat(_) => FloatLeaf::Flat,
+            _ => FloatLeaf::Other,
+        };
+        (leaf, chunked)
+    }
+
+    const LZ4_SPLIT: FloatLeaf =
+        FloatLeaf::Split(metadata::CompressionScheme::CompressionAlgorithmLz4);
+
+    /// Lance 2.3 stores compressible float tensors as chunked ByteStreamSplit +
+    /// LZ4 by default. ALP keeps precedence where it applies, and explicit codec
+    /// or layout requests, small pages, wide rows and sparse pages keep their
+    /// original encoding.
+    #[rstest]
+    #[case::widened_f16(FloatTensor::WidenedF16, 1024, 64, &[], false, LZ4_SPLIT)]
+    #[case::widened_bf16(FloatTensor::WidenedBf16, 512, 128, &[], false, LZ4_SPLIT)]
+    #[case::full_precision(FloatTensor::FullPrecision, 1024, 64, &[], false, FloatLeaf::Flat)]
+    #[case::decimal_prefers_alp(FloatTensor::Decimal, 64, 1024, &[], false, FloatLeaf::Alp)]
+    #[case::decimal_first_component_nans_prefers_alp(
+        FloatTensor::DecimalWithFirstComponentNans,
+        64,
+        1024,
+        &[],
+        false,
+        FloatLeaf::Alp
+    )]
+    #[case::wide_rows(FloatTensor::WidenedF16, 16384, 8, &[], false, FloatLeaf::Flat)]
+    #[case::small_page(FloatTensor::WidenedF16, 1024, 8, &[], false, FloatLeaf::Flat)]
+    #[case::compression_none(
+        FloatTensor::WidenedF16, 1024, 64, &[(COMPRESSION_META_KEY, "none")], false, FloatLeaf::Flat
+    )]
+    #[case::bss_off(FloatTensor::WidenedF16, 1024, 64, &[(BSS_META_KEY, "off")], false, FloatLeaf::Flat)]
+    #[case::fullzip(
+        FloatTensor::WidenedF16,
+        1024,
+        64,
+        &[(STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_FULLZIP)],
+        false,
+        FloatLeaf::Flat
+    )]
+    #[case::zstd(
+        FloatTensor::WidenedF16,
+        1024,
+        64,
+        &[(COMPRESSION_META_KEY, "zstd"), (BSS_META_KEY, "on")],
+        false,
+        FloatLeaf::Split(metadata::CompressionScheme::CompressionAlgorithmZstd)
+    )]
+    #[case::sparse_nulls(FloatTensor::WidenedF16, 1024, 64, &[], true, FloatLeaf::Flat)]
+    #[tokio::test]
+    async fn test_v2_3_float_fixed_size_list_default_split(
+        #[case] tensor: FloatTensor,
+        #[case] dimension: i32,
+        #[case] rows: usize,
+        #[case] metadata: &[(&str, &str)],
+        #[case] mostly_null: bool,
+        #[case] expected: FloatLeaf,
+    ) {
+        let values = Float32Array::from(tensor.values(rows * dimension as usize));
+        let nulls = mostly_null.then(|| NullBuffer::from_iter((0..rows).map(|row| row % 3 == 0)));
+        let vectors = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            dimension,
+            Arc::new(values),
+            nulls,
+        );
+        let metadata = metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<HashMap<_, _>>();
+        let field =
+            ArrowField::new("vectors", vectors.data_type().clone(), true).with_metadata(metadata);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(vectors)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_3,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let (leaf, chunked) = float_leaf(page);
+        assert_eq!(leaf, expected, "{:?}", page.encoding);
+        // Compressed leaves are chunked; Flat wide rows stay zipped.
+        assert_eq!(chunked, leaf != FloatLeaf::Flat || dimension <= 64);
+        if let PageEncoding::Planar(layout) = &page.encoding {
+            assert_eq!(layout.sparse().is_some(), mostly_null);
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// Lance 2.2 keeps its original default for float tensors.
+    #[tokio::test]
+    async fn test_v2_2_float_fixed_size_list_default_unchanged() {
+        let rows = 64;
+        let values = Float32Array::from(FloatTensor::WidenedF16.values(rows * 1024));
+        let vectors = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            1024,
+            Arc::new(values),
+            None,
+        );
+        let field = ArrowField::new("vectors", vectors.data_type().clone(), true);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(vectors)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_2,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let PageEncoding::Structural(layout) = &page.encoding else {
+            panic!("expected a 2.2 structural page, got {:?}", page.encoding);
+        };
+        assert!(
+            matches!(
+                layout.layout,
+                Some(metadata::page_layout::Layout::FullZipLayout(_))
+            ),
+            "{layout:?}"
+        );
+        assert!(!format!("{layout:?}").contains("ByteStreamSplit"));
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
 
