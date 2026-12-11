@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Table;
+use crate::commit::lineage::overlay_group_has_rows;
 use crate::commit::{CommitIndexHook, load_all_indices};
 use crate::frag_reuse::{
     SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP, TaggedTrimOutcome,
@@ -415,6 +416,14 @@ fn overlay_group_coverage(group: &DataOverlayGroup) -> RoaringBitmap {
         }
     }
     union
+}
+
+fn is_deletion_only_post_image(staged: &Fragment, read: &Fragment) -> bool {
+    staged.physical_rows == read.physical_rows
+        && staged.files == read.files
+        && staged.row_id_meta == read.row_id_meta
+        && staged.created_at_version_meta == read.created_at_version_meta
+        && staged.last_updated_at_version_meta == read.last_updated_at_version_meta
 }
 
 /// Refuse a concurrent transaction that could hand one of an allocating

@@ -158,10 +158,9 @@ pub async fn load_row_version_sequence(
 /// Read ahead every lineage sequence of `fragments` that lives outside the
 /// manifest, for a commit that will need to consult them.
 ///
-/// Building a manifest is synchronous and cannot read a data file, so the
-/// commit path calls this first, over the whole manifest, and hands the result
-/// over in `ManifestBuildConfig::spilled_row_lineage`. Only spilled sequences
-/// are loaded; when none is, this returns an empty map without IO.
+/// Building a manifest is synchronous and cannot read a data file. Callers
+/// hand the result over in `ManifestBuildConfig::spilled_row_lineage`.
+/// Only spilled sequences are loaded.
 #[doc(hidden)]
 pub async fn load_spilled_row_lineage<'a>(
     table: &Table,
