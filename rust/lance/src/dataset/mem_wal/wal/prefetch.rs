@@ -3,13 +3,14 @@
 
 //! Bounded, ordered WAL reads during a shard writer's startup.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
 use lance_core::{Error, Result};
-use lance_io::object_store::{ObjectStore, strong_etag};
+use lance_io::object_store::strong_etag;
 use lance_io::traits::ByteStream;
 use object_store::GetOptions;
 use object_store::path::Path;
@@ -50,7 +51,7 @@ impl<'a> WalReplayReader<'a> {
     ) -> Self {
         let window = fence_position
             .filter(|&end| end.saturating_sub(start) >= PREFETCH_WIDTH as u64)
-            .filter(|_| can_prefetch(&tailer.object_store))
+            .filter(|_| can_prefetch(tailer))
             .and_then(|end| {
                 let slots = PREFETCH_SLOTS
                     .try_acquire_many(PREFETCH_WIDTH as u32)
@@ -85,14 +86,15 @@ impl<'a> WalReplayReader<'a> {
     }
 }
 
-fn can_prefetch(store: &Arc<ObjectStore>) -> bool {
-    // Restrict speculative reads to the registered, unwrapped S3 Standard
-    // path. The commit-policy binding is invalidated if `inner` is replaced.
-    store.scheme() == "s3"
-        && store.list_is_lexically_ordered
-        && store.commit_handler_type().is_some()
-        && !store.uses_opendal_path_encoding()
-        && Arc::ptr_eq(store, &store.for_external_blobs())
+fn can_prefetch(tailer: &WalTailer) -> bool {
+    let store = &tailer.object_store;
+    // The lazy listing is only available for a current native S3 Standard
+    // backend. Check that capability without polling the stream. A wrapper
+    // can preserve native pagination while implementing its own HEAD/GET.
+    Arc::ptr_eq(store, &store.for_external_blobs())
+        && store
+            .try_read_dir_all_with_first_page_limit(tailer.wal_dir.clone(), NonZeroUsize::MIN)
+            .is_some()
 }
 
 async fn prefetch_entry(

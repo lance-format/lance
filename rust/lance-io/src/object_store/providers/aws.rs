@@ -402,6 +402,8 @@ impl ObjectStoreProvider for AwsStoreProvider {
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
+            native_s3_lister_backend: (!use_opendal && !is_s3_express)
+                .then(|| Arc::downgrade(&inner)),
             mutation_backend: update_conditions.then(|| {
                 let kind = if use_opendal {
                     MutationBackend::OpenDalS3

@@ -18,9 +18,14 @@ mod s3 {
     use std::time::Duration;
 
     use arrow_array::{ArrayRef, Int32Array, RecordBatch};
-    use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
+    use lance_io::object_store::{
+        ObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
+        StorageOptionsAccessor,
+    };
+    use object_store::memory::InMemory;
     use rstest::rstest;
     use serial_test::serial;
+    use url::Url;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -53,15 +58,15 @@ mod s3 {
                 )),
                 ..Default::default()
             };
-            let (store, base) = ObjectStore::from_uri_and_params(
+            let (store, base) = ObjectStore::from_uri_and_params_for_table(
                 Arc::new(ObjectStoreRegistry::default()),
                 "s3://wal-prefetch-test/table",
                 &params,
             )
             .await
             .unwrap();
-            assert!(can_prefetch(&store));
             let tailer = WalTailer::new(store, base, "", Uuid::new_v4());
+            assert!(can_prefetch(&tailer));
             Self { server, tailer }
         }
 
@@ -139,6 +144,94 @@ mod s3 {
             .downcast_ref::<Int32Array>()
             .unwrap()
             .value(0)
+    }
+
+    #[derive(Debug)]
+    struct MemoryS3Provider(Option<ObjectStore>);
+
+    #[lance_derive::async_trait]
+    impl ObjectStoreProvider for MemoryS3Provider {
+        async fn new_store(&self, location: Url, _: &ObjectStoreParams) -> Result<ObjectStore> {
+            let memory = Arc::new(InMemory::new());
+            if let Some(mut native) = self.0.clone() {
+                // Preserve the original lister and replace the object reader.
+                // Registry instrumentation must not restore the native proof.
+                native.inner = memory;
+                Ok(native)
+            } else {
+                ObjectStore::try_new(memory, location, None, None, false, true, 1, 0, None)
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::registered_provider(false)]
+    #[case::replaced_native_backend(true)]
+    #[tokio::test]
+    #[serial(wal_prefetch)]
+    async fn registered_custom_s3_reads_serially(#[case] replace_native: bool) {
+        let native = if replace_native {
+            Some(MockWal::new().await)
+        } else {
+            None
+        };
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert(
+            "s3",
+            Arc::new(MemoryS3Provider(
+                native
+                    .as_ref()
+                    .map(|wal| wal.tailer.object_store.as_ref().clone()),
+            )),
+        );
+        let (store, base) = ObjectStore::from_uri_and_params_for_table(
+            registry,
+            "s3://wal-prefetch-test/table",
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+        assert!(store.commit_handler_type().is_some());
+        assert!(store.list_is_lexically_ordered);
+        let tailer = WalTailer::new(store.clone(), base, "", Uuid::new_v4());
+        for position in 1..=5 {
+            let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
+            let body = if position == 5 {
+                serialize_fence_sentinel(2).unwrap()
+            } else {
+                entry(position)
+            };
+            store.put(&path, &body).await.unwrap();
+        }
+        store.io_stats_incremental();
+        let used = AtomicBool::new(false);
+        let mut reader = WalReplayReader::new(&tailer, 1, Some(5), &used);
+        for position in 1..5 {
+            assert_eq!(
+                id(&reader.read_entry(position).await.unwrap().unwrap()),
+                position as i32
+            );
+        }
+        assert!(
+            reader
+                .read_entry(5)
+                .await
+                .unwrap()
+                .unwrap()
+                .batches
+                .is_empty()
+        );
+        assert!(reader.read_entry(6).await.unwrap().is_none());
+        assert!(!used.load(Ordering::Relaxed));
+        let requests = store.io_stats_incremental().requests;
+        assert!(requests.iter().all(|request| request.method == "get_opts"));
+        // Both the provider and the registry can track the same request.
+        let mut paths: Vec<_> = requests.into_iter().map(|request| request.path).collect();
+        paths.dedup();
+        let expected: Vec<_> = (1..=5)
+            .map(|position| tailer.wal_dir.clone().join(wal_entry_filename(position)))
+            .collect();
+        assert_eq!(paths, expected);
     }
 
     #[tokio::test]

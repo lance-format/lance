@@ -186,6 +186,7 @@ impl ObjectStoreProvider for FileStoreProvider {
                 Arc::downgrade(&inner),
             )),
             opendal_path_encoding: None,
+            native_s3_lister_backend: None,
             commit_handler_type: cfg!(windows)
                 .then(|| (CommitHandlerType::Rename, Arc::downgrade(&inner))),
             inner,

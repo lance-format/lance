@@ -460,6 +460,7 @@ impl ObjectStoreRegistry {
         }
         let mutation_backend = store.selected_mutation_backend();
         let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
+        let native_s3_lister_backend = store.has_native_s3_lister();
         // Providers only know the explicit parameter; the storage option is
         // applied here so every store honours it the same way.
         if let Some(block_size) = params.resolved_block_size()? {
@@ -500,6 +501,7 @@ impl ObjectStoreRegistry {
         store.inner = store.io_tracker.wrap("", store.inner);
         store.set_opendal_path_encoding(uses_opendal_path_encoding);
         store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
+        store.set_native_s3_lister(native_s3_lister_backend && store.paginated_lister.is_some());
         if let Some(kind) = mutation_backend
             && !store.has_wrapper()
         {

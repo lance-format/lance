@@ -159,6 +159,7 @@ impl ObjectStoreProvider for OssStoreProvider {
             store_prefix: self.calculate_object_store_prefix(&url, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
+            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }
