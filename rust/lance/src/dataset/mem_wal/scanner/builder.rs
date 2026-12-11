@@ -427,6 +427,8 @@ impl LsmScanner {
     /// Set the session read budget and the watermark for each shard first.
     /// The caller closes the channel when the operation can no longer return
     /// a result. Existing scan plans and explicit membership cuts are unchanged.
+    /// Count predicates must have bounded intermediates. Expanding functions
+    /// and unsupported expression forms return a resource error before planning.
     #[doc(hidden)]
     pub fn with_bounded_wal_count(mut self, caller: watch::Receiver<()>) -> Result<Self> {
         self.bounded_count_caller = Some(caller);

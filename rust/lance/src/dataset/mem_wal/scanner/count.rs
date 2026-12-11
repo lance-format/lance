@@ -8,16 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::DataFusionError;
-use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
+use datafusion::logical_expr::Operator;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::{Expr, SessionContext};
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
+use lance_datafusion::planner::Planner;
 use lance_io::object_store::ObjectStoreParams;
 use tokio::sync::watch;
 
@@ -130,16 +131,10 @@ impl<'a> CountRead<'a> {
         identity_schema: &SchemaRef,
         filter: Option<&Expr>,
     ) -> Result<u64> {
-        let filter = filter
-            .map(|expr| {
-                // SQL predicates may arrive before literal types are bound.
-                // Coerce once in the table schema without folding constants.
-                let schema = DFSchema::try_from(identity_schema.as_ref().clone())?;
-                let simplifier = ExprSimplifier::new(SimplifyContext::default());
-                simplifier.coerce(expr.clone(), &schema)
-            })
+        let predicate = filter
+            .map(|expr| AdmittedCountPredicate::new(expr, identity_schema, &self.budget))
             .transpose()?;
-        let filter = filter.as_ref();
+        let filter = predicate.as_ref().map(|predicate| &predicate.expr);
         let context = self
             .session
             .datafusion_session()
@@ -310,6 +305,102 @@ fn count_projection<'a>(
     columns
 }
 
+struct AdmittedCountPredicate {
+    expr: Expr,
+    _planning: Reservation,
+}
+
+impl AdmittedCountPredicate {
+    fn new(expr: &Expr, schema: &SchemaRef, budget: &Arc<CountBudget>) -> Result<Self> {
+        use datafusion::functions::datetime::{current_date, current_time, now};
+
+        let mut bytes = 0u64;
+        expr.apply(|node| {
+            let literal = match node {
+                Expr::Literal(value, _) if bounded_count_literal(&value.data_type()) => {
+                    value.size() as u64
+                }
+                Expr::Column(_)
+                | Expr::Not(_)
+                | Expr::Negative(_)
+                | Expr::IsNull(_)
+                | Expr::IsNotNull(_)
+                | Expr::IsTrue(_)
+                | Expr::IsFalse(_)
+                | Expr::IsNotTrue(_)
+                | Expr::IsNotFalse(_)
+                | Expr::IsUnknown(_)
+                | Expr::IsNotUnknown(_)
+                | Expr::Between(_)
+                | Expr::InList(_) => 0,
+                Expr::BinaryExpr(binary)
+                    if matches!(
+                        binary.op,
+                        Operator::Plus
+                            | Operator::Minus
+                            | Operator::Multiply
+                            | Operator::Divide
+                            | Operator::Modulo
+                            | Operator::Eq
+                            | Operator::NotEq
+                            | Operator::Lt
+                            | Operator::LtEq
+                            | Operator::Gt
+                            | Operator::GtEq
+                            | Operator::And
+                            | Operator::Or
+                            | Operator::IsDistinctFrom
+                            | Operator::IsNotDistinctFrom
+                    ) =>
+                {
+                    0
+                }
+                Expr::Cast(cast) if bounded_count_cast(cast.field.data_type()) => 0,
+                Expr::TryCast(cast) if bounded_count_cast(cast.field.data_type()) => 0,
+                Expr::ScalarFunction(call)
+                    if call.args.is_empty()
+                        && [now(), current_date(), current_time()].contains(&call.func) =>
+                {
+                    0
+                }
+                _ => {
+                    return Err(DataFusionError::ResourcesExhausted(
+                        "count predicate contains an expression without a bounded workspace".into(),
+                    ));
+                }
+            };
+            bytes = bytes.saturating_add(literal + std::mem::size_of::<Expr>() as u64);
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let planning = budget.reserve(bytes.saturating_mul(4), "count predicate planning")?;
+        // Admission precedes constant folding. Use the ordinary scan rewrites
+        // before choosing where to evaluate the predicate.
+        let expr = Planner::new(schema.clone()).optimize_expr(expr.clone())?;
+        Ok(Self {
+            expr,
+            _planning: planning,
+        })
+    }
+}
+
+fn bounded_count_cast(data_type: &DataType) -> bool {
+    data_type.is_primitive() || matches!(data_type, DataType::Boolean | DataType::Null)
+}
+
+fn bounded_count_literal(data_type: &DataType) -> bool {
+    bounded_count_cast(data_type)
+        || matches!(
+            data_type,
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::FixedSizeBinary(_)
+        )
+}
+
 fn expression_nodes(filter: Option<&Expr>) -> Result<u64> {
     // Tombstone and deletion-vector masks also require temporary arrays.
     let mut nodes = 4;
@@ -323,7 +414,7 @@ fn expression_nodes(filter: Option<&Expr>) -> Result<u64> {
 }
 
 fn expression_workspace(bytes: usize, rows: usize, nodes: u64) -> u64 {
-    // The caller's admitted scalar functions have bounded intermediates.
+    // Predicate admission rules out unbounded intermediates before planning.
     // Include the Arrow copies for filtering and reconciling the keys.
     (bytes as u64)
         .saturating_mul(4)
@@ -445,6 +536,108 @@ mod tests {
         let final_batch = budget.reserve(7, "third batch").unwrap();
         drop((second, final_batch));
         assert!(budget.reserve(10, "next batch").is_ok());
+    }
+
+    #[test]
+    fn count_rejects_expanding_functions_before_optimization() {
+        let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
+        let budget =
+            CountBudget::from_session(&Session::default().with_read_memory_limit(1 << 20)).unwrap();
+        for filter in ["repeat('a', 4) = value", "repeat(value, 4) = 'aaaa'"] {
+            let expr = super::super::parse_filter_expr(schema.as_ref(), filter).unwrap();
+            let Err(error) = AdmittedCountPredicate::new(&expr, &schema, &budget) else {
+                panic!("unexpectedly admitted {filter}");
+            };
+            assert!(error.to_string().contains("without a bounded workspace"));
+            assert_eq!(budget.available(), budget.limit);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_sstable_count_preserves_float_predicate_semantics() {
+        use arrow_array::{Float64Array, Int32Array};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let shard = Uuid::new_v4();
+        let name = "float-predicates";
+        let path = sstable_uri(uri, "count-test", &shard, name);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+                Arc::new(Float64Array::from(vec![
+                    -0.0,
+                    0.0,
+                    -f64::NAN,
+                    f64::NAN,
+                    -1.0,
+                    1.0,
+                ])),
+            ],
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
+            &path,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        write_pk_sidecar(&path, &[batch], &["id"]).await.unwrap();
+
+        let snapshot = ShardSnapshot::new(shard)
+            .with_current_generation(2)
+            .with_sstable(1, name.into());
+        let (_caller, cancellation) = watch::channel(());
+        for (filter, expected) in [
+            ("value = 0.0", 2),
+            ("value IN (0.0, 2.0, 3.0, 4.0)", 2),
+            ("value >= 0.0", 5),
+            ("value = CAST('NaN' AS DOUBLE)", 2),
+        ] {
+            let scanner = LsmScanner::without_base_table(
+                schema.clone(),
+                uri,
+                vec![snapshot.clone()],
+                vec!["id".into()],
+            )
+            .with_mem_wal_dir_id("count-test")
+            .with_fresh_tier_watermark(
+                shard,
+                FreshTierWatermark {
+                    active_generation: 2,
+                    active_batch_count: 0,
+                },
+            )
+            .with_session(Arc::new(
+                Session::default().with_read_memory_limit(32 << 20),
+            ))
+            .filter(filter)
+            .unwrap();
+            assert_eq!(
+                scanner.count_rows().await.unwrap(),
+                expected,
+                "ordinary: {filter}"
+            );
+            assert_eq!(
+                scanner
+                    .with_bounded_wal_count(cancellation.clone())
+                    .unwrap()
+                    .count_rows()
+                    .await
+                    .unwrap(),
+                expected,
+                "bounded: {filter}"
+            );
+        }
     }
 
     #[rstest]
