@@ -1335,6 +1335,67 @@ mod tests {
         );
     }
 
+    /// A file that closes early for its byte budget must not let the next file
+    /// cross `max_rows_per_file`. The stream is chunked at `max_rows_per_file`
+    /// from its start, so a file that finished early no longer lines up with
+    /// the chunks and has to cut the next one at the room it has left.
+    #[tokio::test]
+    async fn test_max_rows_per_file_after_byte_triggered_close() {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "value",
+            DataType::LargeBinary,
+            false,
+        )]));
+        let batch = |rows: Vec<&[u8]>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(LargeBinaryArray::from(rows)) as ArrayRef],
+            )
+            .unwrap()
+        };
+        // The first batch alone crosses `max_bytes_per_file`, so the writer
+        // closes its file after three rows. The next chunks hold 7 and 10 rows,
+        // which must be split at the file boundary instead of landing in one
+        // 17-row file.
+        let large = vec![b'a'; 1024 * 1024];
+        let batches = vec![
+            Ok(batch(vec![large.as_slice(); 3])),
+            Ok(batch(vec![&b"x"[..]; 7])),
+            Ok(batch(vec![&b"y"[..]; 10])),
+        ];
+        let reader = RecordBatchIterator::new(batches, schema.clone());
+
+        let dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 10,
+                max_rows_per_group: 10,
+                max_bytes_per_file: 10_000,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                file_writer_options: Some(FileWriterOptions {
+                    data_cache_bytes: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let row_counts = dataset
+            .manifest()
+            .fragments
+            .iter()
+            .map(|fragment| fragment.physical_rows.unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 20);
+        assert!(
+            row_counts.iter().all(|rows| *rows <= 10),
+            "fragment rows {row_counts:?} exceeded max_rows_per_file=10"
+        );
+    }
+
     #[tokio::test]
     async fn test_max_rows_per_file() {
         let reader_to_frags = |data_reader: Box<dyn RecordBatchReader + Send>| {
