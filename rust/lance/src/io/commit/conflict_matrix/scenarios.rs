@@ -976,7 +976,7 @@ async fn stage_update_rewrite_columns(
 /// that disappears did so because it was dropped, not because its row went away.
 pub(super) const OVERLAY_VALUE: i32 = 42;
 
-async fn stage_data_overlay(
+pub(super) async fn stage_data_overlay(
     dataset: &Arc<Dataset>,
     fragment_id: usize,
     field: &str,

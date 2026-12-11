@@ -13,8 +13,8 @@ use rstest::rstest;
 use super::invariants;
 use super::oracle;
 use super::scenarios::{
-    OVERLAY_VALUE, Placement, Scenario, Staged, as_action_set, fixture, stage_delete_row,
-    stage_update_row,
+    OVERLAY_VALUE, Placement, Scenario, Staged, as_action_set, fixture, stage_data_overlay,
+    stage_delete_row, stage_update_row,
 };
 use super::{Isolation, Outcome};
 use crate::dataset::DeleteBuilder;
@@ -802,6 +802,31 @@ impl RowChange {
             Self::Delete(row) | Self::Update(row) => row,
         }
     }
+}
+
+/// A delete picks its rows by reading `a`, so an overlay that changed `a` on a
+/// row it deletes makes it retry, whether it is a legacy operation or an action
+/// set asserting that read.
+#[rstest]
+#[tokio::test]
+async fn a_delete_retries_over_an_overlay_of_its_predicate_column(
+    #[values(false, true)] as_actions: bool,
+) {
+    let base = fixture().await;
+    // The overlay covers the fragment's last row, `a = 2`.
+    let staged = RowChange::Delete(2).stage(&base, as_actions).await;
+    stage_data_overlay(&base, 0, "a")
+        .await
+        .unwrap()
+        .commit(&base)
+        .await
+        .unwrap();
+
+    let result = staged.commit(&base).await;
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
 }
 
 /// Two changes that delete different rows of one fragment both land, whether
