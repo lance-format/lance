@@ -371,7 +371,9 @@ impl<'a> BlobLocator<'a> {
         }
         if !self.table.state.allow_external_blob_outside_bases {
             return Err(Error::invalid_input(
-                "External blob with base_id=0 is not allowed; reference a registered storage base and authorize its prefix with base_store_params. For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters.",
+                "External blob with base_id=0 is not allowed by default starting in Lance v16. \
+                 Reference a registered storage base and authorize its prefix with base_store_params. \
+                 For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters.",
             ));
         }
         Ok(())
