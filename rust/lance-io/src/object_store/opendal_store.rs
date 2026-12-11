@@ -114,32 +114,65 @@ fn normalize_delimited_location(
     })
 }
 
-fn recursive_listing_prefix(prefix: Option<&Path>) -> Option<(Path, Path)> {
-    let requested = prefix?;
-    let listed = Path::from(opendal::raw::percent_decode_path(requested.as_ref()));
-    (requested != &listed).then(|| (requested.clone(), listed))
+fn has_invalid_utf8_escape(path: &Path) -> bool {
+    matches!(
+        Path::from_url_path(path),
+        Err(object_store::path::Error::NonUnicode { .. })
+    )
+}
+
+struct RecursiveListingPrefix {
+    requested: Path,
+    listed: Path,
+    decode_suffix: bool,
+}
+
+impl RecursiveListingPrefix {
+    fn new(requested: &Path) -> Option<Self> {
+        let listed = Path::from(opendal::raw::percent_decode_path(requested.as_ref()));
+        (requested != &listed).then(|| Self {
+            requested: requested.clone(),
+            listed,
+            decode_suffix: has_invalid_utf8_escape(requested),
+        })
+    }
+
+    fn restore(&self, location: &Path) -> object_store::Result<Option<Path>> {
+        let Some(suffix) = location.prefix_match(&self.listed) else {
+            return Ok(None);
+        };
+        let mut location = self.requested.clone();
+        if self.decode_suffix {
+            // Invalid UTF-8 in the prefix makes OpenDAL use the literal spelling
+            // of the whole path. Undo the listing's extra escaping of the suffix.
+            let suffix = Path::from_iter(suffix);
+            let suffix =
+                Path::from_url_path(suffix).map_err(|source| object_store::Error::Generic {
+                    store: "OpendalStore",
+                    source: Box::new(source),
+                })?;
+            location.extend(suffix.parts());
+        } else {
+            location.extend(suffix);
+        }
+        Ok(Some(location))
+    }
 }
 
 fn normalize_object_meta(
     mut meta: ObjectMeta,
-    prefix: Option<&(Path, Path)>,
+    prefix: Option<&RecursiveListingPrefix>,
     is_huggingface: bool,
-) -> ObjectMeta {
-    let restored_location = prefix.and_then(|(requested, listed)| {
-        let suffix = meta.location.prefix_match(listed)?;
-        // The suffix is already encoded for reads. Decoding it would change
-        // the object addressed by a file name containing a literal escape.
-        let mut location = requested.clone();
-        location.extend(suffix);
-        Some(location)
-    });
-    if let Some(location) = restored_location {
+) -> object_store::Result<ObjectMeta> {
+    if let Some(prefix) = prefix
+        && let Some(location) = prefix.restore(&meta.location)?
+    {
         meta.location = location;
     }
     if is_huggingface {
         normalize_huggingface_etag(&mut meta);
     }
-    meta
+    Ok(meta)
 }
 
 #[async_trait]
@@ -239,11 +272,14 @@ impl OSObjectStore for OpendalStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let listed = self.inner.list(prefix);
-        let prefix = recursive_listing_prefix(prefix);
+        let prefix = prefix.and_then(RecursiveListingPrefix::new);
         let is_huggingface = self.is_huggingface;
         listed
-            .map_err(move |error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-            .map_ok(move |meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
+            .map(move |result| {
+                result
+                    .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
+            })
             .boxed()
     }
 
@@ -254,11 +290,16 @@ impl OSObjectStore for OpendalStore {
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         if self.inner.info().capability().list_with_start_after {
             let listed = self.inner.list_with_offset(prefix, offset);
-            let prefix = recursive_listing_prefix(prefix);
+            let prefix = prefix.and_then(RecursiveListingPrefix::new);
             let is_huggingface = self.is_huggingface;
             listed
-                .map_err(move |error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-                .map_ok(move |meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
+                .map(move |result| {
+                    result
+                        .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+                        .and_then(|meta| {
+                            normalize_object_meta(meta, prefix.as_ref(), is_huggingface)
+                        })
+                })
                 .boxed()
         } else {
             // The bridge's fallback compares its encoded output with the raw
@@ -281,10 +322,7 @@ impl OSObjectStore for OpendalStore {
             && !first.location.prefix_matches(prefix)
         {
             // OpenDAL falls back to the literal request path on invalid UTF-8.
-            let encode_for_read = !matches!(
-                Path::from_url_path(prefix),
-                Err(object_store::path::Error::NonUnicode { .. })
-            );
+            let encode_for_read = !has_invalid_utf8_escape(prefix);
             result
                 .extensions
                 .insert(super::DecodedFileNames { encode_for_read });
@@ -385,6 +423,7 @@ mod tests {
     #[rstest]
     #[case::raw_reserved_character("tables/run~1/t.lance")]
     #[case::literal_percent_escape("tables/run%25231/t.lance")]
+    #[case::invalid_utf8_escape("tables/%25FF")]
     #[tokio::test]
     async fn test_list_preserves_request_path_spelling(#[case] base_url: &str) {
         let operator = Operator::new(Memory::default()).unwrap();
