@@ -715,6 +715,39 @@ def test_blob_api_batch_sharding(tmp_path: Path, filter):
     assert seen == dict(enumerate(payloads))
 
 
+@pytest.mark.parametrize("filter", [None, "int >= 0"])
+def test_blob_api_batch_sharding_dict_columns(tmp_path: Path, filter):
+    payloads = [bytes([i]) * 64 for i in range(8)]
+    tbl = pa.Table.from_arrays(
+        [pa.array(range(8), pa.int64()), lance.blob_array(payloads)],
+        schema=pa.schema([pa.field("int", pa.int64()), lance.blob_field("val")]),
+    )
+    dataset = lance.write_dataset(
+        tbl, tmp_path / "data.lance", data_storage_version="2.2"
+    )
+
+    seen = {}
+
+    def to_tensor_fn(batch, *args, **kwargs):
+        for i, blob in zip(batch["int"].to_pylist(), batch["blob"]):
+            seen[i] = blob.read()
+        return torch.tensor(batch["int"].to_numpy())
+
+    # "int" names a stored column, so the expression must not be replaced by
+    # the raw values.
+    for rank in range(2):
+        torch_ds = LanceDataset(
+            dataset,
+            batch_size=2,
+            columns={"int": "int * 2", "blob": "val"},
+            filter=filter,
+            sampler=ShardedBatchSampler(rank=rank, world_size=2),
+            to_tensor_fn=to_tensor_fn,
+        )
+        list(torch_ds)
+    assert seen == {i * 2: payload for i, payload in enumerate(payloads)}
+
+
 def test_dict_columns(tmp_path: Path):
     payloads = [bytes([i]) * 64 for i in range(8)]
     tbl = pa.Table.from_arrays(

@@ -667,12 +667,15 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         self,
         dataset: lance.LanceDataset,
         batch_size: int,
-        columns: Optional[List[str]],
+        columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
         with_row_id: bool,
     ) -> Generator[pa.RecordBatch, None, None]:
         total = dataset.count_rows()
-        if with_row_id:
+        if isinstance(columns, dict):
+            if with_row_id and "_rowid" not in columns:
+                columns = {**columns, "_rowid": "_rowid"}
+        elif with_row_id:
             columns = list(columns or dataset.schema.names)
             if "_rowid" not in columns:
                 columns.append("_rowid")
@@ -685,6 +688,15 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             random.seed(self._seed + self._epoch)
             random.shuffle(starts)
 
+        if isinstance(columns, dict):
+            # take_scan reads plain columns only; take evaluates the expressions.
+            return (
+                batch
+                for start in starts
+                for batch in dataset.take(
+                    range(start, min(start + batch_size, total)), columns=columns
+                ).to_batches()
+            )
         return dataset._ds.take_scan(
             ((start, min(start + batch_size, total)) for start in starts),
             columns=columns,
