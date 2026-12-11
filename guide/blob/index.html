@@ -554,6 +554,20 @@ wrapper by default. A service's immutable page-cache wrapper should return the
 provided original view to bypass that cache, while retaining authorization and
 observation wrappers in the chain. Inline, Packed, Dedicated, and Managed
 payloads continue through the regular wrapping path.</p>
+<h3 id="maintenance-and-cloning-with-registered-external-blobs">Maintenance and cloning with registered external blobs<a class="headerlink" href="#maintenance-and-cloning-with-registered-external-blobs" title="Permanent link">&para;</a></h3>
+<p>Keep the table's <code>.lance</code> data files, deletion files, and <code>_indices/</code> in its
+primary storage (<code>base_id: None</code>). Register prefixes outside the directories Lance
+uses for table storage as read-only references to externally owned objects.
+Blob v2 descriptors reference the registered base, the object path, and any byte
+range supplied at write time.</p>
+<p>Compaction preserves these references while rewriting the table's data files
+without reading the external payloads. A deep clone copies the table's files
+into its own primary storage and preserves the registered external base mappings.
+The clone still reads the payloads from the same external objects. When reopening
+the clone, grant read access to each registered prefix outside the clone's root.</p>
+<p><code>cleanup_old_versions</code> reclaims obsolete table files and leaves external objects
+untouched. Keep each registered prefix and its payloads available as long as a
+retained version or clone references them.</p>
 <h3 id="example-packed-external-blobs-single-container-file">Example: packed external blobs (single container file)<a class="headerlink" href="#example-packed-external-blobs-single-container-file" title="Permanent link">&para;</a></h3>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">io</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">tarfile</span>
@@ -957,6 +971,7 @@ File format <code>0.1</code> tables still require a rewrite to move into the <co
       <a class="ld-toc__h2" href="#blob-v2-write-patterns">Blob v2: Write Patterns</a>
       <a class="ld-toc__h3" href="#logical-arrow-schema">Logical Arrow schema</a>
       <a class="ld-toc__h3" href="#service-access-policy-and-external-object-caches">Service access policy and external object caches</a>
+      <a class="ld-toc__h3" href="#maintenance-and-cloning-with-registered-external-blobs">Maintenance and cloning with registered external blobs</a>
       <a class="ld-toc__h3" href="#example-packed-external-blobs-single-container-file">Example: packed external blobs (single container file)</a>
       <a class="ld-toc__h2" href="#blob-v2-read-patterns">Blob v2: Read Patterns</a>
       <a class="ld-toc__h3" href="#read-complete-payloads-by-row-indices">Read complete payloads by row indices</a>
