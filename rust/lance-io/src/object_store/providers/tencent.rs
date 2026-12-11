@@ -167,6 +167,7 @@ impl ObjectStoreProvider for TencentStoreProvider {
 
         Ok(ObjectStore {
             scheme: "cos".to_string(),
+            native_s3_lister_backend: None,
             commit_handler_type: Some((CommitHandlerType::TencentCos, Arc::downgrade(&inner))),
             opendal_path_encoding: Some(Arc::downgrade(&inner)),
             inner,

@@ -326,6 +326,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             store_prefix: self
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             paginated_lister,
+            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }
