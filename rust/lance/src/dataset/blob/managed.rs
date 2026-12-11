@@ -10,6 +10,7 @@ use arrow_array::{ArrayRef, StructArray};
 use arrow_schema::Field as ArrowField;
 use lance_datafusion::utils::from_datafusion_stream;
 use object_store::path::Path;
+use roaring::RoaringBitmap;
 
 use super::locate::join_base_and_relative_path;
 use crate::dataset::Dataset;
@@ -21,7 +22,7 @@ pub(super) async fn managed_references(
     dataset: &Dataset,
     mut scan: crate::dataset::scanner::Scanner,
     include_registered_sidecars: bool,
-    external_bases: Option<&mut HashSet<u32>>,
+    external_bases: Option<&mut RoaringBitmap>,
 ) -> Result<HashSet<(Option<u32>, String)>> {
     let names = dataset
         .schema()

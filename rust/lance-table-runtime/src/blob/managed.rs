@@ -11,6 +11,7 @@ use lance_core::{
     datatypes::{BlobV2Layout, Field as LanceField, Schema},
 };
 use lance_io::stream::SendableRecordBatchStream;
+use roaring::RoaringBitmap;
 
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
@@ -129,7 +130,7 @@ pub async fn scan_blob_references(
     table: &Table,
     mut stream: SendableRecordBatchStream,
     include_registered_sidecars: bool,
-    mut external_bases: Option<&mut HashSet<u32>>,
+    mut external_bases: Option<&mut RoaringBitmap>,
 ) -> Result<HashSet<(Option<u32>, String)>> {
     let leaves = blob_leaf_paths(table.schema());
     let mut references = HashSet::new();
