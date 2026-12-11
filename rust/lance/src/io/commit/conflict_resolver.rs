@@ -90,7 +90,9 @@ impl<'a> TransactionRebase<'a> {
                 }
             }
             history.push(latest.manifest.clone());
-            self.0.record_history(history);
+            if let Some(history) = runtime::CommittedHistory::of(history) {
+                self.0.record_history(history);
+            }
         }
         self.0
             .check_txns(&since.manifest, &latest.manifest, committed)

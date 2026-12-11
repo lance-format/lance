@@ -1122,7 +1122,9 @@ async fn repaired_coverage(
     let mut rebase = TransactionRebase::try_new(dataset, create_index, None)
         .await
         .unwrap();
-    rebase.record_history(vec![dataset.manifest.clone(), latest.clone()]);
+    rebase.record_history(
+        CommittedHistory::of(vec![dataset.manifest.clone(), latest.clone()]).unwrap(),
+    );
     rebase
         .check_txns(&dataset.manifest, &latest, &[(2, theirs)])
         .unwrap();
@@ -1176,7 +1178,9 @@ async fn test_a_retry_repairs_coverage_as_one_attempt_would() {
     let mut once = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
         .await
         .unwrap();
-    once.record_history(vec![read.clone(), since.clone(), latest.clone()]);
+    once.record_history(
+        CommittedHistory::of(vec![read.clone(), since.clone(), latest.clone()]).unwrap(),
+    );
     once.check_txns(&read, &latest, &[(2, &overlaid), (3, &removed)])
         .unwrap();
     once.repair_index_coverage();
@@ -1184,13 +1188,13 @@ async fn test_a_retry_repairs_coverage_as_one_attempt_would() {
     let mut first = TransactionRebase::try_new(&dataset, create_index_txn([0, 1]), None)
         .await
         .unwrap();
-    first.record_history(vec![read.clone(), since.clone()]);
+    first.record_history(CommittedHistory::of(vec![read.clone(), since.clone()]).unwrap());
     first.check_txns(&read, &since, &[(2, &overlaid)]).unwrap();
     first.repair_index_coverage();
     let mut retry = TransactionRebase::try_new(&dataset, first.transaction.clone(), None)
         .await
         .unwrap();
-    retry.record_history(vec![since.clone(), latest.clone()]);
+    retry.record_history(CommittedHistory::of(vec![since.clone(), latest.clone()]).unwrap());
     retry.check_txns(&since, &latest, &[(3, &removed)]).unwrap();
     retry.repair_index_coverage();
 

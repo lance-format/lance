@@ -32,7 +32,7 @@ use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::rowids::load_spilled_row_lineage;
 
-use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
+use super::conflict_resolver::{self, AppendIdempotencyKey, CommittedHistory, TransactionRebase};
 use super::index::{
     finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
 };
@@ -46,6 +46,7 @@ use super::transactions::{
     TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
+use lance_table::transaction::coverage_repair::FragmentTrace;
 
 const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
 
@@ -630,8 +631,12 @@ async fn check_commit_window<'a>(
     } else {
         TransactionReadSource::SessionCache
     };
+    // Traced as the catch-up reads each manifest, so the coverage repair need
+    // not load or hold them all again.
+    let mut trace =
+        conflict_resolver::adds_index_coverage(&transaction).then(FragmentTrace::default);
     let (dataset, other_transactions, latest_location) =
-        load_and_sort_new_transactions_with_location(dataset, source).await?;
+        load_and_sort_new_transactions_with_location(dataset, source, trace.as_mut()).await?;
 
     ensure_can_write_manifest(&dataset.manifest)?;
 
@@ -711,15 +716,15 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
-    if !committed.is_empty() && rebase.needs_committed_history(&committed) {
-        let mut history = vec![checked_since.clone()];
-        for &(version, _) in &committed {
-            if version != dataset.manifest.version {
-                history.push(dataset.checkout_version(version).await?.manifest.clone());
-            }
-        }
-        history.push(dataset.manifest.clone());
-        rebase.record_history(history);
+    if let Some(trace) = trace
+        && !committed.is_empty()
+        && rebase.needs_committed_history(&committed)
+    {
+        rebase.record_history(CommittedHistory {
+            since: checked_since.clone(),
+            latest: dataset.manifest.clone(),
+            trace,
+        });
     }
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.

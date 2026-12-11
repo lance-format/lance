@@ -28,6 +28,7 @@ use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
 use lance_table::transaction::action::{Action, CompositeOperation, Ref as ActionRef};
+use lance_table::transaction::coverage_repair::FragmentTrace;
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
 };
@@ -130,13 +131,41 @@ struct CoverageRepair {
     /// `AdjustIndexCoverage` carries no index details of its own, so they are
     /// looked up by [`TransactionRebase::load_current_lineage`].
     ngram_segments: HashSet<uuid::Uuid>,
-    /// The manifest the window starts from, then every one committed since in
-    /// version order. Recorded only for a transaction that adds index
-    /// coverage over committed fragments, and for a legacy `CreateIndex` only
-    /// once an action set committed underneath it, since its own checks
-    /// settle what a named operation did. Empty otherwise, and then nothing is
-    /// repaired.
-    history: Vec<Arc<Manifest>>,
+    /// What committed in the window. Recorded only for a transaction that
+    /// adds index coverage over committed fragments, and for a legacy
+    /// `CreateIndex` only once an action set committed underneath it, since
+    /// its own checks settle what a named operation did. `None` otherwise,
+    /// and then nothing is repaired.
+    history: Option<CommittedHistory>,
+}
+
+/// The manifest a window starts from, the latest, and the fragments the
+/// commits between them created and removed.
+#[derive(Debug)]
+pub struct CommittedHistory {
+    pub since: Arc<Manifest>,
+    pub latest: Arc<Manifest>,
+    pub trace: FragmentTrace,
+}
+
+impl CommittedHistory {
+    /// The history of `manifests`, the one a window starts from followed by
+    /// every one committed since in version order. `None` without any.
+    pub fn of(manifests: impl IntoIterator<Item = Arc<Manifest>>) -> Option<Self> {
+        let mut manifests = manifests.into_iter();
+        let since = manifests.next()?;
+        let mut trace = FragmentTrace::default();
+        let mut latest = since.clone();
+        for manifest in manifests {
+            trace.observe(&latest, &manifest);
+            latest = manifest;
+        }
+        Some(Self {
+            since,
+            latest,
+            trace,
+        })
+    }
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements
@@ -316,6 +345,7 @@ fn updates_schema_or_field_metadata(operation: &Operation) -> bool {
 }
 
 mod check;
+pub use check::adds_index_coverage;
 mod finish;
 mod init;
 pub(crate) mod message;
@@ -330,14 +360,14 @@ pub mod probe {
     use std::cell::Cell;
 
     thread_local! {
-        static PEAK_HISTORY: Cell<usize> = const { Cell::new(0) };
+        static PEAK_TRACED: Cell<usize> = const { Cell::new(0) };
         static WINDOW_CHECKS: Cell<usize> = const { Cell::new(0) };
     }
 
     #[derive(Debug, Default, Clone, Copy)]
     pub struct Observed {
-        /// The most whole manifests a rebase held for the coverage repair.
-        pub peak_history: usize,
+        /// The most fragments a rebase traced for the coverage repair.
+        pub peak_traced: usize,
         /// How many times a window of committed footprints was checked.
         pub window_checks: usize,
     }
@@ -345,13 +375,13 @@ pub mod probe {
     /// What was observed since the last call, resetting the counts.
     pub fn take() -> Observed {
         Observed {
-            peak_history: PEAK_HISTORY.with(|peak| peak.replace(0)),
+            peak_traced: PEAK_TRACED.with(|peak| peak.replace(0)),
             window_checks: WINDOW_CHECKS.with(|checks| checks.replace(0)),
         }
     }
 
-    pub(super) fn held_history(len: usize) {
-        PEAK_HISTORY.with(|peak| peak.set(peak.get().max(len)));
+    pub(super) fn traced(len: usize) {
+        PEAK_TRACED.with(|peak| peak.set(peak.get().max(len)));
     }
 
     pub(super) fn checked_window() {

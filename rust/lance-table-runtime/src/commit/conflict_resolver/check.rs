@@ -154,15 +154,13 @@ impl<'a> TransactionRebase<'a> {
         Ok(())
     }
 
-    /// Whether this transaction, checking `committed`, needs every manifest
-    /// committed since it read: only to repair the index coverage it adds over
-    /// committed fragments, and for a named `CreateIndex` only once an action
-    /// set committed underneath it (see [`Self::repair_index_coverage`]).
+    /// Whether this transaction, checking `committed`, needs the
+    /// [`CommittedHistory`] of its window: only to repair the index coverage
+    /// it adds over committed fragments (see [`adds_index_coverage`]), and
+    /// for a named `CreateIndex` only once an action set committed underneath
+    /// it (see [`Self::repair_index_coverage`]).
     pub fn needs_committed_history(&self, committed: &[(u64, &Transaction)]) -> bool {
-        if new_coverage(&self.transaction, &HashSet::new())
-            .iter()
-            .all(|coverage| coverage.fragments.is_empty())
-        {
+        if !adds_index_coverage(&self.transaction) {
             return false;
         }
         matches!(self.transaction.operation, Operation::CompositeOperation(_))
@@ -171,13 +169,12 @@ impl<'a> TransactionRebase<'a> {
             })
     }
 
-    /// Record `history`, the manifest the window starts from followed by
-    /// every one committed since in version order, for the coverage repair to
-    /// walk. See [`Self::needs_committed_history`].
-    pub fn record_history(&mut self, history: Vec<Arc<Manifest>>) {
+    /// Record `history` for the coverage repair. See
+    /// [`Self::needs_committed_history`].
+    pub fn record_history(&mut self, history: CommittedHistory) {
         #[cfg(any(test, feature = "test-util"))]
-        super::probe::held_history(history.len());
-        self.coverage_repair.history = history;
+        super::probe::traced(history.trace.len());
+        self.coverage_repair.history = Some(history);
     }
 
     /// Check `pending`, this transaction's footprint, against the change from
@@ -1567,13 +1564,14 @@ impl<'a> TransactionRebase<'a> {
     /// [`Self::needs_committed_history`]). See
     /// [`lance_table::transaction::coverage_repair`].
     pub(super) fn repair_index_coverage(&mut self) {
-        let Some((read, committed)) = self.coverage_repair.history.split_first() else {
+        let Some(history) = &self.coverage_repair.history else {
             return;
         };
         let moved_to = |fragment| self.moved_to(fragment);
         let since = CommittedSince {
-            read,
-            committed: committed.iter().map(|manifest| manifest.as_ref()).collect(),
+            read: &history.since,
+            latest: &history.latest,
+            trace: &history.trace,
             moved_to: &moved_to,
         };
         let withdrawals: Vec<(uuid::Uuid, Vec<u64>)> =
@@ -1612,6 +1610,14 @@ impl<'a> TransactionRebase<'a> {
 /// reach rows through the fragment reuse history.
 pub(super) fn is_ngram(details: Option<&Arc<prost_types::Any>>) -> bool {
     details.is_some_and(|details| details.type_url.ends_with("NGramIndexDetails"))
+}
+
+/// Whether `transaction` adds or widens index coverage over committed
+/// fragments, so its coverage may need repair against what committed since.
+pub fn adds_index_coverage(transaction: &Transaction) -> bool {
+    new_coverage(transaction, &HashSet::new())
+        .iter()
+        .any(|coverage| !coverage.fragments.is_empty())
 }
 
 /// Every index segment `transaction` adds or widens over committed fragments,
