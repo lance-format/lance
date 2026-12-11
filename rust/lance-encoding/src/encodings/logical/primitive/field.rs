@@ -1650,8 +1650,8 @@ impl StructuralPrimitiveFieldScheduler {
             }
         }
 
-        // Null matching doesn't depend on the page, so check it once.
-        let null_may_match = predicate.any_may_match(&new_null_array(data_type, 1));
+        // Null matching doesn't depend on the page, so check it at most once.
+        let mut null_may_match = None;
         let mut rows: Vec<Range<u64>> = Vec::with_capacity(positions.len());
         for (position, values) in positions.into_iter().zip(page_values) {
             let page = &self.page_schedulers[position];
@@ -1661,7 +1661,13 @@ impl StructuralPrimitiveFieldScheduler {
                 PageValues::AnyOf {
                     values,
                     may_have_nulls,
-                } => (may_have_nulls && null_may_match) || predicate.any_may_match(&values),
+                } => {
+                    (may_have_nulls
+                        && *null_may_match.get_or_insert_with(|| {
+                            predicate.any_may_match(&new_null_array(data_type, 1))
+                        }))
+                        || predicate.any_may_match(&values)
+                }
             };
             if !may_match {
                 continue;

@@ -179,12 +179,11 @@ impl ColumnPredicate {
             .filter_map(|(name, conditions)| {
                 // Match the name exactly, `LanceSchema::field` treats `a.b` as a nested path.
                 let field = schema.fields.iter().find(|field| field.name == name)?;
-                // Nullable, so the predicate can also be evaluated on nulls.
-                let predicate_schema = Arc::new(ArrowSchema::new(vec![
-                    arrow_schema::Field::from(field).with_nullable(true),
-                ]));
+                let predicate_schema =
+                    Arc::new(ArrowSchema::new(vec![arrow_schema::Field::from(field)]));
                 let expr =
                     reassign_expr_columns(conjunction(conditions), &predicate_schema).ok()?;
+
                 Some((
                     field.id,
                     Self {
@@ -7883,6 +7882,8 @@ mod tests {
     #[case::is_null_or_equals("id IS NULL OR id = 'seg-1'", (260, 4))]
     #[case::null_in_list("id IN ('seg-1', NULL)", (180, 1))]
     #[case::two_columns("id = 'seg-1' OR layer = 'other'", (180, 4))]
+    #[case::non_nullable_field("NOT get_field(arrow_field(layer), 'nullable')", (800, 4))]
+    #[case::nullable_field("NOT get_field(arrow_field(id), 'nullable')", (0, 0))]
     #[tokio::test]
     async fn test_page_value_pruning(
         #[case] filter: &str,
