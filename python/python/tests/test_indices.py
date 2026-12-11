@@ -817,3 +817,95 @@ def test_load_shuffled_vectors(
     stats = final_ds.stats.index_stats("vectors_idx")
     assert stats["name"] == "vectors_idx"
     assert stats["num_indexed_fragments"] == NUM_FRAGMENTS
+
+
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+@pytest.mark.parametrize("compact", [False, True])
+def test_load_shuffled_vectors_after_append(
+    tmpdir, small_float32_dataset, stable_row_ids, compact
+):
+    # Rows appended between transform_vectors and load_shuffled_vectors are not
+    # in the shuffled files, so the index must not claim their fragment, or
+    # vector search never reads those rows. Compaction can merge them into a
+    # fragment that also holds shuffled rows.
+    uri = str(tmpdir / "appended")
+    ds = lance.write_dataset(
+        small_float32_dataset.to_table(),
+        uri,
+        max_rows_per_file=SMALL_ROWS_PER_FRAGMENT,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    builder = IndicesBuilder(ds, "vectors")
+    ivf = builder.train_ivf(4, sample_rate=TRAINING_SAMPLE_RATE)
+    codebook = np.random.default_rng(42).random(DIMENSION * 256).astype(np.float32)
+    pq = PqModel(NUM_SUBVECTORS, pa.FixedSizeListArray.from_arrays(codebook, DIMENSION))
+    builder.transform_vectors(ivf, pq, str(tmpdir / "transformed"))
+    filenames = builder.shuffle_transformed_vectors(
+        ["transformed"], str(tmpdir), ivf, "sorted"
+    )
+
+    new_vector = np.full(DIMENSION, 100.0, dtype=np.float32)
+    appended = lance.write_dataset(
+        pa.table({"vectors": pa.FixedSizeListArray.from_arrays(new_vector, DIMENSION)}),
+        uri,
+        mode="append",
+    )
+    if compact:
+        appended.optimize.compact_files(target_rows_per_fragment=1_000_000)
+        appended = lance.dataset(uri)
+        assert len(appended.get_fragments()) == 1
+    IndicesBuilder(appended, "vectors").load_shuffled_vectors(
+        filenames, str(tmpdir), ivf, pq
+    )
+
+    ds = lance.dataset(uri)
+    stats = ds.stats.index_stats("vectors_idx")
+    if compact:
+        assert stats["num_indexed_fragments"] == 0
+        assert stats["num_unindexed_rows"] == ds.count_rows()
+    else:
+        assert stats["num_indexed_fragments"] == NUM_FRAGMENTS
+        assert stats["num_unindexed_rows"] == 1
+    result = ds.to_table(
+        nearest={"column": "vectors", "q": new_vector, "k": 1}, columns=["vectors"]
+    )
+    np.testing.assert_array_equal(result["vectors"][0].values.to_numpy(), new_vector)
+
+
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_load_shuffled_vectors_with_null_and_nan_vectors(
+    tmpdir, small_float32_dataset, stable_row_ids
+):
+    # The transform leaves out null and NaN vectors, which no search returns, so
+    # their fragments are still fully indexed and fast_search sees every row.
+    vectors = small_float32_dataset.to_table()["vectors"].to_pylist()
+    for fragment in range(NUM_FRAGMENTS):
+        vectors[fragment * SMALL_ROWS_PER_FRAGMENT] = None
+        vectors[fragment * SMALL_ROWS_PER_FRAGMENT + 1] = [math.nan] * DIMENSION
+    uri = str(tmpdir / "nullable")
+    ds = lance.write_dataset(
+        pa.table({"vectors": pa.array(vectors, pa.list_(pa.float32(), DIMENSION))}),
+        uri,
+        max_rows_per_file=SMALL_ROWS_PER_FRAGMENT,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    builder = IndicesBuilder(ds, "vectors")
+    ivf = builder.train_ivf(4, sample_rate=TRAINING_SAMPLE_RATE)
+    codebook = np.random.default_rng(42).random(DIMENSION * 256).astype(np.float32)
+    pq = PqModel(NUM_SUBVECTORS, pa.FixedSizeListArray.from_arrays(codebook, DIMENSION))
+    builder.transform_vectors(ivf, pq, str(tmpdir / "transformed"))
+    filenames = builder.shuffle_transformed_vectors(
+        ["transformed"], str(tmpdir), ivf, "sorted"
+    )
+    builder.load_shuffled_vectors(filenames, str(tmpdir), ivf, pq)
+
+    ds = lance.dataset(uri)
+    stats = ds.stats.index_stats("vectors_idx")
+    assert stats["num_indexed_fragments"] == NUM_FRAGMENTS
+    assert stats["num_unindexed_rows"] == 0
+    query = np.asarray(vectors[2], dtype=np.float32)
+    result = ds.to_table(
+        nearest={"column": "vectors", "q": query, "k": SMALL_NUM_ROWS},
+        fast_search=True,
+    )
+    assert result.num_rows == SMALL_NUM_ROWS - 2 * NUM_FRAGMENTS
