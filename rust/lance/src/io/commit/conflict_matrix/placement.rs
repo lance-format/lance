@@ -96,7 +96,7 @@ data_overlay                 | L/-/L   R/-/L   R/-/L   L/L/L   L/L/L   L/L/L   L
 data_replacement             | L/-/L   X/-/L   R/-/L   R/L/L   L/L/L   R/L/L   L/-/L   R/-/L   L/-/L   R/-/L   R/-/L
 create_index                 | L/-/L   L/-/L   L/-/L   L/L/L   L/L/L   L/L/L   R/-/R   R/-/L   L/-/L   L/-/L   L/-/L
 rewrite                      | R/-/L   R/-/L   R/-/L   R/R/L   R/R/L   R/R/L   R/-/L   R/-/L   R/-/L   R/-/L   R/-/L
-action_delete                | R/-/L   R/-/L   L/-/L   L/L/L   L/L/L   L/L/L   L/-/L   R/-/L   R/-/L   R/-/L   L/-/L
+action_delete                | R/-/L   R/-/L   R/-/L   L/L/L   L/L/L   L/L/L   L/-/L   R/-/L   R/-/L   R/-/L   R/-/L
 action_delete_whole_fragment | R/-/L   R/-/L   R/-/L   R/R/L   L/L/L   R/R/L   L/-/L   R/-/L   R/-/L   R/-/L   R/-/L
 action_update                | L/-/L   R/-/L   R/-/L   R/R/L   R/R/L   R/R/L   L/-/L   R/-/L   L/-/L   R/-/L   R/-/L
 ";
