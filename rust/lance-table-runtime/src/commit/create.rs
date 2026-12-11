@@ -173,7 +173,9 @@ pub async fn commit_new_dataset_with_publication(
                     &Default::default(),
                 )
                 .await?;
-                let handler = commit_handler_from_url_and_store(ref_path, &None, &store).await?;
+                // DynamoDB handler initialization can make the enclosing commit future large.
+                let handler =
+                    Box::pin(commit_handler_from_url_and_store(ref_path, &None, &store)).await?;
                 (store, path, handler)
             };
             let location = handler
