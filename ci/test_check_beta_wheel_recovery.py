@@ -308,20 +308,44 @@ def test_main_rejects_a_bad_tag_before_any_request():
     )
 
 
-def test_main_checks_a_local_wheel_without_reading_the_network(tmp_path, capsys):
-    wheel = WHEEL.replace("cp310", "cp311")
+@pytest.mark.parametrize(
+    "sha, manifest, python_tag",
+    [
+        pytest.param(None, STABLE_ABI_MANIFEST, "cp311", id="checkout_head"),
+        pytest.param(SHA, LEGACY_MANIFEST, "cp310", id="explicit_older_commit"),
+    ],
+)
+def test_main_checks_a_local_wheel_without_reading_the_network(
+    tmp_path, capsys, sha, manifest, python_tag
+):
+    wheel = WHEEL.replace("cp310", python_tag)
     _touch(tmp_path, wheel)
 
     def run_git(*args):
-        assert args == ("show", "HEAD:python/Cargo.toml")
-        return STABLE_ABI_MANIFEST
+        assert args == ("show", f"{sha or 'HEAD'}:python/Cargo.toml")
+        return manifest
 
     def fail(*args, **kwargs):
         raise AssertionError("--wheel-dir must not read the network")
 
     args = ["--tag", TAG, "--wheel-dir", str(tmp_path)]
+    if sha is not None:
+        args.extend(["--sha", sha])
     assert (
         main(args, run_git=run_git, get_release=fail, get_manifest=fail, get_index=fail)
         == 0
     )
     assert f"verified {tmp_path / wheel}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("sha", ["", "HEAD"], ids=["empty", "ref_name"])
+def test_main_rejects_a_bad_sha_for_a_local_wheel(tmp_path, capsys, sha):
+    def fail(*args, **kwargs):
+        raise AssertionError("an invalid SHA must not reach Git or the network")
+
+    args = ["--tag", TAG, "--wheel-dir", str(tmp_path), "--sha", sha]
+    assert (
+        main(args, run_git=fail, get_release=fail, get_manifest=fail, get_index=fail)
+        == 1
+    )
+    assert "is not a full 40 character lowercase commit SHA" in capsys.readouterr().out

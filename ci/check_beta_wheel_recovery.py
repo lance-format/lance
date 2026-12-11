@@ -13,7 +13,7 @@ any target that is not an existing beta tag, whose GitHub release is not public
 and marked as a pre-release, that does not resolve to the expected commit, or
 whose wheel is already published. The expected Python tag comes from that
 commit's PyO3 ABI3 configuration. With ``--wheel-dir`` it checks a locally built
-wheel against the current checkout, so only the expected artifact can be uploaded.
+wheel against ``--sha`` if provided, or against the current checkout.
 
 Run with: python ci/check_beta_wheel_recovery.py --tag v1.2.3-beta.4 --sha <sha>
 """
@@ -230,7 +230,11 @@ def main(
     parser.add_argument(
         "--tag", required=True, help="existing beta tag, e.g. v1.2.3-beta.4"
     )
-    parser.add_argument("--sha", help="full commit SHA the tag must resolve to")
+    parser.add_argument(
+        "--sha",
+        help="full commit SHA the tag must resolve to. With --wheel-dir, "
+        "read the ABI configuration from this local commit instead of HEAD",
+    )
     parser.add_argument(
         "--repository",
         default=os.environ.get("GITHUB_REPOSITORY"),
@@ -251,7 +255,11 @@ def main(
     try:
         beta_version(args.tag)
         if args.wheel_dir:
-            python_tag = abi3_python_tag(run_git("show", "HEAD:python/Cargo.toml"))
+            source = "HEAD"
+            if args.sha is not None:
+                check_sha(args.sha)
+                source = args.sha
+            python_tag = abi3_python_tag(run_git("show", f"{source}:python/Cargo.toml"))
             print(f"verified {check_built_wheel(args.wheel_dir, args.tag, python_tag)}")
             return 0
         if not args.sha or not args.repository:
