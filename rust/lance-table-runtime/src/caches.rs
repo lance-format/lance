@@ -181,10 +181,17 @@ impl CacheKey for ManifestTransactionKey<'_> {
 }
 
 #[derive(Debug)]
+enum DeletionFileSource<'a> {
+    Inline(&'a [u8]),
+    DatasetBase,
+    ExternalBase { base_id: u32, base_path: &'a str },
+}
+
+#[derive(Debug)]
 pub struct DeletionFileKey<'a> {
     fragment_id: u64,
     deletion_file: &'a DeletionFile,
-    base_path: Option<&'a str>,
+    source: DeletionFileSource<'a>,
 }
 
 impl<'a> DeletionFileKey<'a> {
@@ -193,28 +200,20 @@ impl<'a> DeletionFileKey<'a> {
         deletion_file: &'a DeletionFile,
         base_paths: &'a HashMap<u32, BasePath>,
     ) -> lance_core::Result<Self> {
-        let base_path = match deletion_file.base_id {
-            Some(base_id) if deletion_file.inline.is_none() => {
-                let base = base_paths.get(&base_id).ok_or_else(|| {
-                    lance_core::Error::invalid_input(format!(
-                        "base_path id {} not found for deletion_file {:?}",
-                        base_id, deletion_file
-                    ))
-                })?;
-                if !base.is_dataset_root {
-                    return Err(lance_core::Error::internal(format!(
-                        "base_path id {} is not a dataset root for deletion_file {:?}",
-                        base_id, deletion_file
-                    )));
-                }
-                Some(base.path.as_str())
+        let source = if let Some(inline) = &deletion_file.inline {
+            DeletionFileSource::Inline(inline.as_ref())
+        } else if let Some(base) = crate::base::deletion_base(base_paths, deletion_file)? {
+            DeletionFileSource::ExternalBase {
+                base_id: base.id,
+                base_path: base.path.as_str(),
             }
-            _ => None,
+        } else {
+            DeletionFileSource::DatasetBase
         };
         Ok(Self {
             fragment_id,
             deletion_file,
-            base_path,
+            source,
         })
     }
 }
@@ -222,17 +221,18 @@ impl<'a> DeletionFileKey<'a> {
 impl CacheKey for DeletionFileKey<'_> {
     type ValueType = DeletionVector;
     fn key(&self) -> Cow<'_, str> {
-        if let Some(inline) = &self.deletion_file.inline {
-            return Cow::Owned(format!("deletion/inline/{}", blake3::hash(inline)));
-        }
-        let location = relative_deletion_file_path(self.fragment_id, self.deletion_file);
-        match (self.deletion_file.base_id, self.base_path) {
-            (Some(base_id), Some(base_path)) => {
+        match self.source {
+            DeletionFileSource::Inline(inline) => {
+                Cow::Owned(format!("deletion/inline/{}", blake3::hash(inline)))
+            }
+            DeletionFileSource::DatasetBase => {
+                let location = relative_deletion_file_path(self.fragment_id, self.deletion_file);
+                Cow::Owned(format!("deletion/{location}"))
+            }
+            DeletionFileSource::ExternalBase { base_id, base_path } => {
+                let location = relative_deletion_file_path(self.fragment_id, self.deletion_file);
                 Cow::Owned(format!("deletion/{base_id}/{base_path}/{location}"))
             }
-            (Some(base_id), None) => Cow::Owned(format!("deletion/{base_id}/{location}")),
-            (None, Some(base_path)) => Cow::Owned(format!("deletion/{base_path}/{location}")),
-            (None, None) => Cow::Owned(format!("deletion/{location}")),
         }
     }
     fn type_name() -> &'static str {
@@ -244,27 +244,32 @@ impl CacheKey for DeletionFileKey<'_> {
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
-        if let Some(inline) = &self.deletion_file.inline {
-            builder.write_variant(0);
-            builder.write_bytes(inline);
-            return;
-        }
-        builder.write_variant(if self.deletion_file.path.is_some() {
-            1
-        } else {
-            2
-        });
-        if let Some(base_id) = self.deletion_file.base_id {
-            builder.write_some();
-            builder.write_u32(base_id);
-        } else {
-            builder.write_none();
-        }
-        if let Some(base_path) = self.base_path {
-            builder.write_some();
-            builder.write_str(base_path);
-        } else {
-            builder.write_none();
+        match self.source {
+            DeletionFileSource::Inline(inline) => {
+                builder.write_variant(0);
+                builder.write_bytes(inline);
+                return;
+            }
+            DeletionFileSource::DatasetBase => {
+                builder.write_variant(if self.deletion_file.path.is_some() {
+                    1
+                } else {
+                    2
+                });
+                builder.write_none();
+                builder.write_none();
+            }
+            DeletionFileSource::ExternalBase { base_id, base_path } => {
+                builder.write_variant(if self.deletion_file.path.is_some() {
+                    1
+                } else {
+                    2
+                });
+                builder.write_some();
+                builder.write_u32(base_id);
+                builder.write_some();
+                builder.write_str(base_path);
+            }
         }
         if let Some(path) = &self.deletion_file.path {
             builder.write_str(path);
@@ -683,13 +688,14 @@ mod tests {
             path: None,
             inline: None,
         };
+        let empty_bases = HashMap::new();
+        let base_map = HashMap::from([(
+            7,
+            BasePath::new(7, "s3://bucket/base".to_string(), None, true),
+        )]);
         cache
             .insert_with_key(
-                &DeletionFileKey {
-                    fragment_id: 2,
-                    deletion_file: &deletion_file,
-                    base_path: None,
-                },
+                &DeletionFileKey::try_new(2, &deletion_file, &empty_bases).unwrap(),
                 Arc::new(DeletionVector::NoDeletions),
             )
             .await;
@@ -700,11 +706,9 @@ mod tests {
         };
         assert!(
             cache
-                .get_with_key(&DeletionFileKey {
-                    fragment_id: 2,
-                    deletion_file: &deletion_file_on_other_base,
-                    base_path: Some("s3://bucket/base"),
-                })
+                .get_with_key(
+                    &DeletionFileKey::try_new(2, &deletion_file_on_other_base, &base_map).unwrap()
+                )
                 .await
                 .is_none()
         );
@@ -713,6 +717,7 @@ mod tests {
     #[tokio::test]
     async fn deletion_file_key_separates_explicit_paths() {
         let cache = LanceCache::with_capacity(4096);
+        let empty_bases = HashMap::new();
         let deletion_file = DeletionFile {
             read_version: 3,
             id: 4,
@@ -724,11 +729,7 @@ mod tests {
         };
         cache
             .insert_with_key(
-                &DeletionFileKey {
-                    fragment_id: 2,
-                    deletion_file: &deletion_file,
-                    base_path: None,
-                },
+                &DeletionFileKey::try_new(2, &deletion_file, &empty_bases).unwrap(),
                 Arc::new(DeletionVector::NoDeletions),
             )
             .await;
@@ -739,11 +740,7 @@ mod tests {
         };
         assert!(
             cache
-                .get_with_key(&DeletionFileKey {
-                    fragment_id: 2,
-                    deletion_file: &other_path,
-                    base_path: None,
-                })
+                .get_with_key(&DeletionFileKey::try_new(2, &other_path, &empty_bases).unwrap())
                 .await
                 .is_none()
         );
@@ -752,6 +749,11 @@ mod tests {
     #[tokio::test]
     async fn deletion_file_key_uses_base_and_path_identity() {
         let cache = LanceCache::with_capacity(4096);
+        let empty_bases = HashMap::new();
+        let base_map = HashMap::from([(
+            7,
+            BasePath::new(7, "s3://bucket/base-a".to_string(), None, true),
+        )]);
         let first = DeletionFile {
             read_version: 3,
             id: 4,
@@ -764,11 +766,7 @@ mod tests {
         let deletion_vector = Arc::new(DeletionVector::from_iter([1_u32]));
         cache
             .insert_with_key(
-                &DeletionFileKey {
-                    fragment_id: 42,
-                    deletion_file: &first,
-                    base_path: None,
-                },
+                &DeletionFileKey::try_new(42, &first, &empty_bases).unwrap(),
                 deletion_vector.clone(),
             )
             .await;
@@ -779,27 +777,17 @@ mod tests {
             ..first.clone()
         };
         let cached = cache
-            .get_with_key(&DeletionFileKey {
-                fragment_id: 43,
-                deletion_file: &renumbered,
-                base_path: None,
-            })
+            .get_with_key(&DeletionFileKey::try_new(43, &renumbered, &empty_bases).unwrap())
             .await
             .expect("explicit path identity should depend only on (base_id, base_path, path)");
         assert!(Arc::ptr_eq(&cached, &deletion_vector));
         assert_eq!(
-            DeletionFileKey {
-                fragment_id: 42,
-                deletion_file: &first,
-                base_path: None,
-            }
-            .key(),
-            DeletionFileKey {
-                fragment_id: 43,
-                deletion_file: &renumbered,
-                base_path: None,
-            }
-            .key()
+            DeletionFileKey::try_new(42, &first, &empty_bases)
+                .unwrap()
+                .key(),
+            DeletionFileKey::try_new(43, &renumbered, &empty_bases)
+                .unwrap()
+                .key()
         );
 
         let other_base = DeletionFile {
@@ -808,11 +796,7 @@ mod tests {
         };
         assert!(
             cache
-                .get_with_key(&DeletionFileKey {
-                    fragment_id: 42,
-                    deletion_file: &other_base,
-                    base_path: Some("s3://bucket/base-a"),
-                })
+                .get_with_key(&DeletionFileKey::try_new(42, &other_base, &base_map).unwrap())
                 .await
                 .is_none()
         );
@@ -823,11 +807,7 @@ mod tests {
         };
         assert!(
             cache
-                .get_with_key(&DeletionFileKey {
-                    fragment_id: 42,
-                    deletion_file: &derived,
-                    base_path: None,
-                })
+                .get_with_key(&DeletionFileKey::try_new(42, &derived, &empty_bases).unwrap())
                 .await
                 .is_none()
         );
@@ -846,16 +826,12 @@ mod tests {
             inline: None,
         };
         let first_dv = Arc::new(DeletionVector::from_iter([1_u32]));
-        let first_key = DeletionFileKey {
-            fragment_id: 42,
-            deletion_file: &deletion_file,
-            base_path: Some("s3://bucket/a"),
-        };
-        let rebound_key = DeletionFileKey {
-            fragment_id: 42,
-            deletion_file: &deletion_file,
-            base_path: Some("s3://bucket/b"),
-        };
+        let bases_a =
+            HashMap::from([(7, BasePath::new(7, "s3://bucket/a".to_string(), None, true))]);
+        let bases_b =
+            HashMap::from([(7, BasePath::new(7, "s3://bucket/b".to_string(), None, true))]);
+        let first_key = DeletionFileKey::try_new(42, &deletion_file, &bases_a).unwrap();
+        let rebound_key = DeletionFileKey::try_new(42, &deletion_file, &bases_b).unwrap();
 
         cache.insert_with_key(&first_key, first_dv).await;
 
@@ -866,6 +842,7 @@ mod tests {
     #[tokio::test]
     async fn deletion_file_key_uses_inline_bytes() {
         let cache = LanceCache::with_capacity(4096);
+        let empty_bases = HashMap::new();
         let first = DeletionFile {
             read_version: 1,
             id: 1,
@@ -882,11 +859,7 @@ mod tests {
         let first_dv = Arc::new(DeletionVector::from_iter([1_u32]));
         cache
             .insert_with_key(
-                &DeletionFileKey {
-                    fragment_id: 0,
-                    deletion_file: &first,
-                    base_path: None,
-                },
+                &DeletionFileKey::try_new(0, &first, &empty_bases).unwrap(),
                 first_dv.clone(),
             )
             .await;
@@ -897,38 +870,26 @@ mod tests {
             ..first.clone()
         };
         let cached = cache
-            .get_with_key(&DeletionFileKey {
-                fragment_id: 42,
-                deletion_file: &same_bytes_different_frag,
-                base_path: None,
-            })
+            .get_with_key(
+                &DeletionFileKey::try_new(42, &same_bytes_different_frag, &empty_bases).unwrap(),
+            )
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&cached, &first_dv));
 
         assert!(
             cache
-                .get_with_key(&DeletionFileKey {
-                    fragment_id: 0,
-                    deletion_file: &second,
-                    base_path: None,
-                })
+                .get_with_key(&DeletionFileKey::try_new(0, &second, &empty_bases).unwrap())
                 .await
                 .is_none()
         );
         assert_ne!(
-            DeletionFileKey {
-                fragment_id: 0,
-                deletion_file: &first,
-                base_path: None,
-            }
-            .key(),
-            DeletionFileKey {
-                fragment_id: 0,
-                deletion_file: &second,
-                base_path: None,
-            }
-            .key()
+            DeletionFileKey::try_new(0, &first, &empty_bases)
+                .unwrap()
+                .key(),
+            DeletionFileKey::try_new(0, &second, &empty_bases)
+                .unwrap()
+                .key()
         );
     }
 

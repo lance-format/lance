@@ -9,7 +9,6 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_table::format::{DeletionFile, DeletionFileType, Fragment};
 use lance_table::transaction::{Operation, Transaction};
-use rand::Rng;
 use roaring::RoaringBitmap;
 
 use super::write::CommitBuilder;
@@ -102,7 +101,7 @@ impl Dataset {
         bitmap.serialize_into(&mut encoded)?;
         *deletion_file = DeletionFile {
             read_version: self.manifest.version,
-            id: rand::rng().random::<u64>(),
+            id: deletion_file.id,
             file_type: DeletionFileType::Bitmap,
             num_deleted_rows: Some(bitmap.len() as usize),
             base_id: None,
