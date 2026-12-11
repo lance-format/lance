@@ -231,14 +231,13 @@ fn list_tos_objects(
                     )
                 })
                 .unwrap_or_default();
-            let meta = ObjectMeta {
+            Ok(ObjectMeta {
                 location: Path::from(entry.path()),
                 last_modified,
                 size: metadata.content_length(),
                 e_tag: metadata.etag().map(str::to_owned),
                 version: metadata.version().map(str::to_owned),
-            };
-            normalize_object_meta(meta, prefix.as_ref(), false)
+            })
         }))
     })
     .try_flatten()
@@ -363,9 +362,11 @@ impl OSObjectStore for OpendalStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         #[cfg(feature = "tos")]
-        if let Some(operator) = &self.tos {
-            return list_tos_objects(operator.clone(), prefix);
-        }
+        let listed = match &self.tos {
+            Some(operator) => list_tos_objects(operator.clone(), prefix),
+            None => self.inner.list(prefix),
+        };
+        #[cfg(not(feature = "tos"))]
         let listed = self.inner.list(prefix);
         let prefix = prefix.and_then(RecursiveListingPrefix::new);
         let is_huggingface = self.is_huggingface;
@@ -471,15 +472,16 @@ mod tests {
     use crate::object_store::ObjectStore;
 
     #[rstest]
-    #[case::plain("tables/plain")]
-    #[case::reserved("tables/run~1")]
-    #[case::mixed("tables/run~1/hash%2523/t.lance")]
-    #[case::encoded_separator("tables/run%252F%252Fone/t.lance")]
-    #[case::invalid_utf8_escape("tables/%25FF")]
-    #[case::root("")]
+    #[case::plain("tables/plain", None)]
+    #[case::reserved("tables/run~1", None)]
+    #[case::mixed("tables/run~1/hash%2523/t.lance", None)]
+    #[case::encoded_separator("tables/run%252F%252Fone/t.lance", Some("tables/run/one/t.lance"))]
+    #[case::invalid_utf8_escape("tables/%25FF", None)]
+    #[case::root("", None)]
     #[tokio::test]
     async fn test_delimited_location_reopens_listed_key(
         #[case] base_url: &str,
+        #[case] nested_base: Option<&str>,
         #[values(false, true)] native: bool,
         #[values(0, 1, 2)] mounts: u8,
     ) {
@@ -497,6 +499,50 @@ mod tests {
         };
         let base = Path::from_url_path(base_url).unwrap();
         let report = base.clone().join("July%20report.json");
+        if let Some(nested_base) = nested_base
+            && !native
+        {
+            let nested_report = Path::from_url_path(nested_base)
+                .unwrap()
+                .join("July%20report.json");
+            store.put(&nested_report, b"original totals").await.unwrap();
+            let errors = [
+                store
+                    .inner
+                    .put(&report, Bytes::from_static(b"monthly totals").into())
+                    .await
+                    .unwrap_err(),
+                store
+                    .inner
+                    .list_with_delimiter(Some(&base))
+                    .await
+                    .unwrap_err(),
+                store.inner.get(&report).await.unwrap_err(),
+                store.inner.delete(&report).await.unwrap_err(),
+            ];
+            for error in errors {
+                assert!(
+                    matches!(error, object_store::Error::NotSupported { .. }),
+                    "{error}"
+                );
+                assert!(
+                    error.to_string().contains("path parts containing `/`"),
+                    "{error}"
+                );
+            }
+            assert_eq!(
+                store
+                    .inner
+                    .get(&nested_report)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap(),
+                &b"original totals"[..]
+            );
+            return;
+        }
         store.put(&report, b"monthly totals").await.unwrap();
 
         let prefix = (!base.as_ref().is_empty()).then_some(&base);

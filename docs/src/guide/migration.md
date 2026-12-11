@@ -10,6 +10,16 @@ increments the shared major version number.
 - **Shared package versions (`1.0.0` and later)**: Following `0.39`, Lance adopted strict [semantic versioning](../community/release.md#release-versioning) starting at `1.0.0`. All language SDKs share the same release version. Major versions not listed on this page contained breaking changes limited to narrow or internal Rust traits that do not require migration steps for standard SDK callers (see the [GitHub Releases](https://github.com/lance-format/lance/releases) for full changelogs).
 - **On-disk format versions (`2.0`, `2.1`, `2.2`, `2.3`)**: Package release versions are independent of the dataset `data_storage_version`. Upgrading the SDK does not rewrite existing tables or force a file format upgrade. See [Choosing a data file version](read_and_write.md#choosing-a-data-file-version) for format compatibility details.
 
+## 16.0.0
+
+* OpenDAL-backed stores reject `%2F` and `%2f` within a path segment. For
+  example, `tables/a%252Fb` in a dataset URI names a directory with a literal
+  `%2F` in its name. Lance reports these paths as unsupported to prevent
+  operations on a different object at `tables/a/b`. Ordinary nested paths
+  such as `tables/a/b` remain valid.
+* This applies to `oss`, `cos`, `cosn`, `tos`, `goosefs`, and `hf`, and to
+  `s3`, `s3+ddb`, `gs`, `az`, and `abfss` when `use_opendal=true`.
+
 ## 15.0.0
 
 * `DirectoryNamespace` and `RestNamespace` `create_table_version`,
