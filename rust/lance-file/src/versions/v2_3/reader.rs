@@ -626,6 +626,10 @@ mod grammar_tests {
         EncodingUtils::fsl(2, false, EncodingUtils::out_of_line_bitpacking(32, 4))
     }
 
+    fn shifted() -> CompressiveEncoding {
+        EncodingUtils::shifted_bitpacking(32, 16, 16)
+    }
+
     #[test]
     fn integer_bitpacking_requires_direct_chunked_values() {
         let encoding = |bits_per_value| CompressiveEncoding {
@@ -690,6 +694,7 @@ mod grammar_tests {
     #[case::dictionary(EncodingUtils::dictionary(flat(32), flat(32), 1), [true, false, false, false, false])]
     #[case::rle(EncodingUtils::rle(flat(32), flat(32)), [true, true, true, false, false])]
     #[case::byte_stream_split(EncodingUtils::byte_stream_split(32), [false, false, true, false, false])]
+    #[case::byte_stream_split_16(EncodingUtils::byte_stream_split(16), [false, false, true, false, false])]
     #[case::alp(EncodingUtils::alp(32), [false, false, true, false, false])]
     #[case::pcodec(EncodingUtils::pcodec(flat(32)), [false, false, true, false, false])]
     #[case::general_flat(general(flat(32)), [true, true, true, false, false])]
@@ -698,6 +703,12 @@ mod grammar_tests {
     #[case::fsl_rle(EncodingUtils::fsl(2, false, EncodingUtils::rle(flat(32), flat(16))), [false, false, true, false, false])]
     #[case::fsl_bitpacking(bitpacked_fsl(), [false, false, true, true, false])]
     #[case::general_fsl_bitpacking(general(bitpacked_fsl()), [false, false, false, false, true])]
+    #[case::shifted_bitpacking(shifted(), [false, false, false, false, false])]
+    #[case::general_shifted_bitpacking(general(shifted()), [false, false, false, false, false])]
+    #[case::fsl_shifted_bitpacking(EncodingUtils::fsl(2, false, shifted()), [false, false, true, true, false])]
+    #[case::nested_fsl_shifted_bitpacking(EncodingUtils::fsl(3, true, EncodingUtils::fsl(2, true, shifted())), [false, false, true, true, false])]
+    #[case::fsl_general_shifted_bitpacking(EncodingUtils::fsl(2, false, general(shifted())), [false, false, false, false, false])]
+    #[case::general_fsl_shifted_bitpacking(general(EncodingUtils::fsl(2, false, shifted())), [false, false, false, false, false])]
     #[case::packed_struct(EncodingUtils::packed_struct(flat(32), vec![32]), [false, false, true, true, false])]
     #[case::variable_packed_struct(EncodingUtils::packed_struct_variable(vec![
         EncodingUtils::packed_struct_field_fixed(flat(32), 32),
@@ -908,7 +919,35 @@ mod grammar_tests {
         EncodingUtils::fsl(1, false, EncodingUtils::range(32, 0, 1))
     )]
     #[case::miniblock_fsst(EncodingPosition::MiniBlock, EncodingUtils::fsst(flat(32), vec![1]))]
-    #[case::miniblock_split(EncodingPosition::MiniBlock, EncodingUtils::byte_stream_split(16))]
+    #[case::miniblock_split(EncodingPosition::MiniBlock, EncodingUtils::byte_stream_split(8))]
+    #[case::miniblock_fsl_shifted_zero_shift(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(32, 16, 0))
+    )]
+    #[case::miniblock_fsl_shifted_zero_width(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(32, 0, 16))
+    )]
+    #[case::miniblock_fsl_shifted_past_word(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(32, 17, 16))
+    )]
+    #[case::miniblock_fsl_shifted_overflow(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(64, u64::MAX, u64::MAX))
+    )]
+    #[case::miniblock_fsl_shifted_width_8(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(8, 4, 2))
+    )]
+    #[case::per_value_fsl_shifted_zero_shift(
+        EncodingPosition::FixedPerValue,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(16, 8, 0))
+    )]
+    #[case::per_value_fsl_shifted_past_word(
+        EncodingPosition::FixedPerValue,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(64, 60, 5))
+    )]
     #[case::miniblock_rle(
         EncodingPosition::MiniBlock,
         EncodingUtils::rle(EncodingUtils::inline_bitpacking(32, None), flat(16))
