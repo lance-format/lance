@@ -973,7 +973,7 @@ impl LsmScanner {
                 schema,
                 self.identity_schema.clone(),
             )
-            .with_prefix_count(true);
+            .with_count_caller(caller.clone());
             return read
                 .count_rows(&planner, &self.identity_schema, self.filter.as_ref())
                 .await;
@@ -1270,8 +1270,11 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::drop_matching_count(None)]
+    #[case::close_nonmatching_count(Some("id < 0"))]
     #[tokio::test]
-    async fn cancelling_count_stops_before_probing_the_next_matching_batch() {
+    async fn cancelling_count_stops_before_probing_the_next_batch(#[case] filter: Option<&str>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Poll;
 
@@ -1324,12 +1327,29 @@ mod tests {
                     },
                 );
 
-        probes.store(0, Ordering::Relaxed);
-        let mut count = Box::pin(scanner.count_rows());
-        assert!(matches!(futures::poll!(count.as_mut()), Poll::Pending));
-        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        let (caller, cancellation) = watch::channel(());
+        let scanner = if let Some(filter) = filter {
+            scanner
+                .with_session(Arc::new(Session::default().with_read_memory_limit(1 << 20)))
+                .with_bounded_wal_count(cancellation)
+                .unwrap()
+                .filter(filter)
+                .unwrap()
+        } else {
+            scanner
+        };
 
-        drop(count);
+        probes.store(0, Ordering::Relaxed);
+        {
+            let mut count = Box::pin(scanner.count_rows());
+            assert!(matches!(futures::poll!(count.as_mut()), Poll::Pending));
+            assert_eq!(probes.load(Ordering::Relaxed), 1);
+            drop(caller);
+            if filter.is_some() {
+                let error = count.await.unwrap_err();
+                assert!(error.to_string().contains("WAL count stream closed"));
+            }
+        }
         drop(scanner);
         tokio::task::yield_now().await;
         assert_eq!(probes.load(Ordering::Relaxed), 1);

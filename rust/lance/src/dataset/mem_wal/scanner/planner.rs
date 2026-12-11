@@ -16,6 +16,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_datafusion::planner::Planner;
+use tokio::sync::watch;
 use tracing::instrument;
 
 use crate::dataset::mem_wal::TOMBSTONE;
@@ -121,6 +122,7 @@ pub struct LsmScanPlanner {
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
     memtable_filter_indexes: bool,
     is_prefix_count: bool,
+    count_caller: Option<watch::Receiver<()>>,
     nested_btree: Option<NestedBTree>,
 }
 
@@ -149,6 +151,7 @@ impl LsmScanPlanner {
             warmer: None,
             memtable_filter_indexes: false,
             is_prefix_count: false,
+            count_caller: None,
             nested_btree: None,
         }
     }
@@ -167,6 +170,11 @@ impl LsmScanPlanner {
     pub(super) fn with_prefix_count(mut self, is_prefix_count: bool) -> Self {
         self.is_prefix_count = is_prefix_count;
         self
+    }
+
+    pub(super) fn with_count_caller(mut self, caller: watch::Receiver<()>) -> Self {
+        self.count_caller = Some(caller);
+        self.with_prefix_count(true)
     }
 
     /// Set the session used to open SSTables.
@@ -712,7 +720,10 @@ impl LsmScanPlanner {
                     None
                 };
                 let deduped = if self.is_prefix_count {
-                    Box::pin(scanner.create_count_dedup_plan(&pk_columns)).await?
+                    Box::pin(
+                        scanner.create_count_dedup_plan(&pk_columns, self.count_caller.as_ref()),
+                    )
+                    .await?
                 } else {
                     Box::pin(scanner.create_scoped_dedup_plan(&pk_columns, nested.as_ref())).await?
                 };

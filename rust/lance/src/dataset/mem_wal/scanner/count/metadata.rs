@@ -154,6 +154,9 @@ pub(super) async fn read_exact(
 ) -> Result<Bytes> {
     budget.check_caller()?;
     let expected = range.end - range.start;
+    if expected == 0 {
+        return Ok(Bytes::new());
+    }
     let bytes = store.read_range(path, range).await?;
     budget.check_caller()?;
     if bytes.len() as u64 != expected {

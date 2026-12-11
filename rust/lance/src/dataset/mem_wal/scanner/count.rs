@@ -197,6 +197,7 @@ impl<'a> CountRead<'a> {
                         self.budget.check_caller()?;
                         count += self.count_batch(newer, &batch).await?;
                     }
+                    self.budget.check_caller()?;
                 }
                 LsmDataSource::SsTable { path, .. } => {
                     count += self
@@ -766,6 +767,93 @@ mod tests {
                 .filter("value IS NOT NULL")
                 .unwrap();
         assert_eq!(scanner.count_rows().await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn bounded_count_reads_nullable_constant_page() {
+        use arrow_array::Int32Array;
+        use lance_encoding::decoder::PageEncoding;
+        use lance_encoding::format::metadata::page_layout::Layout;
+        use object_store::path::Path;
+
+        let shard = Uuid::new_v4();
+        // This backend rejects empty range requests, just as remote stores do.
+        let uri = format!(
+            "shared-memory://nullable-constant-count-{}/",
+            shard.simple()
+        );
+        let path = sstable_uri(&uri, "count-test", &shard, "constant");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
+                Arc::new(Int32Array::from(vec![
+                    Some(7),
+                    None,
+                    Some(7),
+                    None,
+                    Some(7),
+                ])),
+            ],
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema.clone()),
+            &path,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let session = Arc::new(Session::default().with_read_memory_limit(8 << 20));
+        let budget = CountBudget::from_session(&session).unwrap();
+        let generation = generation::Generation::open(&path, &session, None, &budget)
+            .await
+            .unwrap();
+        let file = &generation.manifest.fragments[0].files[0];
+        let file_path = Path::parse(format!("{}/data/{}", generation.base, file.path)).unwrap();
+        let metadata = metadata::read_current(generation.store.clone(), &file_path, &budget)
+            .await
+            .unwrap();
+        let page = &metadata.data.column_infos[1].page_infos[0];
+        assert!(matches!(
+            &page.encoding,
+            PageEncoding::Structural(layout) if matches!(layout.layout, Some(Layout::ConstantLayout(_)))
+        ));
+        assert!(
+            page.buffer_offsets_and_sizes
+                .iter()
+                .any(|(_, bytes)| *bytes == 0)
+        );
+        drop((metadata, generation));
+
+        let snapshot = ShardSnapshot::new(shard)
+            .with_current_generation(2)
+            .with_sstable(1, "constant".into());
+        let (_caller, cancellation) = watch::channel(());
+        let scanner =
+            LsmScanner::without_base_table(schema, &uri, vec![snapshot], vec!["id".into()])
+                .with_mem_wal_dir_id("count-test")
+                .with_fresh_tier_watermark(
+                    shard,
+                    FreshTierWatermark {
+                        active_generation: 2,
+                        active_batch_count: 0,
+                    },
+                )
+                .with_session(session)
+                .with_bounded_wal_count(cancellation)
+                .unwrap()
+                .filter("value = 7")
+                .unwrap();
+        assert_eq!(scanner.count_rows().await.unwrap(), 3);
     }
 
     #[tokio::test]
