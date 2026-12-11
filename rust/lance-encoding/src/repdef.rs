@@ -725,7 +725,7 @@ impl RawRepDef {
 
 /// Represents repetition and definition levels that have been
 /// serialized into a pair of (optional) level buffers
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SerializedRepDefs {
     /// The repetition levels, one per item
     ///

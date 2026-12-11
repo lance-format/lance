@@ -10,15 +10,16 @@ use lance_encoding::compression::try_planar_packed_struct_per_value;
 use lance_encoding::constants::{AXIS_DELTA_META_KEY, PCODEC_COMPRESSION};
 use lance_encoding::{
     compression::{
-        BlockCompressor, CompressionStrategy, field_metadata_params, finalize_miniblock_compressor,
-        try_alp_miniblock, try_bitpacking_miniblock, try_byte_stream_split_miniblock,
+        BlockCompressor, CompressionStrategy, IntegerFallback, field_metadata_params,
+        finalize_integer_miniblock_compressor, finalize_miniblock_compressor, try_alp_miniblock,
+        try_bitpacking_miniblock, try_byte_stream_split_miniblock_for_type,
         try_child_rle_miniblock, try_fixed_packed_struct_miniblock, try_fixed_size_list_block,
-        try_fixed_u8_rle_miniblock, try_general_block, try_half_float_byte_stream_split_miniblock,
-        try_pcodec_miniblock, try_planar_fixed_size_list_miniblock, try_raw_block,
-        try_raw_fixed_width_miniblock, try_raw_per_value, try_uncompressed_fixed_width_miniblock,
-        try_variable_rle_block, try_variable_width_miniblock_with_generic_offsets,
-        try_variable_width_per_value, try_wide_bitpacking_block,
-        try_wide_bitpacking_miniblock_with_target, with_integer_bitpacking_miniblock,
+        try_fixed_u8_rle_miniblock, try_fsst_over_per_value_compression, try_general_block,
+        try_half_float_byte_stream_split_miniblock, try_pcodec_miniblock,
+        try_planar_fixed_size_list_miniblock, try_raw_block, try_raw_fixed_width_miniblock,
+        try_raw_per_value, try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
+        try_variable_width_miniblock_with_generic_offsets, try_variable_width_per_value,
+        try_wide_bitpacking_block, try_wide_bitpacking_miniblock_with_target,
     },
     compression_config::{AlpMode, CompressionFieldParams, CompressionParams},
     data::DataBlock,
@@ -118,7 +119,9 @@ impl CompressionStrategy for Strategy {
         // Dictionary lookup already adds an indirection. Keep index decoding
         // simple instead of stacking child decompression and run expansion.
         let compressor = try_uncompressed_fixed_width_miniblock(data, &params)
-            .or_else(|| try_byte_stream_split_miniblock(data, &params))
+            // Indices are unsigned integers whatever the value type, so only an
+            // explicit `bss = on` splits them.
+            .or_else(|| try_byte_stream_split_miniblock_for_type(&DataType::UInt32, data, &params))
             .or_else(|| try_fixed_u8_rle_miniblock(data, &params))
             .or_else(|| try_bitpacking_miniblock(data))
             .or_else(|| try_raw_fixed_width_miniblock(data))
@@ -140,16 +143,29 @@ impl CompressionStrategy for Strategy {
                 compressor
             } else if let Some(compressor) = try_alp_miniblock(field, data, &params) {
                 compressor
-            } else if let Some(compressor) = try_byte_stream_split_miniblock(data, &params)
-                .or_else(|| try_half_float_byte_stream_split_miniblock(field, data, &params))
+            } else if let Some(compressor) =
+                try_byte_stream_split_miniblock_for_type(&field.data_type(), data, &params)
+                    .or_else(|| try_half_float_byte_stream_split_miniblock(field, data, &params))
             {
                 compressor
             } else if let Some(compressor) = try_child_rle_miniblock(data, &params) {
-                compressor
+                return finalize_integer_miniblock_compressor(
+                    field,
+                    data,
+                    &params,
+                    compressor,
+                    IntegerFallback::Rle,
+                );
             } else if let Some(fallback) = try_wide_bitpacking_miniblock_with_target(data, &params)
                 .or_else(|| try_raw_fixed_width_miniblock(data))
             {
-                with_integer_bitpacking_miniblock(field, data, &params, fallback)
+                return finalize_integer_miniblock_compressor(
+                    field,
+                    data,
+                    &params,
+                    fallback,
+                    IntegerFallback::FlatOrInline,
+                );
             } else if let Some(compressor) =
                 try_variable_width_miniblock_with_generic_offsets(field, data, &params)?
             {
@@ -187,6 +203,9 @@ impl CompressionStrategy for Strategy {
         if let Some(compressor) =
             try_planar_packed_struct_per_value(Arc::new(self.clone()), field, data)?
         {
+            return Ok(compressor);
+        }
+        if let Some(compressor) = try_fsst_over_per_value_compression(field, data, &params)? {
             return Ok(compressor);
         }
         if let Some(compressor) =
@@ -241,6 +260,13 @@ mod tests {
     use arrow_schema::Field as ArrowField;
     use lance_encoding::buffer::LanceBuffer;
     use lance_encoding::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
+    use lance_encoding::encodings::logical::primitive::fullzip::PerValueDataBlock;
+    use lance_encoding::encodings::logical::primitive::miniblock::{
+        MiniBlockCompressed, MiniBlockCompressionContext,
+    };
+    use lance_encoding::format::metadata::{
+        CompressiveEncoding, compressive_encoding::Compression,
+    };
     use lance_encoding::statistics::ComputeStat;
 
     /// A 128-bit block of low-magnitude values, the shape a `Decimal128` column produces.
@@ -317,6 +343,418 @@ mod tests {
             is_bitpacked,
             "{debug_str}"
         );
+    }
+
+    fn field_with(name: &str, data_type: DataType, metadata: &[(&str, &str)]) -> Field {
+        let metadata = metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<std::collections::HashMap<_, _>>();
+        let arrow_field = ArrowField::new(name, data_type, false).with_metadata(metadata);
+        let mut field = Field::try_from(&arrow_field).unwrap();
+        field.id = -1;
+        field
+    }
+
+    fn compressed_bytes(compressed: &MiniBlockCompressed) -> usize {
+        compressed.data.iter().map(|buffer| buffer.len()).sum()
+    }
+
+    fn top_level_codec(encoding: &CompressiveEncoding) -> &Compression {
+        encoding.compression.as_ref().unwrap()
+    }
+
+    fn inner_codec(encoding: &CompressiveEncoding) -> &Compression {
+        match top_level_codec(encoding) {
+            Compression::General(general) => general
+                .values
+                .as_ref()
+                .unwrap()
+                .compression
+                .as_ref()
+                .unwrap(),
+            other => other,
+        }
+    }
+
+    fn compress_miniblock(
+        compressor: &dyn MiniBlockCompressor,
+        data: DataBlock,
+    ) -> (MiniBlockCompressed, CompressiveEncoding) {
+        compressor
+            .compress(MiniBlockCompressionContext::new(0, true, true), data)
+            .unwrap()
+    }
+
+    /// Integer pages whose dedicated codecs beat explicit general compression,
+    /// and BSS, which an automatic split used to choose for them.
+    #[rstest::rstest]
+    #[case::sequential_u64_zstd(DataType::UInt64, "zstd", 100_000)]
+    #[case::sequential_u64_lz4(DataType::UInt64, "lz4", 100_000)]
+    #[case::tabular_i64_lz4(DataType::Int64, "lz4", 100_000)]
+    #[case::tabular_i32_lz4(DataType::Int32, "lz4", 100_000)]
+    #[case::tabular_i32_zstd(DataType::Int32, "zstd", 100_000)]
+    #[case::timestamps_lz4(
+        DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+        "lz4",
+        100_000
+    )]
+    fn explicit_general_compression_keeps_integer_bitpacking(
+        #[case] data_type: DataType,
+        #[case] compression: &str,
+        #[case] num_values: usize,
+    ) {
+        use arrow_array::{
+            ArrayRef, Int32Array, Int64Array, TimestampMicrosecondArray, UInt64Array,
+        };
+
+        // Sequential ids and slowly increasing tabular values with small jitter.
+        let jitter = |row: usize| ((row * 7919) % 13) as i64;
+        let array: ArrayRef = match &data_type {
+            DataType::UInt64 => Arc::new(UInt64Array::from_iter_values(0..num_values as u64)),
+            DataType::Int64 => Arc::new(Int64Array::from_iter_values(
+                (0..num_values).map(|row| 1_000_000_000 + row as i64 * 3 + jitter(row)),
+            )),
+            DataType::Int32 => Arc::new(Int32Array::from_iter_values(
+                (0..num_values).map(|row| (row as i64 * 5 + jitter(row)) as i32),
+            )),
+            DataType::Timestamp(_, _) => Arc::new(TimestampMicrosecondArray::from_iter_values(
+                (0..num_values)
+                    .map(|row| 1_700_000_000_000_000 + row as i64 * 1_000_000 + jitter(row)),
+            )),
+            _ => unreachable!(),
+        };
+        let field = field_with(
+            "values",
+            data_type,
+            &[("lance-encoding:compression", compression)],
+        );
+        let data = DataBlock::from_array(array);
+        let raw_bytes = data.data_size() as usize;
+
+        let strategy = Strategy::new(CompressionParams::default());
+        let compressor = strategy.create_miniblock_compressor(&field, &data).unwrap();
+        let (compressed, encoding) = compress_miniblock(compressor.as_ref(), data.clone());
+        assert!(
+            matches!(
+                top_level_codec(&encoding),
+                Compression::IntegerBitpacking(_)
+            ),
+            "{encoding:?}"
+        );
+
+        // The selection never loses to the General codec it replaced.
+        let general_params = CompressionFieldParams {
+            compression: Some(compression.into()),
+            ..Default::default()
+        };
+        let general = finalize_miniblock_compressor(
+            &data,
+            try_wide_bitpacking_miniblock_with_target(&data, &general_params).unwrap(),
+            &general_params,
+        )
+        .unwrap();
+        let (general_compressed, _) = compress_miniblock(general.as_ref(), data);
+        assert!(
+            compressed_bytes(&compressed) <= compressed_bytes(&general_compressed),
+            "integer bitpacking {} bytes, general {} bytes",
+            compressed_bytes(&compressed),
+            compressed_bytes(&general_compressed)
+        );
+        assert!(compressed_bytes(&compressed) * 4 < raw_bytes);
+    }
+
+    /// Large pages compress through `compress_async`, which must pick the
+    /// same encoding as the synchronous path.
+    #[rstest::rstest]
+    #[case::integer_wins(false)]
+    #[case::general_wins(true)]
+    #[tokio::test]
+    async fn measured_integer_bitpacking_async_matches_sync(#[case] repeating: bool) {
+        use arrow_array::{ArrayRef, Int64Array};
+
+        let pattern = [7_i64, 1 << 40, -3, 1 << 62, 12345, -(1 << 50), 0, 99];
+        let array: ArrayRef = Arc::new(Int64Array::from_iter_values((0..65_536).map(|row| {
+            if repeating {
+                pattern[row % pattern.len()]
+            } else {
+                row as i64 * 3
+            }
+        })));
+        let field = field_with(
+            "values",
+            DataType::Int64,
+            &[("lance-encoding:compression", "zstd")],
+        );
+        let data = DataBlock::from_array(array);
+        let compressor: Arc<dyn MiniBlockCompressor> = Arc::from(
+            Strategy::new(CompressionParams::default())
+                .create_miniblock_compressor(&field, &data)
+                .unwrap(),
+        );
+        let (sync_compressed, sync_encoding) =
+            compress_miniblock(compressor.as_ref(), data.clone());
+        let (async_compressed, async_encoding) = compressor
+            .compress_async(MiniBlockCompressionContext::new(0, true, true), data)
+            .await
+            .unwrap();
+        assert_eq!(sync_encoding, async_encoding);
+        assert_eq!(
+            matches!(
+                top_level_codec(&sync_encoding),
+                Compression::IntegerBitpacking(_)
+            ),
+            !repeating,
+            "{sync_encoding:?}"
+        );
+        assert_eq!(sync_compressed.data, async_compressed.data);
+    }
+
+    #[test]
+    fn explicit_general_compression_wins_when_smaller() {
+        use arrow_array::{ArrayRef, Int64Array};
+
+        // A short pattern of wide values repeated across the page: zstd
+        // removes the repetition, while integer bitpacking needs nearly the
+        // full width for every value.
+        let pattern = [7_i64, 1 << 40, -3, 1 << 62, 12345, -(1 << 50), 0, 99];
+        let array: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..65_536).map(|row| pattern[row % pattern.len()]),
+        ));
+        let field = field_with(
+            "values",
+            DataType::Int64,
+            &[("lance-encoding:compression", "zstd")],
+        );
+        let data = DataBlock::from_array(array);
+        let compressor = Strategy::new(CompressionParams::default())
+            .create_miniblock_compressor(&field, &data)
+            .unwrap();
+        let (_, encoding) = compress_miniblock(compressor.as_ref(), data);
+        // The measured fallback carries the requested codec somewhere in its chain.
+        assert!(
+            !matches!(
+                top_level_codec(&encoding),
+                Compression::IntegerBitpacking(_)
+            ) && format!("{encoding:?}").contains("CompressionAlgorithmZstd"),
+            "{encoding:?}"
+        );
+    }
+
+    /// Automatic BSS only splits floating-point values, and an explicit
+    /// request still applies to integers.
+    #[rstest::rstest]
+    #[case::int32_auto(DataType::Int32, "auto", false)]
+    #[case::int64_auto(DataType::Int64, "auto", false)]
+    #[case::int32_on(DataType::Int32, "on", true)]
+    #[case::int64_on(DataType::Int64, "on", true)]
+    #[case::float64_auto(DataType::Float64, "auto", true)]
+    fn byte_stream_split_mode_by_type(
+        #[case] data_type: DataType,
+        #[case] bss: &str,
+        #[case] splits: bool,
+    ) {
+        use arrow_array::{ArrayRef, Float64Array, Int32Array, Int64Array};
+
+        // Values with a few varying low bytes, which pass the entropy check.
+        let array: ArrayRef = match &data_type {
+            DataType::Int32 => Arc::new(Int32Array::from_iter_values(
+                (0..8192).map(|row| 0x1000_0000 + (row * 37 % 4096)),
+            )),
+            DataType::Int64 => Arc::new(Int64Array::from_iter_values(
+                (0..8192).map(|row| 0x1000_0000_0000 + (row * 37 % 4096)),
+            )),
+            DataType::Float64 => Arc::new(Float64Array::from_iter_values(
+                (0..8192).map(|row| 1000.0 + (row % 64) as f64 / 64.0),
+            )),
+            _ => unreachable!(),
+        };
+        let field = field_with(
+            "values",
+            data_type,
+            &[
+                ("lance-encoding:compression", "lz4"),
+                ("lance-encoding:bss", bss),
+                ("lance-encoding:alp", "off"),
+            ],
+        );
+        let data = DataBlock::from_array(array);
+        let compressor = Strategy::new(CompressionParams::default())
+            .create_miniblock_compressor(&field, &data)
+            .unwrap();
+        let (_, encoding) = compress_miniblock(compressor.as_ref(), data);
+        assert_eq!(
+            matches!(inner_codec(&encoding), Compression::ByteStreamSplit(_)),
+            splits,
+            "{encoding:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::float_values_zstd(DataType::Float32, "zstd")]
+    #[case::float_values_lz4(DataType::Float32, "lz4")]
+    #[case::int_values_zstd(DataType::Int64, "zstd")]
+    fn dictionary_indices_skip_automatic_byte_stream_split(
+        #[case] value_type: DataType,
+        #[case] compression: &str,
+    ) {
+        use arrow_array::{ArrayRef, UInt32Array};
+
+        // Dictionary indices with long runs and a small range.
+        let indices: ArrayRef = Arc::new(UInt32Array::from_iter_values(
+            (0..16_384).map(|row| (row / 64) % 200),
+        ));
+        let field = field_with(
+            "values",
+            value_type,
+            &[("lance-encoding:compression", compression)],
+        );
+        let data = DataBlock::from_array(indices);
+        let compressor = Strategy::new(CompressionParams::default())
+            .create_dictionary_index_compressor(&field, &data)
+            .unwrap();
+        let (_, encoding) = compress_miniblock(compressor.as_ref(), data);
+        assert!(
+            matches!(
+                inner_codec(&encoding),
+                Compression::Rle(_) | Compression::InlineBitpacking(_)
+            ),
+            "{encoding:?}"
+        );
+    }
+
+    #[test]
+    fn dictionary_indices_honor_explicit_byte_stream_split() {
+        use arrow_array::{ArrayRef, UInt32Array};
+
+        let indices: ArrayRef = Arc::new(UInt32Array::from_iter_values(
+            (0..16_384).map(|row| (row / 64) % 200),
+        ));
+        let field = field_with(
+            "values",
+            DataType::Float32,
+            &[
+                ("lance-encoding:compression", "zstd"),
+                ("lance-encoding:bss", "on"),
+            ],
+        );
+        let data = DataBlock::from_array(indices);
+        let compressor = Strategy::new(CompressionParams::default())
+            .create_dictionary_index_compressor(&field, &data)
+            .unwrap();
+        let (_, encoding) = compress_miniblock(compressor.as_ref(), data);
+        assert!(
+            matches!(inner_codec(&encoding), Compression::ByteStreamSplit(_)),
+            "{encoding:?}"
+        );
+    }
+
+    fn passage(row: usize) -> String {
+        // Prose built from a small vocabulary, like encyclopedia passages: the
+        // words repeat across rows far more than within one row.
+        const WORDS: [&str; 24] = [
+            "the",
+            "history",
+            "of",
+            "a",
+            "city",
+            "river",
+            "was",
+            "founded",
+            "in",
+            "century",
+            "and",
+            "its",
+            "population",
+            "grew",
+            "during",
+            "industrial",
+            "period",
+            "when",
+            "railway",
+            "connected",
+            "region",
+            "to",
+            "northern",
+            "markets",
+        ];
+        let mut state = (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut text = String::new();
+        while text.len() < 360 + row % 80 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            text.push_str(WORDS[(state % WORDS.len() as u64) as usize]);
+            text.push(' ');
+        }
+        text
+    }
+
+    fn per_value_codec(field: &Field, values: Vec<String>) -> (String, usize) {
+        use arrow_array::{ArrayRef, StringArray};
+
+        let array: ArrayRef = Arc::new(StringArray::from(values));
+        let data = DataBlock::from_array(array);
+        let compressor = Strategy::new(CompressionParams::default())
+            .create_per_value(field, &data)
+            .unwrap();
+        let (compressed, encoding) = compressor.compress(data).unwrap();
+        let PerValueDataBlock::Variable(compressed) = compressed else {
+            panic!("expected variable-width per-value output");
+        };
+        let name = match top_level_codec(&encoding) {
+            Compression::Fsst(_) => "fsst",
+            Compression::General(_) => "general",
+            Compression::Variable(_) => "variable",
+            other => panic!("unexpected codec {other:?}"),
+        };
+        (name.to_string(), compressed.data.len())
+    }
+
+    /// Per-value general compression cannot share context across short rows,
+    /// so a page-wide FSST table wins for passages of a few hundred bytes.
+    #[rstest::rstest]
+    #[case::lz4("lz4")]
+    #[case::zstd("zstd")]
+    fn short_text_keeps_fsst_over_per_value_compression(#[case] compression: &str) {
+        let values = (0..2048).map(passage).collect::<Vec<_>>();
+        let raw_bytes = values.iter().map(String::len).sum::<usize>();
+        let field = field_with(
+            "text",
+            DataType::Utf8,
+            &[("lance-encoding:compression", compression)],
+        );
+        let (codec, fsst_bytes) = per_value_codec(&field, values.clone());
+        assert_eq!(codec, "fsst");
+        assert!(fsst_bytes < raw_bytes);
+
+        let binary = field_with(
+            "text",
+            DataType::Binary,
+            &[("lance-encoding:compression", compression)],
+        );
+        let (codec, general_bytes) = per_value_codec(&binary, values);
+        assert_eq!(codec, "general");
+        assert!(
+            fsst_bytes < general_bytes,
+            "fsst {fsst_bytes} bytes, per-value {compression} {general_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn long_text_keeps_requested_per_value_compression() {
+        // Long, internally repetitive values give a general codec enough context.
+        let values = (0..64)
+            .map(|row| passage(row).repeat(16))
+            .collect::<Vec<_>>();
+        assert!(values.iter().all(|value| value.len() > 4 * 1024));
+        let field = field_with(
+            "text",
+            DataType::Utf8,
+            &[("lance-encoding:compression", "zstd")],
+        );
+        let (codec, _) = per_value_codec(&field, values);
+        assert_eq!(codec, "general");
     }
 
     #[test]
