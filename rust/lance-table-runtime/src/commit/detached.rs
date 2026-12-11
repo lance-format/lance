@@ -107,6 +107,11 @@ async fn do_commit_detached_transaction(
     // Sticky: a later attempt's definitive outcome says nothing about an
     // earlier attempt whose write is still outstanding.
     let mut may_still_land = false;
+    let cleanup_if_unpublished = async |may_still_land: bool| {
+        if !may_still_land {
+            cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
+        }
+    };
     while backoff.attempt() < commit_config.num_retries {
         let random_version = draw_detached_version(|| rng().random::<u64>());
 
@@ -204,8 +209,7 @@ async fn do_commit_detached_transaction(
             }
             .await;
             if checked.is_err() {
-                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                    .await;
+                cleanup_if_unpublished(may_still_land).await;
             }
             checked
         })
@@ -240,8 +244,7 @@ async fn do_commit_detached_transaction(
                 return Ok((manifest, location));
             }
             Err(error) if !submitted => {
-                cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                    .await;
+                cleanup_if_unpublished(may_still_land).await;
                 return Err(error.into());
             }
             Err(CommitError::CommitConflict) => {
@@ -280,28 +283,14 @@ async fn do_commit_detached_transaction(
                     }
                 }
                 if start.elapsed() > retry_timeout {
-                    if !may_still_land {
-                        cleanup_transaction_file(
-                            object_store,
-                            &dataset.state.base,
-                            &transaction_file,
-                        )
-                        .await;
-                    }
+                    cleanup_if_unpublished(may_still_land).await;
                     return Err(timeout_error(retry_timeout, backoff.attempt() + 1));
                 }
                 let sleep_fut = tokio::time::sleep(backoff.next_backoff());
                 if let Err(error) =
                     maybe_timeout(backoff.attempt(), start, retry_timeout, sleep_fut).await
                 {
-                    if !may_still_land {
-                        cleanup_transaction_file(
-                            object_store,
-                            &dataset.state.base,
-                            &transaction_file,
-                        )
-                        .await;
-                    }
+                    cleanup_if_unpublished(may_still_land).await;
                     return Err(error);
                 }
                 // The inline copy was moved into the failed attempt; rebuild
@@ -344,10 +333,7 @@ async fn do_commit_detached_transaction(
                         ));
                     }
                 }
-                if !may_still_land {
-                    cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file)
-                        .await;
-                }
+                cleanup_if_unpublished(may_still_land).await;
                 return Err(err);
             }
         }
@@ -355,9 +341,7 @@ async fn do_commit_detached_transaction(
 
     // This should be extremely unlikely.  There should not be *that* many detached commits.  If
     // this happens then it seems more likely there is a bug in our random u64 generation.
-    if !may_still_land {
-        cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
-    }
+    cleanup_if_unpublished(may_still_land).await;
     Err(Error::commit_conflict_source(
         0,
         format!(

@@ -46,7 +46,7 @@ use uuid::Uuid;
 
 use super::{CommitHooks, CommitTransactionOptions, commit_transaction, read_transaction_file};
 use crate::test_util::{test_commit_table, write_file};
-use crate::{CommitBuilder, Table};
+use crate::{CommitBuilder, CommitIndexHook, Table};
 
 async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transaction {
     let a = Int32Array::from_iter_values(values.iter().copied());
@@ -190,10 +190,10 @@ enum InjectedConflict {
     BeforeWrite,
     AfterWrite,
     AfterWriteWithoutVerification,
-    /// The manifest write lands, then reports a non-conflict error, while the
-    /// landed manifest stays invisible to verification (an eventually
-    /// consistent store): the commit outcome reads as Absent.
+    /// Report a write error and hide the manifest from verification to model
+    /// a storage write that has yet to become visible.
     AfterWriteErrorHidden,
+    AfterWriteConflictHidden,
 }
 
 #[derive(Debug)]
@@ -245,12 +245,13 @@ impl CommitHandler for ConflictHandler {
         {
             return Err(Error::io("injected manifest verification read error"));
         }
-        if matches!(self.conflict, InjectedConflict::AfterWriteErrorHidden)
-            && self.attempts.load(Ordering::Relaxed) > 0
+        if matches!(
+            self.conflict,
+            InjectedConflict::AfterWriteErrorHidden | InjectedConflict::AfterWriteConflictHidden
+        ) && self.attempts.load(Ordering::Relaxed) > 0
             && version & DETACHED_VERSION_MASK != 0
         {
-            // Not-found is definitive for this handler, so verification reads
-            // CommitOutcome::Absent even though the manifest already landed.
+            // Model a verification read that finishes before publication.
             return Err(Error::not_found(format!(
                 "manifest for version {version} (injected)"
             )));
@@ -951,12 +952,70 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
     }
 }
 
-/// A detached commit whose manifest write lands but reports an error, and
-/// whose landed manifest is invisible to verification (CommitOutcome::Absent),
-/// must not delete the transaction file: a landed manifest references it by
-/// path, so deleting it would corrupt that version.
+#[derive(Default)]
+struct FailDetachedRetryValidation {
+    validations: AtomicU32,
+}
+
+#[lance_derive::async_trait]
+impl CommitIndexHook for FailDetachedRetryValidation {
+    fn usability_predicate(&self) -> fn(&IndexMetadata) -> bool {
+        |_| false
+    }
+
+    async fn infer_legacy_details(&self, _table: &Table, _indices: &mut [IndexMetadata]) {}
+
+    async fn recover_coverage(
+        &self,
+        _table: &Table,
+        _index: &IndexMetadata,
+    ) -> Result<RoaringBitmap, Error> {
+        unreachable!("the detached append fixture has no indices")
+    }
+
+    async fn validate_new_segments(
+        &self,
+        _table: &Table,
+        _operation: &Operation,
+        _candidate: &Manifest,
+        _indices: &[IndexMetadata],
+    ) -> Result<(), Error> {
+        if self.validations.fetch_add(1, Ordering::Relaxed) == 0 {
+            Ok(())
+        } else {
+            Err(Error::io("injected retry index validation failure"))
+        }
+    }
+
+    async fn supports_batch_remapping(
+        &self,
+        _table: &Table,
+        _index: &IndexMetadata,
+    ) -> Result<Option<bool>, Error> {
+        Ok(None)
+    }
+}
+
+/// A writer may finish publishing after the caller sees a failure and a
+/// verification read finds no manifest. Its transaction record must survive
+/// both an immediate return and a later failure during retry preparation.
+#[rstest::rstest]
+#[case::write_error(
+    InjectedConflict::AfterWriteErrorHidden,
+    "injected manifest write failure",
+    1
+)]
+#[case::retry_validation(
+    InjectedConflict::AfterWriteConflictHidden,
+    "injected retry index validation failure",
+    2
+)]
 #[tokio::test]
-async fn detached_commit_absent_verification_keeps_transaction_file() {
+async fn detached_commit_absent_verification_keeps_transaction_file(
+    #[case] conflict: InjectedConflict,
+    #[case] expected_message: &str,
+    #[case] expected_validations: u32,
+) {
     let initial = test_commit_table(4, 2).await;
     let mut staged = append_transaction(&initial, "staged.lance", &[4]).await;
     // Force reads to use the external file rather than the inline transaction.
@@ -966,21 +1025,23 @@ async fn detached_commit_absent_verification_keeps_transaction_file() {
     )])));
 
     let handler = Arc::new(ConflictHandler {
-        conflict: InjectedConflict::AfterWriteErrorHidden,
+        conflict,
         ..Default::default()
     });
+    let index_hook = Arc::new(FailDetachedRetryValidation::default());
     let error = CommitBuilder::new(Arc::new(initial.clone()))
         .with_detached(true)
         .with_commit_handler(handler.clone())
+        .with_index_hook(index_hook.clone())
         .execute(staged.clone())
         .await
         .unwrap_err();
     assert!(matches!(error, Error::IO { .. }), "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains("injected manifest write failure"),
-        "{error}"
+    assert!(error.to_string().contains(expected_message), "{error}");
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        index_hook.validations.load(Ordering::Relaxed),
+        expected_validations
     );
 
     // The manifest landed at the attempt's random detached version and
