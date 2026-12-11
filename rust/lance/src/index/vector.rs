@@ -393,7 +393,7 @@ impl LogicalVectorIndex {
     }
 
     /// Whether this index's segments store physical row addresses rather than
-    /// row ids. Every segment agrees ([`LogicalVectorIndex::try_new`] checks).
+    /// row ids. Every segment agrees (`LogicalVectorIndex::try_new` checks).
     pub fn results_are_row_addrs(&self) -> bool {
         self.segments[0].0.results_are_row_addrs()
     }
