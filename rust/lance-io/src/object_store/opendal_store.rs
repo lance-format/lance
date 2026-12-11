@@ -22,11 +22,9 @@ use crate::object_store::hf_throttle::mark_huggingface_rate_limited;
 
 /// Adapts OpenDAL listing paths to the spelling used by the request.
 ///
-/// The upstream bridge builds listed locations with [`Path::from`], which
-/// percent-encodes reserved characters. Lance builds dataset base paths with
-/// [`Path::from_url_path`], so mismatched listed locations must be decoded.
-/// Locations that already match the requested prefix retain their spelling to
-/// preserve paths containing literal percent escapes.
+/// The upstream bridge percent-encodes listed locations with [`Path::from`].
+/// Lance builds dataset base paths with [`Path::from_url_path`], so the
+/// request and the listing can spell the same directory differently.
 #[derive(Debug, Clone)]
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
@@ -102,7 +100,10 @@ impl fmt::Display for OpendalStore {
     }
 }
 
-fn normalize_location(location: &Path, prefix: Option<&Path>) -> object_store::Result<Path> {
+fn normalize_delimited_location(
+    location: &Path,
+    prefix: Option<&Path>,
+) -> object_store::Result<Path> {
     if prefix.is_none_or(|prefix| location.prefix_matches(prefix)) {
         return Ok(location.clone());
     }
@@ -113,16 +114,32 @@ fn normalize_location(location: &Path, prefix: Option<&Path>) -> object_store::R
     })
 }
 
+fn recursive_listing_prefix(prefix: Option<&Path>) -> Option<(Path, Path)> {
+    let requested = prefix?;
+    let listed = Path::from(opendal::raw::percent_decode_path(requested.as_ref()));
+    (requested != &listed).then(|| (requested.clone(), listed))
+}
+
 fn normalize_object_meta(
     mut meta: ObjectMeta,
-    prefix: Option<&Path>,
+    prefix: Option<&(Path, Path)>,
     is_huggingface: bool,
-) -> object_store::Result<ObjectMeta> {
-    meta.location = normalize_location(&meta.location, prefix)?;
+) -> ObjectMeta {
+    let restored_location = prefix.and_then(|(requested, listed)| {
+        let suffix = meta.location.prefix_match(listed)?;
+        // The suffix is already encoded for reads. Decoding it would change
+        // the object addressed by a file name containing a literal escape.
+        let mut location = requested.clone();
+        location.extend(suffix);
+        Some(location)
+    });
+    if let Some(location) = restored_location {
+        meta.location = location;
+    }
     if is_huggingface {
         normalize_huggingface_etag(&mut meta);
     }
-    Ok(meta)
+    meta
 }
 
 #[async_trait]
@@ -222,14 +239,11 @@ impl OSObjectStore for OpendalStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let listed = self.inner.list(prefix);
-        let prefix = prefix.cloned();
+        let prefix = recursive_listing_prefix(prefix);
         let is_huggingface = self.is_huggingface;
         listed
-            .map(move |result| {
-                result
-                    .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
-            })
+            .map_err(move |error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+            .map_ok(move |meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
             .boxed()
     }
 
@@ -240,16 +254,11 @@ impl OSObjectStore for OpendalStore {
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         if self.inner.info().capability().list_with_start_after {
             let listed = self.inner.list_with_offset(prefix, offset);
-            let prefix = prefix.cloned();
+            let prefix = recursive_listing_prefix(prefix);
             let is_huggingface = self.is_huggingface;
             listed
-                .map(move |result| {
-                    result
-                        .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-                        .and_then(|meta| {
-                            normalize_object_meta(meta, prefix.as_ref(), is_huggingface)
-                        })
-                })
+                .map_err(move |error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+                .map_ok(move |meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
                 .boxed()
         } else {
             // The bridge's fallback compares its encoded output with the raw
@@ -281,13 +290,13 @@ impl OSObjectStore for OpendalStore {
                 .insert(super::DecodedFileNames { encode_for_read });
         }
         for object in &mut result.objects {
-            object.location = normalize_location(&object.location, prefix)?;
+            object.location = normalize_delimited_location(&object.location, prefix)?;
             if self.is_huggingface {
                 normalize_huggingface_etag(object);
             }
         }
         for common_prefix in &mut result.common_prefixes {
-            *common_prefix = normalize_location(common_prefix, prefix)?;
+            *common_prefix = normalize_delimited_location(common_prefix, prefix)?;
         }
         Ok(result)
     }
@@ -382,7 +391,7 @@ mod tests {
         let store = OpendalStore::new(operator);
         let base = Path::from_url_path(base_url).unwrap();
         let direct_location = base.clone().join("manifest.lance");
-        let nested_location = Path::from_url_path(format!("{base_url}/data/part.lance")).unwrap();
+        let nested_location = base.clone().join("data").join("a%2Fb");
         for location in [&direct_location, &nested_location] {
             store
                 .put(location, Bytes::from_static(b"data").into())
@@ -403,11 +412,12 @@ mod tests {
         let mut expected_locations = vec![direct_location.clone(), nested_location.clone()];
         expected_locations.sort();
         assert_eq!(listed_locations, expected_locations);
-        assert!(
-            listed_locations
-                .iter()
-                .all(|location| location.prefix_matches(&base))
-        );
+        for location in &listed_locations {
+            assert_eq!(
+                store.get(location).await.unwrap().bytes().await.unwrap(),
+                Bytes::from_static(b"data")
+            );
+        }
 
         let listed_after_nested = store
             .list_with_offset(Some(&base), &nested_location)
