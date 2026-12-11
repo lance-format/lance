@@ -2317,8 +2317,8 @@ impl Dataset {
     pub(crate) fn store_params_for_base(
         &self,
         base_path: Option<&lance_table::format::BasePath>,
-    ) -> ObjectStoreParams {
-        self.table_state.store_params_for_base(base_path)
+    ) -> Result<ObjectStoreParams> {
+        self.table_state.checked_store_params_for_base(base_path)
     }
 
     /// Returns the initial storage options used when opening this dataset, if any.
@@ -3576,13 +3576,13 @@ impl Dataset {
                 .values()
                 .map(|base| {
                     let params = if base.path == source_location.uri {
-                        self.store_params_for_base(None)
+                        self.store_params_for_base(None)?
                     } else {
-                        self.store_params_for_base(Some(base))
+                        self.store_params_for_base(Some(base))?
                     };
-                    (base.path.clone(), params)
+                    Ok((base.path.clone(), params))
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
         ));
         cloned.table_state.allow_external_blob_outside_bases =
             self.table_state.allow_external_blob_outside_bases;
@@ -3739,8 +3739,8 @@ impl Dataset {
                     .manifest
                     .base_paths
                     .values()
-                    .map(|base| (base.path.clone(), src_ds.store_params_for_base(Some(base))))
-                    .collect(),
+                    .map(|base| Ok((base.path.clone(), src_ds.store_params_for_base(Some(base))?)))
+                    .collect::<Result<_>>()?,
             ));
         }
         new_ds.table_state.allow_external_blob_outside_bases =

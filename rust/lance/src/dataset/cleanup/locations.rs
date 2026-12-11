@@ -12,7 +12,7 @@ use crate::dataset::refs::normalize_branch;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry, uri_to_url};
-use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
+use lance_table::format::{DataFile, Fragment, Manifest};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -247,7 +247,7 @@ impl<'a> CleanupTask<'a> {
                     );
                 }
             } else {
-                let params = self.dataset.store_params_for_base(Some(base));
+                let params = self.dataset.store_params_for_base(Some(base))?;
                 let prefix = registry
                     .calculate_object_store_prefix(&base.path, params.storage_options())
                     .ok();
@@ -363,20 +363,23 @@ impl<'a> CleanupTask<'a> {
     ///
     /// Use branch lineage for inherited roots, excluding bases copied
     /// unchanged. Fall back to location checks for other bases.
-    pub(super) fn parent_base_ids(&self, manifest: &Manifest) -> BTreeSet<Option<u32>> {
+    pub(super) fn parent_base_ids(&self, manifest: &Manifest) -> Result<BTreeSet<Option<u32>>> {
         let own = &self.dataset.manifest;
         // A source on main may be recorded as `main`, as the Java binding does.
         let branch = normalize_branch(own.branch.as_deref());
         let registry = self.dataset.session.store_registry();
-        let names_this_dataset = |base: &BasePath| {
+        let mut ids = BTreeSet::new();
+        if manifest.branch == own.branch {
+            ids.insert(None);
+        }
+        for base in manifest.base_paths.values() {
             // A registration can take the id and path of a branch's root, so
             // only a base listed here unchanged was copied from this dataset.
             let by_lineage = base.is_dataset_root
                 && normalize_branch(base.name.as_deref()) == branch
                 && own.base_paths.get(&base.id) != Some(base);
-            // `base_<id>.account_name` overrides the dataset account.
-            let base_params = self.dataset.store_params_for_base(Some(base));
-            by_lineage
+            let base_params = self.dataset.store_params_for_base(Some(base))?;
+            if by_lineage
                 || may_be_same_location(
                     &registry,
                     &self.dataset.table_state.object_store,
@@ -384,14 +387,10 @@ impl<'a> CleanupTask<'a> {
                     &base.path,
                     &self.dataset.table_state.base,
                 )
-        };
-        let own_root = (manifest.branch == own.branch).then_some(None);
-        manifest
-            .base_paths
-            .values()
-            .filter(|base| names_this_dataset(base))
-            .map(|base| Some(base.id))
-            .chain(own_root)
-            .collect()
+            {
+                ids.insert(Some(base.id));
+            }
+        }
+        Ok(ids)
     }
 }

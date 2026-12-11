@@ -297,6 +297,41 @@ impl GcsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for GcsStoreProvider {
+    fn has_same_read_authority(
+        &self,
+        _url: &Url,
+        primary: &HashMap<String, String>,
+        scoped: &HashMap<String, String>,
+    ) -> Result<bool> {
+        let route = |options: &HashMap<String, String>| -> Result<_> {
+            let mut options = StorageOptions::new(options.clone());
+            options.with_env_gcs();
+            let use_opendal = options.get("use_opendal").is_some_and(|v| str_is_truthy(v));
+            if use_opendal {
+                return Ok((true, options.get("endpoint").cloned(), None));
+            }
+            let mut gcs = options.as_gcs_options();
+            if let Some(endpoint) = gcs.remove(&GoogleConfigKey::BaseUrl) {
+                return Ok((false, Some(endpoint), None));
+            }
+            // The native client may take its endpoint from a service account.
+            // A new file is an independent routing source, so do not read it here.
+            let source = gcs.remove(&GoogleConfigKey::ServiceAccount);
+            let endpoint = gcs
+                .get(&GoogleConfigKey::ServiceAccountKey)
+                .map(|key| serde_json::from_str::<serde_json::Value>(key))
+                .transpose()
+                .map_err(|_| Error::invalid_input("Invalid inline GCS service account options"))?
+                .and_then(|key| {
+                    key.get("gcs_base_url")
+                        .and_then(|url| url.as_str())
+                        .map(String::from)
+                });
+            Ok((false, endpoint, source))
+        };
+        Ok(route(primary)? == route(scoped)?)
+    }
+
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let mut storage_options =

@@ -99,19 +99,8 @@ impl TableState {
             )));
         }
 
-        if let Some(params) =
-            matching_base_params(&base_path.path, self.base_store_params.as_deref())?
-        {
-            return Ok(BaseBinding::Open(Box::new(params)));
-        }
-
-        if is_same_storage_authority(&self.uri, self.initial_storage_options(), &base_path.path)? {
-            let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
-            let scoped = default_params.scoped_to_base(Some(base_path.id));
-            if base_path.path == self.uri && matches!(scoped, Cow::Borrowed(_)) {
-                return Ok(BaseBinding::Primary);
-            }
-            return Ok(BaseBinding::Open(Box::new(scoped.into_owned())));
+        if let Some(binding) = self.configured_base_binding(base_path)? {
+            return Ok(binding);
         }
 
         if self.allow_external_blob_outside_bases {
@@ -128,6 +117,24 @@ impl TableState {
         )))
     }
 
+    fn configured_base_binding(&self, base_path: &BasePath) -> Result<Option<BaseBinding>> {
+        if let Some(params) =
+            matching_base_params(&base_path.path, self.base_store_params.as_deref())?
+        {
+            return Ok(Some(BaseBinding::Open(Box::new(params))));
+        }
+        if !is_same_storage_authority(&self.uri, self.initial_storage_options(), &base_path.path)? {
+            return Ok(None);
+        }
+        let params = self.store_params.as_deref().cloned().unwrap_or_default();
+        let registry = self.session.store_registry();
+        let scoped = registry.inherited_read_params(&base_path.path, base_path.id, &params)?;
+        if base_path.path == self.uri && matches!(scoped, Cow::Borrowed(_)) {
+            return Ok(Some(BaseBinding::Primary));
+        }
+        Ok(Some(BaseBinding::Open(Box::new(scoped.into_owned()))))
+    }
+
     /// Validate that every registered base path in `manifest` stays within the
     /// caller-authorized storage boundary.
     pub fn validate_base_paths(&self, manifest: &Manifest) -> Result<()> {
@@ -137,33 +144,32 @@ impl TableState {
         Ok(())
     }
 
-    pub fn store_params_for_base(
-        &self,
-        base_path: Option<&lance_table::format::BasePath>,
-    ) -> ObjectStoreParams {
-        let Some(base_path) = base_path else {
-            let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
-            return match default_params.scoped_to_base(None) {
-                Cow::Owned(scoped_params) => scoped_params,
-                Cow::Borrowed(_) => default_params,
-            };
-        };
+    pub fn store_params_for_base(&self, base_path: Option<&BasePath>) -> ObjectStoreParams {
+        self.checked_store_params_for_base(base_path)
+            .unwrap_or_else(|_| self.independent_external_store_params())
+    }
 
-        if let Ok(Some(params)) =
-            matching_base_params(&base_path.path, self.base_store_params.as_deref())
+    /// Resolve configuration for a base whose URI will be used by a caller.
+    /// An invalid inherited binding must be reported before using that URI.
+    #[doc(hidden)]
+    pub fn checked_store_params_for_base(
+        &self,
+        base_path: Option<&BasePath>,
+    ) -> Result<ObjectStoreParams> {
+        match base_path
+            .map(|base| self.configured_base_binding(base))
+            .transpose()?
         {
-            return params;
+            Some(Some(BaseBinding::Open(params))) => Ok(*params),
+            Some(None) => Ok(self.independent_external_store_params()),
+            None | Some(Some(BaseBinding::Primary)) => {
+                let params = self.store_params.as_deref().cloned().unwrap_or_default();
+                Ok(match params.scoped_to_base(None) {
+                    Cow::Owned(scoped) => scoped,
+                    Cow::Borrowed(_) => params,
+                })
+            }
         }
-        if is_same_storage_authority(&self.uri, self.initial_storage_options(), &base_path.path)
-            .unwrap_or(false)
-        {
-            let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
-            return match default_params.scoped_to_base(Some(base_path.id)) {
-                Cow::Owned(scoped_params) => scoped_params,
-                Cow::Borrowed(_) => default_params,
-            };
-        }
-        self.independent_external_store_params()
     }
 
     /// Returns the initial storage options without triggering any refresh.

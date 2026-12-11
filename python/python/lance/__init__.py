@@ -208,12 +208,11 @@ def dataset(
         physical reads in a logical scheduler request after one read fails. The
         default is ``"best_effort"``.
 
-        For datasets with additional registered base paths, a key of the form
-        ``base_<id>.<key>`` applies ``<key>`` only to the base path with that
-        manifest id, overriding the unscoped options that every base inherits.
-        For example ``{"account_key": "shared", "base_1.account_key": "abc"}``
-        makes base 1 use ``account_key = abc`` while all other options are
-        shared.
+        Unscoped options apply to the primary store and registered bases
+        within the same storage authority. A ``base_<id>.<key>`` entry overrides
+        ``<key>`` for the base with that manifest ID within that authority.
+        Use ``base_store_params`` to supply independent options for a base,
+        including when it uses a different storage authority.
     default_scan_options : optional, dict
         Default scan options that are used when scanning the dataset.  This accepts
         the same arguments described in :py:meth:`lance.LanceDataset.scanner`.  The

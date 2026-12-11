@@ -132,7 +132,7 @@ impl<'a> CleanupTask<'a> {
             .map(|(id, base)| (*id, base.path.clone(), base.is_dataset_root))
             .collect::<Vec<_>>();
         bases.sort_unstable();
-        let owner_base_ids = self.parent_base_ids(&dataset.manifest);
+        let owner_base_ids = self.parent_base_ids(&dataset.manifest)?;
         // Earlier releases removed files that only detached versions referenced. When
         // every data file holding a detached fragment's blob fields is gone, this
         // version stops protecting that fragment's managed blobs; any other missing

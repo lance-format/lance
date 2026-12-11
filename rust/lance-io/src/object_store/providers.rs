@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{
         Arc, Mutex, RwLock, Weak,
@@ -149,6 +150,55 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     ) -> Result<Option<String>> {
         self.calculate_object_store_prefix(url, storage_options)
             .map(Some)
+    }
+
+    /// Compare the destination selected by two configurations for the same URL.
+    /// Providers that select the destination from storage options must include
+    /// those choices here before an authorized read can inherit credentials.
+    #[doc(hidden)]
+    fn has_same_read_authority(
+        &self,
+        url: &Url,
+        primary: &HashMap<String, String>,
+        scoped: &HashMap<String, String>,
+    ) -> Result<bool> {
+        let primary = self.calculate_object_store_prefix_for_match(url, Some(primary))?;
+        let scoped = self.calculate_object_store_prefix_for_match(url, Some(scoped))?;
+        Ok(primary.is_some() && primary == scoped)
+    }
+
+    /// Whether refreshed options can change the destination of an open store.
+    #[doc(hidden)]
+    fn refreshes_read_authority(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct InheritedReadAuthority {
+    provider: Arc<dyn ObjectStoreProvider>,
+    url: Url,
+}
+
+impl InheritedReadAuthority {
+    pub(super) fn validate(
+        &self,
+        base_id: u32,
+        primary: &HashMap<String, String>,
+        scoped: &HashMap<String, String>,
+    ) -> Result<()> {
+        if primary == scoped
+            || self
+                .provider
+                .has_same_read_authority(&self.url, primary, scoped)?
+        {
+            return Ok(());
+        }
+        Err(Error::invalid_input(format!(
+            "Storage options for base {base_id} at '{}' change its storage authority. \
+             Supply independent options via `base_store_params`.",
+            self.url,
+        )))
     }
 }
 
@@ -699,6 +749,44 @@ impl ObjectStoreRegistry {
         Ok(store)
     }
 
+    /// Resolve base-scoped read options after checking that they can inherit
+    /// the primary store's configuration. The caller checks URI authority first.
+    #[doc(hidden)]
+    pub fn inherited_read_params<'a>(
+        &self,
+        uri: &str,
+        base_id: u32,
+        params: &'a ObjectStoreParams,
+    ) -> Result<Cow<'a, ObjectStoreParams>> {
+        let Cow::Owned(mut scoped) = params.scoped_to_base(Some(base_id)) else {
+            return Ok(Cow::Borrowed(params));
+        };
+        let url = uri_to_url(uri)?;
+        let provider = self
+            .get_provider(url.scheme())
+            .ok_or_else(|| self.scheme_not_found_error(url.scheme()))?;
+        let refreshes_authority = provider.refreshes_read_authority();
+        let authority = InheritedReadAuthority { provider, url };
+        let empty = HashMap::new();
+        authority.validate(
+            base_id,
+            params
+                .scoped_to_base(None)
+                .storage_options()
+                .unwrap_or(&empty),
+            scoped.storage_options().unwrap_or(&empty),
+        )?;
+        if refreshes_authority
+            && let Some(accessor) = params
+                .get_accessor()
+                .filter(|accessor| accessor.has_provider())
+        {
+            scoped.storage_options_accessor =
+                Some(accessor.scoped_to_inherited_read_base(base_id, authority));
+        }
+        Ok(Cow::Owned(scoped))
+    }
+
     /// Calculate the datastore prefix based on the URI and the storage options.
     /// The data store prefix should uniquely identify the datastore.
     pub fn calculate_object_store_prefix(
@@ -859,6 +947,122 @@ mod tests {
         let reopened = registry.get_store(memory_uri, &params).await.unwrap();
         assert!(!Arc::ptr_eq(&memory, &reopened));
         assert_eq!(reopened.scheme(), "memory");
+    }
+
+    #[cfg(feature = "azure")]
+    #[rstest]
+    #[case::credential("account_key", "fixture-base-key", true)]
+    #[case::same_account_alias("azure_storage_account_name", "fixture-primary", true)]
+    #[case::other_account("azure_storage_account_name", "fixture-other", false)]
+    #[case::other_endpoint("azure_storage_endpoint", "https://fixture-other.invalid", false)]
+    fn inherited_azure_read_params_require_the_same_account_and_endpoint(
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] allowed: bool,
+    ) {
+        let registry = ObjectStoreRegistry::default();
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("account_name".into(), "fixture-primary".into()),
+                    ("account_key".into(), "fixture-primary-key".into()),
+                    (
+                        "azure_storage_endpoint".into(),
+                        "https://fixture-primary.invalid".into(),
+                    ),
+                    (format!("base_1.{key}"), value.into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let scoped = registry.inherited_read_params("az://container/shared", 1, &params);
+        if allowed {
+            let scoped = scoped.unwrap();
+            assert_eq!(scoped.storage_options().unwrap().get(key).unwrap(), value);
+        } else {
+            let error = scoped.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(
+                error.to_string().contains("change its storage authority"),
+                "{error}"
+            );
+            assert!(error.to_string().contains("base_store_params"), "{error}");
+        }
+    }
+
+    #[cfg(feature = "tencent")]
+    #[derive(Debug)]
+    struct RefreshedCosOptions(HashMap<String, String>);
+
+    #[cfg(feature = "tencent")]
+    #[lance_derive::async_trait]
+    impl StorageOptionsProvider for RefreshedCosOptions {
+        async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            Ok(Some(self.0.clone()))
+        }
+
+        fn provider_id(&self) -> String {
+            "fixture-cos-refresh".to_owned()
+        }
+    }
+
+    #[cfg(feature = "tencent")]
+    #[rstest]
+    #[case::rotated_credentials(false)]
+    #[case::changed_endpoint(true)]
+    #[tokio::test]
+    async fn inherited_cos_read_options_validate_the_refreshed_authority(#[case] redirect: bool) {
+        let registry = ObjectStoreRegistry::default();
+        let mut refreshed = HashMap::from([
+            (
+                "cos_endpoint".into(),
+                "https://fixture-primary.invalid".into(),
+            ),
+            (
+                "base_1.cos_security_token".into(),
+                "fixture-new-token".into(),
+            ),
+        ]);
+        if redirect {
+            refreshed.insert(
+                "base_1.cos_endpoint".into(),
+                "https://fixture-other.invalid".into(),
+            );
+        }
+        let accessor = Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+            HashMap::from([
+                (
+                    "cos_endpoint".into(),
+                    "https://fixture-primary.invalid".into(),
+                ),
+                ("expires_at_millis".into(), "0".into()),
+            ]),
+            Arc::new(RefreshedCosOptions(refreshed)),
+        ));
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(accessor.clone()),
+            ..Default::default()
+        };
+        let scoped = registry
+            .inherited_read_params("cos://fixture-bucket/shared", 1, &params)
+            .unwrap();
+        let refreshed = scoped.get_accessor().unwrap().get_storage_options().await;
+        if redirect {
+            let error = refreshed.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("base_store_params"), "{error}");
+        } else {
+            assert_eq!(
+                refreshed.unwrap().0["cos_security_token"],
+                "fixture-new-token"
+            );
+        }
+        let primary = accessor
+            .scoped_to_base(None)
+            .get_storage_options()
+            .await
+            .unwrap();
+        assert_eq!(primary.0["cos_endpoint"], "https://fixture-primary.invalid");
     }
 
     #[derive(Debug)]

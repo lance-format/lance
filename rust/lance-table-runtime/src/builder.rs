@@ -248,13 +248,11 @@ impl TableBuilder {
     /// scheduler error and cancel the remaining physical reads in the same
     /// logical request. The default is `best_effort`.
     ///
-    /// For datasets with additional registered base paths, a key of the form
-    /// `base_<id>.<key>` applies `<key>` only to the base path with that
-    /// manifest id, overriding the unscoped options that every base inherits.
-    /// For example `base_1.account_key = abc` makes base 1 use
-    /// `account_key = abc` while all other options are shared. Exact per-base
-    /// bindings set via [`Self::with_base_store_params`] take precedence over
-    /// base-scoped keys.
+    /// Unscoped options apply to the primary store and registered bases
+    /// within the same storage authority. A `base_<id>.<key>` entry overrides
+    /// `<key>` for the base with that manifest ID within that authority. Use
+    /// [`Self::with_base_store_params`] to give a base independent options,
+    /// including when it uses a different storage authority.
     pub fn with_storage_options(mut self, storage_options: HashMap<String, String>) -> Self {
         // Merge with existing options if accessor exists, otherwise create new static accessor
         if let Some(existing) = self.options.storage_options_accessor.take() {

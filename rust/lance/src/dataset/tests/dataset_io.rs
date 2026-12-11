@@ -399,7 +399,7 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
 
     // The registered base resolves the scoped entry on top of shared defaults.
     let base_path = dataset.manifest.base_paths.get(&1).unwrap().clone();
-    let params = dataset.store_params_for_base(Some(&base_path));
+    let params = dataset.store_params_for_base(Some(&base_path)).unwrap();
     assert_eq!(
         params.storage_options().unwrap(),
         &HashMap::from([
@@ -409,7 +409,7 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
     );
 
     // The default scope keeps only the shared defaults.
-    let params = dataset.store_params_for_base(None);
+    let params = dataset.store_params_for_base(None).unwrap();
     assert_eq!(
         params.storage_options().unwrap(),
         &HashMap::from([("shared_option".to_string(), "shared".to_string())])

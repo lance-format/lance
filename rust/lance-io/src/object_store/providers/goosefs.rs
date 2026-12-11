@@ -518,6 +518,19 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
     // duplicate that behavior. See the file-level doc comment above for the
     // full path-handling model.
 
+    fn has_same_read_authority(
+        &self,
+        url: &Url,
+        primary: &HashMap<String, String>,
+        scoped: &HashMap<String, String>,
+    ) -> Result<bool> {
+        let master = |options: &HashMap<String, String>| {
+            Self::resolve_master_addr(url, &StorageOptions(options.clone()))
+        };
+        // The root is a path within a master and only distinguishes cached stores.
+        Ok(master(primary) == master(scoped))
+    }
+
     /// Calculate the object store prefix used as the registry cache key.
     ///
     /// Format: `goosefs$master_addr`. The address is derived through the same

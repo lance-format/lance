@@ -336,6 +336,41 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
     ) -> Result<String> {
         Self::calculate_object_store_prefix_with_env(url, storage_options, &ENV_OPTIONS.0)
     }
+
+    fn has_same_read_authority(
+        &self,
+        url: &Url,
+        primary: &HashMap<String, String>,
+        scoped: &HashMap<String, String>,
+    ) -> Result<bool> {
+        if self.calculate_object_store_prefix(url, Some(primary))?
+            != self.calculate_object_store_prefix(url, Some(scoped))?
+        {
+            return Ok(false);
+        }
+        let routing_options = |options: &HashMap<String, String>| {
+            let mut options = StorageOptions::new(options.clone());
+            options.with_env_azure();
+            let use_opendal = options.get("use_opendal").is_some_and(|v| str_is_truthy(v));
+            let mut native = options.as_azure_options();
+            let opendal = use_opendal.then(|| Self::normalize_opendal_azure_options(&options.0));
+            let endpoint = match opendal {
+                Some(mut options) => options.remove("endpoint"),
+                None => native.remove(&AzureConfigKey::Endpoint),
+            };
+            (
+                use_opendal,
+                endpoint,
+                native
+                    .get(&AzureConfigKey::UseEmulator)
+                    .is_some_and(|v| str_is_truthy(v)),
+                native
+                    .get(&AzureConfigKey::UseFabricEndpoint)
+                    .is_some_and(|v| str_is_truthy(v)),
+            )
+        };
+        Ok(routing_options(primary) == routing_options(scoped))
+    }
 }
 
 static ENV_OPTIONS: LazyLock<StorageOptions> = LazyLock::new(StorageOptions::from_env);

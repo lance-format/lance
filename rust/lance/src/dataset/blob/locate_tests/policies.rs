@@ -17,6 +17,8 @@ use lance_io::object_store::{
     WrappingObjectStore,
 };
 use lance_io::utils::tracking_store::IOTracker;
+use lance_namespace::LanceNamespace;
+use lance_namespace::models::{DescribeTableRequest, DescribeTableResponse};
 use lance_table_runtime::blob::execution::{
     BlobEntry, ReadBlobsExecution, execute_blob_entries_with_execution,
 };
@@ -67,10 +69,13 @@ impl ObjectStoreProvider for BlobProvider {
     fn calculate_object_store_prefix(
         &self,
         _uri: &Url,
-        _options: Option<&HashMap<String, String>>,
+        options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok("probe".to_string())
+        Ok(options
+            .and_then(|options| options.get("account"))
+            .cloned()
+            .unwrap_or_else(|| "probe".to_string()))
     }
 }
 
@@ -1134,6 +1139,138 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
                 .is_some_and(|v| v == "primary-secret")
         }),
         "primary secret leaked into legacy cross-store base: {recorded:?}"
+    );
+}
+
+#[derive(Debug)]
+struct BaseOptionsNamespace {
+    uri: String,
+    options: HashMap<String, String>,
+}
+
+#[async_trait]
+impl LanceNamespace for BaseOptionsNamespace {
+    fn namespace_id(&self) -> String {
+        "fixture-base-options".to_string()
+    }
+
+    async fn describe_table(
+        &self,
+        request: DescribeTableRequest,
+    ) -> lance_namespace::Result<DescribeTableResponse> {
+        assert_eq!(request.vend_credentials, Some(true));
+        Ok(DescribeTableResponse {
+            location: Some(self.uri.clone()),
+            storage_options: Some(self.options.clone()),
+            ..Default::default()
+        })
+    }
+}
+
+#[rstest]
+#[case::same_storage_authority("primary")]
+#[case::changed_storage_authority("other")]
+#[tokio::test]
+async fn test_namespace_base_options_cannot_change_authority_without_a_grant(
+    #[case] account: &str,
+) {
+    let provider = Arc::new(BlobProvider::default());
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert("probe", provider.clone());
+    let session = Arc::new(Session::new(0, 0, registry));
+    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
+    let uri = "probe://container/table";
+    let base_uri = "probe://container/external";
+    let dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri,
+            Some(WriteParams {
+                session: Some(session.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    dataset
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                1,
+                base_uri.to_owned(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let namespace = Arc::new(BaseOptionsNamespace {
+        uri: uri.to_owned(),
+        options: HashMap::from([
+            ("account".into(), "primary".into()),
+            ("credential".into(), "fixture-primary".into()),
+            ("base_1.account".into(), account.into()),
+            ("base_1.credential".into(), "fixture-base".into()),
+        ]),
+    });
+    let builder = DatasetBuilder::from_namespace(namespace.clone(), vec!["table".to_owned()])
+        .await
+        .unwrap()
+        .with_session(session.clone());
+    if account == "primary" {
+        let opened = builder.load().await.unwrap();
+        opened.object_store(Some(1)).await.unwrap();
+    } else {
+        let error = builder
+            .with_allow_external_blob_outside_bases(true)
+            .load()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("change its storage authority"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("base_store_params"), "{error}");
+        let independent = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                lance_io::object_store::StorageOptionsAccessor::with_static_options(HashMap::from(
+                    [
+                        ("account".into(), account.into()),
+                        ("credential".into(), "fixture-base".into()),
+                    ],
+                )),
+            )),
+            ..Default::default()
+        };
+        let opened = DatasetBuilder::from_namespace(namespace, vec!["table".to_owned()])
+            .await
+            .unwrap()
+            .with_session(session)
+            .with_base_store_params(base_uri, independent)
+            .load()
+            .await
+            .unwrap();
+        opened.object_store(Some(1)).await.unwrap();
+    }
+    let recorded = provider.params.lock().unwrap();
+    let base_calls: Vec<_> = recorded
+        .iter()
+        .filter_map(|params| params.storage_options())
+        .filter(|options| {
+            options
+                .get("credential")
+                .is_some_and(|credential| credential == "fixture-base")
+        })
+        .collect();
+    assert_eq!(
+        base_calls,
+        [&HashMap::from([
+            ("account".to_owned(), account.to_owned()),
+            ("credential".to_owned(), "fixture-base".to_owned()),
+        ])]
     );
 }
 

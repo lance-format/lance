@@ -307,7 +307,7 @@ impl<'a> CleanupTask<'a> {
             false
         };
         let snapshot = self.dataset.with_manifest_view(manifest.clone());
-        let parent_base_ids = self.parent_base_ids(&manifest);
+        let parent_base_ids = self.parent_base_ids(&manifest)?;
 
         // Resolve tagged FRI references into the parent before taking the
         // lock (content reads are async). A history this client cannot
