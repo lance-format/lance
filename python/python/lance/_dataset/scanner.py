@@ -159,10 +159,10 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
     """
 
     def snapshot_value(key: str, value: Any) -> Any:
-        if key == "_scan_stats_callback":
+        if value is None or key == "_scan_stats_callback":
             # A bound callback must still notify the caller's original object.
             return value
-        if key == "_fragments" and value is not None:
+        if key == "_fragments":
             return tuple(value)
         try:
             return copy.deepcopy(value)
