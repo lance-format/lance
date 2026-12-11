@@ -835,6 +835,31 @@ fn fts_from_metadata_rejects_unsupported_format_version() {
     );
 }
 
+/// A version 5 segment records a non-historical ASCII folding policy, and the
+/// resolved params fold with it.
+#[test]
+fn fts_from_metadata_resolves_the_ascii_folding_policy_of_a_v5_segment() {
+    let arrow_schema = create_test_schema();
+    let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+    let details = pbold::InvertedIndexDetails {
+        posting_format_version: Some(InvertedListFormatVersion::V3.index_version()),
+        ascii_folding: true,
+        ascii_folding_policy: Some(pbold::AsciiFoldingPolicy::PreserveNonAscii as i32),
+        ..Default::default()
+    };
+    let config = FtsMemIndexPlugin::resolve_from_metadata(
+        "fts_idx",
+        &schema,
+        &fts_index_metadata_with_details(5, Some(details)),
+    )
+    .unwrap();
+    let config = fts_params(&config);
+    assert_eq!(
+        config.params.effective_ascii_folding_policy(),
+        lance_tokenizer::AsciiFoldingPolicy::PreserveNonAscii
+    );
+}
+
 #[test]
 fn fts_from_metadata_accepts_element_document_v3_capability() {
     let arrow_schema = Arc::new(ArrowSchema::new(vec![

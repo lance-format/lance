@@ -3797,6 +3797,31 @@ def test_fts_ascii_folding_policy_distributed_builds(tmp_path: Path):
     assert hits.column("text").to_pylist() == ["\u00bd cup"]
 
 
+def test_fts_legacy_fragment_build_rejects_a_preserving_policy(tmp_path: Path):
+    """The commit after merge_index_metadata can only describe a historical
+    segment, so naming another policy on that path fails before any file is
+    written."""
+    dataset = lance.write_dataset(
+        pa.table({"text": ["\u00bd cup", "12 cup"]}), tmp_path / "dataset"
+    )
+    fragment_id = dataset.get_fragments()[0].fragment_id
+    with pytest.raises(ValueError, match="create_index_uncommitted"):
+        dataset.create_scalar_index(
+            "text",
+            "INVERTED",
+            fragment_ids=[fragment_id],
+            ascii_folding_policy="preserve_non_ascii",
+        )
+    # Without folding the policy has no meaning, so the request is accepted.
+    dataset.create_scalar_index(
+        "text",
+        "INVERTED",
+        fragment_ids=[fragment_id],
+        ascii_folding=False,
+        ascii_folding_policy="preserve_non_ascii",
+    )
+
+
 @pytest.mark.parametrize("index_type", ["INVERTED", "NGRAM"])
 def test_ascii_folding_policy_rejects_unknown_value(tmp_path: Path, index_type):
     dataset = lance.write_dataset(pa.table({"text": ["a"]}), tmp_path / "dataset")

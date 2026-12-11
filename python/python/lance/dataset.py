@@ -4160,9 +4160,10 @@ class LanceDataset(pa.dataset.Dataset):
             Lance releases do not read: they ignore it and scan the column
             instead. Updating or optimizing an index keeps its policy; changing
             the policy means rebuilding the index with ``replace=True``.
-            An ``INVERTED`` index built here with ``fragment_ids`` defaults to
+            An ``INVERTED`` index built here with ``fragment_ids`` uses
             ``"historical"``, because the commit that follows
-            :meth:`merge_index_metadata` records no index details; use
+            :meth:`merge_index_metadata` records no index details, and naming
+            another policy there raises ``ValueError``; use
             :meth:`create_index_uncommitted` for distributed builds that
             keep the new default.
         analyzer: str, optional
@@ -4254,12 +4255,20 @@ class LanceDataset(pa.dataset.Dataset):
             # This path returns no metadata: its callers merge the files with
             # merge_index_metadata and commit an Index that names no index
             # details or version. Such a commit can only describe a segment
-            # with the historical folding, so that stays the default here.
-            if (
-                str(logical_index_type).upper() in ("INVERTED", "FTS")
-                and kwargs.get("ascii_folding_policy") is None
-            ):
-                kwargs["ascii_folding_policy"] = "historical"
+            # with the historical folding, so that is the default here, and a
+            # request for another policy is rejected before any file is written.
+            if str(logical_index_type).upper() in ("INVERTED", "FTS"):
+                policy = kwargs.get("ascii_folding_policy")
+                if policy is None:
+                    kwargs["ascii_folding_policy"] = "historical"
+                elif policy != "historical" and kwargs.get("ascii_folding", True):
+                    raise ValueError(
+                        f"ascii_folding_policy={policy!r} cannot be used with "
+                        "create_scalar_index(fragment_ids=...), because the "
+                        "commit that follows merge_index_metadata records no "
+                        "index details or version. Use create_index_uncommitted "
+                        "and commit_existing_index_segments instead."
+                    )
         if index_uuid is not None:
             kwargs["index_uuid"] = index_uuid
         if progress_callback is not None:
