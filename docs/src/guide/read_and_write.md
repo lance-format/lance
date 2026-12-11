@@ -693,6 +693,26 @@ filter and columns. Bind values such as `now()` as literals first.
     let splits = planner.plan_splits(&options).await?;
     ```
 
+=== "Java"
+
+    ```java
+    import org.lance.ipc.SplitOptions;
+
+    ScanOptions scan =
+        new ScanOptions.Builder()
+            .columns(Collections.singletonList("image"))
+            .filter("label = 2")
+            .build();
+    SplitOptions caps =
+        SplitOptions.builder().maxRows(1_000_000).maxBytes(256L << 20).build();
+    List<List<FragmentSlice>> splits;
+    try (LanceScanner planner = dataset.newScan(scan)) {
+        splits = planner.planSplits(caps);
+    }
+    // On a worker, with the dataset opened at the same version:
+    ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(splits.get(0)).build();
+    ```
+
 Searches, limits, offsets, pagination, ordering, aggregates, row
 allowlists and blocklists, existing fragment slices and legacy storage are
 not supported. Neither are candidate fragments that share an ID, which
