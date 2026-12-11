@@ -1620,6 +1620,7 @@ impl InvertedPartition {
         impact_scorer: Option<Arc<MemBM25Scorer>>,
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
     ) -> Result<Vec<DocCandidate<u64>>> {
         let documents = LegacyWandDocuments::new(docs, mask);
         self.bm25_search_with_documents(
@@ -1631,7 +1632,8 @@ impl InvertedPartition {
             None,
             metrics,
             shared_threshold,
-            None,
+            search_after,
+            &[],
             None,
             None,
         )
@@ -1664,6 +1666,7 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             None,
+            &[],
             None,
             None,
         )
@@ -1682,6 +1685,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
     ) -> Result<Vec<DocCandidate<DocId>>> {
@@ -1697,6 +1701,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                tiebreak_coordinates,
                 memory,
                 candidates,
             )
@@ -1712,6 +1717,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                tiebreak_coordinates,
                 memory,
                 candidates,
             )
@@ -1731,6 +1737,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
@@ -1747,7 +1754,8 @@ impl InvertedPartition {
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after(search_after);
             }
-            wand.with_memory(memory, candidates)?
+            wand.with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory(memory, candidates)?
                 .search(params, metrics)?
         } else {
             let scorer = IndexBM25Scorer::new(std::iter::once(self));
@@ -1756,7 +1764,8 @@ impl InvertedPartition {
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after(search_after);
             }
-            wand.with_memory(memory, candidates)?
+            wand.with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory(memory, candidates)?
                 .search(params, metrics)?
         };
         Ok(hits)

@@ -130,6 +130,10 @@ impl Default for FtsSearchParams {
 /// (`Ok(None)` when the row is deleted/absent, `Err` on row-id-index corruption).
 pub type RowIdToAddrFn = std::sync::Arc<dyn Fn(u64) -> Result<Option<u64>> + Send + Sync>;
 
+/// Look up the stable row ID for an index's stored identity. Missing rows are excluded.
+#[doc(hidden)]
+pub type FtsStableRowIdFn = std::sync::Arc<dyn Fn(u64) -> Result<Option<u64>> + Send + Sync>;
+
 /// Normalize negative zero (`-0.0`) to positive zero (`+0.0`) so FTS score
 /// ordering and [`FtsSearchAfter`] cursor bit comparisons are canonical.
 #[inline]

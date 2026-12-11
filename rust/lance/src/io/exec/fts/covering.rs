@@ -86,7 +86,9 @@ pub fn with_fts_doc_locations(
         {
             return Ok(None);
         }
-        return Ok(Some(Arc::new(m.with_doc_locations())));
+        return Ok(m
+            .with_doc_locations()
+            .map(|exec| Arc::new(exec) as Arc<dyn ExecutionPlan>));
     }
     if plan.is::<UnionExec>() {
         let mut children = Vec::new();

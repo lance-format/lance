@@ -47,8 +47,9 @@ use lance_index::scalar::inverted::{
     PreparedBm25Query, SCORE_COL, Scorer, build_global_bm25_scorer, compound_search,
     compound_search_prepared_leaves, compound_search_prepared_match,
     compound_search_prepared_match_with_score_floor, compound_search_with_base_scorer,
-    cross_column_compound_search, exclusive_scaled_score_floor, materialized_compound_top_k,
-    materialized_compound_top_k_with_tiebreak,
+    compound_search_with_stable_row_ids, cross_column_compound_search,
+    cross_column_compound_search_with_stable_row_ids, exclusive_scaled_score_floor,
+    materialized_compound_top_k, materialized_compound_top_k_with_tiebreak,
 };
 use tracing::instrument;
 use uuid::Uuid;
@@ -65,9 +66,10 @@ use super::query_tokens::{
 };
 use super::segments::{
     cutoff_tie_unresolved, exhaustive_limit, finalize_row_addrs_and_scores,
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, open_fts_segments,
-    open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
-    translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_lookup,
+    open_fts_segments, open_fts_segments_with_partitions, search_prepared_segments,
+    segments_the_prefilter_may_match, translate_legacy_row_ids_and_scores,
+    widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -872,7 +874,11 @@ impl ExecutionPlan for HybridCompoundQueryExec {
             // ordered on the `_rowaddr` the plan sorts by; see
             // `fts_completes_cutoff_ties`.
             let requested_limit = params.limit;
-            let params = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
+            let stable_bounded = stable_row_id_tiebreak && requested_limit.is_some();
+            let params = match widen_limit_for_tie_rerank(
+                requested_limit,
+                completing_ties && !stable_bounded,
+            ) {
                 widened if widened != requested_limit => {
                     let mut widened_params = params.clone();
                     widened_params.limit = widened;
@@ -959,36 +965,58 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     address_domain,
                 )
                 .await?;
-                let (row_ids, scores) = compound_search_with_base_scorer(
-                    &indices,
-                    &query,
-                    &params,
-                    prefilter.clone(),
-                    metrics.clone(),
-                    committed_scorer.clone(),
-                )
-                .await
-                .map_err(DataFusionError::from)?;
+                let (row_ids, scores) = if stable_bounded {
+                    prefilter.wait_for_ready().await?;
+                    let rank_key = indexed_stable_row_id_lookup(
+                        &dataset,
+                        &segments,
+                        prefilter.mask().as_ref(),
+                        address_domain,
+                    )
+                    .await?;
+                    compound_search_with_stable_row_ids(
+                        &indices,
+                        &query,
+                        &params,
+                        prefilter.clone(),
+                        metrics.clone(),
+                        Some(committed_scorer.clone()),
+                        None,
+                        rank_key,
+                    )
+                    .await?
+                } else {
+                    compound_search_with_base_scorer(
+                        &indices,
+                        &query,
+                        &params,
+                        prefilter.clone(),
+                        metrics.clone(),
+                        committed_scorer.clone(),
+                    )
+                    .await?
+                };
                 // A tie larger than the widened cap cannot be ordered from what
                 // came back; complete it exactly instead of cutting it at an
                 // arbitrary address.
-                let (row_ids, scores) =
-                    if cutoff_tie_unresolved(&scores, requested_limit, params.limit) {
-                        let mut exact_params = params.clone();
-                        exact_params.limit = None;
-                        compound_search_with_base_scorer(
-                            &indices,
-                            &query,
-                            &exact_params,
-                            prefilter,
-                            metrics.clone(),
-                            committed_scorer,
-                        )
-                        .await
-                        .map_err(DataFusionError::from)?
-                    } else {
-                        (row_ids, scores)
-                    };
+                let (row_ids, scores) = if !stable_bounded
+                    && cutoff_tie_unresolved(&scores, requested_limit, params.limit)
+                {
+                    let mut exact_params = params.clone();
+                    exact_params.limit = None;
+                    compound_search_with_base_scorer(
+                        &indices,
+                        &query,
+                        &exact_params,
+                        prefilter,
+                        metrics.clone(),
+                        committed_scorer,
+                    )
+                    .await
+                    .map_err(DataFusionError::from)?
+                } else {
+                    (row_ids, scores)
+                };
                 let (row_ids, scores) = if address_domain {
                     (row_ids, scores)
                 } else {
@@ -999,9 +1027,9 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 finalize_row_addrs_and_scores(
                     row_ids,
                     scores,
-                    completing_ties,
+                    completing_ties && !stable_bounded,
                     requested_limit,
-                    stable_row_id_dataset,
+                    stable_row_id_dataset.filter(|_| !stable_bounded),
                     memory.as_deref(),
                 )
                 .await
@@ -1386,7 +1414,11 @@ impl ExecutionPlan for CompoundQueryExec {
             // Hold cutoff ties for the final order. Replay exhaustively only
             // when a tie at the requested limit reaches the widened cutoff.
             let requested_limit = params.limit;
-            let params = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
+            let stable_bounded = stable_row_id_tiebreak && requested_limit.is_some();
+            let params = match widen_limit_for_tie_rerank(
+                requested_limit,
+                completing_ties && !stable_bounded,
+            ) {
                 widened if widened != requested_limit => {
                     let mut widened_params = params.clone();
                     widened_params.limit = widened;
@@ -1469,9 +1501,45 @@ impl ExecutionPlan for CompoundQueryExec {
                 }
                 _ => None,
             };
-            let (row_ids, scores) = if let Some((match_query, limit, wand_limit)) =
-                certificate_limit
-            {
+            let (row_ids, scores) = if stable_bounded {
+                prefilter.wait_for_ready().await?;
+                let rank_key = indexed_stable_row_id_lookup(
+                    &dataset_for_scope,
+                    &segments,
+                    prefilter.mask().as_ref(),
+                    address_domain,
+                )
+                .await?;
+                let candidates;
+                let search_indices = if preset_prepared_leaves.is_some() {
+                    candidates = segments_the_prefilter_may_match(
+                        &dataset_for_scope,
+                        &indices,
+                        &segments,
+                        prefilter.as_ref(),
+                        address_domain,
+                        &metrics,
+                    )
+                    .await;
+                    if candidates.is_empty() {
+                        return Ok(RecordBatch::new_empty(FTS_SCHEMA.clone()));
+                    }
+                    &candidates
+                } else {
+                    &indices
+                };
+                compound_search_with_stable_row_ids(
+                    search_indices,
+                    &query,
+                    &params,
+                    prefilter.clone(),
+                    metrics.clone(),
+                    base_scorer,
+                    preset_prepared_leaves.as_deref(),
+                    rank_key,
+                )
+                .await?
+            } else if let Some((match_query, limit, wand_limit)) = certificate_limit {
                 let wand_params = MatchQueryExec::effective_params(&match_query, params.clone())
                     .with_phrase_slop(None)
                     .with_limit(Some(wand_limit));
@@ -1783,9 +1851,9 @@ impl ExecutionPlan for CompoundQueryExec {
             let (row_ids, scores) = finalize_row_addrs_and_scores(
                 row_ids,
                 scores,
-                completing_ties,
+                completing_ties && !stable_bounded,
                 requested_limit,
-                stable_row_id_tiebreak.then_some(dataset_for_scope.as_ref()),
+                (stable_row_id_tiebreak && !stable_bounded).then_some(dataset_for_scope.as_ref()),
                 memory.as_deref(),
             )
             .await
@@ -2171,7 +2239,11 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             // ordered on the `_rowaddr` the plan sorts by; see
             // `fts_completes_cutoff_ties`.
             let requested_limit = params.limit;
-            let params = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
+            let stable_bounded = stable_row_id_tiebreak && requested_limit.is_some();
+            let params = match widen_limit_for_tie_rerank(
+                requested_limit,
+                completing_ties && !stable_bounded,
+            ) {
                 widened if widened != requested_limit => {
                     let mut widened_params = params.clone();
                     widened_params.limit = widened;
@@ -2233,15 +2305,36 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             }
 
             let search_columns = opened_columns;
-            let (row_ids, scores) = cross_column_compound_search(
-                &search_columns,
-                &query,
-                &params,
-                prefilter.clone(),
-                metrics.clone(),
-            )
-            .await?;
-            let (row_ids, scores) = if cutoff_tie_unresolved(&scores, requested_limit, params.limit)
+            let (row_ids, scores) = if stable_bounded {
+                prefilter.wait_for_ready().await?;
+                let rank_key = indexed_stable_row_id_lookup(
+                    &dataset,
+                    &selected_segments,
+                    prefilter.mask().as_ref(),
+                    address_domain,
+                )
+                .await?;
+                cross_column_compound_search_with_stable_row_ids(
+                    &search_columns,
+                    &query,
+                    &params,
+                    prefilter.clone(),
+                    metrics.clone(),
+                    rank_key,
+                )
+                .await?
+            } else {
+                cross_column_compound_search(
+                    &search_columns,
+                    &query,
+                    &params,
+                    prefilter.clone(),
+                    metrics.clone(),
+                )
+                .await?
+            };
+            let (row_ids, scores) = if !stable_bounded
+                && cutoff_tie_unresolved(&scores, requested_limit, params.limit)
             {
                 let mut exact_params = params.clone();
                 // This collector rejects an unbounded limit, so bound the
@@ -2266,9 +2359,9 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             let (row_ids, scores) = finalize_row_addrs_and_scores(
                 row_ids,
                 scores,
-                completing_ties,
+                completing_ties && !stable_bounded,
                 requested_limit,
-                stable_row_id_tiebreak.then_some(dataset.as_ref()),
+                (stable_row_id_tiebreak && !stable_bounded).then_some(dataset.as_ref()),
                 memory.as_deref(),
             )
             .await

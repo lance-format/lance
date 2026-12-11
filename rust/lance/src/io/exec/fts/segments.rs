@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use futures::future::{BoxFuture, try_join_all};
 use futures::stream::{self, StreamExt};
 use futures::{FutureExt, TryStreamExt};
@@ -25,10 +25,10 @@ use lance_core::{Error, Result};
 use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
-use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
+use lance_index::scalar::inverted::query::{FtsSearchParams, FtsStableRowIdFn, Operator, Tokens};
 use lance_index::scalar::inverted::{
-    CombinedFieldColumn, FtsSearchMemory, FtsSearchResults, InvertedIndex, MemBM25Scorer,
-    reserve_heap,
+    CombinedFieldColumn, FtsRankedDocumentHeap, FtsSearchMemory, FtsSearchResults, InvertedIndex,
+    MemBM25Scorer, reserve_heap,
 };
 use lance_index::vector::graph::OrderedFloat;
 use lance_table::format::IndexMetadata;
@@ -37,6 +37,8 @@ use uuid::Uuid;
 use super::matches::{PreparedMatch, stable_row_id_rank_order};
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
+use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
+use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::prefilter::prefilter_may_match_segment;
 use crate::index::scalar::open_inverted_index_partitions;
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
@@ -144,6 +146,46 @@ fn warn_legacy_row_id_segments(segment: &IndexMetadata) {
         segment.uuid,
         segment.index_version,
     );
+}
+
+/// Bind the sort key to the same live fragment scope as the posting search.
+pub(super) async fn indexed_stable_row_id_lookup(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+    mask: &lance_select::RowAddrMask,
+    address_domain: bool,
+) -> Result<FtsStableRowIdFn> {
+    if !address_domain {
+        return Ok(Arc::new(|id| Ok(Some(id))));
+    }
+    if segments.is_empty() || mask.max_len() == Some(0) {
+        return Ok(Arc::new(|_| Ok(None)));
+    }
+    let mut fragments = roaring::RoaringBitmap::new();
+    if segments
+        .iter()
+        .any(|segment| segment.fragment_bitmap.is_none())
+    {
+        fragments.extend(
+            dataset
+                .manifest
+                .fragments
+                .iter()
+                .map(|fragment| fragment.id as u32),
+        );
+    } else {
+        let segments = segments.iter().collect::<Vec<_>>();
+        for coverage in resolve_query_segment_coverages(dataset, &segments).await? {
+            fragments |= coverage;
+        }
+    }
+    if let Some(allowed) = mask.allow_list() {
+        let allowed_fragments: roaring::RoaringBitmap =
+            allowed.iter().map(|(fragment, _)| *fragment).collect();
+        fragments &= allowed_fragments;
+    }
+    let lookup = live_row_addr_to_row_id_lookup(dataset, fragments).await?;
+    Ok(Arc::new(move |addr| Ok(lookup(addr))))
 }
 
 /// Convert a legacy segment's hits from the row ids it stores into the row
@@ -797,6 +839,65 @@ pub async fn search_prepared_segments(
         |doc| doc,
     )
     .await
+}
+
+/// Search each segment using the final tie key, then merge at the original limit.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn search_prepared_segments_with_stable_row_ids(
+    indices: &[Arc<InvertedIndex>],
+    prepared: Arc<PreparedMatch>,
+    pre_filter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    boost: f32,
+    stable_row_id: FtsStableRowIdFn,
+    pool: Arc<dyn MemoryPool>,
+    memory: Option<Arc<FtsSearchMemory>>,
+) -> Result<FtsSearchResults<ScoredDoc>> {
+    let limit = prepared.params.limit.ok_or_else(|| {
+        Error::internal("stable row ID FTS segment collector requires a bounded limit")
+    })?;
+    let searches = indices
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(ordinal, index)| -> SegmentSearch {
+            let prepared = prepared.clone();
+            let pre_filter = pre_filter.clone();
+            let metrics = metrics.clone();
+            let stable_row_id = stable_row_id.clone();
+            let pool = pool.clone();
+            let memory = memory.clone();
+            async move {
+                let result = index
+                    .bm25_search_prepared_with_stable_row_ids(
+                        prepared.query.clone(),
+                        prepared.params.clone(),
+                        prepared.operator,
+                        pre_filter,
+                        metrics,
+                        boost,
+                        stable_row_id,
+                        Some(pool),
+                        memory,
+                    )
+                    .await?;
+                Ok((ordinal, result))
+            }
+            .boxed()
+        })
+        .collect::<Vec<_>>();
+    let mut searches = searches.into_iter();
+    if searches.len() == 1
+        && let Some(search) = searches.next()
+    {
+        return search.await.map(|(_, documents)| documents);
+    }
+    let mut searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
+    let mut ranked = FtsRankedDocumentHeap::new(limit, memory.as_deref());
+    while let Some((_, documents)) = searches.try_next().await? {
+        ranked.merge_segment(documents, &stable_row_id)?;
+    }
+    ranked.into_documents()
 }
 
 #[allow(clippy::too_many_arguments)]

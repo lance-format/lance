@@ -179,6 +179,10 @@ impl FtsSearchResultMemory {
     pub fn reservation(&self) -> Option<&MemoryReservation> {
         self.reservation.as_ref()
     }
+
+    pub(super) fn pop_transferred(&mut self) -> Option<MemoryReservation> {
+        self.transferred.pop()
+    }
 }
 
 impl<T> FtsSearchResults<T> {

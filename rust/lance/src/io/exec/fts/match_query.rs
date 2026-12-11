@@ -46,8 +46,9 @@ use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    fts_completes_cutoff_ties, fts_segments_are_address_domain, matching_segments,
-    open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_lookup,
+    matching_segments, open_fts_segments_with_partitions, search_prepared_segments,
+    search_prepared_segments_with_stable_row_ids, segments_the_prefilter_may_match,
     translate_legacy_hits, translate_legacy_row_ids,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
@@ -167,18 +168,21 @@ impl DisplayAs for MatchQueryExec {
 }
 
 impl MatchQueryExec {
-    pub(super) fn with_doc_locations(&self) -> Self {
+    pub(super) fn with_doc_locations(&self) -> Option<Self> {
+        if self.stable_row_id_tiebreak && self.params.limit.is_some() {
+            return None;
+        }
         let schema = location_schema();
         let properties = self
             .properties
             .as_ref()
             .clone()
             .with_eq_properties(EquivalenceProperties::new(schema.clone()));
-        Self {
+        Some(Self {
             schema,
             properties: Arc::new(properties),
             ..self.clone()
-        }
+        })
     }
 
     /// Pin the logical FTS index without changing the explicit segment scope.
@@ -572,8 +576,8 @@ impl MatchQueryExec {
 
     /// On a dataset with stable row IDs, order FTS results by descending score
     /// and ascending stable row ID before applying the limit. Tied list elements
-    /// of the same row are ordered by document coordinate. The output still
-    /// contains physical row addresses.
+    /// of the same row are ordered by document coordinate. Bounded searches
+    /// use an exact competitive floor. The output contains physical row addresses.
     ///
     /// A distributed reader serving a client that pages by stable row ID can
     /// enable this on the scorer before adapting its output column.
@@ -864,8 +868,15 @@ impl ExecutionPlan for MatchQueryExec {
             pre_filter.wait_for_ready().await?;
             let requested_limit = prepared.params.limit;
             let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
+            let stable_bounded = stable_row_id_tiebreak && requested_limit.is_some();
             let stable_row_id_dataset = stable_row_id_tiebreak.then_some(ds_for_scope.as_ref());
             let batch = if schema.column_with_name(FTS_DOC_LOCATION).is_some() {
+                if stable_bounded {
+                    return Err(Error::not_supported(
+                        "bounded stable-row-ID FTS cannot carry covering document locations",
+                    )
+                    .into());
+                }
                 let positions = matching_segments(
                     &ds_for_scope,
                     &indices,
@@ -931,39 +942,62 @@ impl ExecutionPlan for MatchQueryExec {
                     .any(|index| !index.is_legacy())
                     .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
                     .flatten();
-                let mut documents = search_with_tie_completion(
-                    prepared,
-                    completing_ties,
-                    query.boost,
-                    memory.as_deref(),
-                    |prepared| {
-                        search_prepared_segments(
-                            &indices,
-                            prepared,
-                            pre_filter.clone(),
-                            metrics.clone(),
-                            None,
-                            unordered_results,
-                            memory.clone(),
-                        )
-                    },
-                    |document| document,
-                )
-                .await
-                .map_err(native_search_error)?;
-                for document in &mut documents.rows {
-                    document.score.0 *= query.boost;
-                }
+                let mut documents = if stable_bounded {
+                    let rank_key = indexed_stable_row_id_lookup(
+                        &ds_for_scope,
+                        &segments,
+                        pre_filter.mask().as_ref(),
+                        address_domain,
+                    )
+                    .await?;
+                    search_prepared_segments_with_stable_row_ids(
+                        &indices,
+                        prepared,
+                        pre_filter.clone(),
+                        metrics.clone(),
+                        query.boost,
+                        rank_key,
+                        context.memory_pool().clone(),
+                        memory.clone(),
+                    )
+                    .await
+                    .map_err(native_search_error)?
+                } else {
+                    let mut documents = search_with_tie_completion(
+                        prepared,
+                        completing_ties,
+                        query.boost,
+                        memory.as_deref(),
+                        |prepared| {
+                            search_prepared_segments(
+                                &indices,
+                                prepared,
+                                pre_filter.clone(),
+                                metrics.clone(),
+                                None,
+                                unordered_results,
+                                memory.clone(),
+                            )
+                        },
+                        |document| document,
+                    )
+                    .await
+                    .map_err(native_search_error)?;
+                    for document in &mut documents.rows {
+                        document.score.0 *= query.boost;
+                    }
+                    documents
+                };
                 if !address_domain {
                     translate_legacy_row_ids(&ds_for_scope, &mut documents.rows).await?;
                 }
                 native_scored_documents_batch(
                     schema,
                     documents,
-                    completing_ties,
+                    completing_ties && !stable_bounded,
                     requested_limit,
                     memory.as_deref(),
-                    stable_row_id_dataset,
+                    stable_row_id_dataset.filter(|_| !stable_bounded),
                 )
                 .await
                 .map_err(native_search_error)?
@@ -1091,7 +1125,7 @@ mod tests {
                     .column_with_name(FTS_DOC_LOCATION)
                     .is_none()
             );
-            let plan = exact_resolved.with_doc_locations();
+            let plan = exact_resolved.with_doc_locations().unwrap();
             let batches: Vec<_> = plan
                 .execute(0, Arc::new(TaskContext::default()))
                 .unwrap()

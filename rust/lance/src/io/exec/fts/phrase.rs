@@ -26,22 +26,24 @@ use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::query::{
-    FtsSearchParams, PhraseQuery, try_collect_query_tokens,
+    FtsSearchParams, Operator, PhraseQuery, try_collect_query_tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, FtsSearchResults, MemBM25Scorer,
-    build_global_bm25_scorer, fts_schema,
+    PreparedBm25Query, build_global_bm25_scorer, fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
 
 use super::corpus::SharedFtsScorer;
-use super::matches::{native_scored_documents_batch, native_search_error};
+use super::matches::{PreparedMatch, native_scored_documents_batch, native_search_error};
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
-    fts_segments_are_address_domain, open_fts_segments_with_partitions, search_segments,
-    segments_the_prefilter_may_match, translate_legacy_row_ids, widen_limit_for_tie_rerank,
+    fts_segments_are_address_domain, indexed_stable_row_id_lookup,
+    open_fts_segments_with_partitions, search_prepared_segments_with_stable_row_ids,
+    search_segments, segments_the_prefilter_may_match, translate_legacy_row_ids,
+    widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -704,7 +706,11 @@ impl ExecutionPlan for PhraseQueryExec {
             // survive the search intact to be re-ranked; see
             // `fts_completes_cutoff_ties`.
             let requested_limit = params.limit;
-            let params = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
+            let stable_bounded = stable_row_id_tiebreak && requested_limit.is_some();
+            let params = match widen_limit_for_tie_rerank(
+                requested_limit,
+                completing_ties && !stable_bounded,
+            ) {
                 widened if widened != requested_limit => {
                     let mut widened_params = params.as_ref().clone();
                     widened_params.limit = widened;
@@ -717,24 +723,57 @@ impl ExecutionPlan for PhraseQueryExec {
                 .any(|index| !index.is_legacy())
                 .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
                 .flatten();
-            let mut documents = search_segments(
-                &indices,
-                tokens.clone(),
-                params.clone(),
-                lance_index::scalar::inverted::query::Operator::And,
-                pre_filter.clone(),
-                metrics.clone(),
-                base_scorer.clone(),
-                None,
-                memory.clone(),
-            )
-            .await
-            .map_err(native_search_error)?;
+            let mut documents = if stable_bounded {
+                if uses_fuzzy_expansion(params.fuzziness) {
+                    return Err(Error::invalid_input("fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents").into());
+                }
+                let rank_key = indexed_stable_row_id_lookup(
+                    &ds_for_scope,
+                    &segments,
+                    pre_filter.mask().as_ref(),
+                    address_domain,
+                )
+                .await?;
+                let query =
+                    PreparedBm25Query::from_parts(tokens.clone(), base_scorer.clone(), true);
+                let prepared = Arc::new(PreparedMatch {
+                    query: Arc::new(query),
+                    params: params.clone(),
+                    operator: Operator::And,
+                });
+                search_prepared_segments_with_stable_row_ids(
+                    &indices,
+                    prepared,
+                    pre_filter.clone(),
+                    metrics.clone(),
+                    1.0,
+                    rank_key,
+                    context.memory_pool().clone(),
+                    memory.clone(),
+                )
+                .await
+                .map_err(native_search_error)?
+            } else {
+                search_segments(
+                    &indices,
+                    tokens.clone(),
+                    params.clone(),
+                    Operator::And,
+                    pre_filter.clone(),
+                    metrics.clone(),
+                    base_scorer.clone(),
+                    None,
+                    memory.clone(),
+                )
+                .await
+                .map_err(native_search_error)?
+            };
             // A tie larger than the widened cap cannot be ordered from what came
             // back, so complete it exactly. Gated on the count-only half of the
             // test so an unbounded search, which has no cutoff to tie at and
             // the largest match set, does not materialize scores for nothing.
-            if cutoff_may_be_tied(documents.len(), requested_limit, params.limit) {
+            if !stable_bounded && cutoff_may_be_tied(documents.len(), requested_limit, params.limit)
+            {
                 let scores = FtsSearchResults::collect(
                     documents.iter().map(|document| document.score.0),
                     memory.as_deref(),
@@ -767,10 +806,10 @@ impl ExecutionPlan for PhraseQueryExec {
             let batch = native_scored_documents_batch(
                 schema,
                 documents,
-                completing_ties,
+                completing_ties && !stable_bounded,
                 requested_limit,
                 memory.as_deref(),
-                stable_row_id_tiebreak.then_some(ds_for_scope.as_ref()),
+                (stable_row_id_tiebreak && !stable_bounded).then_some(ds_for_scope.as_ref()),
             )
             .await
             .map_err(native_search_error)?;

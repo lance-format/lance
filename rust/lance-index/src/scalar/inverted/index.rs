@@ -118,6 +118,7 @@ mod prewarm;
 mod scan_statistics;
 mod scheduling;
 mod search;
+pub use search::FtsRankedDocumentHeap;
 mod search_candidates;
 mod token_set;
 mod whole_positions;

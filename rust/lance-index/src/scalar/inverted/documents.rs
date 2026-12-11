@@ -2835,6 +2835,57 @@ impl PartitionDocuments {
             <= (SPARSE_DOCUMENT_READ_PERCENT as u128).saturating_mul(self.num_docs as u128)
     }
 
+    /// Load the coordinate key for a partition that ranks list elements during scoring.
+    pub(super) async fn tiebreak_coordinates(
+        &self,
+        memory: Option<&FtsSearchMemory>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<(Vec<UInt32Array>, Option<MemoryReservation>)> {
+        if self.coordinate_rank == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let reservation = memory.map(FtsSearchMemory::reservation);
+        reserve_bytes(
+            reservation.as_ref(),
+            self.num_docs
+                .saturating_mul(self.coordinate_rank)
+                .saturating_mul(size_of::<u32>()),
+        )?;
+        let names = (0..self.coordinate_rank)
+            .map(doc_index_storage_column)
+            .collect::<Vec<_>>();
+        let projection = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let batch = self
+            .reader_with_io_stats(io_stats)
+            .await?
+            .read_ranges(&[0..self.num_docs], Some(&projection))
+            .await?;
+        if batch.num_rows() != self.num_docs {
+            return Err(corrupt_docs(
+                &self.path,
+                format!(
+                    "expected {} FTS coordinates, found {}",
+                    self.num_docs,
+                    batch.num_rows()
+                ),
+            ));
+        }
+        let coordinates = names
+            .iter()
+            .map(|name| {
+                let values = required_u32_column(&batch, name, &self.path)?;
+                if values.null_count() != 0 {
+                    return Err(corrupt_docs(
+                        &self.path,
+                        format!("document coordinate column {name} contains null values"),
+                    ));
+                }
+                Ok(values.clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((coordinates, reservation))
+    }
+
     /// Resolve final global top-k DocIds to their logical FTS document keys,
     /// attributing any cold document file reads to `io_stats` when provided.
     pub(crate) async fn resolve_document_keys(
