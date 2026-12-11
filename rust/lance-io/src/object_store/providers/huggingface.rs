@@ -341,6 +341,7 @@ impl HuggingfaceStoreProvider {
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            directory_store: None,
             table_scope: None,
             hf_revision_can_change,
             local_fsync: false,

@@ -120,22 +120,23 @@ impl ObjectStoreProvider for TosStoreProvider {
         let base_options = Self::base_tos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let inner: Arc<dyn OSObjectStore> =
+        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                Arc::new(
-                    DynamicOpenDalStore::new(
-                        format!("tos:{}", base_path),
-                        base_options,
-                        accessor,
-                        Self::normalize_tos_config,
-                        Self::build_tos_store,
-                    )
-                    .with_protected_keys(["bucket", "root"]),
+                let dynamic = DynamicOpenDalStore::new(
+                    format!("tos:{}", base_path),
+                    base_options,
+                    accessor,
+                    Self::normalize_tos_config,
+                    Self::build_tos_store,
+                )
+                .with_protected_keys(["bucket", "root"]);
+                (
+                    Arc::new(dynamic.clone()),
+                    Arc::new(dynamic.with_directory_view()),
                 )
             } else {
-                Arc::new(Self::build_tos_store(Self::normalize_tos_config(
-                    &base_options,
-                )?)?)
+                let store = Self::build_tos_store(Self::normalize_tos_config(&base_options)?)?;
+                (Arc::new(store.clone()), Arc::new(store.directory_view()))
             };
 
         let mut url = base_path;
@@ -146,6 +147,7 @@ impl ObjectStoreProvider for TosStoreProvider {
         Ok(ObjectStore {
             scheme: "tos".to_string(),
             opendal_path_encoding: Some(Arc::downgrade(&inner)),
+            directory_store: Some((directory_store, Arc::downgrade(&inner))),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
@@ -191,12 +193,19 @@ mod tests {
     use crate::object_store::{ObjectStore, opendal_store::OpendalStore};
     use url::Url;
 
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct ListRequest {
+        prefix: String,
+        delimiter: String,
+        token: Option<String>,
+    }
+
     #[derive(Clone, Default)]
     struct HierarchicalTos {
         keys: Arc<Mutex<BTreeSet<String>>>,
         deleted: Arc<Mutex<Vec<String>>>,
         fail_delete: Option<String>,
-        list_requests: Arc<Mutex<usize>>,
+        list_requests: Arc<Mutex<BTreeSet<ListRequest>>>,
         page_size: Option<usize>,
     }
 
@@ -210,24 +219,54 @@ mod tests {
                     .find(|(key, _)| key == "prefix")
                     .unwrap()
                     .1;
-                *self.list_requests.lock().unwrap() += 1;
                 let token = url
                     .query_pairs()
                     .find(|(key, _)| key == "continuation-token")
                     .map(|(_, value)| value.into_owned());
-                let mut remaining = keys.iter().filter(|key| {
-                    key.starts_with(prefix.as_ref())
-                        && token.as_ref().is_none_or(|token| *key > token)
-                });
+                let delimiter = url
+                    .query_pairs()
+                    .find(|(key, _)| key == "delimiter")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                assert!(
+                    self.list_requests.lock().unwrap().insert(ListRequest {
+                        prefix: prefix.to_string(),
+                        delimiter: delimiter.clone(),
+                        token: token.clone()
+                    }),
+                    "a list page was read twice"
+                );
+                let entries = keys
+                    .iter()
+                    .filter(|key| key.starts_with(prefix.as_ref()))
+                    .map(|key| {
+                        if delimiter == "/"
+                            && let Some((child, _)) = key[prefix.len()..].split_once('/')
+                        {
+                            (format!("{prefix}{child}/"), true)
+                        } else {
+                            (key.clone(), false)
+                        }
+                    })
+                    .collect::<BTreeSet<_>>();
+                let mut remaining = entries
+                    .iter()
+                    .filter(|(key, _)| token.as_ref().is_none_or(|token| key > token));
                 let page = remaining
                     .by_ref()
                     .take(self.page_size.unwrap_or(usize::MAX))
                     .collect::<Vec<_>>();
                 let is_truncated = remaining.next().is_some();
-                let next_token = page.last().copied();
+                let next_token = page.last().map(|(key, _)| key);
+                let common_prefixes = page
+                    .iter()
+                    .filter(|(_, directory)| *directory)
+                    .map(|(key, _)| json!({"Prefix": key}))
+                    .collect::<Vec<_>>();
                 let contents = page
                     .iter()
-                    .map(|key| {
+                    .filter(|(_, directory)| !*directory)
+                    .map(|(key, _)| {
                         // Include both nonempty files and zero-byte files alongside directories.
                         let size = if key.ends_with("part.lance") { 128 } else { 0 };
                         json!({"Key": key, "Size": size, "LastModified": "2026-10-09T00:00:00Z"})
@@ -235,7 +274,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 (
                     200,
-                    json!({"Contents": contents, "IsTruncated": is_truncated, "NextContinuationToken": next_token}),
+                    json!({"Contents": contents, "CommonPrefixes": common_prefixes, "IsTruncated": is_truncated, "NextContinuationToken": next_token}),
                 )
             } else {
                 assert_eq!(
@@ -263,7 +302,6 @@ mod tests {
                     )
                 } else {
                     keys.remove(&key);
-                    keys.remove(&directory);
                     (204, json!({}))
                 }
             };
@@ -293,9 +331,11 @@ mod tests {
         .unwrap()
         .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(mock)));
         let native = Arc::new(OpendalStore::new(operator));
+        let directories = Arc::new(native.directory_view());
         let (mut store, _) = ObjectStore::from_uri("memory://").await.unwrap();
         let store_mut = Arc::get_mut(&mut store).unwrap();
         store_mut.inner = native;
+        store_mut.set_directory_store(Some(directories));
         store
     }
 
@@ -331,13 +371,8 @@ mod tests {
             keys: Arc::new(Mutex::new(keys)),
             ..Default::default()
         };
-        let entry_count = mock.keys.lock().unwrap().len() - 1;
         let store = hierarchical_store(mock.clone()).await;
         store.remove_dir_all(base.clone()).await.unwrap();
-        assert_eq!(
-            *mock.list_requests.lock().unwrap(),
-            entry_count.div_ceil(page_size.unwrap_or(entry_count))
-        );
         assert_eq!(
             *mock.keys.lock().unwrap(),
             BTreeSet::from([format!("{prefix}-other/keep")])
@@ -345,11 +380,12 @@ mod tests {
         // Zero-byte files must also be deleted before their parent directories.
         {
             let deleted = mock.deleted.lock().unwrap();
-            assert_eq!(deleted.len(), if hierarchical { 7 } else { 2 });
+            assert_eq!(deleted.len(), if hierarchical { 7 } else { 5 });
             if hierarchical {
-                assert_eq!(deleted.last().unwrap(), &prefix);
+                assert_eq!(deleted.last().unwrap(), &format!("{prefix}/"));
             }
         }
+        mock.list_requests.lock().unwrap().clear();
         store.remove_dir_all(base).await.unwrap();
     }
 
@@ -368,13 +404,13 @@ mod tests {
             .await
             .unwrap();
         assert!(mock.keys.lock().unwrap().is_empty());
-        assert_eq!(mock.deleted.lock().unwrap().len(), usize::from(exists));
+        assert_eq!(*mock.deleted.lock().unwrap(), ["empty/"]);
     }
 
     #[rstest]
     #[case::empty_file("dataset/file")]
     #[case::nonempty_file("dataset/part.lance")]
-    #[case::directory("dataset")]
+    #[case::directory("dataset/")]
     #[tokio::test]
     async fn test_remove_dir_all_propagates_deletion_failure(#[case] fail_delete: &str) {
         let file = if fail_delete == "dataset/part.lance" {
@@ -403,7 +439,7 @@ mod tests {
                 *mock.keys.lock().unwrap(),
                 BTreeSet::from(["dataset/".to_string()])
             );
-            assert_eq!(*mock.deleted.lock().unwrap(), ["dataset/file", "dataset"]);
+            assert_eq!(*mock.deleted.lock().unwrap(), ["dataset/file", "dataset/"]);
         }
     }
 
@@ -446,19 +482,29 @@ mod tests {
         };
         let mut store = hierarchical_store(mock.clone()).await;
         let store_mut = Arc::get_mut(&mut store).unwrap();
+        let directories = store_mut.selected_directory_store().unwrap();
         store_mut.inner = Arc::new(object_store::prefix::PrefixStore::new(
             store_mut.inner.clone(),
             "tenant",
         ));
+        store_mut.set_directory_store(Some(Arc::new(object_store::prefix::PrefixStore::new(
+            directories,
+            "tenant",
+        ))));
         store.remove_dir_all("dataset").await.unwrap();
         assert_eq!(
             *mock.keys.lock().unwrap(),
             BTreeSet::from(["tenant/other/keep".to_string()])
         );
-        assert_eq!(*mock.list_requests.lock().unwrap(), 1);
         let deleted = mock.deleted.lock().unwrap();
-        assert_eq!(deleted.first().unwrap(), "tenant/dataset/data/part.lance");
-        assert_eq!(deleted.last().unwrap(), "tenant/dataset");
+        assert_eq!(
+            &deleted[..2],
+            [
+                "tenant/dataset/data/empty",
+                "tenant/dataset/data/part.lance"
+            ]
+        );
+        assert_eq!(deleted.last().unwrap(), "tenant/dataset/");
     }
 
     #[test]
