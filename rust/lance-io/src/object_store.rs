@@ -3260,6 +3260,27 @@ impl ObjectStore {
         self.inner.read_dir_all(dir_path, unmodified_since)
     }
 
+    /// Check that the backend can list a directory before a recursive delete.
+    /// Native directory deletion does not require a listing.
+    #[doc(hidden)]
+    pub async fn preflight_remove_dir_all(&self, path: &Path) -> Result<()> {
+        if let Some(scope) = &self.table_scope {
+            scope.check(path)?;
+        }
+        if self.local_dir_operations.is_some()
+            || (self.has_absolute_local_mapping() && self.is_local())
+        {
+            return Ok(());
+        }
+        match self.inner.list(Some(path)).try_next().await {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(object_store::Error::NotSupported { source }) => {
+                Err(Error::not_supported_source(source))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Remove a directory recursively.
     pub async fn remove_dir_all(&self, dir_path: impl Into<Path>) -> Result<()> {
         let path = dir_path.into();
