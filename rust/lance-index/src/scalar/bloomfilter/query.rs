@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_array::{Array, cast::AsArray, types};
+use arrow_array::{Array, ArrayRef, cast::AsArray, types};
 use arrow_schema::{DataType, TimeUnit};
 use datafusion_common::ScalarValue;
 use lance_core::utils::bloomfilter::as_bytes::AsBytes;
@@ -17,34 +17,38 @@ const MAX_CACHED_IN_VALUES: usize = 256;
 type InHashes = SmallVec<[Option<u64>; 4]>;
 
 /// Reuse hashes only within a search or fragment-pruning invocation.
-pub(super) struct BloomFilterProbe<'a> {
-    query: &'a BloomFilterQuery,
-    equals_hash: Option<u64>,
-    in_hashes: InHashes,
+pub(super) enum BloomFilterProbe<'a> {
+    ZoneHasNull,
+    PrepareEquals(&'a ScalarValue),
+    Equals(u64),
+    In {
+        values: &'a ArrayRef,
+        hashes: InHashes,
+    },
 }
 
 impl<'a> BloomFilterProbe<'a> {
     pub(super) fn new(query: &'a BloomFilterQuery) -> Self {
-        Self {
-            query,
-            equals_hash: None,
-            in_hashes: SmallVec::new(),
+        match query {
+            BloomFilterQuery::IsNull() => Self::ZoneHasNull,
+            BloomFilterQuery::Equals(target) => Self::PrepareEquals(target),
+            BloomFilterQuery::IsIn(values) => Self::In {
+                values,
+                hashes: SmallVec::new(),
+            },
         }
     }
 
     pub(super) fn matches(&mut self, block: &BloomFilterStatistics) -> Result<bool> {
         let sbbf = &block.bloom_filter;
 
-        match self.query {
-            BloomFilterQuery::IsNull() => {
-                // Use the has_null information to determine if this block contains nulls
-                Ok(block.has_null)
-            }
-            BloomFilterQuery::Equals(target) => {
-                if let Some(hash) = self.equals_hash {
-                    return Ok(sbbf.check_hash(hash));
-                }
+        match self {
+            Self::ZoneHasNull => Ok(block.has_null),
+            Self::Equals(hash) => Ok(sbbf.check_hash(*hash)),
+            Self::PrepareEquals(target) => {
+                let target = *target;
                 if target.is_null() {
+                    *self = Self::ZoneHasNull;
                     return Ok(block.has_null);
                 }
 
@@ -86,16 +90,16 @@ impl<'a> BloomFilterProbe<'a> {
                         ));
                     }
                 };
-                self.equals_hash = Some(hash);
+                *self = Self::Equals(hash);
                 Ok(sbbf.check_hash(hash))
             }
-            BloomFilterQuery::IsIn(values) => {
+            Self::In { values, hashes } => {
                 let matches =
                     |hash: Option<u64>| hash.map_or(block.has_null, |hash| sbbf.check_hash(hash));
-                if self.in_hashes.iter().copied().any(matches) {
+                if hashes.iter().copied().any(matches) {
                     return Ok(true);
                 }
-                let start = self.in_hashes.len();
+                let start = hashes.len();
                 if start == values.len() {
                     return Ok(false);
                 }
@@ -103,7 +107,7 @@ impl<'a> BloomFilterProbe<'a> {
                 macro_rules! check_values {
                     ($array:expr, $hash:expr) => {
                         check_remaining(
-                            &mut self.in_hashes,
+                            hashes,
                             $array.iter().skip(start).map(|value| value.map($hash)),
                             matches,
                         )
@@ -243,9 +247,15 @@ mod tests {
         let mut first = zone.clone();
         first.has_null = true;
         assert!(probe.matches(&first).unwrap());
-        assert_eq!(probe.in_hashes.as_slice(), &[None]);
+        let BloomFilterProbe::In { hashes, .. } = &probe else {
+            panic!("expected an IN probe");
+        };
+        assert_eq!(hashes.as_slice(), &[None]);
         assert_eq!(probe.matches(&zone).unwrap(), match_at.is_some());
-        assert_eq!(probe.in_hashes.len(), MAX_CACHED_IN_VALUES);
+        let BloomFilterProbe::In { hashes, .. } = &probe else {
+            panic!("expected an IN probe");
+        };
+        assert_eq!(hashes.len(), MAX_CACHED_IN_VALUES);
         assert_eq!(probe.matches(&zone).unwrap(), match_at.is_some());
     }
 }

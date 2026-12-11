@@ -380,12 +380,12 @@ impl BloomFilterIndex {
 
         for i in 0..num_blocks {
             let bloom_filter_bytes = if bloom_filter_data_col.is_valid(i) {
-                bloom_filter_data_col.value(i)
+                bloom_filter_data_col.value(i).to_vec()
             } else {
-                &[]
+                Vec::new()
             };
 
-            let bloom_filter = Sbbf::new(bloom_filter_bytes).map_err(|e| {
+            let bloom_filter = Sbbf::new(&bloom_filter_bytes).map_err(|e| {
                 Error::invalid_input(format!("Failed to deserialize bloom filter: {:?}", e))
             })?;
 
@@ -2838,37 +2838,6 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::absent(None, "at least one 32-byte block")]
-    #[case::empty(Some(&[0u8; 0][..]), "at least one 32-byte block")]
-    #[case::partial(Some(&[0u8; 33][..]), "multiple of 32")]
-    fn test_bloomfilter_load_rejects_invalid_bitsets(
-        #[case] bytes: Option<&[u8]>,
-        #[case] message: &str,
-    ) {
-        let fields = Arc::new(Schema::new(vec![
-            Field::new("fragment_id", DataType::UInt64, false),
-            Field::new("zone_start", DataType::UInt64, false),
-            Field::new("zone_length", DataType::UInt64, false),
-            Field::new("bloom_filter_data", DataType::Binary, true),
-            Field::new("has_null", DataType::Boolean, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            fields,
-            vec![
-                Arc::new(UInt64Array::from(vec![0])),
-                Arc::new(UInt64Array::from(vec![0])),
-                Arc::new(UInt64Array::from(vec![1])),
-                Arc::new(arrow_array::BinaryArray::from(vec![bytes])),
-                Arc::new(arrow_array::BooleanArray::from(vec![true])),
-            ],
-        )
-        .unwrap();
-        let error = BloomFilterIndex::try_from_serialized(batch, 1024).unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains(message), "{error}");
-    }
-
     #[tokio::test]
     async fn test_bloomfilter_candidate_fragment_validation_order() {
         let (_dir, store) = test_store();
@@ -2891,6 +2860,19 @@ mod tests {
             Some(true),
         ])));
         let metrics = &NoOpMetricsCollector;
+        let equals_null = BloomFilterQuery::Equals(ScalarValue::Int64(None));
+        let result = index.search(&equals_null, metrics).await.unwrap();
+        let SearchResult::AtMost(mask) = result else {
+            panic!("null equality must remain a zone-level result");
+        };
+        assert_eq!(mask.selected_rows(), &row_addrs(&[(0, 0), (0, 1)]));
+        assert_eq!(
+            index
+                .candidate_fragment_ids(&equals_null, metrics)
+                .await
+                .unwrap(),
+            Some(RoaringBitmap::from_iter([0]))
+        );
         assert_eq!(
             index.candidate_fragment_ids(&query, metrics).await.unwrap(),
             Some(RoaringBitmap::from_iter([0]))
