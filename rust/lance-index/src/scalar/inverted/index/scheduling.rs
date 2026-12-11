@@ -8,6 +8,7 @@ use futures::{Stream, TryStreamExt};
 use lance_core::{Result, utils::tokio::spawn_cpu};
 
 use super::format::{DEFAULT_FTS_SEARCH_CHUNK, configured_fts_search_chunk};
+use crate::scalar::inverted::FtsSearchResults;
 
 // A large partition can retain much more position data than a small one. Bound
 // the data queued with each CPU task independently of the partition count.
@@ -82,20 +83,45 @@ where
 
 /// Consume ready inputs before unrelated reads finish. The caller retains its
 /// original bounded I/O window; at most two CPU batches and one pending input
-/// are retained here. The byte target bounds queued cache references, not RSS
-/// or the upstream decoder's working memory.
+/// are retained here. The byte target measures inputs after fetch yields them.
+/// Source reads, Arrow decode, and compaction can allocate before that point.
+/// Scored output is accumulated separately until the caller consumes it.
 pub(super) async fn score_ready_partitions<T, R, S, W, F>(
     loads: S,
     chunk_size: usize,
     weight: W,
     score: F,
-) -> Result<Vec<R>>
+) -> Result<FtsSearchResults<R>>
 where
     T: Send + 'static,
     R: Send + 'static,
     S: Stream<Item = Result<T>>,
     W: Fn(&T) -> usize,
-    F: Fn(Vec<T>) -> Result<Vec<R>> + Clone + Send + 'static,
+    F: Fn(Vec<T>) -> Result<FtsSearchResults<R>> + Clone + Send + 'static,
+{
+    let batches = score_ready_batches(loads, chunk_size, weight, score);
+    futures::pin_mut!(batches);
+    let Some(mut output) = batches.try_next().await? else {
+        return Ok(FtsSearchResults::unaccounted(Vec::new()));
+    };
+    while let Some(batch) = batches.try_next().await? {
+        output.append(batch)?;
+    }
+    Ok(output)
+}
+
+fn score_ready_batches<T, R, S, W, F>(
+    loads: S,
+    chunk_size: usize,
+    weight: W,
+    score: F,
+) -> impl Stream<Item = Result<R>>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    S: Stream<Item = Result<T>>,
+    W: Fn(&T) -> usize,
+    F: Fn(Vec<T>) -> Result<R> + Clone + Send + 'static,
 {
     ready_scoring_chunks(loads, chunk_size, SCORING_BATCH_BYTES, weight)
         .map_ok(move |loaded| {
@@ -103,8 +129,6 @@ where
             async move { spawn_cpu(move || score(loaded)).await }
         })
         .try_buffer_unordered(2)
-        .try_concat()
-        .await
 }
 
 /// Preserve the original partition-load window when scoring batches shrink.
@@ -168,8 +192,36 @@ impl Drop for SearchGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{sync::Arc, time::Duration};
+
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use futures::StreamExt;
+    use tokio::sync::{Notify, oneshot};
+
+    use super::super::search_candidates::{
+        PartitionCandidates, rescore_partition_candidates_with_memory,
+    };
+    use super::super::{DocCandidate, DocId, MemBM25Scorer, Scorer};
+    use super::*;
+    use crate::scalar::inverted::FtsSearchMemory;
+
+    async fn score_ready_partitions<T, R, S, W, F>(
+        loads: S,
+        chunk_size: usize,
+        weight: W,
+        score: F,
+    ) -> Result<Vec<R>>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        S: Stream<Item = Result<T>>,
+        W: Fn(&T) -> usize,
+        F: Fn(Vec<T>) -> Result<Vec<R>> + Clone + Send + 'static,
+    {
+        score_ready_batches(loads, chunk_size, weight, score)
+            .try_concat()
+            .await
+    }
 
     #[tokio::test]
     async fn ready_partition_releases_before_pending_load() {
@@ -232,6 +284,96 @@ mod tests {
         assert_eq!(result, (0..33).collect::<Vec<_>>());
         assert!(peak.load(Ordering::Relaxed) <= 8);
         assert_eq!(live.load(Ordering::Relaxed), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::consume(false)]
+    #[case::cancel(true)]
+    #[tokio::test]
+    async fn scored_partition_keeps_output_reserved_until_drop(#[case] cancel: bool) {
+        struct NotifyOnDrop(Arc<Notify>);
+
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        struct ScoredPartition {
+            rows: FtsSearchResults<(DocId, f32)>,
+            _released: NotifyOnDrop,
+        }
+
+        let doc_id = DocId::new(0);
+        let scorer = MemBM25Scorer::new(2, 1, Default::default());
+        let expected_score = scorer.doc_weight(2, 2);
+        let partition = PartitionCandidates {
+            idf_by_position: vec![1.0],
+            grouped_expansions: Vec::new(),
+            candidates: vec![DocCandidate {
+                document: doc_id,
+                freqs: vec![(0, 2)],
+                doc_length: 2,
+            }],
+        };
+        let (finish_loading, pending_load) = oneshot::channel::<()>();
+        let loads = futures::stream::iter([Ok(partition)])
+            .chain(futures::stream::once(pending_load).filter_map(|_| std::future::ready(None)));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let produced = Arc::new(Notify::new());
+        let released = Arc::new(Notify::new());
+        let mut scoring = Box::pin(super::score_ready_partitions(loads, 1, |_| 1, {
+            let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+            let produced = produced.clone();
+            let released = released.clone();
+            move |mut partitions| {
+                let rows = rescore_partition_candidates_with_memory(
+                    partitions.pop().unwrap(),
+                    &scorer,
+                    Some(memory.as_ref()),
+                    None,
+                    None,
+                )?;
+                let output = ScoredPartition {
+                    rows,
+                    _released: NotifyOnDrop(released.clone()),
+                };
+                produced.notify_one();
+                Ok(FtsSearchResults::unaccounted(vec![output]))
+            }
+        }));
+
+        let timeout = Duration::from_secs(10);
+        tokio::time::timeout(timeout, async {
+            tokio::select! {
+                _ = produced.notified() => {},
+                _ = &mut scoring => panic!("scoring finished while an input was pending"),
+            }
+        })
+        .await
+        .expect("the ready partition must score before the pending input finishes");
+        assert!(pool.reserved() > 0);
+
+        if cancel {
+            drop(scoring);
+        } else {
+            finish_loading.send(()).unwrap();
+            let output = tokio::time::timeout(timeout, scoring)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].rows.rows, [(doc_id, expected_score)]);
+            assert_eq!(
+                pool.reserved(),
+                output[0].rows.rows.capacity() * std::mem::size_of::<(DocId, f32)>()
+            );
+            drop(output);
+        }
+        tokio::time::timeout(timeout, released.notified())
+            .await
+            .expect("the output must release its reservation after consumption or cancellation");
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

@@ -14,21 +14,23 @@ use crate::index::frag_reuse::{
     open_frag_reuse_index,
 };
 use crate::index::frag_reuse_reader::{CachedMapping, open_mapping};
+use crate::index::loading::DatasetIndexInternalExt;
 use crate::{Dataset, index};
-use async_trait::async_trait;
 use lance_core::Error;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_derive::async_trait;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 #[cfg(test)]
 use lance_index::frag_reuse::FragDigest;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::{
     BatchRowIdRemapper, DEFAULT_MATERIALIZATION_BUDGET_BYTES, RemapUnavailable, RowAddrTranslator,
 };
 #[cfg(test)]
 use lance_table::format::Fragment;
-use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
+use lance_table::format::{IndexDetailsType, IndexMetadata};
 #[cfg(test)]
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
@@ -172,6 +174,20 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(bitmap) = &mut bitmap_after_remap
+        && index::fts_covering::stored_fields(&curr_index_meta).is_some()
+    {
+        // Validate both indexed and carried columns on each side of every
+        // compact. Withdraw destinations whose source files changed in place.
+        let fresh = index::provenance::fresh_fragments(
+            dataset,
+            &frag_reuse_index,
+            std::slice::from_ref(&curr_index_meta),
+        )
+        .await?;
+        *bitmap &= fresh;
+    }
+
     // Apply the compact version chain directly while rebuilding the index. The
     // remapper passes intermediate moved addresses into later FRI versions and
     // leaves missing mappings unchanged, so no composed per-row map is needed.
@@ -203,16 +219,41 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
     };
 
     let new_index_meta = match remap_result {
-        // Nothing to commit: either the composed remap emptied the index (every
-        // row deleted), matching the prior per-version behavior, or
-        // `index::remap::remap_index` withdrew a covered index it cannot carry payload
-        // through. Either way the existing entry is left untouched.
-        //
-        // The withdrawal case is unreachable here today: the only caller is
-        // `remap_column_index`, which refuses a covered index first. Compaction
-        // reaches that withdrawal through `DatasetIndexRemapper`, which handles
-        // `RemapResult::Drop` in `dataset/index.rs` rather than through here.
-        RemapResult::Drop => return Ok(()),
+        RemapResult::Drop => {
+            let can_rebuild = dataset.manifest.uses_stable_row_ids()
+                && matches!(
+                    curr_index_meta
+                        .index_details
+                        .as_ref()
+                        .and_then(|details| IndexDetailsType::from_url(&details.type_url)),
+                    Some(IndexDetailsType::BloomFilter | IndexDetailsType::ZoneMap)
+                );
+            let Some(bitmap) = bitmap_after_remap.filter(|_| can_rebuild) else {
+                return Ok(());
+            };
+            // Zones cannot be remapped in place. Leaving the segment untouched
+            // would pin the history even after an explicit remap-and-cleanup
+            // pass. Rebuild only its live coverage, preserving its settings.
+            let coverage = bitmap & dataset.fragment_bitmap().as_ref();
+            let column = dataset.schema().field_path(curr_index_meta.fields[0])?;
+            let scalar_index = dataset
+                .open_scalar_index(&column, index_id, &NoOpMetricsCollector)
+                .await?;
+            let params = scalar_index.derive_index_params()?;
+            let rebuilt = dataset
+                .create_index_builder(&[&column], scalar_index.index_type(), &params)
+                .name(curr_index_meta.name.clone())
+                .replace(true)
+                .fragments(coverage.iter().collect())
+                .execute_uncommitted()
+                .await?;
+            IndexMetadata {
+                created_at: curr_index_meta.created_at,
+                clustering_id: curr_index_meta.clustering_id,
+                metadata: curr_index_meta.metadata.clone(),
+                ..rebuilt
+            }
+        }
         RemapResult::Keep(new_id) => IndexMetadata {
             uuid: new_id,
             name: curr_index_meta.name.clone(),
@@ -227,6 +268,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             files: curr_index_meta.files.clone(),
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
+            local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
         },
         RemapResult::Remapped(remapped_index) => IndexMetadata {
             uuid: remapped_index.new_id,
@@ -242,6 +284,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             files: remapped_index.files,
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
+            local_fragment_aliases: Default::default(),
         },
     };
 
@@ -946,6 +989,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             files: curr_index_meta.files.clone(),
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
+            local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
         },
         RemapResult::Remapped(remapped_index) => IndexMetadata {
             uuid: remapped_index.new_id,
@@ -961,6 +1005,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             files: remapped_index.files,
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
+            local_fragment_aliases: Default::default(),
         },
     };
 
@@ -983,9 +1028,14 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
 /// Remap every stored segment of the index named `name` (default
 /// `{column}_idx`) on `columns[0]` through the fragment reuse history.
 ///
+/// With stable row IDs and an untagged compaction history, Bloom filter and
+/// ZoneMap segments are rebuilt over their live coverage using their existing
+/// settings, since their zones cannot be remapped in place.
+///
 /// Segments are visited in manifest order and each one is committed on its
-/// own, so the manifest may advance several times in one call. A segment that
-/// is already caught up, blocked by a partial compaction, withdrawn or without
+/// own, so the manifest may advance several times in one call. Segments that
+/// disappear when a commit rebases over concurrent changes are skipped. A
+/// segment that is already caught up, blocked by a partial compaction, withdrawn or without
 /// coverage, bitmap-less, over the remap budget or of a type this build cannot
 /// remap is skipped with a log and the pass continues. Corrupt metadata, a
 /// history this build cannot interpret, and I/O or translation failures return
@@ -1010,9 +1060,8 @@ pub async fn remap_column_index(
 
     let index_name = name.unwrap_or(format!("{column}_idx"));
 
-    // Every stored segment of the name is visited. A committed remap appends
-    // its replacement at the end of the list and the per-segment remap
-    // re-reads the manifest by uuid, so the uuids taken here stay valid.
+    // Snapshot every stored segment of the name. A committed remap appends
+    // its replacement, but rebasing can also remove a sibling in this snapshot.
     // Tagged tables resolve from the stored list: the query listing may
     // exclude a straddled segment that maintenance must still reach.
     let tagged = crate::index::loading::load_all_indices(dataset)
@@ -1047,7 +1096,8 @@ pub async fn remap_column_index(
                 index_name, index.fields, index.covering_fields, field.id
             )));
         }
-        if !index.covering_fields.is_empty() {
+        if !index.covering_fields.is_empty() && index::fts_covering::stored_fields(index).is_none()
+        {
             // Same rule as `optimize_indices`, and for the same reason: no
             // index type carries the declared payload through a remap, so the
             // result would still claim values its storage does not hold. The
@@ -1063,6 +1113,22 @@ pub async fn remap_column_index(
     }
 
     for index in &segments {
+        // An earlier remap may have rebased over a concurrent update that
+        // pruned this segment. Check stored metadata, since the query listing
+        // may hide a tagged segment that maintenance still needs to visit.
+        if !crate::index::loading::load_all_indices(dataset)
+            .await?
+            .iter()
+            .any(|current| current.uuid == index.uuid)
+        {
+            log::info!(
+                "Skipping remap of index {} ({}): segment is absent from manifest version {}",
+                index.name,
+                index.uuid,
+                dataset.manifest.version
+            );
+            continue;
+        }
         if tagged {
             remap_index_tagged(dataset, &index.uuid).await?;
         } else {
@@ -1075,6 +1141,9 @@ pub async fn remap_column_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::WriteParams;
+    use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::index::frag_reuse::build_frag_reuse_index_metadata;
     use crate::index::loading::DatasetIndexInternalExt;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
@@ -1085,6 +1154,181 @@ mod tests {
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::scalar::ScalarIndexParams;
     use roaring::RoaringBitmap;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::bloom_filter(IndexType::BloomFilter)]
+    #[case::zone_map(IndexType::ZoneMap)]
+    #[case::btree(IndexType::BTree)]
+    #[tokio::test]
+    async fn test_remap_drains_stable_row_id_history(
+        #[case] index_type: IndexType,
+        #[values(false, true)] concurrent: bool,
+    ) {
+        let params = match index_type {
+            IndexType::BloomFilter => ScalarIndexParams::default()
+                .with_params(&serde_json::json!({"number_of_items": 2, "probability": 0.01})),
+            IndexType::ZoneMap => {
+                ScalarIndexParams::default().with_params(&serde_json::json!({"rows_per_zone": 2}))
+            }
+            _ => ScalarIndexParams::default(),
+        };
+        let batch = arrow_array::record_batch!(
+            (
+                "i",
+                Int32,
+                [
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(4),
+                    Some(5),
+                    None,
+                    Some(7),
+                    Some(8),
+                    Some(9),
+                    None,
+                    Some(11)
+                ]
+            ),
+            (
+                "category",
+                Utf8,
+                ["a", "b", "a", "b", "a", "b", "a", "b", "a", "b", "a", "b"]
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            arrow_array::RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 3);
+        dataset
+            .create_index(
+                &["category"],
+                IndexType::Bitmap,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let mut stale = dataset.clone();
+        if !concurrent {
+            dataset
+                .create_index(&["i"], index_type, None, &params, true)
+                .await
+                .unwrap();
+        }
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        if concurrent {
+            stale
+                .create_index(&["i"], index_type, None, &params, true)
+                .await
+                .unwrap();
+            dataset.checkout_latest().await.unwrap();
+        }
+
+        let indexed_fragments = dataset.fragment_bitmap().as_ref().clone();
+        let original_params = dataset
+            .open_scalar_index(
+                "i",
+                &dataset.load_indices_by_name("i_idx").await.unwrap()[0].uuid,
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+            .derive_index_params()
+            .unwrap();
+        let appended = batch.slice(4, 4);
+        dataset
+            .append(
+                arrow_array::RecordBatchIterator::new([Ok(appended)], batch.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Remapping a sibling first persists the derived coverage of i_idx.
+        for column in ["category", "i"] {
+            remap_column_index(&mut dataset, &[column], None)
+                .await
+                .unwrap();
+        }
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert!(
+            dataset
+                .frag_reuse_index()
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        let remapped = &dataset.load_indices_by_name("i_idx").await.unwrap()[0];
+        assert_eq!(remapped.fragment_bitmap.as_ref(), Some(&indexed_fragments));
+        let remapped_params = dataset
+            .open_scalar_index("i", &remapped.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .derive_index_params()
+            .unwrap();
+        assert_eq!(remapped_params.params, original_params.params);
+
+        // With the history gone, index results must still match a full scan,
+        // including an all-null source fragment and mixed-null fragments.
+        let plan = dataset
+            .scan()
+            .filter("i = 4")
+            .unwrap()
+            .explain_plan(false)
+            .await
+            .unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        for predicate in ["i = 4", "i = 8", "i = 999", "i IS NULL", "category = 'a'"] {
+            let actual = dataset
+                .scan()
+                .filter(predicate)
+                .unwrap()
+                .with_row_id()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let expected = dataset
+                .scan()
+                .use_scalar_index(false)
+                .filter(predicate)
+                .unwrap()
+                .with_row_id()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(actual, expected, "{predicate}");
+        }
+
+        dataset.delete("category = 'a'").await.unwrap();
+        let metrics = compact_files(&mut dataset, CompactionOptions::default(), None)
+            .await
+            .unwrap();
+        assert!(metrics.fragments_removed > 0);
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 8);
+    }
 
     /// A-rows: per-segment eligibility of the tagged remap walk.
     mod tagged_remap_plan {
@@ -3573,9 +3817,8 @@ mod tests {
             let destination = v0_destination(&legacy[0]);
             let stamp = legacy[0].dataset_version;
             let segment = stored_index(&dataset, "i_idx").await;
-            // v0 swaps the segment's bitmap to the destination as it loads
-            // the indices (the manifest still says the sources until the
-            // next commit persists the swap) ...
+            // The v0 listing projects fragments through FRI. The manifest
+            // and physical index keep the source fragments.
             assert_eq!(
                 segment.fragment_bitmap.clone().unwrap(),
                 RoaringBitmap::from_iter([0, 1, 2, 3])
@@ -3584,8 +3827,7 @@ mod tests {
                 loaded_bitmap(&dataset, "i_idx").await,
                 RoaringBitmap::from_iter([0, 1, destination])
             );
-            // ... while the file still addresses the sources, and the
-            // segment predates the compaction's stamp.
+            // The segment predates the compaction's stamp.
             assert_eq!(
                 raw_file_fragments_for(&dataset, &segment, 100).await,
                 vec![2]
@@ -3596,12 +3838,12 @@ mod tests {
             );
             assert!(segment.dataset_version < stamp);
 
-            // The upgrade's commits persist the swap; the file is unchanged.
+            // The upgrade preserves the sources alongside the legacy mapping.
             let (dataset, _) = Box::pin(upgrade_via_unindexed_partition(dataset)).await;
             let segment = stored_index(&dataset, "i_idx").await;
             assert_eq!(
                 segment.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
+                RoaringBitmap::from_iter([0, 1, 2, 3])
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &segment, 100).await,
@@ -3624,7 +3866,6 @@ mod tests {
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
         async fn legacy_watermark_equality_preserves_indexed_rows() {
-            use crate::dataset::transaction::{Operation, Transaction};
             let dir = tempfile::tempdir().unwrap();
             let uri = dir.path().to_str().unwrap();
             let (mut dataset, destination, stamp, before) =
@@ -3633,23 +3874,23 @@ mod tests {
             // Model the watermark boundary: the old file still holds source
             // addresses and its build version equals the rewrite's preceding
             // version. Metadata only; the file is untouched.
-            let mut boundary = before.clone();
-            boundary.dataset_version = stamp;
-            dataset
-                .apply_commit(
-                    Transaction::new(
-                        dataset.manifest.version,
-                        Operation::CreateIndex {
-                            new_indices: vec![boundary],
-                            removed_indices: vec![before],
-                        },
-                        None,
-                    ),
-                    &Default::default(),
-                    &Default::default(),
-                )
+            // Older writers persisted the projection. Install that legacy
+            // form directly so the fixture does not depend on republishing it.
+            let mut indices = dataset
+                .table_view()
+                .to_table()
+                .load_index_metadata()
                 .await
+                .unwrap()
+                .as_ref()
+                .clone();
+            let boundary = indices
+                .iter_mut()
+                .find(|entry| entry.uuid == before.uuid)
                 .unwrap();
+            boundary.dataset_version = stamp;
+            boundary.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1, destination]));
+            crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
             assert_eq!(stored_index(&dataset, "i_idx").await.dataset_version, stamp);
             assert_eq!(
                 raw_file_fragments_for(&dataset, &stored_index(&dataset, "i_idx").await, 100).await,
@@ -3684,7 +3925,10 @@ mod tests {
             assert_ne!(after.uuid, before.uuid);
             assert!(after.dataset_version > before.dataset_version);
             assert!(after.dataset_version >= stamp);
-            assert_eq!(after.fragment_bitmap, before.fragment_bitmap);
+            assert_eq!(
+                after.fragment_bitmap,
+                Some(RoaringBitmap::from_iter([0, 1, destination]))
+            );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &after, 100).await,
                 vec![destination]
@@ -3791,8 +4035,8 @@ mod tests {
 
         /// T5: two deferred v0 rounds before the upgrade (the second bins
         /// the first destination with the other indexed fragments), then a
-        /// partition of the final destination. Both swaps are unwound,
-        /// newest first, before planning, and both legacy versions retire.
+        /// partition of the final destination. The remap follows both legacy
+        /// mappings and both versions retire.
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
         async fn two_v0_deferred_rounds_are_unwound_before_a_later_partition() {
@@ -3828,7 +4072,7 @@ mod tests {
             let before = stored_index(&dataset, "i_idx").await;
             assert_eq!(
                 before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([second])
+                RoaringBitmap::from_iter([0, 1, 2, 3])
             );
             assert!(before.dataset_version < legacy[0].dataset_version);
             // The file still holds the original addresses of both rounds.
@@ -3899,8 +4143,8 @@ mod tests {
             let destination = dataset.fragments().last().unwrap().id as u32;
             let before = stored_index(&dataset, "i_idx").await;
             assert_eq!(
-                before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
+                before.fragment_bitmap,
+                Some(RoaringBitmap::from_iter([0, 1, destination]))
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &before, 100).await,
@@ -4089,10 +4333,7 @@ mod tests {
             let dataset = commit_stable_partition(dataset, &pair, 10).await;
             let before = stored_index(&dataset, "vec_idx").await;
             assert_eq!(before.uuid, original.uuid);
-            assert_eq!(
-                before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
-            );
+            assert_eq!(before.fragment_bitmap, original.fragment_bitmap);
             let mut dataset = commit_stable_partition(dataset, &[destination as u64], 20).await;
 
             remap_column_index(&mut dataset, &["vec"], Some("vec_idx".into()))
@@ -5065,7 +5306,10 @@ mod tests {
             .await
             .unwrap();
 
-        let reopened = Dataset::open(&clone_uri).await.unwrap();
+        let reopened = crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap();
         let kept = reopened.load_index_by_name("i_idx").await.unwrap().unwrap();
         assert_eq!(kept.uuid, cloned_index.uuid);
         assert!(kept.dataset_version > cloned_index.dataset_version);

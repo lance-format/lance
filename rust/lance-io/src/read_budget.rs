@@ -25,7 +25,7 @@
 
 use std::any::Any;
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -89,6 +89,8 @@ pub struct ReadMemoryBudget {
     units_per_limit: u64,
     state: Mutex<BudgetState>,
     notify: Notify,
+    /// Wakes execution owners when a query acquires the overdraft.
+    overdraft_acquired: Notify,
     /// Total time admissions spent waiting for memory, in nanoseconds.
     waited_nanos: AtomicU64,
     /// Bytes reservations grew by after they were admitted.
@@ -157,7 +159,7 @@ struct BudgetState {
     counter: Box<dyn ByteCounter>,
     peak_reserved: u64,
     /// The query holding the overdraft and the number of its reservations it covers.
-    overdraft: Option<(QueryId, usize)>,
+    overdraft: Option<ActiveOverdraft>,
     /// Readers waiting while they hold nothing, so their consumers wait on
     /// them, oldest first.
     stuck: VecDeque<StuckReader>,
@@ -180,6 +182,12 @@ impl Default for BudgetState {
     }
 }
 
+struct ActiveOverdraft {
+    query: QueryId,
+    reservations: usize,
+    hold: ReadOverdraft,
+}
+
 struct StuckReader {
     id: u64,
     query: QueryId,
@@ -194,7 +202,7 @@ impl BudgetState {
             || self
                 .overdraft
                 .as_ref()
-                .is_none_or(|(holder, _)| holder == query)
+                .is_none_or(|overdraft| overdraft.query == *query)
     }
 
     /// The oldest stuck reader that can be admitted now, which freed memory
@@ -223,7 +231,7 @@ impl BudgetState {
     }
 
     fn holds_overdraft(&self, query: &QueryId) -> bool {
-        matches!(&self.overdraft, Some((holder, _)) if holder == query)
+        matches!(&self.overdraft, Some(overdraft) if overdraft.query == *query)
     }
 
     /// Whether a first unit of `query`'s reader, stuck as `own` if at all,
@@ -244,8 +252,13 @@ impl BudgetState {
 
     /// Counts one more reservation of `query` under the overdraft.
     fn cover_overdraft(&mut self, query: &QueryId) {
-        let covered = self.overdraft.as_ref().map_or(0, |(_, covered)| *covered);
-        self.overdraft = Some((query.clone(), covered + 1));
+        let overdraft = self.overdraft.get_or_insert_with(|| ActiveOverdraft {
+            query: query.clone(),
+            reservations: 0,
+            hold: ReadOverdraft(Arc::default()),
+        });
+        debug_assert_eq!(&overdraft.query, query);
+        overdraft.reservations += 1;
     }
 
     fn reserved(&self) -> u64 {
@@ -269,9 +282,41 @@ impl ReadMemoryBudget {
             units_per_limit: DEFAULT_UNITS_PER_LIMIT,
             state: Mutex::default(),
             notify: Notify::new(),
+            overdraft_acquired: Notify::new(),
             waited_nanos: AtomicU64::new(0),
             grown_bytes: AtomicU64::new(0),
             overdrawn_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Wait until `query` holds the overdraft and observe that individual hold.
+    ///
+    /// A stream owner can watch this while delivering results and cancel its
+    /// own stalled execution. Dropping the stream lets its reads and buffered
+    /// batches release their reservations. The overdraft stays held for as
+    /// long as any reservation from it is still live.
+    ///
+    /// ```
+    /// # use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+    /// # async fn example(budget: &ReadMemoryBudget, query: &QueryId) {
+    /// let hold = budget.wait_for_overdraft(query).await;
+    /// hold.released().await;
+    /// # }
+    /// ```
+    pub async fn wait_for_overdraft(&self, query: &QueryId) -> ReadOverdraft {
+        loop {
+            let acquired = self.overdraft_acquired.notified();
+            if let Some(overdraft) = self
+                .state
+                .lock()
+                .unwrap()
+                .overdraft
+                .as_ref()
+                .filter(|overdraft| overdraft.query == *query)
+            {
+                return overdraft.hold.clone();
+            }
+            acquired.await;
         }
     }
 
@@ -344,6 +389,36 @@ impl ReadMemoryBudget {
             queue: Mutex::default(),
             turn: Notify::new(),
         }))
+    }
+}
+
+/// Observation of one query's overdraft hold. Keeping or dropping this handle
+/// does not affect admission, the overdraft, or the reserved bytes.
+#[derive(Clone)]
+pub struct ReadOverdraft(Arc<OverdraftRelease>);
+
+#[derive(Default)]
+struct OverdraftRelease {
+    released: AtomicBool,
+    notify: Notify,
+}
+
+impl ReadOverdraft {
+    /// Whether any reservation from this hold is still live.
+    pub fn is_held(&self) -> bool {
+        !self.0.released.load(Ordering::Acquire)
+    }
+
+    /// Wait until the last reservation from this hold is dropped. A subsequent
+    /// overdraft acquired by the same query is a separate hold.
+    pub async fn released(&self) {
+        loop {
+            let released = self.0.notify.notified();
+            if !self.is_held() {
+                return;
+            }
+            released.await;
+        }
     }
 }
 
@@ -533,6 +608,7 @@ impl Admission {
                         .then_some(false)
                 };
                 if let Some(overdraft) = grant {
+                    let acquired_overdraft = overdraft && state.overdraft.is_none();
                     if overdraft {
                         budget.overdrawn_bytes.fetch_add(bytes, Ordering::Relaxed);
                     }
@@ -549,6 +625,9 @@ impl Admission {
                     let waiting = state.waiters > 0;
                     drop(queue);
                     drop(state);
+                    if acquired_overdraft {
+                        budget.overdraft_acquired.notify_waiters();
+                    }
                     // The reader's next admission is now first in its line.
                     reader.turn.notify_waiters();
                     // Readers that left freed memory to this one while it was
@@ -607,7 +686,7 @@ impl Admission {
                     state.stuck.len(),
                     match &state.overdraft {
                         None => "no query",
-                        Some((query, _)) if *query == reader.query => "this query",
+                        Some(overdraft) if overdraft.query == reader.query => "this query",
                         Some(_) => "another query",
                     },
                 );
@@ -728,14 +807,24 @@ impl Drop for Reservation {
         let bytes = self.bytes.load(Ordering::Relaxed);
         state.remove(bytes);
         reader.queue.lock().unwrap().held -= bytes;
+        let mut released = None;
         if self.overdraft {
-            state.overdraft = match state.overdraft.take() {
-                Some((query, covered)) if covered > 1 => Some((query, covered - 1)),
-                _ => None,
-            };
+            match state.overdraft.as_mut() {
+                Some(overdraft) if overdraft.reservations > 1 => {
+                    overdraft.reservations -= 1;
+                }
+                Some(overdraft) => {
+                    overdraft.hold.0.released.store(true, Ordering::Release);
+                    released = state.overdraft.take();
+                }
+                None => debug_assert!(false, "overdrawn reservation without an active overdraft"),
+            }
         }
         let waiting = state.waiters > 0;
         drop(state);
+        if let Some(overdraft) = released {
+            overdraft.hold.0.notify.notify_waiters();
+        }
         if waiting {
             reader.budget.notify.notify_waiters();
         }
@@ -980,18 +1069,33 @@ mod tests {
     #[tokio::test]
     async fn test_one_overdraft_at_a_time() {
         let budget = budget(100);
-        let first = budget
-            .reader(QueryId::unique())
-            .admission()
-            .reserve(500)
-            .await;
-        // Output split off an overdrawn unit keeps the overdraft.
+        let query = QueryId::unique();
+        let next_query = QueryId::unique();
+        let acquired = budget.wait_for_overdraft(&query);
+        let next_acquired = budget.wait_for_overdraft(&next_query);
+        tokio::pin!(acquired, next_acquired);
+        assert!(futures::poll!(&mut acquired).is_pending());
+
+        let first = budget.reader(query.clone()).admission().reserve(500).await;
+        let hold = acquired.await;
+        // Output split off an overdrawn unit keeps both its bytes and the hold.
         let output = first.split_off(50, 0);
         drop(first);
-        // Another query's reader that holds nothing must wait for the overdraft.
-        let waiting = assert_waits(budget.reader(QueryId::unique()).admission(), 200).await;
+        assert_eq!(budget.reserved_bytes(), 50);
+        assert!(hold.is_held());
+        let released = hold.released();
+        tokio::pin!(released);
+        assert!(futures::poll!(&mut released).is_pending());
+        assert!(futures::poll!(&mut next_acquired).is_pending());
+
+        let waiting = budget.reader(next_query.clone()).admission().reserve(200);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
         drop(output);
-        let _second = waiting.await.unwrap();
+        released.await;
+        assert!(!hold.is_held());
+        let _second = waiting.await;
+        assert!(next_acquired.await.is_held());
         assert_eq!(budget.reserved_bytes(), 200);
     }
 

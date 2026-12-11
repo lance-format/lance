@@ -1524,7 +1524,7 @@ impl std::fmt::Display for FailingReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for FailingReadStore {
     async fn put_opts(
         &self,
@@ -2248,7 +2248,7 @@ impl std::fmt::Display for BudgetedFailingReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for BudgetedFailingReadStore {
     async fn put_opts(
         &self,
@@ -3063,7 +3063,7 @@ async fn staged_fts_preserves_stemming_with_direct_commit(
 #[derive(Debug)]
 struct StopBeforeFtsRootMetadata;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_index::progress::IndexBuildProgress for StopBeforeFtsRootMetadata {
     async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> lance_core::Result<()> {
         if stage == "write_merged_metadata" {
@@ -3751,7 +3751,7 @@ impl std::fmt::Display for PhasedFailingReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for PhasedFailingReadStore {
     async fn put_opts(
         &self,

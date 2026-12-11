@@ -133,7 +133,7 @@ impl fmt::Display for DynamicOpenDalStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for DynamicOpenDalStore {
     async fn put_opts(
         &self,
@@ -259,13 +259,13 @@ mod tests {
     };
     use std::time::Duration;
 
-    use async_trait::async_trait;
+    use lance_derive::async_trait;
     use object_store::ObjectStoreExt as _;
     use opendal::{Operator, services::Memory};
 
     use super::*;
     use crate::object_store::ObjectStore;
-    use crate::object_store::providers::opendal::finish_opendal_operator;
+    use crate::object_store::providers::opendal::finish_opendal_store;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
     use crate::object_store::{StorageOptions, StorageOptionsProvider};
 
@@ -274,10 +274,10 @@ mod tests {
         let operator = Operator::new(Memory::default()).map_err(|e| {
             lance_core::Error::invalid_input(format!("Failed to create memory operator: {e:?}"))
         })?;
-        Ok(OpendalStore::new(finish_opendal_operator(
+        Ok(finish_opendal_store(
             operator,
             storage_options.client_max_retries(),
-        )))
+        ))
     }
 
     #[tokio::test]

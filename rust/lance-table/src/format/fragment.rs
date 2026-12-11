@@ -9,6 +9,7 @@ use bytes::Bytes;
 use lance_core::Error;
 use lance_core::deepsize::DeepSizeOf;
 use lance_file::version::ConcreteFileVersion;
+use lance_io::object_store::ObjectStore;
 use lance_io::utils::CachedFileSize;
 use object_store::path::Path;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -32,7 +33,7 @@ use lance_core::error::Result;
 /// A data file is one piece of file storing data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataFile {
-    /// Relative path of the data file to dataset root.
+    /// Path relative to the data directory selected by `base_id`.
     pub path: String,
     /// The ids of fields in this file.
     ///
@@ -128,6 +129,26 @@ impl<'de> Deserialize<'de> for DataFile {
 }
 
 impl DataFile {
+    /// Resolve this manifest path in its data directory using the file's backing store.
+    #[doc(hidden)]
+    pub fn path_in(&self, directory: Path, store: &ObjectStore) -> Path {
+        Self::resolve_path(directory, &self.path, store)
+    }
+
+    /// Resolve a path using the same rules as manifest data files.
+    #[doc(hidden)]
+    pub fn resolve_path(mut directory: Path, path: &str, store: &ObjectStore) -> Path {
+        if path.contains('/') && store.uses_opendal_path_encoding() {
+            // Older OpenDAL adapters decoded a slash in the joined part as
+            // a separator. Use those same nested keys without encoding it.
+            directory.extend(path.split('/'));
+            directory
+        } else {
+            // Native stores retain the escaped separator as part of the key.
+            directory.join(path)
+        }
+    }
+
     /// Create a `DataFile` and encode its exact format version for manifest storage.
     pub fn new(
         path: impl Into<String>,
@@ -632,6 +653,10 @@ impl DeletionFile {
     /// Whether the deletion vector lives in the manifest, so no file exists for it.
     pub fn is_inline(&self) -> bool {
         self.inline.is_some()
+    }
+
+    pub fn uses_derived_path(&self) -> bool {
+        self.path.is_none() && !self.is_inline()
     }
 
     pub fn validate_location(&self) -> Result<()> {

@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Branch retention and cascaded cleanup.
+
+use super::expiry::VersionExpiry;
+use super::inspection::{is_removed_detached_version, read_listed_manifest};
+use super::locations::remove_prefix;
+use super::policy::build_cleanup_operation;
+use super::{
+    CleanupAction, CleanupInspection, CleanupOperation, CleanupRunResult, CleanupTask,
+    DeleteExecution,
+};
+use crate::Dataset;
+use futures::TryStreamExt;
+use futures::future::try_join_all;
+use lance_core::utils::tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS};
+use lance_core::{Error, Result};
+use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
+use lance_table::format::{IndexMetadata, is_detached_version};
+use lance_table::io::commit::ManifestLocation;
+use lance_table::io::deletion::deletion_file_path;
+use lance_table::io::manifest::read_manifest;
+use object_store::path::Path;
+use roaring::RoaringBitmap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
+use tracing::{debug, info, warn};
+
+pub(super) async fn cleanup_cascade_branch_run(
+    mut operation: CleanupOperation<'_>,
+    action: CleanupAction,
+    ignored_manifests: HashSet<Path>,
+    delete_execution: Option<Arc<DeleteExecution>>,
+    managed_scan_permits: Option<Arc<Semaphore>>,
+) -> Result<CleanupRunResult> {
+    operation.policy.clean_referenced_branches = false;
+    operation.policy.error_if_tagged_old_versions = false;
+    if action.deletes_files() {
+        info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&operation.dataset.table_state.uri);
+    }
+    CleanupTask::new_with_ignored_manifests(
+        &operation,
+        action,
+        ignored_manifests,
+        true,
+        false,
+        delete_execution,
+        managed_scan_permits,
+    )?
+    .run()
+    .await
+}
+
+impl<'a> CleanupTask<'a> {
+    pub(super) async fn find_referenced_branches(&self) -> Result<Vec<(String, u64)>> {
+        let current_branch_id = self.dataset.branch_identifier().await?;
+        let all_branches = self.dataset.branches().list().await?;
+        Ok(current_branch_id.collect_referenced_versions(&all_branches))
+    }
+
+    pub(super) async fn expiring_branch_sources(
+        &self,
+        branches: &[(String, u64)],
+        expiry: &VersionExpiry,
+    ) -> Result<HashSet<u64>> {
+        let source_versions: HashSet<_> = branches.iter().map(|(_, version)| *version).collect();
+        let state = &self.dataset.table_state;
+        Ok(
+            try_join_all(source_versions.into_iter().map(|version| async move {
+                let manifest = if version == self.dataset.manifest.version {
+                    Ok(self.dataset.manifest.clone())
+                } else {
+                    async {
+                        let location = state
+                            .commit_handler
+                            .resolve_version_location(
+                                &state.base,
+                                version,
+                                &state.object_store.inner,
+                            )
+                            .await?;
+                        read_manifest(&state.object_store, &location.path, location.size)
+                            .await
+                            .map(Arc::new)
+                    }
+                    .await
+                };
+                match manifest {
+                    Ok(manifest) => {
+                        ensure_can_read_manifest(&manifest)?;
+                        ensure_can_write_manifest(&manifest)?;
+                        Ok(expiry
+                            .is_old(manifest.version, manifest.timestamp())
+                            .then_some(version))
+                    }
+                    Err(error) if error.is_not_found() => Ok(Some(version)),
+                    Err(error) => Err(error),
+                }
+            }))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+
+    pub(super) async fn clean_referenced_branches(
+        &self,
+        referenced_branches: &[(String, u64)],
+    ) -> Result<CleanupRunResult> {
+        let final_result = Mutex::new(CleanupRunResult::default());
+
+        // Group branches by their lineage identifier (BranchIdentifier).
+        // Branches with the same identifier share a lineage and must be cleaned sequentially
+        // to preserve cleanup order. Different lineages can be cleaned concurrently.
+        let mut branches_chains = HashMap::new();
+        for (branch, id) in referenced_branches {
+            branches_chains
+                .entry(*id)
+                .or_insert_with(Vec::new)
+                .push(branch.clone());
+        }
+        let action = self.action;
+        let candidate_file_limit = self.action.candidate_file_limit();
+        let tasks: Vec<_> = branches_chains
+            .values()
+            .map(|branch_chain| {
+                let final_result = &final_result;
+                async move {
+                    for branch in branch_chain {
+                        let branch_dataset = self
+                            .dataset
+                            .checkout_version((branch.as_str(), None))
+                            .await?;
+                        let ignored_manifests =
+                            final_result.lock().unwrap().removed_manifests.clone();
+                        if let Some(operation) = build_cleanup_operation(
+                            &branch_dataset,
+                            branch_dataset.manifest.as_ref(),
+                            true,
+                        )
+                        .await?
+                        {
+                            let result = cleanup_cascade_branch_run(
+                                operation,
+                                action,
+                                ignored_manifests,
+                                self.delete_execution.clone(),
+                                Some(self.managed_scan_permits.clone()),
+                            )
+                            .await?;
+                            final_result
+                                .lock()
+                                .unwrap()
+                                .merge(result, candidate_file_limit);
+                        }
+                    }
+                    Ok::<(), Error>(())
+                }
+            })
+            .collect();
+        try_join_all(tasks).await?;
+        Ok(final_result.into_inner().unwrap())
+    }
+
+    // Retain manifests containing files referenced by descendant branches.
+    // This protects parent branch files that are still needed by child branches.
+    pub(super) async fn retain_branch_lineage_files(
+        &self,
+        inspection: CleanupInspection,
+        referenced_branches: &[(String, u64)],
+        expiring_sources: &HashSet<u64>,
+        removed_branch_manifests: &HashSet<Path>,
+    ) -> Result<CleanupInspection> {
+        let inspection = Mutex::new(inspection);
+        for (branch, root_version_number) in referenced_branches {
+            // Use find_branch to get the branch path directly without checkout.
+            // This avoids creating a dataset instance and prevents manifest deletion
+            // during the retain operation.
+            let branch_location = self.dataset.branch_location().find_branch(Some(branch))?;
+            self.manifest_locations(&branch_location.path)
+                .try_filter(|location| {
+                    future::ready(!removed_branch_manifests.contains(&location.path))
+                })
+                .try_for_each_concurrent(
+                    self.dataset.table_state.object_store.io_parallelism(),
+                    |location| {
+                        self.process_branch_referenced_manifests(
+                            &branch_location.path,
+                            location,
+                            *root_version_number,
+                            expiring_sources.contains(root_version_number),
+                            &inspection,
+                        )
+                    },
+                )
+                .await?;
+        }
+        Ok(inspection.into_inner().unwrap())
+    }
+
+    /// The `_fri/<map_id>/` row maps a branch manifest's tagged FRI entry
+    /// resolves into THIS dataset's base: stable-partition mappings whose
+    /// `base_id` names the parent (a branch clone's relocated entry keeps
+    /// reading the parent's row maps in place). The entry's own details are
+    /// read base-aware, exactly as a reader on the branch would.
+    async fn branch_frag_reuse_parent_map_ids(
+        &self,
+        branch_root: &Path,
+        snapshot: &Dataset,
+        parent_base_ids: &BTreeSet<Option<u32>>,
+        entry: &IndexMetadata,
+    ) -> Result<Vec<String>> {
+        use lance_table::system_index::frag_reuse::ledger::Mapping;
+
+        let details = entry
+            .index_details
+            .as_ref()
+            .filter(|details| details.type_url.ends_with("FragmentReuseIndexDetails"))
+            .ok_or_else(|| Error::index("Index details is not for the fragment reuse index"))?;
+        let content =
+            crate::index::frag_reuse::extract_raw_frag_reuse_content(details, |file| async move {
+                let end = file.offset.checked_add(file.size).ok_or_else(|| {
+                    Error::corrupt_file_named("FRI details", "external FRI range overflow")
+                })?;
+                let directory = if entry.base_id.is_some() {
+                    snapshot.indice_files_dir(entry)?
+                } else {
+                    branch_root.clone().join(crate::dataset::INDICES_DIR)
+                };
+                let store = snapshot.object_store(entry.base_id).await?;
+                let path = directory
+                    .join(entry.uuid.to_string())
+                    .join(file.path.as_str());
+                store
+                    .open(&path)
+                    .await?
+                    .get_range_u64(file.offset..end)
+                    .await
+                    .map_err(Error::from)
+            })
+            .await?;
+        let ledger = crate::index::frag_reuse::decode_frag_reuse_ledger_from_content(
+            entry.index_version,
+            &content,
+        )
+        .await?;
+        if ledger.has_unsupported_transitions() {
+            return Err(Error::not_supported(
+                "the branch's tagged FRI history carries transitions this client cannot interpret",
+            ));
+        }
+        Ok(ledger
+            .transitions()
+            .iter()
+            .filter_map(|transition| match transition.mapping() {
+                Mapping::StablePartition(partition) => partition
+                    .base_id
+                    .filter(|id| parent_base_ids.contains(&Some(*id)))
+                    .map(|_| partition.map_id.clone()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn process_branch_referenced_manifests(
+        &self,
+        branch_root: &Path,
+        location: ManifestLocation,
+        referenced_version: u64,
+        inspect_lineage: bool,
+        inspection: &Mutex<CleanupInspection>,
+    ) -> Result<()> {
+        // Read the index section before a checkout, which may finalize a detached
+        // version and delete the staging copy this location names.
+        let (location, manifest_and_indexes) = read_listed_manifest(
+            &self.dataset.table_state.object_store,
+            location,
+            branch_root,
+            inspect_lineage,
+        )
+        .await;
+        let (manifest, indexes) = match manifest_and_indexes {
+            Ok(manifest_and_indexes) => manifest_and_indexes,
+            Err(error) if is_removed_detached_version(&location, branch_root, &error) => {
+                debug!(target: "lance::dataset::cleanup",
+                    manifest_version = location.version,
+                    manifest_path = %location.path,
+                    "Skipping branch detached manifest removed after it was listed"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let manifest = Arc::new(manifest);
+        let managed_referenced = if inspect_lineage && manifest.has_managed_blobs() {
+            let snapshot = self
+                .dataset
+                .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
+                .await?;
+            self.inspect_managed_blobs(&snapshot, true, inspection)
+                .await?
+        } else {
+            false
+        };
+        let snapshot = self.dataset.with_manifest_view(manifest.clone())?;
+        let parent_base_ids = self.parent_base_ids(&manifest);
+
+        // Resolve tagged FRI references into the parent before taking the
+        // lock (content reads are async). A history this client cannot
+        // interpret disables `_fri/` GC for the whole run: it may reference
+        // parent row maps invisibly.
+        let mut branch_parent_map_ids: Vec<String> = Vec::new();
+        let mut fri_unresolvable = false;
+        for index in indexes.iter() {
+            if index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
+                && index.index_version != 0
+            {
+                match self
+                    .branch_frag_reuse_parent_map_ids(
+                        branch_root,
+                        &snapshot,
+                        &parent_base_ids,
+                        index,
+                    )
+                    .await
+                {
+                    Ok(map_ids) => branch_parent_map_ids.extend(map_ids),
+                    Err(error) if is_detached_version(manifest.version) && error.is_not_found() => {
+                        warn!(target: "lance::dataset::cleanup",
+                            entry_uuid = %index.uuid,
+                            error = %error,
+                            "Skipping a fragment reuse index entry of a branch's detached \
+                             version whose content is missing"
+                        );
+                    }
+                    Err(error) => {
+                        warn!(target: "lance::dataset::cleanup",
+                            entry_uuid = %index.uuid,
+                            error = %error,
+                            "Cannot resolve the row-map references of a branch's fragment \
+                             reuse index entry; skipping _fri garbage collection for this run"
+                        );
+                        fri_unresolvable = true;
+                    }
+                }
+            }
+        }
+
+        let primary_data_dir = Path::from("data");
+        let mut base_data = self.base_data_references(&manifest, true).await?;
+        let external_local_bases: RoaringBitmap = base_data
+            .local_external_data
+            .iter()
+            .map(|((_, id), _)| *id)
+            .collect();
+        let mut inspection = inspection.lock().unwrap();
+        let mut is_referenced = managed_referenced || base_data.skip_local_data_gc;
+        inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
+        inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
+
+        for fragment in manifest.fragments.iter() {
+            for file in fragment.referenced_lance_files() {
+                let directory = file
+                    .base_id
+                    .and_then(|id| base_data.directories.get(&id))
+                    .or_else(|| {
+                        // A configured store has already resolved these directories
+                        // away from the parent. Only inspect possible file aliases.
+                        (parent_base_ids.contains(&file.base_id)
+                            && file
+                                .base_id
+                                .is_none_or(|id| !external_local_bases.contains(id)))
+                        .then_some(&primary_data_dir)
+                    });
+                if let Some(directory) = directory {
+                    base_data.record_data_file(
+                        &mut inspection.referenced_files,
+                        file,
+                        directory,
+                        &self.dataset.table_state.object_store,
+                    )?;
+                    is_referenced = true;
+                }
+            }
+            if inspect_lineage
+                && let Some(del_file) = fragment
+                    .deletion_file
+                    .as_ref()
+                    .filter(|file| !file.is_inline())
+                && parent_base_ids.contains(&del_file.base_id)
+            {
+                let deletion_path =
+                    deletion_file_path(&self.dataset.table_state.base, fragment.id, del_file);
+                let relative_del_path =
+                    remove_prefix(&deletion_path, &self.dataset.table_state.base);
+                inspection
+                    .referenced_files
+                    .delete_paths
+                    .insert(relative_del_path);
+                is_referenced = true;
+            }
+        }
+        for index in indexes {
+            if parent_base_ids.contains(&index.base_id) {
+                let uuid_str = index.uuid.to_string();
+                inspection.referenced_files.index_uuids.insert(uuid_str);
+                is_referenced = true;
+            }
+        }
+        if fri_unresolvable {
+            inspection.skip_frag_reuse_gc = true;
+        }
+        // The branch's relocated FRI entry keeps translating through row
+        // maps that live in the parent's `_fri/`; those maps are part of the
+        // working set for as long as the branch's history references them.
+        for map_id in branch_parent_map_ids {
+            inspection
+                .referenced_files
+                .frag_reuse_map_ids
+                .insert(map_id);
+            is_referenced = true;
+        }
+        if inspect_lineage && is_referenced {
+            inspection
+                .branch_referenced_versions
+                .insert(referenced_version);
+        }
+
+        Ok(())
+    }
+}

@@ -11,7 +11,7 @@
 //! being committed on top of carries, never from a copy the writer read, which
 //! is what makes a retry merge onto whatever a concurrent writer recorded.
 
-use super::{ApplyState, RemovedFragment};
+use super::{ApplyError, ApplyResult, RemovedFragment, WorkingManifest};
 use crate::feature_flags::{FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX};
 use crate::format::pb::fragment_reuse_index_details as pb_fri;
 use crate::format::{Fragment, IndexMetadata, Manifest};
@@ -26,8 +26,8 @@ use crate::system_index::is_system_index;
 use crate::transaction::Transaction;
 use crate::transaction::action::FragReuseMapping;
 use bytes::Bytes;
+use lance_core::Error;
 use lance_core::utils::address::RowAddress;
-use lance_core::{Error, Result};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::HashSet;
 use std::io::Cursor;
@@ -40,7 +40,7 @@ const MAX_STABLE_PARTITION_DESTINATIONS: usize = 1 << 16;
 const DETAILS_TYPE_URL: &str = "/lance.table.FragmentReuseIndexDetails";
 
 /// A transition as an action staged it, with its fragments resolved.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct StagedTransition {
     sources: Vec<u64>,
     destinations: Vec<u64>,
@@ -48,7 +48,7 @@ struct StagedTransition {
 }
 
 /// What an operation asks of the fragment reuse history.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct FragReuseChanges {
     transitions: Vec<StagedTransition>,
     trim: bool,
@@ -81,7 +81,7 @@ pub(super) fn set_feature_flags(manifest: &mut Manifest, indices: &[IndexMetadat
     manifest.writer_feature_flags |= flags;
 }
 
-impl ApplyState<'_> {
+impl WorkingManifest {
     pub(in crate::transaction::action) fn stage_frag_reuse_transition(
         &mut self,
         sources: Vec<u64>,
@@ -104,12 +104,20 @@ impl ApplyState<'_> {
         self.indices.iter().any(is_tagged)
     }
 
+    /// Whether finishing reads the stored history. These are the two cases
+    /// [`Self::finish_frag_reuse_history`] decodes it in, so validation cannot
+    /// judge such an operation from the fragments a step touched.
+    pub(super) fn has_frag_reuse_history_work(&self) -> bool {
+        !self.frag_reuse.is_empty()
+            || (!self.rebound_fields.is_empty() && self.carries_tagged_history())
+    }
+
     /// Append the staged transitions to the current history, trim it if
     /// asked, and withdraw coverage an in-place rewrite invalidated along the
     /// lineage. Whether the operation published a changed history.
-    pub(super) fn finish_frag_reuse_history(&mut self) -> Result<bool> {
+    pub(super) fn finish_frag_reuse_history(&mut self) -> ApplyResult<bool> {
         let changes = std::mem::take(&mut self.frag_reuse);
-        let rebound_fields = std::mem::take(&mut self.rebound_fields);
+        let rebound_fields = Arc::unwrap_or_clone(std::mem::take(&mut self.rebound_fields));
         let position = self
             .indices
             .iter()
@@ -117,12 +125,15 @@ impl ApplyState<'_> {
 
         if changes.is_empty() {
             if let Some(position) = position
-                && is_tagged(&self.indices[position])
-                && !rebound_fields.is_empty()
+                && (!self.adjusted_index_coverage.is_empty()
+                    || (is_tagged(&self.indices[position]) && !rebound_fields.is_empty()))
             {
                 let entry = self.indices[position].clone();
                 let ledger = self.decode_history(&entry, &self.history_content(&entry)?)?;
-                self.withdraw_along_lineage(&entry, ledger, rebound_fields);
+                self.check_adjusted_index_coverage(&ledger)?;
+                if is_tagged(&entry) && !rebound_fields.is_empty() {
+                    self.withdraw_along_lineage(&entry, ledger, rebound_fields);
+                }
             }
             return Ok(false);
         }
@@ -131,19 +142,19 @@ impl ApplyState<'_> {
         let (mut content, mut index_version) = match &current {
             Some(entry) => {
                 if !matches!(entry.index_version, 0 | 1) {
-                    return Err(Error::not_supported(format!(
+                    return Err(ApplyError::Unsupported(Error::not_supported(format!(
                         "the fragment reuse history is at index_version {}, which this version of \
                          Lance cannot maintain; upgrade to append to or trim it",
                         entry.index_version
-                    )));
+                    ))));
                 }
                 let content = self.history_content(entry)?;
                 let ledger = self.decode_history(entry, &content)?;
                 if ledger.has_unsupported_transitions() {
-                    return Err(Error::not_supported(
+                    return Err(ApplyError::Unsupported(Error::not_supported(
                         "the fragment reuse history carries records this version of Lance cannot \
                          interpret, so it cannot maintain it; upgrade to append to or trim it",
-                    ));
+                    )));
                 }
                 self.check_transitions(&changes.transitions, Some(&ledger))?;
                 (content.to_vec(), entry.index_version)
@@ -160,8 +171,15 @@ impl ApplyState<'_> {
             index_version = 1;
         }
 
+        if !self.adjusted_index_coverage.is_empty() && !content.is_empty() {
+            let ledger =
+                FragReuseLedger::decode_content(index_version, Bytes::copy_from_slice(&content))
+                    .map_err(ApplyError::Internal)?;
+            self.check_adjusted_index_coverage(&ledger)?;
+        }
+
         if changes.trim && current.is_some() {
-            let elements = split_trim_elements(&content)?;
+            let elements = split_trim_elements(&content).map_err(ApplyError::Internal)?;
             let retained = if index_version == 0
                 && self.current_manifest.uses_stable_row_ids()
                 && elements
@@ -184,8 +202,8 @@ impl ApplyState<'_> {
                 // the manifest the trimmed history lands in.
                 let live: RoaringBitmap = self
                     .fragments
-                    .iter()
-                    .filter_map(|fragment| u32::try_from(fragment.id).ok())
+                    .live_ids()
+                    .filter_map(|id| u32::try_from(id).ok())
                     .collect();
                 compute_tagged_retention(
                     &elements,
@@ -208,7 +226,7 @@ impl ApplyState<'_> {
         }
 
         if let Some(position) = position {
-            self.indices.remove(position);
+            Arc::make_mut(&mut self.indices).remove(position);
         }
         if content.is_empty() {
             // Trimmed to nothing. The capability flags are sticky, so the table
@@ -219,7 +237,7 @@ impl ApplyState<'_> {
         let content = Bytes::from(content);
         let ledger = Arc::new(
             FragReuseLedger::decode_content(index_version, content.clone()).map_err(|error| {
-                Error::invalid_input(format!(
+                ApplyError::rejected(format!(
                     "the fragment reuse history this operation assembles is invalid: {error}"
                 ))
             })?,
@@ -248,37 +266,67 @@ impl ApplyState<'_> {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
         if is_tagged(&entry) && !rebound_fields.is_empty() {
             self.withdraw_along_lineage(&entry, ledger, rebound_fields);
         }
-        self.indices.push(entry);
+        Arc::make_mut(&mut self.indices).push(entry);
         Ok(true)
+    }
+
+    fn check_adjusted_index_coverage(&self, ledger: &FragReuseLedger) -> ApplyResult<()> {
+        if self.adjusted_index_coverage.is_empty() {
+            return Ok(());
+        }
+        let destinations: RoaringBitmap = ledger
+            .transitions()
+            .iter()
+            .flat_map(|transition| transition.destinations().iter().map(|frag| frag.id as u32))
+            .collect();
+        for index in self.indices.iter() {
+            if self.current_manifest.uses_stable_row_ids() && index.can_follow_stable_row_ids() {
+                continue;
+            }
+            if let (Some(added), Some(coverage)) = (
+                self.adjusted_index_coverage.get(&index.uuid),
+                index.fragment_bitmap.as_ref(),
+            ) {
+                let added = added & coverage;
+                if ledger.has_unsupported_transitions() || !added.is_disjoint(&destinations) {
+                    return Err(ApplyError::rejected(format!(
+                        "AdjustIndexCoverage cannot add fragment-reuse destinations to index segment {} without rewriting its files. Keep its source coverage or replace the segment with remapped files",
+                        index.uuid
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The serialized `InlineContent` of `entry`: from the entry itself when
     /// it is inline, else as the commit path read it ahead of the build.
-    fn history_content(&self, entry: &IndexMetadata) -> Result<Bytes> {
+    fn history_content(&self, entry: &IndexMetadata) -> ApplyResult<Bytes> {
         let details = entry.index_details.as_ref().ok_or_else(|| {
-            Error::invalid_input(
+            ApplyError::Internal(Error::invalid_input(
                 "the fragment reuse entry carries no details, so its history cannot be read",
-            )
+            ))
         })?;
-        let (tag, content) = content_field(details)?;
+        let (tag, content) = content_field(details).map_err(ApplyError::Internal)?;
         if tag == 1 {
             return Ok(content);
         }
         match &self.frag_reuse_inputs.history {
             Some(preloaded) if preloaded.entry == entry.uuid => Ok(preloaded.content.clone()),
-            Some(preloaded) => Err(Error::invalid_input(format!(
+            Some(preloaded) => Err(ApplyError::Internal(Error::invalid_input(format!(
                 "the fragment reuse history was read from entry {}, but the version being \
                  committed on top of carries entry {}; read it again for this attempt",
                 preloaded.entry, entry.uuid
-            ))),
-            None => Err(Error::invalid_input(
+            )))),
+            None => Err(ApplyError::Internal(Error::invalid_input(
                 "the fragment reuse history is stored externally and was not read ahead of the \
                  manifest build; commit through the dataset so the history is read first",
-            )),
+            ))),
         }
     }
 
@@ -286,8 +334,10 @@ impl ApplyState<'_> {
         &self,
         entry: &IndexMetadata,
         content: &Bytes,
-    ) -> Result<Arc<FragReuseLedger>> {
-        FragReuseLedger::decode_content(entry.index_version, content.clone()).map(Arc::new)
+    ) -> ApplyResult<Arc<FragReuseLedger>> {
+        FragReuseLedger::decode_content(entry.index_version, content.clone())
+            .map(Arc::new)
+            .map_err(ApplyError::Internal)
     }
 
     /// Withdraw coverage that segments translating into a fragment rewritten
@@ -301,12 +351,11 @@ impl ApplyState<'_> {
     ) {
         let lineage = TaggedLineage::new(entry, Some(ledger));
         let live: RoaringBitmap = self
-            .fragments
-            .iter()
-            .filter_map(|fragment| u32::try_from(fragment.id).ok())
+            .live_fragment_ids()
+            .filter_map(|id| u32::try_from(id).ok())
             .collect();
         Transaction::withdraw_in_place_rewrites(
-            &mut self.indices,
+            Arc::make_mut(&mut self.indices),
             rebound_fields,
             &self.schema,
             &live,
@@ -321,7 +370,7 @@ impl ApplyState<'_> {
         &self,
         transitions: &[StagedTransition],
         ledger: Option<&FragReuseLedger>,
-    ) -> Result<()> {
+    ) -> ApplyResult<()> {
         if transitions.is_empty() {
             return Ok(());
         }
@@ -331,7 +380,7 @@ impl ApplyState<'_> {
                 .iter()
                 .find(|index| !is_system_index(index) && !index.results_are_row_addrs())
         {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AppendFragReuseTransition cannot record row moves on this table: index '{}' \
                  (segment {}) stores stable row ids rather than row addresses, and the fragment \
                  reuse history translates row addresses",
@@ -344,7 +393,7 @@ impl ApplyState<'_> {
             if matches!(transition.mapping, FragReuseMapping::StablePartition(_))
                 && !(1..=MAX_STABLE_PARTITION_DESTINATIONS).contains(&transition.destinations.len())
             {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "AppendFragReuseTransition with a stable partition names {} destinations; a \
                      stable partition labels between 1 and {MAX_STABLE_PARTITION_DESTINATIONS}",
                     transition.destinations.len()
@@ -355,7 +404,7 @@ impl ApplyState<'_> {
                     // The source digest is taken from the committed fragment,
                     // which a change earlier in the operation would make stale.
                     Some(RemovedFragment { modified: true, .. }) => {
-                        return Err(Error::invalid_input(format!(
+                        return Err(ApplyError::rejected(format!(
                             "AppendFragReuseTransition consumes fragment {source}, which this \
                              operation modified before removing it; record the move in a \
                              separate operation"
@@ -367,7 +416,7 @@ impl ApplyState<'_> {
                     Some(RemovedFragment {
                         data_change: true, ..
                     }) => {
-                        return Err(Error::invalid_input(format!(
+                        return Err(ApplyError::rejected(format!(
                             "AppendFragReuseTransition consumes fragment {source}, which this \
                              operation removes with data_change true; a transition records rows \
                              moved without changing their values, so its sources are removed \
@@ -375,7 +424,7 @@ impl ApplyState<'_> {
                         )));
                     }
                     None => {
-                        return Err(Error::invalid_input(format!(
+                        return Err(ApplyError::rejected(format!(
                             "AppendFragReuseTransition consumes fragment {source}, which this \
                              operation does not remove; remove each source with RemoveFragment"
                         )));
@@ -388,7 +437,7 @@ impl ApplyState<'_> {
                         .is_some()
                 });
                 if already_consumed || !consumed.insert(source) {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "AppendFragReuseTransition consumes fragment {source}, which another \
                          transition of the fragment reuse history already consumes"
                     )));
@@ -396,7 +445,7 @@ impl ApplyState<'_> {
             }
             for &destination in &transition.destinations {
                 if !self.is_new_fragment(destination) {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "AppendFragReuseTransition produces fragment {destination}, which this \
                          operation does not add; add each destination with AddFragment"
                     )));
@@ -405,7 +454,7 @@ impl ApplyState<'_> {
                 // destination as they are, so it must hold the same values.
                 // A rearranged fragment refuses every data change at apply.
                 if !self.is_rearranged(destination) {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "AppendFragReuseTransition produces fragment {destination}, which this \
                          operation adds with data_change true; a transition carries index \
                          values onto its destinations unchanged, so each destination is added \
@@ -413,7 +462,7 @@ impl ApplyState<'_> {
                     )));
                 }
                 if !produced.insert(destination) {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "AppendFragReuseTransition produces fragment {destination} more than once"
                     )));
                 }
@@ -424,42 +473,33 @@ impl ApplyState<'_> {
 
     /// The transition as the history records it, with digests derived from
     /// the fragments and the mapping checked to conserve rows.
-    fn recorded_transition(&self, staged: &StagedTransition) -> Result<pb_fri::Transition> {
+    fn recorded_transition(&self, staged: &StagedTransition) -> ApplyResult<pb_fri::Transition> {
         let sources = staged
             .sources
             .iter()
             .map(|&id| {
-                let fragment = self
-                    .current_manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == id)
-                    .ok_or_else(|| {
-                        Error::invalid_input(format!(
-                            "AppendFragReuseTransition consumes fragment {id}, which the version \
-                             being committed on top of does not have"
-                        ))
-                    })?;
+                let fragment = self.base_fragment(id).ok_or_else(|| {
+                    ApplyError::rejected(format!(
+                        "AppendFragReuseTransition consumes fragment {id}, which the version \
+                         being committed on top of does not have"
+                    ))
+                })?;
                 source_digest(fragment)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let destinations = staged
             .destinations
             .iter()
             .map(|&id| {
-                let fragment = self
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == id)
-                    .ok_or_else(|| {
-                        Error::invalid_input(format!(
-                            "AppendFragReuseTransition produces fragment {id}, which the \
-                             operation removes again"
-                        ))
-                    })?;
-                destination_digest(fragment)
+                let fragment = self.live_fragment(id)?.ok_or_else(|| {
+                    ApplyError::rejected(format!(
+                        "AppendFragReuseTransition produces fragment {id}, which the \
+                         operation removes again"
+                    ))
+                })?;
+                destination_digest(&fragment)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
 
         let surviving: u64 = sources
             .iter()
@@ -467,7 +507,7 @@ impl ApplyState<'_> {
             .sum();
         let written: u64 = destinations.iter().map(|digest| digest.physical_rows).sum();
         if surviving != written {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AppendFragReuseTransition does not conserve rows: sources {:?} hold {surviving} \
                  surviving rows, destinations {:?} hold {written}",
                 staged.sources, staged.destinations
@@ -485,20 +525,20 @@ impl ApplyState<'_> {
     }
 }
 
-fn source_digest(fragment: &Fragment) -> Result<pb_fri::FragmentDigest> {
+fn source_digest(fragment: &Fragment) -> ApplyResult<pb_fri::FragmentDigest> {
     // Materializing an overlay would move overlaid values into the
     // destination while a segment older than the overlay kept translating
     // its stale entries there.
     if !fragment.overlays.is_empty() {
-        return Err(Error::not_supported(format!(
+        return Err(ApplyError::Unsupported(Error::not_supported(format!(
             "AppendFragReuseTransition consumes fragment {}, which carries data overlay files; \
              compact the overlays away or rebuild the covering indices before recording the \
              move",
             fragment.id
-        )));
+        ))));
     }
     let physical_rows = fragment.physical_rows.ok_or_else(|| {
-        Error::invalid_input(format!(
+        ApplyError::rejected(format!(
             "AppendFragReuseTransition consumes fragment {}, which records no physical row count",
             fragment.id
         ))
@@ -506,7 +546,7 @@ fn source_digest(fragment: &Fragment) -> Result<pb_fri::FragmentDigest> {
     let num_deleted_rows = match &fragment.deletion_file {
         None => 0,
         Some(deletion_file) => deletion_file.num_deleted_rows.ok_or_else(|| {
-            Error::invalid_input(format!(
+            ApplyError::rejected(format!(
                 "AppendFragReuseTransition consumes fragment {}, whose deletion file records no \
                  deleted row count; apply cannot read the file to count it",
                 fragment.id
@@ -520,16 +560,16 @@ fn source_digest(fragment: &Fragment) -> Result<pb_fri::FragmentDigest> {
     })
 }
 
-fn destination_digest(fragment: &Fragment) -> Result<pb_fri::FragmentDigest> {
+fn destination_digest(fragment: &Fragment) -> ApplyResult<pb_fri::FragmentDigest> {
     if fragment.deletion_file.is_some() {
-        return Err(Error::invalid_input(format!(
+        return Err(ApplyError::rejected(format!(
             "AppendFragReuseTransition produces fragment {}, which carries a deletion file; a \
              destination holds exactly the rows moved into it",
             fragment.id
         )));
     }
     let physical_rows = fragment.physical_rows.ok_or_else(|| {
-        Error::invalid_input(format!(
+        ApplyError::rejected(format!(
             "AppendFragReuseTransition produces fragment {}, which records no physical row count",
             fragment.id
         ))
@@ -547,10 +587,10 @@ fn destination_digest(fragment: &Fragment) -> Result<pb_fri::FragmentDigest> {
 fn check_ordered_compaction(
     ordered: &pb_fri::OrderedCompaction,
     sources: &[pb_fri::FragmentDigest],
-) -> Result<()> {
+) -> ApplyResult<()> {
     let mut cursor = Cursor::new(&ordered.changed_row_addrs);
     let bitmap = RoaringTreemap::deserialize_from(&mut cursor).map_err(|error| {
-        Error::invalid_input(format!(
+        ApplyError::rejected(format!(
             "AppendFragReuseTransition carries an ordered compaction whose surviving-row bitmap \
              does not decode: {error}"
         ))
@@ -558,7 +598,7 @@ fn check_ordered_compaction(
     let mut marked = 0;
     for source in sources {
         let fragment = u32::try_from(source.id).map_err(|_| {
-            Error::invalid_input(format!(
+            ApplyError::rejected(format!(
                 "AppendFragReuseTransition consumes fragment {}, beyond the row-address range",
                 source.id
             ))
@@ -566,7 +606,7 @@ fn check_ordered_compaction(
         let survivors = bitmap.range_cardinality(RowAddress::address_range(fragment));
         let expected = source.physical_rows - source.num_deleted_rows;
         if survivors != expected {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AppendFragReuseTransition marks {survivors} surviving rows in fragment {}, which \
                  has {} physical rows of which {} are deleted",
                 source.id, source.physical_rows, source.num_deleted_rows
@@ -575,7 +615,7 @@ fn check_ordered_compaction(
         marked += survivors;
     }
     if marked != bitmap.len() {
-        return Err(Error::invalid_input(format!(
+        return Err(ApplyError::rejected(format!(
             "AppendFragReuseTransition marks {} surviving rows, {} of them outside its sources",
             bitmap.len(),
             bitmap.len() - marked
@@ -586,13 +626,13 @@ fn check_ordered_compaction(
 
 /// Each stable partition owns its row map: maintenance of one transition
 /// must never delete or overwrite a map another still references.
-fn check_row_maps_are_owned(ledger: &FragReuseLedger) -> Result<()> {
+fn check_row_maps_are_owned(ledger: &FragReuseLedger) -> ApplyResult<()> {
     let mut seen = HashSet::new();
     for transition in ledger.transitions() {
         if let Mapping::StablePartition(partition) = transition.mapping()
             && !seen.insert(partition.map_id.as_str())
         {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "stable-partition row map {} is referenced by more than one transition; each \
                  transition must own its row map",
                 partition.map_id

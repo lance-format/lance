@@ -15,7 +15,8 @@ use lance_table::format::{
     storage_contract::finalize_manifest_storage_version,
 };
 use lance_table::io::commit::{
-    CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, write_manifest_file_to_path,
+    CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
+    write_manifest_file_to_path,
 };
 use lance_table::io::manifest::read_manifest;
 use lance_table::system_index::is_system_index;
@@ -157,7 +158,7 @@ pub(super) async fn verify_commit_outcome(
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     version: u64,
-    naming_scheme: ManifestNamingScheme,
+    required_scheme: Option<ManifestNamingScheme>,
     transaction: &Transaction,
     keyed_append: Option<(AppendIdempotencyKey<'_>, &str)>,
 ) -> CommitOutcome {
@@ -179,9 +180,9 @@ pub(super) async fn verify_commit_outcome(
             .await
         {
             Ok(Some((manifest, location))) => {
-                // Concurrent creators can publish version one under different keys.
-                // A manifest at the other key does not rule out our outstanding PUT.
-                if location.naming_scheme != naming_scheme {
+                // Only a guarded first publication can rule out a pending write
+                // at the other key before inspecting the winner there.
+                if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme) {
                     return CommitOutcome::Unknown;
                 }
                 if keyed_append
@@ -388,6 +389,7 @@ pub(super) async fn write_manifest_file_for_transaction(
     transaction: Option<lance_table::format::Transaction>,
     attempted: &Transaction,
     submitted: &mut bool,
+    initial_publication: Option<&mut InitialManifestPublication>,
     may_change_schema: bool,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
@@ -400,7 +402,7 @@ pub(super) async fn write_manifest_file_for_transaction(
         config,
         naming_scheme,
         transaction,
-        Some((attempted, submitted)),
+        Some((attempted, submitted, initial_publication)),
         may_change_schema,
         hooks,
     )
@@ -417,7 +419,11 @@ async fn publish_manifest(
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
-    attempted: Option<(&Transaction, &mut bool)>,
+    attempted: Option<(
+        &Transaction,
+        &mut bool,
+        Option<&mut InitialManifestPublication>,
+    )>,
     may_change_schema: bool,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
@@ -474,7 +480,14 @@ async fn publish_manifest(
     // Restore and clone bypass build_manifest and may copy an older snapshot
     // that predates the writer fence.
     if let Some(indices) = &indices {
+        let uses_stable_row_ids = manifest.uses_stable_row_ids();
+        for index in indices {
+            index
+                .validate_local_fragment_aliases_for_manifest(uses_stable_row_ids)
+                .map_err(CommitError::OtherError)?;
+        }
         lance_table::feature_flags::apply_row_addr_index_feature_flag(manifest, indices);
+        lance_table::feature_flags::apply_local_fragment_alias_flag(manifest, indices);
     }
     // The schema spec requires both bits on every commit whose schema holds such
     // a field, so this runs even when the caller skips the flag recomputation.
@@ -523,7 +536,25 @@ async fn publish_manifest(
     manifest.update_max_fragment_id();
 
     match attempted {
-        Some((attempted, submitted)) => {
+        Some((attempted, submitted, Some(initial_publication))) => {
+            *submitted = true;
+            commit_handler
+                .commit_new_history(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    write_manifest_file_to_path,
+                    naming_scheme,
+                    transaction,
+                    &attempted.uuid,
+                    attempted.read_version,
+                    initial_publication,
+                    hooks.lifecycle.and_then(|hook| hook.initial_history_lock()),
+                )
+                .await
+        }
+        Some((attempted, submitted, None)) => {
             *submitted = true;
             commit_handler
                 .commit_with_transaction_id(

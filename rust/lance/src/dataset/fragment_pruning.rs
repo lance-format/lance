@@ -7,23 +7,29 @@ use arrow_schema::DataType;
 use async_recursion::async_recursion;
 use datafusion::common::DFSchema;
 use datafusion_expr::{Expr, ExprSchemable, Operator};
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::planner::Planner;
 use lance_file::version::ConcreteFileVersion;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::expression::{ScalarIndexExpr, ScalarIndexSearch, create_filter_plan};
+use lance_io::scheduler::SchedulerConfig;
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::{overlaid_fragments, overlay_affects_index};
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use super::Dataset;
+use super::index::IndexReadSchedulers;
 use super::scanner::{ExprFilter, TakeOperation};
 use crate::index::DatasetIndexExt;
-use crate::index::frag_reuse::resolve_query_segment_coverages;
-use crate::index::loading::{DatasetIndexInternalExt, ScalarIndexInfo};
-use crate::index::scalar::IndexDetails;
+use crate::index::frag_reuse::resolve_query_segment_coverages_from_metadata;
+use crate::index::loading::{ScalarIndexInfo, load_all_indices};
+use crate::index::scalar::{
+    IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
+};
 
 impl Dataset {
     /// Return the physical fragment IDs that may contain rows matching `filter`
@@ -187,21 +193,25 @@ impl Dataset {
         search: &ScalarIndexSearch,
         indices: &[IndexMetadata],
     ) -> Result<RoaringBitmap> {
+        // Four in-flight segments overlap index I/O while bounding per-predicate work.
+        const MAX_CONCURRENT_SEGMENT_READS: usize = 4;
+
         let segments: Vec<_> = indices
             .iter()
             .filter(|index| index.name == search.index_name)
             .collect();
         let all_fragments = self.fragment_bitmap().as_ref();
         let overlaid = overlaid_fragments(self.fragments());
-        let mut covered = RoaringBitmap::new();
-        let mut hits = RoaringBitmap::new();
         let mut unknown = RoaringBitmap::new();
-        for (segment, coverage) in segments
-            .iter()
-            .zip(resolve_query_segment_coverages(self, &segments).await?)
-        {
-            let coverage = coverage & all_fragments;
-            let mut fresh_coverage = coverage;
+        // Segment remapping must reuse this listing because a manifest without
+        // an ETag can require a storage read on every metadata lookup.
+        let stored = load_all_indices(self).await?;
+        let stored = stored.as_slice();
+        let coverages =
+            resolve_query_segment_coverages_from_metadata(self, &segments, stored).await?;
+        let mut fresh_segments = Vec::with_capacity(segments.len());
+        for (segment_idx, (segment, coverage)) in segments.iter().zip(coverages).enumerate() {
+            let mut fresh_coverage = coverage & all_fragments;
             let fields = segment.dependency_fields();
             for (&id, fragment) in &overlaid {
                 if fresh_coverage.contains(id)
@@ -218,20 +228,65 @@ impl Dataset {
                     unknown.insert(id);
                 }
             }
-            if fresh_coverage.is_empty() {
-                continue;
+            if !fresh_coverage.is_empty() {
+                fresh_segments.push((segment_idx, fresh_coverage));
             }
-            let index = self
-                .open_scalar_index(&search.column, &segment.uuid, &NoOpMetricsCollector)
-                .await?;
-            if let Some(matches) = index
+        }
+
+        // Size probes and fragment-reuse reads run outside the range-read
+        // scheduler. The lite queue also has no request-count limit.
+        let schedulers = IndexReadSchedulers::default();
+        let scheduler_override = SchedulerConfig::new(0).use_lite_scheduler;
+        let table = self.table_view();
+        let shared = (fresh_segments.len() > 1
+            && !stored
+                .iter()
+                .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+            && fresh_segments.iter().all(|(segment_idx, _)| {
+                let segment = segments[*segment_idx];
+                fragment_pruning_has_file_size(segment)
+                    // An unresolved base must be opened in traversal order.
+                    && table.resolved_object_store(segment.base_id).is_some_and(|store| {
+                        !scheduler_override.unwrap_or_else(|| store.prefers_lite_scheduler())
+                    })
+            }))
+        .then_some(&schedulers);
+        let segments = segments.as_slice();
+        let probe = |(segment_idx, coverage)| async move {
+            let index = open_scalar_index_for_pruning(
+                self,
+                &search.column,
+                segments[segment_idx],
+                stored,
+                shared,
+            )
+            .await?;
+            index
                 .candidate_fragment_ids(search.query.as_ref(), &NoOpMetricsCollector)
-                .await?
-            {
-                hits |= matches & &fresh_coverage;
-                covered |= fresh_coverage;
+                .await
+                .map(|matches| (coverage, matches))
+        };
+        let mut covered = RoaringBitmap::new();
+        let mut hits = RoaringBitmap::new();
+        let mut merge = |(coverage, matches): (RoaringBitmap, Option<RoaringBitmap>)| {
+            if let Some(matches) = matches {
+                hits |= matches & &coverage;
+                covered |= coverage;
             } else {
-                unknown |= fresh_coverage;
+                unknown |= coverage;
+            }
+        };
+
+        if shared.is_none() {
+            for segment in fresh_segments {
+                merge(probe(segment).await?);
+            }
+        } else {
+            // Yield in segment order so the first error matches serial traversal.
+            let mut results = stream::iter(fresh_segments.into_iter().map(probe))
+                .buffered(MAX_CONCURRENT_SEGMENT_READS);
+            while let Some(result) = results.try_next().await? {
+                merge(result);
             }
         }
         Ok((all_fragments - &covered) | hits | unknown)
@@ -241,19 +296,169 @@ impl Dataset {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use arrow_array::{
         ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray,
         TimestampMillisecondArray, UInt64Array, record_batch,
     };
     use arrow_schema::Field;
+    use lance_core::utils::tempfile::TempStrDir;
     use lance_index::IndexType;
+    use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
+    use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+    use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
+    use lance_table::io::commit::ManifestNamingScheme;
+    use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
+    use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
+    };
+    use prost::Message;
     use rstest::rstest;
+    use tokio::sync::watch;
 
     use super::*;
     use crate::dataset::WriteParams;
+    use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::index::frag_reuse_reader::tests::{install, persist_fixture, prepare_partition};
+    use crate::session::Session;
+
+    #[derive(Debug, Default)]
+    struct IndexReadProbe {
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        manifest_reads: AtomicUsize,
+        index_reads: AtomicUsize,
+        ledger_reads: AtomicUsize,
+        out_of_order_reads: Option<OutOfOrderIndexReads>,
+    }
+
+    #[derive(Debug)]
+    struct OutOfOrderIndexReads {
+        first: Path,
+        second: Path,
+        second_failed: watch::Sender<bool>,
+    }
+
+    #[derive(Debug)]
+    struct IndexReadStoreWrapper(Arc<IndexReadProbe>);
+
+    impl WrappingObjectStore for IndexReadStoreWrapper {
+        fn wrap(&self, _: &str, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+            Arc::new(ObservedIndexStore {
+                store,
+                probe: self.0.clone(),
+            })
+        }
+
+        fn wrap_paginated(
+            &self,
+            _: &str,
+            store: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            Some(store)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ObservedIndexStore {
+        store: Arc<dyn ObjectStore>,
+        probe: Arc<IndexReadProbe>,
+    }
+
+    impl std::fmt::Display for ObservedIndexStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ObservedIndexStore({})", self.store)
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl ObjectStore for ObservedIndexStore {
+        async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
+            let reads = match path.filename() {
+                Some(FRAG_REUSE_DETAILS_FILE_NAME) => &self.probe.ledger_reads,
+                Some(ZONEMAP_INDEX_FILENAME | BLOOMFILTER_FILENAME) => &self.probe.index_reads,
+                Some(name) if name.ends_with(".manifest") => &self.probe.manifest_reads,
+                _ => return self.store.get_opts(path, options).await,
+            };
+            if let Some(reads) = &self.probe.out_of_order_reads {
+                if path == &reads.second {
+                    // Complete the later read and its retries without yielding to
+                    // the first reader, which is waiting for this signal.
+                    reads.second_failed.send_replace(true);
+                    return Err(object_store::Error::NotFound {
+                        path: path.to_string(),
+                        source: "injected missing index file".into(),
+                    });
+                }
+                if path == &reads.first {
+                    reads
+                        .second_failed
+                        .subscribe()
+                        .wait_for(|failed| *failed)
+                        .await
+                        .unwrap();
+                }
+                return self.store.get_opts(path, options).await;
+            }
+
+            let in_flight = self.probe.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+            self.probe.peak.fetch_max(in_flight, Ordering::Relaxed);
+            if !options.head {
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+            // Keep each request pending long enough for the other cold opens to run.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let result = self.store.get_opts(path, options).await;
+            self.probe.in_flight.fetch_sub(1, Ordering::Relaxed);
+            result
+        }
+
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StoreResult<PutResult> {
+            self.store.put_opts(path, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            opts: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
+            self.store.put_multipart_opts(path, opts).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: stream::BoxStream<'static, StoreResult<Path>>,
+        ) -> stream::BoxStream<'static, StoreResult<Path>> {
+            self.store.delete_stream(paths)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> stream::BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.store.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+            self.store.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
+            self.store.copy_opts(from, to, options).await
+        }
+    }
 
     async fn write_dataset(stable_row_ids: bool) -> Dataset {
         let batch = record_batch!(
@@ -367,7 +572,7 @@ mod tests {
             &mut dataset,
             "user_id",
             BuiltinIndexType::BloomFilter,
-            &[&[1, 2]],
+            &[&[1], &[2]],
         )
         .await;
 
@@ -387,7 +592,7 @@ mod tests {
             &mut dataset,
             "price",
             BuiltinIndexType::ZoneMap,
-            &[&[0, 1, 2]],
+            &[&[0], &[1, 2]],
         )
         .await;
         let batch = record_batch!(("price", Int32, [Some(100)]), ("user_id", Int32, [3])).unwrap();
@@ -407,6 +612,13 @@ mod tests {
             .unwrap();
         assert_eq!(candidates, RoaringBitmap::from_iter([3]));
         let stats = object_store.io_stats_incremental();
+        assert!(
+            stats.requests.iter().any(|request| {
+                request.range.is_some() && request.path.filename() == Some(ZONEMAP_INDEX_FILENAME)
+            }),
+            "fragment pruning did not read a zone map: {:?}",
+            stats.requests
+        );
         for request in &stats.requests {
             assert!(
                 !request.path.parts().any(|part| part.as_ref() == "data"),
@@ -421,6 +633,398 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("does not return a boolean"));
+    }
+
+    async fn write_budget_fixture(
+        uri: &str,
+        kind: BuiltinIndexType,
+        params: WriteParams,
+    ) -> Dataset {
+        let batch = record_batch!(("price", Int32, [10, 20, 30, 40, 50, 60])).unwrap();
+        let batch = if params.enable_v2_manifest_paths {
+            batch
+        } else {
+            // Keep the index section outside the manifest tail used for checkout.
+            let schema = batch
+                .schema()
+                .as_ref()
+                .clone()
+                .with_metadata(HashMap::from([(
+                    "padding".to_owned(),
+                    "x".repeat(8 * 1024),
+                )]));
+            batch.with_schema(Arc::new(schema)).unwrap()
+        };
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..params
+            }),
+        )
+        .await
+        .unwrap();
+        build_segments(
+            &mut dataset,
+            "price",
+            kind,
+            &[&[0], &[1], &[2], &[3], &[4], &[5]],
+        )
+        .await;
+        dataset
+    }
+
+    #[rstest]
+    #[case::limited(1, 1, false)]
+    #[case::overlapping(8, 4, false)]
+    #[cfg_attr(target_os = "linux", case::uring(1, 1, true))]
+    #[tokio::test]
+    async fn test_fragment_pruning_shares_index_io_budget(
+        #[case] io_parallelism: usize,
+        #[case] expected_peak: usize,
+        #[case] use_uring: bool,
+        #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
+    ) {
+        let uri = TempStrDir::default();
+        let dataset = write_budget_fixture(uri.as_str(), kind, WriteParams::default()).await;
+        let probe = Arc::new(IndexReadProbe::default());
+        let read_uri = if use_uring {
+            format!("file+uring://{}", uri.as_str())
+        } else {
+            uri.as_str().to_owned()
+        };
+        let mut reopened = DatasetBuilder::from_uri(&read_uri)
+            .with_session(Arc::new(Session::default()))
+            .with_version(dataset.version_id())
+            .with_store_params(ObjectStoreParams {
+                io_parallelism: Some(io_parallelism),
+                object_store_wrapper: (!use_uring).then(|| {
+                    Arc::new(IndexReadStoreWrapper(probe.clone())) as Arc<dyn WrappingObjectStore>
+                }),
+                block_size: use_uring.then_some(1024 * 1024),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        if use_uring {
+            // Small index files go through `inner`. Replacing it directly
+            // observes those reads while retaining the native scheduler preference.
+            let store = Arc::make_mut(&mut reopened.table_state.object_store);
+            assert!(store.prefers_lite_scheduler());
+            store.inner = Arc::new(ObservedIndexStore {
+                store: store.inner.clone(),
+                probe: probe.clone(),
+            });
+        }
+        probe.peak.store(0, Ordering::Relaxed);
+        let candidates = reopened
+            .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
+            .await
+            .unwrap();
+        assert_eq!(candidates, RoaringBitmap::from_iter([2]));
+        assert_eq!(probe.peak.load(Ordering::Relaxed), expected_peak);
+    }
+
+    #[rstest]
+    #[case::limited(1, 1)]
+    #[case::overlapping(8, 4)]
+    #[tokio::test]
+    async fn test_fragment_pruning_shares_io_budget_without_manifest_etag(
+        #[case] io_parallelism: usize,
+        #[case] expected_peak: usize,
+        #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
+    ) {
+        const BLOCK_SIZE: usize = 4 * 1024;
+        let uri = TempStrDir::default();
+        let dataset = write_budget_fixture(
+            uri.as_str(),
+            kind,
+            WriteParams {
+                enable_v2_manifest_paths: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        let probe = Arc::new(IndexReadProbe::default());
+        let reopened = DatasetBuilder::from_uri(uri.as_str())
+            .with_session(Arc::new(Session::default()))
+            .with_version(dataset.version_id())
+            .with_store_params(ObjectStoreParams {
+                block_size: Some(BLOCK_SIZE),
+                io_parallelism: Some(io_parallelism),
+                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let location = reopened.manifest_location();
+        assert_eq!(location.naming_scheme, ManifestNamingScheme::V1);
+        assert!(location.e_tag.is_none());
+        let manifest_size = dataset
+            .table_state
+            .object_store
+            .size(&location.path)
+            .await
+            .unwrap();
+        let index_section = reopened.manifest.index_section.unwrap() as u64;
+        assert!(index_section < manifest_size.saturating_sub(BLOCK_SIZE as u64));
+
+        probe.peak.store(0, Ordering::Relaxed);
+        probe.manifest_reads.store(0, Ordering::Relaxed);
+        let candidates = reopened
+            .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
+            .await
+            .unwrap();
+        assert_eq!(candidates, RoaringBitmap::from_iter([2]));
+        assert!(probe.manifest_reads.load(Ordering::Relaxed) > 0);
+        assert!(probe.index_reads.load(Ordering::Relaxed) >= 6);
+        assert_eq!(
+            probe.peak.load(Ordering::Relaxed),
+            expected_peak,
+            "combined peak for manifest and index requests"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Debug)]
+    struct PruningAliasProvider(lance_io::object_store::ObjectStore);
+
+    #[cfg(target_os = "linux")]
+    #[lance_derive::async_trait]
+    impl lance_io::object_store::ObjectStoreProvider for PruningAliasProvider {
+        async fn new_store(
+            &self,
+            _: url::Url,
+            _: &ObjectStoreParams,
+        ) -> Result<lance_io::object_store::ObjectStore> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    #[case::unresolved_lite(true, false, 1)]
+    #[case::resolved_lite(true, true, 1)]
+    #[case::resolved_standard(false, true, 4)]
+    #[tokio::test]
+    async fn test_fragment_pruning_shallow_clone_resolves_scheduler(
+        #[case] use_uring: bool,
+        #[case] resolve_base: bool,
+        #[case] expected_peak: usize,
+    ) {
+        let source_dir = TempStrDir::default();
+        let clone_dir = TempStrDir::default();
+        let dataset = write_budget_fixture(
+            source_dir.as_str(),
+            BuiltinIndexType::ZoneMap,
+            WriteParams::default(),
+        )
+        .await;
+        let probe = Arc::new(IndexReadProbe::default());
+        let session = Arc::new(Session::default());
+        let scheme = if use_uring { "file+uring" } else { "file" };
+        let io_parallelism = if use_uring { 1 } else { 8 };
+        let physical_uri = format!("{scheme}://{}", source_dir.as_str());
+        // Install the native table scope before the small-file read probe so
+        // the alias retains the same native reader and scheduler preference.
+        let (store, _) = lance_io::object_store::ObjectStore::from_uri_and_params_for_table(
+            session.store_registry(),
+            &physical_uri,
+            &ObjectStoreParams {
+                io_parallelism: Some(io_parallelism),
+                block_size: Some(1024 * 1024),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut store = store.as_ref().clone();
+        store.inner = Arc::new(ObservedIndexStore {
+            store: store.inner.clone(),
+            probe: probe.clone(),
+        });
+        assert_eq!(store.prefers_lite_scheduler(), use_uring);
+        session
+            .store_registry()
+            .insert("pruning-alias", Arc::new(PruningAliasProvider(store)));
+
+        let source_uri = format!("pruning-alias://{}", source_dir.as_str());
+        let mut source = DatasetBuilder::from_uri(&source_uri)
+            .with_session(session.clone())
+            .with_version(dataset.version_id())
+            .load()
+            .await
+            .unwrap();
+        let source_version = source.version_id();
+        source
+            .shallow_clone(clone_dir.as_str(), source_version, None)
+            .await
+            .unwrap();
+        let clone = DatasetBuilder::from_uri(clone_dir.as_str())
+            .with_session(session)
+            .with_base_store_params(&source_uri, ObjectStoreParams::default())
+            .load()
+            .await
+            .unwrap();
+        let segments = clone.load_indices_by_name("price_index").await.unwrap();
+        assert_eq!(segments.len(), 6);
+        let base_id = segments[0].base_id.unwrap();
+        assert!(segments.iter().all(|index| index.base_id == Some(base_id)));
+        assert_eq!(clone.manifest.base_paths[&base_id].path, source_uri);
+        assert!(
+            clone
+                .table_view()
+                .resolved_object_store(Some(base_id))
+                .is_none()
+        );
+        if resolve_base {
+            let base_store = clone.object_store(Some(base_id)).await.unwrap();
+            assert_eq!(base_store.prefers_lite_scheduler(), use_uring);
+            assert_eq!(base_store.io_parallelism(), io_parallelism);
+        }
+
+        probe.peak.store(0, Ordering::Relaxed);
+        let candidates = clone
+            .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
+            .await
+            .unwrap();
+        assert_eq!(candidates, RoaringBitmap::from_iter([2]));
+        assert_eq!(probe.peak.load(Ordering::Relaxed), expected_peak);
+    }
+
+    #[tokio::test]
+    async fn test_fragment_pruning_external_ledger_respects_io_budget() {
+        let uri = TempStrDir::default();
+        let batch = record_batch!(("id", Int32, [10, 20, 30, 40, 50, 61])).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        build_segments(
+            &mut dataset,
+            "id",
+            BuiltinIndexType::ZoneMap,
+            &[&[0], &[1], &[2], &[3], &[4, 5]],
+        )
+        .await;
+
+        let (transition, rewritten) = prepare_partition(&dataset, &[4, 5], 10).await;
+        let live = dataset
+            .fragments()
+            .iter()
+            .take(4)
+            .cloned()
+            .chain(rewritten)
+            .collect();
+        let content = InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        }
+        .encode_to_vec();
+        install(&mut dataset, content, live, true).await;
+        let stored = load_all_indices(&dataset).await.unwrap();
+        persist_fixture(&mut dataset, stored.as_ref().clone()).await;
+
+        let probe = Arc::new(IndexReadProbe::default());
+        let reopened = DatasetBuilder::from_uri(uri.as_str())
+            .with_version(dataset.version_id())
+            .with_index_cache_size_bytes(0)
+            .with_store_params(ObjectStoreParams {
+                io_parallelism: Some(1),
+                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let candidates = reopened
+            .candidate_fragment_ids(ExprFilter::Sql("id = 30".into()))
+            .await
+            .unwrap();
+        assert_eq!(candidates, RoaringBitmap::from_iter([2, 10, 11]));
+        assert!(probe.ledger_reads.load(Ordering::Relaxed) > 1);
+        assert_eq!(probe.peak.load(Ordering::Relaxed), 1);
+    }
+
+    #[rstest]
+    #[case::later_segment_only(false)]
+    #[case::first_segment_fails_last(true)]
+    #[tokio::test]
+    async fn test_fragment_pruning_propagates_missing_index_file(#[case] both_missing: bool) {
+        let uri = TempStrDir::default();
+        let batch = record_batch!(("price", Int32, [10, 20])).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        build_segments(
+            &mut dataset,
+            "price",
+            BuiltinIndexType::ZoneMap,
+            &[&[0], &[1]],
+        )
+        .await;
+
+        let segments = dataset.load_indices_by_name("price_index").await.unwrap();
+        assert_eq!(segments.len(), 2);
+        let path = |segment: &IndexMetadata| {
+            dataset
+                .indice_files_dir(segment)
+                .unwrap()
+                .join(segment.uuid.to_string())
+                .join(ZONEMAP_INDEX_FILENAME)
+        };
+        let [first, second] = [path(&segments[0]), path(&segments[1])];
+        let store = dataset.object_store(None).await.unwrap();
+        store.delete(&second).await.unwrap();
+        if both_missing {
+            store.delete(&first).await.unwrap();
+        }
+        let probe = Arc::new(IndexReadProbe {
+            out_of_order_reads: both_missing.then(|| OutOfOrderIndexReads {
+                first: first.clone(),
+                second: second.clone(),
+                second_failed: watch::channel(false).0,
+            }),
+            ..Default::default()
+        });
+
+        let reopened = DatasetBuilder::from_uri(uri.as_str())
+            .with_session(Arc::new(Session::default()))
+            .with_version(dataset.version_id())
+            .with_store_params(ObjectStoreParams {
+                io_parallelism: Some(2),
+                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            reopened.candidate_fragment_ids(ExprFilter::Sql("price = 10".into())),
+        )
+        .await
+        .expect("segment reads did not finish")
+        .unwrap_err();
+        assert!(error.is_not_found(), "{error}");
+        let expected = if both_missing { first } else { second };
+        assert!(error.to_string().contains(expected.as_ref()), "{error}");
     }
 
     #[tokio::test]
@@ -563,6 +1167,94 @@ mod tests {
             &[0],
         )
         .await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_bloomfilter_scan_and_pruning_after_compaction(
+        #[values(false, true)] stable_row_ids: bool,
+    ) {
+        let mut dataset = write_dataset(stable_row_ids).await;
+        build_segments(
+            &mut dataset,
+            "price",
+            BuiltinIndexType::BloomFilter,
+            &[&[0, 1]],
+        )
+        .await;
+
+        let before = dataset.clone();
+        dataset.delete("price = 11").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                defer_index_remap: true,
+                target_rows_per_fragment: 6,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        // Compaction keeps the separately covered unindexed fragment in place.
+        let fragment_ids = dataset
+            .fragments()
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect::<RoaringBitmap>();
+        assert_eq!(fragment_ids.len(), 2);
+        assert!(fragment_ids.contains(2));
+        let compacted_fragment = fragment_ids.iter().find(|&id| id != 2).unwrap();
+        assert!(compacted_fragment > 2);
+
+        for (snapshot, expected_counts, is_compacted) in
+            [(&before, [1, 3, 1], false), (&dataset, [1, 2, 1], true)]
+        {
+            for (filter, expected, indexed_fragment) in [
+                ("price = 10", expected_counts[0], 1),
+                ("price IN (10, 11, 20)", expected_counts[1], 1),
+                ("price IS NULL", expected_counts[2], 0),
+            ] {
+                let mut row_ids = Vec::new();
+                for use_index in [false, true] {
+                    let batch = snapshot
+                        .scan()
+                        .use_scalar_index(use_index)
+                        .with_row_id()
+                        .filter(filter)
+                        .unwrap()
+                        .try_into_batch()
+                        .await
+                        .unwrap();
+                    let mut rows = batch[lance_core::ROW_ID]
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .unwrap()
+                        .values()
+                        .to_vec();
+                    rows.sort_unstable();
+                    row_ids.push(rows);
+                }
+                assert_eq!(row_ids[0].len(), expected, "{filter}");
+                assert_eq!(row_ids[1], row_ids[0], "{filter}");
+
+                let fragments = snapshot
+                    .candidate_fragment_ids(ExprFilter::Sql(filter.into()))
+                    .await
+                    .unwrap();
+                let indexed_candidate = if is_compacted {
+                    compacted_fragment
+                } else {
+                    indexed_fragment
+                };
+                let expected_fragments = [indexed_candidate, 2];
+                assert_eq!(
+                    fragments,
+                    expected_fragments.into_iter().collect(),
+                    "{filter}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

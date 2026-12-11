@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use async_trait::async_trait;
 use datafusion::common::Result as DFResult;
 use datafusion::{
     catalog::Session,
@@ -14,6 +13,7 @@ use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore};
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::exec::LanceExecutionOptions;
+use lance_derive::async_trait;
 use std::{
     cmp::Ordering,
     sync::{Arc, atomic::AtomicU64},

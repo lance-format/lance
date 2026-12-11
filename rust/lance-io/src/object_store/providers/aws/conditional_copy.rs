@@ -6,7 +6,6 @@
 use std::fmt;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use futures::{
     StreamExt, TryStreamExt,
     stream::{self, BoxStream},
@@ -15,6 +14,7 @@ use http::{
     HeaderName, HeaderValue,
     header::{IF_MATCH, IF_NONE_MATCH},
 };
+use lance_derive::async_trait;
 use object_store::ClientOptions;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::multipart::MultipartStore;

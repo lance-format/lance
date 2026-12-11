@@ -16,7 +16,7 @@ use crate::object_store::{
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct TosStoreProvider;
@@ -106,13 +106,11 @@ impl TosStoreProvider {
         let max_retries = storage_options.client_max_retries();
         let operator = Operator::from_iter::<Tos>(storage_options.0)
             .map_err(|e| Error::invalid_input(format!("Failed to create TOS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, max_retries);
-
-        Ok(OpendalStore::new(operator))
+        Ok(finish_opendal_store(operator, max_retries))
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for TosStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
@@ -147,13 +145,17 @@ impl ObjectStoreProvider for TosStoreProvider {
 
         Ok(ObjectStore {
             scheme: "tos".to_string(),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),

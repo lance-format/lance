@@ -14,12 +14,14 @@
 //! ```
 //!
 //! The lambda never reaches DataFusion's lambda planning, Substrait or
-//! execution: everything after parsing sees `any_element`. Its body is printed
+//! execution: everything after parsing sees a scalar function. Its body is printed
 //! back as written, with `d.field` and `d['field']` as `field`, so Lance's
 //! literal handling applies inside it.
 //!
-//! Only this shape is accepted. The body may refer to the fields of the lambda
-//! parameter and nothing else, and any other lambda is an error.
+//! `array_filter(list, x -> predicate)` is similarly rewritten to
+//! `filter_elements(list, 'predicate')` in filters.
+//! The body may refer to the fields of the lambda parameter and nothing else,
+//! and any other lambda is an error.
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
@@ -33,16 +35,16 @@ use datafusion::sql::sqlparser::ast::{
 };
 use lance_core::{Error, Result};
 
-use super::{ANY_ELEMENT, element_schema};
+use super::{ANY_ELEMENT, FILTER_ELEMENTS, element_schema, filtered_list_type};
 
-/// Higher-order functions whose lambda form is rewritten to `any_element`.
-const LAMBDA_FUNCTIONS: [&str; 2] = ["array_any_match", "any_match"];
+/// Higher-order functions whose lambda form is rewritten to a scalar UDF.
+const LAMBDA_FUNCTIONS: [&str; 3] = ["array_any_match", "any_match", "array_filter"];
 
-const SUPPORTED_FORM: &str =
-    "array_any_match(<list<struct> column>, x -> <predicate on the fields of x>)";
+const SUPPORTED_FORM: &str = "array_any_match(<list<struct> column>, x -> <predicate on the fields of x>) \
+     or array_filter(<list<struct> column>, x -> <predicate on the fields of x>)";
 
-/// Rewrite every `array_any_match(list, x -> predicate)` in a parsed filter to
-/// `any_element(list, 'predicate')`, and reject any other lambda.
+/// Rewrite supported list predicate lambdas in an expression to scalar UDFs,
+/// and reject any other lambda.
 ///
 /// Before visiting, balance logical operator chains and Boolean `>=` chains
 /// so that the visitors and planner can recurse over their ASTs.
@@ -54,7 +56,9 @@ pub fn rewrite_element_lambdas(
     type_of: impl Fn(&SQLExpr) -> Result<DataType>,
 ) -> Result<()> {
     let _ = VisitMut::visit(filter, &mut BalanceFilterChains::default());
-    if let ControlFlow::Break(err) = VisitMut::visit(filter, &mut LambdaRewriter { type_of }) {
+    if let ControlFlow::Break(err) =
+        VisitMut::visit(filter, &mut LambdaRewriter { type_of: &type_of })
+    {
         return Err(err);
     }
     let mut unsupported = None;
@@ -261,11 +265,11 @@ fn balance_operands(
     exprs.pop_front()
 }
 
-struct LambdaRewriter<F> {
-    type_of: F,
+struct LambdaRewriter<'a> {
+    type_of: &'a dyn Fn(&SQLExpr) -> Result<DataType>,
 }
 
-impl<F: Fn(&SQLExpr) -> Result<DataType>> VisitorMut for LambdaRewriter<F> {
+impl VisitorMut for LambdaRewriter<'_> {
     type Break = Error;
 
     // Pre-order: a call is rewritten before the visitor reaches its lambda, so
@@ -282,8 +286,8 @@ impl<F: Fn(&SQLExpr) -> Result<DataType>> VisitorMut for LambdaRewriter<F> {
     }
 }
 
-impl<F: Fn(&SQLExpr) -> Result<DataType>> LambdaRewriter<F> {
-    /// The `any_element` call for `expr`, when it is a supported lambda call.
+impl LambdaRewriter<'_> {
+    /// The scalar call for `expr`, when it is a supported lambda call.
     fn rewrite(&self, expr: &SQLExpr) -> Result<Option<SQLExpr>> {
         let SQLExpr::Function(function) = expr else {
             return Ok(None);
@@ -306,19 +310,40 @@ impl<F: Fn(&SQLExpr) -> Result<DataType>> LambdaRewriter<F> {
             return Ok(None);
         };
         let param = lambda_parameter(&name, lambda)?;
-        let list_type = (self.type_of)(list)?;
-        if element_schema(&list_type).is_err() {
+        let scalar_function = if name == "array_filter" {
+            FILTER_ELEMENTS
+        } else {
+            ANY_ELEMENT
+        };
+        let mut list = list.clone();
+        // An input can itself be a filtered list. Rewrite that input before
+        // asking DataFusion for its type, without accepting nested body lambdas.
+        if let ControlFlow::Break(err) = VisitMut::visit(
+            &mut list,
+            &mut LambdaRewriter {
+                type_of: self.type_of,
+            },
+        ) {
+            return Err(err);
+        }
+        let list_type = (self.type_of)(&list)?;
+        let checked_type = if scalar_function == FILTER_ELEMENTS {
+            filtered_list_type(&list_type)
+        } else {
+            list_type.clone()
+        };
+        if element_schema(&checked_type, scalar_function).is_err() {
             return Err(Error::invalid_input(format!(
                 "{name}: `{list}` is {list_type}, but Lance filters only accept {SUPPORTED_FORM}"
             )));
         }
         let predicate = element_predicate(&name, param, &lambda.body)?;
         let mut call = function.clone();
-        call.name = ObjectName::from(vec![Ident::new(ANY_ELEMENT)]);
+        call.name = ObjectName::from(vec![Ident::new(scalar_function)]);
         call.args = FunctionArguments::List(FunctionArgumentList {
             duplicate_treatment: None,
             args: vec![
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(list.clone())),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(list)),
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(SQLExpr::value(
                     Value::SingleQuotedString(predicate),
                 ))),
@@ -585,6 +610,10 @@ mod tests {
         "array_any_match(detections, d -> d.label = 'car' AND width > 1)",
         "`width` is outside the element"
     )]
+    #[case::filter_outside_column(
+        "array_filter(detections, d -> d.area > width)",
+        "`width` is outside the element"
+    )]
     #[case::column_without_parameter(
         "array_any_match(detections, d -> label = 'car')",
         "`label` is outside the element"
@@ -604,7 +633,7 @@ mod tests {
     )]
     #[case::not_a_list_of_structs("array_any_match(width, x -> x.y > 1)", "`width` is Int32")]
     #[case::other_function(
-        "cardinality(array_filter(detections, d -> d.confidence > 0.5)) > 0",
+        "cardinality(array_transform(detections, d -> d.confidence > 0.5)) > 0",
         "only accept lambdas as array_any_match"
     )]
     #[case::bare_lambda("x -> x > 1", "only accept lambdas as array_any_match")]

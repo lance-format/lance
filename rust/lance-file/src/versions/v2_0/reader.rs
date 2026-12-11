@@ -3,13 +3,13 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
     datatypes::{Field, Schema},
 };
+use lance_derive::async_trait;
 use lance_encoding::{
     EncodingsIo,
     decoder::{ColumnInfo, PageEncoding, PageInfo},

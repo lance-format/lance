@@ -4,10 +4,10 @@
 //! Bridge common FRI address translation to scalar and vector index loading.
 use super::frag_reuse_reader::{FragmentReuseIndex, SegmentOwnership};
 use crate::Dataset;
-use async_trait::async_trait;
 use lance_core::Result;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::address::RowAddress;
+use lance_derive::async_trait;
 use lance_index::INDEX_FILE_NAME;
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
@@ -180,6 +180,8 @@ pub(super) struct QueryRowIdRemapper {
     coverage: RoaringBitmap,
     excluded_fragments: RoaringBitmap,
     ownership: Option<SegmentOwnership>,
+    /// From the segment's plan; see `SegmentRemappingPlan::Translate`.
+    keeps_live_addresses: bool,
 }
 
 impl std::fmt::Debug for QueryRowIdRemapper {
@@ -188,6 +190,7 @@ impl std::fmt::Debug for QueryRowIdRemapper {
             .field("coverage", &self.coverage)
             .field("excluded_fragments", &self.excluded_fragments)
             .field("ownership", &self.ownership)
+            .field("keeps_live_addresses", &self.keeps_live_addresses)
             .finish_non_exhaustive()
     }
 }
@@ -198,12 +201,14 @@ impl QueryRowIdRemapper {
         coverage: RoaringBitmap,
         excluded_fragments: RoaringBitmap,
         ownership: Option<SegmentOwnership>,
+        keeps_live_addresses: bool,
     ) -> Self {
         Self {
             mapping,
             coverage,
             excluded_fragments,
             ownership,
+            keeps_live_addresses,
         }
     }
 }
@@ -224,5 +229,15 @@ impl lance_index::scalar::BatchRowIdRemapper for QueryRowIdRemapper {
                 })
             })
             .collect())
+    }
+
+    // Mirrors `remap_row_ids_excluding` for a source without ownership:
+    // every start is owned and nothing is excluded at the start, a live start
+    // is returned as it is, and the coverage filter above keeps it.
+    fn returns_fragment_unchanged(&self, fragment: u32) -> bool {
+        self.keeps_live_addresses
+            && self.ownership.is_none()
+            && self.mapping.live_fragments().contains(fragment)
+            && self.coverage.contains(fragment)
     }
 }

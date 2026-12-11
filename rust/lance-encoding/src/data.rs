@@ -149,10 +149,16 @@ impl ConstantDataBlock {
         vec![self.data]
     }
 
-    fn into_arrow(self, _data_type: DataType, _validate: bool) -> Result<ArrayData> {
-        // We don't need this yet but if we come up with some way of serializing
-        // scalars to/from bytes then we could implement it.
-        todo!()
+    fn into_arrow(self, data_type: DataType, validate: bool) -> Result<ArrayData> {
+        if data_type == DataType::Null {
+            return Ok(ArrayData::new_null(&data_type, self.num_values as usize));
+        }
+        let block = crate::encodings::physical::constant::validate_and_materialize_constant_scalar(
+            &data_type,
+            self.data.as_ref(),
+            self.num_values,
+        )?;
+        block.into_arrow(data_type, validate)
     }
 
     pub fn try_clone(&self) -> Result<Self> {
@@ -2331,8 +2337,11 @@ impl DataBlock {
             Self::Nullable(_) => true,
             Self::FixedSizeList(fsl) => fsl.child.is_nullable(),
             Self::Struct(strct) => strct.children.iter().any(|c| c.is_nullable()),
-            Self::Dictionary(_) => {
-                todo!("is_nullable for DictionaryDataBlock is not implemented yet")
+            Self::Dictionary(inner) => {
+                // The indices block is always fixed-width and carries no
+                // validity bitmap, so nulls can only come from the dictionary
+                // entries themselves.
+                inner.dictionary.is_nullable()
             }
             Self::Opaque(_) => panic!("Does not make sense to ask if an Opaque block is nullable"),
             _ => false,
@@ -3421,7 +3430,8 @@ mod tests {
 
     use super::{
         AllNullDataBlock, BlockInfo, DataBlock, DataBlockBuilder, DictionaryDataBlock,
-        FixedWidthDataBlock, VariableWidthBlock, concat_decoded_arrays, reencode_dict_arrays,
+        FixedWidthDataBlock, NullableDataBlock, VariableWidthBlock, concat_decoded_arrays,
+        reencode_dict_arrays,
     };
 
     use arrow_array::Array;
@@ -5079,5 +5089,46 @@ mod tests {
         .decode()
         .unwrap();
         assert_eq!(decoded_null.num_values(), 3);
+    }
+
+    #[test]
+    fn test_dictionary_is_nullable() {
+        // A plain dictionary block carries no nulls.
+        let plain = DataBlock::Dictionary(DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![0_u8, 1]),
+                bits_per_value: 8,
+                num_values: 2,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::FixedWidth(FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![1_u16, 2]),
+                bits_per_value: 16,
+                num_values: 2,
+                block_info: BlockInfo::new(),
+            })),
+        });
+        assert!(!plain.is_nullable());
+
+        // Nulls inside the dictionary values make the block nullable.
+        let nullable_dict = DataBlock::Dictionary(DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![0_u8, 1]),
+                bits_per_value: 8,
+                num_values: 2,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::Nullable(NullableDataBlock {
+                data: Box::new(DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::reinterpret_vec(vec![1_u16, 2]),
+                    bits_per_value: 16,
+                    num_values: 2,
+                    block_info: BlockInfo::new(),
+                })),
+                nulls: LanceBuffer::reinterpret_vec(vec![0b0000_0010_u8]),
+                block_info: BlockInfo::new(),
+            })),
+        });
+        assert!(nullable_dict.is_nullable());
     }
 }

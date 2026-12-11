@@ -12,6 +12,8 @@ use super::bitpacking::InlineBitpacking;
 use super::bitpacking::OutOfLineBitpacking;
 use super::block::CompressionConfig;
 use super::general::GeneralMiniBlockDecompressor;
+#[cfg(feature = "bitpacking")]
+use super::shifted_bitpacking::ShiftedBitpacking;
 use super::value::{ValueDecompressor, validate_fixed_buffer};
 use crate::buffer::LanceBuffer;
 use crate::compression::{
@@ -28,6 +30,8 @@ use crate::format::{EncodingUtils, metadata, metadata::compressive_encoding::Com
 #[cfg(feature = "bitpacking")]
 pub mod bitpacking;
 pub mod miniblock;
+#[cfg(feature = "bitpacking")]
+mod shifted;
 
 #[derive(Debug)]
 pub(super) struct FixedSizeListLayer {
@@ -37,7 +41,7 @@ pub(super) struct FixedSizeListLayer {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct FixedSizeListShape {
+pub struct FixedSizeListShape {
     pub(super) layers: Vec<FixedSizeListLayer>,
 }
 
@@ -70,6 +74,13 @@ impl FixedSizeListShape {
                 _ => return Ok((Self { layers }, leaf)),
             }
         }
+    }
+
+    /// Whether the innermost leaf of `description` is shifted bitpacking, which
+    /// must not be wrapped in an outer `General` row frame.
+    pub(crate) fn has_shifted_bitpacking_leaf(description: &metadata::FixedSizeList) -> bool {
+        Self::parse(description)
+            .is_ok_and(|(_, leaf)| matches!(leaf, Compression::ShiftedBitpacking(_)))
     }
 
     pub(super) fn dimension(&self) -> u64 {
@@ -123,6 +134,9 @@ pub struct FixedSizeListValues<'a> {
     validity: Vec<&'a LanceBuffer>,
     leaf: FixedWidthDataBlock,
     num_rows: u64,
+    /// Whether every masked leaf item has been cleared to zero for bitpacking.
+    #[cfg(feature = "bitpacking")]
+    is_normalized: bool,
 }
 
 impl<'a> FixedSizeListValues<'a> {
@@ -174,7 +188,17 @@ impl<'a> FixedSizeListValues<'a> {
             validity,
             leaf: leaf.clone(),
             num_rows,
+            #[cfg(feature = "bitpacking")]
+            is_normalized: false,
         }))
+    }
+
+    pub(crate) fn leaf_block(&self) -> FixedWidthDataBlock {
+        self.leaf.clone()
+    }
+
+    pub(crate) fn leaf_data_len(&self) -> usize {
+        self.leaf.data.len()
     }
 
     fn encoding(&self, leaf: metadata::CompressiveEncoding) -> metadata::CompressiveEncoding {
@@ -269,6 +293,9 @@ pub fn validate_fixed_size_list_type(
             }
             Compression::Alp(alp) => return Some(alp.bits_per_value.into()),
             Compression::ByteStreamSplit(bss) => return Some(bss.bits_per_value),
+            Compression::ShiftedBitpacking(bitpacking) => {
+                return Some(bitpacking.uncompressed_bits_per_value);
+            }
             Compression::Rle(rle) => &rle.values,
             Compression::General(general) => &general.values,
             _ => return None,
@@ -307,6 +334,9 @@ enum MiniBlockLeaf {
     OutOfLine(OutOfLineBitpacking),
     #[cfg(feature = "bitpacking")]
     Inline(InlineBitpacking, u64),
+    /// Valid only directly inside the FSL layers, never inside `General`.
+    #[cfg(feature = "bitpacking")]
+    Shifted(ShiftedBitpacking),
 }
 
 impl MiniBlockLeaf {
@@ -333,6 +363,14 @@ impl MiniBlockLeaf {
             Compression::InlineBitpacking(_) => Err(Error::not_supported_source(
                 "this runtime was not built with bitpacking support".into(),
             )),
+            #[cfg(feature = "bitpacking")]
+            Compression::ShiftedBitpacking(description) => Ok(Self::Shifted(
+                ShiftedBitpacking::from_description(description)?,
+            )),
+            #[cfg(not(feature = "bitpacking"))]
+            Compression::ShiftedBitpacking(_) => Err(Error::not_supported_source(
+                "this runtime was not built with bitpacking support".into(),
+            )),
             Compression::Flat(_)
             | Compression::Rle(_)
             | Compression::ByteStreamSplit(_)
@@ -349,6 +387,23 @@ impl MiniBlockLeaf {
                 compression_name(other)
             ))),
         }
+    }
+}
+
+impl MiniBlockLeaf {
+    fn decompress_and_slice(
+        &self,
+        buffers: Vec<LanceBuffer>,
+        num_items: u64,
+        range: Range<u64>,
+    ) -> Result<DataBlock> {
+        let selected = range.end - range.start;
+        let leaf = self.decompress(buffers, num_items)?;
+        let mut builder = DataBlockBuilder::with_capacity_estimate(
+            self.decoded_size_bytes(selected).unwrap_or(64),
+        );
+        builder.append(&leaf, range)?;
+        Ok(builder.finish())
     }
 }
 
@@ -375,6 +430,8 @@ impl MiniBlockDecompressor for MiniBlockLeaf {
             Self::OutOfLine(codec) => num_items.checked_mul(codec.decoded_bits_per_item() / 8),
             #[cfg(feature = "bitpacking")]
             Self::Inline(_, width) => num_items.checked_mul(width / 8),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(codec) => num_items.checked_mul(codec.bits_per_value() / 8),
         }
     }
 
@@ -387,6 +444,21 @@ impl MiniBlockDecompressor for MiniBlockLeaf {
             Self::OutOfLine(codec) => codec.decompress(buffers.into_iter().next(), num_items),
             #[cfg(feature = "bitpacking")]
             Self::Inline(_, _) => self.decompress_range(buffers, num_items, 0..num_items),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(codec) => {
+                let [packed] = buffers.as_slice() else {
+                    return Err(Error::corrupt_file_named(
+                        "mini-block",
+                        format!(
+                            "FSL shifted bitpacking leaf has {} buffers, expected 1",
+                            buffers.len()
+                        ),
+                    ));
+                };
+                codec
+                    .decompress(packed, num_items)
+                    .map(DataBlock::FixedWidth)
+            }
         }
     }
 
@@ -402,14 +474,10 @@ impl MiniBlockDecompressor for MiniBlockLeaf {
                 num_values: selected,
             })),
             Self::Codec(codec) => codec.decompress_range(buffers, num_items, range),
-            Self::OutOfLine(_) => {
-                let leaf = self.decompress(buffers, num_items)?;
-                let mut builder = DataBlockBuilder::with_capacity_estimate(
-                    self.decoded_size_bytes(selected).unwrap_or(64),
-                );
-                builder.append(&leaf, range)?;
-                Ok(builder.finish())
-            }
+            // Neither format can locate an item without unpacking its block.
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(_) => self.decompress_and_slice(buffers, num_items, range),
+            Self::OutOfLine(_) => self.decompress_and_slice(buffers, num_items, range),
             #[cfg(feature = "bitpacking")]
             Self::Inline(codec, _) => codec.decompress_fsl_leaf_range(
                 buffers.into_iter().next().ok_or_else(|| {
@@ -444,6 +512,11 @@ impl FixedSizeListMiniBlockDecompressor {
                 .ok_or_else(|| {
                     Error::invalid_input("General FSL mini-block leaf is missing its values codec")
                 })?;
+            if matches!(values, Compression::ShiftedBitpacking(_)) {
+                return Err(Error::invalid_input(
+                    "Shifted bitpacking cannot be wrapped in General compression",
+                ));
+            }
             let inner = MiniBlockLeaf::try_new(values, strategy)?;
             if inner.num_buffers() == 0 {
                 return Err(Error::invalid_input(
@@ -575,11 +648,49 @@ impl MiniBlockDecompressor for FixedSizeListMiniBlockDecompressor {
     }
 }
 
+/// A leaf codec that packs each fixed zipped row as an independent sequence.
+#[derive(Debug)]
+enum ZippedLeaf {
+    OutOfLine(OutOfLineBitpacking),
+    #[cfg(feature = "bitpacking")]
+    Shifted(ShiftedBitpacking),
+}
+
+impl ZippedLeaf {
+    fn packed_row_bytes(&self, items_per_row: u64) -> Result<u64> {
+        match self {
+            Self::OutOfLine(leaf) => leaf.packed_row_bytes(items_per_row),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(leaf) => leaf.packed_bytes(items_per_row),
+        }
+    }
+
+    fn decoded_bits_per_item(&self) -> u64 {
+        match self {
+            Self::OutOfLine(leaf) => leaf.decoded_bits_per_item(),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(leaf) => leaf.bits_per_value(),
+        }
+    }
+
+    fn decompress_rows<'a>(
+        &self,
+        rows: impl ExactSizeIterator<Item = &'a [u8]>,
+        items_per_row: u64,
+    ) -> Result<FixedWidthDataBlock> {
+        match self {
+            Self::OutOfLine(leaf) => leaf.decompress_rows(rows, items_per_row),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(leaf) => leaf.decompress_rows(rows, items_per_row),
+        }
+    }
+}
+
 /// Fixed zipped rows pack the leaf items of each row independently.
 #[derive(Debug)]
 struct BitpackedFixedSizeListDecompressor {
     shape: FixedSizeListShape,
-    leaf: OutOfLineBitpacking,
+    leaf: ZippedLeaf,
     validity_bytes_per_row: u64,
     bits_per_row: u64,
 }
@@ -590,7 +701,17 @@ pub fn create_fixed_size_list_per_value_decompressor(
     let (shape, encoding) = FixedSizeListShape::parse(description)?;
     let leaf = match encoding {
         Compression::OutOfLineBitpacking(description) => {
-            OutOfLineBitpacking::from_fsl(description)?
+            ZippedLeaf::OutOfLine(OutOfLineBitpacking::from_fsl(description)?)
+        }
+        #[cfg(feature = "bitpacking")]
+        Compression::ShiftedBitpacking(description) => {
+            ZippedLeaf::Shifted(ShiftedBitpacking::from_description(description)?)
+        }
+        #[cfg(not(feature = "bitpacking"))]
+        Compression::ShiftedBitpacking(_) => {
+            return Err(Error::not_supported_source(
+                "this runtime was not built with bitpacking support".into(),
+            ));
         }
         _ => {
             return Ok(Box::new(ValueDecompressor::from_fsl_shape(

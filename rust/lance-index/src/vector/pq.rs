@@ -226,8 +226,6 @@ impl ProductQuantizer {
         }
         let codebook = self.codebook.values().as_primitive::<T>();
 
-        let distance_type = self.distance_type;
-
         let flatten_data = fsl.values().as_primitive::<T>();
         let sub_dim = dim / num_sub_vectors;
         let num_centroids = 2_usize.pow(NUM_BITS);
@@ -294,8 +292,18 @@ impl ProductQuantizer {
                                 sub_idx,
                             );
                             assume_eq!(centroids.len(), num_centroids * sub_dim);
-                            compute_partition(centroids, sub_vector, distance_type, &mut distances)
-                                .unwrap_or(0) as u8
+                            // Codes go to the nearest codeword by L2 for every
+                            // metric, as the index build assigns them. The
+                            // metric only decides how search scores the codes,
+                            // so a quantizer reopened from a Dot index, as
+                            // optimize does, must still encode new rows by L2.
+                            compute_partition(
+                                centroids,
+                                sub_vector,
+                                DistanceType::L2,
+                                &mut distances,
+                            )
+                            .unwrap_or(0) as u8
                         })
                         .collect();
                     if NUM_BITS == 4 {
@@ -997,6 +1005,31 @@ mod tests {
                 .as_primitive::<UInt8Type>()
                 .values()
         );
+    }
+
+    #[test]
+    fn test_quantize_dot_assigns_nearest_codeword() {
+        // A Dot index is built with codes from an L2 quantizer, and optimize
+        // reopens it with the Dot metric to encode new rows. Both must pick
+        // the same codes, or rows encoded later score against other codewords.
+        const DIM: usize = 16;
+        const TOTAL: usize = 64;
+        for num_bits in [4u32, 8] {
+            let codebook = generate_random_array(DIM * 2usize.pow(num_bits));
+            let vectors = generate_random_array(DIM * TOTAL);
+            let fsl = |values: &Float32Array| {
+                FixedSizeListArray::try_new_from_values(values.clone(), DIM as i32).unwrap()
+            };
+            let codes = |distance_type| {
+                let pq = ProductQuantizer::new(4, num_bits, DIM, fsl(&codebook), distance_type);
+                pq.quantize(&fsl(&vectors)).unwrap()
+            };
+            assert_eq!(
+                codes(DistanceType::Dot).as_ref(),
+                codes(DistanceType::L2).as_ref(),
+                "{num_bits}-bit Dot codes differ from the nearest codewords"
+            );
+        }
     }
 
     /// f16 vectors are encoded through the widened fast path and must get the

@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arc_swap::ArcSwap;
 use arrow_schema::{DataType, Field, Fields};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::future::BoxFuture;
 use lance_core::{
@@ -15,6 +14,7 @@ use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey},
     deepsize::{Context, DeepSizeOf},
 };
+use lance_derive::async_trait;
 
 use crate::progress::IndexBuildProgress;
 use crate::registry::IndexPluginRegistry;

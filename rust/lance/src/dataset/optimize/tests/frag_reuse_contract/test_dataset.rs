@@ -36,7 +36,7 @@ use crate::dataset::{
 };
 use crate::index::frag_reuse::{frag_reuse_entry_appending, load_frag_reuse_index_details};
 use crate::index::frag_reuse_reader::tests::prepare_partition;
-use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+use crate::index::{CreateIndexBuilder, DatasetIndexExt, DatasetIndexInternalExt};
 use crate::session::Session;
 
 pub(super) const ROWS_PER_FRAGMENT: i32 = 8;
@@ -131,6 +131,102 @@ impl TestDataset {
             .unwrap();
         self.uncovered.clear();
         self.translated_together.clear();
+    }
+
+    pub(super) async fn publish_staged_after_v0_compaction(
+        &mut self,
+        params: &dyn lance_index::IndexParams,
+        check_overlap: bool,
+    ) {
+        // The registered segment ensures compaction records a move. The
+        // staged segment has its own files and has never been registered.
+        let column = self.kind.column();
+        self.dataset
+            .create_index(
+                &[column],
+                self.kind.index_type(),
+                Some(INDEX_NAME.into()),
+                params,
+                false,
+            )
+            .await
+            .unwrap();
+        self.uncovered.clear();
+        let fragments = self.dataset.fragment_bitmap().iter().collect();
+        let builder =
+            CreateIndexBuilder::new(&mut self.dataset, &[column], self.kind.index_type(), params);
+        let mut builder = if matches!(self.kind, IndexKind::Inverted) {
+            builder.fragments(fragments)
+        } else {
+            builder
+        };
+        let staged = builder.execute_uncommitted().await.unwrap();
+        if matches!(self.kind, IndexKind::Inverted) {
+            assert!(
+                staged
+                    .files
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .any(|file| file.path.starts_with("staging/"))
+            );
+        }
+        let (uuid, version) = (staged.uuid, staged.dataset_version);
+        let sources = staged.fragment_bitmap.clone().unwrap();
+        self.delete_where(|row| row.i % ROWS_PER_FRAGMENT == 1)
+            .await;
+        self.rewrite().await;
+        let destinations = self.dataset.fragment_bitmap().clone();
+        assert!(sources.is_disjoint(destinations.as_ref()));
+        if check_overlap {
+            let direct = CreateIndexBuilder::new(
+                &mut self.dataset,
+                &[column],
+                self.kind.index_type(),
+                params,
+            )
+            .execute_uncommitted()
+            .await
+            .unwrap();
+            let before = self.dataset.version_id();
+            let error = self
+                .dataset
+                .commit_existing_index_segments(INDEX_NAME, column, vec![staged.clone(), direct])
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(
+                error.to_string().contains("after fragment reuse remapping"),
+                "{error}"
+            );
+            assert_eq!(self.dataset.version_id(), before);
+        }
+        self.dataset
+            .commit_existing_index_segments(INDEX_NAME, column, vec![staged])
+            .await
+            .unwrap();
+        let raw = self
+            .dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap();
+        let committed = raw.iter().find(|segment| segment.uuid == uuid).unwrap();
+        assert_eq!(committed.fragment_bitmap.as_ref(), Some(&sources));
+        assert_eq!(committed.dataset_version, version);
+        let effective = self.dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+        assert_eq!(
+            effective.len(),
+            1,
+            "the staged segment replaces the old one"
+        );
+        assert_eq!(effective[0].uuid, uuid);
+        assert_eq!(
+            effective[0].fragment_bitmap.as_ref(),
+            Some(destinations.as_ref())
+        );
+        self.check("staged publication across v0 compaction").await;
     }
 
     pub(super) async fn delete_where(&mut self, predicate: fn(&Row) -> bool) {

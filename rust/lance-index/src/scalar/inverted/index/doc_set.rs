@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::scalar::inverted::documents::docs_identity_column;
+use crate::scalar::inverted::documents::docs_identity_column_of;
 
 #[derive(Debug, Clone, DeepSizeOf, Copy)]
 pub enum DocInfo {
@@ -466,7 +466,7 @@ impl DocSet {
     /// onward, [`ROW_ID`](lance_core::ROW_ID) for a segment written to be read
     /// as a legacy one.
     /// The name has to match the version the segment will be labelled with --
-    /// see `docs_identity_column`.
+    /// see `docs_identity_column_of`.
     pub fn to_batch(&self, identity_column: &str) -> Result<RecordBatch> {
         let row_id_col = UInt64Array::from_iter_values(self.row_ids.iter().cloned());
         let num_tokens_col = UInt32Array::from_iter_values(self.num_tokens.iter().cloned());
@@ -495,13 +495,30 @@ impl DocSet {
         Ok(batch)
     }
 
+    // Compaction and legacy queries can need the entire scoring DocSet.
+    // Its row identities, lengths, and element coordinates never require stored payloads.
+    async fn read_scoring_columns(
+        reader: &dyn IndexReader,
+        identity: &'static str,
+    ) -> Result<RecordBatch> {
+        let mut columns = vec![identity, NUM_TOKEN_COL];
+        columns.extend(
+            super::super::stored_document_coordinates(reader.schema())
+                .iter()
+                .map(|field| field.name.as_str()),
+        );
+        reader
+            .read_range(0..reader.num_rows(), Some(&columns))
+            .await
+    }
+
     pub async fn load(
         reader: Arc<dyn IndexReader>,
         is_legacy: bool,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Self> {
-        let batch = reader.read_range(0..reader.num_rows(), None).await?;
-        let identity = docs_identity_column(batch.schema_ref())?;
+        let identity = docs_identity_column_of(reader.as_ref())?;
+        let batch = Self::read_scoring_columns(reader.as_ref(), identity).await?;
         let row_id_col = batch[identity].as_primitive::<datatypes::UInt64Type>();
         let num_tokens_col = batch[NUM_TOKEN_COL].as_primitive::<datatypes::UInt32Type>();
         let mut doc_indices = Vec::new();
@@ -531,8 +548,8 @@ impl DocSet {
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
     ) -> Result<Self> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        let batch = reader.read_range(0..reader.num_rows(), None).await?;
-        let identity = docs_identity_column(batch.schema_ref())?;
+        let identity = docs_identity_column_of(reader.as_ref())?;
+        let batch = Self::read_scoring_columns(reader.as_ref(), identity).await?;
         let (batch, frag_reuse_index) = match remapping {
             Some(remapping) => {
                 let row_id_idx = batch.schema().index_of(identity)?;

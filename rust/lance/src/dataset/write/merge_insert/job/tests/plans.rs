@@ -307,7 +307,7 @@ async fn test_source_stats_uses_optimized_target_projection(
     for fragment in fragments {
         fragment.physical_rows = Some(target_rows / 2);
     }
-    let ds = Arc::new(ds.with_manifest_view(Arc::new(manifest)));
+    let ds = Arc::new(ds.with_manifest_view(Arc::new(manifest)).unwrap());
     let source = if full_source {
         target.slice(0, 1)
     } else {
@@ -2451,7 +2451,7 @@ async fn test_structured_analysis_failure_after_writing() {
     struct FailAfterFile {
         completed: AtomicU32,
     }
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl crate::dataset::progress::WriteFragmentProgress for FailAfterFile {
         async fn begin(&self, _: &Fragment) -> Result<()> {
             if self.completed.load(Ordering::Relaxed) > 0 {

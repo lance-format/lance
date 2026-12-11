@@ -51,7 +51,7 @@ use super::{
     BTreeIndex, BTreeLookup, LazyIndexReader, Matches, OrderableScalarValue, PageQuery,
     partition_point,
 };
-use crate::metrics::MetricsCollector;
+use crate::metrics::{MetricsCollector, NoOpMetricsCollector};
 use crate::scalar::registry::VALUE_COLUMN_NAME;
 use crate::scalar::{AnyQuery, SargableQuery, compute_next_prefix};
 
@@ -97,8 +97,68 @@ impl OrderedScalarIndex for BTreeIndex {
         options: SortOptions,
         metrics: Arc<dyn MetricsCollector>,
     ) -> Result<SendableRecordBatchStream> {
+        self.search_ordered_impl(query, options, None, metrics)
+    }
+
+    fn search_ordered_from(
+        &self,
+        query: Option<&dyn AnyQuery>,
+        options: SortOptions,
+        resume_after: Option<&ScalarValue>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.search_ordered_impl(query, options, resume_after, metrics)
+    }
+}
+
+impl BTreeIndex {
+    /// Upper bound on the number of indexed rows sharing a key, including NULL.
+    /// Uses the cached page directory without reading index data pages.
+    /// Returns `None` when a legacy range index has several page files and its
+    /// directory cannot establish a common page size.
+    ///
+    /// ```
+    /// # use lance_index::scalar::btree::BTreeIndex;
+    /// # fn example(index: &BTreeIndex) -> lance_core::Result<Option<u64>> {
+    /// index.max_equal_key_rows()
+    /// # }
+    /// ```
+    pub fn max_equal_key_rows(&self) -> Result<Option<u64>> {
+        if self
+            .ranges_to_files
+            .as_ref()
+            .is_some_and(|ranges| ranges.len() > 1)
+        {
+            // The legacy merge recorded the first partition's page size
+            // without checking the other partitions.
+            return Ok(None);
+        }
+        let CheckedLookup(lookup) = check_page_order(&self.page_lookup, &NoOpMetricsCollector)?;
+        let cached = &lookup.page_order.max_equal_value_pages;
+        let value_pages = match cached.get() {
+            Some(pages) => *pages,
+            None => {
+                let pages = max_equal_value_pages(lookup)?;
+                *cached.get_or_init(|| pages)
+            }
+        };
+        let null_pages = lookup.null_page_set.0.len();
+        Ok(Some(
+            (value_pages as u64)
+                .max(null_pages)
+                .saturating_mul(self.batch_size),
+        ))
+    }
+
+    fn search_ordered_impl(
+        &self,
+        query: Option<&dyn AnyQuery>,
+        options: SortOptions,
+        resume_after: Option<&ScalarValue>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream> {
         let lookup = check_page_order(&self.page_lookup, metrics.as_ref())?;
-        let mut walk = self.plan_walk(lookup, query, options)?;
+        let mut walk = self.plan_walk(lookup, query, options, resume_after)?;
         let id_column = if self.results_are_row_addresses {
             ROW_ADDR
         } else {
@@ -132,14 +192,13 @@ impl OrderedScalarIndex for BTreeIndex {
             .map_err(DataFusionError::from);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
     }
-}
 
-impl BTreeIndex {
     fn plan_walk(
         &self,
         lookup: CheckedLookup<'_>,
         query: Option<&dyn AnyQuery>,
         options: SortOptions,
+        resume_after: Option<&ScalarValue>,
     ) -> Result<Visits> {
         let query = query
             .map(|query| {
@@ -154,7 +213,7 @@ impl BTreeIndex {
                 strings_in_key_type(query, &self.data_type)
             })
             .transpose()?;
-        let (mut null_run, value_pages, predicate) = match &query {
+        let (mut null_run, mut value_pages, predicate) = match &query {
             // An unbounded range is the literal `true`, so it selects null keys too.
             None | Some(SargableQuery::Range(Bound::Unbounded, Bound::Unbounded)) => (
                 null_pages(lookup),
@@ -176,6 +235,28 @@ impl BTreeIndex {
                 (null_run, value_pages, predicate)
             }
         };
+
+        if let Some(resume_key) = resume_after {
+            if resume_key.is_null() {
+                if !options.nulls_first {
+                    // Already in the trailing NULLS LAST run; skip all non-null pages.
+                    value_pages = ValuePages::Matched(Vec::new());
+                }
+            } else {
+                let resume_key = cast_string_to_key_type(resume_key, &self.data_type)?;
+                if options.nulls_first {
+                    // Already past the leading NULLS FIRST run.
+                    null_run = Box::new(iter::empty());
+                }
+                let (lower, upper) = if options.descending {
+                    (Bound::Unbounded, Bound::Included(&resume_key))
+                } else {
+                    (Bound::Included(&resume_key), Bound::Unbounded)
+                };
+                let resume_pages = ValuePages::between(lookup, lower, upper)?;
+                value_pages = value_pages.intersect_resume(lookup, resume_pages)?;
+            }
+        }
 
         // Indices written before Lance 0.25.2 record a page's min without its
         // nulls, so even a fully covered page can hold null keys.
@@ -214,7 +295,13 @@ impl BTreeIndex {
                 .pages_eq(&OrderableScalarValue(value.clone()))
                 .map(ValuePages::Matched),
             SargableQuery::Range(start, end) if !is_null_bound(start) && !is_null_bound(end) => {
-                ValuePages::between(lookup, start.as_ref(), end.as_ref())
+                if super::matching::is_plain_float_type(lookup.0.batch.column(0).data_type()) {
+                    let eff_start = super::matching::normalize_lower_float_zero_scalar(start);
+                    let eff_end = super::matching::normalize_upper_float_zero_scalar(end);
+                    ValuePages::between(lookup, eff_start.as_ref(), eff_end.as_ref())
+                } else {
+                    ValuePages::between(lookup, start.as_ref(), end.as_ref())
+                }
             }
             SargableQuery::IsIn(values) => lookup
                 .0
@@ -330,6 +417,20 @@ fn is_null_bound(bound: &Bound<ScalarValue>) -> bool {
     matches!(bound, Bound::Included(value) | Bound::Excluded(value) if value.is_null())
 }
 
+fn cast_string_to_key_type(value: &ScalarValue, key_type: &DataType) -> Result<ScalarValue> {
+    let is_string = |data_type: &DataType| {
+        matches!(
+            data_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    };
+    if is_string(key_type) && is_string(&value.data_type()) {
+        Ok(value.cast_to(key_type)?)
+    } else {
+        Ok(value.clone())
+    }
+}
+
 /// Page bounds and the page predicate compare only arrays of one type, so a
 /// string literal of another string type is cast to the type of a string key.
 fn strings_in_key_type(query: &SargableQuery, key_type: &DataType) -> Result<SargableQuery> {
@@ -339,13 +440,7 @@ fn strings_in_key_type(query: &SargableQuery, key_type: &DataType) -> Result<Sar
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         )
     };
-    let cast = |value: &ScalarValue| -> Result<ScalarValue> {
-        if is_string(key_type) && is_string(&value.data_type()) {
-            Ok(value.cast_to(key_type)?)
-        } else {
-            Ok(value.clone())
-        }
-    };
+    let cast = |value: &ScalarValue| cast_string_to_key_type(value, key_type);
     let cast_bound = |bound: &Bound<ScalarValue>| match bound {
         Bound::Included(value) => cast(value).map(Bound::Included),
         Bound::Excluded(value) => cast(value).map(Bound::Excluded),
@@ -401,8 +496,14 @@ impl ValuePages {
             let compare = make_comparator(column, &value, STORED_ORDER)?;
             Ok::<_, Error>(partition_point(start, end, |row| !holds(compare(row, 0))))
         };
+        let min_nulls = mins.logical_nulls();
         let (rows_start, covered_start) = match lower {
-            Bound::Unbounded => (start, partition_point(start, end, |row| mins.is_null(row))),
+            Bound::Unbounded => (
+                start,
+                partition_point(start, end, |row| {
+                    min_nulls.as_ref().is_some_and(|n| n.is_null(row))
+                }),
+            ),
             Bound::Included(value) => (
                 first_row(maxs, value, Ordering::is_ge)?,
                 first_row(mins, value, Ordering::is_ge)?,
@@ -434,6 +535,36 @@ impl ValuePages {
             Self::Rows { rows, .. } => rows.is_empty(),
             Self::Matched(pages) => pages.is_empty(),
         }
+    }
+
+    fn intersect_resume(self, lookup: CheckedLookup<'_>, resume: Self) -> Result<Self> {
+        let r_rows = match resume {
+            Self::Rows { rows, .. } if !rows.is_empty() => rows,
+            _ => return Ok(Self::Matched(Vec::new())),
+        };
+        Ok(match self {
+            Self::Rows { rows, covered } => {
+                let start = rows.start.max(r_rows.start);
+                let end = rows.end.min(r_rows.end);
+                if start >= end {
+                    Self::Matched(Vec::new())
+                } else {
+                    let cov_start = covered.start.max(start);
+                    let cov_end = covered.end.min(end).max(cov_start);
+                    Self::Rows {
+                        rows: start..end,
+                        covered: cov_start..cov_end,
+                    }
+                }
+            }
+            Self::Matched(mut pages) => {
+                let page_ids = lookup.0.page_numbers()?;
+                let min_pid = page_ids.value(r_rows.start);
+                let max_pid = page_ids.value(r_rows.end - 1);
+                pages.retain(|m| (min_pid..=max_pid).contains(&m.page_id()));
+                Self::Matched(pages)
+            }
+        })
     }
 
     /// Page id order is lookup order once [`check_page_order`] passes.
@@ -470,11 +601,14 @@ impl ValuePages {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct PageOrderVerdict(OnceLock<Option<String>>);
+pub(super) struct PageOrderVerdict {
+    violation: OnceLock<Option<String>>,
+    max_equal_value_pages: OnceLock<usize>,
+}
 
 impl DeepSizeOf for PageOrderVerdict {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
-        self.0
+        self.violation
             .get()
             .map_or(0, |violation| violation.deep_size_of_children(context))
     }
@@ -484,12 +618,12 @@ fn check_page_order<'a>(
     lookup: &'a Arc<BTreeLookup>,
     metrics: &dyn MetricsCollector,
 ) -> Result<CheckedLookup<'a>> {
-    let violation = match lookup.page_order.0.get() {
+    let violation = match lookup.page_order.violation.get() {
         Some(violation) => violation,
         None => {
             let (violation, rows_compared) = page_order_violation(lookup)?;
             metrics.record_comparisons(rows_compared);
-            lookup.page_order.0.get_or_init(|| violation)
+            lookup.page_order.violation.get_or_init(|| violation)
         }
     };
     match violation {
@@ -498,6 +632,30 @@ fn check_page_order<'a>(
         ))),
         None => Ok(CheckedLookup(lookup)),
     }
+}
+
+fn max_equal_value_pages(lookup: &BTreeLookup) -> Result<usize> {
+    let (mins, maxs) = (lookup.batch.column(0), lookup.batch.column(1));
+    let min_vs_max = make_comparator(mins, maxs, STORED_ORDER)?;
+    let max_vs_next_min = make_comparator(maxs, mins, STORED_ORDER)?;
+    let mut max_pages = 0;
+    let mut tail_pages = 0;
+    for row in lookup.search_start..lookup.batch.num_rows() {
+        let head_pages =
+            if row > lookup.search_start && max_vs_next_min(row - 1, row) == Ordering::Equal {
+                tail_pages + 1
+            } else {
+                1
+            };
+        max_pages = max_pages.max(head_pages);
+        // A page spanning several keys starts a new run for its final key.
+        tail_pages = if min_vs_max(row, row) == Ordering::Equal {
+            head_pages
+        } else {
+            1
+        };
+    }
+    Ok(max_pages)
 }
 
 /// A merge of range-partitioned segments concatenates lookups without
@@ -638,6 +796,64 @@ mod tests {
             .await
             .unwrap();
         (index, tmpdir)
+    }
+
+    #[rstest]
+    #[case::different_keys_cross_boundaries(&[1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 5], 8)]
+    #[case::one_key_crosses_three_pages(&[1, 2, 2, 2, 2, 2, 2, 2, 2], 12)]
+    #[tokio::test]
+    async fn test_btree_max_equal_key_rows(#[case] keys: &[i32], #[case] expected_bound: u64) {
+        let rows = keys
+            .iter()
+            .enumerate()
+            .map(|(row, &key)| (Some(key), row as u64))
+            .collect::<Vec<_>>();
+        let (index, _dir) = build_index(&rows, 4).await;
+        assert_eq!(index.max_equal_key_rows().unwrap(), Some(expected_bound));
+    }
+
+    #[tokio::test]
+    async fn test_btree_max_equal_key_rows_includes_nulls() {
+        let rows = (0..9).map(|row| (None, row)).collect::<Vec<_>>();
+        let (index, _dir) = build_index(&rows, 4).await;
+        assert_eq!(index.max_equal_key_rows().unwrap(), Some(12));
+    }
+
+    #[tokio::test]
+    async fn test_btree_max_equal_key_rows_declines_legacy_range_merge() {
+        let (store, _tmpdir) = new_store();
+        for (partition, key, page_size, start) in [(0, 1, 2, 0), (1, 2, 16, 2)] {
+            let rows: Vec<Row> = (start..start + page_size)
+                .map(|row| (Some(key), row))
+                .collect();
+            train_btree_index(
+                training_stream(&rows),
+                store.as_ref(),
+                page_size,
+                None,
+                Some(partition),
+            )
+            .await
+            .unwrap();
+        }
+        merge_metadata_files(
+            store.as_ref(),
+            &[
+                part_page_data_file_path(0),
+                part_page_data_file_path(1 << 32),
+            ],
+            &[part_lookup_file_path(0), part_lookup_file_path(1 << 32)],
+            Some(1),
+            noop_progress(),
+        )
+        .await
+        .unwrap();
+        let index = BTreeIndex::load(store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        check_page_order(&index.page_lookup, &NoOpMetricsCollector).unwrap();
+        assert_eq!(index.batch_size, 2);
+        assert_eq!(index.max_equal_key_rows().unwrap(), None);
     }
 
     fn with_lookup_column(index: &BTreeIndex, column: usize, values: ArrayRef) -> BTreeIndex {

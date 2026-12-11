@@ -22,7 +22,6 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, UInt64Array, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::ScalarValue;
 use datafusion_physical_plan::SendableRecordBatchStream;
@@ -38,6 +37,8 @@ use lance_core::{
     error::LanceOptionExt,
     utils::tokio::get_num_compute_intensive_cpus,
 };
+use lance_derive::async_trait;
+use lance_index_utils::filter_keeps_nothing;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{NullableRowAddrSet, RowAddrSelection, RowAddrTreeMap, RowSetOps};
@@ -50,8 +51,7 @@ use super::{
     AnyQuery, IndexFile, IndexStore, LOOKUP_BATCH_SIZE, ScalarIndex, SearchOptions, lookup_batch,
 };
 use super::{
-    BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchResult,
-    btree::{OrderableScalarValue, filter_keeps_nothing},
+    BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchResult, btree::OrderableScalarValue,
 };
 use crate::cache_pb::BitmapIndexHeader;
 use crate::pbold;
@@ -1459,6 +1459,10 @@ impl ScalarIndex for BitmapIndex {
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap))
     }
+
+    fn training_data_type(&self) -> Option<DataType> {
+        Some(self.value_type.clone())
+    }
 }
 
 /// Buffers serialized (key, bitmap) pairs and flushes them as record batches
@@ -1469,10 +1473,6 @@ pub(crate) struct BitmapBatchWriter {
     serialized: Vec<Vec<u8>>,
     bytes: usize,
     num_bitmaps: usize,
-    /// Flush threshold override. Exists only so tests can drive the multi-batch
-    /// path without writing 32 MiB; release builds read the constant directly
-    /// via [`Self::max_buffered_bytes`].
-    #[cfg(test)]
     max_buffered_bytes: usize,
     /// Record batches handed to `file` so far, so tests can assert the writer
     /// actually flushed rather than buffering everything.
@@ -1491,7 +1491,6 @@ impl BitmapBatchWriter {
             serialized: Vec::new(),
             bytes: 0,
             num_bitmaps: 0,
-            #[cfg(test)]
             max_buffered_bytes: MAX_BUFFERED_BYTES,
             #[cfg(test)]
             batches_written: 0,
@@ -1499,21 +1498,9 @@ impl BitmapBatchWriter {
         }
     }
 
-    #[cfg(test)]
-    fn with_max_buffered_bytes(mut self, bytes: usize) -> Self {
-        self.max_buffered_bytes = bytes;
+    pub(super) fn with_max_buffered_bytes(mut self, bytes: usize) -> Self {
+        self.max_buffered_bytes = bytes.min(MAX_BUFFERED_BYTES);
         self
-    }
-
-    fn max_buffered_bytes(&self) -> usize {
-        #[cfg(test)]
-        {
-            self.max_buffered_bytes
-        }
-        #[cfg(not(test))]
-        {
-            MAX_BUFFERED_BYTES
-        }
     }
 
     #[cfg(test)]
@@ -1557,7 +1544,7 @@ impl BitmapBatchWriter {
         // budget would otherwise ignore -- ~22% low for small postings.
         let size = buf.len() + key.size() + std::mem::size_of::<Vec<u8>>();
 
-        if self.bytes + size > self.max_buffered_bytes() {
+        if self.bytes + size > self.max_buffered_bytes {
             self.flush().await?;
         }
 
@@ -5557,13 +5544,26 @@ mod tests {
         assert_eq!(expected, read_bitmap_contents(dest_store.as_ref()).await);
     }
 
+    #[rstest]
+    #[case::local(false)]
+    #[case::scoped_local(true)]
     #[tokio::test]
-    async fn test_wide_bitmap_merge_does_not_pin_source_files() {
+    async fn test_wide_bitmap_merge_does_not_pin_source_files(#[case] scoped_local: bool) {
+        let table_dir = TempObjDir::default();
+        let object_store = Arc::new(ObjectStore::local());
+        let object_store = if scoped_local {
+            object_store.scoped_to(&table_dir).unwrap()
+        } else {
+            object_store
+        };
         let keys = MERGE_BITMAP_BATCH_ROWS + 1;
-        let mut dirs = Vec::new();
         let mut sources = Vec::new();
-        for source in 0..256 {
-            let (dir, store) = test_util::index_store();
+        for source in 0..=MAX_OPEN_LOCAL_MERGE_SOURCES as u64 {
+            let store = Arc::new(LanceIndexStore::new(
+                object_store.clone(),
+                table_dir.as_ref().clone().join(source.to_string()),
+                Arc::new(LanceCache::no_cache()),
+            ));
             let values = (0..keys).map(|i| Some(format!("k-{i:05}")));
             let stream = utf8_value_stream(values, (0..keys).map(|i| source * keys + i));
             BitmapIndexPlugin::train_bitmap_index(stream, store.as_ref())
@@ -5572,7 +5572,6 @@ mod tests {
             let index = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
                 .await
                 .unwrap();
-            dirs.push(dir);
             sources.push(index);
         }
 

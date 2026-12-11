@@ -5,28 +5,167 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use arrow_array::{BooleanArray, cast::AsArray, types::UInt64Type};
 use arrow_schema::DataType;
+use arrow_select::filter::filter_record_batch;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use itertools::Itertools;
+use lance_core::cache::LanceCache;
 use lance_index::frag_reuse::CompactFragReuseIndex;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::zonemap::{
     HarvestedZoneSeed, ReusedZones, ScannedZones, SeedOutcome, ZoneMapIndex, ZoneMapIndexBuilder,
-    ZoneMapIndexBuilderParams, ZoneMapIndexVersion, ZoneMapSegmentBase, collect_zonemap_sources,
-    merge_zonemap_indices_with_filters, train_zonemap_scan,
+    ZoneMapIndexBuilderParams, ZoneMapIndexVersion, ZoneMapSegmentBase, build_zonemap_segment,
+    collect_zonemap_sources, merge_zonemap_indices_with_filters, train_zonemap_scan,
 };
-use lance_index::scalar::{CreatedIndex, IndexStore, ScalarIndex, TrainingCriteria};
+use lance_index::scalar::{
+    CreatedIndex, IndexStore, SargableQuery, ScalarIndex, TrainingCriteria, TrainingOrdering,
+};
+use lance_io::object_store::ObjectStore;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, IndexMetadata};
+use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
 use crate::index::append::SeedHarvester;
-use crate::index::scalar::{TrainingRows, TrainingScanOptions, scan_training_data};
+use crate::index::scalar::{
+    SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
+};
 use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
+
+/// Recheck only the live fragments whose older staged metadata cannot prove
+/// freshness. Reuse the writer's statistics and null tracking, and compare to
+/// the raw file so that no FRI projection can be mistaken for physical coverage.
+pub(in crate::index) async fn verify_staged_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    fragments: &RoaringBitmap,
+) -> Result<RoaringBitmap> {
+    let Some(details) = segment.index_details.as_ref() else {
+        return Ok(RoaringBitmap::new());
+    };
+    let Some(field) = segment
+        .keyed_field()
+        .and_then(|id| dataset.schema().field_by_id(id))
+    else {
+        return Ok(RoaringBitmap::new());
+    };
+    let index_version = ZoneMapIndexVersion::from_metadata(segment.index_version as u32)?;
+    let store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, segment).await?);
+    let (rows_per_zone, stores_null_bitmap) =
+        ZoneMapIndex::load_merge_parameters(store.as_ref()).await?;
+    let actual = ZoneMapIndex::load_zone_statistics(
+        store.as_ref(),
+        index_version,
+        &std::collections::BTreeMap::new(),
+    )
+    .await?;
+    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(details)?;
+    let cache = LanceCache::no_cache();
+    let actual_nulls = if stores_null_bitmap {
+        let index = plugin
+            .load_index(store, details, segment.index_version as u32, None, &cache)
+            .await?;
+        Some(
+            index
+                .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let column = dataset.schema().field_path(field.id)?;
+    let criteria = TrainingCriteria::new(TrainingOrdering::Addresses).with_row_addr();
+    let mut verified = RoaringBitmap::new();
+    for id in fragments {
+        let Some(fragment) = dataset.get_fragment(id as usize) else {
+            continue;
+        };
+        let selected =
+            BooleanArray::from_unary(actual["fragment_id"].as_primitive::<UInt64Type>(), |frag| {
+                frag == u64::from(id)
+            });
+        let actual = filter_record_batch(&actual, &selected)?;
+        let physical_rows = fragment.physical_rows().await? as u64;
+        let scan = scan_training_data(
+            dataset,
+            &column,
+            &criteria,
+            Some(TrainingRows::Fragments(vec![fragment.metadata().clone()])),
+            TrainingScanOptions {
+                expected_rows: Some(physical_rows),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let expected = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            Path::from("zonemap"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let created = build_zonemap_segment(
+            ZoneMapSegmentBase::New(
+                ZoneMapIndexBuilderParams::new(rows_per_zone).with_null_bitmap(stores_null_bitmap),
+            ),
+            &field.data_type(),
+            ReusedZones::new(stores_null_bitmap),
+            Some(scan),
+            &HashMap::from([(u64::from(id), physical_rows)]),
+            &[u64::from(id)],
+            expected.as_ref(),
+        )
+        .await?;
+        let rebuilt_version = ZoneMapIndexVersion::from_metadata(created.index_version)?;
+        let rebuilt = ZoneMapIndex::load_zone_statistics(
+            expected.as_ref(),
+            rebuilt_version,
+            &std::collections::BTreeMap::new(),
+        )
+        .await?;
+        if actual.columns() != rebuilt.columns() {
+            continue;
+        }
+        if let Some(actual_nulls) = &actual_nulls {
+            let rebuilt = plugin
+                .load_index(
+                    expected,
+                    &created.index_details,
+                    created.index_version,
+                    None,
+                    &cache,
+                )
+                .await?;
+            let rebuilt_nulls = rebuilt
+                .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+                .await?;
+            let deleted = fragment.get_deletion_vector().await?;
+            let mut stored = actual_nulls.row_addrs().selected_rows().clone();
+            stored.retain_fragments([id]);
+            let Some(addresses) = stored.row_addrs() else {
+                continue;
+            };
+            let visible = RowAddrTreeMap::from_iter(
+                addresses
+                    .filter(|addr| {
+                        !deleted
+                            .as_ref()
+                            .is_some_and(|deleted| deleted.contains(addr.row_offset()))
+                    })
+                    .map(u64::from),
+            );
+            if &visible != rebuilt_nulls.row_addrs().selected_rows() {
+                continue;
+            }
+        }
+        verified.insert(id);
+    }
+    Ok(verified)
+}
 
 /// Whether the sources need rebuilding to match the current format and reference settings.
 pub(in crate::index) async fn requires_rebuild_from_metadata(
@@ -83,7 +222,7 @@ pub(in crate::index) async fn merge_segments(
         new_uuid,
         dataset.manifest.version,
         fragment_bitmap,
-        created_index,
+        super::BuiltScalarIndex::from_created(created_index, &new_store),
     ))
 }
 

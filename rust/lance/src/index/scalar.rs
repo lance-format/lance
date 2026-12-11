@@ -9,6 +9,7 @@ pub(crate) mod bloomfilter;
 pub(crate) mod btree;
 pub(crate) mod fmindex;
 pub(crate) mod inverted;
+pub(crate) mod json;
 pub(crate) mod label_list;
 pub(crate) mod list_element;
 pub(crate) mod minhash_lsh;
@@ -38,7 +39,7 @@ use crate::session::index_caches::ProstAny;
 use crate::{
     Dataset,
     dataset::{
-        index::LanceIndexStoreExt,
+        index::{IndexReadSchedulers, LanceIndexStoreExt, open_index_store},
         scanner::{ColumnOrdering, RowAddrMask, RowAddrTreeMap},
     },
 };
@@ -179,6 +180,10 @@ pub(crate) struct TrainingScanOptions {
     expected_rows: Option<u64>,
     /// Decoded batches that may be in flight ahead of the consumer.
     batch_readahead: Option<usize>,
+    /// Fragments that may be read concurrently ahead of the consumer.
+    fragment_readahead: Option<usize>,
+    /// I/O buffer budget in bytes for the training scan.
+    io_buffer_size: Option<u64>,
 }
 
 /// Reads the rows a scalar index is built from: `column` projected as the
@@ -204,6 +209,12 @@ pub(crate) async fn scan_training_data(
     if let Some(batch_readahead) = options.batch_readahead {
         scan.batch_readahead(batch_readahead);
     }
+    if let Some(fragment_readahead) = options.fragment_readahead {
+        scan.fragment_readahead(fragment_readahead);
+    }
+    if let Some(io_buffer_size) = options.io_buffer_size {
+        scan.io_buffer_size(io_buffer_size);
+    }
     #[cfg(test)]
     if let Ok(io_buffer_size) = TEST_TRAINING_IO_BUFFER_SIZE.try_with(|size| *size) {
         scan.io_buffer_size(io_buffer_size);
@@ -214,9 +225,7 @@ pub(crate) async fn scan_training_data(
     // Note: we don't need to sort for TrainingOrdering::Addresses because
     // Lance will return data in the order of the row_address by default.
     if TrainingOrdering::Values == criteria.ordering {
-        scan.order_by(Some(vec![ColumnOrdering::asc_nulls_first(
-            column.to_string(),
-        )]))?;
+        scan.order_by_for_index_training(ColumnOrdering::asc_nulls_first(column.to_string()))?;
     }
 
     if criteria.needs_row_ids {
@@ -337,6 +346,53 @@ pub(crate) async fn load_training_data(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FtsTrainingScanConfig {
+    pub(crate) batch_size_bytes: u64,
+    pub(crate) batch_readahead: usize,
+    pub(crate) fragment_readahead: Option<usize>,
+    pub(crate) io_buffer_size: Option<u64>,
+}
+
+pub(crate) fn resolve_fts_training_scan_config_for_limit(
+    params: &InvertedIndexParams,
+    constrained_cgroup_limit_bytes: Option<u64>,
+    available_cpus: usize,
+) -> FtsTrainingScanConfig {
+    const DEFAULT_BATCH_SIZE_BYTES: u64 = 16 * 1024 * 1024;
+    const MIN_CONSTRAINED_BATCH_SIZE_BYTES: u64 = 1024 * 1024;
+    const MIN_CONSTRAINED_IO_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_CONSTRAINED_IO_BUFFER_BYTES: u64 = 32 * 1024 * 1024;
+
+    if let Some(limit) = constrained_cgroup_limit_bytes {
+        let clamped_limit = limit.max(1);
+        let batch_size_bytes = (limit / 64)
+            .clamp(MIN_CONSTRAINED_BATCH_SIZE_BYTES, DEFAULT_BATCH_SIZE_BYTES)
+            .min(clamped_limit);
+        let io_buffer_size = (limit / 16)
+            .clamp(
+                MIN_CONSTRAINED_IO_BUFFER_BYTES,
+                MAX_CONSTRAINED_IO_BUFFER_BYTES,
+            )
+            .min(clamped_limit);
+        return FtsTrainingScanConfig {
+            batch_size_bytes,
+            batch_readahead: 1,
+            fragment_readahead: Some(1),
+            io_buffer_size: Some(io_buffer_size),
+        };
+    }
+
+    FtsTrainingScanConfig {
+        batch_size_bytes: DEFAULT_BATCH_SIZE_BYTES,
+        batch_readahead: resolve_num_workers(params)
+            .saturating_mul(2)
+            .min(available_cpus.max(1)),
+        fragment_readahead: None,
+        io_buffer_size: None,
+    }
+}
+
 pub(crate) async fn load_fts_training_data(
     dataset: &Dataset,
     resolved: &inverted::ResolvedFtsField,
@@ -346,6 +402,13 @@ pub(crate) async fn load_fts_training_data(
     fragment_ids: Option<Vec<u32>>,
     params: &InvertedIndexParams,
 ) -> Result<SendableRecordBatchStream> {
+    let scan_config = resolve_fts_training_scan_config_for_limit(
+        params,
+        lance_core::memory::constrained_cgroup_limit_bytes(
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        ),
+        get_num_compute_intensive_cpus(),
+    );
     // Row-count batching alone can retain large decoded text buffers in the
     // scanner and indexing workers. Keep explicit reader settings, and apply
     // a byte target only to this training scan, not to the caller's dataset.
@@ -357,7 +420,7 @@ pub(crate) async fn load_fts_training_data(
             .get_or_insert_with(Default::default),
     )
     .batch_size_bytes
-    .get_or_insert(16 * 1024 * 1024);
+    .get_or_insert(scan_config.batch_size_bytes);
     let scan_column = if resolved.has_lists() {
         resolved.root_column.as_str()
     } else {
@@ -373,11 +436,9 @@ pub(crate) async fn load_fts_training_data(
         TrainingScanOptions {
             // Allow decoding to overlap consumption without scaling speculative
             // input buffers to every CPU in a build with only a few workers.
-            batch_readahead: Some(
-                resolve_num_workers(params)
-                    .saturating_mul(2)
-                    .min(get_num_compute_intensive_cpus().max(1)),
-            ),
+            batch_readahead: Some(scan_config.batch_readahead),
+            fragment_readahead: scan_config.fragment_readahead,
+            io_buffer_size: scan_config.io_buffer_size,
             ..Default::default()
         },
     )
@@ -518,6 +579,25 @@ pub(in crate::index) fn shared_segment_domain(
     Ok(results_are_row_addrs)
 }
 
+/// Result of building a scalar index into a [`LanceIndexStore`], carrying manifest-ready
+/// [`lance_table::format::IndexFile`] entries enriched with exact `file_metadata_size_bytes`.
+#[derive(Debug, Clone)]
+pub(in crate::index) struct BuiltScalarIndex {
+    pub(in crate::index) index_details: prost_types::Any,
+    pub(in crate::index) index_version: u32,
+    pub(in crate::index) files: Vec<lance_table::format::IndexFile>,
+}
+
+impl BuiltScalarIndex {
+    pub(in crate::index) fn from_created(created: CreatedIndex, store: &LanceIndexStore) -> Self {
+        Self {
+            index_details: created.index_details,
+            index_version: created.index_version,
+            files: store.enrich_table_index_files(created.files),
+        }
+    }
+}
+
 /// Build a Scalar Index (returns details to store in the manifest)
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip_all)]
@@ -530,7 +610,7 @@ pub(super) async fn build_scalar_index(
     fragment_ids: Option<Vec<u32>>,
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
-) -> Result<CreatedIndex> {
+) -> Result<BuiltScalarIndex> {
     let inverted_params = (params.index_type.eq_ignore_ascii_case("inverted")
         || params.index_type.eq_ignore_ascii_case("fts"))
     .then(|| serde_json::from_str::<InvertedIndexParams>(params.params.as_deref().unwrap_or("{}")))
@@ -567,6 +647,13 @@ pub(super) async fn build_scalar_index(
     };
 
     let index_store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+
+    let index_store = if let Some(params) = &inverted_params {
+        let ids = super::fts_covering::resolve(dataset, &params.covering_columns)?;
+        inverted::bind_document_columns(dataset, index_store, &ids).await?
+    } else {
+        index_store
+    };
 
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_name(&params.index_type)?;
     let trainer = plugin.basic_trainer().ok_or_else(|| {
@@ -605,7 +692,7 @@ pub(super) async fn build_scalar_index(
                     .data_type()
             })
             .unwrap_or_else(|| field.data_type().clone());
-        return zonemap::build_segment_with_seeds(
+        let created = zonemap::build_segment_with_seeds(
             dataset,
             column,
             zone_map_params,
@@ -615,7 +702,8 @@ pub(super) async fn build_scalar_index(
             &index_store,
             progress.as_ref(),
         )
-        .await;
+        .await?;
+        return Ok(BuiltScalarIndex::from_created(created, &index_store));
     }
 
     progress.stage_start("load_data", None, "rows").await?;
@@ -710,7 +798,7 @@ pub(super) async fn build_scalar_index(
         // identity column.
     }
 
-    Ok(created_index)
+    Ok(BuiltScalarIndex::from_created(created_index, &index_store))
 }
 
 /// Fetches the scalar index plugin for a given index metadata
@@ -816,11 +904,12 @@ pub async fn load_scalar_segment_params(
     if details.supports_fts() {
         let inverted_details = InvertedIndexDetails::decode(details.0.value.as_slice())?;
         let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-        return InvertedIndex::load_training_params(
+        let params = InvertedIndex::load_training_params(
             &store,
             inverted_details.document_granularity.try_into()?,
         )
-        .await;
+        .await?;
+        return inverted::covering_training_params(dataset, params, &segment.covering_fields);
     }
 
     open_scalar_index(dataset, &column, segment, &NoOpMetricsCollector)
@@ -882,6 +971,84 @@ pub async fn open_scalar_index(
     .await
 }
 
+struct PreparedScalarOpen {
+    index_cache: lance_core::cache::LanceCache,
+    frag_reuse_index: Option<Arc<dyn lance_index::scalar::RowIdRemapper>>,
+    batch_remapping: Option<Arc<dyn lance_index::scalar::BatchRowIdRemapper>>,
+}
+
+fn scalar_index_cache(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    resolved: &Option<(Uuid, ResolvedRemapping)>,
+) -> lance_core::cache::LanceCache {
+    let cache_id = super::frag_reuse::fri_cache_id(resolved);
+    let index_cache =
+        super::frag_reuse::scoped_index_cache(dataset, resolved).for_index(&index.uuid, cache_id);
+    match super::local_fragment_aliases::alias_cache_namespace(index) {
+        Some(namespace) => index_cache.with_key_prefix(&namespace),
+        None => index_cache,
+    }
+}
+
+fn prepare_scalar_open_state(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    resolved: &Option<(Uuid, ResolvedRemapping)>,
+    plugin: &dyn ScalarIndexPlugin,
+) -> Result<PreparedScalarOpen> {
+    let index_cache = scalar_index_cache(dataset, index, resolved);
+    let (frag_reuse_index, batch_remapping) =
+        match resolved.as_ref().map(|(_, remapping)| remapping) {
+            Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
+            // An untouched segment on a tagged dataset loads the original way,
+            // with no remapper; every plugin (including legacy-API-only ones)
+            // supports this.
+            Some(ResolvedRemapping::V1Identity) => (None, None),
+            Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
+            None => (None, None),
+        };
+    if !index.local_fragment_aliases.is_empty() {
+        if index.index_details.is_none() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores provisional fragment ids and has no index details",
+                index.uuid
+            )));
+        }
+        if !plugin.supports_batch_row_id_remapping() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores provisional fragment ids, which {} indices do not support",
+                index.uuid,
+                plugin.name()
+            )));
+        }
+        if dataset.manifest.uses_stable_row_ids() && !index.results_are_row_addrs() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores logical row ids, and provisional fragment ids cannot retarget those",
+                index.uuid
+            )));
+        }
+    }
+    let (frag_reuse_index, batch_remapping) = match batch_remapping {
+        Some(batch_remapping) => (
+            None,
+            Some(super::local_fragment_aliases::compose_batch_remapper(
+                index,
+                batch_remapping,
+            )),
+        ),
+        None => (
+            super::local_fragment_aliases::LocalFragmentRemapper::compose(index, frag_reuse_index),
+            None,
+        ),
+    };
+    Ok(PreparedScalarOpen {
+        index_cache,
+        frag_reuse_index,
+        batch_remapping,
+    })
+}
+
 /// [`open_scalar_index`] for a segment the manifest does not list (a staged
 /// build being merged): `staged` is its translation plan from
 /// [`super::frag_reuse::plan_staged_segments`]. With `None` the segment is
@@ -901,6 +1068,49 @@ pub(crate) async fn open_scalar_index_with_plan(
     open_scalar_index_with_remapping(dataset, column, index, resolved, metrics).await
 }
 
+/// These pruning plugins open one file. A known size avoids the HEAD request
+/// issued outside the index store's range-read scheduler.
+pub(crate) fn fragment_pruning_has_file_size(index: &IndexMetadata) -> bool {
+    let Some(plugin) = index.index_details.as_ref().and_then(|details| {
+        SCALAR_INDEX_PLUGIN_REGISTRY
+            .get_plugin_by_details(details.as_ref())
+            .ok()
+    }) else {
+        return false;
+    };
+    let filename = match plugin.name() {
+        "ZoneMap" => ZONEMAP_INDEX_FILENAME,
+        "BloomFilter" => BLOOMFILTER_FILENAME,
+        _ => return false,
+    };
+    index.files.as_ref().is_some_and(|files| {
+        files
+            .iter()
+            .any(|file| file.path == filename && file.size_bytes > 0)
+    })
+}
+
+pub(crate) async fn open_scalar_index_for_pruning(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let metrics = &NoOpMetricsCollector;
+    let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
+        dataset,
+        index,
+        stored,
+        None,
+        super::frag_reuse::OpenPurpose::Query,
+        metrics,
+    )
+    .await?;
+    let store = open_index_store(dataset, index, shared).await?;
+    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+}
+
 pub(super) async fn open_scalar_index_with_remapping(
     dataset: &Dataset,
     column: &str,
@@ -908,8 +1118,20 @@ pub(super) async fn open_scalar_index_with_remapping(
     resolved: Option<(Uuid, ResolvedRemapping)>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
+    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+}
+
+async fn load_scalar_index(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    resolved: Option<(Uuid, ResolvedRemapping)>,
+    metrics: &dyn MetricsCollector,
+    store: LanceIndexStore,
+) -> Result<Arc<dyn ScalarIndex>> {
     let index_uuid = index.uuid;
-    let index_store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, index).await?);
+    let index_store = Arc::new(store);
 
     let mut index_details = fetch_index_details(dataset, column, index).await?;
     if list_element::is_list_element(&index_details) {
@@ -917,19 +1139,11 @@ pub(super) async fn open_scalar_index_with_remapping(
     }
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(index_details.as_ref())?;
 
-    let cache_id = super::frag_reuse::fri_cache_id(&resolved);
-    let index_cache =
-        super::frag_reuse::scoped_index_cache(dataset, &resolved).for_index(&index.uuid, cache_id);
-    let (frag_reuse_index, batch_remapping) =
-        match resolved.as_ref().map(|(_, remapping)| remapping) {
-            Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
-            // An untouched segment on a tagged dataset loads the original way,
-            // with no remapper; every plugin (including legacy-API-only ones)
-            // supports this.
-            Some(ResolvedRemapping::V1Identity) => (None, None),
-            Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
-            None => (None, None),
-        };
+    let PreparedScalarOpen {
+        index_cache,
+        frag_reuse_index,
+        batch_remapping,
+    } = prepare_scalar_open_state(dataset, index, &resolved, plugin)?;
 
     // Runs only on a cold miss, and at most once even under concurrent opens
     // (the plugin coalesces). The compat check lives here because a warm hit was
@@ -1115,19 +1329,18 @@ pub async fn open_inverted_index_partitions(
     .await?;
 
     let index_store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, &index).await?);
-    let cache_id = super::frag_reuse::fri_cache_id(&resolved);
-    let segment_cache =
-        super::frag_reuse::scoped_index_cache(dataset, &resolved).for_index(&index.uuid, cache_id);
+    let PreparedScalarOpen {
+        index_cache: segment_cache,
+        frag_reuse_index,
+        batch_remapping,
+    } = prepare_scalar_open_state(
+        dataset,
+        &index,
+        &resolved,
+        &lance_index::scalar::inverted::InvertedIndexPlugin,
+    )?;
     let scoped_container_cache =
         segment_cache.with_key_prefix(&partition_scope_cache_prefix(&sorted_ids));
-
-    let (frag_reuse_index, batch_remapping) =
-        match resolved.as_ref().map(|(_, remapping)| remapping) {
-            Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
-            Some(ResolvedRemapping::V1Identity) => (None, None),
-            Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
-            None => (None, None),
-        };
 
     let index_uuid = index.uuid;
     let index_version = u32::try_from(index.index_version).unwrap_or(0);
@@ -1201,9 +1414,7 @@ pub(crate) async fn cached_scalar_index_container(
     let resolved = super::frag_reuse::open_row_id_remapping(dataset, index, &NoOpMetricsCollector)
         .await
         .ok()?;
-    let cache_id = super::frag_reuse::fri_cache_id(&resolved);
-    let index_cache =
-        super::frag_reuse::scoped_index_cache(dataset, &resolved).for_index(uuid, cache_id);
+    let index_cache = scalar_index_cache(dataset, index, &resolved);
     index_cache
         .get_unsized_with_key(&ScalarIndexCacheKey)
         .await
@@ -1547,6 +1758,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         }
     }
 
@@ -3479,5 +3691,23 @@ mod tests {
                 .unwrap();
             assert_eq!(inferred_no_files.type_url, expected_type_url);
         }
+    }
+
+    #[test]
+    fn test_fts_training_scan_config_constrained_vs_unconstrained() {
+        let params = InvertedIndexParams::default();
+
+        let constrained_256m =
+            super::resolve_fts_training_scan_config_for_limit(&params, Some(256 * 1024 * 1024), 16);
+        assert_eq!(constrained_256m.batch_size_bytes, 4 * 1024 * 1024);
+        assert_eq!(constrained_256m.batch_readahead, 1);
+        assert_eq!(constrained_256m.fragment_readahead, Some(1));
+        assert_eq!(constrained_256m.io_buffer_size, Some(16 * 1024 * 1024));
+
+        let unconstrained = super::resolve_fts_training_scan_config_for_limit(&params, None, 16);
+        assert_eq!(unconstrained.batch_size_bytes, 16 * 1024 * 1024);
+        assert!(unconstrained.batch_readahead >= 1 && unconstrained.batch_readahead <= 16);
+        assert_eq!(unconstrained.fragment_readahead, None);
+        assert_eq!(unconstrained.io_buffer_size, None);
     }
 }

@@ -16,8 +16,9 @@ use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_index::IndexType;
 use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
-use lance_index::scalar::BuiltinIndexType;
-use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::{
+    BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
+};
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
 use roaring::RoaringBitmap;
@@ -89,6 +90,95 @@ async fn btree_compact(dataset: &mut Dataset) -> u64 {
     .await
     .unwrap();
     dataset.get_fragments()[0].id() as u64
+}
+
+#[rstest]
+#[case::both_inputs(true)]
+#[case::first_input_only(false)]
+#[tokio::test]
+async fn fts_covering_merge_across_append(
+    #[case] stage_appended: bool,
+    #[values(false, true)] stable_row_ids: bool,
+) -> crate::Result<()> {
+    let rows = |id: i32| -> crate::Result<_> {
+        let batch = arrow_array::record_batch!(("id", Int32, [id]), ("text", Utf8, ["pear"]))?;
+        let schema = batch.schema();
+        Ok(RecordBatchIterator::new([Ok(batch)], schema))
+    };
+    let mut dataset = Dataset::write(
+        rows(10)?,
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let params = InvertedIndexParams::default().with_covering_columns(vec!["id".into()]);
+    let stage = async |ds: &mut Dataset, fragment| {
+        ds.create_index_builder(&["text"], IndexType::Inverted, &params)
+            .name("fts".into())
+            .fragments(vec![fragment])
+            .execute_uncommitted()
+            .await
+    };
+    let mut segments = vec![stage(&mut dataset, 0).await?];
+    dataset.append(rows(20)?, None).await?;
+    if stage_appended {
+        segments.push(stage(&mut dataset, 1).await?);
+    }
+    // A published index gives compaction a remap to defer.
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await?;
+    let destination = btree_compact(&mut dataset).await as u32;
+    assert_eq!(
+        dataset.fragment_bitmap().as_ref(),
+        &RoaringBitmap::from([2])
+    );
+    let merged = dataset
+        .merge_staged_fts_segments(segments, lance_index::progress::noop_progress())
+        .await?;
+    dataset
+        .commit_existing_index_segments("fts", "text", vec![merged])
+        .await?;
+
+    let indices = dataset.load_indices_by_name("fts").await?;
+    assert_eq!(indices.len(), 1);
+    assert_eq!(
+        indices[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .contains(destination),
+        stage_appended
+    );
+    for fast in [false, true] {
+        let mut scan = dataset.scan();
+        scan.full_text_search(FullTextSearchQuery::new("pear".into()).with_column("text".into())?)?
+            .project(&["id"])?;
+        if fast {
+            scan.fast_search();
+        }
+        let hits = scan.try_into_batch().await?;
+        let mut ids = hits["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            if fast && !stage_appended {
+                vec![]
+            } else {
+                vec![10, 20]
+            }
+        );
+    }
+    Ok(())
 }
 
 /// [`btree_staged`], then [`btree_compact`].
@@ -2012,6 +2102,17 @@ async fn segment_beside_a_broken_chain(
                 Arc::new(Int32Array::from_iter_values((0..ROWS).map(|_| 999))) as ArrayRef;
             dataset = replace_column(dataset, 8, "val", replaced).await;
             probes.push(999);
+            let error = dataset
+                .drop_index(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidInput { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("may still need its row-address mappings"),
+                "{error}"
+            );
             dataset.load_indices_by_name("val_idx").await.unwrap()
         }
         Uncovered::Unclaimed => {
@@ -2179,6 +2280,7 @@ async fn test_covering_dependency(#[case] check: SegmentFreshnessCheck) {
                 files: None,
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
             };
             assert_eq!(
                 check.marks_stale(&dataset, segment).await,

@@ -241,7 +241,7 @@ mod test {
     async fn insert_uses_custom_streaming_write_source_schema() {
         struct CustomWriteSource(DataFusionRecordBatchStream);
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl StreamingWriteSource for CustomWriteSource {
             fn arrow_schema(&self) -> SchemaRef {
                 self.0.schema()

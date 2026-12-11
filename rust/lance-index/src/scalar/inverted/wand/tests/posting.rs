@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::FtsSearchMemory;
+use datafusion_common::DataFusionError;
+use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
 #[test]
 fn find_next_geq_candidates_match_partition_point_for_full_u32_domain() {
@@ -69,6 +72,39 @@ fn find_next_geq_candidates_match_partition_point_for_full_u32_domain() {
     }
 }
 
+#[rstest]
+#[case::past_end(17)]
+#[case::overflow(usize::MAX)]
+fn find_next_geq_candidates_reject_invalid_positions(#[case] pos: usize) {
+    let docs = [0; 16];
+    for candidate in FIND_NEXT_GEQ
+        .candidates()
+        .iter()
+        .chain(FIND_NEXT_GEQ_IN_BLOCK.candidates())
+    {
+        let Some(kernel) = candidate.kernel() else {
+            continue;
+        };
+        let panic = std::panic::catch_unwind(|| kernel.call(&docs, pos, 0))
+            .expect_err("an invalid posting position must be rejected");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap();
+        assert!(
+            message.contains("posting position"),
+            "{}: {message}",
+            candidate.name()
+        );
+        assert!(
+            message.contains("exceeds document count 16"),
+            "{}: {message}",
+            candidate.name()
+        );
+    }
+}
+
 fn generate_contiguous_impact_posting_list_with_block_size(
     total: usize,
     block_size: usize,
@@ -98,17 +134,57 @@ fn test_shared_position_cursors_use_independent_scratch(
         SharedPositionStream::new(codec, vec![0], bytes::Bytes::from(encoded)),
     ));
 
-    let posting = PostingIterator::new(String::from("term"), 0, 0, posting_list, 1);
+    let fixed_bytes = 2 * list.block_size * size_of::<u32>() + "term".len();
+    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(fixed_bytes));
+    let tight_memory = FtsSearchMemory::for_pool(&tight_pool).unwrap();
+    let tight = PostingIterator::new(String::from("term"), 0, 0, posting_list.clone(), 1)
+        .with_memory(Some(&tight_memory))?;
+    let error = tight.position_cursor().unwrap_err();
+    assert!(
+        matches!(&error, lance_core::Error::External { source }
+        if matches!(source.downcast_ref::<DataFusionError>(), Some(DataFusionError::ResourcesExhausted(message))
+            if message.contains("FTS search"))),
+        "{error:?}"
+    );
+    drop(tight);
+    assert_eq!(tight_pool.reserved(), 0);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(fixed_bytes + 4096));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let posting = PostingIterator::new(String::from("term"), 0, 0, posting_list, 1)
+        .with_memory(Some(&memory))?;
     let first = posting.position_cursor()?;
+    let single_cursor_bytes = pool.reserved();
     let second = posting.position_cursor()?;
+    let simultaneous_bytes = pool.reserved();
+    assert!(simultaneous_bytes > single_cursor_bytes);
 
     assert_eq!(second.positions.as_slice(), &[1, 3, 10]);
     assert_eq!(first.positions.as_slice(), &[1, 3, 10]);
+    let returned_buffer = second.positions.as_slice().as_ptr();
+    assert_ne!(first.positions.as_slice().as_ptr(), returned_buffer);
     assert!(posting.position_scratch.borrow().is_none());
     drop(second);
-    assert!(posting.position_scratch.borrow().is_some());
+    assert_eq!(pool.reserved(), simultaneous_bytes);
     drop(first);
-    assert!(posting.position_scratch.borrow().is_some());
+    assert_eq!(pool.reserved(), single_cursor_bytes);
+
+    // The iterator keeps the first returned allocation, even after both
+    // cursors have gone away. The next cursor borrows that allocation again.
+    {
+        let storage = posting.position_scratch.borrow();
+        let scratch = storage.as_ref().unwrap();
+        assert_eq!(scratch.as_ptr(), returned_buffer);
+        assert!(scratch.capacity() >= 3);
+    }
+    let reused = posting.position_cursor()?;
+    assert_eq!(reused.positions.as_slice(), &[1, 3, 10]);
+    assert_eq!(reused.positions.as_slice().as_ptr(), returned_buffer);
+    assert_eq!(pool.reserved(), single_cursor_bytes);
+    drop(reused);
+    assert_eq!(pool.reserved(), single_cursor_bytes);
+    drop(posting);
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }
 
@@ -286,7 +362,7 @@ fn test_compressed_impact_block_max_score_memoizes_current_block() {
     let baked = scored.load(Ordering::Relaxed);
     assert!(baked >= 2);
     {
-        let compressed = unsafe { &mut *posting.compressed_state_ptr() };
+        let compressed = posting.compressed.as_mut().unwrap().get_mut();
         assert_eq!(
             compressed.level0_cache,
             Some((0, BLOCK_SIZE as u32 - 1, first_score))
@@ -445,5 +521,272 @@ fn test_256_document_blocks_without_impacts_unknown_scorer_uses_infinite_bound()
             .block_max_score_up_to_with_stats(0, &UnitScorer)
             .score
             .is_infinite()
+    );
+}
+
+#[test]
+fn test_same_position_union_bound_sums_member_bounds() {
+    // Two alternatives on one document, each with a tight stored block
+    // maximum. The group scores the sum of both members, so its bound must
+    // sum the member bounds: their maximum is below the score, and the f32
+    // fold must stay under the summed bound. The statistics are those of
+    // `grouped_union_bound_covers_exact_grouped_score`, the eager union's
+    // version of this case.
+    let num_docs = 1_975_725usize;
+    let total_tokens = num_docs as u64 * u64::from(u32::MAX);
+    let token_names = ["t0", "t1"];
+    let token_docs = [1_970_713usize, 334_819];
+    let frequencies = [138_872u32, 794_767];
+    let doc_length = frequencies.into_iter().sum::<u32>();
+    let scorer = MemBM25Scorer::new(
+        total_tokens,
+        num_docs,
+        token_names
+            .into_iter()
+            .zip(token_docs)
+            .map(|(token, docs)| (token.to_owned(), docs))
+            .collect(),
+    );
+    let query_weights = token_names.map(|token| scorer.query_weight(token));
+    let member_scores = query_weights
+        .into_iter()
+        .zip(frequencies)
+        .map(|(query_weight, frequency)| query_weight * scorer.doc_weight(frequency, doc_length))
+        .collect::<Vec<_>>();
+    let exact_score = member_scores
+        .iter()
+        .fold(0.0_f32, |score, member_score| score + member_score);
+    let members = token_names
+        .into_iter()
+        .zip(query_weights)
+        .zip(frequencies.into_iter().zip(&member_scores))
+        .enumerate()
+        .map(
+            |(token_id, ((token, query_weight), (frequency, member_score)))| {
+                let posting = generate_posting_list_with_freqs(
+                    vec![0],
+                    vec![frequency],
+                    *member_score,
+                    Some(vec![*member_score]),
+                    true,
+                );
+                PostingIterator::with_query_weight(
+                    token.to_owned(),
+                    token_id as u32,
+                    0,
+                    query_weight,
+                    posting,
+                    num_docs,
+                )
+            },
+        )
+        .collect::<Vec<_>>();
+    let max_member_bound = members
+        .iter()
+        .map(|member| member.block_max_score(&scorer))
+        .fold(0.0_f32, f32::max);
+    let mut group = PostingIterator::same_position_union("t0".to_owned(), 0, 0, members).unwrap();
+    group.shallow_next(0);
+    let group_doc = group.doc().unwrap();
+    let group_score = group.score(&scorer, group_doc.frequency(), doc_length);
+
+    assert_eq!(group_doc.frequency(), doc_length);
+    assert_eq!(group_score.to_bits(), exact_score.to_bits());
+    assert!(max_member_bound < exact_score);
+    assert!(group.block_max_score(&scorer) >= exact_score);
+    assert!(
+        group
+            .block_max_score_up_to_with_stats(TERMINATED_DOC_ID, &scorer)
+            .score
+            >= exact_score
+    );
+}
+
+#[test]
+fn test_same_position_union_doc_bound_counts_only_members_on_the_doc() {
+    // `t0` and `t1` are on document 0 and `t2` only on document 1, all in one
+    // block window. On document 0 the group scores `t0 + t1`: a bound for
+    // that document needs both of their bounds, each below the score alone,
+    // but not `t2`'s, which the window bound still counts.
+    let num_docs = 1_975_725usize;
+    let total_tokens = num_docs as u64 * u64::from(u32::MAX);
+    let token_names = ["t0", "t1", "t2"];
+    let token_docs = [1_970_713usize, 334_819, 1_000];
+    let member_docs = [0u32, 0, 1];
+    let frequencies = [138_872u32, 794_767, 3];
+    let doc_lengths = [frequencies[0] + frequencies[1], frequencies[2]];
+    let scorer = MemBM25Scorer::new(
+        total_tokens,
+        num_docs,
+        token_names
+            .into_iter()
+            .zip(token_docs)
+            .map(|(token, docs)| (token.to_owned(), docs))
+            .collect(),
+    );
+    let query_weights = token_names.map(|token| scorer.query_weight(token));
+    let member_scores = (0..token_names.len())
+        .map(|member| {
+            query_weights[member]
+                * scorer.doc_weight(
+                    frequencies[member],
+                    doc_lengths[member_docs[member] as usize],
+                )
+        })
+        .collect::<Vec<_>>();
+    let members = (0..token_names.len())
+        .map(|member| {
+            let posting = generate_posting_list_with_freqs(
+                vec![member_docs[member]],
+                vec![frequencies[member]],
+                member_scores[member],
+                Some(vec![member_scores[member]]),
+                true,
+            );
+            PostingIterator::with_query_weight(
+                token_names[member].to_owned(),
+                member as u32,
+                0,
+                query_weights[member],
+                posting,
+                num_docs,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut group = PostingIterator::same_position_union("t0".to_owned(), 0, 0, members).unwrap();
+    group.shallow_next(0);
+
+    let exact_on_first_doc = member_scores[0] + member_scores[1];
+    let group_doc = group.doc().unwrap();
+    assert_eq!(group_doc.doc_id(), 0);
+    assert_eq!(
+        group
+            .score(&scorer, group_doc.frequency(), doc_lengths[0])
+            .to_bits(),
+        exact_on_first_doc.to_bits()
+    );
+    assert!(member_scores[0].max(member_scores[1]) < exact_on_first_doc);
+    let doc_bound = group.doc_max_score(0, &scorer);
+    assert!(doc_bound >= exact_on_first_doc);
+    assert!(doc_bound < group.block_max_score(&scorer));
+
+    group.next(1);
+    let group_doc = group.doc().unwrap();
+    assert_eq!(group_doc.doc_id(), 1);
+    let exact_on_second_doc = group.score(&scorer, group_doc.frequency(), doc_lengths[1]);
+    assert_eq!(exact_on_second_doc.to_bits(), member_scores[2].to_bits());
+    assert!(group.doc_max_score(1, &scorer) >= exact_on_second_doc);
+}
+
+#[test]
+fn test_same_position_union_window_bounds_count_a_member_on_the_window_end() {
+    // `t0` is on documents 0 to 128, so its first block ends the group's
+    // window at document 127, where `t1` is too. The group scores `t0 + t1`
+    // there, above `t0`'s bound alone, so both window bounds must count the
+    // member that sits exactly on the window's last document.
+    let doc_length = 10;
+    let scorer = MemBM25Scorer::new(
+        200 * u64::from(doc_length),
+        200,
+        [("t0".to_owned(), 129), ("t1".to_owned(), 1)]
+            .into_iter()
+            .collect(),
+    );
+    let member_docs = [(0..=128).collect::<Vec<u32>>(), vec![127]];
+    let members = ["t0", "t1"]
+        .into_iter()
+        .zip(member_docs)
+        .enumerate()
+        .map(|(token_id, (token, doc_ids))| {
+            let query_weight = scorer.query_weight(token);
+            let member_score = query_weight * scorer.doc_weight(1, doc_length);
+            let num_blocks = doc_ids
+                .len()
+                .div_ceil(crate::scalar::inverted::LEGACY_BLOCK_SIZE);
+            let posting = generate_posting_list_with_freqs(
+                doc_ids.clone(),
+                vec![1; doc_ids.len()],
+                member_score,
+                Some(vec![member_score; num_blocks]),
+                true,
+            );
+            PostingIterator::with_query_weight(
+                token.to_owned(),
+                token_id as u32,
+                0,
+                query_weight,
+                posting,
+                200,
+            )
+        })
+        .collect::<Vec<_>>();
+    let first_member_bound = members[0].block_max_score(&scorer);
+    let mut group = PostingIterator::same_position_union("t0".to_owned(), 0, 0, members).unwrap();
+    group.shallow_next(0);
+    assert_eq!(group.block_end_doc(), 127);
+    let block_bound = group.block_max_score(&scorer);
+    let window_bound = group.block_max_score_up_to_with_stats(127, &scorer).score;
+
+    group.next(127);
+    let group_doc = group.doc().unwrap();
+    assert_eq!(group_doc.doc_id(), 127);
+    let exact_score = group.score(&scorer, group_doc.frequency(), doc_length);
+    assert!(first_member_bound < exact_score);
+    assert!(block_bound >= exact_score);
+    assert!(window_bound >= exact_score);
+}
+
+#[test]
+fn test_same_position_union_reports_only_members_on_the_doc() {
+    // 49 alternatives: member `m` has frequency `m + 1` on document `m`, and
+    // member 0 is also on every eighth document. A candidate records one pair
+    // for each alternative on it, under that alternative's own term index and
+    // in member order, so the absent alternatives take no space.
+    const NUM_MEMBERS: u32 = 49;
+    const FIRST_TERM_INDEX: u32 = 2;
+    let members = (0..NUM_MEMBERS)
+        .map(|member| {
+            let doc_ids = if member == 0 {
+                (0..NUM_MEMBERS).step_by(8).collect::<Vec<_>>()
+            } else {
+                vec![member]
+            };
+            let num_postings = doc_ids.len();
+            let posting = generate_posting_list_with_freqs(
+                doc_ids,
+                vec![member + 1; num_postings],
+                1.0,
+                Some(vec![1.0]),
+                true,
+            );
+            PostingIterator::with_query_weight(
+                format!("t{member}"),
+                member,
+                FIRST_TERM_INDEX + member,
+                1.0,
+                posting,
+                NUM_MEMBERS as usize,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut group = PostingIterator::same_position_union("t0".to_owned(), 0, 0, members).unwrap();
+    group.shallow_next(0);
+
+    assert_eq!(group.current_doc_id(), Some(0));
+    assert_eq!(
+        group.current_term_freqs().as_slice(),
+        [(FIRST_TERM_INDEX, 1)]
+    );
+    group.next(5);
+    assert_eq!(group.current_doc_id(), Some(5));
+    assert_eq!(
+        group.current_term_freqs().as_slice(),
+        [(FIRST_TERM_INDEX + 5, 6)]
+    );
+    group.next(8);
+    assert_eq!(group.current_doc_id(), Some(8));
+    assert_eq!(
+        group.current_term_freqs().as_slice(),
+        [(FIRST_TERM_INDEX, 1), (FIRST_TERM_INDEX + 8, 9)]
     );
 }

@@ -6,33 +6,36 @@
 use super::{IndexBinaryReader, IndexFile, IndexReader, IndexStore, IndexWriter};
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, cache::LanceCache};
+use lance_derive::async_trait;
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::LanceEncodingsIo;
 use lance_file::reader::{
-    CachedFileMetadata, FileReader as CurrentFileReader, FileReaderOptions, ReaderProjection,
+    CachedFileMetadata, FOOTER_LEN, FileReader as CurrentFileReader, FileReaderOptions,
+    ReaderProjection,
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::{self, OpenedFileReader};
 use lance_file::writer as current_writer;
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::stream::RecordBatchStream;
 use lance_io::utils::CachedFileSize;
 use lance_io::{ReadBatchParams, object_store::ObjectStore};
 use lance_table::format::SelfDescribingFileReader;
 use lance_table::format::list_index_files_with_sizes;
 use object_store::path::Path;
+use std::any::Any;
 use std::cmp::min;
 use std::collections::HashMap;
+use std::num::NonZero;
 use std::ops::Range;
 use std::pin::Pin;
-use std::{any::Any, sync::Arc};
+use std::sync::{Arc, Mutex};
 
 /// Cache key for the decoded metadata (footer, schema, column metadata) of an
 /// index file.
@@ -67,6 +70,31 @@ impl CacheKey for IndexFileMetadataKey<'_> {
     }
 }
 
+/// Supplies optional dataset columns in physical document order when an FTS
+/// partition is written. Only a dataset-bound destination has a provider.
+///
+/// ```
+/// # use arrow_array::RecordBatch;
+/// # use lance_core::Result;
+/// # use lance_index::scalar::lance_format::FtsDocumentColumns;
+/// # async fn enrich(columns: &dyn FtsDocumentColumns, docs: RecordBatch) -> Result<RecordBatch> {
+/// let schema = columns.schema(&docs.schema());
+/// columns.append(docs, schema).await
+/// # }
+/// ```
+#[async_trait]
+pub trait FtsDocumentColumns: std::fmt::Debug + Send + Sync {
+    /// Append the stored fields and their field-ID mapping to the document schema.
+    fn schema(&self, documents: &Schema) -> Arc<Schema>;
+    /// Append the values belonging to each document, preserving row count and order.
+    async fn append(&self, documents: RecordBatch, schema: Arc<Schema>) -> Result<RecordBatch>;
+}
+
+/// Shared map from relative index filename to exact `Some((size_bytes, file_metadata_size_bytes))`
+/// recorded by writers, copies, and renames within one index directory, or `None` as a tombstone
+/// invalidating any inherited manifest hint after an unverified overwrite, rename, or delete.
+type WrittenMetadataSizes = Arc<Mutex<HashMap<String, Option<(u64, NonZero<u64>)>>>>;
+
 /// An index store that serializes scalar indices using the lance format
 ///
 /// Scalar indices are made up of named collections of record batches.  This
@@ -83,11 +111,22 @@ pub struct LanceIndexStore {
     // Partition priority views share this immutable map. Cloning all file names
     // for every partition would make request rebinding quadratic in partitions.
     file_sizes: Arc<HashMap<String, u64>>,
+    /// Cached Lance file metadata tail size hints (filename -> bytes from schema/GBO[0] to EOF).
+    file_metadata_sizes: Arc<HashMap<String, u64>>,
+    /// Exact `(size_bytes, file_metadata_size_bytes)` recorded for files written, copied,
+    /// or renamed through this store (shared across priority/buffer-size clones for the same dir).
+    written_metadata_sizes: WrittenMetadataSizes,
     format_version: ConcreteFileVersion,
     /// Base I/O priority for all requests this store submits to `scheduler`.
     io_priority: u64,
+    /// Whether this store was scoped with an explicit [`IndexStore::with_io_buffer_size`]
+    /// budget, in which case its readers must not be shared via the reader cache.
+    has_custom_io_budget: bool,
     /// None preserves the normal file-writer default; Some caps its configured column cache.
     write_buffer_size: Option<u64>,
+    fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
+    /// Target per covering read, independent of the file writer's buffer.
+    pub(crate) fts_document_batch_bytes: Option<u64>,
 }
 
 impl DeepSizeOf for LanceIndexStore {
@@ -101,7 +140,31 @@ impl DeepSizeOf for LanceIndexStore {
     }
 }
 
+mod covering;
+pub use covering::{BufferedIndexColumn, CoveringFile};
+
 impl LanceIndexStore {
+    /// Bind the dataset projection used when an inverted builder writes documents.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_index::scalar::lance_format::{FtsDocumentColumns, LanceIndexStore};
+    /// # fn destination(store: LanceIndexStore, columns: Arc<dyn FtsDocumentColumns>) -> LanceIndexStore {
+    /// store.with_fts_document_columns(columns)
+    /// # }
+    /// ```
+    pub fn with_fts_document_columns(mut self, columns: Arc<dyn FtsDocumentColumns>) -> Self {
+        self.fts_document_columns = Some(columns);
+        self
+    }
+
+    pub(crate) fn fts_document_columns(&self) -> Option<(&dyn FtsDocumentColumns, Option<u64>)> {
+        Some((
+            self.fts_document_columns.as_deref()?,
+            self.fts_document_batch_bytes,
+        ))
+    }
+
     /// Create a new index store at the given directory
     pub fn new(
         object_store: Arc<ObjectStore>,
@@ -133,9 +196,45 @@ impl LanceIndexStore {
             metadata_cache,
             scheduler,
             file_sizes: Arc::default(),
+            file_metadata_sizes: Arc::default(),
+            written_metadata_sizes: Arc::default(),
             format_version,
             io_priority: 0,
+            has_custom_io_budget: false,
             write_buffer_size: None,
+            fts_document_columns: None,
+            fts_document_batch_bytes: None,
+        }
+    }
+
+    /// Open another index directory on the same backend and read scheduler.
+    /// Supply the new directory's metadata cache and set its file sizes with
+    /// [`Self::with_file_sizes`].
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::cache::LanceCache;
+    /// # use lance_index::scalar::lance_format::LanceIndexStore;
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn example() {
+    /// let store = Arc::new(ObjectStore::memory());
+    /// let segment = LanceIndexStore::new(
+    ///     store, Path::from("segment-1"), Arc::new(LanceCache::no_cache()),
+    /// );
+    /// let _other = segment.for_index_dir(
+    ///     Path::from("segment-2"), Arc::new(LanceCache::no_cache()),
+    /// );
+    /// # }
+    /// ```
+    pub fn for_index_dir(&self, index_dir: Path, metadata_cache: Arc<LanceCache>) -> Self {
+        Self {
+            index_dir,
+            metadata_cache,
+            file_sizes: Arc::default(),
+            file_metadata_sizes: Arc::default(),
+            written_metadata_sizes: Arc::default(),
+            ..self.clone()
         }
     }
 
@@ -148,9 +247,218 @@ impl LanceIndexStore {
         self
     }
 
+    /// Set persisted Lance file metadata tail size hints (`filename -> metadata_size_bytes`)
+    /// so cold opens can expand their initial tail read to fetch metadata in one request.
+    pub fn with_file_metadata_sizes(mut self, file_metadata_sizes: HashMap<String, u64>) -> Self {
+        self.file_metadata_sizes = Arc::new(file_metadata_sizes);
+        self
+    }
+
+    /// Convert scalar [`IndexFile`] entries to manifest [`lance_table::format::IndexFile`]
+    /// entries, attaching exact `file_metadata_size_bytes` recorded by this store whenever
+    /// both relative path and byte size match.
+    pub fn enrich_table_index_files(
+        &self,
+        files: Vec<IndexFile>,
+    ) -> Vec<lance_table::format::IndexFile> {
+        let written = self
+            .written_metadata_sizes
+            .lock()
+            .expect("written_metadata_sizes lock poisoned");
+        files
+            .into_iter()
+            .map(|f| {
+                let file_metadata_size_bytes = written
+                    .get(&f.path)
+                    .and_then(|entry| *entry)
+                    .filter(|&(size_bytes, _)| size_bytes == f.size_bytes)
+                    .map(|(_, meta_size)| meta_size);
+                lance_table::format::IndexFile {
+                    path: f.path,
+                    size_bytes: f.size_bytes,
+                    file_metadata_size_bytes,
+                }
+            })
+            .collect()
+    }
+
+    /// Look up a validated `file_metadata_size_bytes` hint for `name` whose recorded file
+    /// length matches `actual_size`. Tombstoned entries (`Some(None)`) block fallback to
+    /// inherited manifest hints after an unverified overwrite, rename, or delete.
+    fn lookup_verified_metadata_size(&self, name: &str, actual_size: u64) -> Option<NonZero<u64>> {
+        let written_entry = {
+            let written = self
+                .written_metadata_sizes
+                .lock()
+                .expect("written_metadata_sizes lock poisoned");
+            written.get(name).copied()
+        };
+        let candidate = match written_entry {
+            Some(Some((recorded_size, meta_size))) => {
+                (recorded_size == actual_size).then_some(meta_size)?
+            }
+            Some(None) => return None,
+            None => {
+                let recorded_size = self.file_sizes.get(name).copied()?;
+                if recorded_size != actual_size {
+                    return None;
+                }
+                self.file_metadata_sizes
+                    .get(name)
+                    .copied()
+                    .and_then(NonZero::new)?
+            }
+        };
+        (candidate.get() >= FOOTER_LEN as u64 && candidate.get() <= actual_size)
+            .then_some(candidate)
+    }
+
+    /// Expand an open-time metadata read window when a valid persisted hint exceeds the
+    /// scheduler's default read size and fits inside its byte budget. Never shrinks the
+    /// default window so pre-descriptor global buffers stay retained in the initial GET.
+    fn validated_metadata_read_size(
+        &self,
+        name: &str,
+        file_size: u64,
+        default_read_size: usize,
+        io_buffer_size: u64,
+    ) -> Option<usize> {
+        let meta_size = {
+            let written = self
+                .written_metadata_sizes
+                .lock()
+                .expect("written_metadata_sizes lock poisoned");
+            match written.get(name).copied() {
+                Some(Some((recorded_size, meta_size))) => {
+                    (recorded_size == file_size).then_some(meta_size.get())?
+                }
+                Some(None) => return None,
+                None => self.file_metadata_sizes.get(name).copied()?,
+            }
+        };
+        if meta_size < FOOTER_LEN as u64 || meta_size > file_size {
+            return None;
+        }
+        if io_buffer_size > 0 && meta_size > io_buffer_size {
+            return None;
+        }
+        let read_size = usize::try_from(meta_size).ok()?;
+        (read_size > default_read_size).then_some(read_size)
+    }
+
     /// The base I/O priority all this store's requests are submitted at.
     pub fn io_priority(&self) -> u64 {
         self.io_priority
+    }
+
+    /// Prepare a document file for projected point reads or a budgeted column fill.
+    pub async fn open_covering_file(&self, name: &str, size: u64) -> Result<CoveringFile> {
+        let path = self.index_file_path(name)?;
+        let (file, metadata) = self.covering_file_metadata(name, &path, size).await?;
+        Ok(CoveringFile {
+            path,
+            file,
+            metadata,
+            scheduler: self.scheduler.clone(),
+        })
+    }
+
+    /// Reuse the scorer's decoded metadata for a memory-limited projection.
+    /// A cache miss leaves materialization to the dataset reader. A cache hit
+    /// needs only a size check before individual admitted ranges can be read.
+    ///
+    /// ```
+    /// # use lance_index::scalar::lance_format::LanceIndexStore;
+    /// # async fn example(store: &LanceIndexStore, size: u64) -> lance_core::Result<()> {
+    /// if let Some(file) = store.open_covering_file_from_cache("part_0_docs.lance", size).await? {
+    ///     let points = file.points();
+    ///     let id = points.column_index("id")?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_covering_file_from_cache(
+        &self,
+        name: &str,
+        size: u64,
+    ) -> Result<Option<CoveringFile>> {
+        let path = self.index_file_path(name)?;
+        let Some(metadata) = self
+            .metadata_cache
+            .get_resident_with_key(&IndexFileMetadataKey { path: &path })
+            .await
+        else {
+            return Ok(None);
+        };
+        let file = self
+            .scheduler
+            .open_file_for_ranges(&path)
+            .await?
+            .with_priority(self.io_priority);
+        let actual_size = file.reader().size_u64().await?;
+        if size != 0 && actual_size != size {
+            return Err(Error::invalid_input(format!(
+                "object at '{path}' has {actual_size} bytes, checkpoint expects {size}"
+            )));
+        }
+        if metadata.file_size() != actual_size {
+            return Err(Error::corrupt_file(
+                path,
+                "index file length disagrees with cached metadata",
+            ));
+        }
+        Ok(Some(CoveringFile {
+            path,
+            file,
+            metadata,
+            scheduler: self.scheduler.clone(),
+        }))
+    }
+
+    async fn covering_file_metadata(
+        &self,
+        name: &str,
+        path: &Path,
+        size: u64,
+    ) -> Result<(FileScheduler, Arc<CachedFileMetadata>)> {
+        // The inventory is an admission hint. Validate it against storage before
+        // deriving any byte ranges or allocations from it, including on cache hits
+        // for the footer. Small-file GETs validate the length before reading the body.
+        let reader = if size == 0 {
+            self.object_store.open(path).await?
+        } else {
+            self.object_store
+                .open_with_expected_size(path, size)
+                .await?
+        };
+        let actual_size = reader.size_u64().await?;
+        let file = self
+            .scheduler
+            .open_reader(reader.into())
+            .with_priority(self.io_priority);
+        let metadata_file = if let Some(read_size) = self.validated_metadata_read_size(
+            name,
+            actual_size,
+            file.metadata_read_size(),
+            file.io_buffer_size(),
+        ) {
+            file.with_metadata_read_size(read_size)?
+        } else {
+            file.clone()
+        };
+        let metadata = self
+            .metadata_cache
+            .get_or_insert_with_key(IndexFileMetadataKey { path }, || {
+                CurrentFileReader::read_all_metadata(&metadata_file)
+            })
+            .await?;
+        if metadata.file_size() != actual_size {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                "index file length disagrees with cached metadata",
+            ));
+        }
+        Ok((file, metadata))
     }
 
     fn index_file_path(&self, name: &str) -> Result<Path> {
@@ -175,6 +483,7 @@ impl LanceIndexStore {
 struct LanceIndexWriter {
     path: String,
     inner: current_writer::FileWriter,
+    written_metadata_sizes: WrittenMetadataSizes,
 }
 
 #[async_trait]
@@ -190,10 +499,18 @@ impl IndexWriter for LanceIndexWriter {
     }
 
     async fn finish(&mut self) -> Result<IndexFile> {
-        let summary = self.inner.finish().await?;
+        let result = self.inner.finish_with_metadata_size().await?;
+        let size_bytes = result.summary().size_bytes;
+        self.written_metadata_sizes
+            .lock()
+            .expect("written_metadata_sizes lock poisoned")
+            .insert(
+                self.path.clone(),
+                Some((size_bytes, result.metadata_size_bytes())),
+            );
         Ok(IndexFile {
             path: self.path.clone(),
-            size_bytes: summary.size_bytes,
+            size_bytes,
         })
     }
 
@@ -204,10 +521,18 @@ impl IndexWriter for LanceIndexWriter {
         metadata.into_iter().for_each(|(k, v)| {
             self.inner.add_schema_metadata(k, v);
         });
-        let summary = self.inner.finish().await?;
+        let result = self.inner.finish_with_metadata_size().await?;
+        let size_bytes = result.summary().size_bytes;
+        self.written_metadata_sizes
+            .lock()
+            .expect("written_metadata_sizes lock poisoned")
+            .insert(
+                self.path.clone(),
+                Some((size_bytes, result.metadata_size_bytes())),
+            );
         Ok(IndexFile {
             path: self.path.clone(),
-            size_bytes: summary.size_bytes,
+            size_bytes,
         })
     }
 }
@@ -457,6 +782,13 @@ async fn collect_index_batches(
 
 #[async_trait]
 impl IndexReader for CurrentIndexReader {
+    fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn IndexReader>> {
+        Some(Arc::new(Self(self.0.with_io_stats(stats))))
+    }
+
     fn metadata_cache(&self) -> Option<WeakLanceCache> {
         Some(self.0.metadata_cache())
     }
@@ -749,6 +1081,144 @@ impl IndexReader for CurrentIndexReader {
         // at open, so it's already in metadata here (no extra I/O).
         Some(self.0.metadata().file_size())
     }
+
+    fn retained_size_bytes(&self) -> Option<usize> {
+        let metadata = self.0.metadata();
+        let total_pages: usize = metadata
+            .column_infos
+            .iter()
+            .map(|col| col.page_infos.len())
+            .sum();
+        // Precharge decoded file metadata plus the lazily built per-page
+        // scheduler pool slots (`RwLock<Weak<_>>` + `u64` row ends) and
+        // `SingleGetIndex` arrays (`page_starts`, `page_ends`, `page_buffers`).
+        let per_page_overhead = std::mem::size_of::<std::sync::RwLock<std::sync::Weak<()>>>()
+            + 4 * std::mem::size_of::<u64>();
+        Some(
+            std::mem::size_of_val(self)
+                .saturating_add(metadata.deep_size_of())
+                .saturating_add(total_pages.saturating_mul(per_page_overhead)),
+        )
+    }
+}
+
+impl LanceIndexStore {
+    #[cfg(test)]
+    pub(crate) fn scheduler_stats(&self) -> lance_io::scheduler::ScanStats {
+        self.scheduler.stats()
+    }
+
+    async fn open_index_file_inner(
+        &self,
+        name: &str,
+        open_io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        bind_returned_reader: bool,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let path = self.index_file_path(name)?;
+        // Use cached file size if available, otherwise unknown (requires HEAD call)
+        let cached_size = self
+            .file_sizes
+            .get(name)
+            .map(|&size| CachedFileSize::new(size))
+            .unwrap_or_else(CachedFileSize::unknown);
+        let base_file_scheduler = self
+            .scheduler
+            .open_file_with_priority(&path, self.io_priority, &cached_size)
+            .await?;
+        let open_file_scheduler = match &open_io_stats {
+            Some(stats) => base_file_scheduler.with_io_stats(stats.clone()),
+            None => base_file_scheduler.clone(),
+        };
+        let options = FileReaderOptions::default();
+        let metadata_key = IndexFileMetadataKey { path: &path };
+
+        // Fast path: the file's metadata was decoded by an earlier open of this
+        // same (immutable) file. Build the reader from it directly so that no
+        // footer/schema/column-metadata bytes are fetched again.
+        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
+            let reader_scheduler = if bind_returned_reader {
+                open_file_scheduler
+            } else {
+                base_file_scheduler
+            };
+            let io = Arc::new(
+                LanceEncodingsIo::new(reader_scheduler)
+                    .with_read_chunk_size(options.read_chunk_size),
+            );
+            let reader = CurrentFileReader::try_open_with_file_metadata(
+                io,
+                path,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                metadata,
+                &self.metadata_cache,
+                options,
+            )
+            .await?;
+            return Ok(Arc::new(CurrentIndexReader(reader)));
+        }
+
+        let open_file_scheduler = if let Some(&file_size) = self.file_sizes.get(name)
+            && let Some(read_size) = self.validated_metadata_read_size(
+                name,
+                file_size,
+                open_file_scheduler.metadata_read_size(),
+                open_file_scheduler.io_buffer_size(),
+            ) {
+            open_file_scheduler.with_metadata_read_size(read_size)?
+        } else {
+            open_file_scheduler
+        };
+
+        match versions::open_self_described_reader(
+            open_file_scheduler,
+            Arc::<DecoderPlugins>::default(),
+            &self.metadata_cache,
+            options.clone(),
+        )
+        .await?
+        {
+            OpenedFileReader::V1 { .. } => {
+                // Legacy files are not cached; they are opened through the v1
+                // reader which has its own (manifest-based) metadata handling.
+                let reader = V1FileReader::try_new_self_described(
+                    &self.object_store,
+                    &path,
+                    Some(&self.metadata_cache),
+                )
+                .await?;
+                Ok(Arc::new(V1IndexReader(reader)))
+            }
+            OpenedFileReader::Current(reader) => {
+                let metadata = reader.metadata().clone();
+                self.metadata_cache
+                    .insert_with_key(&metadata_key, metadata.clone())
+                    .await;
+                if open_io_stats.is_some() && !bind_returned_reader {
+                    // Opening I/O was attributed to `open_io_stats`, but the caller
+                    // intends to cache this reader across unrelated future queries:
+                    // rebuild a zero-I/O handle on the unbound base scheduler so no
+                    // per-request recorder is retained.
+                    let io = Arc::new(
+                        LanceEncodingsIo::new(base_file_scheduler)
+                            .with_read_chunk_size(options.read_chunk_size),
+                    );
+                    let unbound = CurrentFileReader::try_open_with_file_metadata(
+                        io,
+                        path,
+                        None,
+                        Arc::<DecoderPlugins>::default(),
+                        metadata,
+                        &self.metadata_cache,
+                        options,
+                    )
+                    .await?;
+                    return Ok(Arc::new(CurrentIndexReader(unbound)));
+                }
+                Ok(Arc::new(CurrentIndexReader(reader)))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -769,7 +1239,14 @@ impl IndexStore for LanceIndexStore {
     }
 
     fn readers_may_pin_local_files(&self) -> bool {
-        self.object_store.has_direct_local_paths()
+        self.object_store.range_readers_may_pin_local_files()
+    }
+
+    fn can_cache_readers_in(&self, cache: &lance_core::cache::WeakLanceCache) -> bool {
+        !self.readers_may_pin_local_files()
+            && !self.has_custom_io_budget
+            && self.io_priority == 0
+            && !cache.shares_backend_with(&self.metadata_cache)
     }
 
     fn io_parallelism(&self) -> usize {
@@ -796,6 +1273,7 @@ impl IndexStore for LanceIndexStore {
         Ok(Box::new(LanceIndexWriter {
             path: name.to_string(),
             inner: writer,
+            written_metadata_sizes: self.written_metadata_sizes.clone(),
         }))
     }
 
@@ -829,71 +1307,30 @@ impl IndexStore for LanceIndexStore {
                     ..SchedulerConfig::max_bandwidth(&self.object_store)
                 },
             ),
+            has_custom_io_budget: true,
             ..self.clone()
         })
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        let path = self.index_file_path(name)?;
-        // Use cached file size if available, otherwise unknown (requires HEAD call)
-        let cached_size = self
-            .file_sizes
-            .get(name)
-            .map(|&size| CachedFileSize::new(size))
-            .unwrap_or_else(CachedFileSize::unknown);
-        let file_scheduler = self
-            .scheduler
-            .open_file_with_priority(&path, self.io_priority, &cached_size)
-            .await?;
-        let options = FileReaderOptions::default();
-        let metadata_key = IndexFileMetadataKey { path: &path };
+        self.open_index_file_inner(name, None, false).await
+    }
 
-        // Fast path: the file's metadata was decoded by an earlier open of this
-        // same (immutable) file. Build the reader from it directly so that no
-        // footer/schema/column-metadata bytes are fetched again.
-        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
-            let io = Arc::new(
-                LanceEncodingsIo::new(file_scheduler).with_read_chunk_size(options.read_chunk_size),
-            );
-            let reader = CurrentFileReader::try_open_with_file_metadata(
-                io,
-                path,
-                None,
-                Arc::<DecoderPlugins>::default(),
-                metadata,
-                &self.metadata_cache,
-                options,
-            )
-            .await?;
-            return Ok(Arc::new(CurrentIndexReader(reader)));
-        }
+    async fn open_index_file_with_io_stats(
+        &self,
+        name: &str,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file_inner(name, Some(stats), true).await
+    }
 
-        match versions::open_self_described_reader(
-            file_scheduler,
-            Arc::<DecoderPlugins>::default(),
-            &self.metadata_cache,
-            options,
-        )
-        .await?
-        {
-            OpenedFileReader::V1 { .. } => {
-                // Legacy files are not cached; they are opened through the v1
-                // reader which has its own (manifest-based) metadata handling.
-                let reader = V1FileReader::try_new_self_described(
-                    &self.object_store,
-                    &path,
-                    Some(&self.metadata_cache),
-                )
-                .await?;
-                Ok(Arc::new(V1IndexReader(reader)))
-            }
-            OpenedFileReader::Current(reader) => {
-                self.metadata_cache
-                    .insert_with_key(&metadata_key, reader.metadata().clone())
-                    .await;
-                Ok(Arc::new(CurrentIndexReader(reader)))
-            }
-        }
+    async fn open_index_file_recording_open(
+        &self,
+        name: &str,
+        open_stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file_inner(name, Some(open_stats), false)
+            .await
     }
 
     async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
@@ -926,9 +1363,21 @@ impl IndexStore for LanceIndexStore {
                     .object_store
                     .copy_bulk_with_observer(&path, &dest_store.object_store, &dest_path, observer)
                     .await?;
+                let actual_size = result.size as u64;
+                let copied_hint = self.lookup_verified_metadata_size(name, actual_size);
+                {
+                    let mut dest_written = dest_store
+                        .written_metadata_sizes
+                        .lock()
+                        .expect("written_metadata_sizes lock poisoned");
+                    dest_written.insert(
+                        new_name.to_string(),
+                        copied_hint.map(|meta_size| (actual_size, meta_size)),
+                    );
+                }
                 Ok(IndexFile {
                     path: new_name.to_string(),
-                    size_bytes: result.size as u64,
+                    size_bytes: actual_size,
                 })
             }
             _ => {
@@ -955,15 +1404,35 @@ impl IndexStore for LanceIndexStore {
             .copy_bulk(&path, &self.object_store, &new_path)
             .await?;
         self.object_store.delete(&path).await?;
+        let actual_size = result.size as u64;
+        let renamed_hint = self.lookup_verified_metadata_size(name, actual_size);
+        {
+            let mut written = self
+                .written_metadata_sizes
+                .lock()
+                .expect("written_metadata_sizes lock poisoned");
+            if name != new_name {
+                written.insert(name.to_string(), None);
+            }
+            written.insert(
+                new_name.to_string(),
+                renamed_hint.map(|meta_size| (actual_size, meta_size)),
+            );
+        }
         Ok(IndexFile {
             path: new_name.to_string(),
-            size_bytes: result.size as u64,
+            size_bytes: actual_size,
         })
     }
 
     async fn delete_index_file(&self, name: &str) -> Result<()> {
         let path = self.index_file_path(name)?;
-        self.object_store.delete(&path).await
+        self.object_store.delete(&path).await?;
+        self.written_metadata_sizes
+            .lock()
+            .expect("written_metadata_sizes lock poisoned")
+            .insert(name.to_string(), None);
+        Ok(())
     }
 
     async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
@@ -1166,8 +1635,7 @@ mod tests {
     /// Build a concrete store over `tempdir` so tests can reach the object store's
     /// IO counters and the store's scheduler.
     fn concrete_test_store(tempdir: &TempDir) -> (Arc<ObjectStore>, LanceIndexStore) {
-        let test_path = tempdir.obj_path();
-        let (object_store, test_path) = ObjectStore::from_uri(test_path.as_ref())
+        let (object_store, test_path) = ObjectStore::from_uri(&tempdir.path_str())
             .now_or_never()
             .unwrap()
             .unwrap();
@@ -1193,6 +1661,273 @@ mod tests {
         writer.write_record_batch(batch.clone()).await.unwrap();
         writer.finish().await.unwrap();
         batch
+    }
+
+    #[tokio::test]
+    async fn covering_points_admit_checked_physical_values() -> Result<()> {
+        use arrow_array::{Array, ArrayRef, BinaryArray, Int64Array};
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+
+        let tempdir = TempDir::default();
+        let (_, mut store) = concrete_test_store(&tempdir);
+        store.format_version = ConcreteFileVersion::V2_1;
+        let big = "x".repeat(65536);
+        let strings = StringArray::from(vec![Some(""), None, Some(big.as_str()), Some("short")]);
+        let same = StringArray::from(vec![Some(big.as_str()); 4]);
+        let binary = BinaryArray::from(vec![
+            Some(&b"aa"[..]),
+            Some(&b"x"[..]),
+            None,
+            Some(&b"qz"[..]),
+        ]);
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(strings),
+            Arc::new(same),
+            Arc::new(binary),
+            Arc::new(Int64Array::from(vec![Some(12), None, Some(-29), Some(888)])),
+        ];
+        let fields = arrays
+            .iter()
+            .enumerate()
+            .map(|(i, a)| CoveringFile::stored_field(format!("field_{i}"), a.data_type().clone()))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let batch = RecordBatch::try_new(schema.clone(), arrays)?;
+        let name = "points.lance";
+        let mut writer = store.new_index_file(name, schema).await?;
+        writer.write_record_batch(batch.clone()).await?;
+        let written = writer.finish().await?;
+        let docs = store.open_covering_file(name, written.size_bytes).await?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        for (i, expected) in batch.columns().iter().enumerate() {
+            let name = format!("field_{i}");
+            let mut readers = vec![docs.points()];
+            if let Some(buffers) = docs.column_buffers(&name)? {
+                readers.push(docs.buffer_column(buffers).await?.points());
+            }
+            for reader in readers {
+                let col = reader.column_index(&name)?.unwrap();
+                for row in [2, 0, 1, 3] {
+                    let reservation = MemoryConsumer::new("point test").register(&pool);
+                    let read = reader
+                        .read(col, row, expected.data_type(), |n| {
+                            reservation.try_grow(n)?;
+                            Ok(())
+                        })
+                        .await;
+                    if i == 1 || (i == 0 && row == 2) {
+                        let error = read.unwrap_err();
+                        assert!(
+                            error.to_string().contains("Resources exhausted")
+                                || error.to_string().contains("memory"),
+                            "{error}"
+                        );
+                    } else {
+                        assert_eq!(
+                            read?.expect("supported scalar layout").to_data(),
+                            expected.slice(row as usize, 1).to_data(),
+                            "field {i}, row {row}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn all_miniblock_covering_buffers_cannot_serve_points() -> Result<()> {
+        use lance_encoding::constants::{
+            STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
+        };
+        for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_3] {
+            let dir = TempDir::default();
+            let (_, mut store) = concrete_test_store(&dir);
+            store.format_version = version;
+            let historical = Field::new("legacy", DataType::Utf8, true).with_metadata(
+                [(
+                    STRUCTURAL_ENCODING_META_KEY.into(),
+                    STRUCTURAL_ENCODING_MINIBLOCK.into(),
+                )]
+                .into(),
+            );
+            let current = CoveringFile::stored_field("current".into(), DataType::Utf8);
+            let schema = Arc::new(ArrowSchema::new(vec![historical, current]));
+            let ids = Arc::new(StringArray::from_iter_values(
+                (0..4096).map(|i| format!("id-{}", i % 32)),
+            ));
+            let batch = RecordBatch::try_new(schema.clone(), vec![ids.clone(), ids])?;
+            let name = "stored.lance";
+            let mut writer = store.new_index_file(name, schema).await?;
+            writer.write_record_batch(batch).await?;
+            let written = writer.finish().await?;
+            let file = store.open_covering_file(name, written.size_bytes).await?;
+            assert!(file.column_buffers("legacy")?.unwrap().miniblock_only());
+            assert!(!file.column_buffers("current")?.unwrap().miniblock_only());
+            let reader = file.points();
+            let legacy = reader.column_index("legacy")?.unwrap();
+            assert!(
+                reader
+                    .read(legacy, 10, &DataType::Utf8, |_| panic!(
+                        "MiniBlock body read"
+                    ))
+                    .await?
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_covering_metadata_reads_only_the_winners_ranges_in_a_small_object() -> Result<()>
+    {
+        use arrow_array::Array;
+
+        let dir = TempDir::default();
+        let (object_store, base) = concrete_test_store(&dir);
+        let object_store = Arc::new(object_store.with_block_size(1 << 20));
+        let store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            base.index_dir,
+            base.metadata_cache,
+            ConcreteFileVersion::V2_1,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            CoveringFile::stored_field("id".into(), DataType::Utf8),
+            CoveringFile::stored_field("tag".into(), DataType::Int32),
+        ]));
+        let large = "z".repeat(128 * 1024);
+        let ids = Arc::new(StringArray::from(vec!["abc", large.as_str()]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![ids.clone(), Arc::new(Int32Array::from(vec![7, 8]))],
+        )?;
+        let name = "docs.lance";
+        let mut writer = store.new_index_file(name, schema).await?;
+        writer.write_record_batch(batch).await?;
+        let size = writer.finish().await?.size_bytes;
+        assert!(size > large.len() as u64 && size < object_store.block_size() as u64);
+
+        object_store.io_stats_incremental();
+        assert!(
+            store
+                .open_covering_file_from_cache(name, size)
+                .await?
+                .is_none()
+        );
+        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+
+        // The scorer normally loads this metadata. A later bounded projection
+        // must validate the object without fetching a whole block or a footer.
+        drop(store.open_index_file(name).await?);
+        object_store.io_stats_incremental();
+        let file = store
+            .open_covering_file_from_cache(name, size)
+            .await?
+            .unwrap();
+        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        let buffered = file
+            .buffer_column(file.column_buffers("tag")?.unwrap())
+            .await?;
+        object_store.io_stats_incremental();
+        for points in [file.points(), buffered.points()] {
+            let col = points.column_index("id")?.unwrap();
+            let winner = points
+                .read(col, 0, &DataType::Utf8, |_| Ok(()))
+                .await?
+                .unwrap();
+            assert_eq!(winner.to_data(), ids.slice(0, 1).to_data());
+            let bytes = object_store.io_stats_incremental().read_bytes;
+            assert!(
+                (1..=32).contains(&bytes),
+                "read {bytes} bytes for a 3-byte winner"
+            );
+        }
+        assert!(
+            store
+                .open_covering_file_from_cache(name, size - 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+
+        // The shared reader can serve tag locally. Only the reader whose id
+        // projection falls back to storage should receive I/O statistics.
+        let shared = buffered.reader();
+        let cached_stats = lance_io::scheduler::IoStats::new();
+        let fallback_stats = lance_io::scheduler::IoStats::new();
+        let cached_reader = shared.with_io_stats(cached_stats.recorder()).unwrap();
+        let fallback_reader = shared.with_io_stats(fallback_stats.recorder()).unwrap();
+        let before = store.scheduler.stats();
+        let (tag, id) = tokio::try_join!(
+            cached_reader.read_range(0..1, Some(&["tag"])),
+            fallback_reader.read_range(0..1, Some(&["id"])),
+        )?;
+        assert_eq!(tag.column(0).to_data(), Int32Array::from(vec![7]).to_data());
+        assert_eq!(id.column(0).to_data(), ids.slice(0, 1).to_data());
+        let delta = store.scheduler.stats().bytes_read - before.bytes_read;
+        assert!(delta > 0);
+        assert_eq!(cached_stats.snapshot().bytes_read, 0);
+        assert_eq!(fallback_stats.snapshot().bytes_read, delta);
+        shared.read_range(1..2, Some(&["id"])).await?;
+        assert_eq!(fallback_stats.snapshot().bytes_read, delta);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn covering_index_file_validates_inventory_before_scheduling_ranges() -> Result<()> {
+        let tempdir = TempDir::default();
+        let (_, store) = concrete_test_store(&tempdir);
+        let name = "covering.lance";
+        let batch = write_int_index_file(&store, name).await;
+        let size = std::fs::metadata(tempdir.std_path().join(name))?.len() as usize;
+
+        for warm_metadata in [false, true] {
+            if warm_metadata {
+                let file = store.open_covering_file(name, size as u64).await?;
+                let buffers = file.column_buffers("values")?.unwrap();
+                let buffered = file.buffer_column(buffers).await?;
+                assert_eq!(
+                    buffered
+                        .reader()
+                        .read_range(5..8, Some(&["values"]))
+                        .await?,
+                    batch.slice(5, 3)
+                );
+            }
+            let before = store.scheduler.stats();
+            for wrong_size in [1, size - 1, size + 1, usize::MAX] {
+                let error = store
+                    .open_covering_file(name, wrong_size as u64)
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(
+                    matches!(error.find_root(), Error::InvalidInput { .. }),
+                    "{error}"
+                );
+            }
+            assert_eq!(store.scheduler.stats().requests, before.requests);
+        }
+
+        // A missing size can still serve winners from the actual file on demand.
+        let reader = store
+            .open_covering_file(name, 0)
+            .await?
+            .point_reader()
+            .await?;
+        assert_eq!(
+            reader.read_range(5..8, Some(&["values"])).await?,
+            batch.slice(5, 3)
+        );
+
+        std::fs::remove_file(tempdir.std_path().join(name))?;
+        for hint in [0, size as u64, u64::MAX] {
+            let error = store.open_covering_file(name, hint).await.err().unwrap();
+            assert!(error.is_not_found(), "{error}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2833,6 +3568,343 @@ mod tests {
                 .await?;
             assert_eq!(repeated, [expected.slice(2, 1), expected.slice(2, 1)]);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_current_index_reader_with_io_stats_isolates_concurrent_reads() -> Result<()> {
+        use lance_io::scheduler::IoStats;
+
+        let tempdir = TempDir::default();
+        let (object_store, store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            object_store,
+            store.index_dir,
+            store.metadata_cache,
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(
+            ("values", Utf8, ["alpha", "beta", "gamma", "delta"]),
+            ("ids", UInt64, [10, 20, 30, 40])
+        )?;
+        let mut writer = store.new_index_file("shared.lance", batch.schema()).await?;
+        writer.write_record_batch(batch).await?;
+        let file = writer.finish().await?;
+
+        let shared = store.open_index_file(&file.path).await?;
+        let stats_a = IoStats::new();
+        let stats_b = IoStats::new();
+        let reader_a = shared.with_io_stats(stats_a.recorder()).unwrap();
+        let reader_b = shared.with_io_stats(stats_b.recorder()).unwrap();
+
+        let (batch_a, batch_b, batch_unbound) = tokio::join!(
+            reader_a.read_range(0..2, Some(&["ids"])),
+            reader_b.read_range(0..4, Some(&["values", "ids"])),
+            shared.read_range(2..4, Some(&["values"])),
+        );
+        assert_eq!(batch_a?.num_rows(), 2);
+        assert_eq!(batch_b?.num_rows(), 4);
+        assert_eq!(batch_unbound?.num_rows(), 2);
+
+        let snap_a = stats_a.snapshot();
+        let snap_b = stats_b.snapshot();
+        assert!(snap_a.bytes_read > 0 && snap_a.iops > 0);
+        assert!(snap_b.bytes_read > 0 && snap_b.iops > 0);
+        // Reading both columns (`values` + `ids`) must exceed reading only `ids`,
+        // and subsequent reads on the unbound shared reader must not leak into either sink.
+        assert!(snap_b.bytes_read > snap_a.bytes_read);
+
+        let extra = shared.read_range(0..4, None).await?;
+        assert_eq!(extra.num_rows(), 4);
+        assert_eq!(stats_a.snapshot().bytes_read, snap_a.bytes_read);
+        assert_eq!(stats_a.snapshot().iops, snap_a.iops);
+        assert_eq!(stats_b.snapshot().bytes_read, snap_b.bytes_read);
+        assert_eq!(stats_b.snapshot().iops, snap_b.iops);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_file_metadata_size_hint_single_get_fallback_copy_rename_and_dir_switch()
+    -> Result<()> {
+        let tempdir = TempDir::default();
+        let (object_store, base_store) = concrete_test_store(&tempdir);
+        let dir = base_store.index_dir.clone();
+        let writer_store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+
+        // Build a file whose metadata tail exceeds the local 4 KiB default block size
+        // (> 64 KiB, < 2 MiB chunked-read threshold) so unhinted opens need >= 2 GETs.
+        let batch = arrow_array::record_batch!(
+            ("values", Utf8, ["alpha", "beta", "gamma", "delta"]),
+            ("ids", UInt64, [1, 2, 3, 4])
+        )?;
+        let mut writer = writer_store
+            .new_index_file("large_meta.lance", batch.schema())
+            .await?;
+        writer.write_record_batch(batch).await?;
+        let mut large_schema_meta = HashMap::new();
+        large_schema_meta.insert("big_pad".to_string(), "x".repeat(96 * 1024));
+        let index_file = writer.finish_with_metadata(large_schema_meta).await?;
+
+        let enriched = writer_store.enrich_table_index_files(vec![index_file.clone()]);
+        assert_eq!(enriched.len(), 1);
+        let meta_size = enriched[0]
+            .file_metadata_size_bytes
+            .expect("written file must carry exact file_metadata_size_bytes")
+            .get();
+        assert!(meta_size > 96 * 1024);
+        assert!(meta_size <= index_file.size_bytes);
+
+        let file_sizes = HashMap::from([(index_file.path.clone(), index_file.size_bytes)]);
+        let meta_sizes = HashMap::from([(index_file.path.clone(), meta_size)]);
+
+        // 1. Unhinted open requires >= 2 read IOPs (footer probe + metadata fetch).
+        let unhinted_store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        )
+        .with_file_sizes(file_sizes.clone());
+        let _ = object_store.io_stats_incremental();
+        let _ = unhinted_store.open_index_file(&index_file.path).await?;
+        let unhinted_iops = object_store.io_stats_incremental().read_iops;
+        assert!(
+            unhinted_iops >= 2,
+            "expected >= 2 GETs without metadata hint, got {unhinted_iops}"
+        );
+
+        // 2. Hinted open fetches full metadata in exactly 1 GET (0 HEADs).
+        let hinted_store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        )
+        .with_file_sizes(file_sizes.clone())
+        .with_file_metadata_sizes(meta_sizes.clone());
+        let _ = object_store.io_stats_incremental();
+        let reader = hinted_store.open_index_file(&index_file.path).await?;
+        let hinted_iops = object_store.io_stats_incremental().read_iops;
+        assert_eq!(
+            hinted_iops, 1,
+            "expected exactly 1 GET with valid file_metadata_size_bytes hint, got {hinted_iops}"
+        );
+        assert_eq!(reader.num_rows(), 4);
+
+        // 3. Invalid, undersized, oversized, or over-budget hints fall back cleanly without error.
+        for bad_hint in [0u64, 12, index_file.size_bytes + 4096] {
+            let bad_store = LanceIndexStore::with_format_version(
+                object_store.clone(),
+                dir.clone(),
+                Arc::new(LanceCache::no_cache()),
+                ConcreteFileVersion::V2_2,
+            )
+            .with_file_sizes(file_sizes.clone())
+            .with_file_metadata_sizes(HashMap::from([(index_file.path.clone(), bad_hint)]));
+            let r = bad_store.open_index_file(&index_file.path).await?;
+            assert_eq!(r.num_rows(), 4);
+        }
+        let tight_budget_store = hinted_store.with_io_buffer_size(32 * 1024);
+        let r = tight_budget_store.open_index_file(&index_file.path).await?;
+        assert_eq!(r.num_rows(), 4);
+
+        // 4. copy_index_file_to & rename_index_file preserve verified hints and clear on mismatch.
+        let dest_dir = dir.clone().join("copied");
+        let dest_store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dest_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let copied = hinted_store
+            .copy_index_file_to(&index_file.path, "copied.lance", &dest_store)
+            .await?;
+        let copied_enriched = dest_store.enrich_table_index_files(vec![copied.clone()]);
+        assert_eq!(
+            copied_enriched[0]
+                .file_metadata_size_bytes
+                .map(NonZero::get),
+            Some(meta_size)
+        );
+        let renamed = dest_store
+            .rename_index_file("copied.lance", "renamed.lance")
+            .await?;
+        let renamed_enriched = dest_store.enrich_table_index_files(vec![renamed.clone()]);
+        assert_eq!(
+            renamed_enriched[0]
+                .file_metadata_size_bytes
+                .map(NonZero::get),
+            Some(meta_size)
+        );
+        // Old name cleared after rename.
+        let stale_old = dest_store.enrich_table_index_files(vec![copied]);
+        assert_eq!(stale_old[0].file_metadata_size_bytes, None);
+
+        // Copy from a store with mismatched recorded size must NOT carry a stale hint.
+        let mismatched_store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        )
+        .with_file_sizes(HashMap::from([(
+            index_file.path.clone(),
+            index_file.size_bytes + 1,
+        )]))
+        .with_file_metadata_sizes(meta_sizes);
+        let mismatch_copied = mismatched_store
+            .copy_index_file_to(&index_file.path, "renamed.lance", &dest_store)
+            .await?;
+        let mismatch_enriched = dest_store.enrich_table_index_files(vec![mismatch_copied]);
+        assert_eq!(mismatch_enriched[0].file_metadata_size_bytes, None);
+
+        // Equal-length overwrite of a file with an inherited persisted manifest hint MUST
+        // tombstone that hint so a subsequent copy to another name does NOT resurrect it.
+        let persisted_dest = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dest_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        )
+        .with_file_sizes(HashMap::from([(
+            "a.lance".to_string(),
+            index_file.size_bytes,
+        )]))
+        .with_file_metadata_sizes(HashMap::from([("a.lance".to_string(), meta_size)]));
+        // Seed `a.lance` on disk, then overwrite with an equal-length file from an unhinted store.
+        let _ = hinted_store
+            .copy_index_file_to(&index_file.path, "a.lance", &dest_store)
+            .await?;
+        let unhinted_src = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let overwritten = unhinted_src
+            .copy_index_file_to(&index_file.path, "a.lance", &persisted_dest)
+            .await?;
+        assert_eq!(overwritten.size_bytes, index_file.size_bytes);
+        let copied_after_overwrite = persisted_dest
+            .copy_index_file_to("a.lance", "b.lance", &persisted_dest)
+            .await?;
+        let after_overwrite_enriched =
+            persisted_dest.enrich_table_index_files(vec![copied_after_overwrite]);
+        assert_eq!(
+            after_overwrite_enriched[0].file_metadata_size_bytes, None,
+            "equal-length unhinted overwrite must tombstone inherited manifest hint on later copy"
+        );
+
+        // 5. for_index_dir clears file_sizes, file_metadata_sizes, AND written_metadata_sizes.
+        let switched = writer_store.for_index_dir(dest_dir, Arc::new(LanceCache::no_cache()));
+        assert!(switched.file_sizes.is_empty());
+        assert!(switched.file_metadata_sizes.is_empty());
+        assert!(
+            switched
+                .enrich_table_index_files(vec![index_file])
+                .into_iter()
+                .all(|f| f.file_metadata_size_bytes.is_none())
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_short_metadata_hint_never_shrinks_default_window_for_pre_descriptor_global_buffer()
+    -> Result<()> {
+        let tempdir = TempDir::default();
+        let (object_store, base_store) = concrete_test_store(&tempdir);
+        let dir = base_store.index_dir.clone();
+        let writer_store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+
+        // Write enough column data (flushed eagerly via small write buffer) so file_size > 4 KiB
+        // block_size, then append a small pre-descriptor global buffer right before FileDescriptor
+        // (mirroring BloomFilter's null_bitmap). That places the global buffer inside the default
+        // 4 KiB tail window while `file_metadata_size_bytes` stays smaller than 4 KiB.
+        let writer_store = writer_store.with_write_buffer_size(1)?;
+        let values: Vec<u64> = (0..2048u64)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .collect();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "v",
+            DataType::UInt64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::UInt64Array::from(values))],
+        )?;
+        let mut writer = writer_store.new_index_file("gbo.lance", schema).await?;
+        writer.write_record_batch(batch).await?;
+        let gbo_payload = Bytes::from(vec![0xABu8; 512]);
+        let gbo_idx = writer.add_global_buffer(gbo_payload.clone()).await?;
+        let file = writer.finish().await?;
+
+        let enriched = writer_store
+            .as_any()
+            .downcast_ref::<LanceIndexStore>()
+            .unwrap()
+            .enrich_table_index_files(vec![file.clone()]);
+        let meta_size = enriched[0].file_metadata_size_bytes.unwrap().get();
+        let default_read_size = object_store.block_size() as u64;
+        assert!(
+            file.size_bytes > default_read_size,
+            "file ({}) should exceed block_size ({default_read_size})",
+            file.size_bytes
+        );
+        assert!(
+            meta_size < default_read_size,
+            "metadata tail ({meta_size}) should be smaller than block_size ({default_read_size})"
+        );
+
+        let file_sizes = HashMap::from([(file.path.clone(), file.size_bytes)]);
+
+        // Unhinted baseline: open + read_global_buffer.
+        let unhinted_store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        )
+        .with_file_sizes(file_sizes.clone());
+        let _ = object_store.io_stats_incremental();
+        let reader_unhinted = unhinted_store.open_index_file(&file.path).await?;
+        let got_unhinted = reader_unhinted.read_global_buffer(gbo_idx).await?;
+        let unhinted_iops = object_store.io_stats_incremental().read_iops;
+        assert_eq!(got_unhinted, gbo_payload);
+        assert_eq!(
+            unhinted_iops, 1,
+            "default window should retain pre-descriptor global buffer in 1 GET"
+        );
+
+        // Hinted open with short meta_size < block_size must NOT shrink the window or add GETs.
+        let hinted_store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dir,
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        )
+        .with_file_sizes(file_sizes)
+        .with_file_metadata_sizes(HashMap::from([(file.path.clone(), meta_size)]));
+        let _ = object_store.io_stats_incremental();
+        let reader_hinted = hinted_store.open_index_file(&file.path).await?;
+        let got_hinted = reader_hinted.read_global_buffer(gbo_idx).await?;
+        let hinted_iops = object_store.io_stats_incremental().read_iops;
+        assert_eq!(got_hinted, gbo_payload);
+        assert_eq!(
+            hinted_iops, unhinted_iops,
+            "short file_metadata_size_bytes hint must not regress open+read_global_buffer IOPs"
+        );
         Ok(())
     }
 }

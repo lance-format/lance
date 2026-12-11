@@ -4,13 +4,14 @@
 //! Metadata for index
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZero;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::address::RowAddress;
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
 use prost::Message;
@@ -21,6 +22,10 @@ use super::pb;
 use crate::feature_flags::CoveringContract;
 use lance_core::cache::{CacheEntryReader, CacheEntryWriter};
 use lance_core::{Error, Result};
+
+// v15 may extend an inverted index's fragment bitmap after moving stable rows,
+// even if the postings contain physical addresses. It preserves segment metadata.
+const FTS_V4_INDEXED_FRAGMENTS: &str = "lance.fts.v4_indexed_fragments";
 
 /// Metadata about a single file within an index segment.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +134,14 @@ pub struct IndexMetadata {
     /// entry, including keys this build does not understand; new segments
     /// carry only what their creator sets.
     pub metadata: HashMap<String, String>,
+
+    /// Fragment ids stored in this segment's files, mapped to committed
+    /// fragment ids. Empty when the files already store committed ids.
+    ///
+    /// A reader translates each stored id once, before fragment-reuse
+    /// translation. A missing id keeps its stored value. A row address keeps
+    /// its row offset.
+    pub local_fragment_aliases: BTreeMap<u32, u32>,
 }
 
 /// Built-in index details identities used by readers and rewrite operations.
@@ -150,6 +163,18 @@ pub enum IndexDetailsType {
 }
 
 impl IndexDetailsType {
+    /// The type of the physical index, including the target of a JSON path index.
+    pub fn backing_type(details: &prost_types::Any) -> Option<Self> {
+        let kind = Self::from_url(&details.type_url)?;
+        if kind != Self::Json {
+            return Some(kind);
+        }
+        let target = JsonTargetFormat::decode(details.value.as_slice())
+            .ok()?
+            .target_details?;
+        Self::from_url(&target.type_url)
+    }
+
     /// Recognize the complete case-insensitive protobuf name, including
     /// explicitly supported historical spellings.
     pub fn from_url(type_url: &str) -> Option<Self> {
@@ -387,6 +412,16 @@ impl IndexMetadata {
         row_id_domain(details, self.index_version) == Some(RowIdDomain::StableIds)
     }
 
+    /// Whether this segment carries a second copy of its physical fragment
+    /// membership in the manifest. Only the v4 covering FTS layout uses it.
+    pub(crate) fn stores_fts_fragment_membership(&self) -> bool {
+        self.index_version == 4
+            && !self.covering_fields.is_empty()
+            && self.index_details.as_ref().is_some_and(|details| {
+                IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Inverted)
+            })
+    }
+
     /// Whether a stable-row-ID reader must verify this legacy JSON segment's
     /// bitmap against its backing index. Older writers could transfer its
     /// coverage as if the wrapper stored stable IDs.
@@ -494,6 +529,7 @@ impl IndexMetadata {
     ///     files: None,
     ///     clustering_id: None,
     ///     metadata: Default::default(),
+    ///     local_fragment_aliases: Default::default(),
     /// };
     /// assert!(entry(vec![7, 11], vec![11]).declares_same_fields(&entry(vec![7], vec![11])));
     /// assert!(!entry(vec![7], vec![11]).declares_same_fields(&entry(vec![7], vec![13])));
@@ -528,6 +564,7 @@ impl IndexMetadata {
     ///     files: None,
     ///     clustering_id: None,
     ///     metadata: Default::default(),
+    ///     local_fragment_aliases: Default::default(),
     /// };
     /// assert_eq!(index.dependency_fields().as_ref(), &[0, 1]);
     ///
@@ -662,6 +699,21 @@ impl IndexMetadata {
                 metadata.restore_suffix_layout();
             }
         }
+        if metadata.stores_fts_fragment_membership() {
+            let recorded = metadata.metadata.remove(FTS_V4_INDEXED_FRAGMENTS);
+            if let Some(claimed) = &mut metadata.fragment_bitmap {
+                // Keep withdrawals made by any writer. Fragments added by a
+                // writer unaware of v4 must go through the residual scan.
+                let indexed = recorded
+                    .and_then(|value| hex::decode(value).ok())
+                    .and_then(|bytes| RoaringBitmap::deserialize_from(bytes.as_slice()).ok());
+                if let Some(indexed) = indexed {
+                    *claimed &= indexed;
+                } else {
+                    claimed.clear();
+                }
+            }
+        }
         Ok(metadata)
     }
 
@@ -675,6 +727,9 @@ impl IndexMetadata {
     /// sub-millisecond precision, which callers that report persisted metadata
     /// must narrow themselves.
     pub fn into_stored_shape(mut self, contract: CoveringContract) -> Self {
+        if self.stores_fts_fragment_membership() {
+            self.metadata.remove(FTS_V4_INDEXED_FRAGMENTS);
+        }
         self.files = self.files.filter(|files| !files.is_empty());
         if contract == CoveringContract::Independent {
             if let Some(key_count) = suffix_layout_key_count(&self.fields, &self.covering_fields) {
@@ -713,6 +768,12 @@ impl IndexMetadata {
             }
         };
         let mut proto = pb::IndexMetadata::from(self);
+        if self.stores_fts_fragment_membership() {
+            proto.metadata.insert(
+                FTS_V4_INDEXED_FRAGMENTS.into(),
+                hex::encode(&proto.fragment_bitmap),
+            );
+        }
         if let Some(key_count) = suffix_key_count {
             proto.fields.truncate(key_count);
         }
@@ -777,6 +838,7 @@ impl DeepSizeOf for IndexMetadata {
                 })
                 .unwrap_or(0)
             + self.metadata.deep_size_of_children(context)
+            + self.local_fragment_aliases.deep_size_of_children(context)
     }
 }
 
@@ -836,12 +898,19 @@ impl IndexMetadata {
                     .ok_or_else(|| out_of_range(ts))
             })
             .transpose()?;
+        let local_fragment_aliases =
+            decode_local_fragment_aliases(&proto.name, proto.local_fragment_aliases)?;
 
-        // An empty map means the segment uses its stored fragment IDs.
-        if !proto.local_fragment_aliases.is_empty() {
-            return Err(Error::not_supported(
-                "index segment has local fragment aliases, which this build does not support yet",
-            ));
+        // Zero means the segment needs nothing beyond its details type and
+        // index version. Refusing a nonzero word here rather than dropping it
+        // keeps this build from rewriting the segment without its declared
+        // requirements, should one reach it past the manifest-level fence.
+        if proto.index_feature_flags != 0 {
+            return Err(Error::not_supported(format!(
+                "index segment declares index feature flags {:#x}, which this build does not \
+                 check yet",
+                proto.index_feature_flags
+            )));
         }
 
         Ok(Self {
@@ -860,8 +929,80 @@ impl IndexMetadata {
             files,
             clustering_id: proto.clustering_id,
             metadata: proto.metadata,
+            local_fragment_aliases,
         })
     }
+}
+
+impl IndexMetadata {
+    /// Validate stage-independent invariants of `local_fragment_aliases`.
+    ///
+    /// Does not cross-check against `fragment_bitmap` because V0 fragment reuse
+    /// updates `fragment_bitmap` to post-compaction fragment ids while
+    /// preserving `local_fragment_aliases`. Ensuring no unmapped stored
+    /// fragment id collides with a mapped destination is a writer invariant.
+    pub fn validate_local_fragment_aliases(&self) -> Result<()> {
+        validate_local_fragment_aliases_entries(
+            &self.name,
+            self.local_fragment_aliases.iter().map(|(&s, &c)| (s, c)),
+        )
+    }
+
+    pub fn validate_local_fragment_aliases_for_manifest(
+        &self,
+        uses_stable_row_ids: bool,
+    ) -> Result<()> {
+        self.validate_local_fragment_aliases()?;
+        if uses_stable_row_ids
+            && !self.local_fragment_aliases.is_empty()
+            && !self.results_are_row_addrs()
+        {
+            return Err(Error::invalid_input(format!(
+                "Index '{}' stores stable row ids and cannot carry local fragment aliases",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_local_fragment_aliases_entries(
+    name: &str,
+    entries: impl IntoIterator<Item = (u32, u32)>,
+) -> Result<()> {
+    let mut committed_ids = BTreeSet::new();
+    for (stored, committed) in entries {
+        if stored == RowAddress::TOMBSTONE_FRAG || committed == RowAddress::TOMBSTONE_FRAG {
+            return Err(Error::corrupt_file_named(
+                "index metadata",
+                format!(
+                    "index {name} maps fragment {stored} to {committed}, and {} is reserved",
+                    RowAddress::TOMBSTONE_FRAG
+                ),
+            ));
+        }
+        if !committed_ids.insert(committed) {
+            return Err(Error::corrupt_file_named(
+                "index metadata",
+                format!(
+                    "index {name} maps more than one stored fragment id to committed fragment {committed}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Decode and validate stage-independent alias invariants.
+fn decode_local_fragment_aliases(
+    name: &str,
+    aliases: HashMap<u32, u32>,
+) -> Result<BTreeMap<u32, u32>> {
+    if aliases.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    validate_local_fragment_aliases_entries(name, aliases.iter().map(|(&s, &c)| (s, c)))?;
+    Ok(aliases.into_iter().collect())
 }
 
 impl From<&IndexMetadata> for pb::IndexMetadata {
@@ -917,7 +1058,12 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             created_at: idx.created_at.map(|dt| dt.timestamp_millis() as u64),
             base_id: idx.base_id,
             files,
-            local_fragment_aliases: Default::default(),
+            local_fragment_aliases: idx.local_fragment_aliases.clone().into_iter().collect(),
+            // No segment this build produces declares requirements, and
+            // `from_manifest_proto` refuses one that does.
+            index_feature_flags: 0,
+            // Not maintained yet: FLAG_INDEX_MINOR_VERSIONS is unsupported.
+            minor_version: None,
         }
     }
 }
@@ -999,9 +1145,29 @@ pub async fn list_index_files_with_sizes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost::Message;
     use rstest::rstest;
     use std::collections::HashMap;
+
+    #[test]
+    fn test_local_fragment_aliases_allow_non_transitive_maps_and_reject_collisions() {
+        let non_transitive =
+            decode_local_fragment_aliases("idx", HashMap::from([(17, 42), (42, 43)])).unwrap();
+        assert_eq!(non_transitive, BTreeMap::from([(17, 42), (42, 43)]));
+
+        let error =
+            decode_local_fragment_aliases("idx", HashMap::from([(1, 2), (3, 2)])).unwrap_err();
+        assert!(error.to_string().contains("more than one"), "{error}");
+
+        let error =
+            decode_local_fragment_aliases("idx", HashMap::from([(1, RowAddress::TOMBSTONE_FRAG)]))
+                .unwrap_err();
+        assert!(error.to_string().contains("reserved"), "{error}");
+
+        let error =
+            decode_local_fragment_aliases("idx", HashMap::from([(RowAddress::TOMBSTONE_FRAG, 1)]))
+                .unwrap_err();
+        assert!(error.to_string().contains("reserved"), "{error}");
+    }
 
     /// Provider metadata is heap-allocated and feeds bounded caches, so it has
     /// to be in the deep size. Compares two entries rather than asserting
@@ -1026,6 +1192,64 @@ mod tests {
     }
 
     #[test]
+    fn v4_covering_fts_intersects_manifest_coverage_before_republishing() {
+        let contract = CoveringContract::Independent;
+        let mut built = index_metadata_with(vec![0], vec![1]);
+        built.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.InvertedIndexDetails".into(),
+            value: vec![],
+        }));
+        built.index_version = 4;
+        built.fragment_bitmap = Some([1, 9].into_iter().collect());
+        let written = built.to_manifest_proto(contract).unwrap();
+        assert_eq!(
+            IndexMetadata::from_manifest_proto(written.clone(), contract).unwrap(),
+            built.clone().into_stored_shape(contract)
+        );
+
+        // v15 withdrew 1 and claimed 5, a hole below the largest indexed ID.
+        let mut rewritten = built.clone();
+        rewritten.fragment_bitmap = Some([5, 9].into_iter().collect());
+        let mut old_writer = written;
+        old_writer.fragment_bitmap = pb::IndexMetadata::from(&rewritten).fragment_bitmap;
+        let narrowed = IndexMetadata::from_manifest_proto(old_writer.clone(), contract).unwrap();
+        assert_eq!(narrowed.fragment_bitmap, Some([9].into_iter().collect()));
+        assert!(narrowed.metadata.is_empty());
+        let published = narrowed.to_manifest_proto(contract).unwrap();
+        assert_eq!(
+            published.metadata[FTS_V4_INDEXED_FRAGMENTS],
+            hex::encode(&published.fragment_bitmap)
+        );
+        assert_eq!(
+            IndexMetadata::from_manifest_proto(published, contract).unwrap(),
+            narrowed.into_stored_shape(contract)
+        );
+
+        for invalid in [None, Some("invalid hex"), Some("00")] {
+            old_writer.metadata.clear();
+            if let Some(value) = invalid {
+                old_writer
+                    .metadata
+                    .insert(FTS_V4_INDEXED_FRAGMENTS.into(), value.into());
+            }
+            let read = IndexMetadata::from_manifest_proto(old_writer.clone(), contract).unwrap();
+            assert_eq!(read.fragment_bitmap, Some(RoaringBitmap::new()));
+        }
+
+        // Future layouts and ordinary FTS keep their own coverage semantics.
+        for (version, fields) in [(5, vec![1]), (4, vec![]), (3, vec![1])] {
+            built.index_version = version;
+            built.covering_fields = fields;
+            let written = built.to_manifest_proto(contract).unwrap();
+            assert!(written.metadata.is_empty());
+            assert_eq!(
+                IndexMetadata::from_manifest_proto(written, contract).unwrap(),
+                built
+            );
+        }
+    }
+
+    #[test]
     fn test_fragment_bitmap_serialized_run_optimized() {
         let bitmap = RoaringBitmap::from_sorted_iter(0..1_000_000).unwrap();
         let unoptimized_size = bitmap.serialized_size();
@@ -1044,6 +1268,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
 
         let proto = pb::IndexMetadata::from(&metadata);
@@ -1077,27 +1302,17 @@ mod tests {
     }
 
     #[test]
-    fn test_index_metadata_empty_local_fragment_aliases_round_trip() {
-        let metadata = index_metadata_with(vec![0], vec![]);
-        let proto = pb::IndexMetadata::from(&metadata);
-        assert!(proto.local_fragment_aliases.is_empty());
-
-        let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
-        assert!(decoded.local_fragment_aliases.is_empty());
-        assert_eq!(IndexMetadata::try_from(decoded).unwrap(), metadata);
-    }
-
-    #[test]
-    fn test_index_metadata_rejects_local_fragment_aliases() {
+    fn test_index_metadata_rejects_index_feature_flags() {
         let mut proto = pb::IndexMetadata::from(&index_metadata_with(vec![0], vec![]));
-        proto.local_fragment_aliases.insert(17, 42);
+        assert_eq!(proto.index_feature_flags, 0);
+        proto.index_feature_flags = 1;
         let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(decoded.local_fragment_aliases.get(&17), Some(&42));
+        assert_eq!(decoded.index_feature_flags, 1);
 
         let err = IndexMetadata::try_from(decoded).unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
         assert!(
-            err.to_string().contains("local fragment aliases"),
+            err.to_string().contains("index feature flags"),
             "got: {err}"
         );
     }
@@ -1139,6 +1354,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
         let with = |details: Arc<prost_types::Any>| IndexMetadata {
             index_details: Some(details),
@@ -1188,6 +1404,7 @@ mod tests {
                 }]),
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
             },
             IndexMetadata {
                 uuid: Uuid::new_v4(),
@@ -1203,6 +1420,7 @@ mod tests {
                 files: None,
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
             },
             index_metadata_with(vec![3], vec![3, 4]),
         ];
@@ -1489,6 +1707,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         }
     }
 

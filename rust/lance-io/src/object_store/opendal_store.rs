@@ -4,9 +4,9 @@
 use std::fmt;
 use std::ops::Range;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, future, stream::BoxStream};
+use lance_derive::async_trait;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -17,49 +17,65 @@ use object_store_opendal::OpendalStore as InnerOpendalStore;
 use opendal::{ErrorKind, Operator};
 
 use crate::object_reader::ConditionalGetSupport;
+use crate::object_store::SnapshotGet;
 use crate::object_store::hf_throttle::mark_huggingface_rate_limited;
+
+#[cfg(feature = "test-util")]
+use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+#[cfg(feature = "test-util")]
+use std::sync::{Arc, Mutex};
 
 /// Adapts OpenDAL listing paths to the spelling used by the request.
 ///
-/// The upstream bridge builds listed locations with [`Path::from`], which
-/// percent-encodes reserved characters. Lance builds dataset base paths with
-/// [`Path::from_url_path`], so mismatched listed locations must be decoded.
-/// Locations that already match the requested prefix retain their spelling to
-/// preserve paths containing literal percent escapes.
+/// The upstream bridge percent-encodes listed locations with [`Path::from`].
+/// Lance builds dataset base paths with [`Path::from_url_path`], so the
+/// request and the listing can spell the same directory differently.
 #[derive(Debug, Clone)]
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
+    snapshot_reads: Option<InnerOpendalStore>,
     #[cfg(feature = "aws")]
     s3: Option<Operator>,
-    /// Mark rate-limit errors so Hugging Face's outer retry loops stop repeating
-    /// requests that OpenDAL has already retried.
-    marks_huggingface_rate_limit: bool,
+    is_huggingface: bool,
 }
 
 impl OpendalStore {
     pub(super) fn new(operator: Operator) -> Self {
         Self {
             inner: InnerOpendalStore::new(operator),
-            marks_huggingface_rate_limit: false,
+            snapshot_reads: None,
+            is_huggingface: false,
             #[cfg(feature = "aws")]
             s3: None,
         }
     }
 
+    pub(super) fn with_snapshot_reads(mut self, operator: Operator) -> Self {
+        self.snapshot_reads = Some(InnerOpendalStore::new(operator));
+        self
+    }
+
     #[cfg(feature = "aws")]
-    pub(super) fn new_s3(operator: Operator, conditional: Operator) -> Self {
-        Self {
-            s3: Some(conditional),
-            ..Self::new(operator)
-        }
+    pub(super) fn with_s3_conditionals(mut self, conditional: Operator) -> Self {
+        self.s3 = Some(conditional);
+        self
     }
 
     #[cfg(feature = "huggingface")]
-    pub(super) fn new_huggingface(operator: Operator) -> Self {
-        Self {
-            marks_huggingface_rate_limit: true,
-            ..Self::new(operator)
-        }
+    pub(super) fn with_huggingface_metadata(mut self) -> Self {
+        self.is_huggingface = true;
+        self
+    }
+}
+
+fn normalize_huggingface_etag(meta: &mut ObjectMeta) {
+    // The tree API returns an unquoted OID. The download supplies an HTTP ETag.
+    if let Some(etag) = &mut meta.e_tag
+        && let Some(oid) = etag
+            .strip_prefix('"')
+            .and_then(|etag| etag.strip_suffix('"'))
+    {
+        *etag = oid.to_owned();
     }
 }
 
@@ -89,7 +105,10 @@ impl fmt::Display for OpendalStore {
     }
 }
 
-fn normalize_location(location: &Path, prefix: Option<&Path>) -> object_store::Result<Path> {
+fn normalize_delimited_location(
+    location: &Path,
+    prefix: Option<&Path>,
+) -> object_store::Result<Path> {
     if prefix.is_none_or(|prefix| location.prefix_matches(prefix)) {
         return Ok(location.clone());
     }
@@ -100,11 +119,64 @@ fn normalize_location(location: &Path, prefix: Option<&Path>) -> object_store::R
     })
 }
 
+fn has_invalid_utf8_escape(path: &Path) -> bool {
+    matches!(
+        Path::from_url_path(path),
+        Err(object_store::path::Error::NonUnicode { .. })
+    )
+}
+
+struct RecursiveListingPrefix {
+    requested: Path,
+    listed: Path,
+    decode_suffix: bool,
+}
+
+impl RecursiveListingPrefix {
+    fn new(requested: &Path) -> Option<Self> {
+        let listed = Path::from(opendal::raw::percent_decode_path(requested.as_ref()));
+        (requested != &listed).then(|| Self {
+            requested: requested.clone(),
+            listed,
+            decode_suffix: has_invalid_utf8_escape(requested),
+        })
+    }
+
+    fn restore(&self, location: &Path) -> object_store::Result<Option<Path>> {
+        let Some(suffix) = location.prefix_match(&self.listed) else {
+            return Ok(None);
+        };
+        let mut location = self.requested.clone();
+        if self.decode_suffix {
+            // Invalid UTF-8 in the prefix makes OpenDAL use the literal spelling
+            // of the whole path. Undo the listing's extra escaping of the suffix.
+            let suffix = Path::from_iter(suffix);
+            let suffix =
+                Path::from_url_path(suffix).map_err(|source| object_store::Error::Generic {
+                    store: "OpendalStore",
+                    source: Box::new(source),
+                })?;
+            location.extend(suffix.parts());
+        } else {
+            location.extend(suffix);
+        }
+        Ok(Some(location))
+    }
+}
+
 fn normalize_object_meta(
     mut meta: ObjectMeta,
-    prefix: Option<&Path>,
+    prefix: Option<&RecursiveListingPrefix>,
+    is_huggingface: bool,
 ) -> object_store::Result<ObjectMeta> {
-    meta.location = normalize_location(&meta.location, prefix)?;
+    if let Some(prefix) = prefix
+        && let Some(location) = prefix.restore(&meta.location)?
+    {
+        meta.location = location;
+    }
+    if is_huggingface {
+        normalize_huggingface_etag(&mut meta);
+    }
     Ok(meta)
 }
 
@@ -150,20 +222,38 @@ impl OSObjectStore for OpendalStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        let mut result = self
-            .inner
-            .get_opts(location, options)
-            .await
-            .map_err(|error| {
-                maybe_mark_huggingface_rate_limit(self.marks_huggingface_rate_limit, error)
-            })?;
+        // OpenDAL's RetryLayer can resume a body without exposing the new
+        // response's identity. Leave snapshot retries to Lance's reader.
+        let snapshot = options.extensions.get::<SnapshotGet>().is_some();
+        let inner = if snapshot {
+            self.snapshot_reads.as_ref().unwrap_or(&self.inner)
+        } else {
+            &self.inner
+        };
+        let mut result = inner.get_opts(location, options).await.map_err(|error| {
+            if snapshot
+                && let object_store::Error::Generic { source, .. } = &error
+                && source
+                    .downcast_ref::<opendal::Error>()
+                    .is_some_and(opendal::Error::is_temporary)
+            {
+                return error;
+            }
+            maybe_mark_huggingface_rate_limit(self.is_huggingface, error)
+        })?;
+        if self.is_huggingface {
+            normalize_huggingface_etag(&mut result.meta);
+        }
         // The bridge can fall back to stat, passing the same conditions to both
         // operations. Require support on both before using a guard to resume.
-        let capability = self.inner.info().capability();
+        let capability = inner.info().capability();
         result.extensions.insert(ConditionalGetSupport {
             has_if_match: capability.read_with_if_match && capability.stat_with_if_match,
             has_version: capability.read_with_version && capability.stat_with_version,
         });
+        if snapshot && self.snapshot_reads.is_some() {
+            result.extensions.insert(SnapshotGet);
+        }
         Ok(result)
     }
 
@@ -175,9 +265,7 @@ impl OSObjectStore for OpendalStore {
         self.inner
             .get_ranges(location, ranges)
             .await
-            .map_err(|error| {
-                maybe_mark_huggingface_rate_limit(self.marks_huggingface_rate_limit, error)
-            })
+            .map_err(|error| maybe_mark_huggingface_rate_limit(self.is_huggingface, error))
     }
 
     fn delete_stream(
@@ -189,13 +277,13 @@ impl OSObjectStore for OpendalStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let listed = self.inner.list(prefix);
-        let prefix = prefix.cloned();
-        let mark = self.marks_huggingface_rate_limit;
+        let prefix = prefix.and_then(RecursiveListingPrefix::new);
+        let is_huggingface = self.is_huggingface;
         listed
             .map(move |result| {
                 result
-                    .map_err(|error| maybe_mark_huggingface_rate_limit(mark, error))
-                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref()))
+                    .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
             })
             .boxed()
     }
@@ -207,13 +295,15 @@ impl OSObjectStore for OpendalStore {
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         if self.inner.info().capability().list_with_start_after {
             let listed = self.inner.list_with_offset(prefix, offset);
-            let prefix = prefix.cloned();
-            let mark = self.marks_huggingface_rate_limit;
+            let prefix = prefix.and_then(RecursiveListingPrefix::new);
+            let is_huggingface = self.is_huggingface;
             listed
                 .map(move |result| {
                     result
-                        .map_err(|error| maybe_mark_huggingface_rate_limit(mark, error))
-                        .and_then(|meta| normalize_object_meta(meta, prefix.as_ref()))
+                        .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+                        .and_then(|meta| {
+                            normalize_object_meta(meta, prefix.as_ref(), is_huggingface)
+                        })
                 })
                 .boxed()
         } else {
@@ -231,27 +321,25 @@ impl OSObjectStore for OpendalStore {
             .inner
             .list_with_delimiter(prefix)
             .await
-            .map_err(|error| {
-                maybe_mark_huggingface_rate_limit(self.marks_huggingface_rate_limit, error)
-            })?;
+            .map_err(|error| maybe_mark_huggingface_rate_limit(self.is_huggingface, error))?;
         if let Some(prefix) = prefix
             && let Some(first) = result.objects.first()
             && !first.location.prefix_matches(prefix)
         {
             // OpenDAL falls back to the literal request path on invalid UTF-8.
-            let encode_for_read = !matches!(
-                Path::from_url_path(prefix),
-                Err(object_store::path::Error::NonUnicode { .. })
-            );
+            let encode_for_read = !has_invalid_utf8_escape(prefix);
             result
                 .extensions
                 .insert(super::DecodedFileNames { encode_for_read });
         }
         for object in &mut result.objects {
-            object.location = normalize_location(&object.location, prefix)?;
+            object.location = normalize_delimited_location(&object.location, prefix)?;
+            if self.is_huggingface {
+                normalize_huggingface_etag(object);
+            }
         }
         for common_prefix in &mut result.common_prefixes {
-            *common_prefix = normalize_location(common_prefix, prefix)?;
+            *common_prefix = normalize_delimited_location(common_prefix, prefix)?;
         }
         Ok(result)
     }
@@ -272,6 +360,37 @@ impl OSObjectStore for OpendalStore {
         options: RenameOptions,
     ) -> object_store::Result<()> {
         self.inner.rename_opts(from, to, options).await
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl super::ObjectStore {
+    /// Create a Lance store backed by OpenDAL memory with strict path parts.
+    #[doc(hidden)]
+    pub fn opendal_memory_for_test() -> Self {
+        let mut store = Self::memory();
+        let operator = Operator::new(opendal::services::Memory::default())
+            .expect("in-memory OpenDAL operator");
+        // Exercise the next adapter version's path restriction while running
+        // against the current version, which silently decodes encoded slashes.
+        let mut policy = ProxyObjectStorePolicy::new();
+        policy.set_before_policy(
+            "reject encoded slash",
+            Arc::new(|_, path| {
+                if path.as_ref().contains("%2F") || path.as_ref().contains("%2f") {
+                    return Err(lance_core::Error::not_supported(format!(
+                        "path {path} contains an encoded slash"
+                    )));
+                }
+                Ok(())
+            }),
+        );
+        store.inner = Arc::new(ProxyObjectStore::new(
+            Arc::new(OpendalStore::new(operator)),
+            Arc::new(Mutex::new(policy)),
+        ));
+        store.set_opendal_path_encoding(true);
+        store
     }
 }
 
@@ -340,13 +459,14 @@ mod tests {
     #[rstest]
     #[case::raw_reserved_character("tables/run~1/t.lance")]
     #[case::literal_percent_escape("tables/run%25231/t.lance")]
+    #[case::invalid_utf8_escape("tables/%25FF")]
     #[tokio::test]
     async fn test_list_preserves_request_path_spelling(#[case] base_url: &str) {
         let operator = Operator::new(Memory::default()).unwrap();
         let store = OpendalStore::new(operator);
         let base = Path::from_url_path(base_url).unwrap();
         let direct_location = base.clone().join("manifest.lance");
-        let nested_location = Path::from_url_path(format!("{base_url}/data/part.lance")).unwrap();
+        let nested_location = base.clone().join("data").join("a%2Fb");
         for location in [&direct_location, &nested_location] {
             store
                 .put(location, Bytes::from_static(b"data").into())
@@ -367,11 +487,12 @@ mod tests {
         let mut expected_locations = vec![direct_location.clone(), nested_location.clone()];
         expected_locations.sort();
         assert_eq!(listed_locations, expected_locations);
-        assert!(
-            listed_locations
-                .iter()
-                .all(|location| location.prefix_matches(&base))
-        );
+        for location in &listed_locations {
+            assert_eq!(
+                store.get(location).await.unwrap().bytes().await.unwrap(),
+                Bytes::from_static(b"data")
+            );
+        }
 
         let listed_after_nested = store
             .list_with_offset(Some(&base), &nested_location)

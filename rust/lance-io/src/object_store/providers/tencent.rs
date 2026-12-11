@@ -4,9 +4,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use object_store::ObjectStore as OSObjectStore;
 use opendal::{Operator, services::Cos};
 use url::Url;
 
+use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
 use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     CommitHandlerType, DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM,
@@ -14,79 +16,149 @@ use crate::object_store::{
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct TencentStoreProvider;
 
-#[async_trait::async_trait]
+impl TencentStoreProvider {
+    fn base_cos_options(
+        base_path: &Url,
+        storage_options: &StorageOptions,
+    ) -> Result<HashMap<String, String>> {
+        let bucket = base_path
+            .host_str()
+            .ok_or_else(|| Error::invalid_input("Tencent COS URL must contain bucket name"))?;
+
+        // Snapshot environment defaults. Explicit storage options (including
+        // credentials vended by a namespace) take precedence over them.
+        let vars: HashMap<_, _> = std::env::vars().collect();
+        let mut options = HashMap::new();
+        for prefix in ["TENCENTCLOUD_", "COS_"] {
+            for (key, value) in &vars {
+                if let Some(key) = key.strip_prefix(prefix) {
+                    options.insert(key.to_ascii_lowercase(), value.clone());
+                }
+            }
+        }
+        options.extend(storage_options.0.clone());
+        options.insert("bucket".to_string(), bucket.to_string());
+        // The URI supplies the object path, not a second OpenDAL root.
+        options.insert("root".to_string(), "/".to_string());
+        Ok(options)
+    }
+
+    fn normalize_cos_config(options: &HashMap<String, String>) -> Result<HashMap<String, String>> {
+        let mut config = options.clone();
+        // COS namespaces commonly vend a region instead of an endpoint.
+        // Prefer the explicitly supplied location over ambient defaults.
+        if let Some(endpoint) = config.remove("cos_endpoint") {
+            config.insert("endpoint".to_string(), endpoint);
+        } else if let Some(region) = config.remove("cos_region").or_else(|| {
+            if config.contains_key("endpoint") {
+                None
+            } else {
+                config.remove("region")
+            }
+        }) {
+            if region.is_empty()
+                || region.len() > 63
+                || !region.as_bytes()[0].is_ascii_alphanumeric()
+                || !region.as_bytes()[region.len() - 1].is_ascii_alphanumeric()
+                || !region
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            {
+                return Err(Error::invalid_input("COS region must be a valid DNS label"));
+            }
+            config.insert(
+                "endpoint".to_string(),
+                format!("https://cos.{region}.myqcloud.com"),
+            );
+        }
+
+        if !config.contains_key("endpoint") {
+            return Err(Error::invalid_input(
+                "COS endpoint or region is required. Provide cos_endpoint or cos_region in storage options, or set COS_ENDPOINT",
+            ));
+        }
+
+        // Explicit session tokens override the environment. Without one,
+        // preserve the documented environment-based configuration.
+        let secret_id = config.remove("cos_secret_id");
+        let secret_key = config.remove("cos_secret_key");
+        let token = config.remove("cos_security_token");
+        match (secret_id, secret_key) {
+            (Some(id), Some(key)) => {
+                config.insert("secret_id".to_string(), id);
+                config.insert("secret_key".to_string(), key);
+                if token.is_some() {
+                    config.insert("disable_config_load".to_string(), "true".to_string());
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(Error::invalid_input(
+                    "COS secret ID and secret key must be supplied together",
+                ));
+            }
+        }
+        if let Some(token) = token.or_else(|| config.remove("token")) {
+            config.insert("security_token".to_string(), token);
+        }
+        if let Some(enable_versioning) = config.remove("cos_enable_versioning") {
+            config.insert("enable_versioning".to_string(), enable_versioning);
+        }
+        Ok(config)
+    }
+
+    fn build_cos_store(config: HashMap<String, String>) -> Result<OpendalStore> {
+        let storage_options = StorageOptions(config);
+        let max_retries = storage_options.client_max_retries();
+        let operator = Operator::from_iter::<Cos>(storage_options.0)
+            .map_err(|e| Error::invalid_input(format!("Failed to create COS operator: {e:?}")))?;
+        Ok(finish_opendal_store(operator, max_retries))
+    }
+}
+
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for TencentStoreProvider {
+    fn calculate_object_store_prefix(
+        &self,
+        url: &Url,
+        _storage_options: Option<&HashMap<String, String>>,
+    ) -> Result<String> {
+        let scheme = if url.scheme() == "cosn" {
+            "cos"
+        } else {
+            url.scheme()
+        };
+        Ok(format!("{scheme}${}", url.authority()))
+    }
+
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
-
-        let bucket = base_path
-            .host_str()
-            .ok_or_else(|| Error::invalid_input("Tencent Cos URL must contain bucket name"))?
-            .to_string();
-
-        let prefix = base_path.path().trim_start_matches('/').to_string();
-
-        // Start with environment variables as base configuration
-        let mut config_map: HashMap<String, String> = std::env::vars()
-            .filter(|(k, _)| k.starts_with("COS_") || k.starts_with("TENCENTCLOUD_"))
-            .map(|(k, v)| {
-                // Convert env var names to opendal config keys
-                let key = k
-                    .to_lowercase()
-                    .replace("cos_", "")
-                    .replace("tencentcloud_", "");
-                (key, v)
-            })
-            .collect();
-
-        config_map.insert("bucket".to_string(), bucket);
-
-        if !prefix.is_empty() {
-            config_map.insert("root".to_string(), "/".to_string());
-        }
-
-        // Override with storage options if provided
-        if let Some(endpoint) = storage_options.0.get("cos_endpoint") {
-            config_map.insert("endpoint".to_string(), endpoint.clone());
-        }
-
-        if let Some(secret_id) = storage_options.0.get("cos_secret_id") {
-            config_map.insert("secret_id".to_string(), secret_id.clone());
-        }
-
-        if let Some(secret_key) = storage_options.0.get("cos_secret_key") {
-            config_map.insert("secret_key".to_string(), secret_key.clone());
-        }
-
-        if let Some(enable_versioning) = storage_options.0.get("cos_enable_versioning") {
-            config_map.insert("enable_versioning".to_string(), enable_versioning.clone());
-        }
-
-        // Currently, the configuration options for CosConfig in OpenDAL are very limited.
-        // Most configurations need to be entered via environment variables, such as TENCENTCLOUD_SECURITY_TOKEN, TENCENTCLOUD_REGION, etc.
-        // (more env config details: https://github.com/apache/opendal-reqsign/blob/v0.16.5/src/tencent/config.rs)
-        // Therefore, we need to keep `disable_config_load` always false to allow configurations to be loaded from environment variables.
-        // TODO: improve CosConfig in opendal and add more storage_option here
-        config_map.insert("disable_config_load".to_string(), "false".to_string());
-
-        if !config_map.contains_key("endpoint") {
-            return Err(Error::invalid_input(
-                "COS endpoint is required. Please provide 'cos_endpoint' in storage options or set COS_ENDPOINT environment variable",
-            ));
-        }
-
-        let operator = Operator::from_iter::<Cos>(config_map)
-            .map_err(|e| Error::invalid_input(format!("Failed to create COS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, storage_options.client_max_retries());
-
-        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(OpendalStore::new(operator));
+        let base_options = Self::base_cos_options(&base_path, &storage_options)?;
+        let accessor = params.get_accessor();
+        let inner: Arc<dyn OSObjectStore> =
+            if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
+                Arc::new(
+                    DynamicOpenDalStore::new(
+                        format!("cos:{base_path}"),
+                        base_options,
+                        accessor,
+                        Self::normalize_cos_config,
+                        Self::build_cos_store,
+                    )
+                    .with_protected_keys(["bucket", "root"]),
+                )
+            } else {
+                Arc::new(Self::build_cos_store(Self::normalize_cos_config(
+                    &base_options,
+                )?)?)
+            };
 
         let mut url = base_path;
         if !url.path().ends_with('/') {
@@ -96,13 +168,17 @@ impl ObjectStoreProvider for TencentStoreProvider {
         Ok(ObjectStore {
             scheme: "cos".to_string(),
             commit_handler_type: Some((CommitHandlerType::TencentCos, Arc::downgrade(&inner))),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
@@ -114,5 +190,150 @@ impl ObjectStoreProvider for TencentStoreProvider {
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object_store::providers::ObjectStoreRegistry;
+    use crate::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn vended_options() -> HashMap<String, String> {
+        HashMap::from([
+            ("cos_region".to_string(), "ap-shanghai".to_string()),
+            ("cos_secret_id".to_string(), "test-id".to_string()),
+            ("cos_secret_key".to_string(), "test-key".to_string()),
+            ("cos_security_token".to_string(), "test-token".to_string()),
+        ])
+    }
+
+    #[test]
+    fn test_vended_cos_options_override_environment() {
+        let mut options = HashMap::from([
+            (
+                "endpoint".to_string(),
+                "https://cos.ap-beijing.myqcloud.com".to_string(),
+            ),
+            ("secret_id".to_string(), "ambient-id".to_string()),
+            ("secret_key".to_string(), "ambient-key".to_string()),
+            ("security_token".to_string(), "ambient-token".to_string()),
+        ]);
+        options.extend(vended_options());
+        let config = TencentStoreProvider::normalize_cos_config(&options).unwrap();
+        assert_eq!(config["endpoint"], "https://cos.ap-shanghai.myqcloud.com");
+        assert_eq!(config["secret_id"], "test-id");
+        assert_eq!(config["secret_key"], "test-key");
+        assert_eq!(config["security_token"], "test-token");
+        assert_eq!(config["disable_config_load"], "true");
+
+        options.remove("cos_security_token");
+        let config = TencentStoreProvider::normalize_cos_config(&options).unwrap();
+        assert_eq!(config["security_token"], "ambient-token");
+
+        options.insert(
+            "cos_endpoint".to_string(),
+            "https://cos.example.com".to_string(),
+        );
+        let config = TencentStoreProvider::normalize_cos_config(&options).unwrap();
+        assert_eq!(config["endpoint"], "https://cos.example.com");
+    }
+
+    #[test]
+    fn test_invalid_cos_region_and_partial_credentials() {
+        let mut options = vended_options();
+        options.insert(
+            "cos_region".to_string(),
+            "ap-shanghai.example.com".to_string(),
+        );
+        let error = TencentStoreProvider::normalize_cos_config(&options).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("valid DNS label"));
+
+        let mut options = vended_options();
+        options.remove("cos_secret_key");
+        let error = TencentStoreProvider::normalize_cos_config(&options).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("must be supplied together"));
+    }
+
+    #[tokio::test]
+    async fn test_cosn_alias_preserves_cos_commit_policy() {
+        let registry = ObjectStoreRegistry::default();
+        let options = vended_options();
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options.clone(),
+            ))),
+            ..Default::default()
+        };
+        let uri = "cosn://bucket-123456789/dataset";
+        let store = registry
+            .new_store(Url::parse(uri).unwrap(), &params)
+            .await
+            .unwrap();
+        assert_eq!(store.scheme, "cos");
+        assert_eq!(
+            store.commit_handler_type(),
+            Some(CommitHandlerType::TencentCos)
+        );
+        assert_eq!(
+            registry
+                .calculate_object_store_prefix(uri, Some(&options))
+                .unwrap(),
+            registry
+                .calculate_object_store_prefix("cos://bucket-123456789/dataset", Some(&options))
+                .unwrap()
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct RotatingCosCredentials(AtomicUsize);
+
+    #[lance_derive::async_trait]
+    impl StorageOptionsProvider for RotatingCosCredentials {
+        async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            let mut options = vended_options();
+            let version = self.0.fetch_add(1, Ordering::Relaxed);
+            options.insert(
+                "cos_security_token".to_string(),
+                format!("test-token-{version}"),
+            );
+            Ok(Some(options))
+        }
+
+        fn provider_id(&self) -> String {
+            "rotating-cos-test".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_cos_store_refreshes_vended_credentials() {
+        let accessor = Arc::new(StorageOptionsAccessor::with_provider(Arc::new(
+            RotatingCosCredentials::default(),
+        )));
+        let base = TencentStoreProvider::base_cos_options(
+            &Url::parse("cosn://bucket-123456789/dataset").unwrap(),
+            &StorageOptions(HashMap::new()),
+        )
+        .unwrap();
+        let store = DynamicOpenDalStore::new(
+            "cos",
+            base,
+            accessor.clone(),
+            TencentStoreProvider::normalize_cos_config,
+            TencentStoreProvider::build_cos_store,
+        )
+        .with_protected_keys(["bucket", "root"]);
+        let initial = store.current_store().await.unwrap();
+        assert!(Arc::ptr_eq(&initial, &store.current_store().await.unwrap()));
+        accessor.refresh_storage_options().await.unwrap();
+        let refreshed = store.current_store().await.unwrap();
+        assert!(!Arc::ptr_eq(&initial, &refreshed));
+        assert!(Arc::ptr_eq(
+            &refreshed,
+            &store.current_store().await.unwrap()
+        ));
     }
 }

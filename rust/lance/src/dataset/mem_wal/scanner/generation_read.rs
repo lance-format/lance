@@ -25,6 +25,7 @@ use datafusion_physical_expr::create_physical_expr;
 use lance_core::datatypes::format_field_path_minimal;
 use lance_core::is_system_column;
 use lance_core::{Error, Result};
+use lance_datafusion::planner::Planner;
 
 use super::exec::ReconcileExec;
 use super::projection::{is_auto_managed, resolve_data_fields_or_drop, top_level_of};
@@ -258,9 +259,7 @@ impl GenerationRead {
                     // Bind it here so the rest of the predicate can still read
                     // stored fields, including one sharing a search output's name.
                     if let Expr::Column(column) = &expr
-                        && self.stored_filter_field(&column.name).is_none()
-                        && self.stored_system_column(&column.name).is_none()
-                        && let Ok(field) = self.table_schema.field_with_name(&column.name)
+                        && let Some(field) = self.missing_filter_field(&column.name)
                     {
                         return Ok(Transformed::yes(Expr::Literal(
                             ScalarValue::try_from(field.data_type())?,
@@ -289,6 +288,26 @@ impl GenerationRead {
         Ok(filters)
     }
 
+    /// A table field whose values this generation does not store.
+    fn missing_filter_field(&self, name: &str) -> Option<&Field> {
+        if self.stored_filter_field(name).is_none() && self.stored_system_column(name).is_none() {
+            self.table_schema.field_with_name(name).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Whether a count can replace a null test without examining row data.
+    pub(super) fn is_missing_nullable_count_field(&self, name: &str) -> bool {
+        self.missing_filter_field(name).is_some_and(|field| {
+            field.is_nullable() && self.stored_schema.field_with_name(name).ok().is_none_or(|stored| {
+                // A namesake is only definitely a different field when both
+                // sides have explicit identities.
+                matches!((field_id_of(stored), field_id_of(field)), (Some(a), Some(b)) if a != b)
+            })
+        })
+    }
+
     /// An expression names one top-level Arrow field. The mapping uses paths,
     /// which quote literal dots and backticks even in a single field name.
     fn stored_filter_field(&self, column: &str) -> Option<&Field> {
@@ -306,7 +325,10 @@ impl GenerationRead {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let reconciled = self.reconcile(scan)?;
         match above {
-            Some(expr) => filter_above(reconciled, expr),
+            Some(expr) => {
+                let expr = Planner::new(reconciled.schema()).optimize_expr(expr.clone())?;
+                filter_above(reconciled, &expr)
+            }
             None => Ok(reconciled),
         }
     }
@@ -428,7 +450,10 @@ pub(super) fn memtable_matches_table(memtable_schema: &Schema, table_schema: &Sc
 
 /// Run `expr` above `plan`, for a predicate that could not be pushed into the
 /// generation's own scan.
-fn filter_above(plan: Arc<dyn ExecutionPlan>, expr: &Expr) -> Result<Arc<dyn ExecutionPlan>> {
+pub(super) fn filter_above(
+    plan: Arc<dyn ExecutionPlan>,
+    expr: &Expr,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = plan.schema();
     let df_schema = DFSchema::try_from(schema.as_ref().clone())
         .map_err(|e| Error::internal(format!("build a filter schema for `{expr}`: {e}")))?;

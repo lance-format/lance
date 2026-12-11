@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use arrow::array::AsArray;
 use arrow_array::{Float32Array, RecordBatch, UInt32Array};
-use async_trait::async_trait;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::{QuickCacheBackend, QuickCacheShardPolicy};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
+use lance_derive::async_trait;
 use lance_index::INDEX_AUXILIARY_FILE_NAME;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::prefilter::{NoFilter, PreFilter};

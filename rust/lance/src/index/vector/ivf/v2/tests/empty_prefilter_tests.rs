@@ -9,9 +9,9 @@ use std::sync::{
 use std::time::Duration;
 
 use arrow_array::{Float32Array, UInt32Array, cast::AsArray};
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
 use lance_index::vector::hnsw::builder::HnswBuildParams;

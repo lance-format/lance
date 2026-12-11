@@ -99,7 +99,8 @@ jobs:
 
   build-and-test-java:
     needs: build-jni
-    runs-on: ubuntu-24.04
+    # The 4x runner builds the shared JNI library on Ubuntu 26.04.
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
       matrix:

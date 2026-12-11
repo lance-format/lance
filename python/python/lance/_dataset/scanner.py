@@ -28,10 +28,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from pyarrow import RecordBatch, Schema
 
-from ..dependencies import _check_for_numpy
+from ..dependencies import _check_for_numpy, _check_for_pandas
 from ..dependencies import numpy as np
 from ..dependencies import pandas as pd
-from ..fragment import LanceFragment
+from ..fragment import FragmentSlice, LanceFragment
 from ..lance import (
     PySearchFilter,
     ScanStatistics,
@@ -41,7 +41,7 @@ from ..lance import (
     _serialize_row_addrs,
 )
 from ..query import FullTextQuery, MinHashQuery
-from ..types import _coerce_source, _WriteSource
+from ..types import _cast_source, _coerce_source, _WriteSource
 from ..util import _normalize_index_segment_ids
 
 if TYPE_CHECKING:
@@ -159,10 +159,10 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
     """
 
     def snapshot_value(key: str, value: Any) -> Any:
-        if key == "_scan_stats_callback":
+        if value is None or key == "_scan_stats_callback":
             # A bound callback must still notify the caller's original object.
             return value
-        if key == "_fragments" and value is not None:
+        if key == "_fragments":
             return tuple(value)
         try:
             return copy.deepcopy(value)
@@ -500,16 +500,29 @@ def _coerce_query_vector(
         return query.cast(query_type), dim
 
     # Convert nested Python inputs to a ListArray.
-    if (
-        hasattr(query, "__getitem__")
-        and hasattr(query, "__len__")
-        and len(query)
-        and (
-            isinstance(query[0], (list, tuple, pa.Array))
-            or (_check_for_numpy(query[0]) and isinstance(query[0], np.ndarray))
-        )
+    first = None
+    if hasattr(query, "__getitem__") and hasattr(query, "__len__") and len(query):
+        if _check_for_pandas(query) and isinstance(query, pd.Series):
+            first = query.iloc[0]
+        else:
+            first = query[0]
+    if isinstance(first, (list, tuple, pa.Array)) or (
+        _check_for_numpy(first) and isinstance(first, np.ndarray)
     ):
-        dim = len(query[0])
+        dim = len(first)
+        if (
+            _check_for_numpy(query)
+            and type(query) is np.ndarray
+            and query.ndim == 2
+            and query.dtype == np.float32
+            and dim > 0
+            # The Arrow cast advances its int32 offset once past the last row.
+            and query.size + dim <= np.iinfo(np.int32).max
+        ):
+            # Keep the query independent of subsequent writes to the input matrix.
+            values = pa.array(query.copy(order="C").reshape(-1), from_pandas=True)
+            vectors = pa.FixedSizeListArray.from_arrays(values, dim)
+            return vectors.cast(pa.list_(pa.float32())), dim
         multivector_query = []
         for q in query:
             if len(q) != dim:
@@ -847,6 +860,7 @@ class ScannerBuilder:
         self._fragment_readahead: Optional[int] = None
         self._scan_in_order = True
         self._fragments: Optional[list[LanceFragment]] = None
+        self._fragment_slices: Optional[list[FragmentSlice]] = None
         self._index_segments = None
         self._with_row_id = False
         self._with_row_address = False
@@ -868,6 +882,9 @@ class ScannerBuilder:
         for key, value in default_opts.items():
             if key == "fragments":
                 self.with_fragments(value)
+                continue
+            if key == "fragment_slices":
+                self.with_fragment_slices(value)
                 continue
             if key == "index_segments":
                 self.with_index_segments(value)
@@ -1212,6 +1229,24 @@ class ScannerBuilder:
                     f"Got {type(fragment)} instead."
                 )
         self._fragments = scope
+        return self
+
+    def with_fragment_slices(
+        self, fragment_slices: Optional[Iterable[FragmentSlice]]
+    ) -> ScannerBuilder:
+        """Restrict the scan to physical row ranges, or clear them with None.
+
+        An empty iterable yields no rows. See ``fragment_slices`` in
+        :meth:`LanceDataset.scanner` for the semantics.
+        """
+        slices = None if fragment_slices is None else list(fragment_slices)
+        for fragment_slice in slices or ():
+            if not isinstance(fragment_slice, FragmentSlice):
+                raise TypeError(
+                    f"fragment_slices must be an iterable of FragmentSlice. "
+                    f"Got {type(fragment_slice)} instead."
+                )
+        self._fragment_slices = slices
         return self
 
     def with_index_segments(
@@ -1588,6 +1623,14 @@ class ScannerBuilder:
             if self._fragments is None
             else [fragment._fragment for fragment in self._fragments]
         )
+        fragment_slices = (
+            None
+            if self._fragment_slices is None
+            else [
+                (s.fragment_id, s.row_offset, s.row_count)
+                for s in self._fragment_slices
+            ]
+        )
         scanner = dataset._ds.scanner(
             self._columns,
             self._columns_with_transform,
@@ -1626,6 +1669,7 @@ class ScannerBuilder:
             self._minhash_query,
             self._ordered_results,
             self._ordered_index,
+            fragment_slices,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
@@ -1944,6 +1988,53 @@ class LanceScanner(pa.dataset.Scanner):
         """
         return self._scanner.count_rows()
 
+    def plan_splits(
+        self, max_rows: Optional[int] = None, max_bytes: Optional[int] = None
+    ) -> list[list[FragmentSlice]]:
+        """Divide this scan into splits that workers can scan independently.
+
+        Consecutive fragments the filter cannot rule out share a split while
+        they fit the caps, and a larger fragment is cut into ranges of physical
+        rows. With neither cap, each fragment is one split. A worker scans a
+        split with ``fragment_slices=split``, at the same dataset version and
+        with the same filter and columns as this scanner.
+
+        Parameters
+        ----------
+        max_rows : int, optional
+            Most physical rows in a split, deleted rows included.
+        max_bytes : int, optional
+            Cap on each split's share, prorated by physical rows, of the
+            sizes of the base data files holding a column the scan projects
+            or filters on. Overlay and deletion files are not counted, and
+            sizes come from the manifest without file IO. A split holds at
+            least one row, so its estimate can exceed this cap.
+
+        Returns
+        -------
+        splits : list of list of FragmentSlice
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"id": range(10)}), "memory://", max_rows_per_file=4
+        ... )
+        >>> splits = ds.scanner(filter="id > 2").plan_splits(max_rows=6)
+        >>> [[s.row_count for s in split] for split in splits]
+        [[4], [4, 2]]
+        >>> sum(
+        ...     ds.to_table(filter="id > 2", fragment_slices=split).num_rows
+        ...     for split in splits
+        ... )
+        7
+        """
+        return [
+            [FragmentSlice(*slice) for slice in split]
+            for split in self._scanner.plan_splits(max_rows, max_bytes)
+        ]
+
     def explain_plan(self, verbose=False) -> str:
         """Return the execution plan for this scanner.
 
@@ -2033,6 +2124,10 @@ class VectorSearchQuery:
 
 @_coerce_source.register(LanceScanner)
 def _lance_scanner_source(data_obj: LanceScanner, schema=None) -> _WriteSource:
+    return _cast_source(_lance_scanner_source_uncast(data_obj), schema)
+
+
+def _lance_scanner_source_uncast(data_obj: LanceScanner) -> _WriteSource:
     if type(data_obj) is not LanceScanner:
         return _WriteSource.from_reader(data_obj.to_reader())
     snapshot = data_obj._snapshot

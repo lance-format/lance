@@ -2476,32 +2476,17 @@ def test_sq_quantized_refinement_empty(index_type, rows):
         pa.table({"vector": pa.array(rows, type=pa.list_(pa.float32(), 8))}),
         "memory://",
     )
-    if rows:
-        with pytest.raises(
-            RuntimeError, match="cannot train 1 centroids with 0 vectors"
-        ):
-            ds.create_index("vector", index_type=index_type, num_partitions=1)
-        return
     ds.create_index("vector", index_type=index_type, num_partitions=1)
-    result = ds.to_table(
-        nearest={
-            "column": "vector",
-            "q": [0.5] * 8,
-            "k": 5,
-            "quantized_refine_factor": 2,
-        }
-    )
+    nearest = {
+        "column": "vector",
+        "q": [0.5] * 8,
+        "k": 5,
+        "quantized_refine_factor": 2,
+    }
+    result = ds.to_table(nearest=nearest)
     assert result.num_rows == 0
     segment = ds.describe_indices()[0].segments[0].uuid
-    selected = ds.scanner(
-        index_segments=[segment],
-        nearest={
-            "column": "vector",
-            "q": [0.5] * 8,
-            "k": 5,
-            "quantized_refine_factor": 2,
-        },
-    ).to_table()
+    selected = ds.scanner(index_segments=[segment], nearest=nearest).to_table()
     assert selected.num_rows == 0
 
 
@@ -5912,8 +5897,18 @@ def test_index_scan_statistics_hnsw_partitions(tmp_path):
         ]
 
 
-@pytest.mark.parametrize("entry_counts", [(8, 0), (5, 3)], ids=["owned", "shared"])
-def test_index_scan_statistics_ivf_partition_bytes(tmp_path, entry_counts):
+@pytest.mark.parametrize(
+    ("entry_counts", "colocate", "expect_bytes"),
+    [((8, 0), True, True), ((5, 3), True, True), ((5, 3), False, False)],
+    ids=["owned_single", "owned_colocated", "shared"],
+)
+def test_index_scan_statistics_ivf_partition_bytes(
+    tmp_path, monkeypatch, entry_counts, colocate, expect_bytes
+):
+    if colocate:
+        monkeypatch.delenv("LANCE_IVF_COLOCATE_PARTITION_PAGES", raising=False)
+    else:
+        monkeypatch.setenv("LANCE_IVF_COLOCATE_PARTITION_PAGES", "0")
     centroids = np.eye(2, dtype=np.float32)
     vectors = np.repeat(centroids, entry_counts, axis=0)
     dataset = lance.write_dataset(
@@ -5938,8 +5933,11 @@ def test_index_scan_statistics_ivf_partition_bytes(tmp_path, entry_counts):
     for stats in results:
         ivf = stats.segments[0].ivf
         assert ivf.partition_entry_counts == list(entry_counts)
-        if entry_counts[1] == 0:
+        if expect_bytes:
             assert ivf.partition_bytes[0] > 0
-            assert ivf.partition_bytes[1] == 0
+            if entry_counts[1] == 0:
+                assert ivf.partition_bytes[1] == 0
+            else:
+                assert ivf.partition_bytes[1] > 0
         else:
             assert ivf.partition_bytes is None

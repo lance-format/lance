@@ -12,7 +12,10 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::tracing::{
     AUDIT_MODE_CREATE, AUDIT_MODE_DELETE, AUDIT_TYPE_DATA, TRACE_FILE_AUDIT,
 };
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{
+    Error, Result,
+    datatypes::{Field, Schema},
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::SendableRecordBatchStream;
@@ -96,6 +99,7 @@ fn balanced_row_counts(total_rows: usize, max_rows_per_file: usize) -> VecDeque<
 
 #[allow(clippy::too_many_arguments)]
 async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
+    version: ConcreteFileVersion,
     dataset: Option<&Table>,
     object_store: Arc<ObjectStore>,
     base_dir: &Path,
@@ -115,6 +119,14 @@ where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
     OpenWriterFuture: Future<Output = Result<Box<dyn GenericWriter>>> + Send,
 {
+    let has_preassigned_file_name = preassigned_data_file_name.is_some();
+    // V1 write batches are row groups, and a file is allowed to overshoot
+    // `max_rows_per_file` by its final partial group (see
+    // `test_max_rows_per_group`). Every V2 write is instead chunked at
+    // `max_rows_per_file` from the stream's start, so once a file closes early
+    // for its byte or dictionary budget the remaining chunks no longer line up
+    // with the file boundaries and must be cut at the room left.
+    let caps_rows_within_a_file = !matches!(version, ConcreteFileVersion::V1);
     let options = WriterOptions {
         source_store_registry: dataset
             .map(|ds| ds.session().store_registry())
@@ -155,9 +167,9 @@ where
     let mut file_row_counts = file_row_counts.map(VecDeque::from);
     let mut rows_remaining_in_planned_file = file_row_counts.as_mut().and_then(VecDeque::pop_front);
 
-    // Wrap the loop in an async block so `?` returns into `loop_result` and we
-    // can run cleanup before propagating the error.
-    let loop_result: Result<()> = async {
+    // Keep the active writer available for cleanup until it finishes, since its
+    // sidecars can already be visible before the data file is recorded.
+    let write_result: Result<()> = async {
         while let Some(batch_chunk) = buffered_reader.next().await {
             let mut pending_batches = VecDeque::from(batch_chunk?);
 
@@ -168,10 +180,11 @@ where
                             "Writer received rows after all planned file boundaries were consumed",
                         )
                     })?
-                } else if dictionary_budget.is_some() {
-                    // The input is cut at multiples of `max_rows_per_file` from its start,
-                    // which a file finished early for its dictionaries no longer lines up
-                    // with, so take no more than the file has room for.
+                } else if caps_rows_within_a_file {
+                    // The input is cut at multiples of `max_rows_per_file` from its
+                    // start, which a file finished early for its byte or dictionary
+                    // budget no longer lines up with, so take no more than the file
+                    // has room for.
                     params
                         .max_rows_per_file
                         .checked_sub(num_rows_in_current_file)
@@ -327,27 +340,25 @@ where
                         }
                     }
 
-                    let mut w = writer.take().ok_or_else(|| {
+                    let last_fragment = fragments.last_mut().ok_or_else(|| {
+                        Error::internal("Writer completed a file without a pending fragment")
+                    })?;
+                    let w = writer.as_mut().ok_or_else(|| {
                         Error::internal("Writer disappeared before completing a file")
                     })?;
                     seeds.flush(w.as_mut()).await?;
                     let (num_rows, data_file) = w.finish().await?;
+                    writer = None;
                     info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
                     debug_assert_eq!(num_rows as usize, num_rows_in_current_file);
                     bytes_completed += data_file.file_size_bytes.get().map_or(0, |s| s.get());
                     rows_completed += num_rows as u64;
                     files_written += 1;
-                    let last_fragment = fragments.last_mut().ok_or_else(|| {
-                        Error::internal("Writer completed a file without a pending fragment")
-                    })?;
                     last_fragment.physical_rows = Some(num_rows as usize);
                     last_fragment.files.push(data_file);
                     // Notify after pushing the data file so it's tracked for cleanup
                     // if the callback fails.
-                    let completed_fragment = fragments.last().ok_or_else(|| {
-                        Error::internal("Writer completed a file without a fragment")
-                    })?;
-                    params.progress.complete(completed_fragment).await?;
+                    params.progress.complete(last_fragment).await?;
                     if let Some(cb) = &params.write_progress {
                         cb.call(WriteStats {
                             bytes_written: bytes_completed,
@@ -369,78 +380,57 @@ where
                 planned_rows_remaining.unwrap_or_default()
             )));
         }
+        if let Some(w) = writer.as_mut() {
+            let last_fragment = fragments.last_mut().ok_or_else(|| {
+                Error::internal("Writer completed a file without a pending fragment")
+            })?;
+            seeds.flush(w.as_mut()).await?;
+            let (num_rows, data_file) = w.finish().await?;
+            writer = None;
+            info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
+            bytes_completed += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+            rows_completed += num_rows as u64;
+            files_written += 1;
+            last_fragment.physical_rows = Some(num_rows as usize);
+            last_fragment.files.push(data_file);
+            // Notify after pushing the data file so it's tracked for cleanup
+            // if the callback fails.
+            params.progress.complete(last_fragment).await?;
+            if let Some(cb) = &params.write_progress {
+                cb.call(WriteStats {
+                    bytes_written: bytes_completed,
+                    rows_written: rows_completed,
+                    files_written,
+                });
+            }
+        }
         Ok(())
     }
     .await;
 
-    if let Err(e) = loop_result {
-        // Drop the writer so its in-progress file is cleaned up (LocalWriter
-        // removes its temp file; ObjectWriter aborts the multipart upload).
-        drop(writer.take());
-        cleanup_data_fragments(
-            &object_store,
-            base_dir,
-            cleanup_bases.as_deref(),
-            &fragments,
-        )
-        .await;
-        return Err(e);
-    }
-
-    // Complete the final writer
-    if let Some(mut writer) = writer.take() {
-        if let Err(e) = seeds.flush(writer.as_mut()).await {
-            drop(writer);
-            cleanup_data_fragments(
+    if let Err(error) = write_result {
+        // A retry can reuse a preassigned file and its sidecars. Their paths
+        // alone do not establish that this attempt owns them.
+        if !has_preassigned_file_name {
+            let unfinished_file = writer
+                .filter(|_| schema.fields_pre_order().any(Field::is_blob_v2))
+                .and_then(|writer| {
+                    let (name, base_id) = writer.data_file_path();
+                    (!name.is_empty()).then(|| (name.to_owned(), base_id))
+                });
+            // The writer has been dropped before deleting published objects.
+            cleanup_fragment_files(
                 &object_store,
                 base_dir,
                 cleanup_bases.as_deref(),
                 &fragments,
+                unfinished_file
+                    .as_ref()
+                    .map(|(name, id)| (name.as_str(), *id)),
             )
             .await;
-            return Err(e);
         }
-        match writer.finish().await {
-            Ok((num_rows, data_file)) => {
-                info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
-                bytes_completed += data_file.file_size_bytes.get().map_or(0, |s| s.get());
-                rows_completed += num_rows as u64;
-                files_written += 1;
-                let last_fragment = fragments.last_mut().unwrap();
-                last_fragment.physical_rows = Some(num_rows as usize);
-                last_fragment.files.push(data_file);
-                // Notify after pushing the data file so it's tracked for cleanup
-                // if the callback fails.
-                if let Err(e) = params.progress.complete(last_fragment).await {
-                    cleanup_data_fragments(
-                        &object_store,
-                        base_dir,
-                        cleanup_bases.as_deref(),
-                        &fragments,
-                    )
-                    .await;
-                    return Err(e);
-                }
-                if let Some(cb) = &params.write_progress {
-                    cb.call(WriteStats {
-                        bytes_written: bytes_completed,
-                        rows_written: rows_completed,
-                        files_written,
-                    });
-                }
-            }
-            Err(e) => {
-                drop(writer);
-                cleanup_data_fragments(
-                    &object_store,
-                    base_dir,
-                    cleanup_bases.as_deref(),
-                    &fragments,
-                )
-                .await;
-                return Err(e);
-            }
-        }
+        return Err(error);
     }
 
     Ok(fragments)
@@ -463,58 +453,70 @@ pub async fn cleanup_data_fragments(
     target_bases: Option<&[TargetBaseInfo]>,
     fragments: &[Fragment],
 ) {
+    cleanup_fragment_files(object_store, base_dir, target_bases, fragments, None).await;
+}
+
+async fn cleanup_fragment_files(
+    object_store: &ObjectStore,
+    base_dir: &Path,
+    target_bases: Option<&[TargetBaseInfo]>,
+    fragments: &[Fragment],
+    unfinished_file: Option<(&str, Option<u32>)>,
+) {
     let data_dir = base_dir.clone().join(DATA_DIR);
     let mut skipped_external = 0usize;
-    for fragment in fragments {
-        // Deliberately not `referenced_lance_files()`: callers decide which
-        // files belong to the failed write. `schema_evolution` passes a live
-        // fragment whose `files` it narrowed to the newly written ones while
-        // leaving `overlays` untouched, so including overlays here would delete
-        // live data.
-        for file in &fragment.files {
-            let (store, file_dir) = if let Some(base_id) = file.base_id {
-                match target_bases.and_then(|bases| bases.iter().find(|b| b.base_id == base_id)) {
-                    Some(base_info) => {
-                        let dir = if base_info.is_dataset_root {
-                            base_info.base_dir.clone().join(DATA_DIR)
-                        } else {
-                            base_info.base_dir.clone()
-                        };
-                        (base_info.object_store.as_ref(), dir)
-                    }
-                    None => {
-                        skipped_external += 1;
-                        continue;
-                    }
+    // Deliberately not `referenced_lance_files()`: callers decide which
+    // files belong to the failed write. `schema_evolution` passes a live
+    // fragment whose `files` it narrowed to the newly written ones while
+    // leaving `overlays` untouched, so including overlays here would delete
+    // live data.
+    let files = fragments
+        .iter()
+        .flat_map(|fragment| &fragment.files)
+        .map(|file| (file.path.as_str(), file.base_id))
+        .chain(unfinished_file);
+    for (name, base_id) in files {
+        let (store, file_dir) = if let Some(base_id) = base_id {
+            match target_bases.and_then(|bases| bases.iter().find(|b| b.base_id == base_id)) {
+                Some(base_info) => {
+                    let dir = if base_info.is_dataset_root {
+                        base_info.base_dir.clone().join(DATA_DIR)
+                    } else {
+                        base_info.base_dir.clone()
+                    };
+                    (base_info.object_store.as_ref(), dir)
                 }
-            } else {
-                (object_store, data_dir.clone())
-            };
-
-            let path = file_dir.clone().join(file.path.as_str());
-            match store.delete(&path).await {
-                Ok(()) => {
-                    info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_DELETE, r#type=AUDIT_TYPE_DATA, path = file.path.as_str());
-                }
-                Err(e) => {
-                    log::warn!("Failed to clean up orphaned data file '{}': {}", path, e);
+                None => {
+                    skipped_external += 1;
+                    continue;
                 }
             }
+        } else {
+            (object_store, data_dir.clone())
+        };
 
-            // Clean up any blob v2 sidecars that might exist for this data file.
-            // Blob v2 sidecars are written to `data/{data_file_key}/{blob_id}.blob`.
-            // The `data_file_key` is the file stem of the .lance file.
-            if let Some(stem) = std::path::Path::new(file.path.as_str())
-                .file_stem()
-                .and_then(|s| s.to_str())
-            {
-                let blob_dir = file_dir.clone().join(stem);
-                match store.remove_dir_all(blob_dir.clone()).await {
-                    Err(e) if !matches!(e, Error::NotFound { .. }) => {
-                        log::warn!("Failed to clean up orphaned blob dir '{}': {}", blob_dir, e);
-                    }
-                    _ => {}
+        let path = file_dir.clone().join(name);
+        match store.delete(&path).await {
+            Ok(()) => {
+                info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_DELETE, r#type=AUDIT_TYPE_DATA, path = name);
+            }
+            Err(Error::NotFound { .. }) => {}
+            Err(e) => {
+                log::warn!("Failed to clean up orphaned data file '{}': {}", path, e);
+            }
+        }
+
+        // Blob v2 sidecars are written to `{data_file_stem}/{blob_id}.blob`.
+        if let Some(stem) = std::path::Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        {
+            let blob_dir = file_dir.join(stem);
+            match store.remove_dir_all(blob_dir.clone()).await {
+                Err(e) if !matches!(e, Error::NotFound { .. }) => {
+                    log::warn!("Failed to clean up orphaned blob dir '{}': {}", blob_dir, e);
                 }
+                _ => {}
             }
         }
     }
@@ -792,6 +794,7 @@ pub async fn write_fragments_direct(
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => None,
     };
     do_write_fragments_impl(
+        version,
         dataset,
         object_store,
         base_dir,
@@ -831,37 +834,332 @@ fn validate_external_blob_write_params(params: &WriteParams) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::num::NonZeroUsize;
     use std::sync::Mutex;
 
-    use super::super::{WriteProgressFn, file::open_current_writer};
+    use super::super::{
+        InsertBuilder, WriteProgressFn, file::open_current_writer, progress::WriteFragmentProgress,
+    };
     use super::*;
-    use lance_file::{version::LanceFileVersion, writer::FileWriterOptions};
-    use lance_io::stream::RecordBatchStreamAdapter;
+    use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
+    use lance_core::cache::LanceCache;
+    use lance_core::datatypes::BlobKind;
+    use lance_encoding::{
+        constants::{
+            COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+        },
+        decoder::{DecoderPlugins, FilterExpression},
+    };
+    use lance_file::{reader::FileReader, version::LanceFileVersion, writer::FileWriterOptions};
+    use lance_io::{
+        ReadBatchParams,
+        scheduler::{ScanScheduler, SchedulerConfig},
+        stream::RecordBatchStreamAdapter,
+        utils::CachedFileSize,
+    };
     use lance_table::format::DataFile;
 
+    fn dedicated_blob_batch(payloads: &[&[u8]]) -> RecordBatch {
+        let mut blobs = BlobArrayBuilder::new(payloads.len());
+        for payload in payloads {
+            blobs.push_bytes(payload).unwrap();
+        }
+        let field = blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default()
+                .with_inline_size_threshold(1)
+                .with_dedicated_size_threshold(NonZeroUsize::new(2).unwrap()),
+        );
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![blobs.finish().unwrap()],
+        )
+        .unwrap()
+    }
+
+    async fn data_file_paths(store: &ObjectStore, dir: &Path) -> BTreeSet<Path> {
+        store
+            .list(Some(dir.clone()))
+            .map_ok(|entry| entry.location)
+            .try_collect()
+            .await
+            .unwrap()
+    }
+
     #[rstest::rstest]
-    #[case::at_limit(128, &[3, 3])]
-    #[case::below_limit(129, &[6])]
+    #[case::primary(None, 1)]
+    #[case::primary_after_completed_file(None, 3)]
+    #[case::external_dataset_root(Some(true), 3)]
+    #[case::external_data_dir(Some(false), 3)]
+    #[tokio::test]
+    async fn stream_error_cleans_up_unfinished_blob_sidecars(
+        #[case] external_is_dataset_root: Option<bool>,
+        #[case] batch_rows: usize,
+    ) {
+        let committed = dedicated_blob_batch(&[b"committed first", b"committed second"]);
+        let table = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_3),
+                max_rows_per_file: 1,
+                ..Default::default()
+            })
+            .execute(vec![committed])
+            .await
+            .unwrap();
+        assert_eq!(table.count_fragments(), 2);
+        let primary_store = table.object_store(None).await.unwrap();
+        let primary_dir = table.data_dir();
+        let committed_paths = data_file_paths(&primary_store, &primary_dir).await;
+
+        let target = external_is_dataset_root.map(|is_dataset_root| TargetBaseInfo {
+            base_id: 1,
+            object_store: Arc::new(ObjectStore::memory()),
+            base_dir: Path::from("external"),
+            is_dataset_root,
+        });
+        let (write_store, write_dir) = match &target {
+            Some(base) => (
+                base.object_store.clone(),
+                if base.is_dataset_root {
+                    base.base_dir.clone().join(DATA_DIR)
+                } else {
+                    base.base_dir.clone()
+                },
+            ),
+            None => (primary_store.clone(), primary_dir.clone()),
+        };
+        let before = data_file_paths(&write_store, &write_dir).await;
+        let max_rows_per_file = 2;
+        let batch = dedicated_blob_batch(&vec![b"uncommitted".as_slice(); batch_rows]);
+        let arrow_schema = batch.schema();
+        let stream = futures::stream::iter([Ok(batch)]).chain(futures::stream::once({
+            let (store, dir, before) = (write_store.clone(), write_dir.clone(), before.clone());
+            async move {
+                let paths = data_file_paths(&store, &dir).await;
+                let new_paths: Vec<_> = paths.difference(&before).collect();
+                // Every row has a sidecar. Only full data files are visible.
+                assert_eq!(new_paths.len(), batch_rows + batch_rows / max_rows_per_file);
+                assert_eq!(
+                    new_paths
+                        .iter()
+                        .filter(|path| path.as_ref().ends_with(".blob"))
+                        .count(),
+                    batch_rows
+                );
+                Err(Error::invalid_input("late batch failed"))
+            }
+        }));
+        let error = write_fragments(
+            ConcreteFileVersion::V2_3,
+            Some(&table),
+            primary_store.clone(),
+            &table.state.base,
+            table.schema().clone(),
+            Box::pin(RecordBatchStreamAdapter::new(arrow_schema, stream)),
+            WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file,
+                ..Default::default()
+            },
+            FragmentWriteOptions {
+                target_bases_info: target.map(|base| vec![base]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("late batch failed"), "{error}");
+        assert_eq!(data_file_paths(&write_store, &write_dir).await, before);
+        assert_eq!(
+            data_file_paths(&primary_store, &primary_dir).await,
+            committed_paths
+        );
+        let blobs = table.take_blobs_by_indices(&[0, 1], "blob").await.unwrap();
+        let expected_payloads = [b"committed first".as_slice(), b"committed second"];
+        assert_eq!(blobs.len(), expected_payloads.len());
+        for (blob, expected) in blobs.iter().zip(expected_payloads) {
+            let blob = blob.as_ref().unwrap();
+            assert_eq!(blob.kind(), BlobKind::Dedicated);
+            assert_eq!(blob.read().await.unwrap().as_ref(), expected);
+        }
+    }
+
+    struct FailOnFinish {
+        writer: Box<dyn GenericWriter>,
+        store: Arc<ObjectStore>,
+        data_dir: Path,
+    }
+
+    #[lance_derive::async_trait]
+    impl GenericWriter for FailOnFinish {
+        async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
+            self.writer.write(batches).await
+        }
+
+        fn data_file_path(&self) -> (&str, Option<u32>) {
+            self.writer.data_file_path()
+        }
+
+        async fn tell(&mut self) -> Result<u64> {
+            self.writer.tell().await
+        }
+
+        async fn finish(&mut self) -> Result<(u32, DataFile)> {
+            let paths = data_file_paths(&self.store, &self.data_dir).await;
+            assert_eq!(paths.len(), 1);
+            assert!(paths.iter().all(|path| path.as_ref().ends_with(".blob")));
+            Err(Error::io("data file finish failed"))
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::row_limit(1)]
+    #[case::end_of_stream(2)]
+    #[tokio::test]
+    async fn finish_error_cleans_up_unfinished_blob_sidecars(#[case] max_rows_per_file: usize) {
+        let store = Arc::new(ObjectStore::memory());
+        let base = Path::from("table");
+        let batch = dedicated_blob_batch(&[b"uncommitted"]);
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let error = do_write_fragments_impl(
+            ConcreteFileVersion::V2_3,
+            None,
+            store.clone(),
+            &base,
+            &schema,
+            futures::stream::iter([Ok(vec![batch])]).boxed(),
+            WriteParams {
+                max_rows_per_file,
+                ..Default::default()
+            },
+            async |store, schema, base, options| {
+                let writer =
+                    open_writer(ConcreteFileVersion::V2_3, &store, &schema, &base, options).await?;
+                Ok(Box::new(FailOnFinish {
+                    writer,
+                    store,
+                    data_dir: base.join(DATA_DIR),
+                }) as Box<dyn GenericWriter>)
+            },
+            None,
+            None,
+            SeedCollector::disabled(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }));
+        assert!(
+            error.to_string().contains("data file finish failed"),
+            "{error}"
+        );
+        assert!(
+            data_file_paths(&store, &base.join(DATA_DIR))
+                .await
+                .is_empty()
+        );
+    }
+
+    #[derive(Debug)]
+    struct FailOnComplete;
+
+    #[lance_derive::async_trait]
+    impl WriteFragmentProgress for FailOnComplete {
+        async fn begin(&self, _fragment: &Fragment) -> Result<()> {
+            Ok(())
+        }
+
+        async fn complete(&self, _fragment: &Fragment) -> Result<()> {
+            Err(Error::invalid_input("completion callback failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_error_preserves_reused_blob_data_file() {
+        let batch = dedicated_blob_batch(&[b"committed"]);
+        let name = "reserved.lance";
+        let params = WriteParams::with_storage_version(LanceFileVersion::V2_3);
+        let table = InsertBuilder::new("memory://")
+            .with_params(&params)
+            .with_preassigned_data_file_name(name)
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        let store = table.object_store(None).await.unwrap();
+        let dir = table.data_dir();
+        let before = data_file_paths(&store, &dir).await;
+        assert_eq!(before.len(), 2);
+
+        let error = InsertBuilder::new(&table)
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                progress: Arc::new(FailOnComplete),
+                ..params
+            })
+            .with_preassigned_data_file_name(name)
+            .execute(vec![batch])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("completion callback failed"),
+            "{error}"
+        );
+        assert_eq!(data_file_paths(&store, &dir).await, before);
+        let blobs = table.take_blobs_by_indices(&[0], "blob").await.unwrap();
+        assert_eq!(
+            blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+            b"committed"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::chunked_at_limit(false, 128, &[3, 3])]
+    #[case::chunked_below_limit(false, 129, &[6])]
+    #[case::zipped_at_limit(true, 128, &[3, 3])]
+    #[case::zipped_below_limit(true, 129, &[6])]
     #[tokio::test]
     async fn fragment_byte_limit_counts_pending_page_buffers(
+        #[case] zipped: bool,
         #[case] max_bytes_per_file: usize,
         #[case] expected_rows: &[usize],
     ) {
-        // A small MiniBlock has one aligned metadata buffer and one aligned
-        // data buffer. The first write hands just the data buffer to the object writer.
-        let batch = arrow_array::record_batch!(("value", Int32, [7, -4, 13])).unwrap();
+        // Each page has one aligned values buffer and one aligned initialization
+        // buffer. The first write hands just the values buffer to the object writer.
+        let batch = if zipped {
+            let values = Arc::new(arrow_array::StringArray::from(vec!["one", "two", "three"]));
+            let field = arrow_schema::Field::new("value", arrow_schema::DataType::Utf8, false)
+                .with_metadata(std::collections::HashMap::from([
+                    (
+                        STRUCTURAL_ENCODING_META_KEY.into(),
+                        STRUCTURAL_ENCODING_FULLZIP.into(),
+                    ),
+                    (COMPRESSION_META_KEY.into(), "none".into()),
+                ]));
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![values]).unwrap()
+        } else {
+            arrow_array::record_batch!(("value", Int32, [7, -4, 13])).unwrap()
+        };
         let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
         let stream = Box::pin(RecordBatchStreamAdapter::new(
             batch.schema(),
-            futures::stream::iter([Ok(batch.clone()), Ok(batch)]),
+            futures::stream::iter([Ok(batch.clone()), Ok(batch.clone())]),
         ));
         let stats = Arc::new(Mutex::new(Vec::new()));
         let progress = stats.clone();
+        let store = Arc::new(ObjectStore::memory());
+        let base = Path::from("pending-page-buffers");
         let (fragments, _) = write_fragments(
             ConcreteFileVersion::V2_3,
             None,
-            Arc::new(ObjectStore::memory()),
-            &Path::from("pending-page-buffers"),
+            store.clone(),
+            &base,
             schema,
             stream,
             WriteParams {
@@ -884,10 +1182,51 @@ mod tests {
             .map(|fragment| fragment.physical_rows.unwrap())
             .collect();
         assert_eq!(fragment_rows, expected_rows);
-        let stats = stats.lock().unwrap();
-        assert_eq!(stats[0].bytes_written, 64);
-        assert_eq!(stats[0].rows_written, 3);
-        assert_eq!(stats[0].files_written, 0);
+        {
+            let stats = stats.lock().unwrap();
+            assert_eq!(stats[0].bytes_written, 64);
+            assert_eq!(stats[0].rows_written, 3);
+            assert_eq!(stats[0].files_written, 0);
+        }
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+        let mut actual = Vec::new();
+        for fragment in fragments {
+            let path = base
+                .clone()
+                .join(DATA_DIR)
+                .join(fragment.files[0].path.as_str());
+            let file = scheduler
+                .open_file(&path, &CachedFileSize::unknown())
+                .await
+                .unwrap();
+            let reader = FileReader::try_open(
+                file,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            let mut batches = reader
+                .read_stream(
+                    ReadBatchParams::RangeFull,
+                    6,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap();
+            while let Some(decoded) = batches.try_next().await.unwrap() {
+                actual.push(decoded);
+            }
+        }
+        let expected =
+            arrow_select::concat::concat_batches(&batch.schema(), [&batch, &batch]).unwrap();
+        assert_eq!(
+            arrow_select::concat::concat_batches(&batch.schema(), &actual).unwrap(),
+            expected
+        );
     }
 
     async fn open_v2_1_test_writer(

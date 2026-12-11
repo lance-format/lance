@@ -5,6 +5,7 @@ import multiprocessing
 import pickle
 import random
 import re
+import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -58,6 +59,7 @@ def test_compaction_options_keys_are_optional():
     assert CompactionOptions.__required_keys__ == frozenset()
     assert "source_budget_mode" in CompactionOptions.__optional_keys__
     assert "data_cache_bytes" in CompactionOptions.__optional_keys__
+    assert "reclaim_dead_columns" in CompactionOptions.__optional_keys__
 
 
 @pytest.mark.parametrize("api", ["optimizer", "execute", "plan"])
@@ -269,6 +271,78 @@ def test_compact_files_source_budgets(tmp_path: Path):
         dataset.optimize.compact_files(source_budget_mode="invalid")
 
 
+def test_plan_with_budget_idle_and_blocked(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8)}), tmp_path / "ds", max_rows_per_file=2
+    )
+    caps = {"max_source_rows": 1, "max_source_fragments": 1, "max_source_bytes": 1}
+    idle = Compaction.plan_with_budget(ds, {**caps, "target_rows_per_fragment": 2})
+    blocked = Compaction.plan_with_budget(ds, {**caps, "target_rows_per_fragment": 4})
+    assert idle.plan.tasks == blocked.plan.tasks == []
+    assert idle.source_budget.candidate_tasks == 0
+    assert not idle.source_budget.is_blocked and not idle.source_budget.budget_exhausted
+    assert idle.source_budget.limiting_budgets == ()
+    assert idle.source_budget.next_task_source_rows is None
+
+    budget = blocked.source_budget
+    assert budget.is_blocked and budget.budget_exhausted
+    assert (budget.candidate_tasks, budget.selected_tasks) == (2, 0)
+    assert (budget.selected_source_rows, budget.selected_source_fragments) == (0, 0)
+    assert budget.selected_source_bytes == idle.source_budget.selected_source_bytes == 0
+    assert (budget.next_task_source_rows, budget.next_task_source_fragments) == (4, 2)
+    assert budget.next_task_source_bytes == sum(
+        f.metadata.files[0].file_size_bytes for f in ds.get_fragments()[:2]
+    )
+    assert budget.limiting_budgets == ("fragments", "rows", "bytes")
+
+
+@pytest.mark.parametrize("mode", ["hard", "soft"])
+def test_plan_with_budget_runs_admitted_tasks(tmp_path, mode):
+    data = pa.table({"id": range(8)})
+    ds = lance.write_dataset(data, tmp_path / "ds", max_rows_per_file=2)
+    options = {"target_rows_per_fragment": 4, "source_budget_mode": mode}
+    if mode == "hard":
+        options["max_source_rows"] = 4
+    else:
+        options["max_source_bytes"] = 1
+    plan, budget = Compaction.plan_with_budget(ds, options)
+    assert plan == Compaction.plan(ds, options)
+    assert plan.read_version == ds.version
+    assert (budget.selected_tasks, budget.candidate_tasks) == (1, 2)
+    assert budget.budget_exhausted and not budget.is_blocked
+    assert (budget.selected_source_rows, budget.selected_source_fragments) == (4, 2)
+    assert (budget.next_task_source_rows, budget.next_task_source_fragments) == (4, 2)
+    assert budget.next_task_source_bytes is None
+    if mode == "hard":
+        assert budget.limiting_budgets == ("rows",)
+        assert budget.selected_source_bytes is None
+    else:
+        assert budget.limiting_budgets == ("bytes",)
+        assert budget.selected_source_bytes > 1
+
+    (task,) = pickle.loads(pickle.dumps(plan)).tasks
+    Compaction.commit(ds, [task.execute(ds)])
+    assert lance.dataset(ds.uri).to_table().sort_by("id") == data
+    remaining = Compaction.plan_with_budget(ds, options)
+    assert remaining.source_budget.selected_tasks == 1
+    assert not remaining.source_budget.budget_exhausted
+
+
+def test_plan_with_budget_unrecorded_source_bytes(tmp_path):
+    fixture = Path(__file__).resolve().parents[3] / "test_data/v0.7.5/with_deletions"
+    ds = lance.dataset(shutil.copytree(fixture, tmp_path / "ds"))
+    options = {"max_source_bytes": 1, "materialize_deletions_threshold": 0}
+    with pytest.raises(OSError, match="no size recorded"):
+        Compaction.plan_with_budget(ds, options)
+    _, budget = Compaction.plan_with_budget(
+        ds, {**options, "source_budget_mode": "soft"}
+    )
+    assert (budget.candidate_tasks, budget.selected_tasks) == (1, 1)
+    assert budget.selected_source_rows == 90
+    assert budget.selected_source_bytes is None
+    assert not budget.budget_exhausted and not budget.is_blocked
+
+
 def test_compact_files_max_source_fragments(tmp_path: Path):
     rows_per_fragment = 256 * 1024
     dataset = lance.write_dataset(
@@ -328,6 +402,85 @@ def test_compact_files_repacks_columns(tmp_path: Path):
     assert [s["fields_per_file"] for s in stats] == [[4], [4]]
     assert dataset.to_table() == expected
     assert [f.fragment_id for f in dataset.get_fragments()] == [0, 1]
+
+
+def test_compact_files_reclaims_dead_columns(tmp_path: Path):
+    dataset = _backfilled(tmp_path)
+    uri = tmp_path / "dataset"
+    original_version = dataset.version
+    original = dataset.to_table()
+    dataset.drop_columns(["b"])
+    expected = dataset.to_table()
+
+    fragments = dataset.get_fragments()
+    fragment_ids = [f.fragment_id for f in fragments]
+    old_paths = [uri / "data" / f.metadata.files[0].path for f in fragments]
+    other_files = [f.metadata.files[1:] for f in fragments]
+    assert not Compaction.plan(dataset, {"target_rows_per_fragment": 4}).tasks
+    opts: CompactionOptions = {"reclaim_dead_columns": True, "scope": "repack_columns"}
+    plan = Compaction.plan(dataset, opts)
+    reported = Compaction.plan_with_budget(dataset, opts)
+    assert reported.plan == plan
+    assert (
+        reported.source_budget.candidate_tasks
+        == reported.source_budget.selected_tasks
+        == 2
+    )
+    assert [task.kind for task in plan.tasks] == ["repack_columns"] * 2
+    assert [task.repack_files for task in plan.tasks] == [[[0]]] * 2
+
+    metrics = dataset.optimize.compact_files(
+        reclaim_dead_columns=True, scope="repack_columns"
+    )
+    assert (metrics.files_added, metrics.files_removed) == (2, 2)
+    assert (metrics.fragments_added, metrics.fragments_removed) == (0, 0)
+    fragments = dataset.get_fragments()
+    assert [f.fragment_id for f in fragments] == fragment_ids
+    assert [f.metadata.files[:-1] for f in fragments] == other_files
+    assert all(path.exists() for path in old_paths)
+    assert lance.dataset(uri, version=original_version).to_table() == original
+    assert dataset.to_table() == expected
+
+    version = dataset.version
+    assert not Compaction.plan(dataset, opts).tasks
+    metrics = dataset.optimize.compact_files(
+        reclaim_dead_columns=True, scope="repack_columns"
+    )
+    assert (metrics.files_added, metrics.files_removed) == (0, 0)
+    assert dataset.version == version
+
+    dataset.cleanup_old_versions(retain_versions=1)
+    assert not any(path.exists() for path in old_paths)
+    for files in other_files:
+        assert all((uri / "data" / f.path).exists() for f in files)
+    assert lance.dataset(uri).to_table() == expected
+
+
+@pytest.mark.parametrize("api", ["optimizer", "plan", "plan_with_budget"])
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"scope": "rewrite_fragments"}, "scope=rewrite_fragments"),
+        ({"compaction_mode": "force_binary_copy"}, "compaction_mode=force_binary_copy"),
+    ],
+)
+def test_reclaim_dead_columns_rejects_incompatible_options(
+    tmp_path, api, options, message
+):
+    dataset = _backfilled(tmp_path)
+    dataset.drop_columns(["b"])
+    version = dataset.version
+    data_dir = tmp_path / "dataset" / "data"
+    files = set(data_dir.iterdir())
+    with pytest.raises(ValueError, match=message):
+        if api == "optimizer":
+            dataset.optimize.compact_files(reclaim_dead_columns=True, **options)
+        else:
+            getattr(Compaction, api)(
+                dataset, dict(reclaim_dead_columns=True, **options)
+            )
+    assert dataset.version == version
+    assert set(data_dir.iterdir()) == files
 
 
 def test_distributed_repack(tmp_path: Path):
@@ -1031,18 +1184,24 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     tmp_path: Path, srid_recording_enabled: bool
 ):
     base_dir = tmp_path / "dataset"
-    data = pa.table({"i": range(3_000), "category": ["a", "b", "c"] * 1_000})
+    vectors = np.random.default_rng(0).random((3_000, 8), dtype=np.float32)
+    data = vec_to_table(vectors).append_column("i", pa.array(range(3_000)))
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # NGram still stores row IDs; new Bitmap indexes now store row addresses.
-    dataset.create_scalar_index("category", "NGRAM")
+    # Every scalar index type now stores row addresses; vector indices still
+    # store stable row IDs.
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     options = dict(target_rows_per_fragment=3_000, defer_index_remap=True)
-    refusal = "category_idx" if srid_recording_enabled else SRID_RECORDING_REFUSED
+    refusal = (
+        r"vector_idx.*stores stable row IDs"
+        if srid_recording_enabled
+        else SRID_RECORDING_REFUSED
+    )
     with pytest.raises(OSError, match=refusal):
         dataset.optimize.compact_files(**options)
 
-    dataset.drop_index("category_idx")
+    dataset.drop_index("vector_idx")
     if not srid_recording_enabled:
         with pytest.raises(OSError, match=SRID_RECORDING_REFUSED):
             dataset.optimize.compact_files(**options)
@@ -1051,8 +1210,8 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
         return
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    with pytest.raises(ValueError, match="fragment reuse index"):
-        dataset.create_scalar_index("category", "NGRAM")
+    with pytest.raises(ValueError, match="vector indices store stable row IDs"):
+        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     # A BTree stores row addresses, which the history translates.
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()

@@ -51,7 +51,7 @@ use crate::io::exec::filtered_read::{
 };
 use crate::io::exec::scalar_index::{MaterializeIndexExec, ScalarIndexExec};
 use crate::io::exec::{
-    AddRowAddrExec, FilterPlan as ExprFilterPlan, FragmentIdColumn, LanceFilterExec,
+    AddRowAddrExec, AddRowIdExec, FilterPlan as ExprFilterPlan, FragmentIdColumn, LanceFilterExec,
     LancePushdownScanExec, LanceScanConfig, LanceScanExec, Planner, RowAddrMaskFilterExec,
     ScanConfig, TakeExec, project,
 };
@@ -346,7 +346,11 @@ impl Scanner {
             let scan = self.scan_fragments(
                 ScanOptions {
                     with_row_id: projection.with_row_id,
-                    with_row_address: self.projection_plan.physical_projection.with_row_addr,
+                    // Either the caller's own projection (an FTS flat scan asks
+                    // for `_rowaddr` so its rows rank against index hits) or the
+                    // scan's output projection can call for the address.
+                    with_row_address: projection.with_row_addr
+                        || self.projection_plan.physical_projection.with_row_addr,
                     with_row_last_updated_at_version: self
                         .projection_plan
                         .physical_projection
@@ -539,10 +543,11 @@ impl Scanner {
                 .expect("checked is_some above");
             Some(self.mask_as_take_input(mask).await?)
         } else if let Some(index_query) = filter_plan.index_query.clone() {
-            let target_fragments = read_options
+            let fragments_in_scope = read_options
                 .fragments
                 .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments())
+                .unwrap_or_else(|| self.dataset.fragments());
+            let target_fragments = fragments_in_scope
                 .iter()
                 .map(|fragment| fragment.id as u32)
                 .collect::<RoaringBitmap>();
@@ -552,8 +557,23 @@ impl Scanner {
             )
             .await?
                 & target_fragments;
+            // Manifest row counts are already in memory, so reporting coverage
+            // in rows needs no extra I/O. Unknown counts (legacy manifests,
+            // unknown deletion sizes) leave the whole figure unreported.
+            let mut indexed_rows = Some(0u64);
+            let mut scan_rows = Some(0u64);
+            for fragment in fragments_in_scope.iter() {
+                let rows = fragment.num_rows().map(|num_rows| num_rows as u64);
+                scan_rows = rows.and_then(|rows| scan_rows.map(|total| total + rows));
+                if fragment_scope.contains(fragment.id as u32) {
+                    indexed_rows = rows.and_then(|rows| indexed_rows.map(|total| total + rows));
+                }
+            }
             let mut exec = ScalarIndexExec::new(self.dataset.clone(), index_query, result_format)
                 .with_fragment_scope(fragment_scope);
+            if let Some((indexed_rows, scan_rows)) = indexed_rows.zip(scan_rows) {
+                exec = exec.with_row_coverage(indexed_rows, scan_rows);
+            }
             if let Some(segment_uuids) = self
                 .scalar_index_selection
                 .as_ref()
@@ -591,7 +611,13 @@ impl Scanner {
         if let Some(selection) = &self.physical_row_addr_prefilter {
             physical_rows &= selection.as_ref();
         }
-        let take_projection = if self.external_row_mask.is_some() {
+        // The external mask is keyed in the dataset's logical row-id space, so
+        // the take carries a `_rowid` to filter on -- unless the caller
+        // identifies its rows by address (an FTS branch ranks on the identifier
+        // its postings store), in which case the mask is translated instead and
+        // both branches of the union keep the one identity column.
+        let masks_by_row_addr = take_projection.with_row_addr && !take_projection.with_row_id;
+        let take_projection = if self.external_row_mask.is_some() && !masks_by_row_addr {
             take_projection.with_row_id()
         } else {
             take_projection
@@ -608,7 +634,16 @@ impl Scanner {
             None,
         )?);
         if let Some(mask) = &self.external_row_mask {
-            stale_node = Arc::new(RowAddrMaskFilterExec::new(stale_node, mask.clone()));
+            stale_node = if masks_by_row_addr {
+                let mask = crate::io::exec::utils::row_id_mask_to_row_addr_domain(
+                    &self.dataset,
+                    mask.clone(),
+                )
+                .await?;
+                Arc::new(RowAddrMaskFilterExec::new_by_row_addr(stale_node, mask))
+            } else {
+                Arc::new(RowAddrMaskFilterExec::new(stale_node, mask.clone()))
+            };
         }
         let planner = Planner::new(stale_node.schema());
         let optimized_filter = planner.optimize_expr(filter.clone())?;
@@ -1311,23 +1346,46 @@ impl Scanner {
         } else {
             input
         };
-        let fields_to_take = output_projection
-            .clone()
-            .subtract_arrow_schema(input.schema().as_ref(), OnMissing::Ignore)?;
-        if fields_to_take.is_empty() {
-            // No new columns needed
-            return Ok(input);
+        // A plan that identifies its rows physically (an FTS node ranks and
+        // pages on the row address its postings store) still owes the caller a
+        // `_rowid` when one was projected. The take itself reads by address and
+        // the row id is derived from it afterwards, so the identifier the plan
+        // ranks on stays out of the read, the row id costs one lookup per output
+        // row, and `TakeExec` -- which cannot insert an identity column -- never
+        // has to.
+        let input_schema = input.schema();
+        let derive_row_id = output_projection.with_row_id
+            && input_schema.column_with_name(ROW_ID).is_none()
+            && input_schema.column_with_name(ROW_ADDR).is_some();
+        let mut take_projection = output_projection;
+        if derive_row_id {
+            take_projection.with_row_id = false;
         }
-
-        versions::take(
-            self.dataset
-                .manifest()
-                .data_storage_format
-                .lance_file_format(),
-            self,
-            input,
-            output_projection,
-        )
+        let fields_to_take = take_projection
+            .clone()
+            .subtract_arrow_schema(input_schema.as_ref(), OnMissing::Ignore)?;
+        let taken = if fields_to_take.is_empty() {
+            // No new columns needed
+            input
+        } else {
+            versions::take(
+                self.dataset
+                    .manifest()
+                    .data_storage_format
+                    .lance_file_format(),
+                self,
+                input,
+                take_projection,
+            )?
+        };
+        if derive_row_id {
+            return Ok(Arc::new(AddRowIdExec::try_new(
+                taken,
+                self.dataset.clone(),
+                /*rowid_pos=*/ 0,
+            )?));
+        }
+        Ok(taken)
     }
 
     pub(in crate::dataset) fn take_current(

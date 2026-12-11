@@ -68,7 +68,7 @@ impl StubMemIndex {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for StubMemIndex {
     fn columns(&self) -> &[String] {
         &self.columns
@@ -137,7 +137,7 @@ impl MemIndex for StubMemIndex {
 #[derive(Debug)]
 struct StubPlugin(&'static str);
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndexPlugin for StubPlugin {
     fn name(&self) -> &str {
         "Stub"
@@ -441,6 +441,7 @@ fn fts_index_metadata_with_details(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
     }
 }
 
@@ -1504,7 +1505,7 @@ struct ApplyCounter {
     batches: AtomicUsize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for ApplyCounter {
     fn columns(&self) -> &[String] {
         &self.columns
