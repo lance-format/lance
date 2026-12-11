@@ -145,6 +145,7 @@ impl ObjectStoreProvider for TosStoreProvider {
 
         Ok(ObjectStore {
             scheme: "tos".to_string(),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             mutation_backend: None,

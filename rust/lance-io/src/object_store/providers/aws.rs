@@ -410,6 +410,7 @@ impl ObjectStoreProvider for AwsStoreProvider {
                 };
                 (kind, Arc::downgrade(&inner))
             }),
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,

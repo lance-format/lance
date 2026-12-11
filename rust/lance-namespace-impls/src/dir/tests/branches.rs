@@ -585,12 +585,51 @@ async fn test_batch_delete_table_versions_on_branch() {
 
 #[tokio::test]
 async fn test_create_table_version_on_branch() {
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    check_create_table_version_on_branch(&namespace, "exp/nested").await;
+}
+
+#[cfg(feature = "dir-aws")]
+#[derive(Debug)]
+struct OpendalMemoryProvider(lance_io::object_store::ObjectStore);
+
+#[cfg(feature = "dir-aws")]
+#[lance_derive::async_trait]
+impl lance_io::object_store::ObjectStoreProvider for OpendalMemoryProvider {
+    async fn new_store(
+        &self,
+        _base_path: url::Url,
+        _params: &ObjectStoreParams,
+    ) -> lance_core::Result<lance_io::object_store::ObjectStore> {
+        Ok(self.0.clone())
+    }
+}
+
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
+async fn test_create_table_version_on_opendal_branch() {
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert(
+        "memory",
+        Arc::new(OpendalMemoryProvider(
+            lance_io::object_store::ObjectStore::opendal_memory_for_test(),
+        )),
+    );
+    let namespace = DirectoryNamespaceBuilder::new("memory:///catalog")
+        .session(Arc::new(Session::new(0, 0, registry)))
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    check_create_table_version_on_branch(&namespace, "exp/nested").await;
+}
+
+async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, branch: &str) {
     use futures::TryStreamExt;
     use lance_namespace::models::CreateTableVersionRequest;
 
-    let (namespace, _temp_dir) = create_test_namespace().await;
-    create_scalar_table(&namespace, "users").await;
-    let branch_ds = create_branch_with_commits(&namespace, "users", "exp", 1).await;
+    create_scalar_table(namespace, "users").await;
+    let branch_ds = create_branch_with_commits(namespace, "users", branch, 1).await;
 
     // Stage a manifest by copying one of the branch's existing manifests.
     let versions_dir = branch_ds.versions_dir();
@@ -618,11 +657,8 @@ async fn test_create_table_version_on_branch() {
     let staging = versions_dir.join("staging_manifest");
     store.put_payload(&staging, bytes.into()).await.unwrap();
 
-    let main_before = list_versions(&namespace, "users", None)
-        .await
-        .unwrap()
-        .len();
-    let new_version = list_versions(&namespace, "users", Some("exp"))
+    let main_before = list_versions(namespace, "users", None).await.unwrap().len();
+    let new_version = list_versions(namespace, "users", Some(branch))
         .await
         .unwrap()
         .iter()
@@ -636,27 +672,24 @@ async fn test_create_table_version_on_branch() {
         version: new_version,
         manifest_path: staging.to_string(),
         naming_scheme: Some("V2".to_string()),
-        branch: Some("exp".to_string()),
+        branch: Some(branch.to_string()),
         ..Default::default()
     };
     let resp = namespace.create_table_version(req).await.unwrap();
     let info = resp.version.expect("version info");
     // The new manifest must land under the branch's tree path.
     assert!(
-        info.manifest_path.contains("tree/exp"),
+        info.manifest_path.contains(&format!("tree/{branch}/")),
         "got {}",
         info.manifest_path
     );
 
     // It is visible on the branch, and main did not gain a version.
-    let after = list_versions(&namespace, "users", Some("exp"))
+    let after = list_versions(namespace, "users", Some(branch))
         .await
         .unwrap();
     assert!(after.iter().any(|v| v.version == new_version));
-    let main_after = list_versions(&namespace, "users", None)
-        .await
-        .unwrap()
-        .len();
+    let main_after = list_versions(namespace, "users", None).await.unwrap().len();
     assert_eq!(main_after, main_before, "main must be unaffected");
 }
 

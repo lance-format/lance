@@ -20,6 +20,11 @@ use crate::object_reader::ConditionalGetSupport;
 use crate::object_store::SnapshotGet;
 use crate::object_store::hf_throttle::mark_huggingface_rate_limited;
 
+#[cfg(feature = "test-util")]
+use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+#[cfg(feature = "test-util")]
+use std::sync::{Arc, Mutex};
+
 /// Adapts OpenDAL listing paths to the spelling used by the request.
 ///
 /// The upstream bridge builds listed locations with [`Path::from`], which
@@ -308,6 +313,37 @@ impl OSObjectStore for OpendalStore {
         options: RenameOptions,
     ) -> object_store::Result<()> {
         self.inner.rename_opts(from, to, options).await
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl super::ObjectStore {
+    /// Create a Lance store backed by OpenDAL memory with strict path parts.
+    #[doc(hidden)]
+    pub fn opendal_memory_for_test() -> Self {
+        let mut store = Self::memory();
+        let operator = Operator::new(opendal::services::Memory::default())
+            .expect("in-memory OpenDAL operator");
+        // Exercise the next adapter version's path restriction while running
+        // against the current version, which silently decodes encoded slashes.
+        let mut policy = ProxyObjectStorePolicy::new();
+        policy.set_before_policy(
+            "reject encoded slash",
+            Arc::new(|_, path| {
+                if path.as_ref().contains("%2F") || path.as_ref().contains("%2f") {
+                    return Err(lance_core::Error::not_supported(format!(
+                        "path {path} contains an encoded slash"
+                    )));
+                }
+                Ok(())
+            }),
+        );
+        store.inner = Arc::new(ProxyObjectStore::new(
+            Arc::new(OpendalStore::new(operator)),
+            Arc::new(Mutex::new(policy)),
+        ));
+        store.set_opendal_path_encoding(true);
+        store
     }
 }
 
