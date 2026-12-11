@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use super::super::partition_search::test_observation::SearchTrace;
 use super::super::rabit_scan::{
-    RabitCacheLayout, RabitIndex, RabitScan, RabitScanContext, RabitScanFactory,
+    RabitCacheLayout, RabitIndex, RabitScan, RabitScanContext, RabitScanFactory, RabitScanScope,
 };
 use super::native_scan_tests::NativeScanFactory;
 use super::native_storage_tests::{lazy_test_query, native_fixture, result_bits};
@@ -823,4 +823,127 @@ impl PartitionSearchControl for NeverStop {
     fn should_stop(&self) -> bool {
         false
     }
+}
+
+/// Keeps the context of the search it is given and answers it with no rows.
+#[derive(Clone, Default)]
+struct CaptureContext(Arc<Mutex<Option<Arc<RabitScanContext>>>>);
+
+impl std::fmt::Debug for CaptureContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaptureContext")
+    }
+}
+
+impl RabitScanFactory for CaptureContext {
+    fn create(&self, _: &IndexFileKey, _: OriginLatencyClass) -> Result<Arc<dyn RabitScan>> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl RabitScan for CaptureContext {
+    fn cache_layout(&self) -> RabitCacheLayout {
+        RabitCacheLayout::Planes
+    }
+
+    async fn search(&self, context: Arc<RabitScanContext>) -> Result<Option<RecordBatch>> {
+        *self.0.lock().unwrap() = Some(context);
+        Ok(Some(RecordBatch::new_empty(
+            lance_index::vector::VECTOR_RESULT_SCHEMA.clone(),
+        )))
+    }
+}
+
+/// Holds sign-stage CPU work, which records comparisons for a partition
+/// scope, until the gate opens.
+struct GatedSignMetrics {
+    budgeted: BudgetedMetrics,
+    entered: std::sync::atomic::AtomicBool,
+    open: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl MetricsCollector for GatedSignMetrics {
+    fn record_parts_loaded(&self, _: usize) {}
+    fn record_index_loads(&self, _: usize) {}
+    fn record_comparisons(&self, _: usize) {
+        self.entered.store(true, Ordering::SeqCst);
+        let (open, opened) = &self.open;
+        let _ = opened
+            .wait_timeout_while(open.lock().unwrap(), DEADLINE, |open| !*open)
+            .unwrap();
+    }
+    fn read_budget(&self) -> Option<BudgetReader> {
+        self.budgeted.read_budget()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_sign_preparation_keeps_its_charge_until_cpu_work_ends() {
+    let dir = TempStrDir::default();
+    let (dataset, batch) = native_fixture(dir.as_str()).await;
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let capture = CaptureContext::default();
+    let (dataset, index) = open(
+        dir.as_str(),
+        uuid,
+        session()
+            .with_rabit_scan_factory(Arc::new(capture.clone()))
+            .with_read_memory_limit(1 << 20),
+    )
+    .await;
+    dataset.session.set_index_cache_capacity(0).unwrap();
+    let query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 1);
+    let (partitions, distances) = index.find_partitions(&query).unwrap();
+    let probes = Probes {
+        partitions: Arc::new(partitions.slice(0, 1)),
+        distances: Arc::new(distances.slice(0, 1)),
+    };
+    let budget = dataset.session.read_budget().unwrap().clone();
+    let metrics = Arc::new(GatedSignMetrics {
+        budgeted: BudgetedMetrics(budget.reader(QueryId::unique())),
+        entered: false.into(),
+        open: Default::default(),
+    });
+    let mut stream = probes
+        .search(&index, &query, Arc::new(NoFilter), None, metrics.clone())
+        .await;
+    assert!(stream.try_next().await.unwrap().is_some());
+    drop(stream);
+    let context = capture.0.lock().unwrap().take().unwrap();
+    let partition_id = context.partitions.value(0) as usize;
+    let distance = context.centroid_distances.value(0);
+    let preparing = tokio::spawn(async move {
+        context
+            .prepare_sign_partition_with_scope(partition_id, distance, RabitScanScope::Partition)
+            .await
+    });
+    timeout(DEADLINE, async {
+        while !metrics.entered.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    preparing.abort();
+    let Err(error) = preparing.await else {
+        panic!("the preparation must be cancelled");
+    };
+    assert!(error.is_cancelled());
+    assert!(
+        budget.reserved_bytes() > 0,
+        "the cancelled preparation's CPU work still holds its sign plane"
+    );
+
+    let (open, opened) = &metrics.open;
+    *open.lock().unwrap() = true;
+    opened.notify_all();
+    // The CPU work releases the charge when it drops the partition.
+    timeout(DEADLINE, async {
+        while budget.reserved_bytes() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

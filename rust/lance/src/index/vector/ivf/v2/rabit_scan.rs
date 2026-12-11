@@ -48,7 +48,7 @@ use super::{
     global_heap_to_batch, hold_for_scoring, rotated_partition_centroid_slice,
 };
 use crate::index::vector::ivf::search_memory::{
-    PartitionReservation, partition_memory, with_partition_holder, with_partition_memory,
+    PartitionReservation, partition_memory, with_partition_memory,
 };
 
 pub(crate) type RabitIndex = IVFIndex<FlatIndex, RabitQuantizer>;
@@ -243,14 +243,15 @@ pub struct RabitScanContext {
 pub struct RabitPreparedPartition {
     partition: PreparedRabitPartition,
     /// Keeps the read reservations of what was loaded until it is scored.
-    holder: Option<Arc<PartitionReservation>>,
+    _holder: Option<Arc<PartitionReservation>>,
 }
 
 impl RabitPreparedPartition {
+    /// Takes the holder of the partition scope it is prepared in.
     fn new(partition: PreparedRabitPartition) -> Self {
         Self {
             partition,
-            holder: None,
+            _holder: partition_memory(),
         }
     }
 }
@@ -281,7 +282,7 @@ pub struct RabitSignPartition {
     dist_q_c: f32,
     _in_flight: PreparedPartitionGuard,
     /// Keeps the read reservations of what was loaded until it is scored.
-    holder: Option<Arc<PartitionReservation>>,
+    _holder: Option<Arc<PartitionReservation>>,
     /// Binary inner products and lower bounds in partition row order.
     pub stage: SignStage,
     /// Accepted physical partition offsets, excluding FRI tombstones as well
@@ -496,14 +497,15 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RabitPreparedPartition> {
-        let (prepared, holder) =
-            with_partition_holder(self.prepare_unheld_partition(partition_id, dist_q_c)).await;
-        let mut prepared = prepared?;
-        prepared.holder = Some(holder);
-        Ok(prepared)
+        // Boxed so the scope does not inline the large preparation future.
+        with_partition_memory(
+            None,
+            Box::pin(self.prepare_partition_in_scope(partition_id, dist_q_c)),
+        )
+        .await
     }
 
-    async fn prepare_unheld_partition(
+    async fn prepare_partition_in_scope(
         &self,
         partition_id: usize,
         dist_q_c: f32,
@@ -605,19 +607,14 @@ impl RabitScanContext {
         dist_q_c: f32,
         scope: RabitScanScope,
     ) -> Result<Option<RabitSignPartition>> {
-        let (prepared, holder) = with_partition_holder(self.prepare_unheld_sign_partition(
-            partition_id,
-            dist_q_c,
-            scope,
-        ))
-        .await;
-        Ok(prepared?.map(|mut prepared| {
-            prepared.holder = Some(holder);
-            prepared
-        }))
+        with_partition_memory(
+            None,
+            Box::pin(self.prepare_sign_partition_in_scope(partition_id, dist_q_c, scope)),
+        )
+        .await
     }
 
-    async fn prepare_unheld_sign_partition(
+    async fn prepare_sign_partition_in_scope(
         self: &Arc<Self>,
         partition_id: usize,
         dist_q_c: f32,
@@ -662,6 +659,9 @@ impl RabitScanContext {
             .clone();
         let context = self.clone();
         let in_flight = self.index.prepared_partitions.track();
+        // The CPU work owns the holder, so a cancelled preparation keeps the
+        // charge until that work drops the partition.
+        let holder = partition_memory();
         lance_core::utils::tokio::spawn_cpu(move || {
             let computing = Instant::now();
             let storage = &entry.storage;
@@ -726,7 +726,7 @@ impl RabitScanContext {
                 partition_id,
                 dist_q_c,
                 _in_flight: in_flight,
-                holder: None,
+                _holder: holder,
                 stage,
                 accept,
             }))
@@ -749,10 +749,14 @@ impl RabitScanContext {
         partition_id: usize,
         dist_q_c: f32,
     ) -> Result<RecordBatch> {
-        with_partition_memory(None, self.search_unheld_partition(partition_id, dist_q_c)).await
+        with_partition_memory(
+            None,
+            Box::pin(self.search_partition_in_scope(partition_id, dist_q_c)),
+        )
+        .await
     }
 
-    async fn search_unheld_partition(
+    async fn search_partition_in_scope(
         &self,
         partition_id: usize,
         dist_q_c: f32,
