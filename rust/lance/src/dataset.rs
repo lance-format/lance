@@ -1668,7 +1668,7 @@ impl Dataset {
     }
 
     pub(crate) async fn count_all_rows(&self) -> Result<usize> {
-        self.table_view().to_table().count_rows().await
+        self.table_view().count_rows().await
     }
 
     /// Take rows by indices.
@@ -2162,11 +2162,7 @@ impl Dataset {
     }
 
     pub async fn count_deleted_rows(&self) -> Result<usize> {
-        futures::stream::iter(self.get_fragments())
-            .map(|f| async move { f.count_deletions().await })
-            .buffer_unordered(self.table_state.object_store.io_parallelism())
-            .try_fold(0, |acc, x| futures::future::ready(Ok(acc + x)))
-            .await
+        self.table_view().count_deleted_rows().await
     }
 
     /// Clone this dataset with a different object store binding.
