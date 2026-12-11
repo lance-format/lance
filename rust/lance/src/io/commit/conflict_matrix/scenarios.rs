@@ -797,10 +797,9 @@ async fn stage_action_create_index(dataset: &Arc<Dataset>, with_append: bool) ->
 /// fragments an `AddFragment` + `AddDataFile`, keeping the moved rows' ids and
 /// versions. The inserted-key filter becomes an `AssertUniqueKeys`. Every
 /// delete and update here picks its rows by `a`, so that read becomes an
-/// `AssertCellsUnchanged` over `a` on each fragment it touched. None of a
-/// rewrite's actions is a data change: it moves rows rather than deleting them
-/// and writing them anew. It asserts nothing, because each removal already
-/// claims the whole source fragment.
+/// `AssertCellsUnchanged` over `a` on each fragment it touched. A rewrite's
+/// actions are no data change and assert nothing, since each removal already
+/// claims its whole source fragment.
 pub(super) fn as_action_set(dataset: &Dataset, staged: Staged) -> Result<Staged> {
     let (updated, removed, added, filter, data_change) = match staged.transaction.operation {
         Operation::Delete {
@@ -857,7 +856,7 @@ pub(super) fn as_action_set(dataset: &Dataset, staged: Staged) -> Result<Staged>
             fragment_id: u32::try_from(fragment).expect("fixture fragment ids fit in u32"),
             rows: SelectedRows::Full,
         })
-        .collect::<Vec<_>>();
+        .collect();
     let mut actions = Vec::new();
     if data_change {
         actions.push(Action::AssertCellsUnchanged(AssertCellsUnchanged::try_new(

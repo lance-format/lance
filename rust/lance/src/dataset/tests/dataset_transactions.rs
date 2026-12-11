@@ -7098,11 +7098,10 @@ mod composite {
         }
 
         /// A legacy `CreateIndex` and an action compaction of the fragments it
-        /// covers. Built first, the segment is carried along by whatever the
-        /// compaction records. Built second, it rebases through a recorded
-        /// transition, as legacy does over a deferred compaction, and over an
-        /// unrecorded one keeps naming the removed fragments, which a reader
-        /// drops, where legacy conflicts over an eager one.
+        /// covers, in either order. The segment serves the compacted fragment
+        /// only if the compaction records a transition; otherwise it keeps
+        /// naming the removed fragments, which readers drop. Legacy conflicts
+        /// instead when an eager compaction lands first.
         #[rstest::rstest]
         #[case::build_lands_first_with_transition(true, true)]
         #[case::build_lands_first_without_transition(true, false)]

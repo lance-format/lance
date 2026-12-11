@@ -742,8 +742,12 @@ pub mod tests {
     use lance_table::format::pb::fragment_reuse_index_details::{
         FragmentDigest, InlineContent, StablePartition, Transition, transition,
     };
-    use lance_table::format::{Fragment, pb};
+    use lance_table::format::{DataFile, Fragment, pb};
     use lance_table::system_index::frag_reuse::ledger::Mapping;
+    use lance_table::transaction::action::{
+        Action, AddDataFile, AddFragment, AddFragmentParts, AppendFragReuseTransition,
+        CompositeOperation, FieldRef, Ref, RemoveFragment, UserStep,
+    };
     use lance_table::transaction::{Operation, Transaction};
     use prost::Message;
     use prost::encoding::WireType;
@@ -835,10 +839,6 @@ pub mod tests {
         destinations: &[Fragment],
         remove_sources: bool,
     ) -> Operation {
-        use lance_table::transaction::action::{
-            Action, AddDataFile, AddFragment, AddFragmentParts, AppendFragReuseTransition,
-            CompositeOperation, FieldRef, Ref, RemoveFragment, UserStep,
-        };
         let mut actions = Vec::new();
         if remove_sources {
             actions.extend(transition.sources.iter().map(|source| {
@@ -863,7 +863,7 @@ pub mod tests {
                 actions.push(Action::AddDataFile(
                     AddDataFile::try_new_unchecked(
                         Ref::Committed(destination.id),
-                        lance_table::format::DataFile {
+                        DataFile {
                             fields: Arc::from([]),
                             ..file.clone()
                         },
