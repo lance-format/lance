@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
@@ -720,8 +721,15 @@ async fn check_commit_window<'a>(
         && !committed.is_empty()
         && rebase.needs_committed_history(&committed)
     {
-        for version in tracer.take_unseen() {
-            tracer.arrive(dataset.checkout_version(version).await?.manifest.clone());
+        let state = &dataset.state;
+        let mut unseen = stream::iter(tracer.take_unseen())
+            .map(|location| async move {
+                Table::get_manifest(&state.object_store, &location, &state.uri, &state.session)
+                    .await
+            })
+            .buffered(state.object_store.io_parallelism());
+        while let Some(manifest) = unseen.try_next().await? {
+            tracer.arrive(manifest);
         }
         rebase.record_history(tracer.finish());
     }

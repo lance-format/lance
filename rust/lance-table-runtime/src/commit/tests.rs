@@ -571,6 +571,15 @@ async fn tracing_a_catch_up_reads_no_evicted_manifest() {
     assert_eq!(untraced, committed);
     assert_eq!(traced, committed);
     assert_eq!(manifest_gets.load(Ordering::Relaxed), untraced_gets);
+    // Every version but the latest, which the catch-up always reads.
+    let unseen = tracer.take_unseen();
+    assert_eq!(
+        unseen
+            .iter()
+            .map(|location| location.version)
+            .collect::<Vec<_>>(),
+        (read_version + 1..read_version + 4).collect::<Vec<_>>()
+    );
 }
 
 #[rstest::rstest]

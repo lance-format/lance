@@ -25,7 +25,8 @@ use crate::table::CatchUpSnapshot;
 
 struct NewTransactionResult<'a> {
     dataset: BoxFuture<'a, Result<(Table, Option<ManifestLocation>)>>,
-    new_transactions: BoxStream<'a, Result<FinishedTransaction>>,
+    /// Each version with the location it was listed at.
+    new_transactions: BoxStream<'a, Result<(FinishedTransaction, ManifestLocation)>>,
 }
 
 struct LatestSnapshot {
@@ -499,7 +500,7 @@ fn load_new_transactions(
             if let (Some(latest_tx), Some(latest)) = (latest_tx, finished.latest.take()) {
                 let _ = latest_tx.send(latest);
             }
-            Ok(finished)
+            Ok((finished, location))
         })
         .try_buffer_unordered(stage_parallelism);
 
@@ -564,11 +565,11 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
     // manifest's sender, which `new_ds` waits on when no version is new.
     let collect = async move {
         let mut txns = Vec::new();
-        while let Some(finished) = new_transactions.try_next().await? {
+        while let Some((finished, location)) = new_transactions.try_next().await? {
             if let Some(tracer) = &mut tracer {
                 match finished.manifest {
                     Some(manifest) => tracer.arrive(manifest),
-                    None => tracer.miss(finished.version),
+                    None => tracer.miss(location),
                 }
             }
             txns.push((finished.version, finished.transaction));

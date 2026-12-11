@@ -23,6 +23,7 @@ use lance_core::datatypes::Schema;
 
 use crate::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use crate::format::{Fragment, Manifest};
+use crate::io::commit::ManifestLocation;
 use uuid::Uuid;
 
 /// What committed after a pending transaction read, as the repair sees it.
@@ -126,7 +127,7 @@ pub struct Tracer {
     /// whether the pair below and the pair above them have been folded.
     pending: BTreeMap<u64, Pending>,
     /// The versions reported without their manifest, to arrive later.
-    unseen: Vec<u64>,
+    unseen: Vec<ManifestLocation>,
 }
 
 struct Pending {
@@ -171,15 +172,18 @@ impl Tracer {
         self.fold(version, version + 1);
     }
 
-    /// Record that `version` was committed in the window but its manifest has
-    /// yet to be read.
-    pub fn miss(&mut self, version: u64) {
-        self.unseen.push(version);
+    /// Record that the version at `location` was committed in the window but
+    /// its manifest has yet to be read.
+    pub fn miss(&mut self, location: ManifestLocation) {
+        self.unseen.push(location);
     }
 
-    /// The versions [missed](Self::miss) since the last call.
-    pub fn take_unseen(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.unseen)
+    /// Where the versions [missed](Self::miss) since the last call are, in
+    /// version order, so arriving them in turn folds each as it lands.
+    pub fn take_unseen(&mut self) -> Vec<ManifestLocation> {
+        let mut unseen = std::mem::take(&mut self.unseen);
+        unseen.sort_by_key(|location| location.version);
+        unseen
     }
 
     fn fold(&mut self, lower: u64, upper: u64) {
