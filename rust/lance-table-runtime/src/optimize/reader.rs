@@ -12,7 +12,7 @@ use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use lance_core::datatypes::BlobHandling;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn};
 use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
-use lance_file::reader::FileReaderOptions;
+use lance_file::reader::{FileReaderOptions, ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::read_budget::{QueryId, Reservation};
@@ -22,7 +22,7 @@ use lance_table::format::Fragment;
 
 use super::budget::{
     ActiveBatchReservation, BatchReservation, ConstrainedCompactionPolicy,
-    estimate_metadata_batch_size,
+    V1ChunkedBufferAccounting, estimate_metadata_batch_size,
 };
 use crate::blob::{
     collect_batch_buffers, split_batch_by_bytes_with_observer, unique_batch_memory_size,
@@ -60,6 +60,7 @@ pub(super) struct RewriteReader {
     pub row_ids: Option<mpsc::Receiver<CapturedRowIds>>,
     pub has_blob_v2: bool,
     pub active_reservation: ActiveBatchReservation,
+    pub v1_buffer_accounting: Option<V1ChunkedBufferAccounting>,
 }
 
 /// Holds the `ReadMemoryBudget` reservation of the batch most recently yielded
@@ -330,7 +331,23 @@ pub(super) fn prepare_reader(
         batch_size.unwrap_or_else(default_batch_size)
     };
     let batch_size = validate_batch_size(batch_size)?;
-    let fragment_readahead = if let Some(policy) = constrained_policy {
+    // Under a read memory limit each fragment is one unit: the rewrite reads
+    // whole fragments and keeps their batch size, so a fragment larger than
+    // the limit is read alone through the overdraft.
+    let scan_budget = table
+        .session()
+        .read_budget()
+        .map(|budget| ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default()));
+    let use_v1_buffer_accounting = is_legacy && scan_budget.is_some();
+    let fragment_readahead = if use_v1_buffer_accounting {
+        // V1 compaction buffers multiple input batches inside the row-group
+        // chunker and admits each fragment on a sibling `ScanBudget` (same
+        // `QueryId`) so earlier batches keep their original overdraft
+        // reservation while the same query still admits the next fragment at
+        // `limit = 1`. Keep readahead and decode concurrency at 1 so only
+        // fragments actually demanded by the chunker are opened and admitted.
+        1
+    } else if let Some(policy) = constrained_policy {
         DEFAULT_FRAGMENT_READAHEAD
             .unwrap_or(policy.fragment_readahead)
             .max(1)
@@ -346,17 +363,13 @@ pub(super) fn prepare_reader(
             })
             .max(1)
     };
-    let decode_concurrency = constrained_policy
-        .map(|policy| policy.decode_concurrency.max(1))
-        .unwrap_or_else(|| get_num_compute_intensive_cpus().max(1));
-
-    // Under a read memory limit each fragment is one unit: the rewrite reads
-    // whole fragments and keeps their batch size, so a fragment larger than
-    // the limit is read alone through the overdraft.
-    let scan_budget = table
-        .session()
-        .read_budget()
-        .map(|budget| ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default()));
+    let decode_concurrency = if use_v1_buffer_accounting {
+        1
+    } else {
+        constrained_policy
+            .map(|policy| policy.decode_concurrency.max(1))
+            .unwrap_or_else(|| get_num_compute_intensive_cpus().max(1))
+    };
     let mut config = FragReadConfig::default()
         .with_row_id(capture_row_ids)
         .with_row_address(has_blob_v2);
@@ -414,7 +427,17 @@ pub(super) fn prepare_reader(
                 let projection = projection.clone();
                 let config = config.clone().with_reader_priority(priority as u32);
                 // Taken here, in fragment order, the order the rewrite consumes them.
-                let admission = scan_budget.as_ref().map(ScanBudget::admission);
+                // For budgeted V1 rewrites, give each fragment a sibling reader
+                // (same `QueryId`, independent queue) so keeping earlier buffered
+                // batches' original reservations (including overdraft) never blocks
+                // the next fragment needed to complete the current row group.
+                let admission = scan_budget.as_ref().map(|budget| {
+                    if use_v1_buffer_accounting {
+                        budget.sibling().admission()
+                    } else {
+                        budget.admission()
+                    }
+                });
                 let open = spawn(async move {
                     let reader = fragment.open(&projection, config).await?;
                     let Some(admission) = admission else {
@@ -426,9 +449,41 @@ pub(super) fn prepare_reader(
                         );
                     };
                     let rows = fragment.physical_rows().await? as u64;
-                    let estimate = reader
+                    let mut estimate = reader
                         .estimate_read_for_budget(vec![0..rows].into())
                         .await?;
+                    if is_legacy
+                        && rows > 0
+                        && estimate.baseline.bytes == 0
+                        && estimate.baseline.decoded_bytes == 0
+                    {
+                        // V1 files do not expose page-level read estimates, so
+                        // fall back to known file sizes (or schema width) to
+                        // reserve decoded bytes up front and acquire overdraft
+                        // on Fragment 0 when a fragment exceeds the budget.
+                        let file_bytes: u64 = fragment
+                            .metadata()
+                            .files
+                            .iter()
+                            .filter_map(|f| f.file_size_bytes.get().map(|s| s.get()))
+                            .sum();
+                        let decoded_bytes = if file_bytes > 0 {
+                            file_bytes
+                        } else {
+                            let arrow_proj = ArrowSchema::from(projection.as_ref());
+                            let per_row = lance_encoding::decoder::estimate_bytes_per_row(
+                                &ArrowDataType::Struct(arrow_proj.fields().clone()),
+                            )
+                            .ceil()
+                            .max(1.0) as u64;
+                            rows.saturating_mul(per_row).max(1)
+                        };
+                        estimate = ReadEstimates::from(ReadEstimate {
+                            bytes: 0,
+                            decoded_bytes,
+                            unknown_bytes: 0,
+                        });
+                    }
                     let unit = admission.reserve(rows, estimate).await;
                     let tasks = reader
                         .with_io_stats(unit.clone())
@@ -478,6 +533,8 @@ pub(super) fn prepare_reader(
         .map_ok(|batches| stream::iter(batches.into_iter().map(Ok)))
         .try_flatten();
     let active_reservation = ActiveBatchReservation::default();
+    let v1_buffer_accounting = use_v1_buffer_accounting
+        .then(|| V1ChunkedBufferAccounting::new(active_reservation.clone()));
     let held = HeldReservationStream::new(reads, active_reservation.clone());
     let batches = Box::pin(RecordBatchStreamAdapter::new(schema, held));
     let (batches, row_ids) = if capture_row_ids {
@@ -492,6 +549,7 @@ pub(super) fn prepare_reader(
         row_ids,
         has_blob_v2,
         active_reservation,
+        v1_buffer_accounting,
     })
 }
 

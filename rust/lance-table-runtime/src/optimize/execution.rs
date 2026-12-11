@@ -35,7 +35,7 @@ use crate::rowids::{
 };
 use crate::write::{
     FragmentWriteOptions, TargetBaseInfo, WriteMode, WriteParams, cleanup_data_fragments,
-    write_fragments,
+    write_fragments_with_v1_buffer_accounting,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
@@ -710,6 +710,7 @@ pub(crate) async fn rewrite_files_with_policy(
     let mut row_ids_rx: Option<std::sync::mpsc::Receiver<CapturedRowIds>> = None;
     let mut reader: Option<SendableRecordBatchStream> = None;
     let mut active_reservation = ActiveBatchReservation::default();
+    let mut v1_buffer_accounting = None;
 
     let mut sidecars = None;
     if !can_binary_copy {
@@ -718,6 +719,7 @@ pub(crate) async fn rewrite_files_with_policy(
             row_ids,
             has_blob_v2,
             active_reservation: reader_reservation,
+            v1_buffer_accounting: reader_v1_accounting,
         } = prepare_reader(
             dataset,
             &fragments,
@@ -728,6 +730,7 @@ pub(crate) async fn rewrite_files_with_policy(
         )?;
         row_ids_rx = row_ids;
         active_reservation = reader_reservation;
+        v1_buffer_accounting = reader_v1_accounting;
 
         let mut rows_read = 0;
         let schema = batches.schema();
@@ -963,7 +966,7 @@ pub(crate) async fn rewrite_files_with_policy(
             }
             None => None,
         };
-        let (frags, _) = write_fragments(
+        let (frags, _) = write_fragments_with_v1_buffer_accounting(
             write_version,
             Some(dataset),
             dataset.state.object_store.clone(),
@@ -979,6 +982,7 @@ pub(crate) async fn rewrite_files_with_policy(
                 seed_hook: hooks.write_seeds.as_deref(),
                 ..Default::default()
             },
+            v1_buffer_accounting,
         )
         .await?;
         new_fragments = frags;

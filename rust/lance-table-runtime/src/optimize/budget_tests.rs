@@ -4,8 +4,10 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arrow_array::{
@@ -14,7 +16,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_encoding::decoder::ColumnInfo;
 use lance_file::reader::FileReader as LanceFileReader;
@@ -25,6 +27,8 @@ use lance_file::writer::FileWriterOptions;
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::stream::RecordBatchStreamAdapter;
+use lance_io::stream::chunker::chunk_stream;
 use lance_io::utils::CachedFileSize;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::Fragment;
@@ -38,7 +42,10 @@ use rstest::rstest;
 use tokio::sync::{Mutex, Notify};
 
 use super::binary_copy::with_binary_copy_col_buffer_stats;
-use super::budget::ConstrainedCompactionPolicy;
+use super::budget::{
+    ActiveBatchReservation, BatchReservation, ConstrainedCompactionPolicy,
+    V1ChunkedBufferAccounting,
+};
 use super::execution::rewrite_files_with_policy;
 use super::reader::{prepare_reader, split_accounted_batch, with_rewrite_split_stats};
 use super::repack::{
@@ -226,7 +233,554 @@ async fn test_read_budget_v1_row_group_spanning_two_fragments_at_limit_1() {
 
     assert_eq!(table.count_fragments(), 1);
     assert_eq!(read_ordered_id_payloads(&table).await, expected);
-    assert!(budget.stats().peak_reserved_bytes > 0);
+    // Both 6-row x 4 KiB fragments feed the 10-row first group simultaneously,
+    // so peak reservation must cover their combined payload bytes (>= 48 KiB)
+    // while still making forward progress under `limit = 1`.
+    assert!(
+        budget.stats().peak_reserved_bytes >= 2 * 6 * 4096,
+        "expected peak_reserved_bytes >= combined two-fragment payload ({}), got {}",
+        2 * 6 * 4096,
+        budget.stats().peak_reserved_bytes
+    );
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_v1_writer_holds_buffered_row_group_batches_in_read_budget() {
+    const ROWS_PER_FRAG: usize = 4;
+    const PAYLOAD_BYTES: usize = 32 * 1024;
+    const FRAG_PAYLOAD_BYTES: u64 = (ROWS_PER_FRAG * PAYLOAD_BYTES) as u64; // 128 KiB
+
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let batches = vec![
+        make_wide_binary_batch(0, ROWS_PER_FRAG, PAYLOAD_BYTES),
+        make_wide_binary_batch(ROWS_PER_FRAG as i64, ROWS_PER_FRAG, PAYLOAD_BYTES),
+        make_wide_binary_batch((2 * ROWS_PER_FRAG) as i64, ROWS_PER_FRAG, PAYLOAD_BYTES),
+    ];
+    let seeded = write_fragments_table(uri, batches, LanceFileVersion::Legacy, false).await;
+    let expected = read_ordered_id_payloads(&seeded).await;
+    let frag2_file = seeded.manifest.fragments[2].files[0].path.clone();
+
+    let pause = PauseState::new();
+    let store_params = ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(PausingWrapper(pause.clone()))),
+        ..Default::default()
+    };
+
+    // Subtest A: All 3 fragments feed one 12-row V1 row group. Pause while reading
+    // fragment 2 so fragments 0 and 1 are both buffered inside `BatchReaderChunker`
+    // and assert `reserved_bytes()` covers their combined live bytes (>= 256 KiB).
+    let budget = Arc::new(ReadMemoryBudget::new(64 << 20));
+    let session = Arc::new(TableSession::default().with_read_budget(budget.clone()));
+    let table = TableBuilder::from_uri(uri)
+        .with_session(session)
+        .with_store_params(store_params.clone())
+        .load()
+        .await
+        .unwrap();
+    let task = TaskData {
+        fragments: table.manifest.fragments.as_ref().clone(),
+        kind: CompactionTaskKind::RewriteFragments,
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let opts_full_group = CompactionOptions {
+        target_rows_per_fragment: 100,
+        max_rows_per_group: 12,
+        ..Default::default()
+    };
+
+    pause.arm_suffix(&frag2_file).await;
+    let table_a = table.clone();
+    let task_a = task.clone();
+    let opts_a = opts_full_group.clone();
+    let handle_a = tokio::spawn(async move {
+        rewrite_files_with_policy(
+            &table_a,
+            &task_a,
+            &opts_a,
+            &CompactionHooks::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), pause.wait_until_paused())
+        .await
+        .expect("expected PausingStore to pause fragment 2 read");
+    // Because budgeted V1 rewrites run with fragment_readahead=1 and
+    // decode_concurrency=1, pausing fragment 2's open deterministically means
+    // both frag0 and frag1 are already buffered inside `BatchReaderChunker`.
+    let buffered_reserved = budget.reserved_bytes();
+    assert!(
+        buffered_reserved >= 2 * FRAG_PAYLOAD_BYTES,
+        "expected V1 writer to hold >= {} bytes for two buffered batches while waiting on fragment 2, got {buffered_reserved}",
+        2 * FRAG_PAYLOAD_BYTES
+    );
+
+    pause.release();
+    let rewrite_a = handle_a.await.unwrap().unwrap();
+    let mut committed_a = seeded.clone();
+    commit_compaction(&mut committed_a, vec![rewrite_a], &opts_full_group)
+        .await
+        .unwrap();
+    assert_eq!(committed_a.count_fragments(), 1);
+    assert_eq!(read_ordered_id_payloads(&committed_a).await, expected);
+    assert_released_eventually(&budget).await;
+
+    // Subtest B: Partial-slice retention (`max_rows_per_group = 6`). Row group 0 takes
+    // frag0 (4 rows) + frag1[0..2] (2 rows). When paused on frag2 for Row group 1,
+    // frag0 has been released while frag1's full 128 KiB allocation remains accounted
+    // for its sliced tail still in `BatchReaderChunker`.
+    let dir_b = TempStrDir::default();
+    let uri_b = dir_b.as_str();
+    let seeded_b = write_fragments_table(
+        uri_b,
+        vec![
+            make_wide_binary_batch(0, ROWS_PER_FRAG, PAYLOAD_BYTES),
+            make_wide_binary_batch(ROWS_PER_FRAG as i64, ROWS_PER_FRAG, PAYLOAD_BYTES),
+            make_wide_binary_batch((2 * ROWS_PER_FRAG) as i64, ROWS_PER_FRAG, PAYLOAD_BYTES),
+        ],
+        LanceFileVersion::Legacy,
+        false,
+    )
+    .await;
+    let frag2_file_b = seeded_b.manifest.fragments[2].files[0].path.clone();
+    let pause_b = PauseState::new();
+    let budget_b = Arc::new(ReadMemoryBudget::new(64 << 20));
+    let session_b = Arc::new(TableSession::default().with_read_budget(budget_b.clone()));
+    let table_b = TableBuilder::from_uri(uri_b)
+        .with_session(session_b)
+        .with_store_params(ObjectStoreParams {
+            object_store_wrapper: Some(Arc::new(PausingWrapper(pause_b.clone()))),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    let task_b = TaskData {
+        fragments: table_b.manifest.fragments.as_ref().clone(),
+        kind: CompactionTaskKind::RewriteFragments,
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let opts_partial = CompactionOptions {
+        target_rows_per_fragment: 100,
+        max_rows_per_group: 6,
+        ..Default::default()
+    };
+
+    pause_b.arm_suffix(&frag2_file_b).await;
+    let table_b_run = table_b.clone();
+    let task_b_run = task_b.clone();
+    let opts_b_run = opts_partial.clone();
+    let handle_b = tokio::spawn(async move {
+        rewrite_files_with_policy(
+            &table_b_run,
+            &task_b_run,
+            &opts_b_run,
+            &CompactionHooks::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), pause_b.wait_until_paused())
+        .await
+        .expect("expected PausingStore to pause fragment 2 read in partial-slice subtest");
+    // Row group 0 has already flushed (releasing frag0's active group reservation
+    // before polling chunker for Row group 1), while frag1's backing reservation
+    // stays live for its 2-row sliced tail in `BatchReaderChunker`.
+    let tail_reserved = budget_b.reserved_bytes();
+    assert!(
+        (FRAG_PAYLOAD_BYTES..2 * FRAG_PAYLOAD_BYTES).contains(&tail_reserved),
+        "expected reserved_bytes in [{}, {}) for sliced frag1 tail after frag0 flushed, got {tail_reserved}",
+        FRAG_PAYLOAD_BYTES,
+        2 * FRAG_PAYLOAD_BYTES
+    );
+    pause_b.release();
+    let rewrite_b = handle_b.await.unwrap().unwrap();
+    let mut committed_b = seeded_b.clone();
+    commit_compaction(&mut committed_b, vec![rewrite_b], &opts_partial)
+        .await
+        .unwrap();
+    assert_eq!(read_ordered_id_payloads(&committed_b).await, expected);
+    assert_released_eventually(&budget_b).await;
+
+    // Subtest C: Cancellation while two V1 batches are buffered releases every reservation.
+    pause_b.arm_suffix(&frag2_file_b).await;
+    let handle_c = tokio::spawn(async move {
+        rewrite_files_with_policy(
+            &table_b,
+            &task_b,
+            &opts_full_group,
+            &CompactionHooks::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), pause_b.wait_until_paused())
+        .await
+        .expect("expected PausingStore to pause fragment 2 read in cancel subtest");
+    assert!(
+        budget_b.reserved_bytes() >= 2 * FRAG_PAYLOAD_BYTES,
+        "expected both buffered batches reserved before cancellation, got {}",
+        budget_b.reserved_bytes()
+    );
+    handle_c.abort();
+    let _ = handle_c.await;
+    pause_b.release();
+    assert_released_eventually(&budget_b).await;
+}
+
+/// Regression test for concurrent V1 compaction under `ReadMemoryBudget::new(1)`:
+/// Query A keeps its original overdraft reservation while `BatchReaderChunker`
+/// buffers multiple fragments and still admits its own subsequent fragments
+/// (forward progress), while concurrent Query B stays blocked on the budget
+/// until Query A flushes its row group and releases overdraft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_v1_writer_preserves_overdraft_for_concurrent_query_at_limit_one() {
+    const ROWS_PER_FRAG: usize = 4;
+    const PAYLOAD_BYTES: usize = 32 * 1024;
+    const FRAG_PAYLOAD_BYTES: u64 = (ROWS_PER_FRAG * PAYLOAD_BYTES) as u64;
+
+    let dir_a = TempStrDir::default();
+    let seeded_a = write_fragments_table(
+        dir_a.as_str(),
+        vec![
+            make_wide_binary_batch(0, ROWS_PER_FRAG, PAYLOAD_BYTES),
+            make_wide_binary_batch(ROWS_PER_FRAG as i64, ROWS_PER_FRAG, PAYLOAD_BYTES),
+            make_wide_binary_batch((2 * ROWS_PER_FRAG) as i64, ROWS_PER_FRAG, PAYLOAD_BYTES),
+        ],
+        LanceFileVersion::Legacy,
+        false,
+    )
+    .await;
+    let expected_a = read_ordered_id_payloads(&seeded_a).await;
+    let frag1_file_a = seeded_a.manifest.fragments[1].files[0].path.clone();
+    let frag2_file_a = seeded_a.manifest.fragments[2].files[0].path.clone();
+
+    let dir_b = TempStrDir::default();
+    let seeded_b = write_fragments_table(
+        dir_b.as_str(),
+        vec![
+            make_wide_binary_batch(100, ROWS_PER_FRAG, PAYLOAD_BYTES),
+            make_wide_binary_batch(100 + ROWS_PER_FRAG as i64, ROWS_PER_FRAG, PAYLOAD_BYTES),
+        ],
+        LanceFileVersion::Legacy,
+        false,
+    )
+    .await;
+    let expected_b = read_ordered_id_payloads(&seeded_b).await;
+
+    let budget = Arc::new(ReadMemoryBudget::new(1));
+    let pause_a = PauseState::new();
+    let table_a = TableBuilder::from_uri(dir_a.as_str())
+        .with_session(Arc::new(
+            TableSession::default().with_read_budget(budget.clone()),
+        ))
+        .with_store_params(ObjectStoreParams {
+            object_store_wrapper: Some(Arc::new(PausingWrapper(pause_a.clone()))),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    let table_b = TableBuilder::from_uri(dir_b.as_str())
+        .with_session(Arc::new(
+            TableSession::default().with_read_budget(budget.clone()),
+        ))
+        .load()
+        .await
+        .unwrap();
+
+    let task_a = TaskData {
+        fragments: table_a.manifest.fragments.as_ref().clone(),
+        kind: CompactionTaskKind::RewriteFragments,
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let task_b = TaskData {
+        fragments: table_b.manifest.fragments.as_ref().clone(),
+        kind: CompactionTaskKind::RewriteFragments,
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let opts_a = CompactionOptions {
+        target_rows_per_fragment: 100,
+        max_rows_per_group: 12,
+        ..Default::default()
+    };
+    let opts_b = CompactionOptions {
+        target_rows_per_fragment: 100,
+        max_rows_per_group: 8,
+        ..Default::default()
+    };
+
+    // Phase 1: Pause Query A on fragment 1 (with only fragment 0 buffered).
+    pause_a.arm_suffix(&frag1_file_a).await;
+    let handle_a = tokio::spawn({
+        let table_a = table_a.clone();
+        let task_a = task_a.clone();
+        let opts_a = opts_a.clone();
+        async move {
+            rewrite_files_with_policy(
+                &table_a,
+                &task_a,
+                &opts_a,
+                &CompactionHooks::default(),
+                None,
+                None,
+                None,
+            )
+            .await
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), pause_a.wait_until_paused())
+        .await
+        .expect("Query A must pause on frag1 with frag0 buffered");
+    assert!(
+        budget.reserved_bytes() >= FRAG_PAYLOAD_BYTES,
+        "expected Query A to retain >= {} buffered bytes for frag0 under limit = 1, got {}",
+        FRAG_PAYLOAD_BYTES,
+        budget.reserved_bytes()
+    );
+
+    // Concurrent Query B on the same `limit = 1` budget must already wait while
+    // Query A holds frag0's overdraft.
+    let handle_b = tokio::spawn({
+        let table_b = table_b.clone();
+        let task_b = task_b.clone();
+        let opts_b = opts_b.clone();
+        async move {
+            rewrite_files_with_policy(
+                &table_b,
+                &task_b,
+                &opts_b,
+                &CompactionHooks::default(),
+                None,
+                None,
+                None,
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while budget.waiting_readers() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("expected Query B to block waiting on Query A's frag0 overdraft");
+    assert!(!handle_b.is_finished());
+
+    // Phase 2: Release frag1 and pause on frag2. Reaching frag2 proves Query A
+    // admitted frag1 under its own overdraft EVEN WHILE Query B was already
+    // waiting as a stuck reader, and now holds both frag0 and frag1 buffered.
+    pause_a.rearm_suffix(&frag2_file_a).await;
+    tokio::time::timeout(Duration::from_secs(10), pause_a.wait_until_paused())
+        .await
+        .expect("Query A must advance through frag1 under limit = 1 while Query B waits");
+    assert!(
+        budget.reserved_bytes() >= 2 * FRAG_PAYLOAD_BYTES,
+        "expected Query A to retain >= {} buffered bytes for frag0+frag1 under limit = 1, got {}",
+        2 * FRAG_PAYLOAD_BYTES,
+        budget.reserved_bytes()
+    );
+
+    // Probe a direct sibling query admission as well to verify overdraft cannot be
+    // acquired while Query A is paused with buffered batches. Scope the pinned
+    // future so dropping it at block exit unsticks the probe admission before
+    // Query A releases overdraft.
+    {
+        let probe_reader = budget.reader(QueryId::unique());
+        let probe_admission = probe_reader.admission();
+        let probe_fut = probe_admission.reserve(128);
+        tokio::pin!(probe_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut probe_fut)
+                .await
+                .is_err(),
+            "concurrent query must not acquire overdraft while Query A still holds buffered V1 batches"
+        );
+        assert!(!handle_b.is_finished());
+        assert!(budget.waiting_readers() >= 2);
+    }
+
+    // Release Query A -> both Query A and Query B complete with full ordered parity
+    // and release every reservation.
+    pause_a.release();
+    let rewrite_a = tokio::time::timeout(Duration::from_secs(15), handle_a)
+        .await
+        .expect("Query A must complete after release")
+        .unwrap()
+        .unwrap();
+    let rewrite_b = tokio::time::timeout(Duration::from_secs(15), handle_b)
+        .await
+        .expect("Query B must complete once Query A releases overdraft")
+        .unwrap()
+        .unwrap();
+
+    let mut committed_a = seeded_a.clone();
+    commit_compaction(&mut committed_a, vec![rewrite_a], &opts_a)
+        .await
+        .unwrap();
+    assert_eq!(read_ordered_id_payloads(&committed_a).await, expected_a);
+
+    let mut committed_b = seeded_b.clone();
+    commit_compaction(&mut committed_b, vec![rewrite_b], &opts_b)
+        .await
+        .unwrap();
+    assert_eq!(read_ordered_id_payloads(&committed_b).await, expected_b);
+
+    assert_released_eventually(&budget).await;
+    assert_eq!(budget.waiting_readers(), 0);
+}
+
+/// Verifies `V1ChunkedBufferAccounting` drops the inner `BatchReaderChunker`
+/// (and all buffered `RecordBatch`es) strictly BEFORE releasing their
+/// `ReadMemoryBudget` reservations on both upstream `Err` (while the output
+/// stream itself is still alive in the caller during async error cleanup) and
+/// mid-flight `Drop`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_v1_chunked_buffer_drops_inner_before_releasing_reservations_on_error_and_drop() {
+    struct DropOrderProbe {
+        budget: Arc<ReadMemoryBudget>,
+        dropped: Arc<AtomicBool>,
+        reserved_at_drop: Arc<AtomicU64>,
+    }
+
+    impl Drop for DropOrderProbe {
+        fn drop(&mut self) {
+            self.reserved_at_drop
+                .store(self.budget.reserved_bytes(), Ordering::SeqCst);
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct ScriptedInputStream {
+        items:
+            std::collections::VecDeque<lance_core::Result<(RecordBatch, Option<BatchReservation>)>>,
+        active: ActiveBatchReservation,
+        _probe: DropOrderProbe,
+    }
+
+    impl Stream for ScriptedInputStream {
+        type Item = lance_core::Result<RecordBatch>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.active.clear();
+            match self.items.pop_front() {
+                Some(Ok((batch, res))) => {
+                    self.active.set(res);
+                    Poll::Ready(Some(Ok(batch)))
+                }
+                Some(Err(err)) => Poll::Ready(Some(Err(err))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    const BATCH_BYTES: u64 = 128 * 1024;
+    let b0 = make_wide_binary_batch(0, 4, 32 * 1024);
+    let b1 = make_wide_binary_batch(4, 4, 32 * 1024);
+    let schema = b0.schema();
+
+    // Case 1: Upstream returns Err after two batches are buffered in `BatchReaderChunker`.
+    let budget = Arc::new(ReadMemoryBudget::new(1));
+    let query_reader = budget.reader(QueryId::unique());
+    let r0 = query_reader.admission().reserve(BATCH_BYTES).await;
+    let r1 = query_reader
+        .sibling()
+        .admission()
+        .reserve(BATCH_BYTES)
+        .await;
+    let active = ActiveBatchReservation::default();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let reserved_at_drop = Arc::new(AtomicU64::new(0));
+    let scripted = ScriptedInputStream {
+        items: std::collections::VecDeque::from([
+            Ok((b0.clone(), Some(BatchReservation::from_reservation(r0)))),
+            Ok((b1.clone(), Some(BatchReservation::from_reservation(r1)))),
+            Err(lance_core::Error::io("injected v1 read error".to_string())),
+        ]),
+        active: active.clone(),
+        _probe: DropOrderProbe {
+            budget: budget.clone(),
+            dropped: dropped.clone(),
+            reserved_at_drop: reserved_at_drop.clone(),
+        },
+    };
+    let input = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), scripted));
+    let mut output = V1ChunkedBufferAccounting::new(active)
+        .wrap_chunked_stream(input, |stream| chunk_stream(stream, 12));
+
+    let err = output
+        .next()
+        .await
+        .expect("expected error item")
+        .expect_err("expected injected upstream error");
+    assert!(err.to_string().contains("injected v1 read error"));
+    // Even while `output` is still held by the caller (matching `do_write_fragments_impl`
+    // before cleanup returns), `inner` was ALREADY dropped strictly before reservations
+    // were cleared.
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "inner chunker must be dropped immediately on Err"
+    );
+    assert!(
+        reserved_at_drop.load(Ordering::SeqCst) >= 2 * BATCH_BYTES,
+        "reservations must remain held until inner chunker drops, saw {} at drop",
+        reserved_at_drop.load(Ordering::SeqCst)
+    );
+    assert_eq!(budget.reserved_bytes(), 0);
+    // Polling again after error cleanly returns None.
+    assert!(output.next().await.is_none());
+    drop(output);
+
+    // Case 2: Mid-flight drop while two batches are buffered inside `BatchReaderChunker`.
+    let r0_drop = query_reader.admission().reserve(BATCH_BYTES).await;
+    let r1_drop = query_reader
+        .sibling()
+        .admission()
+        .reserve(BATCH_BYTES)
+        .await;
+    let active_drop = ActiveBatchReservation::default();
+    let dropped_2 = Arc::new(AtomicBool::new(false));
+    let reserved_at_drop_2 = Arc::new(AtomicU64::new(0));
+    let scripted_drop = ScriptedInputStream {
+        items: std::collections::VecDeque::from([
+            Ok((b0, Some(BatchReservation::from_reservation(r0_drop)))),
+            Ok((b1, Some(BatchReservation::from_reservation(r1_drop)))),
+        ]),
+        active: active_drop.clone(),
+        _probe: DropOrderProbe {
+            budget: budget.clone(),
+            dropped: dropped_2.clone(),
+            reserved_at_drop: reserved_at_drop_2.clone(),
+        },
+    };
+    let input_drop = Box::pin(RecordBatchStreamAdapter::new(schema, scripted_drop));
+    let mut output_drop = V1ChunkedBufferAccounting::new(active_drop)
+        .wrap_chunked_stream(input_drop, |stream| chunk_stream(stream, 12));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), output_drop.next())
+            .await
+            .is_err(),
+        "chunker should stay pending with 8/12 rows buffered"
+    );
+    assert_eq!(budget.reserved_bytes(), 2 * BATCH_BYTES);
+    assert!(!dropped_2.load(Ordering::SeqCst));
+    drop(output_drop);
+    assert!(dropped_2.load(Ordering::SeqCst));
+    assert_eq!(reserved_at_drop_2.load(Ordering::SeqCst), 2 * BATCH_BYTES);
     assert_eq!(budget.reserved_bytes(), 0);
 }
 
@@ -507,6 +1061,7 @@ struct PauseState {
     hit_notify: Notify,
     release_notify: Notify,
     hit_count: Mutex<usize>,
+    target_suffix: std::sync::Mutex<Option<String>>,
 }
 
 impl PauseState {
@@ -516,11 +1071,26 @@ impl PauseState {
             hit_notify: Notify::new(),
             release_notify: Notify::new(),
             hit_count: Mutex::new(0),
+            target_suffix: std::sync::Mutex::new(None),
         })
     }
 
     fn arm(&self) {
+        *self.target_suffix.lock().unwrap() = None;
         self.armed.store(true, Ordering::SeqCst);
+    }
+
+    async fn arm_suffix(&self, suffix: &str) {
+        *self.hit_count.lock().await = 0;
+        *self.target_suffix.lock().unwrap() = Some(suffix.to_string());
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    async fn rearm_suffix(&self, suffix: &str) {
+        *self.hit_count.lock().await = 0;
+        *self.target_suffix.lock().unwrap() = Some(suffix.to_string());
+        self.armed.store(true, Ordering::SeqCst);
+        self.release_notify.notify_waiters();
     }
 
     fn release(&self) {
@@ -542,9 +1112,11 @@ impl PauseState {
 
     async fn maybe_pause(&self, location: &ObjPath) {
         let path = location.as_ref();
-        if self.armed.load(Ordering::SeqCst)
-            && (path.ends_with(".lance") || path.ends_with(".blob"))
-        {
+        let matches = match self.target_suffix.lock().unwrap().as_deref() {
+            Some(suffix) => path.ends_with(suffix),
+            None => path.ends_with(".lance") || path.ends_with(".blob"),
+        };
+        if self.armed.load(Ordering::SeqCst) && matches {
             let notified = self.release_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();

@@ -15,14 +15,21 @@
 //!    decode-batch, and writer-cache footprints. On `>= 2 GiB` or uncapped
 //!    hosts, [`ConstrainedCompactionPolicy::current`] returns `None` (no-op).
 
+use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use arrow_array::RecordBatch;
 use arrow_schema::DataType;
+use futures::Stream;
+use lance_core::Result;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_encoding::decoder::estimate_bytes_per_row;
 use lance_io::read_budget::Reservation;
+use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::format::Fragment;
 use tokio::sync::Notify;
 
@@ -92,6 +99,11 @@ impl ActiveBatchReservation {
         *guard = reservation;
     }
 
+    pub fn take(&self) -> Option<BatchReservation> {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.take()
+    }
+
     pub fn clear(&self) {
         self.set(None);
     }
@@ -115,6 +127,179 @@ impl ActiveBatchReservation {
         let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(reservation) = guard.as_ref() {
             reservation.update_bytes(bytes);
+        }
+    }
+}
+
+type ChunkedBatchStream = Pin<Box<dyn Stream<Item = Result<Vec<RecordBatch>>> + Send>>;
+
+/// Retains original decoded `ReadMemoryBudget` batch reservations (including
+/// any active query overdraft) across the V1 row-group chunker.
+///
+/// The V1 writer wraps its input stream in `chunk_stream` /
+/// `chunk_stream_with_sizes`, which buffers multiple `RecordBatch`es in a
+/// `VecDeque` until `max_rows_per_group` rows are available. Moving each
+/// batch's original `BatchReservation` out of `ActiveBatchReservation` into a
+/// FIFO queue matched against yielded row groups keeps every buffered and
+/// currently-writing batch — and any overdraft it holds — accounted until the
+/// V1 writer finishes consuming that batch's last row. Paired with per-fragment
+/// sibling `ScanBudget` readers in `prepare_reader`, the same query can still
+/// admit subsequent fragments under `limit = 1` while concurrent queries wait
+/// for the overdraft to release.
+pub struct V1ChunkedBufferAccounting {
+    active_reservation: ActiveBatchReservation,
+}
+
+impl V1ChunkedBufferAccounting {
+    pub fn new(active_reservation: ActiveBatchReservation) -> Self {
+        Self { active_reservation }
+    }
+
+    pub fn wrap_chunked_stream<F>(
+        self,
+        data: SendableRecordBatchStream,
+        chunker: F,
+    ) -> ChunkedBatchStream
+    where
+        F: FnOnce(SendableRecordBatchStream) -> ChunkedBatchStream,
+    {
+        let schema = data.schema();
+        let state = Arc::new(Mutex::new(V1ChunkedBufferState::default()));
+        let input = V1AccountedInputStream {
+            inner: data,
+            state: state.clone(),
+            active_reservation: self.active_reservation,
+        };
+        let chunked = chunker(Box::pin(RecordBatchStreamAdapter::new(schema, input)));
+        Box::pin(V1AccountedOutputStream {
+            inner: Some(chunked),
+            state,
+        })
+    }
+}
+
+#[derive(Default)]
+struct V1ChunkedBufferState {
+    /// FIFO queue of batches buffered inside `BatchReaderChunker`:
+    /// `(remaining_rows_in_chunker, original_batch_reservation)`.
+    buffered_batches: VecDeque<(usize, Option<BatchReservation>)>,
+    /// Original batch reservations belonging to batches fully drained into the
+    /// row group most recently yielded to the V1 writer.
+    active_group_reservations: Vec<BatchReservation>,
+}
+
+impl V1ChunkedBufferState {
+    fn on_input_batch(&mut self, batch: &RecordBatch, active_reservation: &ActiveBatchReservation) {
+        let reservation = active_reservation.take();
+        if batch.num_rows() == 0 {
+            drop(reservation);
+            return;
+        }
+        self.buffered_batches
+            .push_back((batch.num_rows(), reservation));
+    }
+
+    fn release_active_group(&mut self) {
+        self.active_group_reservations.clear();
+    }
+
+    fn on_output_group(&mut self, batches: &[RecordBatch]) {
+        let mut rows_left: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        while rows_left > 0 {
+            let Some((front_rows, _)) = self.buffered_batches.front_mut() else {
+                break;
+            };
+            if rows_left < *front_rows {
+                // Partially sliced batch still resides in the chunker's `VecDeque`,
+                // so keep its original reservation (and any overdraft) alive until
+                // its tail drains into a later row group.
+                *front_rows -= rows_left;
+                rows_left = 0;
+            } else {
+                let (rem_rows, reservation) = self.buffered_batches.pop_front().unwrap();
+                rows_left -= rem_rows;
+                if let Some(reservation) = reservation {
+                    self.active_group_reservations.push(reservation);
+                }
+            }
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.active_group_reservations.clear();
+        self.buffered_batches.clear();
+    }
+}
+
+struct V1AccountedInputStream {
+    inner: SendableRecordBatchStream,
+    state: Arc<Mutex<V1ChunkedBufferState>>,
+    active_reservation: ActiveBatchReservation,
+}
+
+impl Stream for V1AccountedInputStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(batch))) => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.on_input_batch(&batch, &self.active_reservation);
+                Poll::Ready(Some(Ok(batch)))
+            }
+            other => other,
+        }
+    }
+}
+
+struct V1AccountedOutputStream {
+    inner: Option<ChunkedBatchStream>,
+    state: Arc<Mutex<V1ChunkedBufferState>>,
+}
+
+impl Drop for V1AccountedOutputStream {
+    fn drop(&mut self) {
+        // Drop the inner chunker stream (and any buffered `RecordBatch`es)
+        // before releasing their `ReadMemoryBudget` reservations.
+        self.inner = None;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.clear_all();
+    }
+}
+
+impl Stream for V1AccountedOutputStream {
+    type Item = Result<Vec<RecordBatch>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.release_active_group();
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        match inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(batches))) => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.on_output_group(&batches);
+                Poll::Ready(Some(Ok(batches)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                // Drop `self.inner` BEFORE releasing reservations so buffered
+                // `RecordBatch`es inside `BatchReaderChunker` cannot outlive
+                // their accounting while async writer cleanup runs.
+                self.inner = None;
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.clear_all();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.inner = None;
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.clear_all();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
