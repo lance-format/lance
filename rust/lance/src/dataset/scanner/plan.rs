@@ -56,7 +56,7 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
-use tracing::instrument;
+use tracing::{Instrument, debug_span, instrument};
 
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
@@ -1172,8 +1172,18 @@ impl Scanner {
         Box::pin(self.create_plan_impl(None, true))
     }
 
-    #[instrument(level = "debug", skip_all)]
-    async fn create_plan_impl(
+    // Attach the span to the planner future directly. An async instrumentation
+    // wrapper keeps a second large poll frame on the caller's stack in debug builds.
+    fn create_plan_impl<'a>(
+        &'a self,
+        session: Option<&'a dyn Session>,
+        native_execution: bool,
+    ) -> impl Future<Output = Result<PlanWithDecline>> + Send + 'a {
+        self.build_scan_plan(session, native_execution)
+            .instrument(debug_span!("create_plan_impl"))
+    }
+
+    async fn build_scan_plan(
         &self,
         session: Option<&dyn Session>,
         native_execution: bool,

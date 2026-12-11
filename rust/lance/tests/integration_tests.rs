@@ -34,6 +34,36 @@ mod transaction_file;
 #[cfg(feature = "slow_tests")]
 mod utils;
 
+// Downstream async callers share the thread stack with the scanner's poll frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filtered_scan_on_a_bounded_stack() {
+    let batch = record_batch!(("value", Int32, [1, 2, 3])).unwrap();
+    let expected = batch.slice(1, 2);
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    let result = std::thread::Builder::new()
+        .stack_size(416 * 1024)
+        .spawn(move || {
+            let mut scan = dataset.scan();
+            scan.filter("value > 1").unwrap();
+            runtime.block_on(scan.try_into_batch()).unwrap()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(result, expected);
+}
+
 #[tokio::test]
 async fn add_columns_udf_rejects_swapped_struct_children() -> Result<()> {
     let input = record_batch!(("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]))?;
