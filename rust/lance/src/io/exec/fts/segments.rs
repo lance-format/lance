@@ -853,7 +853,8 @@ pub(super) async fn search_prepared_segments_with_stable_row_ids(
             .await;
     }
     let mut searches = Vec::with_capacity(indices.len());
-    for index in indices.iter().cloned() {
+    for index in indices {
+        let index = Arc::clone(index);
         let prepared = prepared.clone();
         let pre_filter = pre_filter.clone();
         let metrics = metrics.clone();
