@@ -100,8 +100,16 @@ pub fn bounded_page_decode_bytes(
                             "missing inner mini-block codec",
                         )
                     })?;
+                    let split = matches!(
+                        &inner.compression,
+                        Some(Compression::ByteStreamSplit(split))
+                            if layout.dictionary.is_none()
+                                && matches!(split.bits_per_value, 16 | 32 | 64)
+                                && width.map(|width| width as u64 * 8) == Some(split.bits_per_value)
+                    );
                     if !simple_variable(inner)
                         && !matches!(inner.compression, Some(Compression::Flat(_)))
+                        && !split
                     {
                         return Err(Error::backpressure(
                             "cannot bound the inner mini-block codec",
@@ -151,6 +159,8 @@ pub fn bounded_page_decode_bytes(
                             .saturating_add(decoded_values),
                     )
                 } else if matches!(value_compression, Some(Compression::General(_))) {
+                    // A byte-stream split holds the inflated input and an
+                    // equally sized interleaved output at the same time.
                     (
                         decoded_values,
                         decoded_values.saturating_add(codec_workspace),

@@ -781,6 +781,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_count_reads_zstd_byte_stream_split_float16() {
+        use arrow_array::{Float16Array, Int32Array};
+        use half::f16;
+        use lance_encoding::constants::{
+            BSS_META_KEY, COMPRESSION_META_KEY, STRUCTURAL_ENCODING_META_KEY,
+        };
+        use lance_encoding::decoder::PageEncoding;
+        use lance_encoding::format::metadata::{
+            CompressionScheme, compressive_encoding::Compression, page_layout::Layout,
+        };
+        use object_store::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let shard = Uuid::new_v4();
+        let path = sstable_uri(uri, "count-test", &shard, "half-float");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Float16, true).with_metadata(
+                std::collections::HashMap::from([
+                    (COMPRESSION_META_KEY.into(), "zstd".into()),
+                    (BSS_META_KEY.into(), "auto".into()),
+                    (STRUCTURAL_ENCODING_META_KEY.into(), "miniblock".into()),
+                ]),
+            ),
+        ]));
+        let num_rows = 4099;
+        let values: Vec<_> = (0..num_rows)
+            .map(|i| (i % 11 != 3).then(|| f16::from_bits(0x3c00 | ((i * 37) % 1021) as u16)))
+            .collect();
+        let expected = values
+            .iter()
+            .flatten()
+            .filter(|v| v.to_f32() >= 1.5)
+            .count();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..num_rows)),
+                Arc::new(Float16Array::from(values)),
+            ],
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema.clone()),
+            &path,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_3),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let session = Arc::new(Session::default().with_read_memory_limit(32 << 20));
+        let budget = CountBudget::from_session(&session).unwrap();
+        let generation = generation::Generation::open(&path, &session, None, &budget)
+            .await
+            .unwrap();
+        let file = &generation.manifest.fragments[0].files[0];
+        let file_path = Path::parse(format!("{}/data/{}", generation.base, file.path)).unwrap();
+        let metadata = metadata::read_current(generation.store.clone(), &file_path, &budget)
+            .await
+            .unwrap();
+        let encoding = &metadata.data.column_infos[1].page_infos[0].encoding;
+        let dense;
+        let layout = match encoding {
+            PageEncoding::Structural(layout) => layout.as_ref(),
+            PageEncoding::Planar(planar) => {
+                dense = planar.dense_execution_layout().unwrap();
+                &dense
+            }
+            PageEncoding::Legacy(_) => panic!("fixture must use a structural page"),
+        };
+        let Some(Layout::MiniBlockLayout(layout)) = &layout.layout else {
+            panic!("fixture must use a miniblock page")
+        };
+        let Some(Compression::General(general)) = layout
+            .value_compression
+            .as_ref()
+            .and_then(|codec| codec.compression.as_ref())
+        else {
+            panic!("fixture must have outer compression")
+        };
+        assert!(general.compression.is_some_and(|codec| {
+            codec.scheme() == CompressionScheme::CompressionAlgorithmZstd
+        }));
+        assert!(matches!(
+            general.values.as_ref().and_then(|codec| codec.compression.as_ref()),
+            Some(Compression::ByteStreamSplit(split)) if split.bits_per_value == 16
+        ));
+        drop((metadata, generation));
+
+        let snapshot = ShardSnapshot::new(shard)
+            .with_current_generation(2)
+            .with_sstable(1, "half-float".into());
+        let (_caller, cancellation) = watch::channel(());
+        let scan = |session| {
+            LsmScanner::without_base_table(
+                schema.clone(),
+                uri,
+                vec![snapshot.clone()],
+                vec!["id".into()],
+            )
+            .with_mem_wal_dir_id("count-test")
+            .with_fresh_tier_watermark(
+                shard,
+                FreshTierWatermark {
+                    active_generation: 2,
+                    active_batch_count: 0,
+                },
+            )
+            .with_session(session)
+            .with_bounded_wal_count(cancellation.clone())
+            .unwrap()
+            .filter("CAST(value AS FLOAT) >= 1.5")
+            .unwrap()
+        };
+        assert_eq!(scan(session).count_rows().await.unwrap(), expected as u64);
+        let small = Arc::new(Session::default().with_read_memory_limit(1 << 20));
+        let error = scan(small).count_rows().await.unwrap_err();
+        let mut causes = std::iter::successors(Some(&error as &dyn std::error::Error), |cause| {
+            cause.source()
+        });
+        assert!(causes.any(|cause| matches!(
+            cause.downcast_ref::<DataFusionError>(),
+            Some(DataFusionError::ResourcesExhausted(message)) if message.contains("compressed frame")
+        )), "unexpected small-budget error: {error}");
+    }
+
+    #[tokio::test]
     async fn bounded_count_reads_nullable_constant_page() {
         use arrow_array::Int32Array;
         use lance_encoding::decoder::PageEncoding;
