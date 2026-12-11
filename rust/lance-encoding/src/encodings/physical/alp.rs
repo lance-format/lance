@@ -213,6 +213,33 @@ fn fill_sample<T: Copy>(words: &[T], out: &mut [T; SAMPLE_SIZE]) -> usize {
     }
 }
 
+/// Copy a sample across both rows and intra-row components of a flattened
+/// fixed-size list so periodic per-component anomalies (such as NaNs in column
+/// 0) do not alias with a fixed stride.
+#[inline]
+fn fill_fsl_sample<T: Copy>(words: &[T], dimension: usize, out: &mut [T; SAMPLE_SIZE]) -> usize {
+    let n = words.len();
+    if n <= SAMPLE_SIZE {
+        out[..n].copy_from_slice(words);
+        return n;
+    }
+    if dimension <= 1 || !n.is_multiple_of(dimension) {
+        return fill_sample(words, out);
+    }
+    let rows = n / dimension;
+    let col_step = (dimension / SAMPLE_SIZE) | 1;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let row = ((i as u128 * rows as u128) / SAMPLE_SIZE as u128) as usize;
+        let col = if dimension >= SAMPLE_SIZE {
+            (i * col_step) % dimension
+        } else {
+            i % dimension
+        };
+        *slot = words[row * dimension + col];
+    }
+    SAMPLE_SIZE
+}
+
 #[inline]
 fn try_encode_f32(v: f32, params: AlpParams) -> Option<i32> {
     let bits = v.to_bits();
@@ -274,9 +301,17 @@ fn try_encode_f64(v: f64, params: AlpParams) -> Option<i64> {
 /// exception cost alone reaches the current best: the full-page estimate is a
 /// superset of the partial one, so the pruned candidate cannot win.
 fn select_params_f32(words: &[u32]) -> Option<AlpParams> {
+    select_params_with_cost_f32(words).map(|(params, _)| params)
+}
+
+/// [`select_params_f32`] plus the estimated sample cost of the selected candidate.
+fn select_params_with_cost_f32(words: &[u32]) -> Option<(AlpParams, usize)> {
     let mut sample_buf = [0u32; SAMPLE_SIZE];
     let sample_len = fill_sample(words, &mut sample_buf);
-    let sample = &sample_buf[..sample_len];
+    select_params_with_cost_f32_sample(&sample_buf[..sample_len])
+}
+
+fn select_params_with_cost_f32_sample(sample: &[u32]) -> Option<(AlpParams, usize)> {
     let mut best = None;
     let mut best_cost = usize::MAX;
     for params in candidate_params(MAX_EXP_F32) {
@@ -288,7 +323,7 @@ fn select_params_f32(words: &[u32]) -> Option<AlpParams> {
             best = Some(params);
         }
     }
-    best
+    best.map(|params| (params, best_cost))
 }
 
 fn select_params_f64(words: &[u64]) -> Option<AlpParams> {
@@ -465,6 +500,30 @@ impl AlpChunking {
                 0
             },
         }
+    }
+}
+
+/// Whether the ALP transform is expected to save at least 1/8 of raw storage,
+/// judged on a 32-value sample drawn across rows and intra-row components of a
+/// fixed-size list of flattened `dimension`.
+///
+/// The entropy gate in [`should_use_alp`] also admits low-precision floats such
+/// as `f16`/`bf16` values widened to `f32`. Their best sample candidate costs
+/// about as much as the raw sample, sometimes slightly less, and the page
+/// encoder then rejects ALP. `f64` pages always pass because ALP-RD, the `f64`
+/// fallback, has no sample estimate.
+pub(crate) fn alp_sample_applicable(data: &FixedWidthDataBlock, dimension: usize) -> bool {
+    match data.bits_per_value {
+        32 => {
+            let words = data.data.borrow_to_typed_view::<u32>();
+            let mut sample_buf = [0u32; SAMPLE_SIZE];
+            let sample_len = fill_fsl_sample(&words, dimension, &mut sample_buf);
+            let sample_bytes = sample_len * size_of::<u32>();
+            select_params_with_cost_f32_sample(&sample_buf[..sample_len])
+                .is_some_and(|(_, cost)| cost * 8 <= sample_bytes * 7)
+        }
+        64 => true,
+        _ => false,
     }
 }
 
@@ -2517,6 +2576,65 @@ mod tests {
         };
         block.compute_stat();
         block
+    }
+
+    /// Widened f16 values pass the entropy gate, but their sample estimate shows
+    /// that ALP cannot shrink them, unlike two-decimal values.
+    #[test]
+    fn test_alp_sample_applicable_rejects_widened_f16() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let block = |values: Vec<f32>| {
+            let mut block = FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(values),
+                bits_per_value: 32,
+                num_values: 4096,
+                block_info: BlockInfo::new(),
+            };
+            block.compute_stat();
+            block
+        };
+        let widened_f16 = block(
+            (0..4096)
+                .map(|_| {
+                    <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native::from_f32(
+                        rng.random::<f32>() - 0.5,
+                    )
+                    .to_f32()
+                })
+                .collect(),
+        );
+        let decimals = block(
+            (0..4096)
+                .map(|_| rng.random_range(0..100_000) as f32 / 100.0)
+                .collect(),
+        );
+        assert!(should_use_alp(&widened_f16, AlpMode::Auto));
+        assert!(!alp_sample_applicable(&widened_f16, 64));
+        assert!(alp_sample_applicable(&decimals, 64));
+
+        // Periodic NaNs in component 0 of a 64-wide FSL must not alias with the
+        // 32-value sample and evict ALP.
+        let mut x = 57u64;
+        let aliased_values: Vec<f32> = (0..1024 * 64)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if i % 64 == 0 && (i / 2048) % 4 != 0 {
+                    f32::NAN
+                } else {
+                    (x % 256) as f32 / 10.0
+                }
+            })
+            .collect();
+        let mut aliased_block = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(aliased_values),
+            bits_per_value: 32,
+            num_values: 1024 * 64,
+            block_info: BlockInfo::new(),
+        };
+        aliased_block.compute_stat();
+        assert!(alp_sample_applicable(&aliased_block, 64));
     }
 
     #[test]
