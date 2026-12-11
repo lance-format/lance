@@ -484,12 +484,18 @@ impl ObjectStoreRegistry {
             .or_else(|| store.commit_handler_type())
             .unwrap_or_default();
 
+        let mut directory_store = store.selected_directory_store().map(|store| store.traced());
         store.inner = store.inner.traced();
 
         // Label metrics by the store's unique prefix (e.g. `s3$bucket`,
         // `az$container@account`) so multiple stores on one cloud differ, or by
         // the dataset URI when the label mode asks for it.
         crate::object_store::meter_store(&mut store.inner, &mut store.io_tracker, metrics_base);
+
+        if let Some(directory_store) = &mut directory_store {
+            crate::object_store::meter_store(directory_store, &mut store.io_tracker, metrics_base);
+        }
+        store.set_directory_store(directory_store);
 
         if let Some(wrapper) = &params.object_store_wrapper {
             store.apply_wrapper(wrapper.as_ref());
@@ -499,7 +505,11 @@ impl ObjectStoreRegistry {
         if let Some(external) = &mut store.external_blob_inner {
             external.inner = store.io_tracker.wrap("", external.inner.clone());
         }
+        let directory_store = store
+            .selected_directory_store()
+            .map(|inner| store.io_tracker.wrap("", inner));
         store.inner = store.io_tracker.wrap("", store.inner);
+        store.set_directory_store(directory_store);
         store.set_opendal_path_encoding(uses_opendal_path_encoding);
         store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
         store.set_native_s3_lister(native_s3_lister_backend && store.paginated_lister.is_some());
