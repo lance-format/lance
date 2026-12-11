@@ -2378,10 +2378,20 @@ mod tests {
                 STRUCTURAL_ENCODING_FULLZIP.to_string(),
             );
             let field = field.with_metadata(field_meta);
-            let expected_encoding = if encoding == TestEncoding::StructuralSparse {
-                "lz4"
+            let expected_encoding = if encoding != TestEncoding::StructuralSparse {
+                // 2.1 and 2.2 honor only zstd for per-value compression and
+                // otherwise fall back to the default codec, which is lz4 in
+                // builds without zstd.
+                if cfg!(feature = "zstd") {
+                    "zstd"
+                } else {
+                    "lz4"
+                }
+            } else if matches!(data_type, DataType::Utf8 | DataType::LargeUtf8) {
+                // One FSST symbol table beats compressing each short string alone.
+                "fsst"
             } else {
-                "zstd"
+                "lz4"
             };
             let test_cases = TestCases::basic()
                 // Need to use large pages as small pages might be too small to compress

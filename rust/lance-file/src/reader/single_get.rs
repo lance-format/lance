@@ -145,14 +145,21 @@ impl SingleGetIndex {
         })
     }
 
-    /// Plans a single contiguous byte span covering `row_range` if and only if
-    /// EVERY projected column has **exactly one page** matching
-    /// `row_range.start..row_range.end`, total span is `<= max_span_bytes`, and
-    /// non-buffer gap waste is `<= max_waste_bytes`.
+    /// Plans a single contiguous byte span covering `row_range` if and only if:
+    /// 1. Every projected column has one or more contiguous pages partitioning
+    ///    `row_range.start..row_range.end` exactly (no straddling page boundaries),
+    /// 2. **At least one** projected column matches `row_range` in a **single** page
+    ///    (for example, `_rowid` in a colocated `IVF_SQ` / `IVF_FLAT` partition whose
+    ///    wide vector column auto-flushed into multiple pages — or any general
+    ///    structural file with that narrow/wide page shape; multi-partition scans
+    ///    where every column spans multiple pages are rejected in Pass 1),
+    /// 3. Total byte span is `<= max_span_bytes` (`8 MiB` under
+    ///    `FileReaderOptions::default()`) and non-buffer gap waste is `<= max_waste_bytes`.
     ///
-    /// Page lookup performs one binary search per column (`O(cols * log(pages))`),
-    /// followed by sorting the `B` non-empty buffer ranges from those matched
-    /// pages (`O(B log B)`).
+    /// Pass 1 runs one binary search per column (`O(cols * log(pages))`) and immediately
+    /// rejects `RangeFull` / multi-partition spans without scanning pages. Pass 2 walks
+    /// contiguous matched pages per column and exits early if the running physical span
+    /// exceeds `max_span_bytes`.
     pub(super) fn plan_span(
         &self,
         row_range: Range<u64>,
@@ -166,20 +173,58 @@ impl SingleGetIndex {
             return None;
         }
 
-        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(self.columns.len() * 2);
+        // Pass 1 (O(cols * log(pages))): verify every column starts cleanly at
+        // `row_range.start` and at least one column covers `row_range` in 1 exact page.
+        let mut start_indices: Vec<usize> = Vec::with_capacity(self.columns.len());
+        let mut has_exact_single_page = false;
         for col in &self.columns {
-            // Strict single-page-per-column match: exactly one page must start at
-            // `row_range.start` and end at `row_range.end`.
             let page_idx = col.page_starts.binary_search(&row_range.start).ok()?;
-            if col.page_ends[page_idx] != row_range.end {
+            if col.page_ends[page_idx] > row_range.end {
                 return None;
             }
-            for &(offset, size) in col.page_buffers[page_idx].iter() {
-                if size == 0 {
-                    continue;
+            if col.page_ends[page_idx] == row_range.end {
+                has_exact_single_page = true;
+            }
+            start_indices.push(page_idx);
+        }
+        if !has_exact_single_page {
+            return None;
+        }
+
+        // Pass 2: collect all buffers from contiguous aligned pages covering `row_range`,
+        // failing fast as soon as the running physical span exceeds `max_span_bytes`.
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(self.columns.len() * 2);
+        let mut running_min_start = u64::MAX;
+        let mut running_max_end = 0u64;
+        for (col, start_idx) in self.columns.iter().zip(start_indices) {
+            let mut page_idx = start_idx;
+            let mut expected_start = row_range.start;
+            loop {
+                if page_idx >= col.page_starts.len() || col.page_starts[page_idx] != expected_start
+                {
+                    return None;
                 }
-                let end = offset.checked_add(size)?;
-                ranges.push((offset, end));
+                let page_end = col.page_ends[page_idx];
+                if page_end <= expected_start || page_end > row_range.end {
+                    return None;
+                }
+                for &(offset, size) in col.page_buffers[page_idx].iter() {
+                    if size == 0 {
+                        continue;
+                    }
+                    let end = offset.checked_add(size)?;
+                    running_min_start = running_min_start.min(offset);
+                    running_max_end = running_max_end.max(end);
+                    if running_max_end.saturating_sub(running_min_start) > max_span_bytes {
+                        return None;
+                    }
+                    ranges.push((offset, end));
+                }
+                expected_start = page_end;
+                if expected_start == row_range.end {
+                    break;
+                }
+                page_idx += 1;
             }
         }
 
@@ -291,7 +336,7 @@ impl EncodingsIo for SliceEncodingsIo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -316,7 +361,7 @@ mod tests {
     use crate::version::ConcreteFileVersion;
     use crate::writer::FileWriterOptions;
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn make_flat_schema(num_cols: usize) -> Schema {
         let fields: Vec<ArrowField> = (0..num_cols)
@@ -1107,5 +1152,476 @@ mod tests {
             .downcast_ref::<UInt64Array>()
             .unwrap();
         assert_eq!(col0.values().as_ref(), &[4095 * 32, 4095 * 32 + 1000]);
+    }
+
+    #[test]
+    fn test_single_get_index_multi_page_wide_column_and_fast_reject() {
+        let schema = make_flat_schema(2);
+
+        // Generic narrow-1-page (`0..200`) + wide-2-page (`0..100`, `100..200`) contiguous
+        // shape: accepted as a single Range GET when within span & waste bounds.
+        let cols_contiguous = vec![
+            make_col(0, vec![make_page(200, &[(0, 1_600)])]),
+            make_col(
+                1,
+                vec![
+                    make_page(100, &[(1_664, 409_600)]),
+                    make_page(100, &[(411_264, 409_600)]),
+                ],
+            ),
+        ];
+        let idx = SingleGetIndex::try_build(&schema, &cols_contiguous, &[0, 1], 200).unwrap();
+        assert_eq!(
+            idx.plan_span(0..200, 8 * 1024 * 1024, 64 * 1024),
+            Some(0..820_864)
+        );
+        // Sub-range matching only col 1's first page fails because col 0 straddles `0..200`.
+        assert_eq!(idx.plan_span(0..100, 8 * 1024 * 1024, 64 * 1024), None);
+
+        // Gapped multi-page (`waste > 64 KiB`) must be rejected.
+        let cols_gapped = vec![
+            make_col(0, vec![make_page(200, &[(0, 1_600)])]),
+            make_col(
+                1,
+                vec![
+                    make_page(100, &[(1_664, 409_600)]),
+                    make_page(100, &[(600_000, 409_600)]),
+                ],
+            ),
+        ];
+        let idx_gapped = SingleGetIndex::try_build(&schema, &cols_gapped, &[0, 1], 200).unwrap();
+        assert_eq!(
+            idx_gapped.plan_span(0..200, 8 * 1024 * 1024, 64 * 1024),
+            None
+        );
+
+        // 9 MiB multi-page span: rejected under default 8 MiB read_chunk_size cap,
+        // accepted when caller explicitly raises cap to 16 MiB.
+        let four_half_mib = 4_718_592u64; // 4.5 MiB per page -> 9 MiB total
+        let cols_9mib = vec![
+            make_col(0, vec![make_page(200, &[(0, 1_600)])]),
+            make_col(
+                1,
+                vec![
+                    make_page(100, &[(1_664, four_half_mib)]),
+                    make_page(100, &[(1_664 + four_half_mib, four_half_mib)]),
+                ],
+            ),
+        ];
+        let idx_9mib = SingleGetIndex::try_build(&schema, &cols_9mib, &[0, 1], 200).unwrap();
+        assert_eq!(idx_9mib.plan_span(0..200, 8 * 1024 * 1024, 64 * 1024), None);
+        assert_eq!(
+            idx_9mib.plan_span(0..200, 16 * 1024 * 1024, 64 * 1024),
+            Some(0..(1_664 + 2 * four_half_mib))
+        );
+
+        // Multi-partition `0..200` where ALL columns have 2 pages -> rejected in Pass 1!
+        let cols_multi_part = vec![
+            make_col(
+                0,
+                vec![make_page(100, &[(0, 800)]), make_page(100, &[(4_096, 800)])],
+            ),
+            make_col(
+                1,
+                vec![
+                    make_page(100, &[(832, 3_200)]),
+                    make_page(100, &[(4_928, 3_200)]),
+                ],
+            ),
+        ];
+        let idx_mp = SingleGetIndex::try_build(&schema, &cols_multi_part, &[0, 1], 200).unwrap();
+        assert_eq!(idx_mp.plan_span(0..200, 16 * 1024 * 1024, 64 * 1024), None);
+    }
+
+    #[derive(Debug)]
+    struct RangeRecordingIo {
+        inner: Arc<dyn EncodingsIo>,
+        submitted: Arc<std::sync::Mutex<Vec<Vec<Range<u64>>>>>,
+    }
+
+    impl EncodingsIo for RangeRecordingIo {
+        fn submit_request(
+            &self,
+            ranges: Vec<Range<u64>>,
+            priority: u64,
+        ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+            self.submitted.lock().unwrap().push(ranges.clone());
+            self.inner.submit_request(ranges, priority)
+        }
+    }
+
+    fn expected_partition_span(reader: &FileReader, row_range: Range<u64>) -> Range<u64> {
+        let mut min_start = u64::MAX;
+        let mut max_end = 0u64;
+        for col in &reader.metadata().column_infos {
+            let mut row = 0u64;
+            for page in col.page_infos.iter() {
+                let page_end = row + page.num_rows;
+                if row >= row_range.start && page_end <= row_range.end {
+                    for &(off, sz) in page.buffer_offsets_and_sizes.iter() {
+                        if sz > 0 {
+                            min_start = min_start.min(off);
+                            max_end = max_end.max(off + sz);
+                        }
+                    }
+                }
+                row = page_end;
+            }
+        }
+        assert!(min_start < max_end, "expected non-empty byte span");
+        min_start..max_end
+    }
+
+    /// Verify real v2.2 & v2.3 files where `_rowid` is 1 page and the wide vector
+    /// column spans >= 2 contiguous pages (`< 8 MiB` total, with actual v2.3
+    /// ByteStreamSplit + LZ4 compression verified on page metadata) execute in
+    /// strictly 1 post-open data submission matching the exact byte span under
+    /// `FileReaderOptions::default()`, and that a `~9 MiB` multi-page span cleanly
+    /// falls back under the default 8 MiB cap while hitting 1 GET at 16 MiB.
+    #[tokio::test]
+    async fn test_v22_and_v23_multipage_wide_vector_single_get_and_9mib_default_fallback() {
+        use arrow_array::Float32Array;
+        use arrow_array::types::{ArrowPrimitiveType, Float16Type};
+        use lance_encoding::format::metadata::compressive_encoding::Compression;
+        use lance_encoding::format::pb23;
+
+        let _guard = ENV_LOCK.lock().await;
+        let dir = TempStdDir::default();
+        let store = Arc::new(ObjectStore::local());
+        let dim = 1024usize;
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("_rowid", DataType::UInt64, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, false)),
+                    dim as i32,
+                ),
+                false,
+            ),
+        ]));
+        let lance_schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+
+        // Generate widened-f16 float vectors so Lance v2.3 triggers ByteStreamSplit + LZ4!
+        let make_batch = |base_row: u64, rows: usize| -> RecordBatch {
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ base_row.wrapping_mul(0x517c_c1b7);
+            let mut vals = Vec::with_capacity(rows * dim);
+            for _ in 0..(rows * dim) {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let unit = (state >> 40) as f32 / (1 << 24) as f32 - 0.5;
+                vals.push(
+                    <Float16Type as ArrowPrimitiveType>::Native::from_f32(unit * 0.2).to_f32(),
+                );
+            }
+            let fsl = FixedSizeListArray::try_new(
+                Arc::new(ArrowField::new("item", DataType::Float32, false)),
+                dim as i32,
+                Arc::new(Float32Array::from(vals)),
+                None,
+            )
+            .unwrap();
+            RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![
+                    Arc::new(UInt64Array::from_iter_values(
+                        base_row..base_row + rows as u64,
+                    )) as ArrayRef,
+                    Arc::new(fsl) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+
+        // Part 1: v2.2 & v2.3 `< 8 MiB` multi-page wide vector column + 1-page `_rowid`.
+        for version in [ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3] {
+            let path = dir.join(format!("multipage_{version}.lance"));
+            let obj_path = ObjPath::from(path.to_str().unwrap());
+            let mut writer = crate::versions::create_writer(
+                version,
+                store.create(&obj_path).await.unwrap(),
+                lance_schema.clone(),
+                FileWriterOptions {
+                    // 128 KiB per-column cache: 64 × 1024-d f32 = 256 KiB flushes per batch,
+                    // while 192 × 8 B `_rowid` = 1.5 KiB stays 1 page until prepare_for_flush().
+                    data_cache_bytes: Some(128 * 1024),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            // Partition 0: 3 × 64 = 192 rows (colocated at end of 3rd batch).
+            writer.write_batch(&make_batch(0, 64)).await.unwrap();
+            writer.write_batch(&make_batch(64, 64)).await.unwrap();
+            writer.prepare_for_flush();
+            writer.write_batch(&make_batch(128, 64)).await.unwrap();
+            // Partition 1: 64 rows.
+            writer.prepare_for_flush();
+            writer.write_batch(&make_batch(192, 64)).await.unwrap();
+            writer.finish().await.unwrap();
+
+            let file_size = store.size(&obj_path).await.unwrap();
+            let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+            let mut reader = FileReader::try_open(
+                sched
+                    .open_file(&obj_path, &CachedFileSize::new(file_size))
+                    .await
+                    .unwrap(),
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+
+            // Verify on-disk metadata: `_rowid` has 1 exact page [0..192] for partition 0,
+            // and `vector` has >= 2 pages summing to [0..192] with total span < 8 MiB!
+            let rowid_pages: Vec<u64> = reader.metadata().column_infos[0]
+                .page_infos
+                .iter()
+                .map(|p| p.num_rows)
+                .collect();
+            let vec_pages: Vec<u64> = reader.metadata().column_infos[1]
+                .page_infos
+                .iter()
+                .map(|p| p.num_rows)
+                .collect();
+            assert_eq!(rowid_pages, vec![192, 64], "version={version}");
+            assert!(
+                vec_pages.len() >= 3 && vec_pages[..vec_pages.len() - 1].iter().sum::<u64>() == 192,
+                "version={version}: expected >= 2 vector pages for partition 0, got {vec_pages:?}"
+            );
+
+            // On v2.3, explicitly verify the vector pages actually used v2.3 compression
+            // (ByteStreamSplit + LZ4 or ShiftedBitpacking, not uncompressed Flat).
+            if version == ConcreteFileVersion::V2_3 {
+                let first_vec_page = &reader.metadata().column_infos[1].page_infos[0];
+                let PageEncoding::Planar(layout) = &first_vec_page.encoding else {
+                    panic!(
+                        "v2.3 expected planar encoding, got {:?}",
+                        first_vec_page.encoding
+                    );
+                };
+                let mut enc = match layout.values.as_ref().unwrap().codec.as_ref() {
+                    Some(pb23::value_plane::Codec::Chunked(v)) => v.compression.as_ref().unwrap(),
+                    Some(pb23::value_plane::Codec::Zipped(v)) => v.compression.as_ref().unwrap(),
+                    other => panic!("unexpected v2.3 value plane: {other:?}"),
+                };
+                while let Some(Compression::FixedSizeList(list)) = &enc.compression {
+                    enc = list.values.as_deref().unwrap();
+                }
+                match enc.compression.as_ref().unwrap() {
+                    Compression::General(g) => {
+                        assert!(
+                            matches!(
+                                g.values.as_deref().and_then(|v| v.compression.as_ref()),
+                                Some(Compression::ByteStreamSplit(_))
+                            ),
+                            "v2.3 vector page must use ByteStreamSplit, got {:?}",
+                            g.values
+                        );
+                        assert_eq!(
+                            g.compression.as_ref().unwrap().scheme(),
+                            lance_encoding::format::metadata::CompressionScheme::Lz4
+                        );
+                    }
+                    Compression::ShiftedBitpacking(s) => {
+                        assert!(
+                            s.compressed_bits_per_value < s.uncompressed_bits_per_value,
+                            "v2.3 ShiftedBitpacking must compress values, got {s:?}"
+                        );
+                    }
+                    other => {
+                        panic!("v2.3 expected General(BSS+LZ4) or ShiftedBitpacking, got {other:?}")
+                    }
+                }
+            }
+
+            let expected_span = expected_partition_span(&reader, 0..192);
+            assert!(
+                expected_span.end - expected_span.start < 8 * 1024 * 1024,
+                "expected < 8 MiB span, got {:?}",
+                expected_span
+            );
+
+            // Attach post-open range recorder.
+            let submitted = Arc::new(std::sync::Mutex::new(Vec::<Vec<Range<u64>>>::new()));
+            reader.core.scheduler = Arc::new(RangeRecordingIo {
+                inner: reader.core.scheduler.clone(),
+                submitted: submitted.clone(),
+            });
+
+            // Baseline (single-GET disabled)
+            // SAFETY: Serialized via ENV_LOCK in this test module.
+            unsafe {
+                std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "0");
+            }
+            let base: Vec<RecordBatch> = reader
+                .read_stream(
+                    ReadBatchParams::Range(0..192),
+                    192,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+
+            // Single-GET enabled under FileReaderOptions::default() (8 MiB cap)
+            submitted.lock().unwrap().clear();
+            // SAFETY: Serialized via ENV_LOCK in this test module.
+            unsafe {
+                std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "1");
+            }
+            let sg: Vec<RecordBatch> = reader
+                .read_stream(
+                    ReadBatchParams::Range(0..192),
+                    192,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            // SAFETY: Serialized via ENV_LOCK in this test module.
+            unsafe {
+                std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
+            }
+
+            let recorded = submitted.lock().unwrap().clone();
+            assert_eq!(
+                recorded,
+                vec![vec![expected_span.clone()]],
+                "version={version}: expected strictly 1 post-open data GET covering exact span"
+            );
+            let base_cat =
+                arrow_select::concat::concat_batches(base[0].schema_ref(), &base).unwrap();
+            let sg_cat = arrow_select::concat::concat_batches(sg[0].schema_ref(), &sg).unwrap();
+            assert_eq!(base_cat, sg_cat, "version={version}: parity mismatch");
+        }
+
+        // Part 2: ~9 MiB single-partition span (`2,304 × 1024-d f32` = 9.0 MiB vector + 18 KiB rowid).
+        // Must cleanly FALL BACK under `FileReaderOptions::default()` (8 MiB cap), and hit 1 GET
+        // when caller configures `read_chunk_size = 16 MiB`.
+        let path_9m = dir.join("multipage_9mib_v22.lance");
+        let obj_9m = ObjPath::from(path_9m.to_str().unwrap());
+        let mut writer = crate::versions::create_writer(
+            ConcreteFileVersion::V2_2,
+            store.create(&obj_9m).await.unwrap(),
+            lance_schema.clone(),
+            FileWriterOptions {
+                data_cache_bytes: Some(3 * 1024 * 1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 3 × 768 = 2,304 rows (each batch is 3.0 MiB vector -> 3 vector pages, 1 `_rowid` page).
+        writer.write_batch(&make_batch(0, 768)).await.unwrap();
+        writer.write_batch(&make_batch(768, 768)).await.unwrap();
+        writer.prepare_for_flush();
+        writer.write_batch(&make_batch(1536, 768)).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let file_size = store.size(&obj_9m).await.unwrap();
+        for (label, read_chunk_size, expect_single_get) in [
+            ("default_8mib_fallback", 8 * 1024 * 1024u64, false),
+            ("raised_16mib_hit", 16 * 1024 * 1024u64, true),
+        ] {
+            let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+            let mut reader = FileReader::try_open(
+                sched
+                    .open_file(&obj_9m, &CachedFileSize::new(file_size))
+                    .await
+                    .unwrap(),
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                FileReaderOptions {
+                    read_chunk_size,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(reader.metadata().column_infos[0].page_infos.len(), 1);
+            assert!(reader.metadata().column_infos[1].page_infos.len() >= 2);
+            let span_9m = expected_partition_span(&reader, 0..2304);
+            assert!(
+                span_9m.end - span_9m.start > 8 * 1024 * 1024
+                    && span_9m.end - span_9m.start < 16 * 1024 * 1024,
+                "expected ~9 MiB span, got {:?}",
+                span_9m
+            );
+
+            let submitted = Arc::new(std::sync::Mutex::new(Vec::<Vec<Range<u64>>>::new()));
+            reader.core.scheduler = Arc::new(RangeRecordingIo {
+                inner: reader.core.scheduler.clone(),
+                submitted: submitted.clone(),
+            });
+
+            // SAFETY: Serialized via ENV_LOCK in this test module.
+            unsafe {
+                std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "0");
+            }
+            let base: Vec<RecordBatch> = reader
+                .read_stream(
+                    ReadBatchParams::Range(0..2304),
+                    2304,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+
+            submitted.lock().unwrap().clear();
+            // SAFETY: Serialized via ENV_LOCK in this test module.
+            unsafe {
+                std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "1");
+            }
+            let sg: Vec<RecordBatch> = reader
+                .read_stream(
+                    ReadBatchParams::Range(0..2304),
+                    2304,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            // SAFETY: Serialized via ENV_LOCK in this test module.
+            unsafe {
+                std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
+            }
+
+            let recorded = submitted.lock().unwrap().clone();
+            if expect_single_get {
+                assert_eq!(
+                    recorded,
+                    vec![vec![span_9m.clone()]],
+                    "{label}: expected strictly 1 single-GET submission"
+                );
+            } else {
+                assert_ne!(
+                    recorded,
+                    vec![vec![span_9m.clone()]],
+                    "{label}: 9 MiB span must fall back under default 8 MiB read_chunk_size"
+                );
+            }
+            let base_cat =
+                arrow_select::concat::concat_batches(base[0].schema_ref(), &base).unwrap();
+            let sg_cat = arrow_select::concat::concat_batches(sg[0].schema_ref(), &sg).unwrap();
+            assert_eq!(base_cat, sg_cat, "{label}: parity mismatch");
+        }
     }
 }

@@ -430,6 +430,24 @@ provided original view to bypass that cache, while retaining authorization and
 observation wrappers in the chain. Inline, Packed, Dedicated, and Managed
 payloads continue through the regular wrapping path.
 
+### Maintenance and cloning with registered external blobs
+
+Keep the table's `.lance` data files, deletion files, and `_indices/` in its
+primary storage (`base_id: None`). Register prefixes outside the directories Lance
+uses for table storage as read-only references to externally owned objects.
+Blob v2 descriptors reference the registered base, the object path, and any byte
+range supplied at write time.
+
+Compaction preserves these references while rewriting the table's data files
+without reading the external payloads. A deep clone copies the table's files
+into its own primary storage and preserves the registered external base mappings.
+The clone still reads the payloads from the same external objects. When reopening
+the clone, grant read access to each registered prefix outside the clone's root.
+
+`cleanup_old_versions` reclaims obsolete table files and leaves external objects
+untouched. Keep each registered prefix and its payloads available as long as a
+retained version or clone references them.
+
 ### Example: packed external blobs (single container file)
 
 ```python

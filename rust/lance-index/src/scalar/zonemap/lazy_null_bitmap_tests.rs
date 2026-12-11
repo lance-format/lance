@@ -1076,9 +1076,10 @@ async fn test_reopen_before_maintenance_preserves_old_and_clears_refreshed_nulls
     )
     .await
     .unwrap();
-    assert_eq!(fri_merged.zones.len(), 1);
-    assert_eq!(fri_merged.zones[0].bound.length, 2);
-    assert_eq!(fri_merged.zones[0].null_count, 0);
+    let fri_zones = fri_merged.zones();
+    assert_eq!(fri_zones.len(), 1);
+    assert_eq!(fri_zones[0].bound.length, 2);
+    assert_eq!(fri_zones[0].null_count, 0);
 }
 
 #[tokio::test]

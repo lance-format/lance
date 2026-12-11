@@ -568,6 +568,12 @@ impl StructuralFileSink {
         Ok(())
     }
 
+    pub(crate) fn disable_page_buffer_tail_deferral(&mut self) {
+        if let Some(tail) = &mut self.page_buffer_tail {
+            tail.disable_deferral();
+        }
+    }
+
     pub async fn write_global_buffers(
         &mut self,
         descriptor: pb::FileDescriptor,
@@ -985,6 +991,30 @@ impl EncodingPipeline {
         pages_pending: bool,
         eager: bool,
     ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+        self.schedule_batch_inner(batch, sink, pages_pending, eager, false)
+            .await
+    }
+
+    pub(crate) async fn schedule_batch_flushing_tail(
+        &mut self,
+        batch: &RecordBatch,
+        sink: &mut StructuralFileSink,
+        pages_pending: bool,
+        eager: bool,
+        flush_tail_before_write: bool,
+    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+        self.schedule_batch_inner(batch, sink, pages_pending, eager, flush_tail_before_write)
+            .await
+    }
+
+    async fn schedule_batch_inner(
+        &mut self,
+        batch: &RecordBatch,
+        sink: &mut StructuralFileSink,
+        pages_pending: bool,
+        eager: bool,
+        flush_tail_before_write: bool,
+    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
         sink.check_no_active_gbo_stream()?;
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
@@ -1016,6 +1046,11 @@ impl EncodingPipeline {
         // exactly what the encoder writes.
         let field_arrays = Self::field_arrays_from_indices(schema, batch, resolved_indices)?;
         self.verify_nullability(&field_arrays)?;
+
+        if flush_tail_before_write {
+            sink.flush_page_buffer_tail().await?;
+            sink.disable_page_buffer_tail_deferral();
+        }
 
         let mut external_buffers =
             OutOfLineBuffers::new(sink.tell().await?, PAGE_BUFFER_ALIGNMENT as u64);
@@ -1857,7 +1892,12 @@ mod eager_tests {
         .unwrap();
         writer.prepare_for_flush();
         writer.write_batch(&batch).await.unwrap();
-        assert!(writer.tell().await.unwrap() > 0);
+        let pos_before_finish = writer.tell().await.unwrap();
+        assert!(pos_before_finish > 0);
+        assert!(
+            writer.pending_encoded_bytes(pos_before_finish) > 0,
+            "final-batch prepare_for_flush() must leave page-buffer tail pending until finish()"
+        );
 
         // Fail once during finish()'s page-buffer tail flush.
         fail_next_write.store(true, Ordering::Release);
