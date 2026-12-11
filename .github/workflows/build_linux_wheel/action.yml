@@ -3,7 +3,7 @@ name: build-linux-wheel
 description: "Build a manylinux wheel for lance"
 inputs:
   python-minor-version:
-    description: "Python minor version (11 or newer)"
+    description: "11, 12, 13, 14"
     required: true
   args:
     description: "--release"
