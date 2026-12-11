@@ -47,6 +47,13 @@ impl PartialEq for ExactCandidate {
 
 impl Eq for ExactCandidate {}
 
+enum ExactPartitionCandidates {
+    // Address cursors keep compact candidates. Stable ordering must retain the
+    // stored identifier and any coordinate separately from its ranking key.
+    Addresses(FtsSearchResults<(u64, f32)>),
+    StableRows(FtsSearchResults<ExactCandidate>),
+}
+
 fn push_exact_candidate(
     ranked: &mut BinaryHeap<Reverse<ExactCandidate>>,
     mut candidate: ExactCandidate,
@@ -1221,7 +1228,7 @@ impl InvertedIndex {
         stable_order: bool,
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         memory: Option<Arc<FtsSearchMemory>>,
-        output: impl FnMut(ScoredDoc, u64) -> T + Send,
+        mut output: impl FnMut(ScoredDoc, u64) -> T + Send,
     ) -> Result<FtsSearchResults<T>> {
         let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
         let shared_norm_addends = SharedNormAddends::default();
@@ -1569,14 +1576,22 @@ impl InvertedIndex {
                                     candidate_memory,
                                     idf_memory,
                                 )?;
-                                let (mut resolved, resolved_memory) =
-                                    FtsSearchResults::with_capacity(
+                                let mut addresses = FtsSearchResults::unaccounted(Vec::new());
+                                let mut stable_rows = FtsSearchResults::unaccounted(Vec::new());
+                                if stable_order {
+                                    stable_rows = FtsSearchResults::with_capacity(
                                         scored.len(),
                                         memory.as_deref(),
-                                    )?
-                                    .into_parts();
+                                    )?;
+                                } else {
+                                    addresses = FtsSearchResults::with_capacity(
+                                        scored.len(),
+                                        memory.as_deref(),
+                                    )?;
+                                }
+                                let (mut stable_rows, stable_memory) = stable_rows.into_parts();
                                 reserve_bytes(
-                                    resolved_memory.reservation(),
+                                    stable_memory.reservation(),
                                     scored
                                         .len()
                                         .saturating_mul(coordinates.len())
@@ -1601,20 +1616,21 @@ impl InvertedIndex {
                                     {
                                         continue;
                                     }
-                                    let output_id = if stable_order {
+                                    if !stable_order {
+                                        addresses.rows.push((tie_key, score));
+                                        continue;
+                                    }
+                                    let output_id =
                                         address_projection.address(doc_id).ok_or_else(|| {
                                             Error::internal(
                                                 "FTS ranked document lacks a stored identifier",
                                             )
-                                        })?
-                                    } else {
-                                        tie_key
-                                    };
+                                        })?;
                                     let doc_index = coordinates
                                         .iter()
                                         .map(|column| column.value(doc_id.as_usize()))
                                         .collect();
-                                    resolved.push(ExactCandidate {
+                                    stable_rows.push(ExactCandidate {
                                         rank: RankedScoredDoc(ScoredDoc::with_doc_index(
                                             tie_key, doc_index, score,
                                         )),
@@ -1622,11 +1638,14 @@ impl InvertedIndex {
                                         coordinate_charge: None,
                                     });
                                 }
-                                if !resolved.is_empty() {
-                                    results.rows.push(FtsSearchResults::from_parts(
-                                        resolved,
-                                        resolved_memory,
+                                if !stable_rows.is_empty() {
+                                    results.rows.push(ExactPartitionCandidates::StableRows(
+                                        FtsSearchResults::from_parts(stable_rows, stable_memory),
                                     ));
+                                } else if !addresses.is_empty() {
+                                    results
+                                        .rows
+                                        .push(ExactPartitionCandidates::Addresses(addresses));
                                 }
                             }
                             Result::Ok(results)
@@ -1638,18 +1657,52 @@ impl InvertedIndex {
             })
             .collect::<Vec<_>>();
 
-        let mut ranked = FtsRankedDocumentHeap::new(limit, memory.as_deref());
+        let mut ranked_addresses = BinaryHeap::new();
+        let address_memory = memory
+            .as_deref()
+            .filter(|_| !stable_order)
+            .map(FtsSearchMemory::reservation);
+        let mut ranked_rows =
+            FtsRankedDocumentHeap::new(limit, memory.as_deref().filter(|_| stable_order));
         let mut parts = stream::iter(parts).buffer_unordered(buffered_chunks);
         while let Some(results) = parts.try_next().await? {
             let (results, _batch_memory) = results.into_parts();
             for scored in results {
-                let (scored, scored_memory) = scored.into_parts();
-                for candidate in scored {
-                    ranked.push_candidate(candidate, scored_memory.reservation())?;
+                match scored {
+                    ExactPartitionCandidates::Addresses(scored) => {
+                        let (scored, _scored_memory) = scored.into_parts();
+                        for (row_addr, score) in scored {
+                            push_scored_key(
+                                &mut ranked_addresses,
+                                limit,
+                                row_addr,
+                                score,
+                                address_memory.as_ref(),
+                            )?;
+                        }
+                    }
+                    ExactPartitionCandidates::StableRows(scored) => {
+                        let (scored, scored_memory) = scored.into_parts();
+                        for candidate in scored {
+                            ranked_rows.push_candidate(candidate, scored_memory.reservation())?;
+                        }
+                    }
                 }
             }
         }
-        ranked.into_results(output)
+        if stable_order {
+            ranked_rows.into_results(output)
+        } else {
+            FtsSearchResults::collect(
+                ranked_addresses.into_sorted_vec().into_iter().map(
+                    |Reverse(RankedScoredDoc(doc))| {
+                        let row_addr = doc.row_id;
+                        output(doc, row_addr)
+                    },
+                ),
+                memory.as_deref(),
+            )
+        }
     }
 
     // This is the boundary between query preparation and final document search;
