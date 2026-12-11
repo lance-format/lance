@@ -12,7 +12,7 @@ use lance_io::object_store::{
     StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri, normalized_storage_location,
     parse_base_scoped_key, storage_prefix_match,
 };
-use lance_table::format::{BasePath, DeletionFile, IndexMetadata, Manifest};
+use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manifest};
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
 use object_store::path::Path;
 
@@ -121,7 +121,11 @@ impl TableState {
             return Ok(BaseBinding::External(None));
         }
         Err(Error::invalid_input(format!(
-            "Storage base {uri} is outside dataset {}; authorize its prefix with base_store_params",
+            "Storage base {uri} is outside dataset {}; authorize its prefix with base_store_params. \
+             Starting in Lance v16, registered bases outside the table root, including shallow clone \
+             sources, require an explicit prefix grant by default. \
+             For physical branch paths, open the table root URI with a branch selector. \
+             For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters.",
             root.uri
         )))
     }
@@ -367,6 +371,18 @@ impl TableView<'_> {
             }
             None => Ok(self.state.base.clone().join(DATA_DIR)),
         }
+    }
+
+    /// Resolve the data file's object store and complete key without opening it.
+    #[doc(hidden)]
+    pub async fn resolve_data_file_location(
+        &self,
+        file: &DataFile,
+    ) -> Result<(Arc<ObjectStore>, Path)> {
+        let directory = self.data_file_dir_for_base(file.base_id)?;
+        let store = self.object_store(file.base_id).await?;
+        let path = file.path_in(directory, &store);
+        Ok((store, path))
     }
 
     pub fn dataset_dir_for_deletion(&self, deletion_file: &DeletionFile) -> Result<Path> {

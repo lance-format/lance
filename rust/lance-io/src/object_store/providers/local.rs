@@ -185,6 +185,7 @@ impl ObjectStoreProvider for FileStoreProvider {
                 },
                 Arc::downgrade(&inner),
             )),
+            opendal_path_encoding: None,
             commit_handler_type: cfg!(windows)
                 .then(|| (CommitHandlerType::Rename, Arc::downgrade(&inner))),
             inner,

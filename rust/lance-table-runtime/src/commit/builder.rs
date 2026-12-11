@@ -482,8 +482,11 @@ impl<'a> CommitBuilder<'a> {
     ///
     /// A committed append is matched by its stored property, including appends
     /// written before this option was introduced. Every writer submitting the
-    /// logical append concurrently must use the option. This is for individual,
-    /// non-detached appends to an existing dataset.
+    /// logical append concurrently must use the option. This is for individual
+    /// and batched, non-detached appends to an existing dataset. A batch
+    /// commit merges its transactions into one keyed append, so every
+    /// transaction in the batch must carry the property with the same value,
+    /// identifying the whole batch as one logical append.
     ///
     /// ```
     /// # use lance_table_runtime::CommitBuilder;
@@ -1074,6 +1077,15 @@ impl<'a> CommitBuilder<'a> {
     ///   Only works for append transactions right now. Other kinds of transactions
     ///   will be supported in the future.
     /// </div>
+    ///
+    /// Without [`Self::with_append_idempotency_property`], a re-submission of
+    /// the same transactions after an ambiguous outcome (a lost response or a
+    /// timeout that fired after the manifest landed) appends every fragment a
+    /// second time. With the property set, the merged append is keyed like an
+    /// individual append: every transaction in the batch must carry the
+    /// property with the same nonempty value identifying the batch, and a
+    /// re-submission reports the winning version with
+    /// [`Error::append_already_committed_version`] instead of duplicating.
     pub async fn execute_batch(self, transactions: Vec<Transaction>) -> Result<BatchCommitResult> {
         self.execute_batch_with_lifecycle(transactions, None).await
     }
@@ -1084,11 +1096,6 @@ impl<'a> CommitBuilder<'a> {
         transactions: Vec<Transaction>,
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<BatchCommitResult> {
-        if self.append_idempotency_property.is_some() {
-            return Err(Error::invalid_input(
-                "append idempotency requires an individual Append transaction",
-            ));
-        }
         if transactions.is_empty() {
             return Err(Error::invalid_input_source(
                 "No transactions to commit".into(),
@@ -1107,8 +1114,52 @@ impl<'a> CommitBuilder<'a> {
             ensure_prepared_on_published(tx)?;
         }
 
+        // A keyed batch extends the keyed-append mechanism to the merged
+        // transaction: a retry after an ambiguous outcome re-submits the same
+        // logical batch, and the commit loop recognizes it by the forwarded
+        // property instead of appending every fragment a second time.
+        let mut batch_key: Option<(&str, &str)> = None;
+        if let Some(property) = self.append_idempotency_property.as_deref() {
+            if self.detached
+                || transactions
+                    .iter()
+                    .any(|t| t.read_version == 0 || is_detached_version(t.read_version))
+            {
+                return Err(Error::invalid_input(
+                    "append idempotency requires a non-detached Append based on an existing version",
+                ));
+            }
+            for transaction in &transactions {
+                let submitted = transaction
+                    .transaction_properties
+                    .as_deref()
+                    .and_then(|properties| properties.get(property))
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "append idempotency requires a nonempty transaction property \
+                             {property:?} on every transaction in the batch"
+                        ))
+                    })?;
+                match batch_key {
+                    None => batch_key = Some((property, submitted)),
+                    Some((_, value)) if value != submitted => {
+                        return Err(Error::invalid_input(format!(
+                            "append idempotency keys one logical batch, but transactions \
+                             carry conflicting values {value:?} and {submitted:?} for \
+                             property {property:?}"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
         let read_version = transactions.iter().map(|t| t.read_version).min().unwrap();
 
+        let transaction_properties = batch_key.map(|(property, value)| {
+            Arc::new(HashMap::from([(property.to_string(), value.to_string())]))
+        });
         let merged = Transaction {
             uuid: uuid::Uuid::new_v4().hyphenated().to_string(),
             operation: Operation::Append {
@@ -1122,7 +1173,7 @@ impl<'a> CommitBuilder<'a> {
             },
             read_version,
             tag: None,
-            transaction_properties: None,
+            transaction_properties,
         };
         let dataset = self
             .execute_with_lifecycle(merged.clone(), lifecycle)
@@ -1201,6 +1252,11 @@ pub fn validate_commit_handler_override(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::record_batch;
+    use rstest::rstest;
+
+    use crate::{InsertBuilder, WriteMode, WriteParams};
+
     use super::*;
 
     #[test]
@@ -1218,5 +1274,85 @@ mod tests {
             super::super::retry::DEFAULT_COMMIT_RETRY_TIMEOUT,
             Duration::from_secs(30)
         );
+    }
+
+    async fn stage_append_batch(keys: [Option<&str>; 2]) -> (Table, Vec<Transaction>) {
+        let table = InsertBuilder::new("memory://")
+            .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
+            .await
+            .unwrap();
+        let mut transactions = Vec::with_capacity(keys.len());
+        for (key, value) in keys.into_iter().zip([1, 2]) {
+            let params = WriteParams {
+                mode: WriteMode::Append,
+                transaction_properties: key
+                    .map(|key| Arc::new(HashMap::from([("job".to_string(), key.to_string())]))),
+                ..Default::default()
+            };
+            let rows = record_batch!(("id", Int32, [value])).unwrap();
+            let transaction = InsertBuilder::new(table.clone())
+                .with_params(&params)
+                .execute_uncommitted(vec![rows])
+                .await
+                .unwrap();
+            transactions.push(transaction);
+        }
+        (table, transactions)
+    }
+
+    #[tokio::test]
+    async fn test_execute_batch_retry_with_idempotency_key_is_deduplicated() {
+        let (table, batch) = stage_append_batch([Some("batch-1"); 2]).await;
+        let first = CommitBuilder::new(table.clone())
+            .with_append_idempotency_property("job")
+            .execute_batch(batch.clone())
+            .await
+            .expect("first submission commits");
+        assert_eq!(first.table.manifest.version, 2);
+        assert_eq!(first.table.fragments().len(), 3);
+        assert_eq!(first.table.count_rows().await.unwrap(), 3);
+        assert_eq!(
+            first.merged.transaction_properties.as_ref().unwrap()["job"],
+            "batch-1"
+        );
+
+        let Err(error) = CommitBuilder::new(table)
+            .with_append_idempotency_property("job")
+            .execute_batch(batch)
+            .await
+        else {
+            panic!("replaying a keyed batch must report the existing commit");
+        };
+        assert_eq!(error.append_already_committed_version(), Some(2), "{error}");
+
+        let mut latest = first.table;
+        latest.checkout_latest().await.unwrap();
+        assert_eq!(latest.manifest.version, 2);
+        assert_eq!(latest.fragments().len(), 3);
+        assert_eq!(latest.count_rows().await.unwrap(), 3);
+    }
+
+    #[rstest]
+    #[case::missing(None, "nonempty transaction property")]
+    #[case::empty(Some(""), "nonempty transaction property")]
+    #[case::conflicting(Some("batch-2"), "conflicting values")]
+    #[tokio::test]
+    async fn test_execute_batch_rejects_invalid_later_idempotency_key(
+        #[case] key: Option<&str>,
+        #[case] message: &str,
+    ) {
+        let (mut table, batch) = stage_append_batch([Some("batch-1"), key]).await;
+        let Err(error) = CommitBuilder::new(table.clone())
+            .with_append_idempotency_property("job")
+            .execute_batch(batch)
+            .await
+        else {
+            panic!("a batch with incompatible keys must fail");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(message), "{error}");
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.manifest.version, 1);
     }
 }

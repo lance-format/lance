@@ -12,8 +12,10 @@ use crate::compression_config::{AlpMode, BssMode, CompressionFieldParams};
 use crate::encodings::logical::primitive::miniblock::{
     MAX_MINIBLOCK_BYTES, MAX_MINIBLOCK_VALUES, MiniBlockCompressed, MiniBlockCompressionContext,
 };
-use crate::encodings::physical::alp::{AlpMiniBlockEncoder, should_use_alp};
-use crate::encodings::physical::block::CompressionConfig;
+use crate::encodings::physical::alp::{AlpMiniBlockEncoder, alp_sample_applicable, should_use_alp};
+use crate::encodings::physical::block::{
+    CompressionConfig, CompressionScheme, GeneralBufferCompressor,
+};
 use crate::encodings::physical::byte_stream_split::{ByteStreamSplitEncoder, should_use_bss};
 use crate::encodings::physical::rle::{RleEncoder, select_run_length_width};
 use crate::format::metadata::CompressiveEncoding;
@@ -25,13 +27,32 @@ pub enum ListLeafCodec {
     ByteStreamSplit(CompressionConfig),
 }
 
+/// Largest row that may use the default float split. Rows wider than 4 KiB use
+/// two-row chunks, so at this cap a random read decodes up to 64 KiB for one row.
+const DEFAULT_SPLIT_MAX_ROW_BYTES: u64 = 32 * 1024;
+/// Smallest leaf payload that may use the default float split. Small pages keep
+/// raw values, so short appends do not pay for a compression trial.
+const DEFAULT_SPLIT_MIN_PAGE_BYTES: usize = 64 * 1024;
+/// The default float split is only tried when the probed chunks compress to at
+/// most this percentage of their raw size.
+const DEFAULT_SPLIT_MAX_PROBE_PERCENT: usize = 80;
+
 impl FixedSizeListValues<'_> {
+    /// Leaf codecs to try for this page.
+    ///
+    /// With an explicit `lz4` or `zstd` scheme, only ByteStreamSplit is tried.
+    /// Otherwise RLE and ALP come first when their estimates apply. For a float
+    /// leaf whose BSS mode is not off, ByteStreamSplit + LZ4 follows as the
+    /// default split if [`Self::probe_default_split`] finds it worthwhile. The
+    /// caller tries the default split only when no earlier codec produced a
+    /// candidate.
     pub(crate) fn miniblock_leaf_codecs(
         &self,
         data_type: &DataType,
         params: &CompressionFieldParams,
         flat_is_chunked: bool,
-    ) -> impl Iterator<Item = ListLeafCodec> {
+        context: MiniBlockCompressionContext,
+    ) -> Result<impl Iterator<Item = ListLeafCodec> + use<>> {
         let mut leaf_type = data_type;
         while let DataType::FixedSizeList(child, _) = leaf_type {
             leaf_type = child.data_type();
@@ -46,21 +67,67 @@ impl FixedSizeListValues<'_> {
                 .ok()
                 .filter(|_| bss)
                 .map(|scheme| CompressionConfig::new(scheme, params.compression_level));
-            [config.map(ListLeafCodec::ByteStreamSplit), None]
+            [config.map(ListLeafCodec::ByteStreamSplit), None, None]
         } else {
+            let is_float = matches!(leaf_type, DataType::Float32 | DataType::Float64);
+            let split_allowed = cfg!(feature = "lz4")
+                && is_float
+                && params.bss != Some(BssMode::Off)
+                && self.fits_default_split();
+            let split = if split_allowed {
+                self.probe_default_split(context)?
+            } else {
+                None
+            };
             let alp_mode = params.alp.unwrap_or(AlpMode::Auto);
-            let alp = cfg!(feature = "bitpacking")
-                && matches!(leaf_type, DataType::Float32 | DataType::Float64)
-                && should_use_alp(&self.leaf, alp_mode);
+            let mut alp =
+                cfg!(feature = "bitpacking") && is_float && should_use_alp(&self.leaf, alp_mode);
+            // The entropy gate also admits widened f16/bf16 values, which ALP then
+            // rejects for the whole page. When the split already pays off, keep ALP
+            // only if its own sample estimate wins, so such pages offer the split
+            // alone and can take the parallel path.
+            if alp && split.is_some() && alp_mode == AlpMode::Auto {
+                alp = alp_sample_applicable(&self.leaf, self.shape.dimension() as usize);
+            }
             let rle = !(alp && alp_mode == AlpMode::On)
                 && rle_is_applicable(&self.leaf, params)
                     .is_some_and(|raw| rle_payload_lower_bound(&self.leaf) < raw);
             [
                 rle.then_some(ListLeafCodec::Rle),
                 alp.then_some(ListLeafCodec::Alp),
+                split.map(ListLeafCodec::ByteStreamSplit),
             ]
         };
-        candidates.into_iter().flatten()
+        Ok(candidates.into_iter().flatten())
+    }
+
+    fn fits_default_split(&self) -> bool {
+        let row_bytes = self.shape.dimension() * (self.leaf.bits_per_value / 8);
+        row_bytes <= DEFAULT_SPLIT_MAX_ROW_BYTES
+            && self.leaf.data.len() >= DEFAULT_SPLIT_MIN_PAGE_BYTES
+    }
+
+    /// Compress a few planned chunks with ByteStreamSplit + LZ4 and return the
+    /// config when they shrink by at least 20%. The probe reads at most 32 KiB,
+    /// which separates low-precision or structured floats from full-precision
+    /// noise without compressing the page.
+    fn probe_default_split(
+        &self,
+        context: MiniBlockCompressionContext,
+    ) -> Result<Option<CompressionConfig>> {
+        let config = CompressionConfig::new(CompressionScheme::Lz4, None);
+        let Some((rows, dimension)) =
+            self.plan_miniblock_leaf_rows(ListLeafCodec::ByteStreamSplit(config), context)?
+        else {
+            return Ok(None);
+        };
+        let compressor = GeneralBufferCompressor::get_compressor(config)?;
+        let (raw_bytes, compressed_bytes) =
+            ByteStreamSplitEncoder::new(self.leaf.bits_per_value as usize)
+                .probe_rows_with_general(&self.leaf, rows, dimension, compressor.as_ref())?;
+        let worthwhile =
+            raw_bytes > 0 && compressed_bytes * 100 <= raw_bytes * DEFAULT_SPLIT_MAX_PROBE_PERCENT;
+        Ok(worthwhile.then_some(config))
     }
 
     pub(crate) fn plan_miniblock_leaf_rows(

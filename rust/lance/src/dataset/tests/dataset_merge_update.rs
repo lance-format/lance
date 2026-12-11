@@ -2351,27 +2351,42 @@ async fn test_merge_insert_map_value_reorder_preserves_values(
     assert_eq!(values["b"].as_primitive::<Int32Type>().value(0), 400);
 }
 
-/// With stable row ids, updating a top-level struct column keeps a scalar index on a
-/// nested child field correct. The update API rejects nested column references, so a
-/// nested field can only be changed by setting its whole struct column; that update must
-/// not wrongly extend the child-field index over the rewritten fragment (which would
-/// leave the updated value unscanned and silently dropped).
+/// With stable row ids, an update of a struct column keeps scalar indices on its
+/// nested fields correct. Assigning the whole column rewrites every field under it,
+/// so neither index may be extended over the rewritten fragment, which would leave
+/// the updated values unscanned and silently dropped. Assigning `s.x` rewrites only
+/// `x`, so an index on `s.y` that follows stable row ids keeps covering the moved
+/// rows, including one where `s` was null and its unassigned fields stay null.
+#[rstest]
+#[case::whole_column("id = 2", "s", "named_struct('x', 999, 'y', s.y)", false)]
+#[case::nested_field("id IN (2, 4)", "s.x", "999", true)]
 #[tokio::test]
-async fn test_update_struct_column_keeps_nested_index() {
-    let struct_fields = Fields::from(vec![ArrowField::new("x", DataType::Int32, true)]);
+async fn test_update_struct_column_keeps_nested_index(
+    #[case] filter: &str,
+    #[case] column: &str,
+    #[case] value: &str,
+    #[case] sibling_index_follows: bool,
+) {
+    let struct_fields = Fields::from(vec![
+        ArrowField::new("x", DataType::Int32, true),
+        ArrowField::new("y", DataType::Int32, true),
+    ]);
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("s", DataType::Struct(struct_fields.clone()), true),
     ]));
     let s_arr = StructArray::new(
         struct_fields.clone(),
-        vec![Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef],
-        None,
+        vec![
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![100, 200, 300, 400])) as ArrayRef,
+        ],
+        Some(vec![true, true, true, false].into()),
     );
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef,
             Arc::new(s_arr) as ArrayRef,
         ],
     )
@@ -2379,7 +2394,7 @@ async fn test_update_struct_column_keeps_nested_index() {
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
     let mut dataset = Dataset::write(
         reader,
-        "memory://test_update_nested_index",
+        "memory://",
         Some(WriteParams {
             enable_stable_row_ids: true,
             ..Default::default()
@@ -2387,83 +2402,97 @@ async fn test_update_struct_column_keeps_nested_index() {
     )
     .await
     .unwrap();
-
-    // BTree index on the NESTED field `s.x`.
-    dataset
-        .create_index(
-            &["s.x"],
+    // A BTree segment from before they stored row addresses follows stable row
+    // ids into the rewritten fragment, unless the update modified its field. On a
+    // single fragment written with stable row ids, addresses equal row ids.
+    for (name, field) in [("x_idx", "s.x"), ("y_idx", "s.y")] {
+        let segment = crate::index::CreateIndexBuilder::new(
+            &mut dataset,
+            &[field],
             IndexType::BTree,
-            None,
             &ScalarIndexParams::default(),
-            false,
         )
+        .name(name.to_string())
+        .execute_uncommitted()
         .await
         .unwrap();
+        dataset
+            .commit_existing_index_segments(
+                name,
+                field,
+                vec![crate::utils::test::as_legacy_row_id_segment(segment)],
+            )
+            .await
+            .unwrap();
+    }
 
-    let pre = dataset
-        .scan()
-        .filter("s.x = 20")
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
-    assert_eq!(pre.num_rows(), 1, "precondition: s.x=20 should match id=2");
+    // Ids matching `filter`, read through the indices and by a full scan.
+    async fn ids(dataset: &Dataset, filter: &str) -> Vec<i32> {
+        let mut results = Vec::new();
+        for use_scalar_index in [true, false] {
+            let batch = dataset
+                .scan()
+                .filter(filter)
+                .unwrap()
+                .use_scalar_index(use_scalar_index)
+                .try_into_batch()
+                .await
+                .unwrap();
+            let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            results.push(ids);
+        }
+        assert_eq!(
+            results[0], results[1],
+            "index and full scan disagree on {filter}"
+        );
+        results.remove(0)
+    }
+    assert_eq!(ids(&dataset, "s.x = 20").await, [2]);
+    assert_eq!(ids(&dataset, "s.y = 400").await, Vec::<i32>::new());
 
-    // Nested column references are rejected by `set`, so update the whole struct column
-    // `s` for id=2, changing s.x 20 -> 999.
-    let update_result = UpdateBuilder::new(Arc::new(dataset.clone()))
-        .update_where("id = 2")
+    let dataset = UpdateBuilder::new(Arc::new(dataset))
+        .update_where(filter)
         .unwrap()
-        .set("s", "named_struct('x', cast(999 as int))")
+        .set(column, value)
         .unwrap()
         .build()
         .unwrap()
         .execute()
         .await
-        .unwrap();
-    let dataset = update_result.new_dataset;
+        .unwrap()
+        .new_dataset;
 
-    // The nested `s.x` index must NOT be extended to the rewritten fragment: its
-    // effective coverage stays {0}, so the rewritten fragment is left unindexed and
-    // fully scanned.
-    let sx_idx = dataset
-        .load_indices()
-        .await
-        .unwrap()
-        .iter()
-        .find(|i| i.fields.len() == 1)
-        .expect("nested s.x index")
-        .clone();
-    let effective = sx_idx
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-        .expect("index has a fragment bitmap");
+    let indices = dataset.load_indices().await.unwrap();
+    let effective_fragments = |field: &str| {
+        let field_id = dataset.schema().field(field).unwrap().id;
+        indices
+            .iter()
+            .find(|index| index.fields == [field_id])
+            .unwrap()
+            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        effective.iter().collect::<Vec<_>>(),
-        vec![0],
-        "nested-field index must not be extended to the rewritten fragment"
+        effective_fragments("s.x"),
+        [0],
+        "an index on an assigned field must not be extended to the rewritten fragment"
     );
+    let rewritten = dataset.get_fragments().last().unwrap().id() as u32;
+    let expected_y = match sibling_index_follows {
+        true => vec![0, rewritten],
+        false => vec![0],
+    };
+    assert_eq!(effective_fragments("s.y"), expected_y);
 
-    // The updated value must be found, and the stale value gone.
-    let new = dataset
-        .scan()
-        .filter("s.x = 999")
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
-    assert_eq!(
-        new.num_rows(),
-        1,
-        "updated value s.x=999 must be found after the struct-column update"
-    );
-    let old = dataset
-        .scan()
-        .filter("s.x = 20")
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
-    assert_eq!(old.num_rows(), 0, "s.x=20 should no longer match any row");
+    let updated: &[i32] = if column == "s" { &[2] } else { &[2, 4] };
+    assert_eq!(ids(&dataset, "s.x = 999").await, updated);
+    assert_eq!(ids(&dataset, "s.x = 20").await, Vec::<i32>::new());
+    assert_eq!(ids(&dataset, "s.y = 200").await, [2]);
+    assert_eq!(ids(&dataset, "s.y = 400").await, Vec::<i32>::new());
+    assert_eq!(ids(&dataset, "s.y IS NULL").await, [4]);
 }
 
 /// Sum a named execution metric (e.g. `fragments_scanned`) across every node of a

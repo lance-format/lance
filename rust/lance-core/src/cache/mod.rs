@@ -1699,6 +1699,21 @@ impl WeakLanceCache {
         }
     }
 
+    /// Return whether this weak handle refers to the same cache state or backend
+    /// as `other`.
+    ///
+    /// Callers caching objects that retain a strong reference to `other` can use
+    /// this check to avoid forming an `Arc` reference cycle.
+    pub fn shares_backend_with(&self, other: &LanceCache) -> bool {
+        self.state.upgrade().is_some_and(|state| {
+            Arc::ptr_eq(&state, &other.state)
+                || std::ptr::eq(
+                    Arc::as_ptr(&state.backend) as *const (),
+                    Arc::as_ptr(&other.state.backend) as *const (),
+                )
+        })
+    }
+
     /// Return a weak handle that attributes its operations to `origin`.
     ///
     /// ```

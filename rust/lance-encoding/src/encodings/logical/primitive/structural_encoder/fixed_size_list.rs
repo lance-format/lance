@@ -68,6 +68,23 @@ struct CompressedLeafCandidate {
     encoding: CompressiveEncoding,
     levels: CompressedMiniBlockLevels,
     cost: u64,
+    /// Whether this candidate is the default float split, which must clear
+    /// [`DEFAULT_SPLIT_MAX_COST_PERCENT`] of the Flat cost.
+    is_default_split: bool,
+}
+
+/// The default float split replaces Flat values only when its page costs at most
+/// this percentage of Flat, so a page that barely compresses keeps raw values.
+const DEFAULT_SPLIT_MAX_COST_PERCENT: u64 = 85;
+
+impl CompressedLeafCandidate {
+    fn beats_flat(&self, flat_cost: u64) -> bool {
+        if self.is_default_split {
+            self.cost * 100 <= flat_cost * DEFAULT_SPLIT_MAX_COST_PERCENT
+        } else {
+            self.cost < flat_cost
+        }
+    }
 }
 
 pub(in crate::encodings::logical::primitive) enum FixedSizeListFallback {
@@ -129,6 +146,10 @@ impl FixedSizeListRequest {
 
     pub(super) async fn encode_async(mut self) -> Result<EncodedPage> {
         let (target, context) = self.as_page().miniblock_context()?;
+        let is_default_split = self
+            .compression_strategy
+            .fixed_size_list_miniblock_params(&self.field)
+            .is_some_and(|params| params.compression.is_none());
         let mut leaf_context = context;
         let num_items = self.data_block.num_values();
         let mut leaf: Option<CompressedLeafCandidate> = None;
@@ -165,6 +186,7 @@ impl FixedSizeListRequest {
                     data,
                     encoding,
                     current_context,
+                    is_default_split,
                 )?;
                 Ok((self, eval))
             })
@@ -374,6 +396,7 @@ impl FixedSizeListPage<'_> {
         data: MiniBlockCompressed,
         encoding: CompressiveEncoding,
         context: MiniBlockCompressionContext,
+        is_default_split: bool,
     ) -> Result<FslLeafEval> {
         let levels = PrimitiveStructuralEncoder::compress_miniblock_levels(
             self.repdef,
@@ -389,6 +412,7 @@ impl FixedSizeListPage<'_> {
                 encoding,
                 levels,
                 cost,
+                is_default_split,
             })));
         }
         let first_chunk_values = data.chunks[0].num_values(0, num_items);
@@ -397,6 +421,9 @@ impl FixedSizeListPage<'_> {
 
     /// Returns the general compression config when this page should defer
     /// ByteStreamSplit + General chunk compression to the async fan-out path.
+    ///
+    /// This covers explicit `lz4`/`zstd` pages and the default float split, but
+    /// only when ByteStreamSplit is the page's sole leaf codec candidate.
     pub(crate) fn deferred_bss_config(
         &self,
         data: &DataBlock,
@@ -410,18 +437,20 @@ impl FixedSizeListPage<'_> {
         let Some(params) = self.strategy.fixed_size_list_miniblock_params(self.field) else {
             return Ok(None);
         };
-        if params.compression.is_none() {
-            return Ok(None);
-        }
         let Some(values) = FixedSizeListValues::try_new(data)? else {
             return Ok(None);
         };
         if values.leaf_data_len() < PARALLEL_MIN_BYTES {
             return Ok(None);
         }
+        let (_, context) = self.miniblock_context()?;
         let data_type = self.field.data_type();
-        let mut codecs =
-            values.miniblock_leaf_codecs(&data_type, &params, self.layouts.flat_is_chunked());
+        let mut codecs = values.miniblock_leaf_codecs(
+            &data_type,
+            &params,
+            self.layouts.flat_is_chunked(),
+            context,
+        )?;
         match (codecs.next(), codecs.next()) {
             (Some(ListLeafCodec::ByteStreamSplit(config)), None) => Ok(Some(config)),
             _ => Ok(None),
@@ -567,7 +596,7 @@ impl FixedSizeListPage<'_> {
             let row_bytes = ValueDecompressor::from_fsl(list)?.bits_per_value() / 8;
             self.zipped_cost(zipped_rows, row_bytes, encoding, false)?
         };
-        let leaf = leaf.filter(|candidate| candidate.cost < flat_cost);
+        let leaf = leaf.filter(|candidate| candidate.beats_flat(flat_cost));
         #[cfg(feature = "bitpacking")]
         {
             let wins =
@@ -645,10 +674,23 @@ impl FixedSizeListPage<'_> {
             &self.field.data_type(),
             params,
             self.layouts.flat_is_chunked(),
-        ) {
+            context,
+        )? {
+            let is_default_split =
+                matches!(codec, ListLeafCodec::ByteStreamSplit(_)) && params.compression.is_none();
+            // The default split is a fallback after RLE and ALP, not a competitor.
+            if is_default_split && best.is_some() {
+                break;
+            }
             let mut context = context;
             while let Some((data, encoding)) = values.compress_miniblock_leaf(codec, context)? {
-                match self.eval_leaf_candidate(num_items, data, encoding, context)? {
+                match self.eval_leaf_candidate(
+                    num_items,
+                    data,
+                    encoding,
+                    context,
+                    is_default_split,
+                )? {
                     FslLeafEval::Selected(candidate) => {
                         if best.as_ref().is_none_or(|b| candidate.cost < b.cost) {
                             best = Some(*candidate);

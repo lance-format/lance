@@ -219,12 +219,7 @@ pub async fn rewrite_files_binary_copy(
     // Visit each fragment and all of its data files (a fragment may contain multiple files)
     for frag in fragments.iter() {
         for df in frag.files.iter() {
-            let object_store = if let Some(base_id) = df.base_id {
-                dataset.object_store(Some(base_id)).await?
-            } else {
-                dataset.state.object_store.clone()
-            };
-            let full_path = dataset.data_file_dir(df)?.clone().join(df.path.as_str());
+            let (object_store, full_path) = dataset.view().resolve_data_file_location(df).await?;
             let scan_scheduler = ScanScheduler::new(
                 object_store.clone(),
                 SchedulerConfig::max_bandwidth(&object_store),

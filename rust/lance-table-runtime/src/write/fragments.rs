@@ -99,6 +99,7 @@ fn balanced_row_counts(total_rows: usize, max_rows_per_file: usize) -> VecDeque<
 
 #[allow(clippy::too_many_arguments)]
 async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
+    version: ConcreteFileVersion,
     dataset: Option<&Table>,
     object_store: Arc<ObjectStore>,
     base_dir: &Path,
@@ -119,6 +120,13 @@ where
     OpenWriterFuture: Future<Output = Result<Box<dyn GenericWriter>>> + Send,
 {
     let has_preassigned_file_name = preassigned_data_file_name.is_some();
+    // V1 write batches are row groups, and a file is allowed to overshoot
+    // `max_rows_per_file` by its final partial group (see
+    // `test_max_rows_per_group`). Every V2 write is instead chunked at
+    // `max_rows_per_file` from the stream's start, so once a file closes early
+    // for its byte or dictionary budget the remaining chunks no longer line up
+    // with the file boundaries and must be cut at the room left.
+    let caps_rows_within_a_file = !matches!(version, ConcreteFileVersion::V1);
     let options = WriterOptions {
         source_store_registry: dataset
             .map(|ds| ds.session().store_registry())
@@ -172,10 +180,11 @@ where
                             "Writer received rows after all planned file boundaries were consumed",
                         )
                     })?
-                } else if dictionary_budget.is_some() {
-                    // The input is cut at multiples of `max_rows_per_file` from its start,
-                    // which a file finished early for its dictionaries no longer lines up
-                    // with, so take no more than the file has room for.
+                } else if caps_rows_within_a_file {
+                    // The input is cut at multiples of `max_rows_per_file` from its
+                    // start, which a file finished early for its byte or dictionary
+                    // budget no longer lines up with, so take no more than the file
+                    // has room for.
                     params
                         .max_rows_per_file
                         .checked_sub(num_rows_in_current_file)
@@ -785,6 +794,7 @@ pub async fn write_fragments_direct(
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => None,
     };
     do_write_fragments_impl(
+        version,
         dataset,
         object_store,
         base_dir,
@@ -1015,6 +1025,7 @@ mod tests {
         let batch = dedicated_blob_batch(&[b"uncommitted"]);
         let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
         let error = do_write_fragments_impl(
+            ConcreteFileVersion::V2_3,
             None,
             store.clone(),
             &base,

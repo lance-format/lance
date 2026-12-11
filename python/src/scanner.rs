@@ -28,7 +28,7 @@ use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
 use futures::{Stream, TryStreamExt};
 use lance::dataset::scanner::{
-    ColumnOrdering, ExecutionSummaryCounts, QueryFilter, RowAddrTreeMap,
+    ColumnOrdering, ExecutionSummaryCounts, QueryFilter, RowAddrTreeMap, SplitOptions,
 };
 use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
@@ -235,6 +235,34 @@ impl Scanner {
             .with_fragment_id()
             .infer_error()?;
         Ok((scanner, name))
+    }
+
+    /// Plan splits as `(fragment_id, row_offset, row_count)` slices.
+    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    fn plan_splits(
+        self_: PyRef<'_, Self>,
+        max_rows: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> PyResult<Vec<Vec<(u32, u64, u64)>>> {
+        let scanner = self_.scanner.clone();
+        let options = SplitOptions {
+            max_rows,
+            max_bytes,
+        };
+        let splits = rt()
+            .spawn(Some(self_.py()), async move {
+                scanner.plan_splits(&options).await
+            })?
+            .infer_error()?;
+        Ok(splits
+            .into_iter()
+            .map(|split| {
+                split
+                    .into_iter()
+                    .map(|slice| (slice.fragment_id, slice.row_offset, slice.row_count))
+                    .collect()
+            })
+            .collect())
     }
 
     #[pyo3(signature = (output_limit=None))]

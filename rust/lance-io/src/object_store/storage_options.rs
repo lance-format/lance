@@ -483,6 +483,7 @@ impl StorageOptionsAccessor {
     /// credentials even when initial metadata has no expiration. The force
     /// propagates through provider chains (e.g. base-scoped wrappers), so the
     /// origin provider is re-queried even when intermediate caches are valid.
+    #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
     pub(crate) async fn refresh_storage_options(&self) -> Result<super::StorageOptions> {
         self.read_storage_options(StorageOptionsScope::Raw, true)
             .await

@@ -459,6 +459,7 @@ impl ObjectStoreRegistry {
             store.apply_table_scope(root, None)?;
         }
         let mutation_backend = store.selected_mutation_backend();
+        let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
         // Providers only know the explicit parameter; the storage option is
         // applied here so every store honours it the same way.
         if let Some(block_size) = params.resolved_block_size()? {
@@ -497,6 +498,7 @@ impl ObjectStoreRegistry {
             external.inner = store.io_tracker.wrap("", external.inner.clone());
         }
         store.inner = store.io_tracker.wrap("", store.inner);
+        store.set_opendal_path_encoding(uses_opendal_path_encoding);
         store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
         if let Some(kind) = mutation_backend
             && !store.has_wrapper()

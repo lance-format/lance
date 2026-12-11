@@ -1,0 +1,912 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Shared cleanup fixtures and scenario modules.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    env,
+    fmt::Debug,
+    future,
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+
+use super::deletion::{BULK_DELETE_BATCH_FILES, BULK_DELETE_MIN_FILES, expired_manifest_size};
+use super::locations::{may_be_same_location, remove_prefix};
+use super::retention::MIN_THINNING_AGE;
+use super::*;
+use crate::blob::{BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, blob_field};
+use crate::dataset::TRANSACTIONS_DIR;
+use crate::dataset::blob::test_util::managed_blob_schema;
+use crate::dataset::optimize::{
+    CompactionGroup, CompactionOptions, DefaultCompactionPlanner, compact_files,
+    execute_compaction_plan_with_output_bases,
+};
+use crate::index::DatasetIndexExt;
+use crate::{
+    dataset::transaction::{Operation, Transaction},
+    dataset::{
+        AutoCleanupParams, CommitBuilder, DeleteBuilder, InsertBuilder, ReadParams, WriteMode,
+        WriteParams, builder::DatasetBuilder,
+    },
+    index::vector::VectorIndexParams,
+    session::Session,
+};
+use all_asserts::assert_gt;
+use arrow::compute;
+use arrow_array::{
+    Int32Array, RecordBatch, RecordBatchIterator, RecordBatchReader, UInt64Array, types::Int32Type,
+};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use datafusion::common::assert_contains;
+use detached::commit_detached_delete;
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt, stream};
+use humantime::parse_duration;
+use lance_core::utils::tempfile::TempStrDir;
+use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_index::IndexType;
+use lance_index::scalar::ScalarIndexParams;
+#[cfg(any(feature = "aws", feature = "azure"))]
+use lance_io::object_store::storage_options::StorageOptionsAccessor;
+use lance_io::object_store::{
+    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
+};
+use lance_linalg::distance::MetricType;
+use lance_table::format::{BasePath, Fragment};
+use lance_table::io::commit::{
+    RenameCommitHandler, read_version_hint, uses_version_hint, write_version_hint,
+};
+use lance_table::io::deletion::deletion_file_path;
+use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector, some_batch};
+use mock_instant::thread_local::MockClock;
+use object_store::ObjectMeta;
+use object_store::ObjectStoreExt;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult,
+};
+use rstest::rstest;
+use uuid::Uuid;
+
+mod auto_cleanup;
+
+mod base_paths;
+
+mod branch_lineage;
+
+mod branch_source;
+
+mod concurrency;
+
+mod deletion;
+
+mod detached;
+
+mod frag_reuse_map_gc;
+
+mod indices;
+
+mod managed_blobs;
+
+mod manifests;
+
+mod retention;
+
+#[cfg(unix)]
+mod rooted_base_paths;
+
+#[derive(Debug)]
+struct MockObjectStore {
+    delete_latency: Duration,
+    policy: Arc<Mutex<ProxyObjectStorePolicy>>,
+    last_modified_times: Arc<Mutex<HashMap<Path, DateTime<Utc>>>>,
+}
+
+impl WrappingObjectStore for MockObjectStore {
+    fn wrap(
+        &self,
+        _storage_prefix: &str,
+        original: Arc<dyn object_store::ObjectStore>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        let original: Arc<dyn object_store::ObjectStore> = if self.delete_latency.is_zero() {
+            original
+        } else {
+            Arc::new(ThrottledStore::new(
+                original,
+                ThrottleConfig {
+                    wait_delete_per_call: self.delete_latency,
+                    ..Default::default()
+                },
+            ))
+        };
+        Arc::new(ProxyObjectStore::new(original, self.policy.clone()))
+    }
+
+    // Injects behaviour into every request, so a listing must not go around it.
+    fn wrap_paginated(
+        &self,
+        _store_prefix: &str,
+        _original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        None
+    }
+}
+
+impl MockObjectStore {
+    pub(crate) fn new() -> Self {
+        let instance = Self {
+            delete_latency: Duration::ZERO,
+            policy: Arc::new(Mutex::new(ProxyObjectStorePolicy::new())),
+            last_modified_times: Arc::new(Mutex::new(HashMap::new())),
+        };
+        instance.add_timestamp_policy();
+        instance
+    }
+
+    fn add_timestamp_policy(&self) {
+        let mut policy = self.policy.lock().unwrap();
+        let times_map = self.last_modified_times.clone();
+        policy.set_before_policy(
+            "record_file_time",
+            Arc::new(move |_, path| {
+                let mut times_map = times_map.lock().unwrap();
+                times_map.insert(path.clone(), utc_now());
+                Ok(())
+            }),
+        );
+        let times_map = self.last_modified_times.clone();
+        policy.set_obj_meta_policy(
+            "add_recorded_file_time",
+            Arc::new(move |_, meta| {
+                let mut meta = meta;
+                if let Some(recorded) = times_map.lock().unwrap().get(&meta.location) {
+                    meta.last_modified = *recorded;
+                }
+                Ok(meta)
+            }),
+        );
+    }
+}
+
+/// Suffixes that select an outcome class in [`BulkDeleteStore`].
+const BULK_ALREADY_GONE: &str = "-gone-";
+const BULK_REJECTED: &str = "-rejected-";
+const BULK_OMITTED: &str = "-omitted-";
+
+#[derive(Debug)]
+struct BulkDeleteObservations {
+    /// Paths carried by each delete request, in the order the requests are issued.
+    /// A single-object delete arrives as one request with one path.
+    batches: Mutex<Vec<usize>>,
+    /// Reject whole requests with one pathless error, as a provider outage does.
+    fail_whole_request: AtomicBool,
+    /// Inject the per-path rejection and omission classes, so a retry can finish.
+    inject_outcomes: AtomicBool,
+}
+
+impl BulkDeleteObservations {
+    fn new() -> Self {
+        Self {
+            batches: Mutex::new(Vec::new()),
+            fail_whole_request: AtomicBool::new(false),
+            inject_outcomes: AtomicBool::new(true),
+        }
+    }
+
+    fn batch_sizes(&self) -> Vec<usize> {
+        self.batches.lock().unwrap().clone()
+    }
+}
+
+/// A store whose bulk delete handles a whole batch as one request, like a
+/// provider's `DeleteObjects`, including the outcome shapes cleanup must tolerate:
+/// a key another writer removed, a rejected key, and a key the response omits even
+/// though the request removed it.
+#[derive(Debug)]
+struct BulkDeleteStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    observations: Arc<BulkDeleteObservations>,
+    /// Cost of one delete operation: one path, or one whole batch.
+    latency: Duration,
+}
+
+#[lance_derive::async_trait]
+impl object_store::ObjectStore for BulkDeleteStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        bytes: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, bytes, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    // `ObjectStoreExt::delete` routes a single delete through `delete_stream` with
+    // one path, so this override covers both shapes: one operation per call.
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        let inner = Arc::clone(&self.inner);
+        let observations = Arc::clone(&self.observations);
+        let latency = self.latency;
+        stream::once(async move {
+            let mut paths = Vec::new();
+            let mut outcomes = Vec::new();
+            let mut locations = locations;
+            while let Some(location) = locations.next().await {
+                match location {
+                    Ok(path) => paths.push(path),
+                    // Keep an input error as that path's outcome rather than
+                    // dropping the rest of the batch.
+                    Err(error) => outcomes.push(Err(error)),
+                }
+            }
+            observations.batches.lock().unwrap().push(paths.len());
+            tokio::time::sleep(latency).await;
+            if observations.fail_whole_request.load(Ordering::SeqCst) {
+                return stream::once(async move {
+                    Err(object_store::Error::Generic {
+                        store: "BulkDeleteStore",
+                        source: "bulk delete request rejected".into(),
+                    })
+                })
+                .boxed();
+            }
+            let inject = observations.inject_outcomes.load(Ordering::SeqCst);
+            for path in paths {
+                if inject && path.as_ref().contains(BULK_OMITTED) {
+                    // A provider may remove a key and still leave it out of the
+                    // response, so the caller sees no outcome for it.
+                    let _ = inner.delete(&path).await;
+                    continue;
+                }
+                if inject && path.as_ref().contains(BULK_REJECTED) {
+                    outcomes.push(Err(object_store::Error::Generic {
+                        store: "BulkDeleteStore",
+                        source: format!("bulk delete rejected {path}").into(),
+                    }));
+                    continue;
+                }
+                if inject && path.as_ref().contains(BULK_ALREADY_GONE) {
+                    // Another cleanup removed the key after the listing: the
+                    // removal is real and the report is not-found.
+                    let _ = inner.delete(&path).await;
+                    outcomes.push(Err(object_store::Error::NotFound {
+                        path: path.to_string(),
+                        source: "removed after the listing".into(),
+                    }));
+                    continue;
+                }
+                outcomes.push(match inner.delete(&path).await {
+                    Ok(()) => Ok(path),
+                    Err(error) => Err(error),
+                });
+            }
+            stream::iter(outcomes).boxed()
+        })
+        .flatten()
+        .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+impl std::fmt::Display for BulkDeleteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BulkDeleteStore({})", self.inner)
+    }
+}
+
+#[derive(Debug)]
+struct BulkDeleteStoreWrapper {
+    observations: Arc<BulkDeleteObservations>,
+    latency: Duration,
+}
+
+impl WrappingObjectStore for BulkDeleteStoreWrapper {
+    fn wrap(
+        &self,
+        _storage_prefix: &str,
+        original: Arc<dyn object_store::ObjectStore>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(BulkDeleteStore {
+            inner: original,
+            observations: Arc::clone(&self.observations),
+            latency: self.latency,
+        })
+    }
+
+    fn wrap_paginated(
+        &self,
+        _store_prefix: &str,
+        _original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        None
+    }
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+struct FileCounts {
+    num_data_files: usize,
+    num_manifest_files: usize,
+    num_index_files: usize,
+    num_delete_files: usize,
+    num_tx_files: usize,
+    num_bytes: u64,
+}
+
+struct MockDatasetFixture {
+    // This is a temporary directory that will be deleted when the fixture
+    // is dropped
+    tmpdir: TempStrDir,
+    dataset_path: String,
+    mock_store: Arc<MockObjectStore>,
+}
+
+impl MockDatasetFixture {
+    fn try_new_in_memory() -> Result<Self> {
+        let mut fixture = Self::try_new()?;
+        fixture.dataset_path = format!("shared-memory://{}/my_db", Uuid::new_v4());
+        Ok(fixture)
+    }
+
+    fn try_new() -> Result<Self> {
+        let tmpdir = TempStrDir::default();
+        let tmpdir_path = tmpdir.as_str();
+        // Use file-object-store:// scheme so that writes go through the ObjectStore
+        // wrapper chain (MockObjectStore) instead of the optimized local writer path.
+        // The path must always start with "/" (three slashes after the scheme) so that
+        // on Windows, a drive letter like "C:" isn't parsed as the URL authority.
+        let path_prefix = if tmpdir_path.starts_with('/') {
+            ""
+        } else {
+            "/"
+        };
+        let dataset_path = format!("file-object-store://{path_prefix}{tmpdir_path}/my_db");
+        Ok(Self {
+            tmpdir,
+            dataset_path,
+            mock_store: Arc::new(MockObjectStore::new()),
+        })
+    }
+
+    fn local_index_dir(&self, uuid: Uuid) -> std::path::PathBuf {
+        std::path::Path::new(self.tmpdir.as_str())
+            .join("my_db")
+            .join(crate::dataset::INDICES_DIR)
+            .join(uuid.to_string())
+    }
+
+    fn os_params(&self) -> ObjectStoreParams {
+        ObjectStoreParams {
+            object_store_wrapper: Some(self.mock_store.clone()),
+            ..Default::default()
+        }
+    }
+
+    async fn write_data_impl(
+        &self,
+        data: impl RecordBatchReader + Send + 'static,
+        mode: WriteMode,
+    ) -> Result<()> {
+        Dataset::write(
+            data,
+            &self.dataset_path,
+            Some(WriteParams {
+                store_params: Some(self.os_params()),
+                commit_handler: Some(Arc::new(RenameCommitHandler)),
+                mode,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn write_some_data_impl(&self, mode: WriteMode) -> Result<()> {
+        self.write_data_impl(some_batch(), mode).await?;
+        Ok(())
+    }
+
+    async fn create_some_data(&self) -> Result<()> {
+        self.write_some_data_impl(WriteMode::Create).await
+    }
+
+    // Auto-cleanup is disabled by default; this helper creates a dataset
+    // with auto-cleanup enabled using the default interval/older_than.
+    async fn create_some_data_with_auto_cleanup(&self) -> Result<()> {
+        Dataset::write(
+            some_batch(),
+            &self.dataset_path,
+            Some(WriteParams {
+                store_params: Some(self.os_params()),
+                commit_handler: Some(Arc::new(RenameCommitHandler)),
+                mode: WriteMode::Create,
+                auto_cleanup: Some(AutoCleanupParams::default()),
+                ..Default::default()
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn overwrite_some_data(&self) -> Result<()> {
+        self.write_some_data_impl(WriteMode::Overwrite).await
+    }
+
+    async fn append_some_data(&self) -> Result<()> {
+        self.write_some_data_impl(WriteMode::Append).await
+    }
+
+    async fn create_with_data(&self, data: impl RecordBatchReader + Send + 'static) -> Result<()> {
+        self.write_data_impl(data, WriteMode::Create).await
+    }
+
+    async fn append_data(&self, data: impl RecordBatchReader + Send + 'static) -> Result<()> {
+        self.write_data_impl(data, WriteMode::Append).await
+    }
+
+    async fn overwrite_data(&self, data: impl RecordBatchReader + Send + 'static) -> Result<()> {
+        self.write_data_impl(data, WriteMode::Overwrite).await
+    }
+
+    async fn delete_data(&self, predicate: &str) -> Result<()> {
+        let mut db = self.open().await?;
+        db.delete(predicate).await?;
+        Ok(())
+    }
+
+    async fn create_some_index(&self) -> Result<()> {
+        let mut db = self.open().await?;
+        let index_params = Box::new(VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 5));
+        db.create_index(
+            &["indexable"],
+            IndexType::Vector,
+            Some("some_index".to_owned()),
+            &*index_params,
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn block_commits(&mut self) {
+        let mut policy = self.mock_store.policy.lock().unwrap();
+        policy.set_before_policy(
+            "block_commit",
+            Arc::new(|op, _| -> Result<()> {
+                if op.contains("copy") || op.contains("rename") {
+                    return Err(Error::internal("Commit blocked".to_string()));
+                }
+                Ok(())
+            }),
+        );
+    }
+
+    fn block_delete_manifest(&mut self) {
+        let mut policy = self.mock_store.policy.lock().unwrap();
+        policy.set_before_policy(
+            "block_delete_manifest",
+            Arc::new(|op, path| -> Result<()> {
+                if op.contains("delete") && path.extension() == Some("manifest") {
+                    Err(Error::internal("Delete manifest blocked".to_string()))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+    }
+
+    fn unblock_delete_manifest(&mut self) {
+        let mut policy = self.mock_store.policy.lock().unwrap();
+        policy.clear_before_policy("block_delete_manifest");
+    }
+
+    async fn run_cleanup(&self, before: DateTime<Utc>) -> Result<RemovalStats> {
+        let db = self.open().await?;
+        cleanup_old_versions(
+            &db,
+            CleanupPolicyBuilder::default()
+                .before_timestamp(before)
+                .build(),
+        )
+        .await
+    }
+
+    async fn run_cleanup_with_policy(&self, policy: CleanupPolicy) -> Result<RemovalStats> {
+        let db = self.open().await?;
+        cleanup_old_versions(&db, policy).await
+    }
+
+    async fn run_cleanup_with_override(
+        &self,
+        before: DateTime<Utc>,
+        delete_unverified: Option<bool>,
+        error_if_tagged_old_versions: Option<bool>,
+    ) -> Result<RemovalStats> {
+        let db = self.open().await?;
+        cleanup_old_versions(
+            &db,
+            CleanupPolicyBuilder::default()
+                .before_timestamp(before)
+                .delete_unverified(delete_unverified.unwrap_or(false))
+                .error_if_tagged_old_versions(error_if_tagged_old_versions.unwrap_or(true))
+                .build(),
+        )
+        .await
+    }
+
+    async fn open(&self) -> Result<Box<Dataset>> {
+        let ds = DatasetBuilder::from_uri(&self.dataset_path)
+            .with_read_params(ReadParams {
+                store_options: Some(self.os_params()),
+                ..Default::default()
+            })
+            .load()
+            .await?;
+        Ok(Box::new(ds))
+    }
+
+    // Load the fixture's dataset.
+    async fn load(&self) -> Result<Dataset> {
+        self.load_dataset(&self.dataset_path).await
+    }
+
+    // Helper to load a dataset with the mock store configured.
+    async fn load_dataset(&self, uri: &str) -> Result<Dataset> {
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                store_options: Some(self.os_params()),
+                ..Default::default()
+            })
+            .load()
+            .await
+    }
+
+    // Helper to create a branch and load it as a Dataset.
+    async fn create_branch_and_load<V: Into<crate::dataset::refs::Ref>>(
+        &self,
+        from_dataset: &mut Dataset,
+        branch_name: &str,
+        source_ref: V,
+    ) -> Result<Dataset> {
+        let branch = from_dataset
+            .create_branch(branch_name, source_ref, Some(self.os_params()))
+            .await?;
+        crate::utils::test::reopen_with_base_bindings(&branch)
+            .with_read_params(ReadParams {
+                store_options: Some(self.os_params()),
+                ..Default::default()
+            })
+            .with_branch(branch_name, Some(branch.version_id()))
+            .load()
+            .await
+    }
+
+    async fn count_files(&self) -> Result<FileCounts> {
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let (os, path) =
+            ObjectStore::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
+                .await?;
+        let mut file_stream = os.read_dir_all(&path, None);
+        let mut file_count = FileCounts {
+            num_data_files: 0,
+            num_delete_files: 0,
+            num_index_files: 0,
+            num_manifest_files: 0,
+            num_tx_files: 0,
+            num_bytes: 0,
+        };
+        while let Some(path) = file_stream.try_next().await? {
+            file_count.num_bytes += path.size;
+            match path.location.extension() {
+                Some("lance") => file_count.num_data_files += 1,
+                Some("manifest") => file_count.num_manifest_files += 1,
+                Some("arrow") | Some("bin") => file_count.num_delete_files += 1,
+                Some("idx") => file_count.num_index_files += 1,
+                Some("txn") => file_count.num_tx_files += 1,
+                _ => (),
+            }
+        }
+        Ok(file_count)
+    }
+
+    async fn count_blob_files(&self) -> Result<usize> {
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let (os, path) =
+            ObjectStore::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
+                .await?;
+        let mut file_stream = os.read_dir_all(&path, None);
+        let mut blob_count = 0usize;
+        while let Some(path) = file_stream.try_next().await? {
+            if path.location.extension() == Some("blob") {
+                blob_count += 1;
+            }
+        }
+        Ok(blob_count)
+    }
+
+    async fn count_rows(&self) -> Result<usize> {
+        let db = self.open().await?;
+        let count = db.count_rows(None).await?;
+        Ok(count)
+    }
+}
+
+/// Expiry for a task without retention rules, which needs no thinning anchor.
+fn legacy_expiry(task: &CleanupTask<'_>) -> VersionExpiry {
+    VersionExpiry::new(&task.policy, None, utc_now(), None, task.read_version).unwrap()
+}
+
+// Tiny dedicated objects make individual row retention observable without
+// large payloads or partially live packed objects masking a missing reference.
+fn managed_blob_batch() -> RecordBatch {
+    let mut blobs = BlobArrayBuilder::new(2);
+    blobs.push_bytes(b"first").unwrap();
+    blobs.push_bytes(b"second").unwrap();
+    let field = blob_field("blob", false).with_metadata(HashMap::from([
+        ("ARROW:extension:name".into(), "lance.blob.v2".into()),
+        (
+            "lance-encoding:blob-inline-size-threshold".into(),
+            "0".into(),
+        ),
+        (
+            "lance-encoding:blob-dedicated-size-threshold".into(),
+            "1".into(),
+        ),
+    ]));
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        vec![Field::new("id", DataType::Int32, false), field],
+        HashMap::from([(
+            lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+            "true".to_string(),
+        )]),
+    ));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1])),
+            blobs.finish().unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
+fn local_file_uri(scheme: &str, path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let path_prefix = if path.starts_with('/') { "" } else { "/" };
+    format!("{scheme}://{path_prefix}{path}")
+}
+
+fn expire_below(version: u64, delete_unverified: bool) -> CleanupPolicy {
+    CleanupPolicy {
+        before_version: Some(version),
+        delete_unverified,
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    }
+}
+
+use lance_table::io::commit::external_manifest::ExternalManifestStore;
+use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+
+/// `(path, size, identity)` per version.
+#[derive(Debug, Default)]
+struct IdentifiedStore {
+    rows: Mutex<HashMap<u64, (String, u64, String)>>,
+    next_identity: std::sync::atomic::AtomicU64,
+    /// Whether `list_versions` reports that the store cannot list its records,
+    /// so the manifests are listed from the object store.
+    is_unlisted: bool,
+    /// A version whose first lookup moves its record off the recorded copy, as
+    /// finalizing the commit does: the copy is copied to the given canonical
+    /// path, the record is repointed and the copy is deleted.
+    finalize_on_lookup: Mutex<Option<(u64, Arc<ObjectStore>, Path)>>,
+    /// Whether that lookup answers with the record as it was before the move,
+    /// as when the version is finalized between the lookup and the read.
+    answers_before_finalizing: bool,
+}
+
+#[lance_derive::async_trait]
+impl ExternalManifestStore for IdentifiedStore {
+    async fn get(&self, _base_uri: &str, version: u64) -> Result<String> {
+        self.rows
+            .lock()
+            .unwrap()
+            .get(&version)
+            .map(|row| row.0.clone())
+            .ok_or_else(|| Error::not_found(format!("@{version}")))
+    }
+
+    async fn get_manifest_location(
+        &self,
+        _base_uri: &str,
+        version: u64,
+    ) -> Result<ManifestLocation> {
+        let finalize = {
+            let mut finalize = self.finalize_on_lookup.lock().unwrap();
+            finalize
+                .as_ref()
+                .is_some_and(|(pending, _, _)| *pending == version)
+                .then(|| finalize.take())
+                .flatten()
+        };
+        let row = || {
+            self.rows
+                .lock()
+                .unwrap()
+                .get(&version)
+                .cloned()
+                .ok_or_else(|| Error::not_found(format!("@{version}")))
+        };
+        let before = row()?;
+        if let Some((_, object_store, canonical)) = finalize {
+            let staging = Path::parse(&before.0).unwrap();
+            object_store.copy(&staging, &canonical).await?;
+            self.rows.lock().unwrap().get_mut(&version).unwrap().0 = canonical.to_string();
+            object_store.delete(&staging).await?;
+        }
+        let row = if self.answers_before_finalizing {
+            before
+        } else {
+            row()?
+        };
+        Ok(ManifestLocation {
+            version,
+            path: Path::parse(&row.0).unwrap(),
+            size: Some(row.1),
+            naming_scheme: ManifestNamingScheme::V2,
+            e_tag: None,
+            identity: Some(row.2),
+            last_modified: None,
+        })
+    }
+
+    async fn get_latest_version(&self, _base_uri: &str) -> Result<Option<(u64, String)>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(version, _)| !is_detached_version(**version))
+            .max_by_key(|(version, _)| **version)
+            .map(|(version, row)| (*version, row.0.clone())))
+    }
+
+    async fn get_latest_manifest_location(
+        &self,
+        base_uri: &str,
+    ) -> Result<Option<ManifestLocation>> {
+        match self.get_latest_version(base_uri).await? {
+            Some((version, _)) => self
+                .get_manifest_location(base_uri, version)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn put_if_not_exists(
+        &self,
+        _base_uri: &str,
+        version: u64,
+        path: &str,
+        size: u64,
+        _e_tag: Option<String>,
+    ) -> Result<()> {
+        let identity = format!(
+            "identity-{}",
+            self.next_identity
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        let mut rows = self.rows.lock().unwrap();
+        if rows.contains_key(&version) {
+            return Err(Error::commit_conflict_source(version, "exists".into()));
+        }
+        rows.insert(version, (path.to_string(), size, identity));
+        Ok(())
+    }
+
+    async fn put_if_exists(
+        &self,
+        _base_uri: &str,
+        version: u64,
+        path: &str,
+        size: u64,
+        _e_tag: Option<String>,
+    ) -> Result<()> {
+        let mut rows = self.rows.lock().unwrap();
+        let row = rows
+            .get_mut(&version)
+            .ok_or_else(|| Error::not_found(format!("@{version}")))?;
+        row.0 = path.to_string();
+        row.1 = size;
+        Ok(())
+    }
+
+    fn supports_predecessor_condition(&self) -> bool {
+        true
+    }
+
+    async fn get_identity(&self, _base_uri: &str, version: u64) -> Result<Option<String>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .get(&version)
+            .map(|row| row.2.clone()))
+    }
+
+    async fn list_versions(
+        &self,
+        base_uri: &str,
+        since: Option<u64>,
+    ) -> Result<Option<Vec<ManifestLocation>>> {
+        if self.is_unlisted {
+            return Ok(None);
+        }
+        let versions: Vec<u64> = self.rows.lock().unwrap().keys().copied().collect();
+        let mut locations = Vec::new();
+        for version in versions {
+            if since.is_none_or(|since| version > since) {
+                locations.push(self.get_manifest_location(base_uri, version).await?);
+            }
+        }
+        Ok(Some(locations))
+    }
+
+    async fn forget_version(&self, _base_uri: &str, version: u64, identity: &str) -> Result<()> {
+        let mut rows = self.rows.lock().unwrap();
+        if rows.get(&version).is_some_and(|row| row.2 == identity) {
+            rows.remove(&version);
+        }
+        Ok(())
+    }
+}

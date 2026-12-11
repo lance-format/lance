@@ -12,13 +12,14 @@ use std::time::Duration;
 use std::vec;
 
 use super::dataset_common::{create_file, require_send};
+use super::dataset_versioning::FixedMemoryStoreProvider;
 
 use crate::dataset::WriteDestination;
 use crate::dataset::WriteMode::Overwrite;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
-use crate::dataset::transaction::Operation;
+use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
 use crate::dataset::{
     DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
@@ -522,6 +523,107 @@ async fn test_create_data_file_uses_base_object_store() {
 
     assert_eq!(data_file.base_id, Some(base.id));
     assert!(tracker.incremental_stats().read_iops > 0);
+}
+
+#[tokio::test]
+async fn test_native_data_file_path_scan_and_cleanup() {
+    check_data_file_path_scan_and_cleanup(ObjectStore::memory(), false).await;
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn test_opendal_data_file_path_scan_and_cleanup() {
+    check_data_file_path_scan_and_cleanup(ObjectStore::opendal_memory_for_test(), true).await;
+}
+
+async fn check_data_file_path_scan_and_cleanup(store: ObjectStore, opendal: bool) {
+    let store = Arc::new(store);
+    let session = Arc::new(Session::default());
+    session
+        .store_registry()
+        .insert("memory", Arc::new(FixedMemoryStoreProvider(store.clone())));
+    let uri = "memory:///table";
+    let input = arrow_array::record_batch!(("id", Int32, [0, 1])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+        uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let nested = Path::parse("table/data/shard/part.lance").unwrap();
+    let flat = if opendal {
+        Path::parse("table/data/shard%252Fpart.lance").unwrap()
+    } else {
+        Path::parse("table/data/shard%2Fpart.lance").unwrap()
+    };
+    for (path, value) in [(&nested, 11), (&flat, 22)] {
+        let batch = arrow_array::record_batch!(("id", Int32, [value])).unwrap();
+        let mut writer = lance_file::versions::v2_2::create_writer(
+            store.create(path).await.unwrap(),
+            dataset.schema().clone(),
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+    }
+    let sidecar = Path::from("table/data/part/00000000000000000000000000000000.blob");
+    store.put(&sidecar, b"sidecar contents").await.unwrap();
+    let (live, orphan, value) = if opendal {
+        (&nested, &flat, 11)
+    } else {
+        (&flat, &nested, 22)
+    };
+    let file = dataset
+        .create_data_file("shard/part.lance", None)
+        .await
+        .unwrap();
+    assert_eq!(file.path, "shard/part.lance");
+    assert_eq!(
+        dataset.resolve_data_file_location(&file).await.unwrap().1,
+        *live
+    );
+    let read_version = dataset.version_id();
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(Transaction::new(
+            read_version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(0, file)],
+                data_change: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut dataset = DatasetBuilder::from_uri(uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+    let expected = arrow_array::record_batch!(("id", Int32, [value, 1])).unwrap();
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+    dataset
+        .cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
+        .await
+        .unwrap();
+    assert!(store.exists(live).await.unwrap());
+    assert!(!store.exists(orphan).await.unwrap());
+    assert!(store.exists(&sidecar).await.unwrap());
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+
+    let version = dataset.version_id();
+    let cloned = dataset
+        .deep_clone("memory:///clone", version, None)
+        .await
+        .unwrap();
+    assert_eq!(cloned.scan().try_into_batch().await.unwrap(), expected);
 }
 
 #[tokio::test]

@@ -363,18 +363,18 @@ impl FileFragment {
             return Ok(None);
         }
 
-        let path = self
+        let (object_store, path) = self
             .table
-            .data_file_dir(data_file)?
-            .join(data_file.path.as_str());
+            .view()
+            .resolve_data_file_location(data_file)
+            .await?;
         let (store_scheduler, reader_priority) = if let Some(base_id) = data_file.base_id {
-            let object_store = self.table.object_store(Some(base_id)).await?;
             // Reuse one scheduler per base for the scan's lifetime so the
             // scheduler budget scales with the number of bases, not files. When
             // there is no scan cache (a one-off read), fall back to a dedicated
             // scheduler for this file.
             let scheduler = match read_config.base_schedulers.as_ref() {
-                Some(cache) => cache.get_or_create(base_id, object_store),
+                Some(cache) => cache.get_or_create(base_id, object_store.clone()),
                 None => ScanScheduler::new(
                     object_store.clone(),
                     SchedulerConfig::max_bandwidth(&object_store),
@@ -389,8 +389,8 @@ impl FileFragment {
         } else {
             (
                 ScanScheduler::new(
-                    self.table.state.object_store.clone(),
-                    SchedulerConfig::max_bandwidth(&self.table.state.object_store),
+                    object_store.clone(),
+                    SchedulerConfig::max_bandwidth(&object_store),
                 ),
                 0,
             )
@@ -411,12 +411,7 @@ impl FileFragment {
             // SmallReader retains the whole object after any metadata request.
             // A reader reused after overlay planning must hold only metadata.
             let file_size = data_file.file_size_bytes.get().map(|size| size.get());
-            let reader = self
-                .table
-                .object_store(data_file.base_id)
-                .await?
-                .open_range_reader(&path, file_size)
-                .await?;
+            let reader = object_store.open_range_reader(&path, file_size).await?;
             // Current-format footers occupy 40 bytes. A full tail block may
             // otherwise fetch image payload before the structural read begins.
             let scheduler = store_scheduler

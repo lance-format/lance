@@ -413,6 +413,16 @@ pub trait IndexReader: Send + Sync {
     fn file_size_bytes(&self) -> Option<u64> {
         None
     }
+    /// Estimated in-memory byte footprint retained by keeping this reader alive.
+    ///
+    /// Used to weight cached remote readers in [`lance_core::cache::LanceCache`]
+    /// so retained metadata and page-scheduler state stay bounded by the cache
+    /// capacity. Returns `None` by default so legacy or custom readers without
+    /// a complete retained-size estimate remain query scoped instead of being
+    /// admitted with an understated weight.
+    fn retained_size_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Trait abstracting I/O away from index logic
@@ -452,6 +462,20 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// Stores that open persistent local file handles should opt in so wide
     /// merges can release their readers between reads.
     fn readers_may_pin_local_files(&self) -> bool {
+        false
+    }
+
+    /// Whether [`IndexReader`]s opened through this store may be cached in
+    /// `cache` for reuse across queries by stores with the same storage binding.
+    ///
+    /// Defaults to `false` so custom or request-scoped stores (which may tie
+    /// credentials, leases, or lifetimes to a single request) are never
+    /// retained in a shared cache unless the store explicitly opts in.
+    /// Implementations that opt in should return `false` for local stores that
+    /// may pin OS file descriptors, stores scoped by [`Self::with_io_buffer_size`]
+    /// or non-default [`Self::with_io_priority`], and caches that share backing
+    /// storage with a cache strongly retained by the store.
+    fn can_cache_readers_in(&self, _cache: &lance_core::cache::WeakLanceCache) -> bool {
         false
     }
 

@@ -793,6 +793,24 @@ impl BlobDescriptorArrayBuilder {
         self.push(BlobDescriptor::Dedicated { blob_id, size })
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Replace the descriptor at `index`, filling a placeholder whose payload
+    /// was written after later rows were appended.
+    pub(crate) fn set(&mut self, index: usize, value: BlobDescriptor) -> Result<()> {
+        validate_blob_descriptor(&value)?;
+        let len = self.values.len();
+        let slot = self.values.get_mut(index).ok_or_else(|| {
+            Error::internal(format!(
+                "Blob descriptor index {index} is out of bounds for {len} descriptors"
+            ))
+        })?;
+        *slot = value;
+        Ok(())
+    }
+
     /// Append one blob descriptor to this column.
     pub fn push(&mut self, value: BlobDescriptor) -> Result<()> {
         validate_blob_descriptor(&value)?;
@@ -1407,18 +1425,6 @@ impl DedicatedBlobWriter {
     /// [`Self::finish`].
     pub async fn write(&mut self, bytes: impl AsRef<[u8]>) -> Result<()> {
         self.upload.write_blob(bytes.as_ref()).await?;
-        Ok(())
-    }
-
-    pub(crate) async fn write_from_reader(
-        &mut self,
-        reader: &dyn Reader,
-        range: Range<u64>,
-        max_request_size: usize,
-    ) -> Result<()> {
-        self.upload
-            .write_blob_from_reader(reader, range, max_request_size)
-            .await?;
         Ok(())
     }
 

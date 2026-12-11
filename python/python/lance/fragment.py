@@ -266,7 +266,7 @@ class DataFile:
     Attributes
     ----------
     path : str
-        The path to the data file.
+        The path relative to the data directory selected by ``base_id``.
     fields : List[int]
         The field ids of the columns in this file.
     column_indices : List[int]
@@ -353,7 +353,10 @@ class DataFile:
         dataset : LanceDataset
             The dataset this file will belong to.
         path : str
-            The path to the data file, relative to the dataset's data directory.
+            The path relative to the data directory selected by ``base_id``.
+            OpenDAL-backed stores treat ``/`` as a directory separator.
+            Native stores percent-encode it within the object name for
+            compatibility with existing datasets.
         base_id : int, optional
             The base path ID if the file is outside the dataset directory.
 
