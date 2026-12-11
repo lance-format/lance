@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 use crate::caches::{IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey};
 use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
 
+pub(crate) mod loads;
 mod tagged_manifest;
 mod tagged_reader;
 pub use tagged_manifest::TaggedManifest;
@@ -1040,6 +1041,60 @@ impl Table {
     }
 
     pub(crate) async fn get_manifest_with_tail(
+        object_store: &ObjectStore,
+        manifest_location: &mut ManifestLocation,
+        uri: &str,
+        session: &TableSession,
+        prefetched_tail: Option<PrefetchedManifestTail>,
+    ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
+        // A prefetched tail without an ETag cannot identify which publication
+        // supplied its bytes. Keep that read local to its caller.
+        if (prefetched_tail.is_some() || session.require_manifest_etag)
+            && manifest_location.e_tag.is_none()
+        {
+            return Self::load_and_cache_manifest(
+                object_store,
+                manifest_location,
+                uri,
+                session,
+                prefetched_tail,
+            )
+            .await;
+        }
+
+        let mut location = manifest_location.clone();
+        let loaded = session
+            .manifest_loads
+            .load(
+                object_store,
+                manifest_location,
+                uri,
+                prefetched_tail.as_ref(),
+                || {
+                    let prefetched_tail = prefetched_tail.clone();
+                    async move {
+                        let (manifest, indices) = Self::load_and_cache_manifest(
+                            object_store,
+                            &mut location,
+                            uri,
+                            session,
+                            prefetched_tail,
+                        )
+                        .await?;
+                        Ok(loads::LoadedManifest {
+                            location,
+                            manifest,
+                            indices,
+                        })
+                    }
+                },
+            )
+            .await?;
+        *manifest_location = loaded.location;
+        Ok((loaded.manifest, loaded.indices))
+    }
+
+    async fn load_and_cache_manifest(
         object_store: &ObjectStore,
         manifest_location: &mut ManifestLocation,
         uri: &str,

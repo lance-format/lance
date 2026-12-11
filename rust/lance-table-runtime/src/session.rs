@@ -11,6 +11,7 @@ use lance_io::spill::{LocalSpillStore, SpillStore};
 use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
+use crate::manifest::loads::ManifestLoads;
 
 /// Access policy for external blob descriptors that do not name a registered base.
 ///
@@ -42,6 +43,7 @@ struct RecentManifestVersions {
 /// metadata and store providers across opened snapshots.
 #[derive(Clone)]
 pub struct TableSession {
+    pub(crate) manifest_loads: ManifestLoads,
     metadata_cache: GlobalMetadataCache,
     metadata_cache_is_shared: bool,
     recent_manifest_versions: Arc<Mutex<RecentManifestVersions>>,
@@ -68,6 +70,7 @@ impl TableSession {
     ) -> Self {
         let initial_epoch = metadata_cache.clear_epoch();
         Self {
+            manifest_loads: Default::default(),
             metadata_cache: GlobalMetadataCache(metadata_cache),
             metadata_cache_is_shared: true,
             recent_manifest_versions: Arc::new(Mutex::new(RecentManifestVersions {
@@ -198,6 +201,7 @@ impl TableSession {
                 clear_epoch: initial_epoch,
                 ..Default::default()
             })),
+            manifest_loads: Default::default(),
             metadata_cache: GlobalMetadataCache(metadata_cache),
             index_cache: scope(&self.index_cache, CacheMetricsKind::Index),
             ..self.clone()
@@ -211,6 +215,7 @@ impl TableSession {
         mut self,
         observer: fn(&Manifest, &[IndexMetadata]),
     ) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.index_metadata_observer = Some(observer);
         self
     }
@@ -260,6 +265,7 @@ impl TableSession {
     /// session.set_spill_store(Arc::new(LocalSpillStore::with_cap(1 << 20).unwrap()));
     /// ```
     pub fn set_spill_store(&mut self, store: Arc<dyn SpillStore>) {
+        self.manifest_loads = ManifestLoads::default();
         self.spill_store = store;
     }
 
@@ -279,6 +285,7 @@ impl TableSession {
 
     /// Bounds the memory that reads of this session's tables hold.
     pub fn with_read_budget(mut self, budget: Arc<ReadMemoryBudget>) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.read_budget = Some(budget);
         self
     }

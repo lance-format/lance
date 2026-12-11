@@ -753,6 +753,10 @@ impl ObjectStoreRegistry {
                 self.prune_threshold
                     .store((cache_lock.len() * 2).max(min_threshold), Ordering::Relaxed);
             }
+            // Racing opens of the same store need a common runtime identity.
+            if let Some(published) = cache_lock.get(&cache_key).and_then(Weak::upgrade) {
+                return Ok(published);
+            }
             cache_lock.insert(cache_key, Arc::downgrade(&store));
         }
 

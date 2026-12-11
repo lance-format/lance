@@ -407,6 +407,43 @@ async fn test_a1_explicit_cold_open_single_suffix_get_and_warm_zero_body_bytes()
 }
 
 #[tokio::test]
+async fn concurrent_pinned_opens_share_over_budget_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    write_table_with_index(uri, 128 << 10).await;
+
+    let counters = Arc::new(RequestCounters::default());
+    // A shared backend takes the HEAD path and cannot retain the decoded manifest.
+    let session = Arc::new(TableSession::with_caches(
+        LanceCache::no_cache(),
+        LanceCache::no_cache(),
+        Default::default(),
+    ));
+    let params = ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(CountingWrapper(counters.clone()))),
+        block_size: Some(4096),
+        ..Default::default()
+    };
+    let open = || {
+        TableBuilder::from_uri(uri)
+            .with_session(session.clone())
+            .with_store_params(params.clone())
+            .with_version(1)
+            .load()
+    };
+
+    let (first, second) = tokio::try_join!(open(), open()).unwrap();
+    assert!(std::ptr::eq(first.manifest(), second.manifest()));
+    let concurrent_reads = counters.manifest_bytes();
+    assert!(concurrent_reads > 0);
+
+    counters.reset();
+    let later = open().await.unwrap();
+    assert!(!std::ptr::eq(first.manifest(), later.manifest()));
+    assert_eq!(counters.manifest_bytes(), concurrent_reads);
+}
+
+#[tokio::test]
 async fn test_a1_shared_zero_cap_and_shared_moka_always_use_head_cache_lookup() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
