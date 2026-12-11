@@ -75,14 +75,12 @@ public abstract class FullTextQuery {
   public abstract Type getType();
 
   public static FullTextQuery match(String queryText, String column) {
-    return new MatchQuery(
-        queryText, column, 1.0f, Optional.empty(), 50, Operator.OR, 0, Optional.empty());
+    return match(queryText, column, 1.0f, Optional.of(0), 50, Operator.OR, 0);
   }
 
   public static FullTextQuery match(
       String queryText, String column, DocumentGranularity documentGranularity) {
-    return match(
-        queryText, column, 1.0f, Optional.empty(), 50, Operator.OR, 0, documentGranularity);
+    return match(queryText, column, 1.0f, Optional.of(0), 50, Operator.OR, 0, documentGranularity);
   }
 
   public static FullTextQuery match(
@@ -233,6 +231,7 @@ public abstract class FullTextQuery {
       return boost;
     }
 
+    /** Maximum edit distance, or empty to select the distance by term length. Defaults to zero. */
     public Optional<Integer> getFuzziness() {
       return fuzziness;
     }

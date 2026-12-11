@@ -522,12 +522,10 @@ pub struct MatchQuery {
     #[serde(default = "MatchQuery::default_boost")]
     pub boost: f32,
 
-    // The max edit distance for fuzzy matching.
-    // If Some(0), it will be exact match.
-    // If None, it will be determined automatically by the rules:
-    // - 0 for terms with length <= 2
-    // - 1 for terms with length <= 5
-    // - 2 for terms with length > 5
+    /// Maximum edit distance. The default, `Some(0)`, requires an exact match.
+    /// With `None`, analyzed terms of up to two characters use zero edits, terms of
+    /// three to five use one, and longer terms use two.
+    #[serde(default = "MatchQuery::default_fuzziness")]
     pub fuzziness: Option<u32>,
 
     /// The maximum final vocabulary size for this Match leaf.
@@ -568,7 +566,7 @@ impl MatchQuery {
             column: None,
             terms,
             boost: 1.0,
-            fuzziness: Some(0),
+            fuzziness: Self::default_fuzziness(),
             max_expansions: 50,
             operator: Operator::Or,
             prefix_length: 0,
@@ -578,6 +576,10 @@ impl MatchQuery {
 
     pub(crate) fn default_boost() -> f32 {
         1.0
+    }
+
+    pub(crate) fn default_fuzziness() -> Option<u32> {
+        Some(0)
     }
 
     pub(crate) fn default_max_expansions() -> usize {
@@ -1873,7 +1875,6 @@ mod tests {
         let expected = json!({
             "column": "text",
             "terms": "hello world",
-            "fuzziness": 0,
         });
         let query = serde_json::from_str::<MatchQuery>(&expected.to_string()).unwrap();
         assert_eq!(query.column, Some("text".to_owned()));
@@ -1884,6 +1885,14 @@ mod tests {
         assert_eq!(query.operator, Operator::Or);
         assert_eq!(query.prefix_length, 0);
         assert_eq!(query.document_granularity, None);
+
+        let auto: MatchQuery = serde_json::from_value(json!({
+            "column": "text",
+            "terms": "hello world",
+            "fuzziness": null,
+        }))
+        .unwrap();
+        assert_eq!(auto.fuzziness, None);
 
         let query = query.with_document_granularity(DocumentGranularity::ListElement);
         assert_eq!(

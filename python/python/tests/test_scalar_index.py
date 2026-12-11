@@ -2928,6 +2928,48 @@ def test_fts_fuzzy_query(tmp_path):
     )
 
 
+@pytest.mark.parametrize("coverage", ["flat", "partial", "full"])
+def test_fts_auto_fuzziness(tmp_path, coverage):
+    data = pa.table(
+        {
+            "id": range(8),
+            "text": [
+                "borrow checker rules",
+                "ax",
+                "rocket",
+                None,
+                "brow",
+                "ox",
+                "ticket",
+                None,
+            ],
+        }
+    )
+    ds = lance.write_dataset(data.slice(0, 4), tmp_path)
+    if coverage == "partial":
+        ds.create_scalar_index("text", "INVERTED")
+    ds.insert(data.slice(4))
+    if coverage == "full":
+        ds.create_scalar_index("text", "INVERTED")
+    elif coverage == "partial":
+        assert ds.stats.index_stats("text_idx")["num_unindexed_rows"] == 4
+
+    typo = "borow"  # spellchecker:disable-line
+    for term, options, expected in [
+        (typo, {}, []),
+        (typo, {"fuzziness": 1}, [0, 4]),
+        (typo, {"fuzziness": None}, [0, 4]),
+        (typo, {"fuzziness": None, "max_expansions": 1}, [0]),
+        ("ax", {"fuzziness": None}, [1]),
+        ("oxx", {"fuzziness": None}, [5]),
+        ("rocket", {"fuzziness": 1}, [2]),
+        ("rocket", {"fuzziness": None}, [2, 6]),
+    ]:
+        query = MatchQuery(term, "text", **options)
+        rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
+        assert sorted(rows["id"].to_pylist()) == expected, (term, options)
+
+
 def test_fts_phrase_query(tmp_path):
     data = pa.table(
         {

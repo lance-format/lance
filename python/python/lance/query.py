@@ -103,7 +103,7 @@ class MatchQuery(FullTextQuery):
         column: str,
         *,
         boost: float = 1.0,
-        fuzziness: int = 0,
+        fuzziness: Optional[int] = 0,
         max_expansions: int = 50,
         operator: FullTextOperator = FullTextOperator.OR,
         prefix_length: int = 0,
