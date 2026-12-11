@@ -14,12 +14,10 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
 use lance_select::RowAddrMask;
-use lance_tokenizer::{SimpleTokenizer, TextAnalyzer};
 use rayon::prelude::*;
 
 use super::{
     InvertedIndex, PreparedBm25Query,
-    document_tokenizer::{DocType, JsonTokenizer, LanceTokenizer},
     documents::{
         AddressKeyedDocuments, CachedRowAddressOrder, DocId, DocLengths, DocVisibility,
         OrderedRowAddressProjection, PartitionDocuments, ResidentAddressProjection,
@@ -33,7 +31,6 @@ use super::{
     },
     scorer::MemBM25Scorer,
     search_memory::reserve_bytes,
-    tokenizer::document_tokenizer::TextTokenizer,
     wand::{
         FLAT_SEARCH_PERCENT_THRESHOLD, LegacyWandDocuments, ModernWandDocuments, PostingIterator,
         SingleTermCursor, WandCursor, WandDocuments, score_sum_upper_bound_factor,
@@ -4065,19 +4062,9 @@ pub(super) fn tokenize_leaf(
     leaf: &LeafQuery,
     params: &FtsSearchParams,
 ) -> Result<Tokens> {
-    // Keep the legacy explicit-fuzzy rewrite independent of index analysis.
-    // AUTO fuzziness still expands later, but its source terms must first use
-    // the same normalization and filtering as the indexed vocabulary.
-    let is_explicit_fuzzy_match = matches!(leaf, LeafQuery::Match(_))
-        && matches!(params.fuzziness, Some(distance) if distance > 0);
-    let mut tokenizer = if is_explicit_fuzzy_match {
-        let analyzer = TextAnalyzer::from(SimpleTokenizer::default());
-        match index.tokenizer().doc_type() {
-            DocType::Text => Box::new(TextTokenizer::new(analyzer)) as Box<dyn LanceTokenizer>,
-            DocType::Json => Box::new(JsonTokenizer::new(analyzer)) as Box<dyn LanceTokenizer>,
-        }
-    } else {
-        index.tokenizer()
+    let mut tokenizer = match leaf {
+        LeafQuery::Match(_) => index.tokenizer_for_match_query(params.fuzziness),
+        LeafQuery::Phrase(_) => index.tokenizer(),
     };
     try_collect_query_tokens(leaf.terms(), &mut tokenizer)
 }

@@ -22,7 +22,7 @@ use lindera::LinderaTokenizerBuilder;
 use crate::pbold;
 use crate::pbold::inverted_index_details::DocumentGranularity as PbDocumentGranularity;
 use crate::scalar::inverted::tokenizer::document_tokenizer::{
-    JsonTokenizer, LanceTokenizer, TextTokenizer,
+    DocType, JsonTokenizer, LanceTokenizer, TextTokenizer,
 };
 use crate::scalar::inverted::{
     InvertedListFormatVersion, default_fts_format_version_for_block_size,
@@ -1205,7 +1205,7 @@ impl InvertedIndexParams {
         }
         // The ngram tokenizer puts every token at position 0, so its positions
         // carry nothing a phrase query could use.
-        if self.with_position && self.base_tokenizer == "ngram" {
+        if self.has_ngram_positions() {
             return Err(Error::invalid_input(
                 "with_position is not supported with base_tokenizer='ngram'; set with_position=false"
                     .to_string(),
@@ -1232,6 +1232,41 @@ impl InvertedIndexParams {
                 self.lance_tokenizer.as_ref().unwrap()
             ))),
         }
+    }
+
+    /// Select a special query tokenizer when an index requires one. Otherwise
+    /// the caller can reuse its configured analyzer, including a pooled instance.
+    ///
+    /// ```
+    /// use lance_index::scalar::InvertedIndexParams;
+    ///
+    /// let params = InvertedIndexParams::code().split_identifiers(true);
+    /// let tokenizer = params.build()?;
+    /// assert!(params.match_query_tokenizer_override(tokenizer.as_ref(), Some(1)).is_none());
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn match_query_tokenizer_override(
+        &self,
+        tokenizer: &dyn LanceTokenizer,
+        fuzziness: Option<u32>,
+    ) -> Option<Box<dyn LanceTokenizer>> {
+        if !matches!(fuzziness, Some(distance) if distance > 0) {
+            return None;
+        }
+        // Current writers reject n-gram indices with positions. Existing ones
+        // split explicit fuzzy queries into words, even though documents use n-grams.
+        if self.has_ngram_positions() {
+            let analyzer = TextAnalyzer::from(SimpleTokenizer::default());
+            return Some(match tokenizer.doc_type() {
+                DocType::Text => Box::new(TextTokenizer::new(analyzer)),
+                DocType::Json => Box::new(JsonTokenizer::new(analyzer).with_legacy_query_syntax()),
+            });
+        }
+        tokenizer.explicit_fuzzy_query_tokenizer()
+    }
+
+    fn has_ngram_positions(&self) -> bool {
+        self.with_position && self.base_tokenizer == "ngram"
     }
 
     fn apply_standard_filters<T: lance_tokenizer::Tokenizer>(
