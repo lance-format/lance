@@ -1988,6 +1988,53 @@ class LanceScanner(pa.dataset.Scanner):
         """
         return self._scanner.count_rows()
 
+    def plan_splits(
+        self, max_rows: Optional[int] = None, max_bytes: Optional[int] = None
+    ) -> list[list[FragmentSlice]]:
+        """Divide this scan into splits that workers can scan independently.
+
+        Consecutive fragments the filter cannot rule out share a split while
+        they fit the caps, and a larger fragment is cut into ranges of physical
+        rows. With neither cap, each fragment is one split. A worker scans a
+        split with ``fragment_slices=split``, at the same dataset version and
+        with the same filter and columns as this scanner.
+
+        Parameters
+        ----------
+        max_rows : int, optional
+            Most physical rows in a split, deleted rows included.
+        max_bytes : int, optional
+            Cap on each split's share, prorated by physical rows, of the
+            sizes of the base data files holding a column the scan projects
+            or filters on. Overlay and deletion files are not counted, and
+            sizes come from the manifest without file IO. A split holds at
+            least one row, so its estimate can exceed this cap.
+
+        Returns
+        -------
+        splits : list of list of FragmentSlice
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"id": range(10)}), "memory://", max_rows_per_file=4
+        ... )
+        >>> splits = ds.scanner(filter="id > 2").plan_splits(max_rows=6)
+        >>> [[s.row_count for s in split] for split in splits]
+        [[4], [4, 2]]
+        >>> sum(
+        ...     ds.to_table(filter="id > 2", fragment_slices=split).num_rows
+        ...     for split in splits
+        ... )
+        7
+        """
+        return [
+            [FragmentSlice(*slice) for slice in split]
+            for split in self._scanner.plan_splits(max_rows, max_bytes)
+        ]
+
     def explain_plan(self, verbose=False) -> str:
         """Return the execution plan for this scanner.
 
