@@ -155,6 +155,7 @@ impl ObjectStoreProvider for TosStoreProvider {
             hf_revision_can_change: false,
             local_fsync: false,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),

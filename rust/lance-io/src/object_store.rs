@@ -410,6 +410,7 @@ pub struct ObjectStore {
     local_fsync: bool,
     scheme: String,
     block_size: usize,
+    has_explicit_block_size: bool,
     max_iop_size: u64,
     /// Whether to use constant size upload parts for multipart uploads. This
     /// is only necessary for Cloudflare R2.
@@ -1385,6 +1386,7 @@ impl ObjectStore {
             // Always wrap with IO tracking
             let tracked_store = io_tracker.wrap("", inner);
 
+            let resolved_block_size = params.resolved_block_size()?;
             let store = Self {
                 inner: tracked_store,
                 external_blob_inner,
@@ -1397,7 +1399,8 @@ impl ObjectStore {
                 hf_revision_can_change: false,
                 local_fsync: false,
                 scheme: path.scheme().to_string(),
-                block_size: params.resolved_block_size()?.unwrap_or(64 * 1024),
+                block_size: resolved_block_size.unwrap_or(64 * 1024),
+                has_explicit_block_size: resolved_block_size.is_some(),
                 max_iop_size: *DEFAULT_MAX_IOP_SIZE,
                 use_constant_size_upload_parts: params.use_constant_size_upload_parts,
                 list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or_default(),
@@ -1908,6 +1911,10 @@ impl ObjectStore {
         self.block_size
     }
 
+    pub(crate) fn has_explicit_block_size(&self) -> bool {
+        self.has_explicit_block_size
+    }
+
     /// Bytes one multipart upload of `total_bytes` to this store can hold in
     /// memory at once. See [`crate::object_writer::upload_memory_bound_bytes`].
     pub fn upload_memory_bound_bytes(&self, total_bytes: u64) -> u64 {
@@ -1935,6 +1942,7 @@ impl ObjectStore {
     pub fn with_block_size(&self, block_size: usize) -> Self {
         let mut cloned = self.clone();
         cloned.block_size = block_size;
+        cloned.has_explicit_block_size = true;
         cloned
     }
 
@@ -4000,6 +4008,7 @@ impl ObjectStore {
         validate_io_parallelism(io_parallelism)?;
         let io_parallelism =
             ObjectStoreParams::default().resolved_io_parallelism(io_parallelism)?;
+        let has_explicit_block_size = block_size.is_some();
         let block_size = block_size.unwrap_or_else(|| infer_block_size(scheme));
         let mut io_tracker = IOTracker::default();
         meter_store(
@@ -4036,6 +4045,7 @@ impl ObjectStore {
             local_fsync: false,
             scheme: scheme.into(),
             block_size,
+            has_explicit_block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts,
             list_is_lexically_ordered,

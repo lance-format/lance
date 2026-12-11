@@ -464,6 +464,7 @@ impl ObjectStoreRegistry {
         // applied here so every store honours it the same way.
         if let Some(block_size) = params.resolved_block_size()? {
             store.block_size = block_size;
+            store.has_explicit_block_size = true;
         }
         // Also apply the option to out-of-tree providers that construct a store
         // without consulting these params. Built-in providers already set it.

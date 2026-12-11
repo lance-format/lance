@@ -38,6 +38,7 @@ impl MemoryStoreProvider {
             local_fsync: false,
             scheme: String::from("memory"),
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: true,

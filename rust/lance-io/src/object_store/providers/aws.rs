@@ -420,6 +420,7 @@ impl ObjectStoreProvider for AwsStoreProvider {
             local_fsync: false,
             scheme: String::from(base_path.scheme()),
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts,
             list_is_lexically_ordered: !is_s3_express,
