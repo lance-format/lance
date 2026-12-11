@@ -3,6 +3,7 @@
 
 //! Read row lineage stored as reserved columns in data files.
 
+mod ordered;
 pub(super) mod write;
 
 use std::{ops::Range, sync::Arc};
@@ -26,6 +27,8 @@ use lance_table::format::{
 use lance_table::rowids::RowIdSequence;
 
 use crate::{Table, fragment::FileFragment};
+
+use ordered::{MIN_ORDERED_ROWS, RowIdBuffer};
 
 /// Number of rows to decode per batch when reading a whole lineage column.
 const READ_BATCH_ROWS: u32 = 64 * 1024;
@@ -71,10 +74,10 @@ pub fn lineage_field(field_id: i32) -> Result<lance_core::datatypes::Field> {
 
 /// Read back `fragment`'s row id sequence from the data file that carries it.
 pub async fn read_spilled_row_ids(table: &Table, fragment: &Fragment) -> Result<RowIdSequence> {
-    let ids = read_spilled_column(table, fragment, ROW_ID_FIELD_ID)
+    read_spilled_column(table, fragment, ROW_ID_FIELD_ID)
         .boxed()
-        .await?;
-    Ok(RowIdSequence::from(ids.as_slice()))
+        .await
+        .map(DecodedLineage::into_row_ids)
 }
 
 /// Read back one of `fragment`'s version sequences from the data file that
@@ -87,7 +90,30 @@ pub async fn read_spilled_versions(
     let versions = read_spilled_column(table, fragment, field_id)
         .boxed()
         .await?;
-    Ok(RowDatasetVersionSequence::from_versions(&versions))
+    Ok(RowDatasetVersionSequence::from_versions(
+        &versions.into_raw(),
+    ))
+}
+
+enum DecodedLineage {
+    Raw(Vec<u64>),
+    RowIds(RowIdSequence),
+}
+
+impl DecodedLineage {
+    fn into_row_ids(self) -> RowIdSequence {
+        match self {
+            Self::Raw(values) => RowIdSequence::from(values.as_slice()),
+            Self::RowIds(sequence) => sequence,
+        }
+    }
+
+    fn into_raw(self) -> Vec<u64> {
+        match self {
+            Self::Raw(values) => values,
+            Self::RowIds(sequence) => sequence.iter().collect(),
+        }
+    }
 }
 
 /// Read the hidden `UInt64` column `field_id` of `fragment` in full: one
@@ -101,7 +127,7 @@ async fn read_spilled_column(
     table: &Table,
     fragment: &Fragment,
     field_id: i32,
-) -> Result<Vec<u64>> {
+) -> Result<DecodedLineage> {
     let data_file = fragment.row_lineage_file(field_id)?.ok_or_else(|| {
         Error::corrupt_file(
             table.state.base.clone(),
@@ -230,6 +256,9 @@ async fn read_spilled_column(
             fragment,
             &data_file.path,
             field_id,
+            fragment
+                .physical_rows
+                .is_some_and(|rows| rows >= MIN_ORDERED_ROWS && rows as u64 == reader.num_rows()),
         )
         .await;
     }
@@ -294,6 +323,7 @@ async fn read_spilled_column(
         fragment,
         &data_file.path,
         field_id,
+        false,
     )
     .await
 }
@@ -364,8 +394,15 @@ async fn collect_spilled_values(
     fragment: &Fragment,
     file_path: &str,
     field_id: i32,
-) -> Result<Vec<u64>> {
-    let mut values = Vec::with_capacity(file_rows as usize);
+    stage_ordered: bool,
+) -> Result<DecodedLineage> {
+    let mut staged = stage_ordered.then(|| RowIdBuffer::new(file_rows as usize));
+    let mut values = if stage_ordered {
+        Vec::new()
+    } else {
+        Vec::with_capacity(file_rows as usize)
+    };
+    let mut rows_read = 0usize;
     while let Some(batch) = batches.try_next().await? {
         let column = batch
             .column(0)
@@ -385,23 +422,32 @@ async fn collect_spilled_values(
                 format!("spilled row lineage column {field_id} holds nulls"),
             ));
         }
-        values.extend_from_slice(column.values());
+        rows_read = rows_read.checked_add(column.len()).ok_or_else(|| {
+            Error::corrupt_file_named(file_path, "spilled row lineage row count overflow")
+        })?;
+        if let Some(staged) = &mut staged {
+            staged.append(column.values(), rows_read);
+        } else {
+            values.extend_from_slice(column.values());
+        }
     }
     if let Some(physical_rows) = fragment.physical_rows
-        && values.len() != physical_rows
+        && rows_read != physical_rows
     {
         return Err(Error::corrupt_file_named(
             file_path,
             format!(
                 "spilled row lineage column {field_id} holds {} values for a fragment of {} \
                  physical rows",
-                values.len(),
-                physical_rows
+                rows_read, physical_rows
             ),
         ));
     }
 
-    Ok(values)
+    match staged {
+        Some(staged) => staged.finish(file_path).map(DecodedLineage::RowIds),
+        None => Ok(DecodedLineage::Raw(values)),
+    }
 }
 
 #[cfg(test)]
@@ -409,10 +455,98 @@ mod tests {
     use super::*;
     use arrow_schema::Schema as ArrowSchema;
     use lance_core::cache::LanceCache;
+    use lance_core::utils::address::RowAddress;
+    use lance_core::utils::deletion::DeletionVector;
     use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK};
     use lance_file::writer::FileWriterOptions;
     use lance_io::object_store::ObjectStore;
+    use lance_table::rowids::{FragmentRowIdIndex, RowIdIndex, segment::U64Segment};
     use object_store::path::Path;
+
+    async fn collect_row_id_batches(ids: &[u64]) -> Result<RowIdSequence> {
+        let batches = ids.chunks(READ_BATCH_ROWS as usize).map(|batch| {
+            let array: Arc<dyn Array> = Arc::new(UInt64Array::from(batch.to_vec()));
+            Ok(RecordBatch::try_from_iter([(ROW_ID, array)]).unwrap())
+        });
+        let mut fragment = Fragment::new(7);
+        fragment.physical_rows = Some(ids.len());
+        collect_spilled_values(
+            stream::iter(batches),
+            ids.len() as u64,
+            &fragment,
+            "ordered-lineage.lance",
+            ROW_ID_FIELD_ID,
+            true,
+        )
+        .await
+        .map(DecodedLineage::into_row_ids)
+    }
+
+    #[tokio::test]
+    async fn staged_duplicate_fallback_retains_physical_offsets_for_pruning() {
+        const ROWS: u32 = 2 * READ_BATCH_ROWS;
+        let second_copy = READ_BATCH_ROWS;
+        let duplicate = u64::from(second_copy - 1);
+        let mut ids: Vec<_> = (0..u64::from(ROWS)).collect();
+        ids[second_copy as usize] = duplicate;
+        let mut inverted = ids.clone();
+        inverted.swap(second_copy as usize + 1, second_copy as usize + 2);
+        let mut sparse = ids.clone();
+        *sparse.last_mut().unwrap() = 3_000_000;
+
+        for (values, sorted) in [(sparse, true), (inverted, false)] {
+            let sequence = Arc::new(collect_row_id_batches(&values).await.unwrap());
+            assert!(sequence.iter().eq(values.iter().copied()));
+            assert_eq!(
+                matches!(sequence.segments(), [U64Segment::SortedArray(_)]),
+                sorted
+            );
+            for (deletions, expected) in [
+                // A single deletion does not prune the prepared source map.
+                (second_copy..second_copy + 1, None),
+                // With half the offsets deleted, only the first copy is live.
+                (second_copy..ROWS, Some(second_copy - 1)),
+            ] {
+                let prune = deletions.len() >= (ROWS as usize).div_ceil(2);
+                let vector = if prune {
+                    deletions.collect::<DeletionVector>()
+                } else {
+                    DeletionVector::default()
+                };
+                let index = RowIdIndex::new(&[FragmentRowIdIndex {
+                    fragment_id: 7,
+                    row_id_sequence: sequence.clone(),
+                    deletion_vector: Arc::new(vector),
+                }]);
+                let address = index.and_then(|index| index.get(duplicate));
+                if let Some(offset) = expected {
+                    assert_eq!(
+                        address.unwrap(),
+                        Some(RowAddress::new_from_parts(7, offset))
+                    );
+                } else {
+                    let error = address.unwrap_err();
+                    assert!(matches!(error, Error::Internal { .. }));
+                    assert!(error.to_string().contains("multiple physical positions"));
+                }
+            }
+        }
+
+        let below_count: Vec<_> = (0..duplicate)
+            .chain(duplicate..duplicate + 1)
+            .chain(duplicate..u64::from(ROWS) - 1)
+            .collect();
+        for invalid in [ids, below_count] {
+            assert_eq!(invalid.len(), ROWS as usize);
+            let error = collect_row_id_batches(&invalid).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("stable row id 65535 has multiple physical positions"),
+                "{error}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn aligned_row_id_pages_read_one_range_per_page() {
@@ -501,10 +635,11 @@ mod tests {
             &fragment,
             "spilled-row-ids.lance",
             ROW_ID_FIELD_ID,
+            false,
         )
         .await
         .unwrap();
-        assert_eq!(actual, ids);
+        assert_eq!(actual.into_raw(), ids);
         let mut actual_ranges = store
             .io_tracker()
             .incremental_stats()
@@ -527,9 +662,10 @@ mod tests {
             &fragment,
             "spilled-row-ids.lance",
             ROW_ID_FIELD_ID,
+            false,
         )
         .await
         .unwrap();
-        assert_eq!(retried, ids);
+        assert_eq!(retried.into_raw(), ids);
     }
 }
