@@ -75,7 +75,7 @@ use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, PhraseQuery};
 use lance_index::{
     FtsPrewarmOptions, IndexParams, IndexType, PrewarmOptions,
     progress::{IndexBuildProgress, NoopIndexBuildProgress},
-    scalar::inverted::{DocumentGranularity, InvertedListFormatVersion},
+    scalar::inverted::{AsciiFoldingPolicy, DocumentGranularity, InvertedListFormatVersion},
     scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
     vector::{
         hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams,
@@ -3038,10 +3038,25 @@ impl Dataset {
                 index_type: "bitmap".to_string(),
                 params: None,
             }),
-            "NGRAM" => Box::new(ScalarIndexParams {
-                index_type: "ngram".to_string(),
-                params: None,
-            }),
+            "NGRAM" => {
+                let mut params = None;
+                if let Some(kwargs) = kwargs
+                    && let Some(policy) = kwargs.get_item("ascii_folding_policy")?
+                    && !policy.is_none()
+                {
+                    let policy = parse_ascii_folding_policy(&policy)?;
+                    params = Some(
+                        serde_json::json!({
+                            "ascii_folding_policy": ascii_folding_policy_name(policy)
+                        })
+                        .to_string(),
+                    );
+                }
+                Box::new(ScalarIndexParams {
+                    index_type: "ngram".to_string(),
+                    params,
+                })
+            }
             "ZONEMAP" => Box::new(ScalarIndexParams {
                 index_type: "zonemap".to_string(),
                 params: None,
@@ -3116,6 +3131,7 @@ impl Dataset {
                         "remove_stop_words",
                         "custom_stop_words",
                         "ascii_folding",
+                        "ascii_folding_policy",
                         "min_ngram_length",
                         "max_ngram_length",
                         "prefix_only",
@@ -3159,6 +3175,11 @@ impl Dataset {
                         params = params
                             .block_size(block_size.extract()?)
                             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    }
+                    if let Some(policy) = kwargs.get_item("ascii_folding_policy")?
+                        && !policy.is_none()
+                    {
+                        params = params.ascii_folding_policy(parse_ascii_folding_policy(&policy)?);
                     }
                     if let Some(memory_limit) = kwargs.get_item("memory_limit")? {
                         params = params.memory_limit_mb(memory_limit.extract()?);
@@ -5830,5 +5851,25 @@ mod tests {
 
         assert!(!options.decoder_config.cache_repetition_index);
         assert!(options.decoder_config.validate_on_decode);
+    }
+}
+
+/// Parse the `ascii_folding_policy` keyword of an INVERTED or NGRAM index.
+fn parse_ascii_folding_policy(value: &Bound<'_, PyAny>) -> PyResult<AsciiFoldingPolicy> {
+    let name: String = value.extract()?;
+    match name.as_str() {
+        "historical" => Ok(AsciiFoldingPolicy::Historical),
+        "preserve_non_ascii" => Ok(AsciiFoldingPolicy::PreserveNonAscii),
+        other => Err(PyValueError::new_err(format!(
+            "unknown ascii_folding_policy '{other}', expected 'historical' or \
+             'preserve_non_ascii'"
+        ))),
+    }
+}
+
+fn ascii_folding_policy_name(policy: AsciiFoldingPolicy) -> &'static str {
+    match policy {
+        AsciiFoldingPolicy::Historical => "historical",
+        AsciiFoldingPolicy::PreserveNonAscii => "preserve_non_ascii",
     }
 }

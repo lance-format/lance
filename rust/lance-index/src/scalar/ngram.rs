@@ -27,8 +27,8 @@ use crate::metrics::NoOpMetricsCollector;
 use crate::pbold;
 use crate::scalar::expression::{ScalarQueryParser, TextQueryParser};
 use crate::scalar::registry::{
-    BasicTrainer, DefaultTrainingRequest, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
-    TrainingOrdering, TrainingRequest, VALUE_COLUMN_NAME,
+    BasicTrainer, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
+    TrainingRequest, VALUE_COLUMN_NAME,
 };
 use crate::scalar::{CreatedIndex, RowIdRemapper, UpdateCriteria};
 use crate::{Index, IndexType};
@@ -57,11 +57,12 @@ use lance_io::object_store::ObjectStore;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_tokenizer::{
-    AlphaNumOnlyFilter, AsciiFoldingFilter, LowerCaser, NgramTokenizer, RawTokenizer, TextAnalyzer,
+    AlphaNumOnlyFilter, AsciiFoldingFilter, AsciiFoldingPolicy, LowerCaser, NgramTokenizer,
+    RawTokenizer, TextAnalyzer,
 };
 use log::info;
 use roaring::{RoaringBitmap, RoaringTreemap};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
 mod ngram_regex;
@@ -83,12 +84,27 @@ pub const NGRAM_ROW_ID_DOMAIN_VERSION: u32 = 0;
 /// NGram index format version 1: the posting lists hold physical row
 /// addresses (`_rowaddr`).
 pub const NGRAM_ROW_ADDR_DOMAIN_VERSION: u32 = 1;
+/// NGram index format version 2: the posting lists hold physical row
+/// addresses, as in version 1, and the details record an ASCII folding policy
+/// other than [`AsciiFoldingPolicy::Historical`]. A reader that predates the
+/// policy ignores the field, so the policy is gated by this version: such a
+/// reader skips the segment instead of folding query text the historical way.
+pub const NGRAM_ASCII_FOLDING_POLICY_VERSION: u32 = 2;
 /// The latest index format version
-const NGRAM_INDEX_VERSION: u32 = NGRAM_ROW_ADDR_DOMAIN_VERSION;
+const NGRAM_INDEX_VERSION: u32 = NGRAM_ASCII_FOLDING_POLICY_VERSION;
 
-/// The format version that records `results_are_row_addresses`.
-fn ngram_index_version(results_are_row_addresses: bool) -> u32 {
-    if results_are_row_addresses {
+/// The format version that records `results_are_row_addresses` and the
+/// segment's ASCII folding policy.
+///
+/// A non-historical policy is only ever written in the row-address domain:
+/// every segment that has one was trained after both changes.
+fn ngram_index_version(
+    results_are_row_addresses: bool,
+    ascii_folding_policy: AsciiFoldingPolicy,
+) -> u32 {
+    if ascii_folding_policy != AsciiFoldingPolicy::Historical {
+        NGRAM_ASCII_FOLDING_POLICY_VERSION
+    } else if results_are_row_addresses {
         NGRAM_ROW_ADDR_DOMAIN_VERSION
     } else {
         NGRAM_ROW_ID_DOMAIN_VERSION
@@ -132,12 +148,32 @@ pub static POSTINGS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
         POSTINGS_FIELD.clone(),
     ]))
 });
+/// Lower-cases and ASCII-folds text the way every segment written before the
+/// folding policy existed did ([`AsciiFoldingPolicy::Historical`]).
 pub static TEXT_PREPPER: LazyLock<TextAnalyzer> = LazyLock::new(|| {
     TextAnalyzer::builder(RawTokenizer::default())
         .filter(LowerCaser)
-        .filter(AsciiFoldingFilter)
+        .filter(AsciiFoldingFilter::new(AsciiFoldingPolicy::Historical))
         .build()
 });
+/// Lower-cases and ASCII-folds text with
+/// [`AsciiFoldingPolicy::PreserveNonAscii`].
+static PRESERVE_NON_ASCII_TEXT_PREPPER: LazyLock<TextAnalyzer> = LazyLock::new(|| {
+    TextAnalyzer::builder(RawTokenizer::default())
+        .filter(LowerCaser)
+        .filter(AsciiFoldingFilter::new(
+            AsciiFoldingPolicy::PreserveNonAscii,
+        ))
+        .build()
+});
+
+/// The text normalization a segment with `policy` was built with.
+fn text_prepper(policy: AsciiFoldingPolicy) -> &'static TextAnalyzer {
+    match policy {
+        AsciiFoldingPolicy::Historical => &TEXT_PREPPER,
+        AsciiFoldingPolicy::PreserveNonAscii => &PRESERVE_NON_ASCII_TEXT_PREPPER,
+    }
+}
 /// Currently we ALWAYS use trigrams with ascii folding and lower casing.  We may want to make this configurable in the future.
 pub static NGRAM_TOKENIZER: LazyLock<TextAnalyzer> = LazyLock::new(|| {
     TextAnalyzer::builder(NgramTokenizer::all_ngrams(3, 3).unwrap())
@@ -146,7 +182,12 @@ pub static NGRAM_TOKENIZER: LazyLock<TextAnalyzer> = LazyLock::new(|| {
 });
 
 // Helper function to apply a function to each token in a text
-fn tokenize_visitor(tokenizer: &TextAnalyzer, text: &str, mut visitor: impl FnMut(&String)) {
+fn tokenize_visitor(
+    tokenizer: &TextAnalyzer,
+    ascii_folding_policy: AsciiFoldingPolicy,
+    text: &str,
+    mut visitor: impl FnMut(&String),
+) {
     // The token_stream method is mutable.  As far as I can tell this is to enforce exclusivity and not
     // true mutability.  For example, the object returned by `token_stream` has thread-local state but
     // it is reset each time `token_stream` is called.
@@ -154,7 +195,7 @@ fn tokenize_visitor(tokenizer: &TextAnalyzer, text: &str, mut visitor: impl FnMu
     // However, I don't see this documented anywhere and I'm not sure about relying on it.  For now, we
     // make a clone as that seems to be the safer option.  All the tokenizers we use here should be trivially
     // cloneable (although it requires a heap allocation so may be worth investigating in the future)
-    let mut prepper = TEXT_PREPPER.clone();
+    let mut prepper = text_prepper(ascii_folding_policy).clone();
     let mut tokenizer = tokenizer.clone();
     let mut raw_stream = prepper.token_stream(text);
     while raw_stream.advance() {
@@ -310,9 +351,16 @@ fn token_to_ngram(token: u32, ngram_length: usize) -> String {
 }
 
 /// The trigram condition a regex is answered with, as a plan shows it.
+///
+/// A plan is formatted without the segments it runs on, so this shows the
+/// condition of a segment with [`AsciiFoldingPolicy::PreserveNonAscii`], the
+/// policy of every newly built index. A segment with the historical policy
+/// derives its own condition from the same pattern.
 pub(crate) fn regex_trigrams(pattern: &str) -> String {
     const MAX_LEN: usize = 256;
-    let mut trigrams = ngram_regex::regex_to_trigram_query(pattern).to_string();
+    let mut trigrams =
+        ngram_regex::regex_to_trigram_query(pattern, AsciiFoldingPolicy::PreserveNonAscii)
+            .to_string();
     if trigrams.len() > MAX_LEN {
         trigrams.truncate(MAX_LEN);
         trigrams.push_str("...");
@@ -502,6 +550,9 @@ pub struct NGramIndex {
     /// [`NGRAM_ROW_ADDR_DOMAIN_VERSION`]). See
     /// [`ScalarIndex::results_are_row_addresses`].
     results_are_row_addresses: bool,
+    /// The ASCII folding policy the segment was built with. Query text is
+    /// folded the same way, and every segment derived from this one keeps it.
+    ascii_folding_policy: AsciiFoldingPolicy,
 }
 
 impl std::fmt::Debug for NGramIndex {
@@ -525,6 +576,7 @@ impl NGramIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
+        ascii_folding_policy: AsciiFoldingPolicy,
     ) -> Result<Self> {
         let tokens = store.open_index_file(POSTINGS_FILENAME).await?;
         let tokens = tokens
@@ -556,6 +608,7 @@ impl NGramIndex {
             tokenizer: NGRAM_TOKENIZER.clone(),
             store,
             results_are_row_addresses,
+            ascii_folding_policy,
         })
     }
 
@@ -611,6 +664,7 @@ impl NGramIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
+        ascii_folding_policy: AsciiFoldingPolicy,
     ) -> Result<Arc<Self>>
     where
         Self: Sized,
@@ -621,6 +675,7 @@ impl NGramIndex {
                 frag_reuse_index,
                 index_cache,
                 results_are_row_addresses,
+                ascii_folding_policy,
             )
             .await?,
         ))
@@ -633,10 +688,17 @@ impl NGramIndex {
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
+        ascii_folding_policy: AsciiFoldingPolicy,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
-        let mut index =
-            Self::from_store(store, None, index_cache, results_are_row_addresses).await?;
+        let mut index = Self::from_store(
+            store,
+            None,
+            index_cache,
+            results_are_row_addresses,
+            ascii_folding_policy,
+        )
+        .await?;
         index.list_reader = Arc::new(NGramPostingListReader {
             reader: index.list_reader.reader.clone(),
             frag_reuse_index: None,
@@ -657,6 +719,11 @@ impl NGramIndex {
     /// `results_are_row_addresses` is the domain every source segment (and
     /// `new_data`) shares; the caller must not mix domains, since the posting
     /// lists are unioned as-is. The merged segment is written in that domain.
+    ///
+    /// `ascii_folding_policy` is likewise the policy every source segment
+    /// shares: segments with different policies hold different trigrams for
+    /// the same text and must never be merged. `new_data` is tokenized with it
+    /// and the merged segment records it.
     pub async fn merge_segments(
         segment_stores: &[Arc<dyn IndexStore>],
         new_data: Option<SendableRecordBatchStream>,
@@ -664,6 +731,7 @@ impl NGramIndex {
         old_data_filters: &[Option<super::OldIndexDataFilter>],
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
         results_are_row_addresses: bool,
+        ascii_folding_policy: AsciiFoldingPolicy,
     ) -> Result<CreatedIndex> {
         let frag_reuse_index = frag_reuse_index
             .map(|index| Arc::new(FragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
@@ -674,6 +742,7 @@ impl NGramIndex {
             old_data_filters,
             frag_reuse_index,
             results_are_row_addresses,
+            ascii_folding_policy,
         )
         .await
     }
@@ -686,8 +755,11 @@ impl NGramIndex {
         old_data_filters: &[Option<super::OldIndexDataFilter>],
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         results_are_row_addresses: bool,
+        ascii_folding_policy: AsciiFoldingPolicy,
     ) -> Result<CreatedIndex> {
-        let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
+        let mut builder = NGramIndexBuilder::try_new(
+            NGramIndexBuilderOptions::default().with_ascii_folding_policy(ascii_folding_policy),
+        )?;
         // Pure consolidation has no new rows, so skip `train` (and its
         // worker-per-partition tokenization pipeline) entirely.
         let new_data_spills = match new_data {
@@ -704,8 +776,8 @@ impl NGramIndex {
             )
             .await?;
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pbold::NGramIndexDetails::default())?,
-            index_version: ngram_index_version(results_are_row_addresses),
+            index_details: prost_types::Any::from_msg(&ngram_index_details(ascii_folding_policy))?,
+            index_version: ngram_index_version(results_are_row_addresses, ascii_folding_policy),
             files: vec![file],
         })
     }
@@ -806,11 +878,17 @@ impl NGramIndex {
         let file = writer.finish().await?;
 
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pbold::NGramIndexDetails::default())?,
+            index_details: prost_types::Any::from_msg(&ngram_index_details(
+                self.ascii_folding_policy,
+            ))?,
             // Preserve this segment's own domain: remapping a row-id-domain
             // segment (valid without stable row ids, where a row id already
             // is a row address) must not silently flip it to address domain.
-            index_version: ngram_index_version(self.results_are_row_addresses),
+            // Its folding policy is kept the same way.
+            index_version: ngram_index_version(
+                self.results_are_row_addresses,
+                self.ascii_folding_policy,
+            ),
             files: vec![file],
         })
     }
@@ -839,14 +917,19 @@ impl ScalarIndex for NGramIndex {
 
                 let mut row_offsets = Vec::with_capacity(substr.len() * 3);
                 let mut missing = false;
-                tokenize_visitor(&self.tokenizer, substr, |ngram| {
-                    let token = ngram_to_token(ngram, NGRAM_N);
-                    if let Some(row_offset) = self.tokens.get(&token) {
-                        row_offsets.push(*row_offset);
-                    } else {
-                        missing = true;
-                    }
-                });
+                tokenize_visitor(
+                    &self.tokenizer,
+                    self.ascii_folding_policy,
+                    substr,
+                    |ngram| {
+                        let token = ngram_to_token(ngram, NGRAM_N);
+                        if let Some(row_offset) = self.tokens.get(&token) {
+                            row_offsets.push(*row_offset);
+                        } else {
+                            missing = true;
+                        }
+                    },
+                );
                 // At least one token was missing, so we know there are zero results
                 if missing {
                     return Ok(SearchResult::exact(RowAddrTreeMap::new()));
@@ -871,7 +954,8 @@ impl ScalarIndex for NGramIndex {
                 Ok(SearchResult::at_most(RowAddrTreeMap::from(row_ids)))
             }
             TextQuery::Regex(pattern) => {
-                let trigram_query = ngram_regex::regex_to_trigram_query(pattern);
+                let trigram_query =
+                    ngram_regex::regex_to_trigram_query(pattern, self.ascii_folding_policy);
                 match &trigram_query {
                     // No usable trigram structure (e.g. `a.b`, `.*`): the index
                     // cannot prune, so every row must be rechecked.
@@ -938,7 +1022,12 @@ impl ScalarIndex for NGramIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
-        let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
+        // New rows are tokenized with this segment's own policy: the result
+        // holds old and new rows side by side.
+        let mut builder = NGramIndexBuilder::try_new(
+            NGramIndexBuilderOptions::default()
+                .with_ascii_folding_policy(self.ascii_folding_policy),
+        )?;
         let spill_files = builder.train(new_data).await?;
 
         let reader = self.list_reader.as_ref();
@@ -963,12 +1052,17 @@ impl ScalarIndex for NGramIndex {
             .await?;
 
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pbold::NGramIndexDetails::default())?,
+            index_details: prost_types::Any::from_msg(&ngram_index_details(
+                self.ascii_folding_policy,
+            ))?,
             // New data is always scanned as row addresses, which only matches a
             // row-id-domain segment where the two coincide (no stable row
             // ids); the caller rebuilds such a segment otherwise. Either way
-            // the result keeps this segment's own domain.
-            index_version: ngram_index_version(self.results_are_row_addresses),
+            // the result keeps this segment's own domain and policy.
+            index_version: ngram_index_version(
+                self.results_are_row_addresses,
+                self.ascii_folding_policy,
+            ),
             files: vec![file],
         })
     }
@@ -982,8 +1076,100 @@ impl ScalarIndex for NGramIndex {
     }
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
-        Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::NGram))
+        // Name the policy explicitly: parameters without one select the
+        // policy of a new index, and a segment derived from this one must
+        // keep this segment's policy.
+        Ok(
+            ScalarIndexParams::for_builtin(BuiltinIndexType::NGram).with_params(
+                &NGramIndexParams {
+                    ascii_folding_policy: Some(self.ascii_folding_policy),
+                },
+            ),
+        )
     }
+}
+
+/// The training parameters of an NGram index.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct NGramIndexParams {
+    /// The ASCII folding policy to build with. Absent selects
+    /// [`AsciiFoldingPolicy::PreserveNonAscii`], the policy of a new index;
+    /// parameters derived from an existing segment always name its policy.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_ascii_folding_policy",
+        deserialize_with = "super::inverted::tokenizer::deserialize_ascii_folding_policy"
+    )]
+    pub ascii_folding_policy: Option<AsciiFoldingPolicy>,
+}
+
+impl NGramIndexParams {
+    /// Parse `params`, the JSON parameters of an NGram index. Empty parameters
+    /// are the defaults.
+    pub fn from_json(params: &str) -> Result<Self> {
+        if params.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(params)
+            .map_err(|err| Error::invalid_input(format!("invalid NGram index parameters: {err}")))
+    }
+
+    /// The policy a segment built with these parameters records.
+    pub fn effective_ascii_folding_policy(&self) -> AsciiFoldingPolicy {
+        self.ascii_folding_policy
+            .unwrap_or(AsciiFoldingPolicy::PreserveNonAscii)
+    }
+}
+
+fn serialize_ascii_folding_policy<S: serde::Serializer>(
+    policy: &Option<AsciiFoldingPolicy>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match policy {
+        Some(policy) => serializer.serialize_str(
+            super::inverted::tokenizer::ascii_folding_policy_name(*policy),
+        ),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// The details of an NGram segment built with `policy`. The historical policy
+/// is recorded by leaving the field absent, as every older writer did.
+fn ngram_index_details(policy: AsciiFoldingPolicy) -> pbold::NGramIndexDetails {
+    pbold::NGramIndexDetails {
+        ascii_folding_policy: (policy != AsciiFoldingPolicy::Historical)
+            .then(|| pbold::AsciiFoldingPolicy::from(policy) as i32),
+    }
+}
+
+/// The ASCII folding policy of an NGram segment persisted with `details` at
+/// `index_version`.
+///
+/// Refuses a policy this build does not know, and a non-historical policy
+/// below [`NGRAM_ASCII_FOLDING_POLICY_VERSION`]: only a writer that gated it
+/// may record one, so such a segment is corrupt.
+pub fn ngram_ascii_folding_policy(
+    details: &prost_types::Any,
+    index_version: u32,
+) -> Result<AsciiFoldingPolicy> {
+    let details = if details.value.is_empty() {
+        pbold::NGramIndexDetails::default()
+    } else {
+        details.to_msg::<pbold::NGramIndexDetails>()?
+    };
+    let policy =
+        super::inverted::tokenizer::ascii_folding_policy_from_proto(details.ascii_folding_policy)?;
+    if policy != AsciiFoldingPolicy::Historical
+        && index_version < NGRAM_ASCII_FOLDING_POLICY_VERSION
+    {
+        return Err(Error::invalid_input(format!(
+            "NGram segment at index_version {index_version} records ASCII folding policy \
+             '{}', which requires index_version {NGRAM_ASCII_FOLDING_POLICY_VERSION} or later",
+            super::inverted::tokenizer::ascii_folding_policy_name(policy)
+        )));
+    }
+    Ok(policy)
 }
 
 #[derive(Debug, Clone)]
@@ -992,6 +1178,18 @@ pub struct NGramIndexBuilderOptions {
     /// How many partitions the token space is sharded across. Spilling is tracked
     /// per worker, so tests pin this to keep the spill/merge schedule deterministic.
     num_workers: usize,
+    /// The ASCII folding policy text is tokenized with.
+    ascii_folding_policy: AsciiFoldingPolicy,
+}
+
+impl NGramIndexBuilderOptions {
+    /// Tokenize with `policy`. The default is
+    /// [`AsciiFoldingPolicy::Historical`], so a caller that sets nothing
+    /// builds what every older writer built.
+    pub fn with_ascii_folding_policy(mut self, policy: AsciiFoldingPolicy) -> Self {
+        self.ascii_folding_policy = policy;
+        self
+    }
 }
 
 // A higher value will use more RAM.  A lower value will have to do more spilling
@@ -1026,6 +1224,7 @@ impl Default for NGramIndexBuilderOptions {
         Self {
             tokens_per_spill: *DEFAULT_TOKENS_PER_SPILL,
             num_workers: *DEFAULT_NUM_PARTITIONS,
+            ascii_folding_policy: AsciiFoldingPolicy::Historical,
         }
     }
 }
@@ -1501,6 +1700,7 @@ impl NGramIndexBuilder {
 
     fn tokenize_and_partition(
         tokenizer: &TextAnalyzer,
+        ascii_folding_policy: AsciiFoldingPolicy,
         batch: RecordBatch,
         num_workers: usize,
     ) -> Result<Vec<Vec<(u32, u64)>>> {
@@ -1514,7 +1714,7 @@ impl NGramIndexBuilder {
         let divisor = (MAX_TOKEN - MIN_TOKEN) / num_workers;
         for (text, row_id) in text_iter.zip(row_id_col.values()) {
             if let Some(text) = text {
-                tokenize_visitor(tokenizer, text, |token| {
+                tokenize_visitor(tokenizer, ascii_folding_policy, text, |token| {
                     let token = ngram_to_token(token, NGRAM_N);
                     let partition_id = (token as usize).saturating_sub(MIN_TOKEN) / divisor;
                     partitions[partition_id % num_workers].push((token, *row_id));
@@ -1550,9 +1750,11 @@ impl NGramIndexBuilder {
         let mut partitions_stream = data
             .and_then(|batch| {
                 let tokenizer = self.tokenizer.clone();
+                let ascii_folding_policy = self.options.ascii_folding_policy;
                 std::future::ready(Ok(lance_core::utils::tokio::spawn(async move {
                     Ok(Self::tokenize_and_partition(
                         &tokenizer,
+                        ascii_folding_policy,
                         batch,
                         num_workers,
                     )?)
@@ -2112,6 +2314,7 @@ impl NGramIndexBuilder {
 struct NGramIndexState {
     tokens: Arc<HashMap<u32, u32>>,
     results_are_row_addresses: bool,
+    preserve_non_ascii: bool,
 }
 
 impl NGramIndexState {
@@ -2123,6 +2326,7 @@ impl NGramIndexState {
         Ok(Self {
             tokens: index.tokens.clone(),
             results_are_row_addresses: index.results_are_row_addresses,
+            preserve_non_ascii: index.ascii_folding_policy == AsciiFoldingPolicy::PreserveNonAscii,
         })
     }
 
@@ -2145,6 +2349,11 @@ impl NGramIndexState {
             io_parallelism: store.io_parallelism(),
             store,
             results_are_row_addresses: self.results_are_row_addresses,
+            ascii_folding_policy: if self.preserve_non_ascii {
+                AsciiFoldingPolicy::PreserveNonAscii
+            } else {
+                AsciiFoldingPolicy::Historical
+            },
         }))
     }
 }
@@ -2172,6 +2381,8 @@ impl CacheKey for NGramIndexStateKey {
 pub struct NGramIndexPlugin;
 
 impl NGramIndexPlugin {
+    /// Train a segment with the historical folding policy, as every older
+    /// writer did. Plugin training picks the policy from the parameters.
     pub async fn train_ngram_index(
         batches_source: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
@@ -2179,6 +2390,7 @@ impl NGramIndexPlugin {
         Self::train_ngram_index_with_progress(
             batches_source,
             index_store,
+            AsciiFoldingPolicy::Historical,
             &crate::progress::NoopIndexBuildProgress,
         )
         .await
@@ -2187,9 +2399,12 @@ impl NGramIndexPlugin {
     async fn train_ngram_index_with_progress(
         batches_source: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
+        ascii_folding_policy: AsciiFoldingPolicy,
         progress: &dyn crate::progress::IndexBuildProgress,
     ) -> Result<IndexFile> {
-        let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
+        let mut builder = NGramIndexBuilder::try_new(
+            NGramIndexBuilderOptions::default().with_ascii_folding_policy(ascii_folding_policy),
+        )?;
 
         progress.stage_start("tokenize_docs", None, "rows").await?;
         let spill_files = builder.train(batches_source).await?;
@@ -2208,7 +2423,7 @@ impl NGramIndexPlugin {
 impl BasicTrainer for NGramIndexPlugin {
     fn new_training_request(
         &self,
-        _params: &str,
+        params: &str,
         field: &Field,
     ) -> Result<Box<dyn TrainingRequest>> {
         if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
@@ -2218,30 +2433,59 @@ impl BasicTrainer for NGramIndexPlugin {
             )
             .into()));
         }
+        let params = NGramIndexParams::from_json(params)?;
         // NGram indexes store physical row addresses rather than row ids, so
         // an FRI can repair them after a rewrite.
-        Ok(Box::new(DefaultTrainingRequest::new(
-            TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
-        )))
+        Ok(Box::new(NGramTrainingRequest {
+            criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+            ascii_folding_policy: params.effective_ascii_folding_policy(),
+        }))
     }
 
     async fn train_index(
         &self,
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
-        _request: Box<dyn TrainingRequest>,
+        request: Box<dyn TrainingRequest>,
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        let ascii_folding_policy = request
+            .as_any()
+            .downcast_ref::<NGramTrainingRequest>()
+            .map(|request| request.ascii_folding_policy)
+            .ok_or_else(|| Error::internal("NGram training received a foreign request"))?;
         // `fragment_ids` only scopes the rows scanned into `data`; the builder
         // always writes one canonical file, so a per-fragment build is a segment.
-        let file =
-            Self::train_ngram_index_with_progress(data, index_store, progress.as_ref()).await?;
+        let file = Self::train_ngram_index_with_progress(
+            data,
+            index_store,
+            ascii_folding_policy,
+            progress.as_ref(),
+        )
+        .await?;
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&pbold::NGramIndexDetails::default())?,
-            index_version: NGRAM_INDEX_VERSION,
+            index_details: prost_types::Any::from_msg(&ngram_index_details(ascii_folding_policy))?,
+            index_version: ngram_index_version(true, ascii_folding_policy),
             files: vec![file],
         })
+    }
+}
+
+/// The training request of an NGram index: the scan criteria and the policy
+/// to tokenize with.
+struct NGramTrainingRequest {
+    criteria: TrainingCriteria,
+    ascii_folding_policy: AsciiFoldingPolicy,
+}
+
+impl TrainingRequest for NGramTrainingRequest {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn criteria(&self) -> &TrainingCriteria {
+        &self.criteria
     }
 }
 
@@ -2336,17 +2580,19 @@ impl ScalarIndexPlugin for NGramIndexPlugin {
     async fn load_index(
         &self,
         index_store: Arc<dyn IndexStore>,
-        _index_details: &prost_types::Any,
+        index_details: &prost_types::Any,
         index_version: u32,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let results_are_row_addresses = index_version >= NGRAM_ROW_ADDR_DOMAIN_VERSION;
+        let ascii_folding_policy = ngram_ascii_folding_policy(index_details, index_version)?;
         Ok(NGramIndex::load(
             index_store,
             frag_reuse_index,
             cache,
             results_are_row_addresses,
+            ascii_folding_policy,
         )
         .await? as Arc<dyn ScalarIndex>)
     }
@@ -2357,17 +2603,19 @@ impl ScalarIndexPlugin for NGramIndexPlugin {
     async fn load_index_with_remapping(
         &self,
         index_store: Arc<dyn IndexStore>,
-        _index_details: &prost_types::Any,
+        index_details: &prost_types::Any,
         index_version: u32,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let results_are_row_addresses = index_version >= NGRAM_ROW_ADDR_DOMAIN_VERSION;
+        let ascii_folding_policy = ngram_ascii_folding_policy(index_details, index_version)?;
         Ok(NGramIndex::load_with_remapping(
             index_store,
             remapping,
             cache,
             results_are_row_addresses,
+            ascii_folding_policy,
         )
         .await?)
     }
@@ -2378,6 +2626,7 @@ mod tests {
     use lance_core::utils::row_addr_remap::RowAddrRemap;
     use lance_core::utils::tokio::{limit_compute_concurrency, with_compute_concurrency};
     use lance_index_core::remapping::RowAddrTranslator;
+    use lance_tokenizer::AsciiFoldingPolicy;
     use rstest::rstest;
     use std::{
         collections::{HashMap, HashSet},
@@ -2547,7 +2796,9 @@ mod tests {
 
     fn collect_tokens(analyzer: &TextAnalyzer, text: &str) -> Vec<String> {
         let mut tokens = Vec::with_capacity(text.len() * 3);
-        tokenize_visitor(analyzer, text, |token| tokens.push(token.to_owned()));
+        tokenize_visitor(analyzer, AsciiFoldingPolicy::Historical, text, |token| {
+            tokens.push(token.to_owned())
+        });
         tokens
     }
 
@@ -2609,9 +2860,15 @@ mod tests {
             .unwrap();
 
         (
-            NGramIndex::from_store(Arc::new(test_store), None, &LanceCache::no_cache(), true)
-                .await
-                .unwrap(),
+            NGramIndex::from_store(
+                Arc::new(test_store),
+                None,
+                &LanceCache::no_cache(),
+                true,
+                AsciiFoldingPolicy::Historical,
+            )
+            .await
+            .unwrap(),
             merging_flushes,
             tmpdir,
         )
@@ -2813,6 +3070,252 @@ mod tests {
         assert_eq!(index.results_are_row_addresses(), expect_row_addresses);
     }
 
+    fn text_stream(values: &[&str]) -> SendableRecordBatchStream {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let data = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(values.iter().copied())),
+                Arc::new(UInt64Array::from_iter_values(0..values.len() as u64)),
+            ],
+        )
+        .unwrap();
+        Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::once(std::future::ready(Ok(data))),
+        ))
+    }
+
+    /// Train through the plugin, as `create_index` does, with `params`.
+    async fn plugin_train(
+        params: &str,
+        values: &[&str],
+    ) -> (crate::scalar::CreatedIndex, Arc<LanceIndexStore>, TempDir) {
+        use crate::scalar::registry::BasicTrainer;
+        let tmpdir = TempDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let plugin = crate::scalar::ngram::NGramIndexPlugin;
+        let request = plugin
+            .new_training_request(params, &Field::new("text", DataType::Utf8, true))
+            .unwrap();
+        let created = plugin
+            .train_index(
+                text_stream(values),
+                store.as_ref(),
+                request,
+                None,
+                Arc::new(crate::progress::NoopIndexBuildProgress),
+            )
+            .await
+            .unwrap();
+        (created, store, tmpdir)
+    }
+
+    async fn plugin_load(
+        store: Arc<LanceIndexStore>,
+        created: &crate::scalar::CreatedIndex,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        use crate::scalar::registry::ScalarIndexPlugin;
+        crate::scalar::ngram::NGramIndexPlugin
+            .load_index(
+                store,
+                &created.index_details,
+                created.index_version,
+                None,
+                &LanceCache::no_cache(),
+            )
+            .await
+    }
+
+    fn recorded_policy(created: &crate::scalar::CreatedIndex) -> Option<i32> {
+        created
+            .index_details
+            .to_msg::<crate::pbold::NGramIndexDetails>()
+            .unwrap()
+            .ascii_folding_policy
+    }
+
+    async fn contains(index: &dyn ScalarIndex, needle: &str) -> SearchResult {
+        index
+            .search(
+                &TextQuery::StringContains(needle.to_string()),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn regex(index: &dyn ScalarIndex, pattern: &str) -> SearchResult {
+        index
+            .search(
+                &TextQuery::Regex(pattern.to_string()),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn test_tokenizer_folding_policies() {
+        let tokenize = |policy| {
+            let mut tokens = Vec::new();
+            tokenize_visitor(&NGRAM_TOKENIZER, policy, "xa\u{bd}by", |token| {
+                tokens.push(token.clone())
+            });
+            tokens
+        };
+        // The historical folding drops the fraction slash of U+00BD.
+        assert_eq!(
+            tokenize(AsciiFoldingPolicy::Historical),
+            ["xa1", "a12", "12b", "2by"]
+        );
+        // The preserving folding keeps it as "/", which splits the runs.
+        assert_eq!(
+            tokenize(AsciiFoldingPolicy::PreserveNonAscii),
+            ["xa1", "2by"]
+        );
+    }
+
+    /// A new index records the preserving policy at the version that gates it,
+    /// and folds query text the way it folded the indexed text.
+    #[tokio::test]
+    async fn test_new_index_preserves_non_ascii() {
+        let (created, store, _tmpdir) =
+            plugin_train("{}", &["xa\u{bd}by", "xa1/2by", "xa12by"]).await;
+        assert_eq!(
+            created.index_version,
+            crate::scalar::ngram::NGRAM_ASCII_FOLDING_POLICY_VERSION
+        );
+        assert_eq!(
+            recorded_policy(&created),
+            Some(crate::pbold::AsciiFoldingPolicy::PreserveNonAscii as i32)
+        );
+        let index = plugin_load(store, &created).await.unwrap();
+        assert_eq!(
+            index.derive_index_params().unwrap().params.as_deref(),
+            Some(r#"{"ascii_folding_policy":"preserve_non_ascii"}"#)
+        );
+        // "½" folds to "1/2", so a row with "½" no longer holds the trigrams
+        // of "12": only the row that spells "12" is a candidate for it.
+        assert_eq!(
+            contains(index.as_ref(), "xa12by").await,
+            SearchResult::at_most(RowAddrTreeMap::from_iter([2]))
+        );
+        assert_eq!(
+            regex(index.as_ref(), "xa12by").await,
+            SearchResult::at_most(RowAddrTreeMap::from_iter([2]))
+        );
+        // "½" and "1/2" hold the same trigrams; the recheck tells them apart
+        // from "12", whose trigrams include those two.
+        assert_eq!(
+            contains(index.as_ref(), "xa\u{bd}by").await,
+            SearchResult::at_most(RowAddrTreeMap::from_iter([0, 1, 2]))
+        );
+    }
+
+    /// Parameters naming the historical policy (what an existing segment
+    /// derives) build what every older writer built: no recorded policy, at a
+    /// version an older reader understands.
+    #[tokio::test]
+    async fn test_historical_params_build_old_format() {
+        let (created, store, _tmpdir) = plugin_train(
+            r#"{"ascii_folding_policy":"historical"}"#,
+            &["xa\u{bd}by", "xa1/2by", "xa12by"],
+        )
+        .await;
+        assert_eq!(
+            created.index_version,
+            crate::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION
+        );
+        assert_eq!(recorded_policy(&created), None);
+        let index = plugin_load(store, &created).await.unwrap();
+        // The historical folding: "½" reads as "12".
+        assert_eq!(
+            contains(index.as_ref(), "xa\u{bd}by").await,
+            SearchResult::at_most(RowAddrTreeMap::from_iter([0, 2]))
+        );
+        assert_eq!(
+            regex(index.as_ref(), "xa\u{bd}by").await,
+            SearchResult::at_most(RowAddrTreeMap::from_iter([0, 2]))
+        );
+    }
+
+    /// Updating and remapping a segment keep its policy and version, whichever
+    /// policy it has.
+    #[rstest]
+    #[case::historical("{\"ascii_folding_policy\":\"historical\"}")]
+    #[case::preserve_non_ascii("{}")]
+    #[tokio::test]
+    async fn test_update_and_remap_keep_policy(#[case] params: &str) {
+        let (created, store, _tmpdir) = plugin_train(params, &["xa\u{bd}by", "other"]).await;
+        let index = plugin_load(store, &created).await.unwrap();
+
+        let update_dir = TempDir::default();
+        let update_store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            update_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let new_rows = text_stream(&["", "", "xa1/2by"]);
+        let updated = index
+            .update(new_rows, update_store.as_ref(), None)
+            .await
+            .unwrap();
+        assert_eq!(updated.index_version, created.index_version);
+        assert_eq!(recorded_policy(&updated), recorded_policy(&created));
+        let updated_index = plugin_load(update_store, &updated).await.unwrap();
+        // New rows were tokenized with the segment's own policy.
+        let expected = if recorded_policy(&created).is_some() {
+            [0, 2].as_slice()
+        } else {
+            [0].as_slice()
+        };
+        assert_eq!(
+            contains(updated_index.as_ref(), "xa\u{bd}by").await,
+            SearchResult::at_most(RowAddrTreeMap::from_iter(expected.iter().copied()))
+        );
+
+        let remap_dir = TempDir::default();
+        let remap_store = LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            remap_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let remapped = index
+            .remap(
+                &RowAddrRemap::direct(HashMap::from([(1, Some(5))])),
+                &remap_store,
+            )
+            .await
+            .unwrap();
+        assert_eq!(remapped.index_version, created.index_version);
+        assert_eq!(recorded_policy(&remapped), recorded_policy(&created));
+    }
+
+    /// A reader refuses a policy it does not know, and a non-historical policy
+    /// below the version that gates it.
+    #[rstest]
+    #[case::ungated_policy(Some(1), crate::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION)]
+    #[case::unknown_policy(Some(7), crate::scalar::ngram::NGRAM_ASCII_FOLDING_POLICY_VERSION)]
+    #[tokio::test]
+    async fn test_load_refuses_bad_policy(#[case] policy: Option<i32>, #[case] version: u32) {
+        let (mut created, store, _tmpdir) =
+            plugin_train(r#"{"ascii_folding_policy":"historical"}"#, &["cat"]).await;
+        created.index_details = prost_types::Any::from_msg(&crate::pbold::NGramIndexDetails {
+            ascii_folding_policy: policy,
+        })
+        .unwrap();
+        created.index_version = version;
+        assert!(plugin_load(store, &created).await.is_err());
+    }
+
     /// Counts the posting lists a search loads from storage.
     #[derive(Default)]
     struct PartLoads(AtomicUsize);
@@ -2862,7 +3365,9 @@ mod tests {
             .unwrap();
 
         let cache = LanceCache::with_capacity(64 * 1024 * 1024);
-        let index = NGramIndex::load(store, None, &cache, true).await.unwrap();
+        let index = NGramIndex::load(store, None, &cache, true, AsciiFoldingPolicy::Historical)
+            .await
+            .unwrap();
         let num_lists = index.tokens.len();
         assert_eq!(num_lists, values.len());
 
@@ -2910,6 +3415,7 @@ mod tests {
             Some(Arc::new(remapper)),
             &cache,
             true,
+            AsciiFoldingPolicy::Historical,
         )
         .await
         .unwrap();
@@ -3074,9 +3580,15 @@ mod tests {
             .write_index(store.as_ref(), spill_files, None)
             .await
             .unwrap();
-        let index = NGramIndex::from_store(store, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let index = NGramIndex::from_store(
+            store,
+            None,
+            &LanceCache::no_cache(),
+            true,
+            AsciiFoldingPolicy::Historical,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             get_posting_list_for_trigram(&index, "cat").await,
             vec![0, 4]
@@ -3140,9 +3652,15 @@ mod tests {
 
         index.update(data, test_store.as_ref(), None).await.unwrap();
 
-        let index = NGramIndex::from_store(test_store, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let index = NGramIndex::from_store(
+            test_store,
+            None,
+            &LanceCache::no_cache(),
+            true,
+            AsciiFoldingPolicy::Historical,
+        )
+        .await
+        .unwrap();
         assert_eq!(index.tokens.len(), 3);
     }
 
@@ -3181,9 +3699,15 @@ mod tests {
             .await
             .unwrap();
 
-        let index = NGramIndex::from_store(test_store, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let index = NGramIndex::from_store(
+            test_store,
+            None,
+            &LanceCache::no_cache(),
+            true,
+            AsciiFoldingPolicy::Historical,
+        )
+        .await
+        .unwrap();
         let row_ids = row_ids_in_index(&index).await;
         assert_eq!(row_ids, vec![0, 1, 100, 101]);
 
@@ -3253,9 +3777,15 @@ mod tests {
             "a call never spans more than one posting: {calls:?}"
         );
 
-        let index = NGramIndex::from_store(test_store, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let index = NGramIndex::from_store(
+            test_store,
+            None,
+            &LanceCache::no_cache(),
+            true,
+            AsciiFoldingPolicy::Historical,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             row_ids_in_index(&index).await,
             (1_000_000..1_000_000 + ROWS).collect::<Vec<_>>()
@@ -3305,9 +3835,15 @@ mod tests {
 
         index.remap(&remap, test_store.as_ref()).await.unwrap();
 
-        let index = NGramIndex::from_store(test_store, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let index = NGramIndex::from_store(
+            test_store,
+            None,
+            &LanceCache::no_cache(),
+            true,
+            AsciiFoldingPolicy::Historical,
+        )
+        .await
+        .unwrap();
         let addr = |offset: u64| (10u64 << 32) | offset;
         let row_ids = row_ids_in_index(&index).await;
         assert_eq!(row_ids, vec![addr(0), addr(1), addr(2), addr(3)]);
@@ -3468,6 +4004,7 @@ mod tests {
                     &vec![None; num_segments as usize],
                     None,
                     true,
+                    AsciiFoldingPolicy::Historical,
                 )
                 .await?;
             }
@@ -3479,9 +4016,15 @@ mod tests {
         }
         .unwrap();
 
-        let index = NGramIndex::from_store(test_store, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let index = NGramIndex::from_store(
+            test_store,
+            None,
+            &LanceCache::no_cache(),
+            true,
+            AsciiFoldingPolicy::Historical,
+        )
+        .await
+        .unwrap();
         let row_ids = row_ids_in_index(&index).await;
         let expected_rows = (0..num_segments)
             .flat_map(|segment| (0..5).map(move |id| segment * 10 + id))
@@ -3623,6 +4166,7 @@ mod tests {
         let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions {
             tokens_per_spill: 100,
             num_workers: 8,
+            ..Default::default()
         })
         .unwrap();
 

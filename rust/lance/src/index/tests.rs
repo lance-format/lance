@@ -34,7 +34,7 @@ use lance_index::pbold::{BTreeIndexDetails, InvertedIndexDetails};
 use lance_index::scalar::bitmap::BITMAP_LOOKUP_NAME;
 use lance_index::scalar::inverted::query::{FtsQuery, PhraseQuery};
 use lance_index::scalar::inverted::{
-    INVERTED_INDEX_VERSION_V1, INVERTED_INDEX_VERSION_V2, INVERTED_INDEX_VERSION_V3,
+    INVERTED_ASCII_FOLDING_POLICY_VERSION, INVERTED_INDEX_VERSION_V1, INVERTED_INDEX_VERSION_V2,
     InvertedListFormatVersion,
 };
 use lance_index::scalar::{

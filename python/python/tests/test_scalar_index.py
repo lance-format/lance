@@ -3690,6 +3690,81 @@ def test_ngram_index(tmp_path: Path):
     test_with(tbl)
 
 
+def _segment_versions(dataset, name):
+    return [
+        segment.index_version
+        for index in dataset.describe_indices()
+        if index.name == name
+        for segment in index.segments
+    ]
+
+
+@pytest.mark.parametrize(
+    ("policy", "half_matches"),
+    [
+        (None, ["\u00bd cup"]),
+        ("preserve_non_ascii", ["\u00bd cup"]),
+        ("historical", ["12 cup", "\u00bd cup"]),
+    ],
+)
+def test_fts_ascii_folding_policy(tmp_path: Path, policy, half_matches):
+    """The preserving policy keeps the non-ASCII part of a decomposition, so
+    U+00BD folds to "1/2" instead of "12", and it gates the index version."""
+    tbl = pa.table({"text": ["\u00bd cup", "12 cup", "a cup"]})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset")
+    kwargs = {} if policy is None else {"ascii_folding_policy": policy}
+    dataset.create_scalar_index("text", "INVERTED", name="text_idx", **kwargs)
+
+    versions = _segment_versions(dataset, "text_idx")
+    if policy == "historical":
+        assert all(version < 5 for version in versions)
+    else:
+        assert versions == [5]
+
+    def matches(query):
+        table = dataset.to_table(
+            columns=["text"], full_text_query={"query": query, "columns": ["text"]}
+        )
+        return sorted(table.column("text").to_pylist())
+
+    assert matches("\u00bd") == half_matches
+
+    # Appended rows are tokenized with the index's own policy.
+    dataset.insert(pa.table({"text": ["\u00bd jar", "12 jar"]}))
+    dataset.optimize.optimize_indices()
+    assert set(_segment_versions(dataset, "text_idx")) == set(versions)
+    expected = sorted(half_matches + [t.replace("cup", "jar") for t in half_matches])
+    assert matches("\u00bd") == expected
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected_version"),
+    [(None, 2), ("preserve_non_ascii", 2), ("historical", 0)],
+)
+def test_ngram_ascii_folding_policy(tmp_path: Path, policy, expected_version):
+    tbl = pa.table({"text": ["xa\u00bdby", "xa12by", "plain"]})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset")
+    kwargs = {} if policy is None else {"ascii_folding_policy": policy}
+    dataset.create_scalar_index("text", "NGRAM", name="text_idx", **kwargs)
+    assert _segment_versions(dataset, "text_idx") == [expected_version]
+
+    plan = dataset.scanner(filter="contains(text, 'a\u00bdb')").explain_plan(True)
+    assert "ScalarIndexQuery" in plan
+    table = dataset.to_table(filter="contains(text, 'a\u00bdb')")
+    assert table.column("text").to_pylist() == ["xa\u00bdby"]
+    table = dataset.to_table(filter="contains(text, 'a12b')")
+    assert table.column("text").to_pylist() == ["xa12by"]
+
+
+@pytest.mark.parametrize("index_type", ["INVERTED", "NGRAM"])
+def test_ascii_folding_policy_rejects_unknown_value(tmp_path: Path, index_type):
+    dataset = lance.write_dataset(pa.table({"text": ["a"]}), tmp_path / "dataset")
+    with pytest.raises(ValueError, match="unknown ascii_folding_policy"):
+        dataset.create_scalar_index(
+            "text", index_type, ascii_folding_policy="nfkc_everything"
+        )
+
+
 def test_zonemap_index(tmp_path: Path):
     """Test create zonemap index"""
     tbl = pa.Table.from_arrays([pa.array([i for i in range(8193)])], names=["values"])

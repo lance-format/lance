@@ -23,6 +23,11 @@ pub const INVERTED_INDEX_VERSION_V3: u32 = 3;
 /// A freshly trained segment stores physical row addresses (`_rowaddr`-domain
 /// values) in `docs.lance`'s identity column instead of row ids.
 pub const INVERTED_ROW_ADDR_DOMAIN_VERSION: u32 = 4;
+/// Same layout as [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]. A segment whose
+/// details record a non-historical ASCII folding policy is committed at this
+/// version, so a reader that does not know the policy skips the segment
+/// instead of folding query text differently from the indexed text.
+pub const INVERTED_ASCII_FOLDING_POLICY_VERSION: u32 = 5;
 pub const TOKENS_FILE: &str = "tokens.lance";
 pub const INVERT_LIST_FILE: &str = "invert.lance";
 pub const DOCS_FILE: &str = "docs.lance";

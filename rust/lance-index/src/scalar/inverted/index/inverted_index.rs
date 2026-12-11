@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::scalar::RowAddrTranslatorRef;
+use crate::scalar::inverted::InvertedIndexPlugin;
 use crate::scalar::inverted::documents::DocumentRemapping;
+use crate::scalar::inverted::tokenizer::AsciiFoldingPolicy;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index_core::metrics::{IndexTiming, LocalMetricsCollector};
@@ -67,9 +69,19 @@ pub struct InvertedIndexLoad<'a> {
     index_cache: &'a LanceCache,
     results_are_row_addresses: bool,
     partition_ids: Option<Arc<[u64]>>,
+    ascii_folding_policy: AsciiFoldingPolicy,
 }
 
 impl InvertedIndexLoad<'_> {
+    /// Fold query text with `policy`, the policy the segment's details
+    /// record. A load that does not name one folds with the historical
+    /// policy, the folding of every segment written before the policy was
+    /// recorded.
+    pub fn with_ascii_folding_policy(mut self, policy: AsciiFoldingPolicy) -> Self {
+        self.ascii_folding_policy = policy;
+        self
+    }
+
     /// Read `docs.lance`'s identity column as row ids rather than row
     /// addresses, for a segment persisted before
     /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`].
@@ -113,6 +125,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
             index_cache,
             results_are_row_addresses,
             partition_ids,
+            ascii_folding_policy,
         } = self;
         match remapping {
             InvertedLoadRemapping::RowId(frag_reuse_index) => {
@@ -122,6 +135,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
                     index_cache,
                     results_are_row_addresses,
                     partition_ids,
+                    ascii_folding_policy,
                 ))
             }
             InvertedLoadRemapping::Batch(remapping) => {
@@ -131,6 +145,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
                     index_cache,
                     results_are_row_addresses,
                     partition_ids,
+                    ascii_folding_policy,
                 ))
             }
         }
@@ -197,6 +212,10 @@ impl InvertedIndex {
     }
 
     pub(super) fn index_version(&self) -> u32 {
+        if let Some(version) = InvertedIndexPlugin::ascii_folding_policy_index_version(&self.params)
+        {
+            return version;
+        }
         if self.results_are_row_addresses {
             return INVERTED_ROW_ADDR_DOMAIN_VERSION;
         }
@@ -614,7 +633,9 @@ impl InvertedIndex {
             }
         });
 
-        let (tokenizer_config, tokens) = tokens_fut.await??;
+        let (mut tokenizer_config, tokens) = tokens_fut.await??;
+        // A legacy segment predates the folding policy.
+        tokenizer_config.ascii_folding_policy = Some(AsciiFoldingPolicy::Historical);
         let inverted_list = invert_list_fut.await??;
         let docs = docs_fut.await??;
 
@@ -684,7 +705,9 @@ impl InvertedIndex {
             }
         });
 
-        let (tokenizer_config, tokens) = tokens_fut.await??;
+        let (mut tokenizer_config, tokens) = tokens_fut.await??;
+        // A legacy segment predates the folding policy.
+        tokenizer_config.ascii_folding_policy = Some(AsciiFoldingPolicy::Historical);
         let inverted_list = invert_list_fut.await??;
         let docs = docs_fut.await??;
 
@@ -742,14 +765,21 @@ impl InvertedIndex {
     /// Recover training parameters without opening the index's partitions.
     ///
     /// Reads the tokenizer parameters and physical posting format from the
-    /// index files. `document_granularity` must come from the segment's manifest
-    /// details, since it is not stored in the tokenizer parameters. Build-time
+    /// index files. `document_granularity` and `ascii_folding_policy` must come
+    /// from the segment's manifest details, since neither is stored in the
+    /// tokenizer parameters. Build-time
     /// resource settings such as worker counts and memory limits are not retained.
     ///
     /// ```
     /// use lance_index::scalar::{IndexStore, inverted::{DocumentGranularity, InvertedIndex}};
+    /// use lance_tokenizer::AsciiFoldingPolicy;
     /// # async fn example(store: &dyn IndexStore) -> lance_core::Result<()> {
-    /// let params = InvertedIndex::load_training_params(store, DocumentGranularity::Row).await?;
+    /// let params = InvertedIndex::load_training_params(
+    ///     store,
+    ///     DocumentGranularity::Row,
+    ///     AsciiFoldingPolicy::Historical,
+    /// )
+    /// .await?;
     /// assert_eq!(params.index_type, "inverted");
     /// # Ok(())
     /// # }
@@ -757,6 +787,7 @@ impl InvertedIndex {
     pub async fn load_training_params(
         store: &dyn IndexStore,
         document_granularity: DocumentGranularity,
+        ascii_folding_policy: AsciiFoldingPolicy,
     ) -> Result<ScalarIndexParams> {
         let (params, metadata_reader) = Self::load_params_with_metadata(store).await?;
         let format_version = match metadata_reader {
@@ -764,7 +795,9 @@ impl InvertedIndex {
             None => InvertedListFormatVersion::V1,
         };
         Self::params_for_training(
-            params.document_granularity(document_granularity),
+            params
+                .document_granularity(document_granularity)
+                .ascii_folding_policy(ascii_folding_policy),
             format_version,
         )
     }
@@ -906,6 +939,7 @@ impl InvertedIndex {
             index_cache,
             results_are_row_addresses: true,
             partition_ids: None,
+            ascii_folding_policy: AsciiFoldingPolicy::Historical,
         }
     }
 
@@ -915,6 +949,7 @@ impl InvertedIndex {
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
         requested_partitions: Option<Arc<[u64]>>,
+        ascii_folding_policy: AsciiFoldingPolicy,
     ) -> Result<Arc<Self>>
     where
         Self: Sized,
@@ -931,6 +966,13 @@ impl InvertedIndex {
                     .get("params")
                     .ok_or(Error::index("params not found in metadata".to_owned()))?;
                 let mut params = serde_json::from_str::<InvertedIndexParams>(params)?;
+                // The tokenizer params inside the index do not carry the
+                // folding policy; the segment's details do.
+                params.ascii_folding_policy = Some(if params.ascii_folding {
+                    ascii_folding_policy
+                } else {
+                    AsciiFoldingPolicy::Historical
+                });
                 let partitions = reader
                     .schema()
                     .metadata
@@ -1050,6 +1092,7 @@ impl InvertedIndex {
             index_cache,
             results_are_row_addresses: true,
             partition_ids: None,
+            ascii_folding_policy: AsciiFoldingPolicy::Historical,
         }
     }
 
@@ -1059,6 +1102,7 @@ impl InvertedIndex {
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
         requested_partitions: Option<Arc<[u64]>>,
+        ascii_folding_policy: AsciiFoldingPolicy,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
         // for new index format, there is a metadata file and multiple partitions,
@@ -1073,6 +1117,13 @@ impl InvertedIndex {
                     .get("params")
                     .ok_or(Error::index("params not found in metadata".to_owned()))?;
                 let mut params = serde_json::from_str::<InvertedIndexParams>(params)?;
+                // The tokenizer params inside the index do not carry the
+                // folding policy; the segment's details do.
+                params.ascii_folding_policy = Some(if params.ascii_folding {
+                    ascii_folding_policy
+                } else {
+                    AsciiFoldingPolicy::Historical
+                });
                 let partitions = reader
                     .schema()
                     .metadata

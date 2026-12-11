@@ -24,8 +24,7 @@ version gate for the ASCII folding policy: a segment whose
 `NGramIndexDetails.ascii_folding_policy` is present and is not
 `ASCII_FOLDING_POLICY_HISTORICAL` must be committed at format version 2 or
 later, so that a reader that supports at most version 1 skips it as an
-unsupported version. Format version 2 is specified here but is not yet
-implemented.
+unsupported version.
 
 ## ASCII Folding
 
@@ -48,6 +47,9 @@ field absent for it.
   data.
 - A writer that does not support format version 2 does not rewrite, merge or
   remap a version 2 segment.
+- An N-gram index inside a JSON index always uses historical folding. A reader
+  checks only the JSON segment's format version before it loads the N-gram
+  index inside it, so no version would gate another policy there.
 
 ### File Schema
 

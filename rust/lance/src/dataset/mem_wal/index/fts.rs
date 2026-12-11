@@ -3273,9 +3273,15 @@ impl FtsMemIndex {
     /// The `index_version` a flushed segment is committed at, and so also the
     /// column it writes document identities under. A flushed mem-WAL segment
     /// stays in the pre-migration domain, which
-    /// [`InvertedIndexPlugin::legacy_index_version`] defines for these params.
+    /// [`InvertedIndexPlugin::legacy_index_version`] defines for these params,
+    /// unless it records a non-historical ASCII folding policy: then it takes
+    /// the version that gates the policy from older readers, as a segment
+    /// built for the base table does. A flushed generation has no stable row
+    /// ids, so its row ids and row addresses are the same values either way.
     pub(crate) fn flushed_index_version(&self) -> u32 {
-        lance_index::scalar::inverted::InvertedIndexPlugin::legacy_index_version(&self.params)
+        use lance_index::scalar::inverted::InvertedIndexPlugin;
+        InvertedIndexPlugin::ascii_folding_policy_index_version(&self.params)
+            .unwrap_or_else(|| InvertedIndexPlugin::legacy_index_version(&self.params))
     }
 
     pub fn to_index_builder(

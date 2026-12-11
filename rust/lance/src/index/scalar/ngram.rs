@@ -9,12 +9,13 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
 use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::ngram::NGramIndex;
+use lance_index::scalar::ngram::{NGramIndex, NGramIndexParams, ngram_ascii_folding_policy};
 use lance_index::scalar::{
     BuiltinIndexType, CreatedIndex, IndexStore, OldIndexDataFilter, RowIdRemapper,
     ScalarIndexParams,
 };
 use lance_table::format::{IndexDetailsType, IndexMetadata};
+use lance_tokenizer::AsciiFoldingPolicy;
 use prost::Message;
 use uuid::Uuid;
 
@@ -36,6 +37,48 @@ async fn collect_ngram_segment_stores(
     Ok(stores)
 }
 
+/// The ASCII folding policy an NGram segment, or the NGram target of a JSON
+/// segment, was built with.
+fn segment_ascii_folding_policy(segment: &IndexMetadata) -> Result<AsciiFoldingPolicy> {
+    let Some(details) = segment.index_details.as_deref() else {
+        return Ok(AsciiFoldingPolicy::Historical);
+    };
+    if IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json) {
+        let json = JsonIndexDetails::decode(details.value.as_slice())?;
+        return match json.target_details.as_ref() {
+            Some(target) => ngram_ascii_folding_policy(
+                target,
+                json.target_index_version
+                    .unwrap_or(lance_index::scalar::ngram::NGRAM_ROW_ID_DOMAIN_VERSION),
+            ),
+            None => Ok(AsciiFoldingPolicy::Historical),
+        };
+    }
+    ngram_ascii_folding_policy(details, segment.index_version as u32)
+}
+
+/// The ASCII folding policy every one of `segments` shares. Segments with
+/// different policies hold different trigrams for the same text, so a merge
+/// of them is refused rather than mixing the two.
+fn shared_segment_ascii_folding_policy(segments: &[&IndexMetadata]) -> Result<AsciiFoldingPolicy> {
+    let mut shared = None;
+    for segment in segments {
+        let policy = segment_ascii_folding_policy(segment)?;
+        match shared {
+            None => shared = Some((policy, segment)),
+            Some((first, first_segment)) if first != policy => {
+                return Err(Error::invalid_input(format!(
+                    "NGram segments {} and {} were built with different ASCII folding policies \
+                     and cannot be merged",
+                    first_segment.uuid, segment.uuid,
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(shared.map_or(AsciiFoldingPolicy::Historical, |(policy, _)| policy))
+}
+
 /// Merge one caller-defined group of source NGram segments into a single segment.
 pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
@@ -48,6 +91,7 @@ pub(in crate::index) async fn merge_segments(
         IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
     });
 
+    let ascii_folding_policy = shared_segment_ascii_folding_policy(merge.segments())?;
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let has_retired_coverage = merge.segments().iter().any(|segment| {
         segment
@@ -78,7 +122,8 @@ pub(in crate::index) async fn merge_segments(
         let new_uuid = Uuid::new_v4();
         let params = if let Some(details) = json_details {
             let details = JsonIndexDetails::decode(details.value.as_slice())?;
-            // NGram has no persisted training parameters. JSON strings
+            // NGram's only persisted training parameter is its folding
+            // policy, which a JSON target keeps historical. JSON strings
             // train it as Utf8, including wrappers that predate the type field.
             if !matches!(
                 JsonTargetDataType::try_from(details.target_data_type),
@@ -95,7 +140,10 @@ pub(in crate::index) async fn merge_segments(
                 "target_data_type": "Utf8",
             }))
         } else {
-            ScalarIndexParams::for_builtin(BuiltinIndexType::NGram)
+            // The rebuilt segment keeps the policy of the segments it replaces.
+            ScalarIndexParams::for_builtin(BuiltinIndexType::NGram).with_params(&NGramIndexParams {
+                ascii_folding_policy: Some(ascii_folding_policy),
+            })
         };
         (
             new_uuid,
@@ -192,6 +240,7 @@ pub(in crate::index) async fn open_and_merge_segments(
         )));
     }
     let results_are_row_addresses = super::shared_segment_domain(dataset, "NGram", segments)?;
+    let ascii_folding_policy = shared_segment_ascii_folding_policy(segments)?;
     let segments = segments.iter().map(|&s| s.clone()).collect::<Vec<_>>();
     let segment_stores = collect_ngram_segment_stores(dataset, &segments).await?;
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
@@ -204,6 +253,7 @@ pub(in crate::index) async fn open_and_merge_segments(
         old_data_filters,
         frag_reuse_index,
         results_are_row_addresses,
+        ascii_folding_policy,
     )
     .await
 }

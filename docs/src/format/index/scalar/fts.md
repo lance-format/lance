@@ -22,7 +22,7 @@ An FTS index may contain multiple partitions. Each partition has its own set of 
 
 From format version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowid` instead of the dataset's logical row id. A segment persisted before version 4 stores a row id there instead. The current implementation supports format versions 1 through 3; format version 4 is specified here but is not yet implemented.
 
-Format version 5 has the same layout as format version 4. It is the outer version gate for the ASCII folding policy: a segment whose `InvertedIndexDetails.ascii_folding_policy` is present and is not `ASCII_FOLDING_POLICY_HISTORICAL` must be committed at format version 5 or later, so that a reader that supports at most version 4 skips it as an unsupported version instead of folding query text differently from the indexed text. See [ASCII Folding](#ascii-folding). Format version 5 is specified here but is not yet implemented.
+Format version 5 has the same layout as format version 4. It is the outer version gate for the ASCII folding policy: a segment whose `InvertedIndexDetails.ascii_folding_policy` is present and is not `ASCII_FOLDING_POLICY_HISTORICAL` must be committed at format version 5 or later, so that a reader that supports at most version 4 skips it as an unsupported version instead of folding query text differently from the indexed text. See [ASCII Folding](#ascii-folding).
 
 ### Token Dictionary File Schema
 

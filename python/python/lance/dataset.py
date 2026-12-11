@@ -4149,6 +4149,17 @@ class LanceDataset(pa.dataset.Dataset):
             This is for the ``INVERTED`` index. If True, the index will convert
             non-ascii characters to ascii characters if possible.
             This would remove accents like "é" -> "e".
+        ascii_folding_policy: str, optional
+            This is for the ``INVERTED`` and ``NGRAM`` indices. Selects how
+            ASCII folding treats a character whose decomposition mixes ASCII and
+            non-ASCII parts. ``"preserve_non_ascii"`` (the default for a new
+            index) keeps the non-ASCII parts, so "½" folds to "1/2".
+            ``"historical"`` drops them, as indices written before this option
+            existed do, so "½" folds to "12". A new index that uses
+            ``"preserve_non_ascii"`` is written in a format version that older
+            Lance releases do not read: they ignore it and scan the column
+            instead. Updating or optimizing an index keeps its policy; changing
+            the policy means rebuilding the index with ``replace=True``.
         analyzer: str, optional
             This is for the ``INVERTED`` index. Selects an analyzer profile:
             ``"text"`` (the default) or ``"code"``. The ``"code"`` profile sets

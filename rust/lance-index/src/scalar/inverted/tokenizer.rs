@@ -28,6 +28,7 @@ use crate::scalar::inverted::{
     InvertedListFormatVersion, default_fts_format_version_for_block_size,
     resolve_fts_format_version, validate_format_version_block_size,
 };
+pub use lance_tokenizer::AsciiFoldingPolicy;
 pub use lance_tokenizer::Language;
 use lance_tokenizer::{
     AsciiFoldingFilter, CodeLexTokenizer, IcuTokenizer, LowerCaser, NgramTokenizer, RawTokenizer,
@@ -239,6 +240,18 @@ pub struct InvertedIndexParams {
     /// ascii folding
     pub(crate) ascii_folding: bool,
 
+    /// How ASCII folding treats characters whose decomposition mixes ASCII
+    /// and non-ASCII parts. Only meaningful when `ascii_folding` is true.
+    ///
+    /// This is persisted in `InvertedIndexDetails.ascii_folding_policy`, not
+    /// in the tokenizer params stored inside the physical index; a loaded
+    /// index takes it from its details. `None` means the caller did not pick
+    /// one: tokenizers then fold with the historical policy, and a request to
+    /// train a new index through [`Self::from_training_json`] picks
+    /// [`AsciiFoldingPolicy::PreserveNonAscii`].
+    #[serde(skip_serializing)]
+    pub(crate) ascii_folding_policy: Option<AsciiFoldingPolicy>,
+
     /// min ngram length
     pub(crate) min_ngram_length: u32,
 
@@ -336,6 +349,8 @@ struct RawInvertedIndexParams {
     remove_stop_words: Option<bool>,
     custom_stop_words: Option<Vec<String>>,
     ascii_folding: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_ascii_folding_policy")]
+    ascii_folding_policy: Option<AsciiFoldingPolicy>,
     min_ngram_length: Option<u32>,
     max_ngram_length: Option<u32>,
     prefix_only: Option<bool>,
@@ -438,6 +453,7 @@ impl RawInvertedIndexParams {
         if let Some(ascii_folding) = self.ascii_folding {
             params.ascii_folding = ascii_folding;
         }
+        params.ascii_folding_policy = self.ascii_folding_policy;
         if let Some(min_ngram_length) = self.min_ngram_length {
             params.min_ngram_length = min_ngram_length;
         }
@@ -498,7 +514,9 @@ impl TryFrom<&InvertedIndexParams> for pbold::InvertedIndexDetails {
             ),
             document_granularity: PbDocumentGranularity::from(params.document_granularity) as i32,
             posting_format_version: Some(params.resolved_format_version().index_version()),
-            ascii_folding_policy: None,
+            ascii_folding_policy: params
+                .records_ascii_folding_policy()
+                .map(|policy| pbold::AsciiFoldingPolicy::from(policy) as i32),
         })
     }
 }
@@ -525,6 +543,7 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
                 .posting_format_version
                 .map(|version| resolve_fts_format_version(Some(&version.to_string())))
                 .transpose()?;
+            params.ascii_folding_policy = Some(ascii_folding_policy_of_details(details)?);
             return Ok(params);
         }
 
@@ -570,9 +589,71 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
             .posting_format_version
             .map(|version| resolve_fts_format_version(Some(&version.to_string())))
             .transpose()?;
+        params.ascii_folding_policy = Some(ascii_folding_policy_of_details(details)?);
         params.validate(None)?;
         Ok(params)
     }
+}
+
+impl From<AsciiFoldingPolicy> for pbold::AsciiFoldingPolicy {
+    fn from(policy: AsciiFoldingPolicy) -> Self {
+        match policy {
+            AsciiFoldingPolicy::Historical => Self::Historical,
+            AsciiFoldingPolicy::PreserveNonAscii => Self::PreserveNonAscii,
+        }
+    }
+}
+
+/// The folding policy an FTS segment's details record.
+///
+/// An absent value selects the historical folding of every segment written
+/// before the field existed. A value this build does not know is an error: a
+/// reader must not fold query text with a policy other than the segment's.
+pub fn ascii_folding_policy_of_details(
+    details: &pbold::InvertedIndexDetails,
+) -> Result<AsciiFoldingPolicy> {
+    ascii_folding_policy_from_proto(details.ascii_folding_policy)
+}
+
+pub(crate) fn ascii_folding_policy_from_proto(value: Option<i32>) -> Result<AsciiFoldingPolicy> {
+    match value.map(pbold::AsciiFoldingPolicy::try_from) {
+        None | Some(Ok(pbold::AsciiFoldingPolicy::Historical)) => {
+            Ok(AsciiFoldingPolicy::Historical)
+        }
+        Some(Ok(pbold::AsciiFoldingPolicy::PreserveNonAscii)) => {
+            Ok(AsciiFoldingPolicy::PreserveNonAscii)
+        }
+        Some(Err(_)) => Err(Error::invalid_input(format!(
+            "unknown ASCII folding policy {}; this build cannot fold query text the way \
+             the index was built",
+            value.unwrap_or_default()
+        ))),
+    }
+}
+
+pub(crate) fn ascii_folding_policy_name(policy: AsciiFoldingPolicy) -> &'static str {
+    match policy {
+        AsciiFoldingPolicy::Historical => "historical",
+        AsciiFoldingPolicy::PreserveNonAscii => "preserve_non_ascii",
+    }
+}
+
+pub(crate) fn deserialize_ascii_folding_policy<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<AsciiFoldingPolicy>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .map(|name| match name.as_str() {
+            "historical" => Ok(AsciiFoldingPolicy::Historical),
+            "preserve_non_ascii" => Ok(AsciiFoldingPolicy::PreserveNonAscii),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown ascii_folding_policy '{other}', expected 'historical' or \
+                 'preserve_non_ascii'"
+            ))),
+        })
+        .transpose()
 }
 
 fn normalize_analyzer(analyzer: &str) -> Result<&'static str> {
@@ -719,6 +800,7 @@ impl InvertedIndexParams {
             remove_stop_words: true,
             custom_stop_words: None,
             ascii_folding: true,
+            ascii_folding_policy: None,
             min_ngram_length: default_min_ngram_length(),
             max_ngram_length: default_max_ngram_length(),
             prefix_only: false,
@@ -836,6 +918,7 @@ impl InvertedIndexParams {
             remove_stop_words,
             custom_stop_words,
             ascii_folding,
+            ascii_folding_policy: _,
             min_ngram_length,
             max_ngram_length,
             prefix_only,
@@ -866,6 +949,8 @@ impl InvertedIndexParams {
             && remove_stop_words == &other.remove_stop_words
             && custom_stop_words == &other.custom_stop_words
             && ascii_folding == &other.ascii_folding
+            && (!ascii_folding
+                || self.effective_ascii_folding_policy() == other.effective_ascii_folding_policy())
             && min_ngram_length == &other.min_ngram_length
             && max_ngram_length == &other.max_ngram_length
             && prefix_only == &other.prefix_only
@@ -974,6 +1059,35 @@ impl InvertedIndexParams {
     pub fn ascii_folding(mut self, ascii_folding: bool) -> Self {
         self.ascii_folding = ascii_folding;
         self
+    }
+
+    /// Fold with `policy` when `ascii_folding` is true.
+    ///
+    /// A new index created through the dataset API folds with
+    /// [`AsciiFoldingPolicy::PreserveNonAscii`] unless a policy is set here.
+    /// Existing indexes keep the policy recorded in their details.
+    pub fn ascii_folding_policy(mut self, policy: AsciiFoldingPolicy) -> Self {
+        self.ascii_folding_policy = Some(policy);
+        self
+    }
+
+    /// The policy that was set or loaded, if any.
+    pub fn get_ascii_folding_policy(&self) -> Option<AsciiFoldingPolicy> {
+        self.ascii_folding_policy
+    }
+
+    /// The policy tokenizers built from these params fold with: the one set,
+    /// or the historical folding when none was.
+    pub fn effective_ascii_folding_policy(&self) -> AsciiFoldingPolicy {
+        self.ascii_folding_policy.unwrap_or_default()
+    }
+
+    /// The policy an index built from these params records in its details:
+    /// `None` for the historical folding, or when folding is off and the
+    /// policy has no meaning.
+    pub(crate) fn records_ascii_folding_policy(&self) -> Option<AsciiFoldingPolicy> {
+        let policy = self.effective_ascii_folding_policy();
+        (self.ascii_folding && policy != AsciiFoldingPolicy::Historical).then_some(policy)
     }
 
     /// Set whether code identifiers are split into subwords.
@@ -1152,6 +1266,12 @@ impl InvertedIndexParams {
                 serde_json::Value::from(format_version.index_version()),
             );
         }
+        if let Some(policy) = self.ascii_folding_policy {
+            object.insert(
+                "ascii_folding_policy".to_string(),
+                serde_json::Value::from(ascii_folding_policy_name(policy)),
+            );
+        }
         Ok(value)
     }
 
@@ -1164,6 +1284,12 @@ impl InvertedIndexParams {
         })?;
 
         let mut params: Self = serde_json::from_value(supplied)?;
+        // A request that names no policy creates a new index, which folds
+        // with the corrected policy. Requests derived from an existing index
+        // name its policy, so the segments they add keep it.
+        if params.ascii_folding_policy.is_none() {
+            params.ascii_folding_policy = Some(AsciiFoldingPolicy::PreserveNonAscii);
+        }
         let default_format_version = params.resolved_format_version();
         let (format_version, env_value) =
             resolve_creation_format_version(params.format_version, default_format_version)?;
@@ -1253,9 +1379,9 @@ impl InvertedIndexParams {
                 self.stem.then(|| Stemmer::new(self.language)),
             ))
             .filter(OptionalFilter(stop_words))
-            .filter(OptionalFilter(
-                self.ascii_folding.then_some(AsciiFoldingFilter),
-            ))
+            .filter(OptionalFilter(self.ascii_folding.then(|| {
+                AsciiFoldingFilter::new(self.effective_ascii_folding_policy())
+            })))
             .build())
     }
 
@@ -1284,9 +1410,9 @@ impl InvertedIndexParams {
                         self.stem.then(|| Stemmer::new(self.language)),
                     ))
                     .filter(OptionalFilter(stop_words))
-                    .filter(OptionalFilter(
-                        self.ascii_folding.then_some(AsciiFoldingFilter),
-                    ))
+                    .filter(OptionalFilter(self.ascii_folding.then(|| {
+                        AsciiFoldingFilter::new(self.effective_ascii_folding_policy())
+                    })))
                     .build())
             }
             "icu" => self.apply_standard_filters(IcuTokenizer::default().into_streaming()),
@@ -1317,7 +1443,9 @@ impl InvertedIndexParams {
                     builder = builder.filter_dynamic(self.stop_word_filter()?);
                 }
                 if self.ascii_folding {
-                    builder = builder.filter_dynamic(AsciiFoldingFilter);
+                    builder = builder.filter_dynamic(AsciiFoldingFilter::new(
+                        self.effective_ascii_folding_policy(),
+                    ));
                 }
                 Ok(builder.build())
             }
@@ -1809,7 +1937,12 @@ mod tests {
         assert_eq!(code_config.split_on_numerics, Some(true));
         assert_eq!(code_config.preserve_original, Some(false));
         let round_tripped = InvertedIndexParams::try_from(&details).unwrap();
-        assert_eq!(round_tripped, params);
+        // Details always name the policy they were read with: an absent field
+        // is the historical policy.
+        assert_eq!(
+            round_tripped,
+            params.ascii_folding_policy(super::AsciiFoldingPolicy::Historical)
+        );
     }
 
     #[test]

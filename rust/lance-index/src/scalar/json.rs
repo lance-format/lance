@@ -498,6 +498,37 @@ impl ScalarIndex for JsonIndex {
     }
 }
 
+/// The parameters a JSON index trains its target with.
+///
+/// A JSON segment's own version gates nothing about its target's ASCII
+/// folding policy: a build that predates the policy reads a JSON segment it
+/// understands and loads the NGram target inside it without looking at the
+/// policy, so it would fold query text the historical way. A JSON-wrapped
+/// NGram target therefore keeps the historical policy, and asking for another
+/// is refused.
+fn target_training_params(
+    params: &JsonIndexParameters,
+    target_plugin_name: &str,
+) -> Result<String> {
+    let target_params = params.target_index_parameters.as_deref().unwrap_or("{}");
+    if !target_plugin_name.eq_ignore_ascii_case("ngram") {
+        return Ok(target_params.to_string());
+    }
+    let mut ngram_params = crate::scalar::ngram::NGramIndexParams::from_json(target_params)?;
+    match ngram_params.ascii_folding_policy {
+        None | Some(lance_tokenizer::AsciiFoldingPolicy::Historical) => {}
+        Some(_) => {
+            return Err(Error::not_supported(format!(
+                "JSON-path NGram indexes for path '{}' support only the historical ASCII \
+                 folding policy",
+                params.path
+            )));
+        }
+    }
+    ngram_params.ascii_folding_policy = Some(lance_tokenizer::AsciiFoldingPolicy::Historical);
+    Ok(serde_json::to_string(&ngram_params)?)
+}
+
 /// Parameters for a [`JsonIndex`]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JsonIndexParameters {
@@ -1582,7 +1613,7 @@ impl BasicTrainer for JsonIndexPlugin {
             )
         })?;
         let target_request = target_trainer.new_training_request(
-            params.target_index_parameters.as_deref().unwrap_or("{}"),
+            &target_training_params(&params, target_plugin.name())?,
             &Field::new("", target_type, true),
         )?;
 
@@ -1660,11 +1691,7 @@ impl BasicTrainer for JsonIndexPlugin {
             )
         })?;
         let target_request = target_trainer.new_training_request(
-            request
-                .parameters
-                .target_index_parameters
-                .as_deref()
-                .unwrap_or("{}"),
+            &target_training_params(&request.parameters, target_plugin.name())?,
             &Field::new("", target_type, true),
         )?;
 
