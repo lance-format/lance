@@ -705,8 +705,10 @@ materializing whole blobs in SQL:</p>
 </span></code></pre></div>
 <p>Positional arguments:</p>
 <ul>
-<li><code>dataset</code> (VARCHAR): Dataset root path or object store URI. Storage
-  credentials resolve through the same secrets and session as scans.</li>
+<li><code>dataset</code> (VARCHAR): An attached table name such as <code>'ns.main.media'</code>,
+  a dataset root path or an object store URI. An attached table uses the same
+  namespace, credentials and version resolution as a scan. Use an explicit
+  relative path such as <code>'./media.lance'</code> if its name also identifies a table.</li>
 <li><code>column</code> (VARCHAR): A top-level blob column.</li>
 <li><code>version</code> (BIGINT): Dataset version to pin. <code>NULL</code> means the latest version
   and is only allowed for <code>row_id</code> requests against a dataset whose manifest
