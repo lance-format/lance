@@ -36,7 +36,7 @@ use lance_core::utils::row_addr_remap::RowAddrRemap;
 #[cfg(test)]
 use lance_core::utils::tokio::limit_compute_concurrency;
 use lance_core::utils::tokio::{
-    capture_compute_concurrency, compute_concurrency_limit, get_global_num_compute_intensive_cpus,
+    capture_compute_concurrency, get_global_num_compute_intensive_cpus,
     get_num_compute_intensive_cpus, spawn, spawn_cpu,
 };
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
@@ -1280,25 +1280,13 @@ impl InvertedIndexBuilder {
         Ok(files)
     }
 
-    /// Partitions to rewrite at once. A caller's compute limit is used as
-    /// given: the caller sized memory for that many.
+    /// Partitions to rewrite at once, within the compute limit (including a
+    /// caller's `with_compute_concurrency`). Each in-flight rewrite holds a
+    /// decoded partition with its translation map and write buffers, so the
+    /// finalize memory budget limits how many run; a policy that writes
+    /// sequentially keeps remap sequential. Sizing is best-effort: a layout it
+    /// cannot measure remaps one at a time.
     async fn remap_concurrency(
-        &self,
-        src_store: &Arc<dyn IndexStore>,
-        policy: &FtsBuildMemoryPolicy,
-    ) -> usize {
-        match compute_concurrency_limit() {
-            Some(limit) => limit.get().min(self.partitions.len()).max(1),
-            None => self.default_remap_concurrency(src_store, policy).await,
-        }
-    }
-
-    /// Partitions to rewrite at once without a caller's limit. Each in-flight
-    /// rewrite holds a decoded partition with its translation map and write
-    /// buffers, so the finalize memory budget limits how many run; a policy
-    /// that writes sequentially keeps remap sequential. Sizing is
-    /// best-effort: a layout it cannot measure remaps one at a time.
-    async fn default_remap_concurrency(
         &self,
         src_store: &Arc<dyn IndexStore>,
         policy: &FtsBuildMemoryPolicy,
@@ -8271,8 +8259,8 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_concurrent_remap_matches_sequential_remap() -> Result<()> {
+    /// Four positional partitions of 50 docs each, for remap tests.
+    async fn write_remap_source() -> Result<(TempDir, Arc<LanceIndexStore>)> {
         let source_dir = TempDir::default();
         let source = Arc::new(LanceIndexStore::new(
             ObjectStore::local().into(),
@@ -8311,6 +8299,12 @@ mod tests {
         InvertedIndexBuilder::new(params)
             .write_metadata(source.as_ref(), &partition_ids)
             .await?;
+        Ok((source_dir, source))
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_remap_matches_sequential_remap() -> Result<()> {
+        let (_source_dir, source) = write_remap_source().await?;
         let index = InvertedIndex::load(source, None, &LanceCache::no_cache()).await?;
         let mapping = RowAddrRemap::direct(
             (0..400u64)
@@ -8367,30 +8361,33 @@ mod tests {
         Ok(())
     }
 
-    /// A caller's limit is the concurrency even when the memory budget would
-    /// allow less; without one, a budget too small for two rewrites (or
-    /// partitions it cannot measure) gives one at a time.
+    /// A caller's compute limit caps the partitions rewritten at once without
+    /// replacing the memory rules: a layout it cannot measure still remaps one
+    /// at a time.
     #[tokio::test]
-    async fn test_remap_concurrency_uses_the_callers_limit() {
-        let dir = TempDir::default();
-        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
-            dir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
-        let params = InvertedIndexParams::default().memory_limit_mb(1);
-        let policy = resolve_build_memory_policy(&params, resolve_num_workers(&params));
-        let mut builder = InvertedIndexBuilder::new(params);
-        builder.partitions = vec![0, 1, 2, 3];
-        assert_eq!(builder.remap_concurrency(&store, &policy).await, 1);
-        for (limit, expected) in [(3, 3), (8, 4)] {
-            let concurrency = with_compute_concurrency(
+    async fn test_remap_concurrency_stays_within_the_callers_limit() -> Result<()> {
+        let concurrency = |store: Arc<dyn IndexStore>, limit: usize| async move {
+            let params = InvertedIndexParams::default();
+            let policy = resolve_build_memory_policy(&params, resolve_num_workers(&params));
+            let mut builder = InvertedIndexBuilder::new(params);
+            builder.partitions = vec![0, 1, 2, 3];
+            with_compute_concurrency(
                 NonZeroUsize::new(limit).unwrap(),
                 builder.remap_concurrency(&store, &policy),
             )
-            .await;
-            assert_eq!(concurrency, expected, "limit {limit}");
-        }
+            .await
+        };
+        let (_dir, source) = write_remap_source().await?;
+        let expected = get_num_compute_intensive_cpus().min(2);
+        assert_eq!(concurrency(source, 2).await, expected);
+        let empty_dir = TempDir::default();
+        let empty = Arc::new(LanceIndexStore::new(
+            ObjectStore::local().into(),
+            empty_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        assert_eq!(concurrency(empty, 8).await, 1);
+        Ok(())
     }
 
     #[test]
