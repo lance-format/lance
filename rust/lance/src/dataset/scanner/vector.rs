@@ -21,6 +21,7 @@ use datafusion::logical_expr::{Expr, Operator, col, lit};
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::partitioned_topk::{PartitionedTopKExec, WindowFnKind};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
@@ -677,9 +678,9 @@ impl Scanner {
     /// Requires all of:
     /// - fixed probes for quantized refinement; adaptive exact refinement uses factor one;
     /// - a positive `minimum_nprobes`;
-    /// - every segment an IVF index with a flat-style sub-index (i.e. not HNSW);
-    /// - every target fragment covered by the *selected* `index_segments` (or
-    ///   `fast_search`, which searches only the selected segments anyway).
+    /// - every segment an IVF index with a flat-style sub-index (i.e. not HNSW).
+    ///
+    /// The caller separately handles coverage of the selected segments.
     ///
     /// Both fixed and adaptive nprobes are supported: the batch node applies the
     /// same initial probe budget and sequential late-search cut. Across deltas
@@ -689,7 +690,6 @@ impl Scanner {
     /// also falls back until its scalar and batch scoring paths agree.
     async fn batch_index_search_supported(
         &self,
-        index_name: &str,
         index_segments: &[IndexMetadata],
         q: &Query,
     ) -> Result<bool> {
@@ -787,26 +787,13 @@ impl Scanner {
         // take path — see `overlay_stale_vector_rows` in `vector_search`). If any
         // indexed row was updated by a newer overlay, the batch path would return
         // that row's stale index entry, so fall back to the per-query loop. This
-        // must precede the `fast_search` shortcut below because the single-query
+        // must precede the caller's `fast_search` shortcut because the single-query
         // path applies the overlay block even in fast-search mode. Cheap in the
         // common case: returns an empty map when no target fragment has overlays.
         if !self.overlay_stale_vector_rows(index_segments)?.is_empty() {
             return Ok(false);
         }
-        if self.fast_search && self.quantized_refine_factor.is_none() {
-            return Ok(true);
-        }
-        // The batch node only searches the selected `index_segments`, so any
-        // target fragment those segments do not cover would silently drop rows
-        // (the single-query path re-scores such fragments on a flat fallback in
-        // `knn_combined`). Measure coverage against the selected segments -- not
-        // the whole logical index -- so a subset selected via
-        // `with_index_segments` cannot hide a fragment that an unselected
-        // segment happens to cover; fall back whenever any remain.
-        let uncovered_fragments = self
-            .fragments_missing_from_index_segments(index_name, index_segments)
-            .await?;
-        Ok(uncovered_fragments.is_empty())
+        Ok(true)
     }
 
     /// Target fragments the given `index_segments` do not cover.
@@ -865,18 +852,39 @@ impl Scanner {
         // Fast path: when every index segment is an IVF index with a flat-style
         // sub-index (IVF_FLAT/PQ/SQ/RQ), search all query vectors in a single
         // pass that reads each partition's storage once and shares the prefilter
-        // across the batch. HNSW and mixed indexed/unindexed scans fall
-        // back to the per-query loop below, which never regresses behavior.
+        // across the batch.
         if q.refine_factor == Some(0) {
             return Err(Error::invalid_input("Refine factor cannot be zero"));
         }
         if self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty() {
             return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(true))));
         }
-        if self
-            .batch_index_search_supported(index_name, index_segments, q)
-            .await?
-        {
+        if self.batch_index_search_supported(index_segments, q).await? {
+            let tail = if self.fast_search && self.quantized_refine_factor.is_none() {
+                Vec::new()
+            } else {
+                self.fragments_missing_from_index_segments(index_name, index_segments)
+                    .await?
+            };
+            if !tail.is_empty() {
+                if q.maximum_nprobes != Some(q.minimum_nprobes)
+                    || q.refine_factor.is_some()
+                    || self.quantized_refine_factor.is_some()
+                    || self.fragments.is_some()
+                    || self.index_segments.is_some()
+                    || !self
+                        .dataset
+                        .vector_index_capabilities_for_segments(&q.column, index_segments)
+                        .await?
+                        .iter()
+                        .all(|&(ty, supported)| ty == IndexType::IvfFlat && supported)
+                {
+                    return self.batch_per_query_vector_search(filter_plan, q).await;
+                }
+                return self
+                    .batch_knn_with_tail(q, index_segments, tail, filter_plan)
+                    .await;
+            }
             let (native_distance_scale, ann_score_scale) =
                 self.indexed_distance_scales(q, index_segments).await?;
             let mut batch_query = q.clone();
@@ -990,6 +998,68 @@ impl Scanner {
         self.batch_per_query_vector_search(filter_plan, q).await
     }
 
+    async fn batch_knn_with_tail(
+        &self,
+        q: &Query,
+        index_segments: &[IndexMetadata],
+        fragments: Vec<Fragment>,
+        filter_plan: &ExprFilterPlan,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let indexed = if q.minimum_nprobes == 1 {
+            let prefilter = self
+                .ann_prefilter_source(filter_plan, index_segments)
+                .await?;
+            new_knn_batch_exec(
+                self.dataset.clone(),
+                index_segments,
+                q,
+                self.nearest_query_count,
+                prefilter,
+            )?
+        } else {
+            // Scalar ANN visits partitions in probe order; batch ANN visits them
+            // in partition-id order. A tie at k can keep a different row, which
+            // is observable even in the result count after a SQL postfilter.
+            let dim = q.key.len() / self.nearest_query_count;
+            let mut plans = Vec::with_capacity(self.nearest_query_count);
+            for i in 0..self.nearest_query_count {
+                let query = Query {
+                    key: q.key.slice(i * dim, dim),
+                    ..q.clone()
+                };
+                let ann = self
+                    .ann(&query, index_segments, filter_plan, None, 1.0)
+                    .await?;
+                plans.push(Self::add_query_index_column(ann, i as i32)?);
+            }
+            Arc::new(CoalescePartitionsExec::new(UnionExec::try_new(plans)?))
+        };
+        // Mixed search ranks by exact distances. Only the ANN candidates need a
+        // vector take: the shared tail scan scores original vectors directly.
+        let indexed = Arc::new(BatchRefineExec::try_new(
+            self.dataset.clone(),
+            indexed,
+            q.clone(),
+            self.nearest_query_count,
+        )?);
+        // The merge only consumes identities and distances. Keep vectors out
+        // of the tail heaps even when the final projection requests them.
+        let mut tail_scan = self.clone();
+        tail_scan.project(&[ROW_ID])?;
+        let tail = tail_scan.unindexed_knn(q, fragments, filter_plan).await?;
+        let tail = Arc::new(project(tail, indexed.schema().as_ref())?);
+        let candidates = UnionExec::try_new(vec![tail, indexed])?;
+        let candidates = Arc::new(CoalescePartitionsExec::new(candidates));
+        let ordering = Self::batch_knn_ordering(candidates.as_ref())?;
+        Ok(Arc::new(PartitionedTopKExec::try_new(
+            candidates,
+            ordering,
+            1,
+            q.k,
+            WindowFnKind::RowNumber,
+        )?))
+    }
+
     async fn batch_per_query_vector_search(
         &self,
         filter_plan: &ExprFilterPlan,
@@ -1028,32 +1098,25 @@ impl Scanner {
             Partitioning::RoundRobinBatch(1),
         )?) as Arc<dyn ExecutionPlan>;
 
-        let query_index_sort = PhysicalSortExpr {
-            expr: expressions::col(QUERY_INDEX_COL, unioned.schema().as_ref())?,
-            options: SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        };
-        let distance_sort = PhysicalSortExpr {
-            expr: expressions::col(DIST_COL, unioned.schema().as_ref())?,
-            options: SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        };
-        let row_id_sort = PhysicalSortExpr {
-            expr: expressions::col(ROW_ID, unioned.schema().as_ref())?,
-            options: SortOptions {
-                descending: false,
-                nulls_first: false,
-            },
-        };
+        let ordering = Self::batch_knn_ordering(unioned.as_ref())?;
+        Ok(Arc::new(SortExec::new(ordering, unioned)))
+    }
 
-        Ok(Arc::new(SortExec::new(
-            [query_index_sort, distance_sort, row_id_sort].into(),
-            unioned,
-        )))
+    fn batch_knn_ordering(plan: &dyn ExecutionPlan) -> Result<LexOrdering> {
+        let schema = plan.schema();
+        let ascending = |name| -> Result<PhysicalSortExpr> {
+            Ok(
+                PhysicalSortExpr::new_default(expressions::col(name, &schema)?)
+                    .asc()
+                    .nulls_last(),
+            )
+        };
+        Ok([
+            ascending(QUERY_INDEX_COL)?,
+            ascending(DIST_COL)?,
+            ascending(ROW_ID)?,
+        ]
+        .into())
     }
 
     fn add_query_index_column(
@@ -1126,56 +1189,9 @@ impl Scanner {
 
         // Flat KNN for unindexed (new-data) fragments.
         if has_fallback {
-            let fragments = Arc::new(fallback_fragments);
-            let scan_node = if self
-                .use_scalar_index_for_residual(filter_plan, &fragments)
-                .await?
-            {
-                let projection = self
-                    .dataset
-                    .empty_projection()
-                    .with_row_id()
-                    .union_column(&q.column, OnMissing::Error)?;
-                self.filtered_read(
-                    filter_plan,
-                    projection,
-                    false,
-                    Some(fragments),
-                    None,
-                    true,
-                    None,
-                )
-                .await?
-                .plan
-            } else {
-                let mut columns = vec![q.column.clone()];
-                if let Some(expr) = &filter_plan.full_expr {
-                    columns.extend(Planner::column_names_in_expr(expr));
-                }
-                let scan = self.scan_fragments(
-                    ScanOptions {
-                        with_row_id: true,
-                        ordered: false,
-                        ..Default::default()
-                    },
-                    Arc::new(self.dataset.schema().project(&columns)?),
-                    fragments,
-                    None,
-                );
-                if let Some(expr) = &filter_plan.full_expr {
-                    Arc::new(LanceFilterExec::try_new(expr.clone(), scan)?)
-                        as Arc<dyn ExecutionPlan>
-                } else {
-                    scan
-                }
-            };
-            // Appended fragments are not covered by the index, so the external
-            // row-address mask must be applied to them here.
-            let scan_node = match self.external_row_mask.clone() {
-                Some(mask) => Arc::new(RowAddrMaskFilterExec::new(scan_node, mask)) as _,
-                None => scan_node,
-            };
-            let topk_fallback = self.flat_knn(scan_node, &flat_query).await?;
+            let topk_fallback = self
+                .unindexed_knn(&flat_query, fallback_fragments, filter_plan)
+                .await?;
             let topk_fallback: Arc<dyn ExecutionPlan> =
                 Arc::new(project(topk_fallback, knn_node.schema().as_ref())?);
             flat_inputs.push(topk_fallback);
@@ -1226,6 +1242,63 @@ impl Scanner {
         } else {
             self.flat_knn(unioned, &q).await
         }
+    }
+
+    async fn unindexed_knn(
+        &self,
+        q: &Query,
+        fragments: Vec<Fragment>,
+        filter_plan: &ExprFilterPlan,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let fragments = Arc::new(fragments);
+        let scan_node = if self
+            .use_scalar_index_for_residual(filter_plan, &fragments)
+            .await?
+        {
+            let projection = self
+                .dataset
+                .empty_projection()
+                .with_row_id()
+                .union_column(&q.column, OnMissing::Error)?;
+            self.filtered_read(
+                filter_plan,
+                projection,
+                false,
+                Some(fragments),
+                None,
+                true,
+                None,
+            )
+            .await?
+            .plan
+        } else {
+            let mut columns = vec![q.column.clone()];
+            if let Some(expr) = &filter_plan.full_expr {
+                columns.extend(Planner::column_names_in_expr(expr));
+            }
+            let scan = self.scan_fragments(
+                ScanOptions {
+                    with_row_id: true,
+                    ordered: false,
+                    ..Default::default()
+                },
+                Arc::new(self.dataset.schema().project(&columns)?),
+                fragments,
+                None,
+            );
+            if let Some(expr) = &filter_plan.full_expr {
+                Arc::new(LanceFilterExec::try_new(expr.clone(), scan)?) as Arc<dyn ExecutionPlan>
+            } else {
+                scan
+            }
+        };
+        // Appended fragments are not covered by the index, so the external
+        // row-address mask must be applied to them here.
+        let scan_node = match self.external_row_mask.clone() {
+            Some(mask) => Arc::new(RowAddrMaskFilterExec::new(scan_node, mask)) as _,
+            None => scan_node,
+        };
+        self.flat_knn(scan_node, q).await
     }
 
     async fn use_scalar_index_for_residual(
