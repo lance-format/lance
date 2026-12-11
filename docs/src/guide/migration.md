@@ -10,6 +10,16 @@ increments the shared major version number.
 - **Shared package versions (`1.0.0` and later)**: Following `0.39`, Lance adopted strict [semantic versioning](../community/release.md#release-versioning) starting at `1.0.0`. All language SDKs share the same release version. Major versions not listed on this page contained breaking changes limited to narrow or internal Rust traits that do not require migration steps for standard SDK callers (see the [GitHub Releases](https://github.com/lance-format/lance/releases) for full changelogs).
 - **On-disk format versions (`2.0`, `2.1`, `2.2`, `2.3`)**: Package release versions are independent of the dataset `data_storage_version`. Upgrading the SDK does not rewrite existing tables or force a file format upgrade. See [Choosing a data file version](read_and_write.md#choosing-a-data-file-version) for format compatibility details.
 
+## Unreleased
+
+* Full-text dataset searches previously treated Python's `fuzziness=None` and
+  Java's `Optional.empty()` as exact matching. These values now choose the
+  edit distance for each analyzed term based on its length. To keep exact
+  matching, pass `fuzziness=0` to Python's `MatchQuery` or `Optional.of(0)`
+  to Java's `FullTextQuery.match`. Omitting the fuzziness argument in either
+  language also selects exact matching. See
+  [Boolean and fuzzy queries](full_text_search.md#boolean-and-fuzzy-queries).
+
 ## 16.0.0
 
 * OpenDAL-backed stores reject `%2F` and `%2f` within a path segment. For

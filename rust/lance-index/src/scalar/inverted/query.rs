@@ -23,9 +23,11 @@ pub fn uses_fuzzy_expansion(fuzziness: Option<u32>) -> bool {
 }
 
 /// Fully resolved fuzzy options for one token.
-pub(crate) struct FuzzyTermOptions<'a> {
-    pub(crate) edit_distance: u32,
-    pub(crate) exact_prefix: &'a str,
+pub struct FuzzyTermOptions<'a> {
+    /// Maximum number of edits in the value.
+    pub edit_distance: u32,
+    /// Leading bytes that every matching term must share.
+    pub exact_prefix: &'a str,
     pub(crate) fuzzy_suffix: &'a str,
 }
 
@@ -35,7 +37,15 @@ pub(crate) struct FuzzyTermOptions<'a> {
 /// exact; automatic fuzziness and the caller's prefix length apply only to the
 /// value. Prefix lengths count Unicode scalar values, even though the returned
 /// prefix remains a byte slice for the FST automaton.
-pub(crate) fn fuzzy_term_options<'a>(
+///
+/// ```
+/// use lance_index::scalar::inverted::{document_tokenizer::DocType, query::fuzzy_term_options};
+///
+/// let options = fuzzy_term_options("title,str,fox", &DocType::Json, Some(1), 1);
+/// assert_eq!(options.edit_distance, 1);
+/// assert_eq!(options.exact_prefix, "title,str,f");
+/// ```
+pub fn fuzzy_term_options<'a>(
     token: &'a str,
     token_type: &DocType,
     fuzziness: Option<u32>,
@@ -512,12 +522,10 @@ pub struct MatchQuery {
     #[serde(default = "MatchQuery::default_boost")]
     pub boost: f32,
 
-    // The max edit distance for fuzzy matching.
-    // If Some(0), it will be exact match.
-    // If None, it will be determined automatically by the rules:
-    // - 0 for terms with length <= 2
-    // - 1 for terms with length <= 5
-    // - 2 for terms with length > 5
+    /// Maximum edit distance. The default, `Some(0)`, requires an exact match.
+    /// With `None`, analyzed terms of up to two characters use zero edits, terms of
+    /// three to five use one, and longer terms use two.
+    #[serde(default = "MatchQuery::default_fuzziness")]
     pub fuzziness: Option<u32>,
 
     /// The maximum final vocabulary size for this Match leaf.
@@ -558,7 +566,7 @@ impl MatchQuery {
             column: None,
             terms,
             boost: 1.0,
-            fuzziness: Some(0),
+            fuzziness: Self::default_fuzziness(),
             max_expansions: 50,
             operator: Operator::Or,
             prefix_length: 0,
@@ -568,6 +576,10 @@ impl MatchQuery {
 
     pub(crate) fn default_boost() -> f32 {
         1.0
+    }
+
+    pub(crate) fn default_fuzziness() -> Option<u32> {
+        Some(0)
     }
 
     pub(crate) fn default_max_expansions() -> usize {
@@ -1716,10 +1728,14 @@ mod tests {
         assert!(uses_fuzzy_expansion(None));
 
         for (token, expected) in [
+            ("", 0),
+            ("a", 0),
             ("ab", 0),
             ("abc", 1),
+            ("abcd", 1),
             ("abcde", 1),
             ("abcdef", 2),
+            ("programming", 2),
             ("你好", 0),
             ("你好啊", 1),
             ("你好啊世界", 1),
@@ -1859,7 +1875,6 @@ mod tests {
         let expected = json!({
             "column": "text",
             "terms": "hello world",
-            "fuzziness": 0,
         });
         let query = serde_json::from_str::<MatchQuery>(&expected.to_string()).unwrap();
         assert_eq!(query.column, Some("text".to_owned()));
@@ -1870,6 +1885,14 @@ mod tests {
         assert_eq!(query.operator, Operator::Or);
         assert_eq!(query.prefix_length, 0);
         assert_eq!(query.document_granularity, None);
+
+        let auto: MatchQuery = serde_json::from_value(json!({
+            "column": "text",
+            "terms": "hello world",
+            "fuzziness": null,
+        }))
+        .unwrap();
+        assert_eq!(auto.fuzziness, None);
 
         let query = query.with_document_granularity(DocumentGranularity::ListElement);
         assert_eq!(

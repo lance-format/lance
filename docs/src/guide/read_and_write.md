@@ -632,6 +632,52 @@ Overlapping slices return each row once, and rows follow scan order rather
 than slice order. A fragment scope is intersected with the slices. Vector,
 full-text and MinHash searches are not supported, nor is legacy storage.
 
+### Plan scan splits
+
+To divide a scan among workers, ask the scanner for splits of fragment
+slices. Consecutive fragments share a split while they fit the caps, and a
+larger fragment is cut into ranges. `max_rows` counts physical rows,
+deleted ones included. `max_bytes` caps each split's share, prorated by
+physical rows, of the sizes of the base data files that hold a column the
+scan projects or filters on. Overlay and deletion files are not counted.
+Sizes come from the manifest without file IO, and a file with no known
+size is an error. A split holds at least one row, so its estimate can
+exceed the cap.
+Planning prunes fragments with index metadata but evaluates no filter. Each
+worker must scan its split at the same dataset version, with the same
+filter and columns. Bind values such as `now()` as literals first.
+
+=== "Python"
+
+    ```python
+    scanner = ds.scanner(columns=["image"], filter="label = 2")
+    for split in scanner.plan_splits(max_rows=1_000_000, max_bytes=256 << 20):
+        # On a worker, with the dataset opened at the same version:
+        table = ds.to_table(
+            columns=["image"], filter="label = 2", fragment_slices=split
+        )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::SplitOptions;
+
+    let mut planner = ds.scan();
+    planner.project(&["image"])?.filter("label = 2")?;
+    let options = SplitOptions {
+        max_rows: Some(1_000_000),
+        max_bytes: Some(256 << 20),
+    };
+    let splits = planner.plan_splits(&options).await?;
+    ```
+
+Searches, limits, offsets, pagination, ordering, aggregates, row
+allowlists and blocklists, existing fragment slices and legacy storage are
+not supported. Neither are candidate fragments that share an ID, which
+manifests from Lance 0.16 and earlier can contain. A plan holds at most
+100,000 splits.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
@@ -1036,8 +1082,18 @@ can continue reading it without interference from concurrent writers, providing
 snapshot isolation. Old versions also enable time travel queries, letting you
 read snapshots from the retained version history.
 
-`cleanup_old_versions` deletes old version metadata and any data files that are
-no longer referenced by any version, reclaiming the accumulated storage.
+`cleanup_old_versions` deletes old version metadata and data files no longer
+needed by retained versions or descendant branches in the same dataset root,
+reclaiming the accumulated storage.
+
+!!! warning "Shallow-clone sources need explicit retention"
+
+    Cleanup cannot discover shallow clones at separate dataset URIs. Cleaning
+    their source, including through automatic cleanup, can delete shared files
+    and cause not-found errors when reading the clones. Before creating a shallow
+    clone, tag the cloned version on the source and keep that tag while the clone
+    needs its files. See [Shallow clones and cleanup](tags_and_branches.md#shallow-clones-and-cleanup)
+    for the retention workflow and its limits.
 
 !!! warning
 
