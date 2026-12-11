@@ -76,6 +76,16 @@ async fn row_address(dataset: &Dataset, key: i32) -> RowAddress {
     )
 }
 
+async fn fragment_keys(dataset: &Dataset, id: u64, offsets: &[u32]) -> Vec<i32> {
+    let batch = dataset
+        .get_fragment(id as usize)
+        .unwrap()
+        .take(offsets, dataset.schema())
+        .await
+        .unwrap();
+    batch["i"].as_primitive::<Int32Type>().values().to_vec()
+}
+
 async fn stage_update(
     dataset: &Dataset,
     key: i32,
@@ -152,15 +162,18 @@ async fn commit_lineage_reads_only_touched_fragment(#[case] mode: Option<MergeIn
     let uri = dir.as_str();
     let dataset = spilled_parent(uri).await;
     let before = by_key(&collect_rows(&dataset).await);
-    let target = u64::from(row_address(&dataset, REWRITTEN).await.fragment_id());
-    assert_eq!(target, dataset.manifest.fragments.last().unwrap().id);
-    assert_eq!(
-        target,
-        u64::from(row_address(&dataset, OVERLAID).await.fragment_id())
-    );
+    let target = dataset
+        .manifest
+        .fragments
+        .iter()
+        .map(|f| f.id)
+        .max()
+        .unwrap();
+    let keys = fragment_keys(&dataset, target, &[0, 1]).await;
+    let (rewritten, overlaid) = (keys[0], keys[1]);
 
     let (transaction, selected_keys) = if let Some(mode) = mode {
-        let staged = stage_update(&dataset, REWRITTEN, mode).await;
+        let staged = stage_update(&dataset, rewritten, mode).await;
         let Operation::Update {
             new_fragments,
             updated_fragments,
@@ -187,11 +200,11 @@ async fn commit_lineage_reads_only_touched_fragment(#[case] mode: Option<MergeIn
                 1
             );
         }
-        (staged.transaction, vec![REWRITTEN])
+        (staged.transaction, vec![rewritten])
     } else {
         let groups = vec![
-            stage_overlay(&dataset, REWRITTEN).await,
-            stage_overlay(&dataset, OVERLAID).await,
+            stage_overlay(&dataset, rewritten).await,
+            stage_overlay(&dataset, overlaid).await,
         ];
         assert!(groups.iter().all(|group| group.fragment_id == target));
         (
@@ -200,7 +213,7 @@ async fn commit_lineage_reads_only_touched_fragment(#[case] mode: Option<MergeIn
                 Operation::DataOverlay { groups },
                 None,
             ),
-            vec![REWRITTEN, OVERLAID],
+            keys,
         )
     };
     let required_field = if matches!(mode, Some(MergeInsertWriteMode::RewriteRows)) {
@@ -233,6 +246,77 @@ async fn commit_lineage_reads_only_touched_fragment(#[case] mode: Option<MergeIn
     for key in selected_keys {
         expected.get_mut(&key).unwrap().2 = result.version().version;
     }
+    assert_eq!(by_key(&collect_rows(&result).await), expected);
+}
+
+#[tokio::test]
+async fn legacy_commit_stops_after_proving_early_source_with_tombstones() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let mut dataset = spilled_parent(uri).await;
+    let fragment_ids = dataset.manifest.fragments.iter().map(|f| f.id);
+    let source_id = fragment_ids.clone().min().unwrap();
+    let later_id = fragment_ids.max().unwrap();
+    assert!(source_id < later_id);
+    let key = fragment_keys(&dataset, source_id, &[0]).await[0];
+    let deleted_key = fragment_keys(&dataset, later_id, &[0]).await[0];
+    dataset.delete(&format!("i = {deleted_key}")).await.unwrap();
+    assert!(
+        dataset
+            .manifest
+            .fragment_by_id(later_id)
+            .unwrap()
+            .deletion_file
+            .is_some()
+    );
+    let mut expected = by_key(&collect_rows(&dataset).await);
+    assert!(!expected.contains_key(&deleted_key));
+
+    let staged = stage_update(&dataset, key, MergeInsertWriteMode::RewriteRows).await;
+    let Operation::Update {
+        new_fragments,
+        updated_fragments,
+        removed_fragment_ids,
+        ..
+    } = &staged.transaction.operation
+    else {
+        panic!("expected Update");
+    };
+    assert!(removed_fragment_ids.is_empty());
+    assert!(matches!(updated_fragments.as_slice(), [fragment] if fragment.id == source_id));
+    assert!(matches!(
+        new_fragments.as_slice(),
+        [fragment] if matches!(fragment.row_id_meta, Some(RowIdMeta::Inline(_)))
+    ));
+
+    let parent = fresh_parent(uri).await;
+    let store = parent.object_store(None).await.unwrap();
+    store.io_stats_incremental();
+    let result = commit_update(parent, staged).await.unwrap();
+    let stats = store.io_stats_incremental();
+    for fragment in dataset.manifest.fragments.iter() {
+        if fragment.id == source_id {
+            let row_ids = fragment.row_lineage_file(ROW_ID_FIELD_ID).unwrap().unwrap();
+            assert!(stats.requests.iter().any(|request| {
+                request.path.filename() == Some(row_ids.path.as_str()) && request.range.is_some()
+            }));
+        } else {
+            for field in fragment.spilled_row_lineage_field_ids() {
+                let carrier = fragment.row_lineage_file(field).unwrap().unwrap();
+                assert!(
+                    stats
+                        .requests
+                        .iter()
+                        .all(|request| request.path.filename() != Some(carrier.path.as_str())),
+                    "untouched fragment {} carrier {} had I/O {:?}",
+                    fragment.id,
+                    carrier.path,
+                    stats.requests
+                );
+            }
+        }
+    }
+    expected.get_mut(&key).unwrap().2 = dataset.version().version + 1;
     assert_eq!(by_key(&collect_rows(&result).await), expected);
 }
 
