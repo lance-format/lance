@@ -312,8 +312,16 @@ struct AdmittedCountPredicate {
 
 impl AdmittedCountPredicate {
     fn new(expr: &Expr, schema: &SchemaRef, budget: &Arc<CountBudget>) -> Result<Self> {
-        use datafusion::functions::datetime::{current_date, current_time, now};
+        use datafusion::functions::datetime::{
+            current_date::CurrentDateFunc, current_time::CurrentTimeFunc, now::NowFunc,
+        };
+        use std::any::TypeId;
 
+        let clocks = [
+            TypeId::of::<NowFunc>(),
+            TypeId::of::<CurrentDateFunc>(),
+            TypeId::of::<CurrentTimeFunc>(),
+        ];
         let mut bytes = 0u64;
         expr.apply(|node| {
             let literal = match node {
@@ -359,7 +367,7 @@ impl AdmittedCountPredicate {
                 Expr::TryCast(cast) if bounded_count_cast(cast.field.data_type()) => 0,
                 Expr::ScalarFunction(call)
                     if call.args.is_empty()
-                        && [now(), current_date(), current_time()].contains(&call.func) =>
+                        && clocks.contains(&call.func.inner().as_ref().type_id()) =>
                 {
                     0
                 }
