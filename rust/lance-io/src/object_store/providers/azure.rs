@@ -297,7 +297,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
-            mutation_backend: (!use_opendal).then(|| {
+            mutation_backend: (!use_opendal && params.http_connector.is_none()).then(|| {
                 (
                     crate::object_store::MutationBackend::SinglePutGeneration {
                         use_version_id: false,
@@ -888,6 +888,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(path.as_ref(), expected_path);
+        assert!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(!store.exists(&path).await.unwrap());
         assert!(connector.connects.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         assert_eq!(

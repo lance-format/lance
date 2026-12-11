@@ -2887,10 +2887,10 @@ public class Dataset implements Closeable {
 
     /**
      * Observe a canonical tag for a later generation-checked update. Supported by native memory,
-     * supported Unix filesystems, and native GCS and Azure stores. Local writers must use Lance's
-     * inode coordination. Cloud updates must fit the single PUT threshold
-     * (LANCE_INITIAL_UPLOAD_SIZE). Keep the observation in a try-with-resources block to release
-     * any local file descriptor.
+     * supported Unix filesystems, and native GCS and Azure stores using the default HTTP transport.
+     * Local writers must use Lance's inode coordination. Cloud updates must fit the single PUT
+     * threshold (LANCE_INITIAL_UPLOAD_SIZE). Keep the observation in a try-with-resources block to
+     * release any local file descriptor.
      *
      * <pre>{@code
      * try (TagSnapshot release = dataset.tags().observe("release")) {

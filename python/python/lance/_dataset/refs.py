@@ -77,7 +77,8 @@ class Tags:
         An intervening write or deletion raises ValueError at update. Call ``close()``
         to abandon an observation and release its local file descriptor.
         Observations are process-local. Native memory, supported Unix filesystems,
-        and native GCS and Azure support them. Other stores raise NotImplementedError.
+        and native GCS and Azure using the default HTTP transport support them.
+        Other stores raise NotImplementedError.
         Local writers must use Lance's inode coordination. Cloud updates must fit
         the configured single PUT threshold (``LANCE_INITIAL_UPLOAD_SIZE``).
         If a cloud response is lost, the update may already be visible. Read the

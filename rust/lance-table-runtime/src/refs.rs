@@ -462,7 +462,8 @@ impl Tags<'_> {
     /// Observe the tag generation on which a subsequent promotion depends.
     ///
     /// Native memory, supported Unix filesystems, and native GCS and Azure
-    /// stores can fence intervening writes. Other backends return [Error::NotSupported].
+    /// stores using the default HTTP transport can fence intervening writes.
+    /// Other backends return [Error::NotSupported].
     /// Local writers must use Lance's inode coordination. Cloud promotions must fit
     /// the configured single PUT threshold (`LANCE_INITIAL_UPLOAD_SIZE`).
     /// Only canonical tag names can be mutated.

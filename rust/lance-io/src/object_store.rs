@@ -364,6 +364,7 @@ enum MutationBackend {
     },
     ETag,
     Memory,
+    // Requires Lance's transport: a custom connector could replay a write below the SDK guard.
     #[cfg(any(feature = "gcp", feature = "azure"))]
     SinglePutGeneration {
         use_version_id: bool,

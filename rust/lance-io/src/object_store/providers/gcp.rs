@@ -347,7 +347,7 @@ impl ObjectStoreProvider for GcsStoreProvider {
 
         Ok(ObjectStore {
             // GCS XML multipart completion cannot check a destination generation.
-            mutation_backend: (!use_opendal).then(|| {
+            mutation_backend: (!use_opendal && params.http_connector.is_none()).then(|| {
                 (
                     crate::object_store::MutationBackend::SinglePutGeneration {
                         use_version_id: true,
@@ -765,6 +765,13 @@ mod tests {
 
         let url = Url::parse("gs://bucket/path").unwrap();
         let store = GcsStoreProvider.new_store(url, &params).await.unwrap();
+        assert!(
+            store
+                .read_for_generation_update(&object_store::path::Path::from("path/file"))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let found = object_store::ObjectStoreExt::get(
             store.inner.as_ref(),
             &object_store::path::Path::from("path/file"),
