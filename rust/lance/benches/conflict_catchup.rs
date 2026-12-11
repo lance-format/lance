@@ -56,8 +56,7 @@
 //! - `CATCHUP_CACHE`: when set, the job's session has the default metadata
 //!   cache instead of none.
 //! - `CATCHUP_ITERATIONS`: run each case this many times outside criterion,
-//!   for cases too slow for its ten samples. Index coverage jobs at large
-//!   V x N hold a manifest per version today: mind the memory.
+//!   for cases too slow for its ten samples.
 //! - `CATCHUP_DIR`: where fixtures live (default `$TMPDIR/lance-conflict-catchup`).
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]

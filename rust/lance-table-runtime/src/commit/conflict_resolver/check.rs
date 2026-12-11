@@ -173,7 +173,7 @@ impl<'a> TransactionRebase<'a> {
     /// [`Self::needs_committed_history`].
     pub fn record_history(&mut self, history: CommittedHistory) {
         #[cfg(any(test, feature = "test-util"))]
-        super::probe::traced(history.trace().len());
+        super::probe::traced(history.traced_fragments());
         self.coverage_repair.history = Some(history);
     }
 

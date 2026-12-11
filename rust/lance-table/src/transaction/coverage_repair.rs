@@ -56,7 +56,7 @@ impl FragmentTrace {
     /// and removed in one pair at most, and the pairs can be observed in any
     /// order. Both list their fragments sorted by id, which [`Manifest`]
     /// maintains.
-    pub fn observe(&mut self, before: &Manifest, after: &Manifest) {
+    fn observe(&mut self, before: &Manifest, after: &Manifest) {
         let mut before = before.fragments.iter().peekable();
         let mut after = after.fragments.iter().peekable();
         loop {
@@ -81,15 +81,6 @@ impl FragmentTrace {
             }
         }
     }
-
-    /// How many fragments are held.
-    pub fn len(&self) -> usize {
-        self.created.len() + self.removed.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 /// A window of commits: the manifest it starts from, the latest, and the
@@ -111,8 +102,9 @@ impl CommittedHistory {
         Some(tracer.finish())
     }
 
-    pub fn trace(&self) -> &FragmentTrace {
-        &self.trace
+    /// How many fragments the trace holds.
+    pub fn traced_fragments(&self) -> usize {
+        self.trace.created.len() + self.trace.removed.len()
     }
 }
 

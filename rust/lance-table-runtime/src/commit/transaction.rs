@@ -21,6 +21,7 @@ use lance_table::io::commit::{
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::transaction::action::ApplyError;
+use lance_table::transaction::coverage_repair::Tracer;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
     has_writer_placed_lineage, validate_non_reusable_field_id_transition, validate_operation,
@@ -47,7 +48,6 @@ use super::transactions::{
     TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
-use lance_table::transaction::coverage_repair::Tracer;
 
 const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
 
