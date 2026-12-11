@@ -537,7 +537,11 @@ Use `BooleanQuery` and `Occur` when some clauses are required and others are for
     }
     ```
 
-Set `fuzziness=None` for automatic fuzziness based on term length. Use `prefix_length` to require an exact prefix before edits are allowed.
+Match queries use exact term matching by default. To request it explicitly, pass
+`fuzziness=0` in Python or `Optional.of(0)` in Java. For an edit distance based
+on each analyzed term's length, pass `fuzziness=None` in Python or
+`Optional.empty()` in Java. Use `prefix_length` to require an exact prefix
+before edits are allowed.
 
 `max_expansions` bounds the total number of alternatives selected for one
 `MatchQuery`. A fuzzy `AND` with multiple required groups gives each group one

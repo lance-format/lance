@@ -290,6 +290,10 @@ class LanceScannerFullTextSearchTest {
         Arguments.of(FullTextQuery.match("cello", "doc", DocumentGranularity.ROW), 0L),
         Arguments.of(
             FullTextQuery.match(
+                "cello", "doc", 1.0f, Optional.of(0), 50, FullTextQuery.Operator.OR, 0),
+            0L),
+        Arguments.of(
+            FullTextQuery.match(
                 "cello", "doc", 1.0f, Optional.empty(), 50, FullTextQuery.Operator.OR, 0),
             2L));
   }

@@ -2957,6 +2957,7 @@ def test_fts_auto_fuzziness(tmp_path, coverage):
     typo = "borow"  # spellchecker:disable-line
     for term, options, expected in [
         (typo, {}, []),
+        (typo, {"fuzziness": 0}, []),
         (typo, {"fuzziness": 1}, [0, 4]),
         (typo, {"fuzziness": None}, [0, 4]),
         (typo, {"fuzziness": None, "max_expansions": 1}, [0]),
