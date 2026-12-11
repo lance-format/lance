@@ -1163,3 +1163,353 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
         assert_eq!(params.block_size, Some(4096));
     }
 }
+
+#[tokio::test]
+async fn test_same_remote_store_bases_reuse_primary_store_and_reject_cross_store() {
+    let provider = Arc::new(BlobProvider::default());
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert("probe", provider.clone());
+    let session = Arc::new(Session::new(0, 1024 * 1024, registry));
+
+    let primary_uri = "probe://bucket-a/db/table.lance";
+    let same_bucket_base = "probe://bucket-a/other-db/assets";
+    let other_bucket_base = "probe://bucket-b/other-db/assets";
+    let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        primary_uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                        HashMap::from([("primary_cred".to_owned(), "secret-a".to_owned())]),
+                    ),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Register a base in the exact same remote store/authority (bucket-a).
+    let with_same_bucket = Arc::new(dataset)
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                1,
+                same_bucket_base.to_owned(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    provider.params.lock().unwrap().clear();
+    let reopened = DatasetBuilder::from_uri(primary_uri)
+        .with_session(session.clone())
+        .with_storage_option("primary_cred", "secret-a")
+        .load()
+        .await
+        .unwrap();
+    let base_store = reopened.object_store(Some(1)).await.unwrap();
+    assert!(Arc::ptr_eq(&reopened.table_state.object_store, &base_store));
+    assert!(provider.params.lock().unwrap().is_empty());
+
+    // Explicit base_store_params for a same-authority base outside the table root
+    // still takes precedence over same-store reuse.
+    let overridden = DatasetBuilder::from_uri(primary_uri)
+        .with_session(session.clone())
+        .with_storage_option("primary_cred", "secret-a")
+        .with_base_store_params(
+            same_bucket_base,
+            ObjectStoreParams {
+                block_size: Some(16384),
+                ..Default::default()
+            },
+        )
+        .load()
+        .await
+        .unwrap();
+    let overridden_store = overridden.object_store(Some(1)).await.unwrap();
+    assert!(!Arc::ptr_eq(
+        &overridden.table_state.object_store,
+        &overridden_store
+    ));
+    assert_eq!(overridden_store.block_size(), 16384);
+
+    // Register a base in a different remote bucket (bucket-b): rejected by default
+    // and never receives primary credentials.
+    Arc::new(with_same_bucket)
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                2,
+                other_bucket_base.to_owned(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    provider.params.lock().unwrap().clear();
+    let error = DatasetBuilder::from_uri(primary_uri)
+        .with_session(session.clone())
+        .with_storage_option("primary_cred", "secret-a")
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("base_store_params"), "{error}");
+    assert!(provider.params.lock().unwrap().is_empty());
+
+    // Granting only bucket-b succeeds without leaking bucket-a's credentials.
+    let granted = DatasetBuilder::from_uri(primary_uri)
+        .with_session(session)
+        .with_storage_option("primary_cred", "secret-a")
+        .with_base_store_params(other_bucket_base, Default::default())
+        .load()
+        .await
+        .unwrap();
+    provider.params.lock().unwrap().clear();
+    let other_store = granted.object_store(Some(2)).await.unwrap();
+    assert!(!Arc::ptr_eq(
+        &granted.table_state.object_store,
+        &other_store
+    ));
+    let observed = provider.params.lock().unwrap();
+    assert_eq!(observed.len(), 1);
+    assert!(observed[0].storage_options().is_none());
+}
+
+#[tokio::test]
+async fn test_explicitly_scoped_remote_store_enforces_prefix_boundary() {
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    let session = Arc::new(Session::new(0, 1024 * 1024, registry.clone()));
+    let bucket = "shared-memory://explicit-remote-scope";
+    let table_uri = format!("{bucket}/tenant-a/table.lance");
+    let same_tenant_base = format!("{bucket}/tenant-a/source.lance");
+    let other_tenant_base = format!("{bucket}/tenant-b/secret.lance");
+
+    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &table_uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let v2 = Arc::new(dataset)
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                1,
+                same_tenant_base.clone(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    let v3 = Arc::new(v2.clone())
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                2,
+                other_tenant_base.clone(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Open with a caller-supplied ObjectStore explicitly scoped to `tenant-a`.
+    let (raw_store, _) =
+        ObjectStore::from_uri_and_params(registry, &table_uri, &ObjectStoreParams::default())
+            .await
+            .unwrap();
+    let tenant_store = raw_store.scoped_to(&Path::from("tenant-a")).unwrap();
+    let commit_handler = lance_table::io::commit::commit_handler_from_url_and_store(
+        &table_uri,
+        &None,
+        &tenant_store,
+    )
+    .await
+    .unwrap();
+
+    // Version 2 references `tenant-a/source.lance`: allowed under `tenant-a` scope.
+    let ok = lance_table_runtime::TableBuilder::load_by_uri(
+        session.table_session.clone(),
+        None,
+        None,
+        table_uri.clone(),
+        Some(v2.version_id()),
+        tenant_store.clone(),
+        Path::from("tenant-a/table.lance"),
+        commit_handler.clone(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let same_tenant_store = ok.object_store(Some(1)).await.unwrap();
+    assert!(Arc::ptr_eq(&tenant_store, &same_tenant_store));
+
+    // Version 3 references `tenant-b/secret.lance`: rejected because it is outside `tenant-a`.
+    let err = lance_table_runtime::TableBuilder::load_by_uri(
+        session.table_session.clone(),
+        None,
+        None,
+        table_uri,
+        Some(v3.version_id()),
+        tenant_store,
+        Path::from("tenant-a/table.lance"),
+        commit_handler,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("base_store_params"), "{err}");
+}
+
+#[tokio::test]
+async fn test_unregistered_external_blob_still_denied_in_same_remote_store() {
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    let session = Arc::new(Session::new(0, 1024 * 1024, registry.clone()));
+    let bucket = "shared-memory://same-store-unreg-blob";
+    let table_uri = format!("{bucket}/table.lance");
+    let blob_uri = format!("{bucket}/other/sample.bin");
+
+    let (store, path) =
+        ObjectStore::from_uri_and_params(registry, &blob_uri, &ObjectStoreParams::default())
+            .await
+            .unwrap();
+    store.put(&path, b"payload").await.unwrap();
+
+    let schema = Arc::new(Schema::new(vec![blob_field("blob", true)]));
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_uri(&blob_uri).unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &table_uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            allow_external_blob_outside_bases: true,
+            session: Some(session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let dataset = Arc::new(
+        DatasetBuilder::from_uri(&table_uri)
+            .with_session(session.clone())
+            .load()
+            .await
+            .unwrap(),
+    );
+    let error = dataset
+        .take_blobs_by_indices(&[0], "blob")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("base_id=0"), "{error}");
+
+    let opted_in = Arc::new(
+        DatasetBuilder::from_uri(&table_uri)
+            .with_session(session)
+            .with_allow_external_blob_outside_bases(true)
+            .load()
+            .await
+            .unwrap(),
+    );
+    let blobs = opted_in.take_blobs_by_indices(&[0], "blob").await.unwrap();
+    assert_eq!(
+        blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"payload"
+    );
+}
+
+#[cfg(feature = "huggingface")]
+#[tokio::test]
+async fn test_hf_same_repo_revision_allowed_and_cross_repo_or_revision_denied() {
+    let provider = Arc::new(BlobProvider::default());
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert("hf", provider.clone());
+    let session = Arc::new(Session::new(0, 1024 * 1024, registry));
+
+    let table_uri = "hf://datasets/example/media@rev1/table.lance";
+    let same_repo_base = "hf://datasets/example/media@rev1/assets/video";
+    let other_rev_base = "hf://datasets/example/media@rev2/assets/video";
+    let other_repo_base = "hf://datasets/example/other@rev1/assets/video";
+
+    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        table_uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Same HF repo + same revision: allowed via primary store without base_store_params.
+    let v2 = Arc::new(dataset)
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                1,
+                same_repo_base.to_owned(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    let opened = DatasetBuilder::from_uri(table_uri)
+        .with_session(session.clone())
+        .load()
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &opened.table_state.object_store,
+        &opened.object_store(Some(1)).await.unwrap(),
+    ));
+
+    // Different revision or different repo: rejected without explicit base_store_params.
+    for (id, denied_base) in [(2, other_rev_base), (3, other_repo_base)] {
+        let with_denied = Arc::new(v2.clone())
+            .add_bases(
+                vec![lance_table::format::BasePath::new(
+                    id,
+                    denied_base.to_owned(),
+                    None,
+                    false,
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+        let error = DatasetBuilder::from_uri(table_uri)
+            .with_session(session.clone())
+            .with_version(with_denied.version_id())
+            .load()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("base_store_params"), "{error}");
+    }
+}

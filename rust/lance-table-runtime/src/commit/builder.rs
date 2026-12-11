@@ -8,7 +8,7 @@ use std::time::Duration;
 use lance_core::utils::tracing::{DATASET_COMMITTED_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, has_remote_store_authority};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{
     ClusteringDefinition, DataStorageFormat, ManifestBuildConfig, is_detached_version,
@@ -779,11 +779,13 @@ impl<'a> CommitBuilder<'a> {
                     )
                     .await?
                 };
-                let object_store = if object_store.table_root().is_none() {
-                    object_store.scoped_to(&base_path)?
-                } else {
-                    object_store
-                };
+                let object_store =
+                    if !has_remote_store_authority(uri) && object_store.table_root().is_none() {
+                        object_store.scoped_to(&base_path)?
+                    } else {
+                        object_store.require_fixed_hf_revision()?;
+                        object_store
+                    };
                 let commit_handler = match commit_handler {
                     Some(handler) => handler,
                     None => {
@@ -1040,7 +1042,12 @@ impl<'a> CommitBuilder<'a> {
                     uri: uri.to_string(),
                     branch: manifest.branch.clone(),
                 };
-                let object_store = object_store.scoped_to(&location.find_main()?.path)?;
+                let object_store = if has_remote_store_authority(uri) {
+                    object_store.require_fixed_hf_revision()?;
+                    object_store
+                } else {
+                    object_store.scoped_to(&location.find_main()?.path)?
+                };
                 let refs = Refs::new(object_store.clone(), commit_handler.clone(), location);
                 let branch_identifier = if let Some(dataset) = dest.table() {
                     dataset.view().ensure_branch_exists().await?;

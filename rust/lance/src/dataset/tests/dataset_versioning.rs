@@ -2789,7 +2789,7 @@ async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
         "is outside dataset",
         "; authorize its prefix with base_store_params",
         "Starting in Lance v16",
-        "including shallow clone sources",
+        "including local shallow clone sources",
         "table root URI with a branch selector",
         "For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters",
     ] {
@@ -2920,6 +2920,76 @@ async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
     assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
     assert!(error.to_string().contains("tag main_snapshot"), "{error}");
     assert_eq!(outside_reads.load(AtomicOrdering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_same_remote_store_shallow_clone_chain_and_physical_branch_open() {
+    let bucket = "shared-memory://same-store-clone-and-branch";
+    let source_uri = format!("{bucket}/shard-a/source.lance");
+    let clone1_uri = format!("{bucket}/shard-b/clone1.lance");
+    let clone2_uri = format!("{bucket}/shard-c/clone2.lance");
+
+    let mut source = Dataset::write(id_rows(0, 2), &source_uri, None)
+        .await
+        .unwrap();
+    let mut clone1 = source
+        .shallow_clone(&clone1_uri, source.version_id(), None)
+        .await
+        .unwrap();
+    clone1.append(id_rows(10, 1), None).await.unwrap();
+
+    // Reopening a same-bucket shallow clone across different shard prefixes
+    // requires no base_store_params.
+    let reopened1 = Dataset::open(&clone1_uri).await.unwrap();
+    assert_eq!(reopened1.count_rows(None).await.unwrap(), 3);
+
+    // Chained shallow clone using only with_source_store (no with_clone_source)
+    // works within the same remote store and reopens cleanly.
+    let source_version = reopened1.version_id();
+    let clone2 = CommitBuilder::new(clone2_uri.as_str())
+        .with_source_store(reopened1.object_store(None).await.unwrap())
+        .execute(Transaction::new(
+            source_version,
+            Operation::Clone {
+                is_shallow: true,
+                ref_name: None,
+                ref_version: source_version,
+                ref_path: clone1_uri.clone(),
+                branch_name: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(clone2.count_rows(None).await.unwrap(), 3);
+    let reopened2 = Dataset::open(&clone2_uri).await.unwrap();
+    assert_eq!(reopened2.count_rows(None).await.unwrap(), 3);
+
+    // A remote physical branch URI also resolves inherited files in the same store.
+    let branch = source.create_branch("work", 1, None).await.unwrap();
+    let opened_branch = Dataset::open(branch.uri()).await.unwrap();
+    assert_eq!(opened_branch.count_rows(None).await.unwrap(), 2);
+    assert_eq!(
+        opened_branch.refs.table_root_and_branch(),
+        Some((source.uri(), "work"))
+    );
+
+    // Cross-bucket shallow clone is still rejected without explicit base_store_params.
+    let other_bucket_clone_uri = "shared-memory://other-store-clone/clone.lance";
+    let cross_clone = source
+        .shallow_clone(other_bucket_clone_uri, source.version_id(), None)
+        .await
+        .unwrap();
+    assert_eq!(cross_clone.count_rows(None).await.unwrap(), 2);
+    let denied = Dataset::open(other_bucket_clone_uri).await.unwrap_err();
+    assert!(matches!(denied, Error::InvalidInput { .. }), "{denied}");
+    assert!(denied.to_string().contains("base_store_params"), "{denied}");
+    let granted = DatasetBuilder::from_uri(other_bucket_clone_uri)
+        .with_base_store_params(&source_uri, Default::default())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(granted.count_rows(None).await.unwrap(), 2);
 }
 
 #[derive(Debug)]

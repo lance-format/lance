@@ -913,6 +913,43 @@ fn is_local_storage_scheme(scheme: &str) -> bool {
     scheme == "file" || scheme.starts_with("file+") || scheme.starts_with("file-")
 }
 
+/// Normalize storage schemes that share the exact same underlying store backend
+/// (for example `s3+ddb` uses the same S3 bucket as `s3` and `cosn` aliases `cos`).
+#[doc(hidden)]
+pub fn canonical_storage_scheme(scheme: &str) -> &str {
+    match scheme {
+        "s3+ddb" => "s3",
+        "cosn" => "cos",
+        other => other,
+    }
+}
+
+/// Whether `uri` addresses a remote store with its own container or repository
+/// authority (such as an S3/GCS bucket, Azure container, or pinned HF repo),
+/// rather than a local filesystem, shared in-memory namespace, or HTTP host.
+///
+/// Remote authority-scoped stores are bounded by the opened store instance and
+/// its credentials unless the caller explicitly confines the store with
+/// [`ObjectStore::scoped_to`].
+#[doc(hidden)]
+pub fn has_remote_store_authority(uri: &str) -> bool {
+    let Ok(url) = uri_to_url(uri) else {
+        return false;
+    };
+    has_remote_store_authority_url(&url)
+}
+
+pub(crate) fn has_remote_store_authority_url(url: &Url) -> bool {
+    let scheme = url.scheme();
+    if is_local_storage_scheme(scheme)
+        || matches!(scheme, "memory" | "http" | "https")
+        || (cfg!(windows) && scheme.len() == 1)
+    {
+        return false;
+    }
+    !url.authority().is_empty()
+}
+
 /// Identify the storage authority and its key prefix without consulting a provider.
 #[doc(hidden)]
 pub fn normalized_storage_location(
@@ -959,7 +996,9 @@ pub fn storage_prefix_match(
 ) -> Result<Option<usize>> {
     let prefix_url = uri_to_url(prefix)?;
     let target_url = uri_to_url(target)?;
-    if prefix_url.scheme() != target_url.scheme() {
+    if canonical_storage_scheme(prefix_url.scheme())
+        != canonical_storage_scheme(target_url.scheme())
+    {
         return Ok(None);
     }
     #[cfg(feature = "huggingface")]
@@ -1360,9 +1399,10 @@ impl ObjectStore {
         use_registry_cache: bool,
         access: StoreAccess,
     ) -> Result<(Arc<Self>, Path)> {
-        let confine_to_table = matches!(access, StoreAccess::Table);
         #[allow(deprecated)]
         if let Some((store, path)) = params.object_store.as_ref() {
+            let confine_to_table =
+                matches!(access, StoreAccess::Table) && !has_remote_store_authority_url(path);
             let mut inner = store.clone();
             let store_prefix =
                 registry.calculate_object_store_prefix(uri, params.storage_options())?;
@@ -1422,6 +1462,8 @@ impl ObjectStore {
             return Ok((store, path));
         }
         let url = uri_to_url(uri)?;
+        let confine_to_table =
+            matches!(access, StoreAccess::Table) && !has_remote_store_authority_url(&url);
         let provider = registry
             .get_provider(url.scheme())
             .ok_or_else(|| registry.scheme_not_found_error(url.scheme()))?;
@@ -1441,7 +1483,7 @@ impl ObjectStore {
         } else {
             registry.new_store_with_scope(url, params, scope).await?
         };
-        if matches!(access, StoreAccess::AuthorizedRead) {
+        if !matches!(access, StoreAccess::Unscoped) {
             store.require_fixed_hf_revision()?;
         }
         Ok((store, path))
@@ -1512,7 +1554,8 @@ impl ObjectStore {
         Ok(())
     }
 
-    fn require_fixed_hf_revision(&self) -> Result<()> {
+    #[doc(hidden)]
+    pub fn require_fixed_hf_revision(&self) -> Result<()> {
         // A supplied backend may already be wrapped, so rebinding it here
         // would discard the caller's store configuration.
         if self.hf_revision_can_change {
@@ -5958,6 +6001,89 @@ mod tests {
         assert_eq!(
             primary,
             normalized_storage_location("hf://datasets/owner/repo/media", Some(&options)).unwrap()
+        );
+    }
+
+    #[test]
+    fn remote_store_authority_and_canonical_scheme_classification() {
+        for local_or_unbucketed in [
+            "/tmp/data.lance",
+            "file:///tmp/data.lance",
+            "file-object-store:///tmp/data.lance",
+            "file+uring:///tmp/data.lance",
+            "memory://table",
+            "memory:///table",
+            "http://example.com/table.lance",
+            "https://example.com/table.lance",
+        ] {
+            assert!(
+                !has_remote_store_authority(local_or_unbucketed),
+                "expected {local_or_unbucketed} to require table-root confinement"
+            );
+        }
+        for remote in [
+            "s3://bucket/table.lance",
+            "s3+ddb://bucket/table.lance?ddbTableName=lock",
+            "gs://bucket/table.lance",
+            "az://container/table.lance",
+            "abfss://container@account.dfs.core.windows.net/table.lance",
+            "oss://bucket/table.lance",
+            "cos://bucket/table.lance",
+            "cosn://bucket/table.lance",
+            "tos://bucket/table.lance",
+            "hf://datasets/owner/repo@rev/table.lance",
+            "shared-memory://bucket/table.lance",
+        ] {
+            assert!(
+                has_remote_store_authority(remote),
+                "expected {remote} to be authority-bounded"
+            );
+        }
+        assert_eq!(canonical_storage_scheme("s3+ddb"), "s3");
+        assert_eq!(canonical_storage_scheme("cosn"), "cos");
+        assert_eq!(canonical_storage_scheme("s3"), "s3");
+        assert!(
+            storage_prefix_match(
+                "s3://bucket/db/source.lance",
+                "s3+ddb://bucket/db/source.lance/data",
+                None,
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_table_store_allows_same_authority_unless_explicitly_scoped() {
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let params = ObjectStoreParams::default();
+        let (store, root) = ObjectStore::from_uri_and_params_for_table(
+            registry.clone(),
+            "shared-memory://same-store-scope/a/table",
+            &params,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.table_root(), None);
+        let sibling = Path::from("b/source/object");
+        store.put(&sibling, b"sibling").await.unwrap();
+        assert_eq!(
+            store.read_range(&sibling, 0..7).await.unwrap().as_ref(),
+            b"sibling"
+        );
+
+        let scoped = store.scoped_to(&Path::from("a")).unwrap();
+        assert_eq!(scoped.table_root(), Some(&Path::from("a")));
+        let own = root.join("object");
+        scoped.put(&own, b"own").await.unwrap();
+        assert_eq!(
+            scoped.read_range(&own, 0..3).await.unwrap().as_ref(),
+            b"own"
+        );
+        let error = scoped.inner.head(&sibling).await.unwrap_err();
+        assert!(
+            matches!(error, object_store::Error::PermissionDenied { .. }),
+            "{error}"
         );
     }
 

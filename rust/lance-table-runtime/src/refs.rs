@@ -164,7 +164,11 @@ impl Refs {
     pub fn table_root_and_branch(&self) -> Option<(&str, &str)> {
         let root = self.table_root.as_ref()?;
         let branch = self.base_location.branch.as_deref()?;
-        if self.object_store.table_root() == Some(&root.path) {
+        if self
+            .object_store
+            .table_root()
+            .is_none_or(|scope| root.path.prefix_matches(scope))
+        {
             Some((&root.uri, branch))
         } else {
             None

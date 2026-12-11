@@ -9,8 +9,9 @@ use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::{
     ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, StorageOptions,
-    StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri, normalized_storage_location,
-    parse_base_scoped_key, storage_prefix_match,
+    StorageOptionsAccessor, WrappingObjectStore, canonical_storage_scheme,
+    has_remote_store_authority, is_local_storage_uri, normalized_storage_location,
+    parse_base_scoped_key, storage_prefix_match, uri_to_url,
 };
 use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manifest};
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
@@ -96,6 +97,14 @@ pub(crate) fn read_params_for_registered_write_base(
 }
 
 impl TableState {
+    fn extract_primary_store_path(&self, uri: &str, fallback: Path) -> Result<Path> {
+        let url = uri_to_url(uri)?;
+        if let Some(provider) = self.session.store_registry().get_provider(url.scheme()) {
+            return provider.extract_path(&url);
+        }
+        Ok(fallback)
+    }
+
     fn base_binding(&self, refs: &Refs, uri: &str) -> Result<BaseBinding<'_>> {
         let root = refs.storage_root();
         if !is_local_storage_uri(&root.uri) && is_local_storage_uri(uri) {
@@ -106,9 +115,13 @@ impl TableState {
         }
         let options = self.initial_storage_options();
         let (scheme, authority, prefix) = normalized_storage_location(&root.uri, options)?;
-        if let Ok((base_scheme, base_authority, path)) = normalized_storage_location(uri, options)
-            && scheme == base_scheme
-            && authority == base_authority
+        let same_store_target = normalized_storage_location(uri, options).ok().filter(
+            |(base_scheme, base_authority, _)| {
+                canonical_storage_scheme(&scheme) == canonical_storage_scheme(base_scheme)
+                    && authority == *base_authority
+            },
+        );
+        if let Some((_, _, path)) = &same_store_target
             && let Some(suffix) = path.prefix_match(&prefix)
         {
             let path = suffix.fold(root.path.clone(), Path::join);
@@ -117,15 +130,36 @@ impl TableState {
         if let Some(params) = matching_base_params(uri, self.base_store_params.as_deref())? {
             return Ok(BaseBinding::External(Some(params)));
         }
+        if has_remote_store_authority(&root.uri)
+            && let Some((_, _, fallback_path)) = same_store_target
+        {
+            let target_path = self.extract_primary_store_path(uri, fallback_path)?;
+            if self
+                .object_store
+                .table_root()
+                .is_none_or(|scope_root| target_path.prefix_matches(scope_root))
+            {
+                return Ok(BaseBinding::Primary(target_path));
+            }
+        }
         if self.allow_external_blob_outside_bases {
             return Ok(BaseBinding::External(None));
         }
+        let guidance = if !has_remote_store_authority(&root.uri)
+            || self.object_store.table_root().is_some()
+        {
+            "Starting in Lance v16, registered bases outside the authorized root, including \
+             local shallow clone sources, require an explicit prefix grant by default. \
+             For physical branch paths, open the table root URI with a branch selector. \
+             For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters."
+        } else {
+            "Starting in Lance v16, registered bases in a different store or authority require \
+             an explicit prefix grant with independent storage options by default. \
+             For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters."
+        };
         Err(Error::invalid_input(format!(
             "Storage base {uri} is outside dataset {}; authorize its prefix with base_store_params. \
-             Starting in Lance v16, registered bases outside the table root, including shallow clone \
-             sources, require an explicit prefix grant by default. \
-             For physical branch paths, open the table root URI with a branch selector. \
-             For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters.",
+             {guidance}",
             root.uri
         )))
     }

@@ -15,6 +15,7 @@ use lance_core::{
 use lance_file::reader::FileReaderOptions;
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, StorageOptions, StorageOptionsAccessor, WrappingObjectStore,
+    has_remote_store_authority,
 };
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
@@ -1284,13 +1285,19 @@ impl Table {
             uri: uri.clone(),
             branch: manifest.branch.clone(),
         };
-        let object_store = if object_store.table_root().is_none() {
+        let remote_store = has_remote_store_authority(&uri);
+        let object_store = if !remote_store && object_store.table_root().is_none() {
             object_store.scoped_to(&base_path)?
         } else {
+            object_store.require_fixed_hf_revision()?;
             object_store
         };
         let mut refs = Refs::new(object_store.clone(), commit_handler.clone(), location);
-        let object_store = object_store.scoped_to(&refs.storage_root().path)?;
+        let object_store = if remote_store {
+            object_store
+        } else {
+            object_store.scoped_to(&refs.storage_root().path)?
+        };
         refs.rebind(object_store.clone(), commit_handler.clone());
         let branch_identifier =
             Arc::new(refs.identifier_for_read(manifest.branch.as_deref()).await?);

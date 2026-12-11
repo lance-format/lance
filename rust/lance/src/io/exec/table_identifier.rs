@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lance_core::{Error, Result};
 use lance_datafusion::pb;
-use lance_io::object_store::StorageOptions;
+use lance_io::object_store::{StorageOptions, has_remote_store_authority};
 use prost::Message;
 
 use crate::Dataset;
@@ -52,11 +52,12 @@ pub async fn table_identifier_from_dataset_with_manifest(
     Ok(table_id)
 }
 
-/// Open a dataset from a table identifier proto using its primary table binding.
+/// Open a dataset from a table identifier proto using its primary store binding.
 ///
-/// For a snapshot with external registered bases, the executor must open the
-/// snapshot with [`DatasetBuilder::with_base_store_params`] and pass the
-/// resulting handle to the decoder. The identifier carries no base grants.
+/// For a snapshot with cross-store or out-of-root local registered bases, the
+/// executor must open the snapshot with [`DatasetBuilder::with_base_store_params`]
+/// and pass the resulting handle to the decoder. The identifier carries no base
+/// grants.
 pub async fn open_dataset_from_table_identifier(
     table_id: &pb::TableIdentifier,
 ) -> Result<Arc<Dataset>> {
@@ -110,10 +111,26 @@ pub async fn resolve_dataset(
                 )));
             }
             let scope = dataset.refs.table_root_and_branch().unzip();
-            if scope != (table.table_root_uri.as_deref(), table.branch.as_deref()) {
-                return Err(Error::invalid_input(
-                    "TableIdentifier branch scope does not match the supplied dataset",
-                ));
+            match (table.table_root_uri.as_deref(), table.branch.as_deref()) {
+                (Some(root), Some(branch)) => {
+                    if scope != (Some(root), Some(branch)) {
+                        return Err(Error::invalid_input(
+                            "TableIdentifier branch scope does not match the supplied dataset",
+                        ));
+                    }
+                }
+                (None, None) => {
+                    if scope != (None, None) && !has_remote_store_authority(&table.uri) {
+                        return Err(Error::invalid_input(
+                            "TableIdentifier branch scope does not match the supplied dataset",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Error::invalid_input(
+                        "TableIdentifier branch scope requires table_root_uri and branch together",
+                    ));
+                }
             }
             Ok(dataset)
         }
@@ -453,5 +470,30 @@ mod tests {
             assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
             assert!(error.to_string().contains(message), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_table_identifier_remote_legacy_branch_roundtrip() {
+        let uri = "shared-memory://table-id-remote-branch/table";
+        let rows = |id| {
+            let batch = record_batch!(("id", Int32, [id])).unwrap();
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema())
+        };
+        let mut main = Dataset::write(rows(0), uri, None).await.unwrap();
+        let mut branch = main.create_branch("work", 1, None).await.unwrap();
+        branch.append(rows(1), None).await.unwrap();
+
+        let legacy = pb::TableIdentifier {
+            uri: branch.uri().to_string(),
+            version: branch.version_id(),
+            ..Default::default()
+        };
+        let restored = open_dataset_from_table_identifier(&legacy).await.unwrap();
+        assert_eq!(restored.count_rows(None).await.unwrap(), 2);
+
+        let resolved = resolve_dataset(Some(restored.clone()), Some(&legacy))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&restored, &resolved));
     }
 }

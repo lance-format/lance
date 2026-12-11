@@ -211,9 +211,11 @@ def dataset(
         physical reads in a logical scheduler request after one read fails. The
         default is ``"best_effort"``.
 
-        These options apply within the supplied table root. Use
-        ``base_store_params`` to authorize registered bases outside that root
-        and configure their connections.
+        These options apply to the dataset's primary store (the same remote
+        store authority such as bucket or pinned ``hf://`` revision, or the
+        opened directory for local storage). Use ``base_store_params`` to
+        authorize and configure registered bases in other stores or outside a
+        local dataset root.
     default_scan_options : optional, dict
         Default scan options that are used when scanning the dataset.  This accepts
         the same arguments described in :py:meth:`lance.LanceDataset.scanner`.  The
@@ -237,9 +239,9 @@ def dataset(
           it globally by setting LANCE_READ_CACHE_REPETITION_INDEX=false.
         - validate_on_decode (bool): Whether to validate data during decoding
         - allow_external_blob_outside_bases (bool): Allow trusted legacy tables
-          to read unregistered External blobs and follow bases outside the table
-          root. Defaults to False. Prefer ``base_store_params`` to grant specific
-          registered bases.
+          to read unregistered External blobs and follow bases outside the
+          authorized store or local root. Defaults to False. Prefer
+          ``base_store_params`` to grant specific registered bases.
     session : optional, lance.Session
         A session to use for this dataset. This contains the caches used by the
         across multiple datasets.
@@ -256,8 +258,10 @@ def dataset(
         Authorize registered bases below URI prefixes such as "s3://bucket/path".
         The most specific matching prefix supplies the base's storage options.
         Matching uses whole path components and the storage authority, including
-        the revision for ``hf://`` locations. The top-level ``storage_options``
-        apply only within the table's own storage root.
+        the revision for ``hf://`` locations. Needed for cross-store bases,
+        explicit per-base credential overrides, and local bases outside the
+        opened directory. The top-level ``storage_options`` never cross to a
+        different store.
 
     Notes
     -----

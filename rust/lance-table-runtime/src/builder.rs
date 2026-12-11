@@ -12,7 +12,7 @@ use lance_core::{Error, Result};
 use lance_file::reader::FileReaderOptions;
 use lance_io::object_store::{
     DEFAULT_CLOUD_IO_PARALLELISM, LanceNamespaceStorageOptionsProvider, ObjectStore,
-    ObjectStoreParams, StorageOptions, StorageOptionsAccessor,
+    ObjectStoreParams, StorageOptions, StorageOptionsAccessor, has_remote_store_authority,
 };
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::DescribeTableRequest;
@@ -244,8 +244,9 @@ impl TableBuilder {
     /// scheduler error and cancel the remaining physical reads in the same
     /// logical request. The default is `best_effort`.
     ///
-    /// A table's own storage options apply to its root and same-table branches.
-    /// Configure other read locations with [`Self::with_base_store_params`].
+    /// A table's own storage options apply to its primary store (same remote
+    /// store authority or local table root). Configure bases in other stores or
+    /// outside local roots with [`Self::with_base_store_params`].
     pub fn with_storage_options(mut self, storage_options: HashMap<String, String>) -> Self {
         // Merge with existing options if accessor exists, otherwise create new static accessor
         if let Some(existing) = self.options.storage_options_accessor.take() {
@@ -446,7 +447,12 @@ impl TableBuilder {
             }
         };
 
-        let object_store = object_store.scoped_to(&base_path)?;
+        let object_store = if has_remote_store_authority(&self.table_uri) {
+            object_store.require_fixed_hf_revision()?;
+            object_store
+        } else {
+            object_store.scoped_to(&base_path)?
+        };
 
         // Resolve the commit handler: an explicitly set one wins; otherwise a
         // namespace-managed table builds a manifest store rooted at the resolved
@@ -768,7 +774,12 @@ impl TableBuilder {
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Result<Table> {
-        let object_store = object_store.scoped_to(&base_path)?;
+        let object_store = if has_remote_store_authority(&table_uri) {
+            object_store.require_fixed_hf_revision()?;
+            object_store
+        } else {
+            object_store.scoped_to(&base_path)?
+        };
         Self::load_by_uri_with_read_options(
             session,
             manifest,

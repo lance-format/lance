@@ -1554,9 +1554,11 @@ mod tests {
             ObjectStore::from_uri_and_params_for_authorized_read(registry, uri, &params)
                 .await
                 .unwrap();
-        assert_eq!(scoped.table_root(), Some(&root));
-        assert_eq!(uncached.table_root(), Some(&root));
-        for store in [scoped, uncached, external] {
+        assert_eq!(scoped.table_root(), None);
+        assert_eq!(uncached.table_root(), None);
+        let explicitly_scoped = scoped.clone().scoped_to(&root).unwrap();
+        assert_eq!(explicitly_scoped.table_root(), Some(&root));
+        for store in [scoped, uncached, external, explicitly_scoped] {
             assert_eq!(
                 store.read_one_all(&payload).await.unwrap(),
                 Bytes::from_static(b"main")

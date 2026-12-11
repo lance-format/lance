@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, has_remote_store_authority};
 use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
@@ -179,6 +179,11 @@ pub(super) async fn commit_new_dataset_with_source(
             let source_base =
                 ObjectStore::extract_path_from_uri(session.store_registry(), ref_path)?;
             let source_store = match source_store {
+                Some(store) if has_remote_store_authority(ref_path) => {
+                    let store = Arc::new(store.clone());
+                    store.require_fixed_hf_revision()?;
+                    store
+                }
                 Some(store) => Arc::new(store.clone()).scoped_to(&source_base)?,
                 None => {
                     ObjectStore::from_uri_and_params_for_table(

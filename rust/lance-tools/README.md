@@ -29,11 +29,13 @@ All dataset commands accept `-s` / `--source` as the dataset URI or local direct
 and `--storage-options` as a JSON object of string values for its own storage.
 
 Use `--base-storage-options` to authorize reads from registered storage bases
-outside the dataset, such as the source of a shallow clone. The argument maps
-base URI prefixes to JSON objects with string values. Each object configures its
-base independently of `--storage-options`. An empty object for a prefix uses
-that base's default storage options. Reads from external bases require a matching
-grant.
+in another store or outside a local dataset root, such as a cross-bucket or
+local shallow clone source. The argument maps base URI prefixes to JSON objects
+with string values. Each object configures its base independently of
+`--storage-options`. An empty object for a prefix uses that base's default
+storage options. Bases in the same remote store authority (such as the same
+S3/GCS bucket or pinned `hf://` repository revision) reuse the primary store
+by default.
 
 To verify a local shallow clone, grant reads under the source directory.
 
