@@ -1326,11 +1326,16 @@ impl Field {
         None
     }
 
-    /// Check whether metadata enables packed struct encoding.
+    /// Check whether this is a struct whose metadata enables packed struct encoding.
+    ///
+    /// Writers only pack structs and ignore the packed key on any other type, so a
+    /// list, fixed-size list or map carrying the key still stores its children in
+    /// their own columns.
     ///
     /// See [`FieldEncodingConfig::from_metadata`] for accepted keys and values.
     pub fn is_packed_struct(&self) -> bool {
-        FieldEncodingConfig::from_metadata(&self.metadata).is_packed
+        self.logical_type.is_struct()
+            && FieldEncodingConfig::from_metadata(&self.metadata).is_packed
     }
 
     /// Return true if the field is a leaf field.
