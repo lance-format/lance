@@ -31,13 +31,6 @@ pub enum ShardManifestRenameFailure {
     AfterPublish,
 }
 
-#[derive(Debug)]
-struct HeldPut {
-    path: Path,
-    entered: oneshot::Sender<()>,
-    release: oneshot::Receiver<()>,
-}
-
 /// Knobs controlling injected write failures, shared with the test.
 #[derive(Debug, Default)]
 pub struct FailControls {
@@ -221,6 +214,13 @@ impl WrappingObjectStore for FailingWrapper {
     ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
         None
     }
+}
+
+#[derive(Debug)]
+struct HeldPut {
+    path: Path,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 /// Delegates everything to `inner`, failing WAL-entry PUTs per [`FailControls`].
