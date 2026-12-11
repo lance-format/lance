@@ -878,6 +878,133 @@ mod tests {
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
 
+    /// Half-precision floats in `[1, 2)` keep the sign and exponent in their
+    /// high byte, which 16-bit byte stream split turns into a constant stream.
+    fn half_float_column(kind: &str, fsl: bool, nullable: bool) -> (ArrowField, ArrayRef) {
+        let rows = 4099;
+        let dimension = if fsl { 3 } else { 1 };
+        let words: Vec<u16> = (0..rows * dimension)
+            .map(|index| 0x3c00 | ((index * 37) % 1021) as u16)
+            .collect();
+        let validity =
+            nullable.then(|| NullBuffer::from_iter((0..words.len()).map(|i| i % 11 != 3)));
+        let (item_type, mut item_metadata) = match kind {
+            "float16" => (DataType::Float16, HashMap::new()),
+            "bfloat16" => (
+                DataType::FixedSizeBinary(2),
+                HashMap::from([
+                    (
+                        ARROW_EXT_NAME_KEY.to_string(),
+                        lance_arrow::bfloat16::BFLOAT16_EXT_NAME.to_string(),
+                    ),
+                    (lance_arrow::ARROW_EXT_META_KEY.to_string(), String::new()),
+                ]),
+            ),
+            "fixed_size_binary" => (DataType::FixedSizeBinary(2), HashMap::new()),
+            _ => unreachable!(),
+        };
+        // Both types store the 16-bit patterns as two little-endian bytes.
+        let items = arrow_array::make_array(
+            arrow_data::ArrayData::try_new(
+                item_type.clone(),
+                words.len(),
+                validity.map(|validity| validity.into_inner().into_inner()),
+                0,
+                vec![Buffer::from_vec(words)],
+                vec![],
+            )
+            .unwrap(),
+        );
+        let compression = HashMap::from([
+            (COMPRESSION_META_KEY.to_string(), "zstd".to_string()),
+            (BSS_META_KEY.to_string(), "auto".to_string()),
+        ]);
+        if !fsl {
+            item_metadata.extend(compression);
+            let field = ArrowField::new("value", item_type, nullable).with_metadata(item_metadata);
+            return (field, items);
+        }
+        let item = Arc::new(ArrowField::new("item", item_type, true).with_metadata(item_metadata));
+        let list = FixedSizeListArray::new(item, dimension, items, None);
+        let field =
+            ArrowField::new("value", list.data_type().clone(), false).with_metadata(compression);
+        (field, Arc::new(list))
+    }
+
+    fn inner_value_compression(encoding: &Compression) -> &Compression {
+        match encoding {
+            Compression::FixedSizeList(list) => {
+                inner_value_compression(list.values.as_ref().unwrap().compression.as_ref().unwrap())
+            }
+            Compression::General(general) => inner_value_compression(
+                general
+                    .values
+                    .as_ref()
+                    .unwrap()
+                    .compression
+                    .as_ref()
+                    .unwrap(),
+            ),
+            other => other,
+        }
+    }
+
+    #[rstest]
+    #[case::float16(ConcreteFileVersion::V2_3, "float16", false, false, true)]
+    #[case::float16_nullable(ConcreteFileVersion::V2_3, "float16", false, true, true)]
+    #[case::float16_fsl(ConcreteFileVersion::V2_3, "float16", true, false, true)]
+    #[case::float16_fsl_nullable(ConcreteFileVersion::V2_3, "float16", true, true, true)]
+    #[case::bfloat16(ConcreteFileVersion::V2_3, "bfloat16", false, false, true)]
+    #[case::bfloat16_fsl(ConcreteFileVersion::V2_3, "bfloat16", true, false, true)]
+    #[case::plain_fixed_size_binary(
+        ConcreteFileVersion::V2_3,
+        "fixed_size_binary",
+        false,
+        false,
+        false
+    )]
+    #[case::plain_fixed_size_binary_fsl(
+        ConcreteFileVersion::V2_3,
+        "fixed_size_binary",
+        true,
+        false,
+        false
+    )]
+    #[case::stable_v2_1_float16(ConcreteFileVersion::V2_1, "float16", false, false, false)]
+    #[case::stable_v2_2_float16(ConcreteFileVersion::V2_2, "float16", false, false, false)]
+    #[case::stable_v2_2_bfloat16_fsl(ConcreteFileVersion::V2_2, "bfloat16", true, false, false)]
+    #[tokio::test]
+    async fn test_half_float_byte_stream_split(
+        #[case] version: ConcreteFileVersion,
+        #[case] kind: &str,
+        #[case] fsl: bool,
+        #[case] nullable: bool,
+        #[case] expect_split: bool,
+    ) {
+        let (field, array) = half_float_column(kind, fsl, nullable);
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(&fs, version, &batch, CompressionParams::new()).await;
+        for page in reader.metadata().column_infos[0].page_infos.iter() {
+            let compression = minichunk_value_encoding(page);
+            let leaf = inner_value_compression(compression);
+            if expect_split {
+                assert_eq!(
+                    leaf,
+                    &Compression::ByteStreamSplit(metadata::ByteStreamSplit { bits_per_value: 16 }),
+                    "{compression:?}"
+                );
+            } else {
+                assert!(
+                    !matches!(leaf, Compression::ByteStreamSplit(_)),
+                    "{compression:?}"
+                );
+            }
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
     #[rstest]
     #[case::v2_2_dense(ConcreteFileVersion::V2_2, false, false)]
     #[case::v2_3_dense(ConcreteFileVersion::V2_3, false, false)]
@@ -1036,6 +1163,10 @@ mod tests {
         WidenedF16,
         /// bf16 values widened to f32.
         WidenedBf16,
+        /// Full-precision f32 values with a narrow exponent range and non-zero
+        /// low mantissa bits (no trailing zero bits, so ShiftedBitpacking does
+        /// not apply, while BSS + LZ4 compresses the exponent/sign streams).
+        NarrowExponent,
         /// Full-precision f32 noise that general compression cannot shrink.
         FullPrecision,
         /// Two-decimal values that ALP encodes exactly.
@@ -1075,6 +1206,13 @@ mod tests {
                         <Float16Type as ArrowPrimitiveType>::Native::from_f32(unit() * 0.2).to_f32()
                     }
                     Self::WidenedBf16 => f32::from_bits(unit().to_bits() & 0xffff_0000),
+                    Self::NarrowExponent => {
+                        let base =
+                            <Float16Type as ArrowPrimitiveType>::Native::from_f32(unit() * 0.2)
+                                .to_f32()
+                                .to_bits();
+                        f32::from_bits(base | ((index as u32) & 1))
+                    }
                     Self::FullPrecision => (unit() + unit() + unit() + unit()) * 0.05,
                     // Distinct across the page so dictionary encoding does not apply.
                     Self::Decimal => (index % 100_000) as f32 / 100.0 + (unit() * 4.0).round(),
@@ -1088,6 +1226,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum FloatLeaf {
         Split(metadata::CompressionScheme),
+        Shifted,
         Alp,
         Flat,
         Other,
@@ -1121,6 +1260,7 @@ mod tests {
             {
                 FloatLeaf::Split(general.compression.as_ref().unwrap().scheme())
             }
+            Compression::ShiftedBitpacking(_) => FloatLeaf::Shifted,
             Compression::Alp(_) => FloatLeaf::Alp,
             Compression::Flat(_) => FloatLeaf::Flat,
             _ => FloatLeaf::Other,
@@ -1131,13 +1271,15 @@ mod tests {
     const LZ4_SPLIT: FloatLeaf =
         FloatLeaf::Split(metadata::CompressionScheme::CompressionAlgorithmLz4);
 
-    /// Lance 2.3 stores compressible float tensors as chunked ByteStreamSplit +
-    /// LZ4 by default. ALP keeps precedence where it applies, and explicit codec
-    /// or layout requests, small pages, wide rows and sparse pages keep their
-    /// original encoding.
+    /// Lance 2.3 stores trailing-zero float tensors (such as widened f16/bf16
+    /// embeddings) with lossless ShiftedBitpacking by default, and stores other
+    /// compressible float tensors as chunked ByteStreamSplit + LZ4. ALP keeps
+    /// precedence where it applies, and explicit codec or layout requests,
+    /// small pages, wide rows and sparse pages keep their original encoding.
     #[rstest]
-    #[case::widened_f16(FloatTensor::WidenedF16, 1024, 64, &[], false, LZ4_SPLIT)]
-    #[case::widened_bf16(FloatTensor::WidenedBf16, 512, 128, &[], false, LZ4_SPLIT)]
+    #[case::widened_f16(FloatTensor::WidenedF16, 1024, 64, &[], false, FloatLeaf::Shifted)]
+    #[case::widened_bf16(FloatTensor::WidenedBf16, 512, 128, &[], false, FloatLeaf::Shifted)]
+    #[case::narrow_exponent_split(FloatTensor::NarrowExponent, 1024, 64, &[], false, LZ4_SPLIT)]
     #[case::full_precision(FloatTensor::FullPrecision, 1024, 64, &[], false, FloatLeaf::Flat)]
     #[case::decimal_prefers_alp(FloatTensor::Decimal, 64, 1024, &[], false, FloatLeaf::Alp)]
     #[case::decimal_first_component_nans_prefers_alp(
@@ -1148,14 +1290,14 @@ mod tests {
         false,
         FloatLeaf::Alp
     )]
-    #[case::wide_rows(FloatTensor::WidenedF16, 16384, 8, &[], false, FloatLeaf::Flat)]
-    #[case::small_page(FloatTensor::WidenedF16, 1024, 8, &[], false, FloatLeaf::Flat)]
+    #[case::wide_rows(FloatTensor::NarrowExponent, 16384, 8, &[], false, FloatLeaf::Flat)]
+    #[case::small_page(FloatTensor::NarrowExponent, 1024, 8, &[], false, FloatLeaf::Flat)]
     #[case::compression_none(
         FloatTensor::WidenedF16, 1024, 64, &[(COMPRESSION_META_KEY, "none")], false, FloatLeaf::Flat
     )]
-    #[case::bss_off(FloatTensor::WidenedF16, 1024, 64, &[(BSS_META_KEY, "off")], false, FloatLeaf::Flat)]
+    #[case::bss_off(FloatTensor::NarrowExponent, 1024, 64, &[(BSS_META_KEY, "off")], false, FloatLeaf::Flat)]
     #[case::fullzip(
-        FloatTensor::WidenedF16,
+        FloatTensor::NarrowExponent,
         1024,
         64,
         &[(STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_FULLZIP)],
@@ -1170,7 +1312,7 @@ mod tests {
         false,
         FloatLeaf::Split(metadata::CompressionScheme::CompressionAlgorithmZstd)
     )]
-    #[case::sparse_nulls(FloatTensor::WidenedF16, 1024, 64, &[], true, FloatLeaf::Flat)]
+    #[case::sparse_nulls(FloatTensor::NarrowExponent, 1024, 64, &[], true, FloatLeaf::Flat)]
     #[tokio::test]
     async fn test_v2_3_float_fixed_size_list_default_split(
         #[case] tensor: FloatTensor,
@@ -1210,10 +1352,124 @@ mod tests {
         let page = &reader.metadata().column_infos[0].page_infos[0];
         let (leaf, chunked) = float_leaf(page);
         assert_eq!(leaf, expected, "{:?}", page.encoding);
-        // Compressed leaves are chunked; Flat wide rows stay zipped.
-        assert_eq!(chunked, leaf != FloatLeaf::Flat || dimension <= 64);
+        // Split and ALP leaves are chunked; Flat and ShiftedBitpacking wide rows stay zipped.
+        assert_eq!(
+            chunked,
+            matches!(leaf, FloatLeaf::Split(_) | FloatLeaf::Alp) || dimension <= 64
+        );
         if let PageEncoding::Planar(layout) = &page.encoding {
             assert_eq!(layout.sparse().is_some(), mostly_null);
+        }
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// When default BSS + LZ4 is cheaper than ShiftedBitpacking on raw bytes
+    /// but fails its own 15% Flat savings threshold, ShiftedBitpacking must
+    /// still win instead of both candidates being dropped to Flat.
+    #[tokio::test]
+    async fn test_v2_3_rejected_default_split_preserves_shifted_bitpacking() {
+        let rows = 4096usize;
+        let dim = 64usize;
+        let rows_per_chunk = 32usize;
+        let num_chunks = rows / rows_per_chunk;
+        let probe_chunks: [usize; 4] = std::array::from_fn(|i| i * (num_chunks - 1) / 3);
+        let mut state = 0x1234_5678_9abc_def1_u64;
+        // All values have 4 trailing zero bits (b = 28, ~87.5% of Flat), so
+        // ShiftedBitpacking qualifies without replacing default split (< 25%
+        // savings). Zeroing 18 chunks including the 4 probe points lets the
+        // probe pass and puts full-page BSS+LZ4 right around 86% of Flat
+        // (cheaper than ShiftedBitpacking, yet rejected by the 85% gate).
+        let values: Vec<f32> = (0..rows * dim)
+            .map(|idx| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let chunk = (idx / dim) / rows_per_chunk;
+                if probe_chunks.contains(&chunk) || (1..=14).contains(&chunk) {
+                    0.0
+                } else {
+                    f32::from_bits((state as u32) & !0xf)
+                }
+            })
+            .collect();
+        let vectors = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            dim as i32,
+            Arc::new(Float32Array::from(values)),
+            None,
+        );
+        let field = ArrowField::new("vectors", vectors.data_type().clone(), false).with_metadata(
+            HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+            )]),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(vectors)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_3,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let (leaf, chunked) = float_leaf(page);
+        assert_eq!(leaf, FloatLeaf::Shifted, "{:?}", page.encoding);
+        assert!(chunked);
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    /// On pages >= 8 MiB, dirty bytes inside outer null list rows must not
+    /// prevent deferred_bss_config from recognizing ShiftedBitpacking.
+    #[tokio::test]
+    async fn test_v2_3_large_nullable_fsl_dirty_nulls_keep_shifted_bitpacking() {
+        let rows = 32768usize;
+        let dim = 64usize;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let values: Vec<f32> = (0..rows * dim)
+            .map(|idx| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let row = idx / dim;
+                if row.is_multiple_of(11) {
+                    // Dirty non-zero trailing bit inside a null outer list row.
+                    f32::from_bits(1)
+                } else {
+                    let unit = (state >> 40) as f32 / (1 << 24) as f32 - 0.5;
+                    f32::from_bits(unit.to_bits() & 0xffff_0000)
+                }
+            })
+            .collect();
+        let nulls = NullBuffer::from_iter((0..rows).map(|row| !row.is_multiple_of(11)));
+        let vectors = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            dim as i32,
+            Arc::new(Float32Array::from(values)),
+            Some(nulls),
+        );
+        let field = ArrowField::new("vectors", vectors.data_type().clone(), true);
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(vectors)],
+        )
+        .unwrap();
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(
+            &fs,
+            ConcreteFileVersion::V2_3,
+            &batch,
+            CompressionParams::new(),
+        )
+        .await;
+        for page in reader.metadata().column_infos[0].page_infos.iter() {
+            let (leaf, _) = float_leaf(page);
+            assert_eq!(leaf, FloatLeaf::Shifted, "{:?}", page.encoding);
         }
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }

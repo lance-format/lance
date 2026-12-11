@@ -62,7 +62,7 @@ use crate::{
             },
             byte_stream_split::{
                 ByteStreamSplitDecompressor, ByteStreamSplitEncoder, bss_mode_applies_to,
-                should_use_bss,
+                should_use_bss, should_use_half_float_bss,
             },
             constant::{ConstantBlockDecompressor, ConstantDecompressor},
             delta::DeltaDecompressor,
@@ -98,6 +98,7 @@ use crate::{
 use arrow_array::{cast::AsArray, types::UInt64Type};
 use arrow_schema::DataType;
 use fsst::fsst::{FSST_LEAST_INPUT_MAX_LENGTH, FSST_LEAST_INPUT_SIZE};
+use lance_arrow::bfloat16::{BFLOAT16_EXT_NAME, is_bfloat16_field};
 use lance_core::{Error, Result, datatypes::Field, error::LanceOptionExt};
 use std::{ops::Range, str::FromStr, sync::Arc};
 
@@ -196,6 +197,14 @@ pub trait CompressionStrategy: Send + Sync + std::fmt::Debug {
     /// Whether planar pages may consider integer bitpacking for fixed-size lists.
     /// The default is disabled. An overriding strategy should defer to explicit codecs.
     fn default_integer_fsl_bitpacking(&self, _field: &Field) -> bool {
+        false
+    }
+
+    /// Whether planar pages may consider shifted bitpacking for fixed-size-list leaves.
+    /// The default is disabled because only unstable Lance 2.3 readers decode it.
+    /// The codec cannot be wrapped in General compression, so an overriding strategy
+    /// should only allow it for fields without explicit compression.
+    fn allows_fsl_shifted_bitpacking(&self, _field: &Field) -> bool {
         false
     }
 
@@ -955,6 +964,46 @@ pub fn try_byte_stream_split_miniblock_for_type(
         return None;
     }
     try_byte_stream_split_miniblock(data, params)
+}
+
+/// Whether `field`'s values, or the leaf values of its fixed-size lists, are
+/// half-precision floats: Arrow `Float16` or the `lance.bfloat16` extension.
+pub(crate) fn has_half_float_leaf(field: &Field) -> bool {
+    let mut data_type = field.data_type();
+    let mut is_bfloat16 = field.extension_name() == Some(BFLOAT16_EXT_NAME);
+    while let DataType::FixedSizeList(child, _) = data_type {
+        is_bfloat16 = is_bfloat16_field(&child);
+        data_type = child.data_type().clone();
+    }
+    match data_type {
+        DataType::Float16 => true,
+        DataType::FixedSizeBinary(2) => is_bfloat16,
+        _ => false,
+    }
+}
+
+/// Select 16-bit byte-stream-split compression for half-precision floats.
+///
+/// Only unstable Lance 2.3 readers decode 16-bit byte stream split, so only the
+/// 2.3 strategy may compose this selector. It applies to `Float16` and
+/// `lance.bfloat16` values under the same mode and general compression
+/// requirements as [`try_byte_stream_split_miniblock`].
+pub fn try_half_float_byte_stream_split_miniblock(
+    field: &Field,
+    data: &DataBlock,
+    params: &CompressionFieldParams,
+) -> Option<Box<dyn MiniBlockCompressor>> {
+    let DataBlock::FixedWidth(data) = data else {
+        return None;
+    };
+    if !has_half_float_leaf(field)
+        || params.compression.is_none()
+        || params.compression.as_deref() == Some("none")
+        || !should_use_half_float_bss(data, params.bss.unwrap_or(BssMode::Auto))
+    {
+        return None;
+    }
+    Some(Box::new(ByteStreamSplitEncoder::new(16)))
 }
 
 fn explicit_general_chunk_target(params: &CompressionFieldParams) -> Option<u64> {
@@ -2320,9 +2369,10 @@ impl DecompressionStrategy for DefaultDecompressionStrategy {
                 decompression_strategy,
             )?)),
             Compression::ByteStreamSplit(bss) => {
-                if !matches!(bss.bits_per_value, 32 | 64) {
+                // Stable descriptors only carry 32 or 64; see `format::stable`.
+                if !matches!(bss.bits_per_value, 16 | 32 | 64) {
                     return Err(Error::invalid_input(format!(
-                        "ByteStreamSplit requires 32 or 64 bits per value, got {}",
+                        "ByteStreamSplit requires 16, 32, or 64 bits per value, got {}",
                         bss.bits_per_value
                     )));
                 }

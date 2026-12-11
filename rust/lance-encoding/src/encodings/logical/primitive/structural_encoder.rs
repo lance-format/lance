@@ -3386,7 +3386,9 @@ impl PrimitiveStructuralEncoder {
                 layouts,
                 is_sparse: false,
             };
-            if let Some(bss_config) = list_page.deferred_bss_config(&data_block, false)? {
+            if let Some(bss_config) =
+                list_page.deferred_bss_config(&data_block, false, leaf_validity.as_ref())?
+            {
                 return Ok(DensePageEncoding::FixedSizeList(Box::new(
                     FixedSizeListRequest {
                         column_idx,

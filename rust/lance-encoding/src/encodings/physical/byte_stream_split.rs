@@ -44,12 +44,14 @@
 //!
 //! ## Supported Types
 //!
-//! - 32-bit floating point (f32)
-//! - 64-bit floating point (f64)
+//! - 16-bit values (Lance 2.3 only): Arrow `Float16` and `lance.bfloat16`
+//! - 32-bit values (f32, 32-bit timestamps and similar)
+//! - 64-bit values (f64, 64-bit timestamps and similar)
 //!
 //! ## Chunk Handling
 //!
 //! - The default maximum chunk size depends on data type:
+//!   - 16-bit: 2048 values (4KB per chunk)
 //!   - f32: 1024 values (4KB per chunk)
 //!   - f64: 512 values (4KB per chunk)
 //! - Lance 2.2 and later support an explicit byte target for chunks
@@ -91,6 +93,9 @@ const PROBE_WINDOW_BYTES: usize = 8 * 1024;
 /// This encoding splits floating point values by byte position and stores
 /// each byte stream separately. This improves compression ratios for
 /// floating point data with similar patterns.
+///
+/// 16-bit values are part of the unstable Lance 2.3 grammar only. Stable
+/// writers must keep selecting 32- or 64-bit values.
 #[derive(Debug, Clone)]
 pub struct ByteStreamSplitEncoder {
     bits_per_value: usize,
@@ -99,8 +104,8 @@ pub struct ByteStreamSplitEncoder {
 impl ByteStreamSplitEncoder {
     pub fn new(bits_per_value: usize) -> Self {
         assert!(
-            bits_per_value == 32 || bits_per_value == 64,
-            "ByteStreamSplit only supports 32-bit (f32) or 64-bit (f64) values"
+            matches!(bits_per_value, 16 | 32 | 64),
+            "ByteStreamSplit only supports 16, 32, or 64-bit values"
         );
         Self { bits_per_value }
     }
@@ -358,12 +363,14 @@ impl ByteStreamSplitEncoder {
     fn max_chunk_size(&self) -> usize {
         // For ByteStreamSplit, total bytes = bytes_per_value * chunk_size
         // MAX_MINIBLOCK_BYTES = 8186
+        // For 16-bit (2 bytes): 8186 / 2 = 4093, so max chunk = 2048 (power of 2)
         // For f32 (4 bytes): 8186 / 4 = 2046, so max chunk = 1024 (power of 2)
         // For f64 (8 bytes): 8186 / 8 = 1023, so max chunk = 512 (power of 2)
         match self.bits_per_value {
+            16 => 2048,
             32 => 1024,
             64 => 512,
-            _ => unreachable!("ByteStreamSplit only supports 32 or 64 bit values"),
+            _ => unreachable!("ByteStreamSplit only supports 16, 32, or 64 bit values"),
         }
     }
 }
@@ -496,8 +503,8 @@ pub struct ByteStreamSplitDecompressor {
 impl ByteStreamSplitDecompressor {
     pub fn new(bits_per_value: usize) -> Self {
         assert!(
-            bits_per_value == 32 || bits_per_value == 64,
-            "ByteStreamSplit only supports 32-bit (f32) or 64-bit (f64) values"
+            matches!(bits_per_value, 16 | 32 | 64),
+            "ByteStreamSplit only supports 16, 32, or 64-bit values"
         );
         Self { bits_per_value }
     }
@@ -583,79 +590,85 @@ impl MiniBlockDecompressor for ByteStreamSplitDecompressor {
     }
 }
 
-/// Splits `num_values` elements of `bytes_per_value` (`4` or `8`) bytes from `src` into
-/// `bytes_per_value` contiguous byte streams in `dst`.
+/// Splits `num_values` elements of `bytes_per_value` (`2`, `4`, or `8`) bytes from `src`
+/// into `bytes_per_value` contiguous byte streams in `dst`.
 ///
 /// # Safety
 ///
 /// `src` must be valid for reads of `num_values * bytes_per_value` bytes, `dst` must be
 /// valid for non-overlapping writes of `num_values * bytes_per_value` bytes, and
-/// `bytes_per_value` must be `4` or `8`.
+/// `bytes_per_value` must be `2`, `4`, or `8`.
 #[inline]
 unsafe fn split_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_per_value: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         if CpuFeatures::host().contains(CpuFeatures::AVX2) {
             match bytes_per_value {
+                2 => return x86_64_avx2::split_w2(src, dst, num_values),
                 4 => return x86_64_avx2::split_w4(src, dst, num_values),
                 8 => return x86_64_avx2::split_w8(src, dst, num_values),
-                _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+                _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
             }
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
         match bytes_per_value {
+            2 => aarch64_neon::split_w2(src, dst, num_values),
             4 => aarch64_neon::split_w4(src, dst, num_values),
             8 => aarch64_neon::split_w8(src, dst, num_values),
-            _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+            _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
         }
     }
     // NEON is mandatory on aarch64 and covers every supported width, so the
     // scalar fallback is unreachable there and must not be compiled.
     #[cfg(not(target_arch = "aarch64"))]
     match bytes_per_value {
+        2 => split_scalar_range::<2>(src, dst, num_values, 0),
         4 => split_scalar_range::<4>(src, dst, num_values, 0),
         8 => split_scalar_range::<8>(src, dst, num_values, 0),
-        _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+        _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
     }
 }
 
-/// Reassembles `num_values` elements of `bytes_per_value` (`4` or `8`) bytes into `dst`
-/// from `bytes_per_value` contiguous byte streams in `src`.
+/// Reassembles `num_values` elements of `bytes_per_value` (`2`, `4`, or `8`) bytes into
+/// `dst` from `bytes_per_value` contiguous byte streams in `src`.
 ///
 /// # Safety
 ///
 /// `src` must be valid for reads of `num_values * bytes_per_value` bytes, `dst` must be
 /// valid for non-overlapping writes of `num_values * bytes_per_value` bytes, and
-/// `bytes_per_value` must be `4` or `8`.
+/// `bytes_per_value` must be `2`, `4`, or `8`.
 #[inline]
 unsafe fn unsplit_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_per_value: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         if CpuFeatures::host().contains(CpuFeatures::AVX2) {
             match bytes_per_value {
+                2 => return x86_64_avx2::unsplit_w2(src, dst, num_values),
                 4 => return x86_64_avx2::unsplit_w4(src, dst, num_values),
                 8 => return x86_64_avx2::unsplit_w8(src, dst, num_values),
-                _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+                _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
             }
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
         match bytes_per_value {
+            2 => aarch64_neon::unsplit_w2(src, dst, num_values),
             4 => aarch64_neon::unsplit_w4(src, dst, num_values),
             8 => aarch64_neon::unsplit_w8(src, dst, num_values),
-            _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+            _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
         }
     }
     // NEON is mandatory on aarch64 and covers every supported width, so the
     // scalar fallback is unreachable there and must not be compiled.
     #[cfg(not(target_arch = "aarch64"))]
     match bytes_per_value {
+        2 => unsplit_scalar_range::<2>(src, dst, num_values, 0),
         4 => unsplit_scalar_range::<4>(src, dst, num_values, 0),
         8 => unsplit_scalar_range::<8>(src, dst, num_values, 0),
-        _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
+        _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
     }
 }
 
@@ -694,6 +707,71 @@ mod x86_64_avx2 {
     use std::arch::x86_64::*;
 
     use super::{split_scalar_range, unsplit_scalar_range};
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn split_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+        // Within each 128-bit lane, gather the eight low bytes, then the eight high bytes.
+        let shuf = _mm256_setr_epi8(
+            0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14, 1, 3,
+            5, 7, 9, 11, 13, 15,
+        );
+        let dst0 = dst;
+        let dst1 = dst.add(num_values);
+
+        let mut i = 0usize;
+        while i + 32 <= num_values {
+            let base = src.add(i * 2);
+            let v0 = _mm256_loadu_si256(base.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(base.add(32).cast::<__m256i>());
+
+            // Reorder the 64-bit groups to `[low 0..8, low 8..16, high 0..8, high 8..16]`.
+            let p0 = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_shuffle_epi8(v0, shuf));
+            let p1 = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_shuffle_epi8(v1, shuf));
+
+            _mm256_storeu_si256(
+                dst0.add(i).cast::<__m256i>(),
+                _mm256_permute2x128_si256(p0, p1, 0x20),
+            );
+            _mm256_storeu_si256(
+                dst1.add(i).cast::<__m256i>(),
+                _mm256_permute2x128_si256(p0, p1, 0x31),
+            );
+
+            i += 32;
+        }
+
+        split_scalar_range::<2>(src, dst, num_values, i);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn unsplit_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+        let src0 = src;
+        let src1 = src.add(num_values);
+
+        let mut i = 0usize;
+        while i + 32 <= num_values {
+            let s0 = _mm256_loadu_si256(src0.add(i).cast::<__m256i>());
+            let s1 = _mm256_loadu_si256(src1.add(i).cast::<__m256i>());
+
+            // Values 0..8 and 16..24, then values 8..16 and 24..32.
+            let lo = _mm256_unpacklo_epi8(s0, s1);
+            let hi = _mm256_unpackhi_epi8(s0, s1);
+
+            let out_base = dst.add(i * 2);
+            _mm256_storeu_si256(
+                out_base.cast::<__m256i>(),
+                _mm256_permute2x128_si256(lo, hi, 0x20),
+            );
+            _mm256_storeu_si256(
+                out_base.add(32).cast::<__m256i>(),
+                _mm256_permute2x128_si256(lo, hi, 0x31),
+            );
+
+            i += 32;
+        }
+
+        unsplit_scalar_range::<2>(src, dst, num_values, i);
+    }
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn split_w4(src: *const u8, dst: *mut u8, num_values: usize) {
@@ -941,6 +1019,29 @@ mod aarch64_neon {
     use super::{split_scalar_range, unsplit_scalar_range};
 
     #[target_feature(enable = "neon")]
+    pub(super) unsafe fn split_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+        let mut i = 0usize;
+        while i + 16 <= num_values {
+            let streams = vld2q_u8(src.add(i * 2));
+            vst1q_u8(dst.add(i), streams.0);
+            vst1q_u8(dst.add(num_values + i), streams.1);
+            i += 16;
+        }
+        split_scalar_range::<2>(src, dst, num_values, i);
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn unsplit_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+        let mut i = 0usize;
+        while i + 16 <= num_values {
+            let streams = uint8x16x2_t(vld1q_u8(src.add(i)), vld1q_u8(src.add(num_values + i)));
+            vst2q_u8(dst.add(i * 2), streams);
+            i += 16;
+        }
+        unsplit_scalar_range::<2>(src, dst, num_values, i);
+    }
+
+    #[target_feature(enable = "neon")]
     pub(super) unsafe fn split_w4(src: *const u8, dst: *mut u8, num_values: usize) {
         let mut i = 0usize;
         while i + 16 <= num_values {
@@ -1036,14 +1137,29 @@ pub fn bss_mode_applies_to(mode: BssMode, data_type: &DataType) -> bool {
 }
 
 /// Determine if BSS should be used based on mode and data characteristics
+///
+/// This applies to 32-bit and 64-bit values, the widths every file version
+/// can read. Lance 2.3 writers use [`should_use_half_float_bss`] for 16-bit
+/// floating-point values.
 pub fn should_use_bss(data: &FixedWidthDataBlock, mode: BssMode) -> bool {
-    // Only support 32-bit and 64-bit values
     // BSS is most effective for these common types (floats, timestamps, etc.)
-    // 16-bit values have limited benefit with only 2 streams
     if data.bits_per_value != 32 && data.bits_per_value != 64 {
         return false;
     }
+    should_split_streams(data, mode)
+}
 
+/// Determine if 16-bit BSS should be used for half-precision floats.
+///
+/// 16-bit byte stream split is only part of the Lance 2.3 grammar. The caller
+/// must check that the values are `Float16` or `lance.bfloat16`: those keep
+/// their sign and exponent in the high byte, which BSS groups into one stream.
+/// Other 16-bit values, such as plain `FixedSizeBinary(2)`, are not split.
+pub fn should_use_half_float_bss(data: &FixedWidthDataBlock, mode: BssMode) -> bool {
+    data.bits_per_value == 16 && should_split_streams(data, mode)
+}
+
+fn should_split_streams(data: &FixedWidthDataBlock, mode: BssMode) -> bool {
     let sensitivity = mode.to_sensitivity();
 
     // Fast paths
@@ -1209,7 +1325,55 @@ mod tests {
         assert!(decompressed_fixed.data.is_empty());
     }
 
+    #[test]
+    fn test_16_bit_byte_order() {
+        let values = [0x1234_u16, 0xabcd];
+        let (compressed, encoding) = ByteStreamSplitEncoder::new(16)
+            .compress(
+                MiniBlockCompressionContext::new(0, true, true),
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::reinterpret_vec(values.to_vec()),
+                    bits_per_value: 16,
+                    num_values: 2,
+                    block_info: BlockInfo::new(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(encoding, EncodingUtils::byte_stream_split(16));
+        assert_eq!(compressed.data[0].as_ref(), [0x34, 0xcd, 0x12, 0xab]);
+        let decoded = ByteStreamSplitDecompressor::new(16)
+            .decompress(compressed.data, 2)
+            .unwrap();
+        assert_eq!(
+            decoded.as_fixed_width_ref().unwrap().data.as_ref(),
+            [0x34, 0x12, 0xcd, 0xab]
+        );
+    }
+
+    #[test]
+    fn test_16_bit_default_chunks_hold_4_kib() {
+        let num_values = 5000_u64;
+        let (compressed, _) = ByteStreamSplitEncoder::new(16)
+            .compress(
+                MiniBlockCompressionContext::new(0, true, true),
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::from(vec![7; num_values as usize * 2]),
+                    bits_per_value: 16,
+                    num_values,
+                    block_info: BlockInfo::new(),
+                }),
+            )
+            .unwrap();
+        let sizes: Vec<_> = compressed
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.buffer_sizes[0], chunk.log_num_values))
+            .collect();
+        assert_eq!(sizes, [(4096, 11), (4096, 11), (1808, 0)]);
+    }
+
     #[rstest]
+    #[case::w2(2, 16)]
     #[case::w4(4, 32)]
     #[case::w8(8, 64)]
     fn test_simd_matches_reference_across_boundary_lengths(
@@ -1227,25 +1391,11 @@ mod tests {
 
             // Verify single-chunk split & unsplit byte-for-byte against scalar reference
             if num_values > 0 && num_values <= encoder.max_chunk_size() {
+                // The format defines `output[j * n + i]` as byte `j` of value `i`.
                 let mut expected_split = vec![0u8; total_bytes];
-                // SAFETY: `input` and `expected_split` both contain `num_values * width` bytes.
-                // Each call passes the matching `num_values`, so `split_scalar_range` reads those
-                // values and writes every byte of the corresponding `WIDTH` interleaved output in
-                // bounds; the inactive width processes zero values.
-                unsafe {
-                    split_scalar_range::<4>(
-                        input.as_ptr(),
-                        expected_split.as_mut_ptr(),
-                        if width == 4 { num_values } else { 0 },
-                        0,
-                    );
-                    if width == 8 {
-                        split_scalar_range::<8>(
-                            input.as_ptr(),
-                            expected_split.as_mut_ptr(),
-                            num_values,
-                            0,
-                        );
+                for (value, bytes) in input.chunks_exact(width).enumerate() {
+                    for (byte_index, &byte) in bytes.iter().enumerate() {
+                        expected_split[byte_index * num_values + value] = byte;
                     }
                 }
 
@@ -1346,6 +1496,128 @@ mod tests {
         assert_eq!(raw, PROBE_WINDOWS * PROBE_WINDOW_BYTES);
         // Three of four windows are noise, so the probe sees little savings.
         assert!(compressed * 100 > raw * 70, "{compressed} of {raw}");
+    }
+
+    /// The SIMD kernels run on hosts that have them, so also pin the scalar
+    /// kernels to the byte order the format defines.
+    #[rstest]
+    #[case::w2(2)]
+    #[case::w4(4)]
+    #[case::w8(8)]
+    fn test_scalar_kernels_match_format(#[case] width: usize) {
+        for num_values in (0..=65).chain([1023, 1025]) {
+            let input: Vec<u8> = (0..num_values * width)
+                .map(|idx| (idx.wrapping_mul(97) ^ (idx >> 2)) as u8)
+                .collect();
+            let mut expected = vec![0u8; input.len()];
+            for (value, bytes) in input.chunks_exact(width).enumerate() {
+                for (byte_index, &byte) in bytes.iter().enumerate() {
+                    expected[byte_index * num_values + value] = byte;
+                }
+            }
+            let mut split = vec![0u8; input.len()];
+            let mut unsplit = vec![0u8; input.len()];
+            // SAFETY: all three buffers hold `num_values * WIDTH` bytes.
+            unsafe {
+                match width {
+                    2 => {
+                        split_scalar_range::<2>(input.as_ptr(), split.as_mut_ptr(), num_values, 0);
+                        unsplit_scalar_range::<2>(
+                            split.as_ptr(),
+                            unsplit.as_mut_ptr(),
+                            num_values,
+                            0,
+                        );
+                    }
+                    4 => {
+                        split_scalar_range::<4>(input.as_ptr(), split.as_mut_ptr(), num_values, 0);
+                        unsplit_scalar_range::<4>(
+                            split.as_ptr(),
+                            unsplit.as_mut_ptr(),
+                            num_values,
+                            0,
+                        );
+                    }
+                    _ => {
+                        split_scalar_range::<8>(input.as_ptr(), split.as_mut_ptr(), num_values, 0);
+                        unsplit_scalar_range::<8>(
+                            split.as_ptr(),
+                            unsplit.as_mut_ptr(),
+                            num_values,
+                            0,
+                        );
+                    }
+                }
+            }
+            assert_eq!(split, expected, "{num_values} values of {width} bytes");
+            assert_eq!(unsplit, input, "{num_values} values of {width} bytes");
+        }
+    }
+
+    /// Stable selection keeps 32- and 64-bit values; only the half-float
+    /// selector splits 16-bit values.
+    #[rstest]
+    #[case::half_float_on(16, BssMode::On, false, true)]
+    #[case::half_float_off(16, BssMode::Off, false, false)]
+    #[case::half_float_auto_low_entropy(16, BssMode::Auto, false, true)]
+    #[case::float32_on(32, BssMode::On, true, false)]
+    fn test_half_float_bss_selection(
+        #[case] bits_per_value: u64,
+        #[case] mode: BssMode,
+        #[case] expected_bss: bool,
+        #[case] expected_half_float_bss: bool,
+    ) {
+        use crate::statistics::ComputeStat;
+
+        // f16 values in [1, 2): the sign and exponent byte is constant.
+        let num_values = 256;
+        let data: Vec<u8> = (0..num_values)
+            .flat_map(|value| {
+                let bytes = (0x3c00_u16 | value as u16).to_le_bytes();
+                if bits_per_value == 16 {
+                    bytes.to_vec()
+                } else {
+                    [bytes, [0, 0]].concat()
+                }
+            })
+            .collect();
+        let mut block = FixedWidthDataBlock {
+            data: LanceBuffer::from(data),
+            bits_per_value,
+            num_values: num_values as u64,
+            block_info: BlockInfo::new(),
+        };
+        block.compute_stat();
+        assert_eq!(should_use_bss(&block, mode), expected_bss);
+        assert_eq!(
+            should_use_half_float_bss(&block, mode),
+            expected_half_float_bss
+        );
+    }
+
+    #[test]
+    fn test_half_float_bss_auto_rejects_high_entropy() {
+        use crate::statistics::ComputeStat;
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let data: Vec<u8> = (0..512)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let mut block = FixedWidthDataBlock {
+            data: LanceBuffer::from(data),
+            bits_per_value: 16,
+            num_values: 256,
+            block_info: BlockInfo::new(),
+        };
+        block.compute_stat();
+        let entropy = block.get_stat(Stat::BytePositionEntropy).unwrap();
+        assert_eq!(entropy.len(), 2);
+        assert!(!should_use_half_float_bss(&block, BssMode::Auto));
     }
 
     #[test]

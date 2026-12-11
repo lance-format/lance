@@ -226,11 +226,19 @@ message!(
     boxed: [values],
     repeated: []
 );
+/// Stable 2.1 and 2.2 files split only 32- and 64-bit values. The shared
+/// decoder also accepts the 16-bit width of the unstable 2.3 grammar.
+fn is_stable_split_width(bits_per_value: u64) -> bool {
+    matches!(bits_per_value, 32 | 64)
+}
+
 impl From<pb21::ByteStreamSplit> for metadata::ByteStreamSplit {
     fn from(value: pb21::ByteStreamSplit) -> Self {
         Self {
-            // Only 32 and 64 are valid split widths. A missing width stays invalid.
-            bits_per_value: flat_width(value.values.as_deref()).unwrap_or_default(),
+            // A missing or non-stable width becomes zero, which the decoder rejects.
+            bits_per_value: flat_width(value.values.as_deref())
+                .filter(|&bits| is_stable_split_width(bits))
+                .unwrap_or_default(),
         }
     }
 }
@@ -238,6 +246,12 @@ impl From<pb21::ByteStreamSplit> for metadata::ByteStreamSplit {
 impl TryFrom<metadata::ByteStreamSplit> for pb21::ByteStreamSplit {
     type Error = Error;
     fn try_from(value: metadata::ByteStreamSplit) -> Result<Self> {
+        if !is_stable_split_width(value.bits_per_value) {
+            return Err(Error::invalid_input(format!(
+                "{}-bit ByteStreamSplit is not part of the stable encoding grammar",
+                value.bits_per_value
+            )));
+        }
         Ok(Self {
             values: Some(flat_values(value.bits_per_value)),
         })
@@ -396,6 +410,8 @@ mod tests {
     #[cfg(feature = "bitpacking")]
     #[rstest::rstest]
     #[case::missing_values(&[0x4a, 0], "ByteStreamSplit")]
+    #[case::split16(&[0x4a, 6, 0x0a, 4, 0x0a, 2, 8, 16], "ByteStreamSplit")]
+    #[case::split8(&[0x4a, 6, 0x0a, 4, 0x0a, 2, 8, 8], "ByteStreamSplit")]
     #[case::constant_values(&[0x22, 6, 8, 32, 0x1a, 2, 0x1a, 0], "OutOfLineBitpacking")]
     #[case::compressed_flat(&[0x4a, 8, 0x0a, 6, 0x0a, 4, 8, 32, 0x12, 0], "ByteStreamSplit")]
     fn stable_width_descriptors_are_checked_by_the_decoder(
@@ -418,6 +434,21 @@ mod tests {
         };
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains(codec), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::split16(EncodingUtils::byte_stream_split(16), "16-bit ByteStreamSplit")]
+    #[case::shifted(
+        EncodingUtils::fsl(4, false, EncodingUtils::shifted_bitpacking(32, 16, 16)),
+        "ShiftedBitpacking is not part of the stable encoding grammar"
+    )]
+    fn stable_writers_reject_current_only_descriptors(
+        #[case] encoding: metadata::CompressiveEncoding,
+        #[case] message: &str,
+    ) {
+        let error = pb21::CompressiveEncoding::try_from(encoding).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(message), "{error}");
     }
 
     #[cfg(feature = "bitpacking")]

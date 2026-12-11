@@ -13,6 +13,7 @@
  */
 package org.lance.operation;
 
+import org.lance.ClusteringDefinition;
 import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.TestUtils;
@@ -23,7 +24,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -143,6 +147,47 @@ public class UpdateConfigTest extends OperationTestBase {
               }
             }
           }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testClusteringDefinitions(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testClusteringDefinitions").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      dataset = testDataset.createEmptyDataset();
+      assertEquals(Collections.emptyList(), dataset.getClusteringDefinitions());
+      assertEquals(0, dataset.getMaxClusteringId());
+
+      // The provider version is unsigned: -1L stands for 2^64 - 1 and must round-trip.
+      List<ClusteringDefinition> definitions =
+          Collections.singletonList(
+              new ClusteringDefinition(1, Arrays.asList(1, 0), "test-provider", -1L));
+      try (Transaction txn =
+              new Transaction.Builder()
+                  .readVersion(dataset.version())
+                  .operation(UpdateConfig.builder().build())
+                  .build();
+          Dataset registered =
+              new CommitBuilder(dataset).clusteringDefinitions(definitions).execute(txn)) {
+        assertEquals(definitions, registered.getClusteringDefinitions());
+        assertEquals(1, registered.getMaxClusteringId());
+
+        // Committed by URI, an empty list removes every definition; the id stays allocated.
+        try (Transaction txn2 =
+                new Transaction.Builder()
+                    .readVersion(registered.version())
+                    .operation(UpdateConfig.builder().build())
+                    .build();
+            Dataset cleared =
+                new CommitBuilder(datasetPath, allocator)
+                    .clusteringDefinitions(Collections.emptyList())
+                    .execute(txn2)) {
+          assertEquals(Collections.emptyList(), cleared.getClusteringDefinitions());
+          assertEquals(1, cleared.getMaxClusteringId());
         }
       }
     }
