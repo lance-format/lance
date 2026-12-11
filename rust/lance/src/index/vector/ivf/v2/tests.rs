@@ -18,8 +18,9 @@ use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
     ListArray, PrimitiveArray, RecordBatch, RecordBatchIterator, UInt32Array, UInt64Array,
 };
-use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use bytes::Bytes;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use futures::TryStreamExt;
 use itertools::Itertools;
@@ -61,8 +62,11 @@ use crate::{
     dataset::optimize::{CompactionOptions, compact_files},
     index::vector::IndexFileVersion,
 };
-use lance_core::cache::{CacheBackend, CacheCodecImpl, LanceCache, WeakLanceCache};
+use lance_core::cache::{
+    CacheBackend, CacheCodecImpl, CacheEntry, CacheKey, LanceCache, WeakLanceCache,
+};
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ID, Result};
@@ -817,6 +821,121 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         drop(cache);
         assert!(pool.upgrade().is_none());
     }
+}
+
+#[tokio::test]
+async fn row_id_only_partition_export_releases_decoded_cache_backing() {
+    struct TrackedPayload {
+        buffer: Buffer,
+        _lifetime: Arc<()>,
+    }
+
+    impl AsRef<[u8]> for TrackedPayload {
+        fn as_ref(&self) -> &[u8] {
+            self.buffer.as_slice()
+        }
+    }
+
+    const ROWS_PER_FRAGMENT: usize = 32;
+    const ROWS: usize = 2 * ROWS_PER_FRAGMENT;
+    let (batch, schema) = make_seeded_vector_batch(ROWS);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT,
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 2);
+    let expected_row_ids = dataset
+        .iter_fragments()
+        .flat_map(|fragment| {
+            (0..ROWS_PER_FRAGMENT as u32).map(move |row_offset| {
+                u64::from(RowAddress::new_from_parts(fragment.id as u32, row_offset))
+            })
+        })
+        .collect::<HashSet<_>>();
+
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let index = dataset
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let flat = index.as_any().downcast_ref::<IvfFlatIndex>().unwrap();
+    let partition = flat
+        .load_partition(0, false, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let partition_row_ids = partition.storage.row_ids().copied().collect::<Vec<_>>();
+
+    // Seed a decoded cache entry so the export reads the same storage a disk
+    // hit would return. The aligned payload permits the zero-copy IPC read.
+    let key = IVFPartitionKey::<FlatIndex, FlatQuantizer>::new(0);
+    let codec = key.codec_for_key().unwrap();
+    let mut encoded = Vec::new();
+    codec
+        .serialize(&(partition as CacheEntry), &mut encoded)
+        .unwrap();
+    let buffer = Buffer::from_slice_ref(encoded);
+    let backing_bytes = buffer.capacity();
+    let lifetime = Arc::new(());
+    let backing = Arc::downgrade(&lifetime);
+    let payload = Bytes::from_owner(TrackedPayload {
+        buffer,
+        _lifetime: lifetime,
+    });
+    let decoded = codec
+        .deserialize(&payload)
+        .hit()
+        .unwrap()
+        .downcast::<PartitionEntry<FlatIndex, FlatQuantizer>>()
+        .unwrap();
+    let entry = Arc::downgrade(&decoded);
+    drop(payload);
+    assert!(backing.upgrade().is_some(), "expected a zero-copy decode");
+    assert!(flat.index_cache.insert_with_key(&key, decoded).await);
+
+    let metrics = LocalMetricsCollector::default();
+    let export = flat.partition_reader(0, false, &metrics).await.unwrap();
+    assert_eq!(metrics.index_cache_hits(), 1);
+    dataset.index_cache.clear().await;
+    drop(index);
+    drop(dataset);
+    assert!(
+        entry.upgrade().is_none(),
+        "partition cache entry is still live"
+    );
+
+    let batches = export.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].num_columns(), 1);
+    let row_ids = batches[0][ROW_ID].as_primitive::<UInt64Type>();
+    assert_eq!(row_ids.len(), ROWS);
+    assert_eq!(row_ids.null_count(), 0);
+    assert_eq!(
+        row_ids.values().iter().copied().collect::<HashSet<_>>(),
+        expected_row_ids
+    );
+    assert_eq!(row_ids.values().as_ref(), partition_row_ids);
+    assert!(
+        backing.upgrade().is_none(),
+        "a {}-byte row ID export retained a {backing_bytes}-byte cache allocation",
+        row_ids.len() * size_of::<u64>()
+    );
 }
 
 #[rstest]
