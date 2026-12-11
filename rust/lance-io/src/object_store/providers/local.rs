@@ -197,6 +197,7 @@ impl ObjectStoreProvider for FileStoreProvider {
             local_fsync,
             scheme: base_path.scheme().to_owned(),
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: false,
