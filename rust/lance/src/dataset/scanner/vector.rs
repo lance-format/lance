@@ -671,24 +671,10 @@ impl Scanner {
         self.flat_knn(candidates, &final_query).await
     }
 
-    /// Whether a batch (multi-query) vector search can use the shared-scan
-    /// indexed fast path ([`ANNIvfBatchExec`]) instead of running one indexed
-    /// search per query vector.
-    ///
-    /// Requires all of:
-    /// - fixed probes for quantized refinement; adaptive exact refinement uses factor one;
-    /// - a positive `minimum_nprobes`;
-    /// - every segment an IVF index with a flat-style sub-index (i.e. not HNSW).
-    ///
-    /// The caller separately handles coverage of the selected segments.
-    ///
-    /// Both fixed and adaptive nprobes are supported: the batch node applies the
-    /// same initial probe budget and sequential late-search cut. Across deltas
-    /// it consumes results round-robin, while single-query search follows their
-    /// nondeterministic completion order. Explicit parallel adaptive probing
-    /// falls back because it can search beyond the sequential cut. Adaptive RQ
-    /// also falls back until its scalar and batch scoring paths agree.
-    async fn batch_index_search_supported(
+    /// Whether the selected segments and visibility rules allow a shared batch plan.
+    /// Fragment coverage determines whether the shared scan reads IVF partitions
+    /// or unindexed fragments. Each plan checks its own probe requirements.
+    async fn supports_shared_batch_plan(
         &self,
         index_segments: &[IndexMetadata],
         q: &Query,
@@ -705,20 +691,6 @@ impl Scanner {
                 || index_segments
                     .iter()
                     .any(|segment| segment.fragment_bitmap.is_none()))
-        {
-            return Ok(false);
-        }
-        // `minimum_nprobes(0)` is not rejected by the query builder. The
-        // single-query path then probes nothing up front and leaves every probe
-        // to its late search; fall back so the per-query loop keeps defining
-        // those semantics rather than reproducing them in the batch node.
-        if q.minimum_nprobes == 0 {
-            return Ok(false);
-        }
-        // Parallel late search can admit more partitions before observing the
-        // shared stop count. Preserve that behavior for callers that requested it.
-        if q.maximum_nprobes != Some(q.minimum_nprobes)
-            && (q.query_parallelism == -1 || q.query_parallelism > 1)
         {
             return Ok(false);
         }
@@ -849,17 +821,13 @@ impl Scanner {
         index_name: &str,
         index_segments: &[IndexMetadata],
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Fast path: when every index segment is an IVF index with a flat-style
-        // sub-index (IVF_FLAT/PQ/SQ/RQ), search all query vectors in a single
-        // pass that reads each partition's storage once and shares the prefilter
-        // across the batch.
         if q.refine_factor == Some(0) {
             return Err(Error::invalid_input("Refine factor cannot be zero"));
         }
         if self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty() {
             return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(true))));
         }
-        if self.batch_index_search_supported(index_segments, q).await? {
+        if self.supports_shared_batch_plan(index_segments, q).await? {
             let tail = if self.fast_search && self.quantized_refine_factor.is_none() {
                 Vec::new()
             } else {
@@ -867,8 +835,7 @@ impl Scanner {
                     .await?
             };
             if !tail.is_empty() {
-                if q.maximum_nprobes != Some(q.minimum_nprobes)
-                    || q.refine_factor.is_some()
+                if q.refine_factor.is_some()
                     || self.quantized_refine_factor.is_some()
                     || self.fragments.is_some()
                     || self.index_segments.is_some()
@@ -884,6 +851,15 @@ impl Scanner {
                 return self
                     .batch_knn_with_tail(q, index_segments, tail, filter_plan)
                     .await;
+            }
+            // The shared IVF scan needs an initial probe and stops late probes
+            // sequentially. Scalar ANN handles zero initial probes and parallel
+            // late probes, including in mixed plans that share only the tail.
+            if q.minimum_nprobes == 0
+                || (q.maximum_nprobes != Some(q.minimum_nprobes)
+                    && (q.query_parallelism == -1 || q.query_parallelism > 1))
+            {
+                return self.batch_per_query_vector_search(filter_plan, q).await;
             }
             let (native_distance_scale, ann_score_scale) =
                 self.indexed_distance_scales(q, index_segments).await?;
@@ -1005,7 +981,7 @@ impl Scanner {
         fragments: Vec<Fragment>,
         filter_plan: &ExprFilterPlan,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let indexed = if q.minimum_nprobes == 1 {
+        let indexed = if q.minimum_nprobes == 1 && q.maximum_nprobes == Some(1) {
             let prefilter = self
                 .ann_prefilter_source(filter_plan, index_segments)
                 .await?;

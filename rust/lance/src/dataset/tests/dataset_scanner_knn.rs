@@ -1383,21 +1383,27 @@ async fn test_batch_knn_indexed_merges_exact_tail_scores() {
     }
 }
 
-#[tokio::test]
-async fn test_batch_knn_mixed_postfilter_preserves_probe_order() {
-    let vectors = |xs: &[f32]| {
-        FixedSizeListArray::try_new_from_values(Float32Array::from(xs.to_vec()), 1).unwrap()
-    };
+fn one_dimensional_vectors(values: &[f32]) -> FixedSizeListArray {
+    FixedSizeListArray::try_new_from_values(Float32Array::from(values.to_vec()), 1).unwrap()
+}
+
+async fn mixed_ivf_flat_dataset(indexed: &[f32], centroids: &[f32], appended: &[f32]) -> Dataset {
     let reader = |xs: &[f32]| {
-        let batch =
-            RecordBatch::try_from_iter([("vec", Arc::new(vectors(xs)) as ArrayRef)]).unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "vec",
+            Arc::new(one_dimensional_vectors(xs)) as ArrayRef,
+        )])
+        .unwrap();
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema())
     };
-    let mut ds = Dataset::write(reader(&[-1.0, 1.0]), "memory://", None)
+    let mut ds = Dataset::write(reader(indexed), "memory://", None)
         .await
         .unwrap();
-    // The origin is equidistant from the two rows but probes centroid 1 first.
-    let ivf = IvfBuildParams::try_with_centroids(2, Arc::new(vectors(&[-2.0, 0.75]))).unwrap();
+    let ivf = IvfBuildParams::try_with_centroids(
+        centroids.len(),
+        Arc::new(one_dimensional_vectors(centroids)),
+    )
+    .unwrap();
     ds.create_index(
         &["vec"],
         IndexType::Vector,
@@ -1407,9 +1413,15 @@ async fn test_batch_knn_mixed_postfilter_preserves_probe_order() {
     )
     .await
     .unwrap();
-    ds.append(reader(&[9.0]), None).await.unwrap();
+    ds.append(reader(appended), None).await.unwrap();
+    ds
+}
 
-    let keys = vectors(&[0.0, 0.0, 9.0]);
+#[tokio::test]
+async fn test_batch_knn_mixed_postfilter_preserves_probe_order() {
+    // The origin is equidistant from the two rows but probes centroid 1 first.
+    let ds = mixed_ivf_flat_dataset(&[-1.0, 1.0], &[-2.0, 0.75], &[9.0]).await;
+    let keys = one_dimensional_vectors(&[0.0, 0.0, 9.0]);
     let scan = |key: &dyn Array| {
         let mut scan = ds.scan();
         scan.nearest("vec", key, 1)
@@ -1436,6 +1448,70 @@ async fn test_batch_knn_mixed_postfilter_preserves_probe_order() {
         result[QUERY_INDEX_COL].as_primitive::<Int32Type>().values(),
         &[0, 1]
     );
+}
+
+#[rstest]
+#[case::bounded(1, Some(4), 1, 2, Some(3))]
+#[case::unbounded(1, None, 1, 2, Some(3))]
+#[case::capped(1, Some(2), 1, 4, Some(4))]
+#[case::parallel(1, Some(4), 2, 2, None)]
+#[case::late_only(0, Some(4), 1, 2, None)]
+#[tokio::test]
+async fn test_batch_knn_mixed_adaptive_probes(
+    #[case] minimum: usize,
+    #[case] maximum: Option<usize>,
+    #[case] parallelism: i32,
+    #[case] k: usize,
+    #[case] expected_probes: Option<usize>,
+) {
+    // Query 0 needs a second partition for k=2. Query 10 finds two rows in its first.
+    let ds = mixed_ivf_flat_dataset(
+        &[0.0, 10.0, 11.0, 20.0, 30.0],
+        &[0.0, 10.0, 20.0, 30.0],
+        &[0.25],
+    )
+    .await;
+
+    let scan = |key: &dyn Array| {
+        let mut scan = ds.scan();
+        scan.nearest("vec", key, k)
+            .unwrap()
+            .minimum_nprobes(minimum)
+            .search_effort(0.0)
+            .unwrap()
+            .query_parallelism(parallelism)
+            .with_row_id()
+            .project(&[ROW_ID])
+            .unwrap();
+        if let Some(maximum) = maximum {
+            scan.maximum_nprobes(maximum);
+        }
+        scan
+    };
+    let keys = one_dimensional_vectors(&[0.0, 10.0]);
+    let mut batch = scan(&keys);
+    let plan = batch.explain_plan(false).await.unwrap();
+    assert_eq!(plan.matches("LanceScan:").count(), 1, "{plan}");
+    let counts = Arc::new(Mutex::new(ExecutionSummaryCounts::default()));
+    let capture = counts.clone();
+    batch.scan_stats_callback(Arc::new(move |s| *capture.lock().unwrap() = s.clone()));
+    let result = batch.try_into_batch().await.unwrap();
+    if let Some(probes) = expected_probes {
+        assert_eq!(
+            counts.lock().unwrap().all_counts["partitions_searched"],
+            probes
+        );
+    }
+    for i in 0..keys.len() {
+        let expected = scan(keys.value(i).as_ref()).try_into_batch().await.unwrap();
+        let groups = result[QUERY_INDEX_COL].as_primitive::<Int32Type>();
+        let mask = BooleanArray::from_iter(groups.iter().map(|v| v.map(|g| g == i as i32)));
+        let actual = arrow::compute::filter_record_batch(&result, &mask).unwrap();
+        assert_eq!(
+            batch_ids_and_dist_bits(&actual),
+            batch_ids_and_dist_bits(&expected)
+        );
+    }
 }
 
 /// End-to-end contract: equal-distance neighbors come back in a canonical,
