@@ -12,7 +12,7 @@ use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{ROW_ADDR, ROW_OFFSET, ROW_OFFSET_FIELD, Result, is_system_column};
 
 use super::{TakeOptions, TakeSelection};
-use crate::Table;
+use crate::TableView;
 
 /// A resolved schema for a point take, preserving the requested column order.
 ///
@@ -74,12 +74,12 @@ impl TakeProjection {
 
     pub(super) async fn take(
         &self,
-        table: &Table,
+        view: TableView<'_>,
         selection: TakeSelection<'_>,
         options: TakeOptions,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<RecordBatch> {
-        let physical_batch = table
+        let physical_batch = view
             .take_physical_with_io_stats(
                 selection,
                 &self.physical,

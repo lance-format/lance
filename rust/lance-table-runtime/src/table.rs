@@ -315,6 +315,7 @@ impl TableState {
 }
 
 /// A borrowed snapshot for embedders that expose their own manifest and refs.
+#[derive(Clone, Copy)]
 #[doc(hidden)]
 pub struct TableView<'a> {
     pub(crate) state: &'a TableState,

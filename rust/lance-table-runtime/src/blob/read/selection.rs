@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
-
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, RecordBatch, StructArray};
@@ -123,7 +121,7 @@ pub(super) async fn collect_blob_selection(
     selection: TakeSelection<'_>,
 ) -> Result<Vec<ResolvedBlobSelection>> {
     let projection = table.schema().project(&[column])?;
-    let projection = TakeProjection::try_new(Arc::new(table.clone()), &projection)?;
+    let projection = TakeProjection::try_new(table.manifest.clone(), &projection)?;
     let description_and_addr = table
         .take_with_options(
             selection,

@@ -494,30 +494,32 @@ impl ProjectionRequest {
     }
 
     pub fn into_projection_plan(self, dataset: Arc<Dataset>) -> Result<ProjectionPlan> {
+        self.into_projection_plan_for(dataset)
+    }
+
+    pub(crate) fn into_projection_plan_for(
+        self,
+        base: Arc<dyn Projectable>,
+    ) -> Result<ProjectionPlan> {
         match self {
             Self::Schema(schema) => {
-                // The schema might contain system columns (_rowid, _rowaddr) which are not
-                // in the dataset schema. We handle these specially in ProjectionPlan::from_schema.
                 let system_columns_present = schema
                     .fields
                     .iter()
                     .any(|f| lance_core::is_system_column(&f.name));
 
                 if system_columns_present {
-                    // If system columns are present, we can't use project_by_schema directly
-                    // Just pass the schema to ProjectionPlan::from_schema which handles it
-                    ProjectionPlan::from_schema(dataset, schema.as_ref())
+                    ProjectionPlan::from_schema(base, schema.as_ref())
                 } else {
-                    // No system columns, use normal path with validation
-                    let projection = dataset.schema().project_by_schema(
+                    let projection = base.schema().project_by_schema(
                         schema.as_ref(),
                         OnMissing::Error,
                         OnTypeMismatch::Error,
                     )?;
-                    ProjectionPlan::from_schema(dataset, &projection)
+                    ProjectionPlan::from_schema(base, &projection)
                 }
             }
-            Self::Sql(columns) => ProjectionPlan::from_expressions(dataset, &columns),
+            Self::Sql(columns) => ProjectionPlan::from_expressions(base, &columns),
         }
     }
 }
@@ -1805,10 +1807,7 @@ impl Dataset {
         row_ids: &[u64],
         projection: impl Into<ProjectionRequest>,
     ) -> Result<RecordBatch> {
-        Arc::new(self.clone())
-            .take_builder(row_ids, projection)?
-            .execute()
-            .await
+        take::take_rows(self, row_ids, projection.into()).await
     }
 
     pub fn take_builder(
