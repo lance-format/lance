@@ -104,6 +104,7 @@ use super::v2::IVFIndex;
 use super::{
     has_unowned_fragment_rows,
     ivf::load_precomputed_partitions_if_available,
+    ivf_params_name_rows_by_row_id,
     partition_artifact::PartitionArtifactShuffleReader,
     remap_for_owned_fragments, resolve_shared_remap,
     utils::{self, get_vector_type},
@@ -1475,16 +1476,25 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         self.dataset
             .as_ref()
             .is_some_and(|dataset| dataset.manifest.uses_stable_row_ids())
-            && self
-                .existing_indices
-                .first()
-                .is_none_or(ExistingIndex::stores_row_addrs)
+            && self.address_domain()
     }
 
     /// The identity domain the partitions this build reads and writes are in:
     /// whatever the segments it extends store, and the address domain for a
     /// fresh build. A split or join re-reads raw vectors by this.
+    ///
+    /// A precomputed input names its rows by row id, whoever produced it
+    /// (see [`vector_params_name_rows_by_row_id`]), so a build handed one
+    /// stays in the row-id domain however fresh it is. `create_index` stamps
+    /// the same decision onto the segment's `index_version`, so the two agree.
     fn address_domain(&self) -> bool {
+        if self
+            .ivf_params
+            .as_ref()
+            .is_some_and(ivf_params_name_rows_by_row_id)
+        {
+            return false;
+        }
         self.existing_indices
             .first()
             .is_none_or(ExistingIndex::stores_row_addrs)

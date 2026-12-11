@@ -11133,3 +11133,345 @@ async fn test_shared_quantized_search_runs_in_its_holder_scope() {
         .expect("search ran outside a holder scope");
     assert!(Arc::ptr_eq(&seen, &holder));
 }
+
+/// Every builtin writer that is *not* part of the row-address migration keeps
+/// its segment in the row-id domain, and says so in `index_version`.
+///
+/// A fresh build on a stable-row-id dataset stores row addresses, but only
+/// when every identity reaching it is one. The writers below are each handed
+/// row ids by something this PR does not change -- the v1 IVF_PQ writer's own
+/// scan, or a partition map or shuffle buffer produced by a separate process
+/// -- so each stays in the row-id domain. Were the segment labelled
+/// address-domain anyway, a search would read every stored row id as a
+/// physical address: on these fixtures only fragment 0's rows survive the
+/// prefilter, so the assertion below is a count.
+mod row_id_domain_writers {
+    use super::*;
+    use lance_index::IndexType as CoreIndexType;
+    use lance_index::vector::ivf::IvfBuildParams;
+
+    const ROWS: usize = 256;
+
+    /// Every row of `dataset` is reachable through its vector index, and the
+    /// segment is labelled for the domain its writer actually stored.
+    async fn assert_whole_index_is_searchable(
+        dataset: &Dataset,
+        batch: &RecordBatch,
+        index_name: &str,
+        index_type: CoreIndexType,
+    ) {
+        let segments = dataset.load_indices_by_name(index_name).await.unwrap();
+        for segment in &segments {
+            assert_eq!(
+                segment.index_version,
+                index_type.row_id_domain_version(),
+                "a writer storing row ids must not be labelled address-domain"
+            );
+            assert!(!segment.results_are_row_addrs());
+        }
+        let query = batch["vector"].as_fixed_size_list().value(ROWS - 1);
+        let found = dataset
+            .scan()
+            .nearest("vector", query.as_ref(), ROWS)
+            .unwrap()
+            .minimum_nprobes(1)
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(found.num_rows(), ROWS);
+    }
+
+    /// Write a one-partition map or shuffle buffer keyed by row id, the way
+    /// `lance.indices.compute_partitions` and `compute_pq_codes` do.
+    async fn write_row_id_keyed_dataset(uri: &str, batch: RecordBatch) {
+        let schema = batch.schema();
+        Dataset::write(RecordBatchIterator::new(vec![Ok(batch)], schema), uri, None)
+            .await
+            .unwrap();
+    }
+
+    fn single_centroid_ivf_flat(batch: &RecordBatch) -> (VectorIndexParams, IvfBuildParams) {
+        let centroids = Arc::new(batch["vector"].as_fixed_size_list().slice(0, 1));
+        let ivf = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+        (
+            VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf.clone()),
+            ivf,
+        )
+    }
+
+    /// The v1 IVF_PQ writer scans `_rowid` and is not being migrated.
+    #[tokio::test]
+    async fn legacy_ivf_pq_keeps_the_row_id_domain() {
+        let dir = TempStrDir::default();
+        let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+        let mut params = VectorIndexParams::ivf_pq(1, 8, 4, DistanceType::L2, 5);
+        params.version(IndexFileVersion::Legacy);
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vec_idx".to_owned()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_whole_index_is_searchable(&dataset, &batch, "vec_idx", CoreIndexType::IvfPq).await;
+    }
+
+    /// `precomputed_partitions_file` maps a logical row id to a partition, so
+    /// a build that scanned addresses would find none of its rows in the map.
+    #[tokio::test]
+    async fn precomputed_partitions_file_keeps_the_row_id_domain() {
+        let dir = TempStrDir::default();
+        let aux = TempStrDir::default();
+        let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+        let map = RecordBatch::try_from_iter(vec![
+            (
+                "row_id",
+                Arc::new(UInt64Array::from_iter_values(0..ROWS as u64)) as ArrayRef,
+            ),
+            (
+                "partition",
+                Arc::new(UInt32Array::from(vec![0u32; ROWS])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        write_row_id_keyed_dataset(aux.as_str(), map).await;
+
+        let (mut params, mut ivf) = single_centroid_ivf_flat(&batch);
+        ivf.precomputed_partitions_file = Some(aux.as_str().to_owned());
+        params.stages[0] = crate::index::vector::StageParams::Ivf(ivf);
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vec_idx".to_owned()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_whole_index_is_searchable(&dataset, &batch, "vec_idx", CoreIndexType::IvfFlat).await;
+    }
+
+    /// A precomputed shuffle buffer carries its own `row_id` column, which the
+    /// build stores unchanged.
+    #[tokio::test]
+    async fn precomputed_shuffle_buffer_keeps_the_row_id_domain() {
+        let dir = TempStrDir::default();
+        let aux = TempStrDir::default();
+        let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+        let shuffled = RecordBatch::try_from_iter(vec![
+            (
+                "row_id",
+                Arc::new(UInt64Array::from_iter_values(0..ROWS as u64)) as ArrayRef,
+            ),
+            ("vector", batch["vector"].clone()),
+        ])
+        .unwrap();
+        write_row_id_keyed_dataset(aux.as_str(), shuffled).await;
+
+        let (mut params, mut ivf) = single_centroid_ivf_flat(&batch);
+        ivf.precomputed_shuffle_buffers = Some((
+            object_store::path::Path::from(format!("{}/data", aux.as_str())),
+            vec![],
+        ));
+        params.stages[0] = crate::index::vector::StageParams::Ivf(ivf);
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vec_idx".to_owned()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_whole_index_is_searchable(&dataset, &batch, "vec_idx", CoreIndexType::IvfFlat).await;
+    }
+}
+
+/// A consumer that reads a vector index directly, below the exec boundary
+/// that translates a search's hits, still sees the row ids it documents.
+mod direct_consumers_report_row_ids {
+    use super::*;
+
+    const ROWS: usize = 256;
+
+    /// `initialize_vector_index` rebuilds the model against the *target*
+    /// dataset, so the segment stores whatever that build stored. Labelling it
+    /// with the source's version instead announces a domain the files are not
+    /// in: here a source without stable row ids would stamp version 1 over
+    /// stored addresses, and the prefilter would then drop most rows.
+    #[tokio::test]
+    async fn an_initialized_index_is_labelled_for_the_target() {
+        let dir = TempStrDir::default();
+        let src_dir = TempStrDir::default();
+        let (mut target, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+        let mut source = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            src_dir.as_str(),
+            Some(WriteParams {
+                enable_stable_row_ids: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+        source
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vector_idx".to_owned()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let source_segments = source.load_indices_by_name("vector_idx").await.unwrap();
+        assert!(!source_segments[0].results_are_row_addrs());
+
+        crate::index::vector::initialize_vector_index(
+            &mut target,
+            &source,
+            &source_segments[0],
+            &["vector"],
+        )
+        .await
+        .unwrap();
+
+        let segments = target.load_indices_by_name("vector_idx").await.unwrap();
+        assert!(
+            segments.iter().all(|s| s.results_are_row_addrs()),
+            "the target build stored addresses, so the segment must say so"
+        );
+        let query = batch["vector"].as_fixed_size_list().value(ROWS - 1);
+        let found = target
+            .scan()
+            .nearest("vector", query.as_ref(), ROWS)
+            .unwrap()
+            .minimum_nprobes(1)
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(found.num_rows(), ROWS);
+    }
+
+    /// `find_duplicate_pairs` documents `row_id_a`/`row_id_b` as row ids. It
+    /// enumerates pairs straight out of a partition's storage, below the exec
+    /// that translates a search's hits, so it translates them itself.
+    #[tokio::test]
+    async fn duplicate_pairs_are_reported_as_row_ids() {
+        let dir = TempStrDir::default();
+        let (mut dataset, _batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vector_idx".to_owned()),
+                &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+                false,
+            )
+            .await
+            .unwrap();
+        let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+        assert!(segments[0].results_are_row_addrs());
+
+        let live_row_ids = dataset
+            .scan()
+            .with_row_id()
+            .project::<&str>(&[])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let live_row_ids: HashSet<u64> = live_row_ids[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+
+        // Every pair qualifies at f32::MAX, and the single partition holds
+        // every row, so the whole triangle must come back.
+        let mut pairs = crate::index::vector::dedup::find_duplicate_pairs(
+            Arc::new(dataset),
+            "vector",
+            f32::MAX,
+        )
+        .await
+        .unwrap();
+        let mut count = 0;
+        while let Some(batch) = pairs.try_next().await.unwrap() {
+            count += batch.num_rows();
+            for column in ["row_id_a", "row_id_b"] {
+                for id in batch[column].as_primitive::<UInt64Type>().values() {
+                    assert!(
+                        live_row_ids.contains(id),
+                        "{column} reported {id}, which is not a live row id"
+                    );
+                }
+            }
+        }
+        assert_eq!(count, ROWS * (ROWS - 1) / 2);
+    }
+
+    /// Hamming clustering copies a partition's stored identities into its
+    /// `representative` and `duplicates` columns, which are documented as row
+    /// ids.
+    #[tokio::test]
+    async fn hamming_clusters_are_reported_as_row_ids() {
+        const HASH_ROWS: usize = 8;
+        let dir = TempStrDir::default();
+        let hashes = FixedSizeListArray::try_new_from_values(
+            arrow_array::UInt8Array::from(vec![0u8; HASH_ROWS * 16]),
+            16,
+        )
+        .unwrap();
+        let batch =
+            RecordBatch::try_from_iter(vec![("hash", Arc::new(hashes) as ArrayRef)]).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["hash"],
+                IndexType::Vector,
+                Some("hash_idx".to_owned()),
+                &VectorIndexParams::ivf_flat(1, DistanceType::Hamming),
+                false,
+            )
+            .await
+            .unwrap();
+        let segments = dataset.load_indices_by_name("hash_idx").await.unwrap();
+        assert!(segments[0].results_are_row_addrs());
+        assert!(dataset.get_fragments().len() > 1);
+
+        let results = crate::index::vector::hamming::hamming_clustering_for_ivf_partition(
+            &dataset, "hash_idx", 0, 0,
+        )
+        .await
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+        let duplicates = results[0]["duplicates"].as_list::<i32>().value(0);
+        let duplicates = duplicates.as_primitive::<UInt64Type>();
+        assert!(
+            duplicates.values().iter().all(|id| *id < HASH_ROWS as u64),
+            "expected row ids 0..{HASH_ROWS}, got {:?}",
+            duplicates.values()
+        );
+    }
+}

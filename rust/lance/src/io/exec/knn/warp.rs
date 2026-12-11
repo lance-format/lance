@@ -55,7 +55,8 @@ use crate::index::vector::ivf::IVFIndex;
 use crate::index::vector::ivf::search_memory::{PartitionReservation, with_partition_holder};
 use crate::index::vector::ivf::v2::GLOBAL_TOPK_CHUNK_BYTES;
 use crate::index::vector::vector_segments_are_address_domain;
-use crate::io::exec::knn::{translate_hits_to_row_ids, vector_segments_row_addr_to_row_id};
+use crate::index::vector::vector_segments_row_addr_to_row_id;
+use crate::io::exec::knn::translate_hits_to_row_ids;
 use crate::io::exec::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
 use crate::{Error, Result};
 

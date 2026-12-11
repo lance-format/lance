@@ -39,7 +39,8 @@ use super::{
 use crate::dataset::Dataset;
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::index::vector::vector_segments_are_address_domain;
-use crate::io::exec::knn::{translate_hits_to_row_ids, vector_segments_row_addr_to_row_id};
+use crate::index::vector::vector_segments_row_addr_to_row_id;
+use crate::io::exec::knn::translate_hits_to_row_ids;
 use crate::{Error, Result};
 
 /// Build a batch (multi-query) indexed vector search plan.

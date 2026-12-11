@@ -659,7 +659,7 @@ impl<'a> CreateIndexBuilder<'a> {
                         Error::index("Vector index type must take a VectorIndexParams".to_string())
                     })?;
                 let index_version =
-                    vector_index_version_for(self.dataset, vec_params.index_type());
+                    vector_index_version_for(self.dataset, vec_params.index_type(), vec_params);
 
                 let effective_fragments =
                     effective_vector_fragments(self.dataset, self.fragments.as_deref());

@@ -76,7 +76,7 @@ use lance_table::format::IndexMetadata;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::rowids::{RowAddrToRowId, live_row_addr_to_row_id_lookup};
+use crate::dataset::rowids::RowAddrToRowId;
 use crate::dataset::{Dataset, ProjectionRequest};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
@@ -87,7 +87,9 @@ use crate::index::vector::ivf::search_memory::{
 };
 use crate::index::vector::ivf::v2::{PreparedRqQuantizedQuery, RabitIndex};
 use crate::index::vector::utils::{get_vector_type, validate_distance_type_for};
-use crate::index::vector::vector_segments_are_address_domain;
+use crate::index::vector::{
+    vector_segments_are_address_domain, vector_segments_row_addr_to_row_id,
+};
 use crate::session::Session;
 use crate::session::index_caches::{
     QuantizedRefinementCache, QuantizedRefinementKey, QuantizedRefinementOptions,
@@ -2146,60 +2148,12 @@ impl PreFilter for SegmentPreFilter {
     }
 }
 
-/// The translation from `segments`' stored row addresses to the row ids a plan
-/// above a vector search node expects, or `None` when the two coincide.
-///
-/// A segment built in the row-address domain identifies each vector by where
-/// it physically sits, so its hits name addresses. Everything downstream --
-/// the refine step, the take, the user's `_rowid` column -- is keyed by row
-/// id, so the hits are translated here, on the few rows a top-k search
-/// actually returns, rather than by keeping the whole search in row-id domain.
-///
-/// Every segment of one index agrees on its domain
-/// (`vector_segments_are_address_domain`), so the first one answers for all.
-pub(super) async fn vector_segments_row_addr_to_row_id(
-    dataset: &Dataset,
-    segments: &[IndexMetadata],
-) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !dataset.manifest.uses_stable_row_ids()
-        || !segments
-            .first()
-            .is_some_and(IndexMetadata::results_are_row_addrs)
-    {
-        return Ok(None);
-    }
-    // A hit can only come from a fragment one of these segments covers. A
-    // segment without a bitmap makes no claim, so every live fragment is
-    // loaded instead.
-    let fragment_ids = match segments
-        .iter()
-        .map(|segment| segment.fragment_bitmap.as_ref())
-        .collect::<Option<Vec<_>>>()
-    {
-        Some(bitmaps) => bitmaps
-            .into_iter()
-            .flat_map(roaring::RoaringBitmap::iter)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>(),
-        None => dataset
-            .manifest
-            .fragments
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect(),
-    };
-    Ok(Some(Arc::new(
-        live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?,
-    )))
-}
-
 /// Replace a search result's stored row addresses with row ids.
 ///
 /// A row whose address no longer resolves -- deleted, or moved by a rewrite
 /// the segment has not caught up with -- is dropped rather than reported under
 /// whatever row now occupies its slot.
-pub(super) fn translate_hits_to_row_ids(
+pub fn translate_hits_to_row_ids(
     batch: RecordBatch,
     lookup: &RowAddrToRowId,
 ) -> DataFusionResult<RecordBatch> {

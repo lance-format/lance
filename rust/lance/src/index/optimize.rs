@@ -1314,7 +1314,7 @@ async fn train_model_segment(
         ))),
         // A freshly trained model segment is built from the dataset the way
         // any new index is, so it is labelled the same way.
-        index_version: vector_index_version_for(dataset, params.index_type()) as i32,
+        index_version: vector_index_version_for(dataset, params.index_type(), params) as i32,
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(built.files),

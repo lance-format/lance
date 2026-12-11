@@ -4346,9 +4346,11 @@ mod tests {
         assert_eq!(stats["num_indexed_fragments"], 2);
         assert_eq!(stats["num_unindexed_fragments"], 0);
         let appended_segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
-        let expected_version =
-            crate::index::vector::vector_index_version_for(&dataset, index_params.index_type())
-                as i32;
+        let expected_version = crate::index::vector::vector_index_version_for(
+            &dataset,
+            index_params.index_type(),
+            &index_params,
+        ) as i32;
         assert!(
             appended_segments
                 .iter()
