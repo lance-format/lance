@@ -59,6 +59,52 @@ address (`fragment_id << 32 | offset`) of each vector in `_rowaddr` instead of t
 dataset's logical row id in `_rowid`. A segment persisted below version 3 stores
 row ids throughout, and merging never combines segments of differing domain.
 
+## IVF TurboQuant
+
+An `IVF_TURBOQUANT` index stores a flat IVF sub-index with quantized Float32
+vectors. It supports cosine and dot distance and records index metadata version
+4. The main file `index.idx` contains the standard IVF model and flat sub-index
+metadata. The auxiliary file `auxiliary.idx` uses the IVF partition offsets to
+locate each partition's packed rows and their row identifiers.
+
+For an indexed dimension `dimension` and a total bit width `num_bits`, the
+auxiliary file has the following schema. Row identifiers follow the segment's
+row domain.
+
+```python
+pa.schema([
+    pa.field("_rowid", pa.uint64()),
+    pa.field("__turboquant_code", pa.binary(8 + (dimension * num_bits + 7) // 8), nullable=False),
+])
+```
+
+The auxiliary schema metadata entry `storage_metadata` is a JSON array of
+strings. Its single entry is a JSON-encoded object shared by all partitions.
+That object contains `version`
+(1), `dimension` (2 through 4096), `num_bits` (3 or 4), and `buffer_index`
+(the auxiliary file's one-based global buffer index). This buffer contains
+`2 ** (num_bits - 1)` increasing Lloyd-Max centroids, then the rotation matrix,
+then the Gaussian projection matrix. All entries are little-endian IEEE-754
+Float32. Both matrices are square with the indexed dimension and stored in row
+order.
+
+A packed row begins with two little-endian IEEE-754 Float32 values, the original
+vector's L2 norm and the quantization residual's L2 norm. For a cosine index
+the input is L2-normalized before encoding. A dot index keeps the input norm.
+The remaining bytes contain `num_bits` consecutive bits per coordinate in
+coordinate order, starting with the least significant bit of the first byte.
+The lower `num_bits - 1` bits give the centroid index for the rotated unit
+vector's coordinate. The high bit gives the sign of the Gaussian projection
+of the residual (one for a nonnegative value). Unused high bits of the last
+byte are zero. A zero vector has an all-zero packed row.
+
+The estimated inner product is the dot product of the rotated query with the
+selected centroids plus the signed sum of its Gaussian projections, scaled by
+the residual norm times the square root of pi over two, divided by dimension.
+The estimate is multiplied by the original vector norm, and the index distance
+is one minus this estimate. Exact refinement reads the original vectors from
+the dataset.
+
 ## PCA Pre-transform
 
 !!! warning "Experimental"

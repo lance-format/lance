@@ -324,7 +324,7 @@ pub struct VectorIndexDetails {
     #[prost(map = "string, string", tag = "9")]
     pub runtime_hints:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-    #[prost(oneof = "vector_index_details::Compression", tags = "4, 5, 6, 8")]
+    #[prost(oneof = "vector_index_details::Compression", tags = "4, 5, 6, 8, 10")]
     pub compression: ::core::option::Option<vector_index_details::Compression>,
 }
 /// Nested message and enum types in `VectorIndexDetails`.
@@ -409,6 +409,21 @@ pub mod vector_index_details {
             "/lance.index.pb.VectorIndexDetails.RabitQuantization".into()
         }
     }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct TurboQuantCompression {
+        #[prost(uint32, tag = "1")]
+        pub num_bits: u32,
+    }
+    impl ::prost::Name for TurboQuantCompression {
+        const NAME: &'static str = "TurboQuantCompression";
+        const PACKAGE: &'static str = "lance.index.pb";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.index.pb.VectorIndexDetails.TurboQuantCompression".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.index.pb.VectorIndexDetails.TurboQuantCompression".into()
+        }
+    }
     /// No quantization; vectors are stored as-is.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
     pub struct FlatCompression {}
@@ -432,6 +447,8 @@ pub mod vector_index_details {
         Rq(RabitQuantization),
         #[prost(message, tag = "8")]
         Flat(FlatCompression),
+        #[prost(message, tag = "10")]
+        Turboquant(TurboQuantCompression),
     }
 }
 impl ::prost::Name for VectorIndexDetails {
