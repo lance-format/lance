@@ -21,10 +21,10 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
       with:
-        python-version: "3.10"
+        python-version: "3.11"
     - uses: ./.github/workflows/build_linux_wheel
       with:
-        python-minor-version: "10"
+        python-minor-version: "11"
     - name: Pip install
       working-directory: python
       run: |

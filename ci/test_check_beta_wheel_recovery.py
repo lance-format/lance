@@ -6,6 +6,7 @@ Run with: pytest ci/test_check_beta_wheel_recovery.py
 import pytest
 from check_beta_wheel_recovery import (
     RecoveryError,
+    abi3_python_tag,
     check_built_wheel,
     check_release,
     check_sha,
@@ -18,6 +19,10 @@ from check_beta_wheel_recovery import (
 TAG = "v15.0.0-beta.20"
 SHA = "86fff5f40f299a2ff6abb0c10210451f27e605eb"
 WHEEL = "pylance-15.0.0b20-cp310-abi3-win_arm64.whl"
+LEGACY_MANIFEST = (
+    '[dependencies]\npyo3 = { version = "0.29", features = ["abi3-py310"] }\n'
+)
+STABLE_ABI_MANIFEST = '[features]\nstable-abi = ["pyo3/abi3-py311"]\n'
 INDEX_URL = "https://pypi.fury.io/lance-format/pylance/"
 
 RELEASE = {
@@ -41,16 +46,31 @@ INDEX_WITH_OTHER_PLATFORMS = (
 
 
 @pytest.mark.parametrize(
-    "tag, expected",
+    "tag, python_tag, expected",
     [
-        pytest.param(TAG, WHEEL, id="current_beta"),
+        pytest.param(TAG, "cp310", WHEEL, id="previous_abi_floor"),
         pytest.param(
-            "v2.3.4-beta.1", "pylance-2.3.4b1-cp310-abi3-win_arm64.whl", id="other_beta"
+            "v2.3.4-beta.1",
+            "cp311",
+            "pylance-2.3.4b1-cp311-abi3-win_arm64.whl",
+            id="new_abi_floor",
         ),
     ],
 )
-def test_wheel_name_uses_the_pep_440_version(tag, expected):
-    assert wheel_name(tag) == expected
+def test_wheel_name_uses_the_pep_440_version(tag, python_tag, expected):
+    assert wheel_name(tag, python_tag) == expected
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        pytest.param("[features]\nfree-threaded = []\n", id="missing"),
+        pytest.param(LEGACY_MANIFEST + STABLE_ABI_MANIFEST, id="ambiguous"),
+    ],
+)
+def test_abi3_python_tag_requires_a_single_floor(manifest):
+    with pytest.raises(RecoveryError, match="expected one PyO3 ABI3 Python floor"):
+        abi3_python_tag(manifest)
 
 
 @pytest.mark.parametrize(
@@ -67,7 +87,7 @@ def test_wheel_name_uses_the_pep_440_version(tag, expected):
 )
 def test_wheel_name_rejects_anything_but_a_beta_tag(tag):
     with pytest.raises(RecoveryError, match="not a beta release tag"):
-        wheel_name(tag)
+        wheel_name(tag, "cp311")
 
 
 @pytest.mark.parametrize(
@@ -168,7 +188,7 @@ def _touch(wheel_dir, *names):
 
 def test_check_built_wheel_accepts_the_expected_wheel(tmp_path):
     _touch(tmp_path, WHEEL)
-    assert check_built_wheel(str(tmp_path), TAG) == tmp_path / WHEEL
+    assert check_built_wheel(str(tmp_path), TAG, "cp310") == tmp_path / WHEEL
 
 
 @pytest.mark.parametrize(
@@ -190,15 +210,27 @@ def test_check_built_wheel_accepts_the_expected_wheel(tmp_path):
             "built pylance-15.0.0b19-cp310-abi3-win_arm64.whl",
             id="wrong_version",
         ),
+        pytest.param(
+            [WHEEL.replace("cp310", "cp311")],
+            "built pylance-15.0.0b20-cp311-abi3-win_arm64.whl",
+            id="wrong_python_tag",
+        ),
     ],
 )
 def test_check_built_wheel_rejects_anything_else(tmp_path, names, message):
     _touch(tmp_path, *names)
     with pytest.raises(RecoveryError, match=message):
-        check_built_wheel(str(tmp_path), TAG)
+        check_built_wheel(str(tmp_path), TAG, "cp310")
 
 
-def test_main_verifies_a_missing_wheel(capsys):
+@pytest.mark.parametrize(
+    "manifest, expected_wheel",
+    [
+        pytest.param(LEGACY_MANIFEST, WHEEL, id="cp310"),
+        pytest.param(STABLE_ABI_MANIFEST, WHEEL.replace("cp310", "cp311"), id="cp311"),
+    ],
+)
+def test_main_verifies_a_missing_wheel(capsys, manifest, expected_wheel):
     requests = []
 
     def get_release(repository, tag):
@@ -209,6 +241,10 @@ def test_main_verifies_a_missing_wheel(capsys):
         requests.append(("git", *args))
         return LS_REMOTE
 
+    def get_manifest(repository, sha):
+        requests.append(("manifest", repository, sha))
+        return manifest
+
     def get_index(url):
         requests.append(("index", url))
         return INDEX_WITH_OTHER_PLATFORMS
@@ -218,6 +254,7 @@ def test_main_verifies_a_missing_wheel(capsys):
             ["--tag", TAG, "--sha", SHA, "--repository", "lance-format/lance"],
             run_git=run_git,
             get_release=get_release,
+            get_manifest=get_manifest,
             get_index=get_index,
         )
         == 0
@@ -232,24 +269,28 @@ def test_main_verifies_a_missing_wheel(capsys):
             f"refs/tags/{TAG}",
             f"refs/tags/{TAG}^{{}}",
         ),
+        ("manifest", "lance-format/lance", SHA),
         ("index", INDEX_URL),
     ]
-    assert f"recovery target verified: {WHEEL}" in capsys.readouterr().out
+    assert f"recovery target verified: {expected_wheel}" in capsys.readouterr().out
 
 
 def test_main_stops_before_the_index_when_the_tag_points_elsewhere(capsys):
     def run_git(*args):
         return LS_REMOTE.replace(SHA, "0" * 40)
 
-    def get_index(url):
-        raise AssertionError("the published index must not be read")
+    def fail(*args):
+        raise AssertionError(
+            "no manifest or index request should follow a tag mismatch"
+        )
 
     assert (
         main(
             ["--tag", TAG, "--sha", SHA, "--repository", "lance-format/lance"],
             run_git=run_git,
             get_release=lambda repository, tag: dict(RELEASE),
-            get_index=get_index,
+            get_manifest=fail,
+            get_index=fail,
         )
         == 1
     )
@@ -261,15 +302,26 @@ def test_main_rejects_a_bad_tag_before_any_request():
         raise AssertionError("invalid input must not reach the network")
 
     args = ["--tag", "v15.0.0-rc.1", "--sha", SHA, "--repository", "lance-format/lance"]
-    assert main(args, run_git=fail, get_release=fail, get_index=fail) == 1
+    assert (
+        main(args, run_git=fail, get_release=fail, get_manifest=fail, get_index=fail)
+        == 1
+    )
 
 
 def test_main_checks_a_local_wheel_without_reading_the_network(tmp_path, capsys):
-    _touch(tmp_path, WHEEL)
+    wheel = WHEEL.replace("cp310", "cp311")
+    _touch(tmp_path, wheel)
+
+    def run_git(*args):
+        assert args == ("show", "HEAD:python/Cargo.toml")
+        return STABLE_ABI_MANIFEST
 
     def fail(*args, **kwargs):
         raise AssertionError("--wheel-dir must not read the network")
 
     args = ["--tag", TAG, "--wheel-dir", str(tmp_path)]
-    assert main(args, run_git=fail, get_release=fail, get_index=fail) == 0
-    assert f"verified {tmp_path / WHEEL}" in capsys.readouterr().out
+    assert (
+        main(args, run_git=run_git, get_release=fail, get_manifest=fail, get_index=fail)
+        == 0
+    )
+    assert f"verified {tmp_path / wheel}" in capsys.readouterr().out
