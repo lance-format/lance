@@ -2205,6 +2205,97 @@ async fn test_append_idempotency_refuses_missing_history() {
     assert_eq!(latest.count_rows(None).await.unwrap(), 3);
 }
 
+#[rstest::rstest]
+#[case::same_key("batch-a")]
+#[case::distinct_keys("batch-b")]
+#[tokio::test]
+async fn test_batch_append_idempotency_concurrent(#[case] second_key: &str) {
+    let tmp = TempStrDir::default();
+    let dataset = create_append_test_dataset(tmp.as_str()).await;
+    let first_tx1 = stage_append(dataset.clone(), 1, "batch-a").await;
+    let first_tx2 = stage_append(dataset.clone(), 2, "batch-a").await;
+    let second_tx1 = stage_append(dataset.clone(), 3, second_key).await;
+    let second_tx2 = stage_append(dataset.clone(), 4, second_key).await;
+
+    let handler = Arc::new(ConcurrentCommitHandler {
+        version: 2,
+        barrier: tokio::sync::Barrier::new(2),
+    });
+    let same_key = second_key == "batch-a";
+    let retries = if same_key { 0 } else { 4 };
+    let commit = |txs| {
+        CommitBuilder::new(dataset.clone())
+            .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+            .with_commit_handler(handler.clone())
+            .with_max_retries(retries)
+            .with_timeout(Some(Duration::from_secs(5)))
+            .execute_batch(txs)
+    };
+    let results = tokio::join!(
+        commit(vec![first_tx1, first_tx2]),
+        commit(vec![second_tx1, second_tx2])
+    );
+    let (expected_version, expected_rows) = if same_key {
+        let (winner, duplicate) = match results {
+            (Ok(winner), Err(duplicate)) | (Err(duplicate), Ok(winner)) => (winner, duplicate),
+            (Ok(_), Ok(_)) => panic!("expected one duplicate error, got two successes"),
+            (Err(a), Err(b)) => panic!("expected one success, got two errors: {a:?}, {b:?}"),
+        };
+        assert_eq!(winner.dataset.version().version, 2);
+        assert_eq!(duplicate.append_already_committed_version(), Some(2));
+        (2, 3)
+    } else {
+        let mut versions = [
+            results.0.unwrap().dataset.version().version,
+            results.1.unwrap().dataset.version().version,
+        ];
+        versions.sort_unstable();
+        assert_eq!(versions, [2, 3]);
+        (3, 5)
+    };
+
+    let latest = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(latest.version().version, expected_version);
+    assert_eq!(latest.count_rows(None).await.unwrap(), expected_rows);
+}
+
+#[tokio::test]
+async fn test_batch_append_idempotency_refuses_missing_history() {
+    let tmp = TempStrDir::default();
+    let dataset = create_append_test_dataset(tmp.as_str()).await;
+    let tx1 = stage_append(dataset.clone(), 1, "batch-a").await;
+    let tx2 = stage_append(dataset.clone(), 2, "batch-a").await;
+    let builder =
+        CommitBuilder::new(dataset.clone()).with_append_idempotency_property(APPEND_KEY_PROPERTY);
+    let winner = builder
+        .clone()
+        .execute_batch(vec![tx1.clone(), tx2.clone()])
+        .await
+        .unwrap();
+    let other = stage_append(dataset.clone(), 3, "batch-b").await;
+    assert_eq!(builder.execute(other).await.unwrap().version().version, 3);
+    dataset
+        .table_state
+        .object_store
+        .delete(&winner.dataset.table_state.manifest_location.path)
+        .await
+        .unwrap();
+
+    let latest = Arc::new(Dataset::open(tmp.as_str()).await.unwrap());
+    let Err(error) = CommitBuilder::new(latest)
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .execute_batch(vec![tx1, tx2])
+        .await
+    else {
+        panic!("expected missing history conflict error");
+    };
+    assert!(matches!(error, Error::CommitConflict { version: 3, .. }));
+    assert!(error.to_string().contains("missing at versions [2]"));
+    let latest = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(latest.version().version, 3);
+    assert_eq!(latest.count_rows(None).await.unwrap(), 4);
+}
+
 /// A commit whose manifest lands but is reported as a conflict (the
 /// incident shape: successful conditional PUT, response lost, internal
 /// retry sees "already exists") must be recognized as our own commit and
