@@ -12,11 +12,12 @@ use futures::future::try_join_all;
 use lance_core::Result;
 use lance_core::utils::tokio::spawn_cpu;
 use rayon::prelude::*;
+use roaring::RoaringBitmap;
 
-use super::super::query::{CombinedFieldsScoring, FtsSearchParams, Tokens};
+use super::super::query::{CombinedFieldsScoring, FtsSearchParams, FtsStableRowIdResolver, Tokens};
 use super::super::scorer::CombinedFieldsBM25Scorer;
 use super::cursor::{LoadedSource, MaterializedTerm, build_materialized_term};
-use super::maxscore::combined_maxscore;
+use super::maxscore::{combined_maxscore, combined_maxscore_with_row_order};
 use super::{CombinedFieldColumn, unique_terms};
 use crate::metrics::MetricsCollector;
 use crate::prefilter::PreFilter;
@@ -38,13 +39,13 @@ use crate::vector::graph::OrderedFloat;
 /// higher row id lower. The heap's smallest element is then the lowest score with
 /// the highest row id, which is exactly the candidate a full heap should evict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct RankedDoc {
+pub(super) struct RankedDoc<K = u64> {
     pub(super) score: OrderedFloat,
-    pub(super) row_id: Reverse<u64>,
+    pub(super) row_id: Reverse<K>,
 }
 
-impl RankedDoc {
-    pub(super) fn new(row_id: u64, score: f32) -> Self {
+impl<K> RankedDoc<K> {
+    pub(super) fn new(row_id: K, score: f32) -> Self {
         Self {
             score: OrderedFloat(score),
             row_id: Reverse(row_id),
@@ -73,6 +74,56 @@ pub async fn combined_fields_search(
     prefilter: Arc<dyn PreFilter>,
     metrics: &dyn MetricsCollector,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    combined_fields_search_impl(
+        columns,
+        tokens,
+        params,
+        scoring.into(),
+        scorer,
+        prefilter,
+        metrics,
+        None,
+    )
+    .await
+}
+
+/// Apply stable row ID ordering in the BM25F collector and return stored identifiers.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn combined_fields_search_with_stable_row_ids(
+    columns: &[CombinedFieldColumn],
+    tokens: &Tokens,
+    params: &FtsSearchParams,
+    scoring: impl Into<CombinedFieldsScoring>,
+    scorer: &CombinedFieldsBM25Scorer,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: &dyn MetricsCollector,
+    stable_row_id: FtsStableRowIdResolver,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    combined_fields_search_impl(
+        columns,
+        tokens,
+        params,
+        scoring.into(),
+        scorer,
+        prefilter,
+        metrics,
+        Some(stable_row_id),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn combined_fields_search_impl(
+    columns: &[CombinedFieldColumn],
+    tokens: &Tokens,
+    params: &FtsSearchParams,
+    scoring: CombinedFieldsScoring,
+    scorer: &CombinedFieldsBM25Scorer,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: &dyn MetricsCollector,
+    stable_resolver: Option<FtsStableRowIdResolver>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
     let terms = unique_terms(tokens);
     let limit = params.limit.unwrap_or(usize::MAX);
     if terms.is_empty() || limit == 0 {
@@ -80,7 +131,6 @@ pub async fn combined_fields_search(
     }
 
     let mask = prefilter.mask();
-    let scoring = scoring.into();
 
     // Load every partition's docs and matching term postings concurrently,
     // then assemble `loaded` and `length_sources` in canonical
@@ -124,7 +174,28 @@ pub async fn combined_fields_search(
             }
         }
     }
-    let partition_results = try_join_all(partition_tasks).await?;
+    let mut partition_results = try_join_all(partition_tasks).await?;
+    let stable_row_id = if let Some(resolver) = stable_resolver {
+        let fragments = if resolver.needs_fragment_scope() {
+            let (fragments, ready_partitions) = spawn_cpu(move || {
+                let mut fragments = RoaringBitmap::new();
+                for (_, docs, _, mask, postings) in &partition_results {
+                    if postings.iter().any(|(_, posting)| !posting.is_empty()) {
+                        docs.extend_candidate_fragments(mask.as_ref(), &mut fragments);
+                    }
+                }
+                Result::Ok((fragments, partition_results))
+            })
+            .await?;
+            partition_results = ready_partitions;
+            fragments
+        } else {
+            RoaringBitmap::new()
+        };
+        Some(resolver.prepare(fragments).await?)
+    } else {
+        None
+    };
 
     let mut loaded: Vec<Vec<LoadedSource>> = (0..terms.len()).map(|_| Vec::new()).collect();
     let mut length_sources = Vec::with_capacity(partition_results.len());
@@ -143,7 +214,7 @@ pub async fn combined_fields_search(
     }
 
     let scorer = Arc::new(scorer.clone());
-    let (top, _stats) = spawn_cpu(move || {
+    spawn_cpu(move || {
         // A segment that may not report `row_id` can still hold a stale length for it.
         // Skip partitions whose closed `[min_addr, max_addr]` range cannot contain
         // `row_id` before probing `AddressDocIdLookup`.
@@ -174,17 +245,31 @@ pub async fn combined_fields_search(
                 .map(|(term, sources)| build_materialized_term(term, sources, &scorer))
                 .collect()
         };
-        combined_maxscore(&mut cursors, dl_prime, limit, scoring, &scorer)
+        if let Some(stable_row_id) = stable_row_id {
+            let (top, _) = combined_maxscore_with_row_order(
+                &mut cursors,
+                dl_prime,
+                limit,
+                scoring,
+                &scorer,
+                true,
+                |stored| Ok(stable_row_id(stored)?.map(|id| (id, stored))),
+            )?;
+            Ok(top
+                .into_sorted_vec()
+                .into_iter()
+                .map(|Reverse(doc)| (doc.row_id.0.1, doc.score.0))
+                .unzip())
+        } else {
+            let (top, _) = combined_maxscore(&mut cursors, dl_prime, limit, scoring, &scorer)?;
+            Ok(top
+                .into_sorted_vec()
+                .into_iter()
+                .map(|Reverse(doc)| (doc.row_id.0, doc.score.0))
+                .unzip())
+        }
     })
-    .await?;
-
-    // Ascending in `Reverse<RankedDoc>` is descending in `RankedDoc`, i.e. best
-    // first: highest score, and within a score the lowest row id.
-    Ok(top
-        .into_sorted_vec()
-        .into_iter()
-        .map(|Reverse(doc)| (doc.row_id.0, doc.score.0))
-        .unzip())
+    .await
 }
 
 #[cfg(test)]
