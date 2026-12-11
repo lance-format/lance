@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use async_trait::async_trait;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 use futures::TryStreamExt;
+use lance_derive::async_trait;
 use lance_file::{
     version::ConcreteFileVersion,
     versions::v1::{

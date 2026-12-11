@@ -298,7 +298,7 @@ struct PartitionCoverageTestFilter {
     mask_reads: AtomicUsize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl PreFilter for PartitionCoverageTestFilter {
     async fn wait_for_ready(&self) -> Result<()> {
         Ok(())
@@ -7022,7 +7022,7 @@ impl ConcurrencyProbeStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for ConcurrencyProbeStore {
     async fn put_opts(
         &self,
@@ -9969,7 +9969,7 @@ pub fn ivf_partition_cache_keys(
         .collect()
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_core::cache::CacheBackend for PartitionBypassCacheBackend {
     async fn get(
         &self,

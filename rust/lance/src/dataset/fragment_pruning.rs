@@ -378,7 +378,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStore for ObservedIndexStore {
         async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
             let reads = match path.filename() {
@@ -793,7 +793,7 @@ mod tests {
     struct PruningAliasProvider(lance_io::object_store::ObjectStore);
 
     #[cfg(target_os = "linux")]
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl lance_io::object_store::ObjectStoreProvider for PruningAliasProvider {
         async fn new_store(
             &self,

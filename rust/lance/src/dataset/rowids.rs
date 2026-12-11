@@ -827,6 +827,74 @@ pub async fn row_ids_to_row_addrs(dataset: &Dataset, row_ids: &[u64]) -> Result<
         .collect())
 }
 
+/// Lookup state for the live stable row IDs of one physical fragment.
+pub(crate) struct FragmentRowIdLookup {
+    sequence: Arc<RowIdSequence>,
+    deletion_vector: Option<Arc<DeletionVector>>,
+    segment_ends: OnceLock<Vec<u64>>,
+}
+
+impl FragmentRowIdLookup {
+    const LINEAR_SEGMENT_LIMIT: usize = 8;
+
+    pub(crate) fn new(
+        sequence: Arc<RowIdSequence>,
+        deletion_vector: Option<Arc<DeletionVector>>,
+    ) -> Self {
+        Self {
+            sequence,
+            deletion_vector,
+            segment_ends: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn segment_index_bytes(&self) -> usize {
+        let count = self.sequence.segments().len();
+        if count > Self::LINEAR_SEGMENT_LIMIT {
+            count * size_of::<u64>()
+        } else {
+            0
+        }
+    }
+
+    fn segment_ends(&self) -> &[u64] {
+        self.segment_ends.get_or_init(|| {
+            let segments = self.sequence.segments();
+            let mut ends = Vec::with_capacity(segments.len());
+            let mut end = 0u64;
+            for segment in segments {
+                end += segment.len() as u64;
+                ends.push(end);
+            }
+            ends
+        })
+    }
+
+    pub(crate) fn get(&self, offset: u32) -> Option<u64> {
+        if self
+            .deletion_vector
+            .as_ref()
+            .is_some_and(|deletions| deletions.contains(offset))
+        {
+            return None;
+        }
+        let segments = self.sequence.segments();
+        if segments.len() <= Self::LINEAR_SEGMENT_LIMIT {
+            return self.sequence.get(offset as usize);
+        }
+        let ends = self.segment_ends();
+        let offset = u64::from(offset);
+        let segment_index = ends.partition_point(|&end| end <= offset);
+        let segment = segments.get(segment_index)?;
+        let start = if segment_index == 0 {
+            0
+        } else {
+            ends[segment_index - 1]
+        };
+        segment.get((offset - start) as usize)
+    }
+}
+
 /// Builds a synchronous lookup, for the rows of `fragment_ids`, that a caller
 /// can use one address at a time (e.g. inside a scoring loop) instead of as a
 /// batch. This function itself is still async: it awaits loading every
@@ -860,54 +928,15 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
         .buffer_unordered(dataset.table_state.object_store.io_parallelism())
         .try_collect()
         .await?;
-    const LINEAR_SEGMENT_LIMIT: usize = 8;
-    struct FragmentLookup {
-        sequence: Arc<RowIdSequence>,
-        deletion_vector: Option<Arc<DeletionVector>>,
-        segment_ends: OnceLock<Vec<u64>>,
-    }
     let fragments: std::collections::HashMap<_, _> = loaded
         .into_iter()
-        .map(|(fragment_id, sequence, deletion_vector)| {
-            (
-                fragment_id,
-                FragmentLookup {
-                    sequence,
-                    deletion_vector,
-                    segment_ends: OnceLock::new(),
-                },
-            )
-        })
+        .map(|(id, sequence, deletions)| (id, FragmentRowIdLookup::new(sequence, deletions)))
         .collect();
-    Ok(move |row_addr: u64| {
-        let row_addr = RowAddress::from(row_addr);
-        let entry = fragments.get(&row_addr.fragment_id())?;
-        let offset = row_addr.row_offset();
-        if entry
-            .deletion_vector
-            .as_ref()
-            .is_some_and(|deletions| deletions.contains(offset))
-        {
-            return None;
-        }
-        let segments = entry.sequence.segments();
-        if segments.len() <= LINEAR_SEGMENT_LIMIT {
-            return entry.sequence.get(offset as usize);
-        }
-        let ends = entry.segment_ends.get_or_init(|| {
-            let mut ends = Vec::with_capacity(segments.len());
-            let mut acc = 0u64;
-            for seg in segments {
-                acc += seg.len() as u64;
-                ends.push(acc);
-            }
-            ends
-        });
-        let offset_u64 = u64::from(offset);
-        let seg_idx = ends.partition_point(|&end| end <= offset_u64);
-        let seg = segments.get(seg_idx)?;
-        let seg_start = if seg_idx == 0 { 0 } else { ends[seg_idx - 1] };
-        seg.get((offset_u64 - seg_start) as usize)
+    Ok(move |addr| {
+        let address = RowAddress::from(addr);
+        fragments
+            .get(&address.fragment_id())?
+            .get(address.row_offset())
     })
 }
 

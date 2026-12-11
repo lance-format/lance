@@ -49,6 +49,7 @@ arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
 async-recursion.workspace = true
 async-trait.workspace = true
+lance-derive.workspace = true
 byteorder.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -129,6 +130,7 @@ tracing-mock.workspace = true
 env_logger.workspace = true
 tempfile.workspace = true
 test-log.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-chrome = "0.7.1"
 rstest = { workspace = true }
 serial_test = { workspace = true }

@@ -231,7 +231,7 @@ impl Display for FailingObjectStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for FailingObjectStore {
     async fn put_opts(
         &self,

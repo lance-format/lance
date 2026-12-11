@@ -16,13 +16,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ::tracing::{Span, field::Empty, instrument};
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, Stream};
 use futures::{StreamExt, TryStreamExt, future, stream::BoxStream};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::parse::{parse_env_as_bool, str_is_truthy};
+use lance_derive::async_trait;
 use list_retry::ListRetryStream;
 use object_store::DynObjectStore;
 use object_store::ObjectStoreExt as OSObjectStoreExt;
@@ -88,7 +88,18 @@ mod scope;
 use rooted_local::RootedLocal;
 use scope::{ScopedStore, StoreScope};
 pub mod storage_options;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "aws",
+        feature = "azure",
+        feature = "gcp",
+        feature = "oss",
+        feature = "huggingface",
+        feature = "tos",
+        feature = "tencent",
+    )
+))]
 pub(crate) mod test_utils;
 pub mod throttle;
 mod tracing;
@@ -4020,9 +4031,9 @@ mod tests {
         assert_ne!(with(&one), ObjectStoreParams::default());
     }
     use super::*;
-    use async_trait::async_trait;
     use bytes::Bytes;
     use lance_core::utils::tempfile::{TempStdDir, TempStdFile, TempStrDir};
+    use lance_derive::async_trait;
     #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
     use object_store::client::{
         HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody,
@@ -6931,7 +6942,8 @@ mod tests {
             ("headers.x-ms-version".to_string(), "2023-11-03".to_string()),
             ("region".to_string(), "us-west-2".to_string()),
         ]));
-        let client_options = opts.client_options().unwrap();
+        #[cfg(not(feature = "gcp"))]
+        opts.client_options().unwrap();
 
         // Verify non-header keys are not consumed as headers by creating
         // another StorageOptions with no headers.* keys.
@@ -6948,7 +6960,7 @@ mod tests {
         {
             use object_store::gcp::GoogleCloudStorageBuilder;
             let _builder = GoogleCloudStorageBuilder::new()
-                .with_client_options(client_options)
+                .with_client_options(opts.client_options().unwrap())
                 .with_url("gs://test-bucket");
         }
     }

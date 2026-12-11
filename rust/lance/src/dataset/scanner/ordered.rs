@@ -41,7 +41,7 @@ use crate::io::exec::{FilterPlan as ExprFilterPlan, LanceFilterExec, Planner, pr
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum OrderedIndexDecline {
-    /// The scan orders by more than one column.
+    /// The scan orders by multiple columns and its mode only supports one.
     MultipleOrderKeys { columns: Vec<String> },
     /// The scan setting in `option`, `ordered_index=off` or
     /// `use_scalar_index=false`, turns off ordered index reads.
@@ -221,10 +221,13 @@ pub enum OrderedIndexMode {
     Off,
     /// Read the index in key order when it can serve the ordering. Sort instead
     /// when the ordered path is ineligible or a filter selects only a few rows.
+    /// Limited scans may use the index for the first of several sort keys.
     #[default]
     Auto,
     /// Force the ordered index path and fail planning with
-    /// [`Error::InvalidInput`] when the scan cannot use it.
+    /// [`Error::InvalidInput`] when the scan cannot use it. For a limited scan
+    /// with multiple sort keys, this also allows reading a fully covered
+    /// first key in order and sorting equal-key rows by the remaining keys.
     Required,
 }
 
@@ -262,6 +265,18 @@ impl FromStr for OrderedIndexMode {
     }
 }
 
+pub(super) struct OrderedRead {
+    pub(super) plan: Arc<dyn ExecutionPlan>,
+    /// The final sort must apply this fetch after comparing all ordering keys.
+    pub(super) prefix_fetch: Option<usize>,
+}
+
+enum OrderedReadKind {
+    Bounded,
+    Prefix,
+    Cursor,
+}
+
 impl Scanner {
     /// Set whether to read a B-tree index in key order to serve `order_by`.
     ///
@@ -277,6 +292,11 @@ impl Scanner {
     /// [`OrderedIndexMode::Off`] always sorts. [`OrderedIndexMode::Required`]
     /// skips the sparse take path and fails planning with [`Error::InvalidInput`]
     /// when the scan cannot serve `order_by` from an index.
+    /// On a table without stable row IDs, a limited scan with multiple sort keys
+    /// can use a fully covered index for the first key. Top-K sorts by all keys
+    /// and can stop once the first key passes the page boundary. `Auto` uses this
+    /// path for unfiltered scans when the number of candidates to take appears
+    /// small relative to the dataset.
     /// The error's source is the [`OrderedIndexDecline`] that says why. Under
     /// `Auto` and `Off`, [`Self::explain_plan`] with `verbose` prints the same
     /// reason after the plan. Under `Required`, `explain_plan` fails with the
@@ -305,8 +325,13 @@ impl Scanner {
         ordering: &[ColumnOrdering],
         filter_plan: &mut FilterPlan,
         session: Option<&dyn Session>,
-    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
-        self.try_ordered_read_impl(ordering, filter_plan, session, true, None)
+    ) -> Result<OrderedRead, OrderedIndexDecline> {
+        let kind = if ordering.len() > 1 && self.ordered_index != OrderedIndexMode::Off {
+            OrderedReadKind::Prefix
+        } else {
+            OrderedReadKind::Bounded
+        };
+        self.try_ordered_read_impl(ordering, filter_plan, session, kind, None)
             .await
     }
 
@@ -320,30 +345,46 @@ impl Scanner {
         filter_plan: &mut FilterPlan,
         resume_after: Option<datafusion::common::ScalarValue>,
     ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
-        self.try_ordered_read_impl(ordering, filter_plan, None, false, resume_after)
-            .await
+        Ok(self
+            .try_ordered_read_impl(
+                ordering,
+                filter_plan,
+                None,
+                OrderedReadKind::Cursor,
+                resume_after,
+            )
+            .await?
+            .plan)
     }
 
     async fn try_ordered_read_impl(
         &self,
-        ordering: &[ColumnOrdering],
+        orderings: &[ColumnOrdering],
         filter_plan: &mut FilterPlan,
         session: Option<&dyn Session>,
-        apply_fetch: bool,
+        kind: OrderedReadKind,
         resume_after: Option<datafusion::common::ScalarValue>,
-    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+    ) -> Result<OrderedRead, OrderedIndexDecline> {
         // Limit threshold under `OrderedIndexMode::Auto` for non-covering ordered scans so very
         // large limits on wide projections continue to use sequential scan + `SortExec` instead
         // of hundreds of thousands of random row-address takes.
         const MAX_NON_COVERING_ORDERED_SCAN_LIMIT: usize = 10_000;
 
-        let [ordering] = ordering else {
-            return Err(OrderedIndexDecline::MultipleOrderKeys {
-                columns: ordering
-                    .iter()
-                    .map(|ordering| ordering.column_name.clone())
-                    .collect(),
-            });
+        let stable_row_ids = self.dataset.manifest().uses_stable_row_ids();
+        let ordering = match orderings {
+            [ordering] => ordering,
+            // Stable-row-ID verification is scoped to bounded single-key reads.
+            [ordering, ..] if matches!(kind, OrderedReadKind::Prefix) && !stable_row_ids => {
+                ordering
+            }
+            _ => {
+                return Err(OrderedIndexDecline::MultipleOrderKeys {
+                    columns: orderings
+                        .iter()
+                        .map(|ordering| ordering.column_name.clone())
+                        .collect(),
+                });
+            }
         };
         let column = &ordering.column_name;
         let disabled_by = if self.ordered_index == OrderedIndexMode::Off {
@@ -380,25 +421,35 @@ impl Scanner {
                 column: column.clone(),
             });
         };
-        let fetch = if apply_fetch {
-            Some(self.ordered_fetch(column)?)
+        let (fetch, prefix_fetch) = match kind {
+            OrderedReadKind::Bounded => (Some(self.ordered_fetch(column)?), None),
+            OrderedReadKind::Prefix => (None, Some(self.ordered_fetch(column)?)),
+            OrderedReadKind::Cursor => {
+                self.check_ordered_scan_eligibility(column)?;
+                (None, None)
+            }
+        };
+        let prefix_budget = if let Some(fetch) = prefix_fetch
+            && self.ordered_index == OrderedIndexMode::Auto
+        {
+            Some((
+                fetch as u64,
+                self.auto_prefix_budget(orderings, filter_plan, fetch)?,
+            ))
         } else {
-            self.check_ordered_scan_eligibility(column)?;
             None
         };
-        let stable_row_ids = self.dataset.manifest().uses_stable_row_ids();
+        let is_cursor = matches!(kind, OrderedReadKind::Cursor);
         let expr_filter = &filter_plan.expr_filter_plan;
         if stable_row_ids
-            && (!apply_fetch
-                || expr_filter.full_expr.is_some()
-                || expr_filter.index_query.is_some())
+            && (is_cursor || expr_filter.full_expr.is_some() || expr_filter.index_query.is_some())
         {
             return Err(OrderedIndexDecline::UnsupportedScan {
                 column: column.clone(),
                 reason: "the scan uses stable row ids with a predicate or a cursor".into(),
             });
         }
-        if apply_fetch
+        if fetch.is_some()
             && self.ordered_index == OrderedIndexMode::Auto
             && let Some(limit) = self.limit.and_then(|l| usize::try_from(l).ok())
             && limit > MAX_NON_COVERING_ORDERED_SCAN_LIMIT
@@ -431,12 +482,12 @@ impl Scanner {
         let exact_index_query = match (&expr_filter.index_query, &expr_filter.full_expr) {
             (None, None) => None,
             (Some(index_query), _)
-                if apply_fetch && !expr_filter.has_refine() && !index_query.needs_recheck() =>
+                if !is_cursor && !expr_filter.has_refine() && !index_query.needs_recheck() =>
             {
                 Some(index_query)
             }
             (Some(index_query @ ScalarIndexExpr::Query(_)), _)
-                if !apply_fetch && expr_filter.is_exact_index_search() =>
+                if is_cursor && expr_filter.is_exact_index_search() =>
             {
                 Some(index_query)
             }
@@ -446,7 +497,7 @@ impl Scanner {
             }
         };
         let filter_covered = if let Some(index_query) = exact_index_query
-            && apply_fetch
+            && !is_cursor
         {
             let (relevant_frags, _, stale_rows) = self
                 .partition_frags_by_coverage(index_query, fragments.clone())
@@ -486,7 +537,7 @@ impl Scanner {
             }
             _ => None,
         };
-        if !apply_fetch
+        if is_cursor
             && let Some(ScalarIndexExpr::Query(search)) = exact_index_query
             && pinned_same_col_index.is_none()
         {
@@ -540,7 +591,7 @@ impl Scanner {
             let is_coverage_unknown = indices
                 .iter()
                 .any(|segment| segment.name == index.name && segment.fragment_bitmap.is_none());
-            if apply_fetch && is_coverage_unknown {
+            if !is_cursor && is_coverage_unknown {
                 decline = OrderedIndexDecline::PartialCoverage {
                     column: column.clone(),
                     index: index.name.clone(),
@@ -582,7 +633,7 @@ impl Scanner {
                 .collect();
             if active_segments.is_empty()
                 || usable_fragments == 0
-                || ((!apply_fetch || stable_row_ids) && usable_fragments < fragments.len())
+                || ((fetch.is_none() || stable_row_ids) && usable_fragments < fragments.len())
             {
                 decline = OrderedIndexDecline::PartialCoverage {
                     column: column.clone(),
@@ -641,7 +692,7 @@ impl Scanner {
             .await
             {
                 Ok(exec) => exec,
-                Err(source) if !apply_fetch => return Err(unreadable(source)),
+                Err(source) if is_cursor => return Err(unreadable(source)),
                 Err(source) => {
                     decline = unreadable(source);
                     continue;
@@ -650,6 +701,28 @@ impl Scanner {
             if let Some(rem_filter) = rem_filter_expr {
                 exec =
                     exec.with_filter_expr(rem_filter, self.ordered_index == OrderedIndexMode::Auto);
+            }
+
+            if prefix_fetch.is_some() {
+                let Some(equal_key_rows) = exec.max_equal_key_rows().map_err(unreadable)? else {
+                    decline = OrderedIndexDecline::UnsupportedScan {
+                        column: column.clone(),
+                        reason:
+                            "the index does not provide a verified page size for prefix sorting"
+                                .into(),
+                    };
+                    continue;
+                };
+                if let Some((fetch, budget)) = prefix_budget
+                    && fetch.saturating_add(equal_key_rows) > budget
+                {
+                    decline = OrderedIndexDecline::UnsupportedScan {
+                        column: column.clone(),
+                        reason: "the B-tree cannot bound tied rows within the prefix sort budget"
+                            .into(),
+                    };
+                    continue;
+                }
             }
 
             let is_better = best_candidate.as_ref().is_none_or(|prev| {
@@ -759,7 +832,7 @@ impl Scanner {
                 Arc::new(chosen.exec)
             };
             filter_plan.disable_refine();
-            return Ok(plan);
+            return Ok(OrderedRead { plan, prefix_fetch });
         }
 
         if matches!(decline, OrderedIndexDecline::NoIndex { .. }) {
@@ -779,6 +852,64 @@ impl Scanner {
             }
         }
         Err(decline)
+    }
+
+    /// Skip metadata and index reads when the suffix take is unlikely to beat
+    /// a sequential Top-K scan. For eligible scans, return the combined budget
+    /// for the number of fetched rows and rows tied at the final key.
+    fn auto_prefix_budget(
+        &self,
+        orderings: &[ColumnOrdering],
+        filter_plan: &FilterPlan,
+        fetch: usize,
+    ) -> Result<u64, OrderedIndexDecline> {
+        // On small tables sequential scans can be cheaper than opening the
+        // index even for a very small page.
+        const MIN_DATASET_ROWS: usize = 100_001;
+        // Leave room for additional random I/O and decoding during the suffix
+        // take. A filtered plan needs its own estimate of qualifying rows.
+        const ROWS_PER_CANDIDATE: usize = 16;
+        const MAX_CANDIDATES: usize = 1_000_000;
+        let column = &orderings[0].column_name;
+        let decline = |reason: &'static str| OrderedIndexDecline::UnsupportedScan {
+            column: column.clone(),
+            reason: reason.into(),
+        };
+        let expr = &filter_plan.expr_filter_plan;
+        if expr.full_expr.is_some()
+            || expr.index_query.is_some()
+            || filter_plan.query_filter.is_some()
+            || filter_plan.post_materialization_expr().is_some()
+        {
+            return Err(decline(
+                "automatic prefix sorting requires an unfiltered scan",
+            ));
+        }
+        let rows = self
+            .dataset
+            .fragments()
+            .iter()
+            .try_fold(0_usize, |rows, fragment| {
+                rows.checked_add(fragment.num_rows()?)
+            })
+            .unwrap_or_default();
+        let budget = (rows / ROWS_PER_CANDIDATE).min(MAX_CANDIDATES);
+        if rows < MIN_DATASET_ROWS || fetch > budget {
+            return Err(decline(
+                "the dataset is too small for the requested prefix sort fetch",
+            ));
+        }
+        let schema = self.dataset.schema();
+        if !orderings.iter().all(|ordering| {
+            schema.fields.iter().any(|field| {
+                field.name == ordering.column_name && field.data_type().primitive_width().is_some()
+            })
+        }) {
+            return Err(decline(
+                "automatic prefix sorting requires fixed-width sort columns",
+            ));
+        }
+        Ok(budget as u64)
     }
 
     async fn is_ordered_index(&self, column: &str, index: &IndexMetadata) -> crate::Result<bool> {
@@ -1331,14 +1462,6 @@ mod tests {
     #[case::offset_plus_limit_overflows(|scanner: &mut Scanner| {
         scanner.limit(Some(i64::MAX), Some(i64::MAX)).unwrap();
     }, "column 'ts' cannot be read in key order from an index because offset 9223372036854775807 plus limit 9223372036854775807 overflows the number of rows the read can fetch")]
-    #[case::two_order_columns(|scanner: &mut Scanner| {
-        scanner
-            .order_by(Some(vec![
-                ColumnOrdering::asc_nulls_last("ts".into()),
-                ColumnOrdering::asc_nulls_last("id".into()),
-            ]))
-            .unwrap();
-    }, "the scan orders by 2 columns (ts, id), and an ordered index read serves one")]
     #[case::unindexed_order_column(|scanner: &mut Scanner| {
         scanner
             .order_by(Some(vec![ColumnOrdering::asc_nulls_last("v".into())]))
@@ -1392,6 +1515,206 @@ mod tests {
             reason_prefix: reason,
         };
         assert_ordered_read(&dataset, configure, expect).await;
+    }
+
+    #[rstest]
+    #[case::descending(None, false)]
+    #[case::nulls_first_with_mask(Some("cat = 1"), true)]
+    #[tokio::test]
+    async fn test_required_ordered_read_sorts_equal_prefixes(
+        #[case] filter: Option<&str>,
+        #[case] nulls_first: bool,
+    ) {
+        let tied_rows = |ids: Range<i32>| {
+            let ids = ids.rev().collect::<Vec<_>>();
+            arrow_array::record_batch!(
+                (
+                    "ts",
+                    Int32,
+                    ids.iter()
+                        .map(|i| (i % 3 != 0).then_some(i % 3))
+                        .collect::<Vec<_>>()
+                ),
+                ("cat", Int32, ids.iter().map(|i| i % 2).collect::<Vec<_>>()),
+                ("id", Int32, ids.clone()),
+                (
+                    "payload",
+                    Utf8,
+                    ids.iter().map(|i| format!("row_{i}")).collect::<Vec<_>>()
+                )
+            )
+            .unwrap()
+        };
+        let first = tied_rows(0..48);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(first.clone())], first.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let params = btree().with_params(&BTreeParameters {
+            zone_size: Some(4),
+            range_id: None,
+        });
+        dataset
+            .create_index(
+                &["ts"],
+                IndexType::BTree,
+                Some(INDEX.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        if filter.is_some() {
+            dataset
+                .create_index(
+                    &["cat"],
+                    IndexType::Bitmap,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+        let second = tied_rows(48..96);
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(second.clone())], second.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let configure = |scan: &mut Scanner| {
+            scan.project(&["payload"]).unwrap();
+            scan.order_by(Some(vec![
+                ColumnOrdering {
+                    ascending: false,
+                    nulls_first,
+                    column_name: "ts".into(),
+                },
+                ColumnOrdering::asc_nulls_last("id".into()),
+            ]))
+            .unwrap()
+            .limit(Some(7), Some(3))
+            .unwrap();
+            scan.batch_size(4);
+            if let Some(filter) = filter {
+                scan.filter(filter).unwrap();
+            }
+        };
+
+        let mut scanner = dataset.scan();
+        configure(&mut scanner);
+        let error = scanner
+            .ordered_index(OrderedIndexMode::Required)
+            .explain_plan(true)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("covers 1 of the dataset's 2 fragments"),
+            "{error}"
+        );
+
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let (plan, actual) = scan(&dataset, &configure, OrderedIndexMode::Required).await;
+        assert!(plan.contains("SortExec: TopK(fetch=10)"), "{plan}");
+        assert!(plan.contains("sort_prefix=[ts@0 DESC"), "{plan}");
+        let scan_line = plan
+            .lines()
+            .find(|line| line.contains("OrderedIndexScan:"))
+            .unwrap();
+        assert!(!scan_line.contains("fetch="), "{plan}");
+        assert!(scan_line.contains("segments=2"), "{plan}");
+        let (baseline, expected) = scan(&dataset, &configure, OrderedIndexMode::Off).await;
+        assert!(!baseline.contains("sort_prefix="), "{baseline}");
+        assert_eq!(actual.num_rows(), 7);
+        assert_eq!(actual, expected);
+        let (auto, rows) = scan(&dataset, &configure, OrderedIndexMode::Auto).await;
+        assert_eq!(auto, baseline);
+        assert_eq!(rows, expected);
+    }
+
+    #[rstest]
+    #[case::coarse(false, true)]
+    #[case::large_interior_group(true, false)]
+    #[tokio::test]
+    async fn test_auto_prefix_topk_respects_tie_budget(
+        #[case] skewed: bool,
+        #[case] uses_index: bool,
+    ) {
+        let ids = (0..102_400_i32).rev().collect::<Vec<_>>();
+        let timestamps = ids
+            .iter()
+            .map(|&id| {
+                if !skewed {
+                    id / 63
+                } else if id < 1024 {
+                    0
+                } else if id < 101_376 {
+                    1
+                } else {
+                    2
+                }
+            })
+            .collect::<Vec<_>>();
+        let batch =
+            arrow_array::record_batch!(("ts", Int32, timestamps), ("id", Int32, ids)).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 32_768,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = btree().with_params(&BTreeParameters {
+            zone_size: Some(512),
+            range_id: None,
+        });
+        dataset
+            .create_index(
+                &["ts"],
+                IndexType::BTree,
+                Some(INDEX.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let configure = |scan: &mut Scanner| {
+            scan.order_by(Some(vec![
+                ColumnOrdering::desc_nulls_last("ts".into()),
+                ColumnOrdering::asc_nulls_last("id".into()),
+            ]))
+            .unwrap()
+            .limit(Some(10), Some(1_100))
+            .unwrap();
+        };
+        let (auto, actual) = scan(&dataset, &configure, OrderedIndexMode::Auto).await;
+        let (off, expected) = scan(&dataset, &configure, OrderedIndexMode::Off).await;
+        assert_eq!(actual, expected);
+        assert_eq!(auto.contains("OrderedIndexScan:"), uses_index, "{auto}");
+        assert_eq!(
+            auto.contains("sort_prefix=[ts@0 DESC"),
+            uses_index,
+            "{auto}"
+        );
+        if !uses_index {
+            assert_eq!(auto, off);
+        }
     }
 
     #[tokio::test]
@@ -1658,6 +1981,32 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_ordered_stable_rows_declines_multiple_sort_keys() {
+        let dataset = dataset(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .await;
+        assert_ordered_read(
+            &dataset,
+            |scanner| {
+                scanner
+                    .order_by(Some(vec![
+                        ColumnOrdering::desc_nulls_last("ts".into()),
+                        ColumnOrdering::asc_nulls_last("id".into()),
+                    ]))
+                    .unwrap()
+                    .limit(Some(10), Some(3))
+                    .unwrap();
+            },
+            Expect::Sort {
+                reason_prefix: "the scan orders by 2 columns (ts, id), and an ordered index read serves one",
+            },
+        )
+        .await;
     }
 
     #[tokio::test]

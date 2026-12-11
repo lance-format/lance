@@ -910,9 +910,8 @@ impl<'a> CleanupTask<'a> {
         if let Some(rules) = &operation.retention_policy {
             validate_retention_policy(rules)?;
         }
-        // Cleanup keeps every version numbered at or above the one it reads from.
-        // Detached versions have the high bit set, so from a detached checkout every
-        // attached version, the latest included, could expire.
+        operation.dataset.ensure_published()?;
+        // Detached versions have the high bit set, so every attached version could expire.
         let read_version = operation.dataset.version().version;
         if is_detached_version(read_version) {
             return Err(Error::invalid_input(format!(
@@ -3572,6 +3571,7 @@ mod tests {
     use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
+    #[cfg(any(feature = "aws", feature = "azure"))]
     use lance_io::object_store::storage_options::StorageOptionsAccessor;
     use lance_io::object_store::{
         ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
@@ -3767,7 +3767,7 @@ mod tests {
         latency: Duration,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl object_store::ObjectStore for BulkDeleteStore {
         async fn put_opts(
             &self,
@@ -8672,7 +8672,7 @@ mod tests {
         answers_before_finalizing: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ExternalManifestStore for IdentifiedStore {
         async fn get(&self, _base_uri: &str, version: u64) -> Result<String> {
             self.rows

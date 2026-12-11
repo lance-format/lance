@@ -11,6 +11,162 @@ use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_io::object_store::ObjectStoreParams;
 
 #[rstest]
+#[case::current(false)]
+#[case::stale(true)]
+#[tokio::test]
+async fn test_remap_segments_after_concurrent_update(#[case] is_stale: bool) {
+    let mut batches = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int32Type>())
+        .col("value", lance_datagen::array::step::<Int32Type>())
+        .col("other", lance_datagen::array::step::<Int32Type>())
+        .col(
+            "vec",
+            lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(8)),
+        )
+        .into_reader_rows(RowCount::from(200), BatchCount::from(2));
+    let batch = batches.next().unwrap().unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::ZoneMap,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let options = CompactionOptions {
+        defer_index_remap: true,
+        ..Default::default()
+    };
+
+    // The first deferred compaction must itself rebase over an update.
+    let mut compactor = dataset.clone();
+    UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id % 5 = 0")
+        .unwrap()
+        .set("value", "-1")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    compact_files(&mut compactor, options.clone(), None)
+        .await
+        .unwrap();
+    let mut dataset = compactor;
+    let batch = batches.next().unwrap().unwrap().slice(0, 100);
+    dataset
+        .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
+        .await
+        .unwrap();
+    if dataset.frag_reuse_index().await.unwrap().is_some() {
+        remapping::remap_column_index(&mut dataset, &["id"], None)
+            .await
+            .unwrap();
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+    }
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    compact_files(&mut dataset, options, None).await.unwrap();
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id % 5 = 0")
+        .unwrap()
+        .set("other", "-1")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut dataset = (*updated.new_dataset).clone();
+    dataset.optimize_indices(&Default::default()).await.unwrap();
+    let segments = load_all_indices(&dataset).await.unwrap();
+    let segments = segments
+        .iter()
+        .filter(|index| index.name == "vec_idx")
+        .collect::<Vec<_>>();
+    assert_eq!(segments.len(), 2);
+
+    let mut remapper = dataset.clone();
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id % 5 = 0")
+        .unwrap()
+        .set("value", "-2")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let current_segments = load_all_indices(&updated.new_dataset).await.unwrap();
+    assert!(
+        current_segments
+            .iter()
+            .all(|index| index.uuid != segments[1].uuid),
+        "the update removes the empty delta before the remap rebases"
+    );
+    if !is_stale {
+        remapper = (*updated.new_dataset).clone();
+    }
+    remapping::remap_column_index(&mut remapper, &["vec"], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        remapper.manifest.version,
+        updated.new_dataset.manifest.version + 1,
+        "only the surviving segment needs a remap commit"
+    );
+    let segments_after = load_all_indices(&remapper).await.unwrap();
+    assert_eq!(
+        segments_after
+            .iter()
+            .filter(|index| index.name == "vec_idx")
+            .count(),
+        1
+    );
+    assert!(
+        segments
+            .iter()
+            .all(|before| segments_after.iter().all(|after| before.uuid != after.uuid)),
+        "the surviving segment is remapped and the empty delta stays removed"
+    );
+    cleanup_frag_reuse_index(&mut remapper).await.unwrap();
+    assert_eq!(remapper.count_rows(None).await.unwrap(), 300);
+    assert_eq!(
+        remapper
+            .count_rows(Some("value = -2".into()))
+            .await
+            .unwrap(),
+        60,
+        "the concurrent update must survive the remap"
+    );
+    let query = vec![0.0; 8];
+    assert_eq!(
+        exact_knn_ids(&remapper, &query, 10, true).await,
+        exact_knn_ids(&remapper, &query, 10, false).await,
+        "IVF_FLAT must retain exact recall after remapping and cleanup"
+    );
+}
+
+#[rstest]
 #[case::missing_lookup(false)]
 #[case::read_failure_after_planning(true)]
 #[tokio::test]

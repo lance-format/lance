@@ -8,9 +8,9 @@ use crate::dataset::{DatasetBuilder, ReadParams, WriteParams};
 use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use arrow_array::{RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema;
-use async_trait::async_trait;
 use futures::stream::BoxStream;
 use lance_core::utils::tempfile::TempStdDir;
+use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
 use lance_io::object_store::{
     ChainedWrappingObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,

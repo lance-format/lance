@@ -23,7 +23,6 @@ use crate::{
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
 use arrow_schema::{Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::{
@@ -55,6 +54,7 @@ use lance_datafusion::{
         SCALAR_INDEX_SER_TIME_METRIC,
     },
 };
+use lance_derive::async_trait;
 use lance_index::{
     Index, IndexType,
     metrics::MetricsCollector,

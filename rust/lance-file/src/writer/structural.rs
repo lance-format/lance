@@ -194,6 +194,18 @@ impl Drop for PoisonOnDrop {
     }
 }
 
+#[derive(Debug)]
+enum GlobalBufferPlacement {
+    Written { position: u64, len: u64 },
+    TailPending(Bytes),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveGboStream {
+    start: u64,
+    len: u64,
+}
+
 /// Writes the structural page and metadata representation used by v2.1+.
 ///
 /// This component does not choose a file version, field encoding strategy, or
@@ -205,7 +217,8 @@ pub struct StructuralFileSink {
     poisoned: Arc<AtomicBool>,
     column_metadata: Vec<pbfile::ColumnMetadata>,
     num_columns: u32,
-    global_buffers: Vec<(u64, u64)>,
+    global_buffers: Vec<GlobalBufferPlacement>,
+    active_gbo_stream: Option<ActiveGboStream>,
     page_spill: Option<PageSpillState>,
     page_buffer_tail: Option<PageBufferTail>,
 }
@@ -219,9 +232,31 @@ impl StructuralFileSink {
             column_metadata: Vec::new(),
             num_columns: 0,
             global_buffers: Vec::new(),
+            active_gbo_stream: None,
             page_spill: None,
             page_buffer_tail: None,
         }
+    }
+
+    pub fn check_no_active_gbo_stream(&self) -> Result<()> {
+        if self.active_gbo_stream.is_some() {
+            return Err(Error::invalid_input(
+                "cannot perform writer operation while a streamed global buffer is still open"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn align_to_64(&mut self) -> Result<u64> {
+        const ZERO_PADDING: [u8; PAGE_BUFFER_ALIGNMENT] = [0; PAGE_BUFFER_ALIGNMENT];
+        let position = self.current_position().await?;
+        let padding = (PAGE_BUFFER_ALIGNMENT - position as usize % PAGE_BUFFER_ALIGNMENT)
+            % PAGE_BUFFER_ALIGNMENT;
+        if padding > 0 {
+            self.write_raw(&ZERO_PADDING[..padding]).await?;
+        }
+        self.current_position().await
     }
 
     pub fn is_poisoned(&self) -> bool {
@@ -329,6 +364,7 @@ impl StructuralFileSink {
     }
 
     pub async fn write_page(&mut self, encoded_page: EncodedPage) -> Result<()> {
+        self.check_no_active_gbo_stream()?;
         let codec = match &encoded_page.description {
             PageEncoding::Planar(layout) => layout
                 .values
@@ -403,6 +439,7 @@ impl StructuralFileSink {
         &mut self,
         mut encoding_tasks: FuturesOrdered<EncodeTask>,
     ) -> Result<()> {
+        self.check_no_active_gbo_stream()?;
         let guard = self.arm_poison_guard()?;
         // Encoding futures can already own work in the shared CPU pool.
         // Dropping them on the first error would detach that work. Stop writes
@@ -439,6 +476,7 @@ impl StructuralFileSink {
         position: u64,
         buffer: &[u8],
     ) -> Result<()> {
+        self.check_no_active_gbo_stream()?;
         self.write_aligned_buffer(buffer).await?;
         let metadata = &mut self.column_metadata[column_index];
         metadata.buffer_offsets.push(position);
@@ -451,10 +489,64 @@ impl StructuralFileSink {
     }
 
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
-        let position = self.current_position().await?;
+        self.check_no_active_gbo_stream()?;
+        let position = self.align_to_64().await?;
         let len = buffer.len() as u64;
         self.write_aligned_buffer(&buffer).await?;
-        self.global_buffers.push((position, len));
+        self.global_buffers
+            .push(GlobalBufferPlacement::Written { position, len });
+        Ok(self.global_buffers.len() as u32)
+    }
+
+    pub fn add_tail_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
+        self.check_not_poisoned()?;
+        self.check_no_active_gbo_stream()?;
+        self.global_buffers
+            .push(GlobalBufferPlacement::TailPending(buffer));
+        Ok(self.global_buffers.len() as u32)
+    }
+
+    pub async fn begin_global_buffer_stream(&mut self) -> Result<u64> {
+        self.check_not_poisoned()?;
+        self.check_no_active_gbo_stream()?;
+        let start = self.align_to_64().await?;
+        self.active_gbo_stream = Some(ActiveGboStream { start, len: 0 });
+        Ok(start)
+    }
+
+    pub async fn write_global_buffer_chunk(&mut self, bytes: &[u8]) -> Result<()> {
+        self.check_not_poisoned()?;
+        if self.active_gbo_stream.is_none() {
+            return Err(Error::invalid_input(
+                "write_global_buffer_chunk called without an active global buffer stream"
+                    .to_string(),
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.write_raw(bytes).await?;
+        if let Some(stream) = &mut self.active_gbo_stream {
+            stream.len = stream.len.checked_add(bytes.len() as u64).ok_or_else(|| {
+                Error::invalid_input("streamed global buffer length overflows u64".to_string())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub async fn finish_global_buffer_stream(&mut self) -> Result<u32> {
+        self.check_not_poisoned()?;
+        let stream = self.active_gbo_stream.take().ok_or_else(|| {
+            Error::invalid_input(
+                "finish_global_buffer_stream called without an active global buffer stream"
+                    .to_string(),
+            )
+        })?;
+        self.align_to_64().await?;
+        self.global_buffers.push(GlobalBufferPlacement::Written {
+            position: stream.start,
+            len: stream.len,
+        });
         Ok(self.global_buffers.len() as u32)
     }
 
@@ -465,6 +557,7 @@ impl StructuralFileSink {
     }
 
     pub(crate) async fn flush_page_buffer_tail(&mut self) -> Result<()> {
+        self.check_no_active_gbo_stream()?;
         let mut pos = self.current_position().await?;
         let guard = self.arm_poison_guard()?;
         if let Some(tail) = &mut self.page_buffer_tail {
@@ -479,13 +572,28 @@ impl StructuralFileSink {
         &mut self,
         descriptor: pb::FileDescriptor,
     ) -> Result<Vec<(u64, u64)>> {
+        self.check_not_poisoned()?;
+        self.check_no_active_gbo_stream()?;
         let descriptor_bytes = descriptor.encode_to_vec();
         let descriptor_len = descriptor_bytes.len() as u64;
-        let descriptor_position = self.current_position().await?;
+        let descriptor_position = self.align_to_64().await?;
         self.write_raw(&descriptor_bytes).await?;
-        let mut offsets = Vec::with_capacity(1 + self.global_buffers.len());
+        let entries = std::mem::take(&mut self.global_buffers);
+        let mut offsets = Vec::with_capacity(1 + entries.len());
         offsets.push((descriptor_position, descriptor_len));
-        offsets.append(&mut self.global_buffers);
+        for entry in entries {
+            match entry {
+                GlobalBufferPlacement::Written { position, len } => {
+                    offsets.push((position, len));
+                }
+                GlobalBufferPlacement::TailPending(buffer) => {
+                    let position = self.align_to_64().await?;
+                    let len = buffer.len() as u64;
+                    self.write_raw(&buffer).await?;
+                    offsets.push((position, len));
+                }
+            }
+        }
         Ok(offsets)
     }
 
@@ -556,14 +664,8 @@ impl StructuralFileSink {
     }
 
     pub async fn write_external_buffer(&mut self, bytes: &[u8]) -> Result<(u64, u64)> {
-        const ZERO_PADDING: [u8; PAGE_BUFFER_ALIGNMENT] = [0; PAGE_BUFFER_ALIGNMENT];
-        let position = self.current_position().await?;
-        let padding = (PAGE_BUFFER_ALIGNMENT - position as usize % PAGE_BUFFER_ALIGNMENT)
-            % PAGE_BUFFER_ALIGNMENT;
-        if padding > 0 {
-            self.write_raw(&ZERO_PADDING[..padding]).await?;
-        }
-        let start = self.current_position().await?;
+        self.check_no_active_gbo_stream()?;
+        let start = self.align_to_64().await?;
         self.write_raw(bytes).await?;
         Ok((start, bytes.len() as u64))
     }
@@ -883,6 +985,7 @@ impl EncodingPipeline {
         pages_pending: bool,
         eager: bool,
     ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
+        sink.check_no_active_gbo_stream()?;
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
             batch.num_rows(),
@@ -954,6 +1057,7 @@ impl EncodingPipeline {
         array: ArrayRef,
         sink: &mut StructuralFileSink,
     ) -> Result<()> {
+        sink.check_no_active_gbo_stream()?;
         let schema = self.schema.as_ref().ok_or_else(|| {
             Error::invalid_input_source(
                 "write_column requires the writer to be created with an explicit schema".into(),
@@ -1002,6 +1106,7 @@ impl EncodingPipeline {
     }
 
     pub async fn flush(&mut self, sink: &mut StructuralFileSink) -> Result<()> {
+        sink.check_no_active_gbo_stream()?;
         let mut external_buffers =
             OutOfLineBuffers::new(sink.tell().await?, PAGE_BUFFER_ALIGNMENT as u64);
         let encoding_tasks = self
@@ -1022,6 +1127,7 @@ impl EncodingPipeline {
     }
 
     pub async fn finish_encoders(&mut self, sink: &mut StructuralFileSink) -> Result<()> {
+        sink.check_no_active_gbo_stream()?;
         if self.field_encoders.is_empty() {
             return Ok(());
         }
@@ -1672,7 +1778,7 @@ mod eager_tests {
 
         use arrow_array::{Int32Array, RecordBatch};
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-        use async_trait::async_trait;
+        use lance_derive::async_trait;
         use lance_io::object_writer::WriteResult;
         use lance_io::traits::Writer as ObjectWriterTrait;
         use tokio::io::AsyncWrite;
@@ -1777,7 +1883,7 @@ mod eager_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::task::{Context, Poll};
 
-        use async_trait::async_trait;
+        use lance_derive::async_trait;
         use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
         use lance_io::traits::Writer as ObjectWriterTrait;
@@ -1922,7 +2028,7 @@ mod eager_tests {
 
         use arrow_array::Int32Array;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-        use async_trait::async_trait;
+        use lance_derive::async_trait;
         use lance_io::object_store::ObjectStore;
         use lance_io::object_writer::WriteResult;
         use lance_io::traits::Writer as ObjectWriterTrait;

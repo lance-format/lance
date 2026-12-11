@@ -16,6 +16,7 @@ arrow = { workspace = true, features = ["ffi"] }
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-schema.workspace = true
 async-trait.workspace = true
+lance-derive.workspace = true
 datafusion-common.workspace = true
 datafusion-execution.workspace = true
 datafusion-expr.workspace = true

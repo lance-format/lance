@@ -121,7 +121,7 @@ impl TencentStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for TencentStoreProvider {
     fn calculate_object_store_prefix(
         &self,
@@ -289,7 +289,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct RotatingCosCredentials(AtomicUsize);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl StorageOptionsProvider for RotatingCosCredentials {
         async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
             let mut options = vended_options();

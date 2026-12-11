@@ -101,7 +101,7 @@ pub struct ShufflePartitionWindowPlan {
     pub estimated_decoded_bytes: usize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 /// A reader that can read the shuffled partitions.
 pub trait ShuffleReader: Send + Sync {
     /// Read a partition by partition_id
@@ -185,7 +185,7 @@ pub trait ShuffleReader: Send + Sync {
     fn total_loss(&self) -> Option<f64>;
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 /// A shuffler that can shuffle the incoming stream of record batches into IVF partitions.
 /// Returns a IvfShuffleReader that can be used to read the shuffled partitions.
 pub trait Shuffler: Send + Sync {
@@ -280,7 +280,7 @@ impl IvfShuffler {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl Shuffler for IvfShuffler {
     async fn shuffle(
         &self,
@@ -443,7 +443,7 @@ impl IvfShufflerReader {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ShuffleReader for IvfShufflerReader {
     async fn read_partition(
         &self,
@@ -537,7 +537,7 @@ impl ShuffleReader for IvfShufflerReader {
 
 pub struct EmptyReader;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ShuffleReader for EmptyReader {
     async fn read_partition(
         &self,
@@ -855,7 +855,7 @@ fn sort_to_interleave_indices(
     Ok((interleave_indices, partition_counts))
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl Shuffler for TwoFileShuffler {
     async fn shuffle(
         &self,
@@ -2058,7 +2058,7 @@ where
     Ok((partition_batches, materialized_decoded_bytes))
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ShuffleReader for TwoFileShuffleReader {
     async fn read_partition(
         &self,

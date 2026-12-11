@@ -13,12 +13,12 @@ use std::{
 
 use arrow_array::{RecordBatchIterator, RecordBatchReader};
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use async_trait::async_trait;
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt, stream::BoxStream};
 use lance_arrow::RecordBatchExt;
 use lance_core::deepsize::{Context, DeepSizeOf};
+use lance_derive::async_trait;
 pub use lance_encoding::decoder::FilterExpression;
 use lance_encoding::{
     EncodingsIo,
@@ -63,6 +63,9 @@ mod read_estimate;
 pub(crate) mod single_get;
 pub(crate) mod structural;
 
+#[cfg(test)]
+mod blocking_list_tests;
+
 pub use read_estimate::{ReadEstimate, ReadEstimates};
 
 /// Default chunk size for reading large pages (8MiB)
@@ -80,7 +83,7 @@ pub struct BufferDescriptor {
 }
 
 impl BufferDescriptor {
-    fn checked_range(&self, buffer_index: usize, file_len: u64) -> Result<Range<u64>> {
+    pub(crate) fn checked_range(&self, buffer_index: usize, file_len: u64) -> Result<Range<u64>> {
         let end = self.position.checked_add(self.size).ok_or_else(|| {
             Error::invalid_input_source(
                 format!(
@@ -643,7 +646,7 @@ pub(crate) struct RawFileMetadata {
     pub retained_global_buffers: BTreeMap<u32, Bytes>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Footer {
     #[allow(dead_code)]
     pub column_meta_start: u64,
@@ -1000,7 +1003,7 @@ impl FileReader {
 
     // Checks to make sure the footer is written correctly and returns the
     // position of the file descriptor (which comes from the footer)
-    fn decode_footer(footer_bytes: &Bytes) -> Result<Footer> {
+    pub(crate) fn decode_footer(footer_bytes: &Bytes) -> Result<Footer> {
         let len = footer_bytes.len();
         if len < FOOTER_LEN {
             return Err(Error::invalid_input(format!(
@@ -1041,7 +1044,7 @@ impl FileReader {
     ///
     /// A footer is read from the file, so none of its offsets can be trusted.  A valid
     /// file lays out `[data][column metadata][CMO table][GBO table][footer]`.
-    fn validate_footer(footer: &Footer, file_len: u64) -> Result<()> {
+    pub(crate) fn validate_footer(footer: &Footer, file_len: u64) -> Result<()> {
         if footer.column_meta_start > footer.column_meta_offsets_start {
             return Err(Error::corrupt_file_named(
                 "footer",
@@ -1093,7 +1096,6 @@ impl FileReader {
         column_metadata_bytes: Bytes,
         footer: &Footer,
     ) -> Result<Vec<pbfile::ColumnMetadata>> {
-        let column_metadata_start = footer.column_meta_start;
         // cmo == column_metadata_offsets
         let cmo_table_size = 16 * footer.num_columns as usize;
         if column_metadata_bytes.len() < cmo_table_size {
@@ -1105,14 +1107,41 @@ impl FileReader {
             )));
         }
         let cmo_table = column_metadata_bytes.slice(column_metadata_bytes.len() - cmo_table_size..);
+        Self::decode_column_metadata_from_parts(&column_metadata_bytes, cmo_table, footer)
+    }
+
+    pub(crate) fn decode_column_metadata_from_parts(
+        column_metadata_bytes: &[u8],
+        cmo_table: Bytes,
+        footer: &Footer,
+    ) -> Result<Vec<pbfile::ColumnMetadata>> {
+        let column_metadata_start = footer.column_meta_start;
         let column_metadata_offsets = Self::decode_cmo_table(cmo_table, footer)?;
 
         column_metadata_offsets
             .iter()
             .map(|(position, length)| {
                 let normalized_position =
-                    (*position - column_metadata_start) as usize;
-                let normalized_end = normalized_position + (*length as usize);
+                    usize::try_from(*position - column_metadata_start).map_err(|_| {
+                        Error::corrupt_file_named(
+                            "column_metadata",
+                            "Column metadata position exceeds usize::MAX",
+                        )
+                    })?;
+                let normalized_len = usize::try_from(*length).map_err(|_| {
+                    Error::corrupt_file_named(
+                        "column_metadata",
+                        "Column metadata length exceeds usize::MAX",
+                    )
+                })?;
+                let normalized_end = normalized_position
+                    .checked_add(normalized_len)
+                    .ok_or_else(|| {
+                        Error::corrupt_file_named(
+                            "column_metadata",
+                            "Column metadata end overflows usize",
+                        )
+                    })?;
                 if normalized_end > column_metadata_bytes.len() {
                     return Err(Error::corrupt_file_named(
                         "column_metadata",
@@ -1129,7 +1158,7 @@ impl FileReader {
             .collect::<Result<Vec<_>>>()
     }
 
-    fn decode_cmo_table(cmo_table: Bytes, footer: &Footer) -> Result<Arc<[(u64, u64)]>> {
+    pub(crate) fn decode_cmo_table(cmo_table: Bytes, footer: &Footer) -> Result<Arc<[(u64, u64)]>> {
         let expected_size = 16 * footer.num_columns as usize;
         if cmo_table.len() != expected_size {
             return Err(Error::invalid_input(format!(
@@ -1205,7 +1234,10 @@ impl FileReader {
         }
     }
 
-    fn do_decode_gbo_table(gbo_bytes: &Bytes, footer: &Footer) -> Result<Vec<BufferDescriptor>> {
+    pub(crate) fn do_decode_gbo_table(
+        gbo_bytes: &Bytes,
+        footer: &Footer,
+    ) -> Result<Vec<BufferDescriptor>> {
         let mut global_bufs_cursor = Cursor::new(gbo_bytes);
 
         let expected_bytes = (footer.num_global_buffers as usize)
@@ -1244,7 +1276,7 @@ impl FileReader {
         Ok(global_buffers)
     }
 
-    fn validate_gbo_table(
+    pub(crate) fn validate_gbo_table(
         gbo_table: &[BufferDescriptor],
         file_len: u64,
         version: ConcreteFileVersion,
@@ -1277,7 +1309,7 @@ impl FileReader {
         Ok(gbo_table)
     }
 
-    fn decode_schema(
+    pub(crate) fn decode_schema(
         schema_bytes: Bytes,
         version: ConcreteFileVersion,
     ) -> Result<(u64, lance_core::datatypes::Schema)> {

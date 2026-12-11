@@ -491,11 +491,11 @@ pub(crate) mod tests {
     use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
     use arrow_schema::{DataType, Field, Schema};
-    use async_trait::async_trait;
     use futures::future::BoxFuture;
     use lance_core::ROW_ADDR;
     use lance_core::utils::address::RowAddress;
     use lance_datagen::Dimension;
+    use lance_derive::async_trait;
     use lance_index::IndexType;
     use lance_index::frag_reuse::FragReuseVersion;
     use lance_index::scalar::ScalarIndexParams;

@@ -166,8 +166,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use async_trait::async_trait;
     use futures::{TryStreamExt, stream::BoxStream};
+    use lance_derive::async_trait;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
         PutMultipartOptions, PutPayload, PutResult, Result as OSResult, memory::InMemory,

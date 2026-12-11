@@ -1,0 +1,23 @@
+[package]
+name = "lance-index-utils"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Utilities shared between Lance index implementations"
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lance-index-core.workspace = true
+lance-select.workspace = true
+
+[dev-dependencies]
+roaring.workspace = true
+rstest.workspace = true
+
+[lints]
+workspace = true

@@ -12,9 +12,10 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
+use arrow_array::UInt32Array;
 use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::{Error, Result};
 
@@ -94,7 +95,42 @@ pub struct SearchAfterConfig<'a> {
 /// In standard mode (`search_after.is_none()`), `tie_key` is `posting_doc_id`,
 /// matching Lucene's `(score DESC, doc_id ASC)`. In search-after mode, `tie_key`
 /// is the resolved canonical snapshot `_rowaddr`, matching `(score DESC, _rowaddr ASC)`.
-type TopKHeap = BinaryHeap<Reverse<(ScoredDoc, Reverse<u64>, u64, u32, u32)>>;
+type TopKHeap = BinaryHeap<Reverse<HeapCandidate>>;
+
+struct HeapCandidate {
+    document: ScoredDoc,
+    tie_key: u64,
+    posting_doc_id: u64,
+    doc_length: u32,
+    frequency_slot: u32,
+}
+
+impl Ord for HeapCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.document
+            .score
+            .cmp(&other.document.score)
+            .then_with(|| other.tie_key.cmp(&self.tie_key))
+            .then_with(|| other.document.doc_index.cmp(&self.document.doc_index))
+            .then_with(|| self.posting_doc_id.cmp(&other.posting_doc_id))
+            .then_with(|| self.doc_length.cmp(&other.doc_length))
+            .then_with(|| self.frequency_slot.cmp(&other.frequency_slot))
+    }
+}
+
+impl PartialOrd for HeapCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for HeapCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for HeapCandidate {}
 
 /// Reusable (term, freq) storage for live heap candidates. Replacing the k-th
 /// result reuses its slot and retained `Vec` capacity, so memory stays bounded
@@ -185,6 +221,7 @@ pub(super) struct TopKCollector<'a> {
     heap: TopKHeap,
     frequency_slots: FrequencySlots,
     search_after: Option<SearchAfterConfig<'a>>,
+    tiebreak_coordinates: &'a [UInt32Array],
     scratch: Option<MemoryReservation>,
     results: Option<&'a MemoryReservation>,
 }
@@ -192,13 +229,14 @@ pub(super) struct TopKCollector<'a> {
 impl<'a> TopKCollector<'a> {
     #[cfg(test)]
     pub(super) fn new(limit: usize, initial_capacity: usize) -> Self {
-        Self::new_with_search_after(limit, initial_capacity, None, None, None)
+        Self::new_with_search_after(limit, initial_capacity, None, &[], None, None)
     }
 
     pub(super) fn new_with_search_after(
         limit: usize,
         initial_capacity: usize,
         search_after: Option<SearchAfterConfig<'a>>,
+        tiebreak_coordinates: &'a [UInt32Array],
         memory: Option<&FtsSearchMemory>,
         results: Option<&'a MemoryReservation>,
     ) -> Self {
@@ -215,6 +253,7 @@ impl<'a> TopKCollector<'a> {
             heap: BinaryHeap::with_capacity(capacity),
             frequency_slots: FrequencySlots::with_capacity(capacity),
             search_after,
+            tiebreak_coordinates,
             scratch,
             results,
         }
@@ -259,18 +298,26 @@ impl<'a> TopKCollector<'a> {
             posting_doc_id
         };
 
+        let coordinates = || {
+            self.tiebreak_coordinates
+                .iter()
+                .map(|col| col.value(posting_doc_id as usize))
+        };
         let frequency_slot = if self.heap.len() == self.limit {
             let Some(worst) = self.heap.peek() else {
                 return Err(Error::internal(
                     "FTS top-k heap is empty while its nonzero limit is reached",
                 ));
             };
-            let kth_score = worst.0.0.score.0;
-            let kth_tie = worst.0.1.0;
+            let kth_score = worst.0.document.score.0;
+            let kth_tie = worst.0.tie_key;
             let beats_worst = if self.search_after.is_some() {
                 match doc.score.0.total_cmp(&kth_score) {
                     std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => tie_key < kth_tie,
+                    std::cmp::Ordering::Equal => tie_key
+                        .cmp(&kth_tie)
+                        .then_with(|| coordinates().cmp(worst.0.document.doc_index.iter().copied()))
+                        .is_lt(),
                     std::cmp::Ordering::Less => false,
                 }
             } else {
@@ -281,27 +328,37 @@ impl<'a> TopKCollector<'a> {
             if !beats_worst {
                 return Ok(false);
             }
-            let Some(Reverse((_, _, _, _, frequency_slot))) = self.heap.pop() else {
+            let Some(Reverse(evicted)) = self.heap.pop() else {
                 return Err(Error::internal(
                     "FTS top-k heap entry disappeared during replacement",
                 ));
             };
             self.frequency_slots
-                .replace(frequency_slot, pairs, self.results)?;
-            frequency_slot
+                .replace(evicted.frequency_slot, pairs, self.results)?;
+            doc.doc_index = evicted.document.doc_index;
+            doc.doc_index.clear();
+            evicted.frequency_slot
         } else {
             reserve_heap(&mut self.heap, self.scratch.as_ref())?;
             self.frequency_slots
                 .push(pairs, self.scratch.as_ref(), self.results)?
         };
 
-        self.heap.push(Reverse((
-            doc,
-            Reverse(tie_key),
+        if !self.tiebreak_coordinates.is_empty() {
+            reserve_vec(
+                &mut doc.doc_index,
+                self.tiebreak_coordinates.len(),
+                self.scratch.as_ref(),
+            )?;
+            doc.doc_index.extend(coordinates());
+        }
+        self.heap.push(Reverse(HeapCandidate {
+            document: doc,
+            tie_key,
             posting_doc_id,
             doc_length,
             frequency_slot,
-        )));
+        }));
         #[cfg(test)]
         if self.search_after.is_some() {
             let len = self.heap.len();
@@ -328,7 +385,7 @@ impl<'a> TopKCollector<'a> {
             if self.heap.len() < self.limit {
                 return false;
             }
-            let Some(kth_score) = self.heap.peek().map(|entry| entry.0.0.score.0) else {
+            let Some(kth_score) = self.heap.peek().map(|entry| entry.0.document.score.0) else {
                 return false;
             };
             // Under search-after mode, ties at `kth_score` may beat the worst
@@ -338,7 +395,7 @@ impl<'a> TopKCollector<'a> {
         if self.heap.len() < self.limit {
             return false;
         }
-        let Some(kth_score) = self.heap.peek().map(|entry| entry.0.0.score.0) else {
+        let Some(kth_score) = self.heap.peek().map(|entry| entry.0.document.score.0) else {
             return false;
         };
         score.partial_cmp(&kth_score) != Some(std::cmp::Ordering::Greater)
@@ -346,11 +403,12 @@ impl<'a> TopKCollector<'a> {
 
     pub(super) fn kth_score_if_full(&self) -> Option<f32> {
         if self.heap.len() == self.limit {
-            self.heap.peek().map(|entry| {
-                let kth = entry.0.0.score.0;
+            self.heap.peek().and_then(|entry| {
+                let kth = entry.0.document.score.0;
                 match self.search_after {
-                    Some(cfg) if cfg.boost != 1.0 => unboosted_floor(kth, cfg.boost),
-                    _ => kth,
+                    Some(cfg) if cfg.boost <= 0.0 => None,
+                    Some(cfg) if cfg.boost != 1.0 => Some(unboosted_floor(kth, cfg.boost)),
+                    _ => Some(kth),
                 }
             })
         } else {
@@ -369,16 +427,14 @@ impl<'a> TopKCollector<'a> {
             results,
             ..
         } = self;
-        let into_candidates = heap.into_iter().map(
-            |Reverse((doc, _, posting_doc_id, doc_length, frequency_slot))| {
-                Ok(DocCandidate {
-                    document: to_candidate(doc.row_id),
-                    posting_doc_id,
-                    freqs: frequency_slots.take(frequency_slot)?,
-                    doc_length,
-                })
-            },
-        );
+        let into_candidates = heap.into_iter().map(|Reverse(entry)| {
+            Ok(DocCandidate {
+                document: to_candidate(entry.document.row_id),
+                posting_doc_id: entry.posting_doc_id,
+                freqs: frequency_slots.take(entry.frequency_slot)?,
+                doc_length: entry.doc_length,
+            })
+        });
         if results.is_none() {
             return into_candidates.collect();
         }

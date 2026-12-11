@@ -4,7 +4,7 @@
 //! Reserve a range of fragment ids for a later writer.
 
 use super::Footprint;
-use super::apply::{ApplyResult, ApplyState};
+use super::apply::{ApplyResult, WorkingManifest};
 use crate::format::pb_actions;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -43,7 +43,7 @@ impl ReserveFragmentIds {
         self.count
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         state.reserve_fragment_ids(self.count)
     }
 

@@ -629,6 +629,7 @@ impl Scanner {
         &self,
         input: Arc<dyn ExecutionPlan>,
         ordering: &[ColumnOrdering],
+        prefix_fetch: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (ordering_projection, content_projection) = self.ordering_projections(ordering)?;
         let ordering_schema = ordering_projection.to_bare_schema();
@@ -698,18 +699,42 @@ impl Scanner {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let ordering = LexOrdering::new(col_exprs)
+        let sort_exprs = LexOrdering::new(col_exprs)
             .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?;
+        if let Some(fetch) = prefix_fetch {
+            if !plan
+                .properties()
+                .equivalence_properties()
+                .ordering_satisfy(sort_exprs.iter().take(1).cloned())?
+            {
+                return Err(Error::invalid_input_source(
+                    OrderedIndexDecline::UnsupportedScan {
+                        column: ordering[0].column_name.clone(),
+                        reason: "the sort input could not preserve the index order".into(),
+                    }
+                    .into(),
+                ));
+            }
+            // Keep the index's original sort key so Top-K can recognize its
+            // ordering and stop after processing the boundary ties.
+            return Ok(Arc::new(
+                SortExec::new(sort_exprs, plan).with_fetch(Some(fetch)),
+            ));
+        }
         if self.use_sort_key_views
             && !needs_both_representations
             && self.nearest.is_none()
             && self.full_text_query.is_none()
             && self.minhash_query.is_none()
         {
-            return sort_with_byte_views(plan, ordering, &self.projection_plan.physical_projection)
-                .map_err(Into::into);
+            return sort_with_byte_views(
+                plan,
+                sort_exprs,
+                &self.projection_plan.physical_projection,
+            )
+            .map_err(Into::into);
         }
-        Ok(Arc::new(SortExec::new(ordering, plan)))
+        Ok(Arc::new(SortExec::new(sort_exprs, plan)))
     }
 
     // Collects the ids of the fields that should be materialized late (see calc_eager_projection).
@@ -1212,6 +1237,7 @@ impl Scanner {
         };
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
+        let mut prefix_fetch = None;
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
         let mut plan: Arc<dyn ExecutionPlan> = match (
             &self.nearest,
@@ -1255,8 +1281,9 @@ impl Scanner {
                     self.take_source(take_op, &filter_plan.expr_filter_plan)
                         .await?
                 } else if let Some(ordered_read) = ordered_read {
-                    is_index_ordered = true;
-                    ordered_read
+                    prefix_fetch = ordered_read.prefix_fetch;
+                    is_index_ordered = prefix_fetch.is_none();
+                    ordered_read.plan
                 } else {
                     let planned_read = self
                         .filtered_read_source(
@@ -1434,7 +1461,7 @@ impl Scanner {
         if let Some(ordering) = &self.ordering
             && !is_index_ordered
         {
-            plan = self.sort_plan(plan, ordering)?;
+            plan = self.sort_plan(plan, ordering, prefix_fetch)?;
         }
 
         // Limit / offset

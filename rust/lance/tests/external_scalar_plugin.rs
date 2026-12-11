@@ -7,7 +7,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use arrow_array::{RecordBatchIterator, record_batch};
 use arrow_schema::{DataType, Field};
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use lance::{
     Dataset,
@@ -19,6 +18,7 @@ use lance::{
     index::{DatasetIndexExt, DatasetIndexInternalExt, register_scalar_index_plugin},
 };
 use lance_core::{Error, Result, cache::LanceCache};
+use lance_derive::async_trait;
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_index::{
     IndexType,

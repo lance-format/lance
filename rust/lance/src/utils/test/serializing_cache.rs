@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Future;
 use lance_core::Result;
 use lance_core::cache::{CacheBackend, CacheCodec, CacheEntry, InternalCacheKey, MokaCacheBackend};
+use lance_derive::async_trait;
 
 #[derive(Debug)]
 struct SerializedEntry {

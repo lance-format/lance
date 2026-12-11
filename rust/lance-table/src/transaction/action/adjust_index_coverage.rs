@@ -3,7 +3,7 @@
 
 //! Adjust the fragment coverage of an index segment.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState, reject_frag_reuse_history};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest, reject_frag_reuse_history};
 use super::proto::{non_empty, required};
 use super::{AddIndexSegment, FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
@@ -113,7 +113,7 @@ impl AdjustIndexCoverage {
         self.parts
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         reject_frag_reuse_history("AdjustIndexCoverage", &self.parts.name)?;
         let added = self
             .parts

@@ -108,8 +108,7 @@ async fn do_commit_detached_transaction(
     // earlier attempt whose write is still outstanding.
     let mut may_still_land = false;
     while backoff.attempt() < commit_config.num_retries {
-        // Pick a random u64 with the highest bit set to indicate it is detached
-        let random_version = rng().random::<u64>() | DETACHED_VERSION_MASK;
+        let random_version = draw_detached_version(|| rng().random::<u64>());
 
         let attempt_build_config =
             build_config_for_attempt(dataset, transaction, build_config, hooks).await?;
@@ -377,6 +376,7 @@ pub(super) async fn commit_detached_transaction(
     options: CommitTransactionOptions<'_>,
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
+    super::transaction::ensure_prepared_on_published(transaction)?;
     dataset.view().ensure_branch_exists().await?;
     let result = do_commit_detached_transaction(
         dataset,
@@ -389,4 +389,26 @@ pub(super) async fn commit_detached_transaction(
     .await;
     dataset.view().ensure_branch_exists().await?;
     result
+}
+
+fn draw_detached_version(mut draw: impl FnMut() -> u64) -> u64 {
+    loop {
+        let version = draw() | DETACHED_VERSION_MASK;
+        if version != lance_table::format::STAGED_VERSION {
+            return version;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detached_commit_draws_again_on_the_staged_version() {
+        let mut draws = [u64::MAX, 42].into_iter();
+        let version = draw_detached_version(|| draws.next().unwrap());
+        assert_eq!(version, 42 | DETACHED_VERSION_MASK);
+        assert_ne!(version, lance_table::format::STAGED_VERSION);
+    }
 }

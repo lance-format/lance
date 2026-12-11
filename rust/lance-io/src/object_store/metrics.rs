@@ -332,7 +332,7 @@ impl std::fmt::Display for MeteredObjectStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 #[deny(clippy::missing_trait_methods)]
 impl object_store::ObjectStore for MeteredObjectStore {
     async fn put_opts(
@@ -594,7 +594,7 @@ struct MeteredMultipartUpload {
     base: String,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MultipartUpload for MeteredMultipartUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         // Each part upload is a distinct request, recorded under the `put_part`
@@ -692,7 +692,7 @@ mod http {
         inner: HttpClient,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl HttpService for MeteringHttpService {
         async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
             let response = self.inner.execute(req).await?;
@@ -734,7 +734,7 @@ mod http {
             status: u16,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl HttpService for StaticStatusService {
             async fn call(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
                 Ok(::http::Response::builder()
@@ -1757,7 +1757,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl object_store::ObjectStore for FailingStreamStore {
         async fn put_opts(
             &self,
@@ -1822,7 +1822,7 @@ mod tests {
     #[derive(Debug)]
     struct FailingUpload;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl MultipartUpload for FailingUpload {
         fn put_part(&mut self, _data: PutPayload) -> UploadPart {
             async { Err(test_error()) }.boxed()
@@ -1851,7 +1851,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl object_store::ObjectStore for BlockingStore {
         async fn put_opts(
             &self,
