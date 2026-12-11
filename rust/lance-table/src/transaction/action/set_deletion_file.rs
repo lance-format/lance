@@ -20,11 +20,6 @@ use lance_core::{Error, Result};
 /// missing them. A deletion file therefore cannot be cleared, and a
 /// replacement known to delete fewer rows than the one it replaces is
 /// rejected.
-///
-/// TODO: derive the newly-deleted rows by diffing against the read version, so
-/// rebase and conflict detection can merge two deletes on one fragment. Until
-/// then the whole fragment's deletions are one part, and two deletes on the
-/// same fragment always conflict.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct SetDeletionFile {
     fragment: Ref,
@@ -112,6 +107,22 @@ impl SetDeletionFile {
         self.base
     }
 
+    /// The deletion file stamped with its committed base, as apply would
+    /// stamp it, so it can be read before the set applies. `None` when the
+    /// base is minted by this operation, or is too large to name a base
+    /// path, and so cannot be resolved yet.
+    pub fn committed_file(&self) -> Option<DeletionFile> {
+        let base_id = match self.base {
+            None => None,
+            Some(Ref::Committed(base_id)) => Some(u32::try_from(base_id).ok()?),
+            Some(Ref::Local(_)) => return None,
+        };
+        Some(DeletionFile {
+            base_id,
+            ..self.deletion_file.clone()
+        })
+    }
+
     pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let deletion_file = DeletionFile {
             base_id: self.base.map(|base| state.resolve_base(base)).transpose()?,
@@ -136,6 +147,14 @@ impl SetDeletionFile {
         Ok(())
     }
 
+    /// Replace the deletion file with `merged`, written to the dataset's own
+    /// directory by the rebase, holding this action's deletions and every one
+    /// committed to the fragment since it read.
+    pub(super) fn install_merged(&mut self, merged: DeletionFile) {
+        self.deletion_file = merged;
+        self.base = None;
+    }
+
     /// Whether a reader sees rows leave.
     pub(super) fn is_data_change(&self) -> bool {
         self.data_change
@@ -143,6 +162,9 @@ impl SetDeletionFile {
 
     /// The fragment's deletions, which are a distinct part from the data of
     /// any field in it: deleting rows and re-encoding a column commute.
+    ///
+    /// A deletion file cannot be cleared, so a new one only adds deletions;
+    /// see [`Overlap::Deletions`](super::Overlap::Deletions).
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         if let Some(fragment) = self.fragment.committed() {
             footprint.add_deletions(fragment);

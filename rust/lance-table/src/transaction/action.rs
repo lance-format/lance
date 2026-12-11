@@ -151,7 +151,7 @@ pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
 pub use footprint::{
-    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict, Window,
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Overlap, Part, Verdict, Window,
 };
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;
@@ -165,10 +165,12 @@ pub use tombstone_field_data::TombstoneFieldData;
 pub use trim_frag_reuse::TrimFragReuse;
 pub use update_compacted_sstables::UpdateCompactedSsTables;
 
+use crate::format::DeletionFile;
 use apply::ApplyResult;
 use lance_core::FieldId;
 use lance_core::datatypes::Schema;
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::{Error, Result};
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -389,6 +391,53 @@ impl CompositeOperation {
                 _ => true,
             });
         }
+    }
+
+    /// Install `merged`, a deletion file holding the rows this operation
+    /// deletes from `fragment` and every row deleted from it since it read, in
+    /// place of the one it set. `None` means every row of the fragment is now
+    /// deleted, so the fragment is removed instead.
+    pub fn set_merged_deletions(
+        &mut self,
+        fragment: u64,
+        merged: Option<DeletionFile>,
+    ) -> Result<()> {
+        let action = self.deletion_file_set_on(fragment)?;
+        match merged {
+            Some(deletion_file) => {
+                if let Action::SetDeletionFile(set) = action {
+                    set.install_merged(deletion_file);
+                }
+            }
+            None => {
+                *action = Action::RemoveFragment(RemoveFragment::new(Ref::Committed(fragment)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The action that sets committed `fragment`'s deletion file, if any.
+    pub fn deletion_file_on(&self, fragment: u64) -> Option<&SetDeletionFile> {
+        self.iter_actions().find_map(|action| match action {
+            Action::SetDeletionFile(set) if set.fragment() == Ref::Committed(fragment) => Some(set),
+            _ => None,
+        })
+    }
+
+    /// The action that sets `fragment`'s deletion file.
+    fn deletion_file_set_on(&mut self, fragment: u64) -> Result<&mut Action> {
+        self.steps
+            .iter_mut()
+            .flat_map(|step| step.actions.iter_mut())
+            .find(
+                |action| matches!(action, Action::SetDeletionFile(set) if set.fragment() == Ref::Committed(fragment)),
+            )
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "an overlap names the deletions of fragment {fragment}, which this \
+                     operation does not set"
+                ))
+            })
     }
 
     /// Withdraw committed `fragment` from the coverage this operation gives

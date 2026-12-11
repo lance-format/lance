@@ -4072,8 +4072,10 @@ mod composite {
     /// `SetDeletionFile` carries an absolute post-image -- the whole deletion
     /// file, computed against the read version -- and apply writes it in
     /// blindly. That is only safe because two sets touching the same fragment's
-    /// deletions collide on `Part::Deletions`: without the conflict, the
-    /// loser's deletions would be silently dropped rather than recomputed.
+    /// deletions collide on `Part::Deletions` unless each says which rows it
+    /// deletes (`with_affected_rows`), in which case they merge row by row.
+    /// These two don't say, so the loser conflicts rather than silently
+    /// dropping its deletions.
     #[tokio::test]
     async fn test_two_action_sets_setting_the_same_deletion_file_conflict() {
         let dataset = Arc::new(test_dataset(false).await);

@@ -246,6 +246,10 @@ impl<'a> TransactionRebase<'a> {
     /// rewriting to move to a newer version: its minted ids are allocated when
     /// the actions are applied, against whichever manifest they land on, and
     /// its committed references name coordinates that do not move.
+    ///
+    /// Then settle the fragments `flag_rows_to_check` flagged against
+    /// `dataset`, the latest version, the way `finish_delete_update` and
+    /// `finish_data_overlay` settle them for a named operation.
     async fn finish_action_set(mut self, dataset: &Table) -> Result<Transaction> {
         if let (Operation::CompositeOperation(composite_operation), Some(read_schema)) =
             (&mut self.transaction.operation, &self.read_schema)
@@ -253,7 +257,124 @@ impl<'a> TransactionRebase<'a> {
             composite_operation.forget_dropped_fields(read_schema, dataset.schema());
         }
         self.repair_index_coverage();
+        let mut flagged: Vec<u64> = self
+            .initial_fragments
+            .iter()
+            .filter_map(|(id, (_, flagged))| flagged.then_some(*id))
+            .collect();
+        flagged.sort_unstable();
+        let rows_to_settle: Vec<RowsToSettle> = futures::stream::iter(flagged)
+            .map(|fragment_id| self.read_rows_to_settle(dataset, fragment_id))
+            .buffered(dataset.state.object_store.io_parallelism())
+            .try_collect()
+            .await?;
+        for rows in rows_to_settle {
+            self.settle_rows(dataset, rows).await?;
+        }
         Ok(self.transaction)
+    }
+
+    fn preempted_on(&self, dataset: &Table, fragment_id: u64, reason: String) -> Error {
+        Error::retryable_commit_conflict_source(
+            dataset.manifest.version,
+            format!(
+                "This {} transaction was preempted on fragment {fragment_id}: {reason}. \
+                 Please retry.",
+                self.transaction.uuid
+            )
+            .into(),
+        )
+    }
+
+    /// Read the deletions a flagged fragment had when this set read it and
+    /// has in the latest version, and the deletion file this set gives it.
+    async fn read_rows_to_settle(&self, dataset: &Table, fragment_id: u64) -> Result<RowsToSettle> {
+        let conflict = |reason: &str| self.preempted_on(dataset, fragment_id, reason.into());
+        let Some(current) = dataset.manifest.fragment_by_id(fragment_id) else {
+            return Err(conflict("a concurrent transaction removed it"));
+        };
+        let Some((initial, _)) = self.initial_fragments.get(&fragment_id) else {
+            return Err(wrong_operation_err(&self.transaction.operation));
+        };
+        let Operation::CompositeOperation(composite_operation) = &self.transaction.operation else {
+            return Err(wrong_operation_err(&self.transaction.operation));
+        };
+        let ours = match composite_operation.deletion_file_on(fragment_id) {
+            None => None,
+            Some(set) => Some(set.committed_file().ok_or_else(|| {
+                conflict("its deletion file there is under a base path this transaction adds")
+            })?),
+        };
+        let (current_deletions, initial_deletions, written) = futures::try_join!(
+            read_fragment_deletion_bitmap(dataset, current),
+            read_fragment_deletion_bitmap(dataset, initial),
+            async {
+                match &ours {
+                    Some(ours) => read_table_deletion_file(dataset, fragment_id, ours)
+                        .await
+                        .map(|written| Some(RoaringBitmap::from(written.as_ref()))),
+                    None => Ok(None),
+                }
+            },
+        )?;
+        Ok(RowsToSettle {
+            fragment_id,
+            physical_rows: current.physical_rows,
+            current_deletions,
+            initial_deletions,
+            overlaid: overlaid_rows(composite_operation, fragment_id),
+            written,
+        })
+    }
+
+    /// Check one flagged fragment's rows against the latest version, and
+    /// rewrite the deletion file this action set gives it to hold what was
+    /// deleted there since it read.
+    ///
+    /// Only additions merge: a concurrent change that dropped a deletion, or a
+    /// file of this set's that holds anything other than the rows it read as
+    /// deleted plus the rows it says it deletes, conflicts.
+    async fn settle_rows(&mut self, dataset: &Table, rows: RowsToSettle) -> Result<()> {
+        let fragment_id = rows.fragment_id;
+        let affected = self
+            .affected_rows
+            .zip(u32::try_from(fragment_id).ok())
+            .and_then(|(rows, id)| rows.get_fragment_bitmap(id));
+        let merged = match rows.merge(affected) {
+            Ok(Some(merged)) => DeletionVector::from(merged),
+            Ok(None) => return Ok(()),
+            Err(reason) => return Err(self.preempted_on(dataset, fragment_id, reason)),
+        };
+        let merged_file = if rows.physical_rows.is_some_and(|rows| merged.len() == rows) {
+            None
+        } else {
+            let deletion_file = write_deletion_file(
+                &dataset.state.base,
+                fragment_id,
+                dataset.manifest.version,
+                &merged,
+                dataset.state.object_store.as_ref(),
+                inline_deletions_max_bytes(&dataset.manifest)?,
+            )
+            .await?;
+            if let Some(deletion_file) = &deletion_file {
+                let key = crate::caches::DeletionFileKey {
+                    fragment_id,
+                    deletion_file,
+                };
+                dataset
+                    .state
+                    .metadata_cache
+                    .insert_with_key(&key, Arc::new(merged))
+                    .await;
+            }
+            deletion_file
+        };
+        let Operation::CompositeOperation(composite_operation) = &mut self.transaction.operation
+        else {
+            return Err(wrong_operation_err(&self.transaction.operation));
+        };
+        composite_operation.set_merged_deletions(fragment_id, merged_file)
     }
 
     /// Verify no concurrent row-moving Update dropped the values of any cell
@@ -866,6 +987,64 @@ impl<'a> TransactionRebase<'a> {
     }
 }
 
+/// A flagged fragment's deletions, read before an action set settles it.
+struct RowsToSettle {
+    fragment_id: u64,
+    physical_rows: Option<usize>,
+    current_deletions: RoaringBitmap,
+    initial_deletions: RoaringBitmap,
+    /// The rows the action set's overlays there cover, if it adds any.
+    overlaid: Option<RoaringBitmap>,
+    /// The rows the action set's own deletion file there holds, or `None` if
+    /// the set gives the fragment no deletion file.
+    written: Option<RoaringBitmap>,
+}
+
+impl RowsToSettle {
+    /// The fragment's deletions once `affected`, the rows the set says it
+    /// deletes there, merge with every deletion made since it read. `None`
+    /// when the set gives the fragment no deletion file; an `Err` says why it
+    /// conflicts.
+    fn merge(
+        &self,
+        affected: Option<&RoaringBitmap>,
+    ) -> std::result::Result<Option<RoaringBitmap>, String> {
+        let deleted_since = &self.current_deletions - &self.initial_deletions;
+        if let Some(overlaid) = &self.overlaid {
+            let lost = &deleted_since & overlaid;
+            if !lost.is_empty() {
+                let sample: Vec<u32> = lost.iter().take(5).collect();
+                return Err(format!(
+                    "a concurrent transaction deleted or moved overlaid rows at offsets {sample:?}"
+                ));
+            }
+        }
+        let Some(written) = &self.written else {
+            return Ok(None);
+        };
+        let Some(affected) = affected else {
+            return Err("the rows this transaction deletes there are not known".into());
+        };
+        if !self.initial_deletions.is_subset(&self.current_deletions) {
+            return Err("a concurrent transaction removed deletions this one read".into());
+        }
+        if *written != &self.initial_deletions | affected {
+            return Err(
+                "its deletion file does not add exactly the rows it deletes to the ones it read"
+                    .into(),
+            );
+        }
+        let both = &deleted_since & affected;
+        if !both.is_empty() {
+            let sample: Vec<u32> = both.iter().take(5).collect();
+            return Err(format!(
+                "a concurrent transaction also deleted the rows at offsets {sample:?}"
+            ));
+        }
+        Ok(Some(&self.current_deletions | affected))
+    }
+}
+
 /// Read a fragment's deletion vector as a bitmap of physical offsets, or an
 /// empty bitmap when the fragment has no deletion file.
 async fn read_fragment_deletion_bitmap(
@@ -935,4 +1114,56 @@ fn keep_unmoved_rewrites(
         });
         !fields.is_empty()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(current: &[u32], initial: &[u32], written: Option<&[u32]>) -> RowsToSettle {
+        RowsToSettle {
+            fragment_id: 0,
+            physical_rows: Some(5),
+            current_deletions: RoaringBitmap::from_iter(current.iter().copied()),
+            initial_deletions: RoaringBitmap::from_iter(initial.iter().copied()),
+            overlaid: None,
+            written: written.map(|rows| RoaringBitmap::from_iter(rows.iter().copied())),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::adds_concurrent_deletions(rows(&[0, 2], &[0], Some(&[0, 1])), Some(vec![1]), Ok(Some(vec![0, 1, 2])))]
+    #[case::sets_no_deletion_file(rows(&[0, 2], &[0], None), None, Ok(None))]
+    #[case::rows_unknown(rows(&[2], &[], Some(&[1])), None, Err("not known"))]
+    #[case::deletion_dropped(rows(&[2], &[0], Some(&[0, 1])), Some(vec![1]), Err("removed deletions"))]
+    #[case::file_not_exact(rows(&[2], &[], Some(&[0, 1])), Some(vec![1]), Err("does not add exactly"))]
+    #[case::both_deleted(rows(&[1], &[], Some(&[1])), Some(vec![1]), Err("also deleted the rows at offsets [1]"))]
+    fn test_merge(
+        #[case] rows: RowsToSettle,
+        #[case] affected: Option<Vec<u32>>,
+        #[case] expected: std::result::Result<Option<Vec<u32>>, &str>,
+    ) {
+        let affected = affected.map(RoaringBitmap::from_iter);
+        let merged = rows.merge(affected.as_ref());
+        match expected {
+            Ok(expected) => assert_eq!(merged, Ok(expected.map(RoaringBitmap::from_iter))),
+            Err(reason) => assert!(
+                merged.as_ref().is_err_and(|error| error.contains(reason)),
+                "expected a conflict naming {reason:?}, got {merged:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn test_merge_conflicts_when_overlaid_rows_were_deleted() {
+        let mut rows = rows(&[3], &[], None);
+        rows.overlaid = Some(RoaringBitmap::from_iter([3u32]));
+        let merged = rows.merge(None);
+        assert!(
+            merged
+                .as_ref()
+                .is_err_and(|error| error.contains("overlaid rows at offsets [3]")),
+            "got {merged:?}"
+        );
+    }
 }
