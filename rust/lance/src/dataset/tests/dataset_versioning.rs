@@ -1975,6 +1975,108 @@ async fn test_concurrent_tag_creation_conflict() {
     );
 }
 
+#[rstest]
+#[case::shared_memory(true)]
+#[case::filesystem(false)]
+#[tokio::test]
+async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
+    let temp = TempDir::default();
+    let uri = if shared_memory {
+        format!("shared-memory://release-{}/table", uuid::Uuid::new_v4())
+    } else {
+        temp.path_str()
+    };
+    let mut publisher = Dataset::write(id_rows(0, 3), uri.as_str(), None)
+        .await
+        .unwrap();
+    publisher.delete("id = 2").await.unwrap();
+    publisher.delete("id = 1").await.unwrap();
+    let peer = Dataset::open(&uri).await.unwrap();
+    let tags = publisher.tags();
+    tags.create("release", 1).await.unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let local_supported = supports_tag_race_fixture(&std::fs::File::open(temp.std_path()).unwrap());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let local_supported = false;
+    let stale = match tags.observe("release").await {
+        Err(Error::NotSupported { .. }) if !shared_memory && !local_supported => return,
+        result => result.unwrap(),
+    };
+    assert_eq!(stale.contents().version, 1);
+    peer.tags()
+        .observe("release")
+        .await
+        .unwrap()
+        .update(3)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale.update(2).await,
+        Err(Error::RefConflict { .. })
+    ));
+    let current = Dataset::open(&uri)
+        .await
+        .unwrap()
+        .checkout_version("release")
+        .await
+        .unwrap();
+    assert_eq!(current.count_rows(None).await.unwrap(), 1);
+    tags.observe("release")
+        .await
+        .unwrap()
+        .update(1)
+        .await
+        .unwrap();
+    assert_eq!(
+        peer.checkout_version("release")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        3
+    );
+
+    for change in ["retarget", "metadata", "delete", "recreate"] {
+        let observed = tags.observe("release").await.unwrap();
+        match change {
+            "retarget" => {
+                peer.tags().update("release", 2).await.unwrap();
+                peer.tags().update("release", 1).await.unwrap();
+            }
+            "metadata" => {
+                peer.tags()
+                    .replace_metadata("release", HashMap::from([("owner".into(), "team".into())]))
+                    .await
+                    .unwrap();
+                peer.tags()
+                    .replace_metadata("release", HashMap::new())
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                peer.tags().delete("release").await.unwrap();
+                if change == "recreate" {
+                    peer.tags().create("release", 1).await.unwrap();
+                }
+            }
+        }
+        assert!(
+            matches!(observed.update(3).await, Err(Error::RefConflict { .. })),
+            "{change}"
+        );
+        if change == "delete" {
+            assert!(matches!(
+                peer.tags().get("release").await,
+                Err(Error::RefNotFound { .. })
+            ));
+            tags.create("release", 1).await.unwrap();
+        } else {
+            assert_eq!(peer.tags().get_version("release").await.unwrap(), 1);
+        }
+    }
+}
+
 /// A tag on an old version must not stop auto cleanup: the tagged version stays
 /// and the untagged ones are still removed.
 #[tokio::test]
