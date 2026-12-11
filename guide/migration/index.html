@@ -145,6 +145,16 @@ increments the shared major version number.</p>
 <li><strong>Shared package versions (<code>1.0.0</code> and later)</strong>: Following <code>0.39</code>, Lance adopted strict <a href="../../community/release/#release-versioning">semantic versioning</a> starting at <code>1.0.0</code>. All language SDKs share the same release version. Major versions not listed on this page contained breaking changes limited to narrow or internal Rust traits that do not require migration steps for standard SDK callers (see the <a href="https://github.com/lance-format/lance/releases">GitHub Releases</a> for full changelogs).</li>
 <li><strong>On-disk format versions (<code>2.0</code>, <code>2.1</code>, <code>2.2</code>, <code>2.3</code>)</strong>: Package release versions are independent of the dataset <code>data_storage_version</code>. Upgrading the SDK does not rewrite existing tables or force a file format upgrade. See <a href="../read_and_write/#choosing-a-data-file-version">Choosing a data file version</a> for format compatibility details.</li>
 </ul>
+<h2 id="unreleased">Unreleased<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Full-text dataset searches previously treated Python's <code>fuzziness=None</code> and
+  Java's <code>Optional.empty()</code> as exact matching. These values now choose the
+  edit distance for each analyzed term based on its length. To keep exact
+  matching, pass <code>fuzziness=0</code> to Python's <code>MatchQuery</code> or <code>Optional.of(0)</code>
+  to Java's <code>FullTextQuery.match</code>. Omitting the fuzziness argument in either
+  language also selects exact matching. See
+  <a href="../full_text_search/#boolean-and-fuzzy-queries">Boolean and fuzzy queries</a>.</li>
+</ul>
 <h2 id="1500">15.0.0<a class="headerlink" href="#1500" title="Permanent link">&para;</a></h2>
 <ul>
 <li>
@@ -319,6 +329,7 @@ The <code>DirectoryNamespace</code> also now uses Lance ObjectStore for IO inste
     <aside class="ld-toc" aria-label="On this page">
       <div class="ld-toc__label">On this page</div>
       <a class="ld-toc__h2" href="#release-and-format-versioning">Release and Format Versioning</a>
+      <a class="ld-toc__h2" href="#unreleased">Unreleased</a>
       <a class="ld-toc__h2" href="#1500">15.0.0</a>
       <a class="ld-toc__h2" href="#1100">11.0.0</a>
       <a class="ld-toc__h2" href="#900">9.0.0</a>

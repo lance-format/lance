@@ -616,7 +616,11 @@ physical row address and return stable row IDs when the query projects <code>_ro
 </div>
 </div>
 </div>
-<p>Set <code>fuzziness=None</code> for automatic fuzziness based on term length. Use <code>prefix_length</code> to require an exact prefix before edits are allowed.</p>
+<p>Match queries use exact term matching by default. To request it explicitly, pass
+<code>fuzziness=0</code> in Python or <code>Optional.of(0)</code> in Java. For an edit distance based
+on each analyzed term's length, pass <code>fuzziness=None</code> in Python or
+<code>Optional.empty()</code> in Java. Use <code>prefix_length</code> to require an exact prefix
+before edits are allowed.</p>
 <p><code>max_expansions</code> bounds the total number of alternatives selected for one
 <code>MatchQuery</code>. A fuzzy <code>AND</code> with multiple required groups gives each group one
 alternative per round, starting with an exact term when one is present. For
