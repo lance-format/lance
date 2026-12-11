@@ -968,8 +968,14 @@ currently exist (project is cheap and easy enough to retry).</p>
 other operation. Here are the operations that conflict with Restore:</p>
 <ul>
 <li>UpdateMemWalState</li>
-<li>UpdateConfig (only if it updates schema or field metadata, which a restore rewinds)</li>
+<li>UpdateConfig (only if it changes schema or field metadata, or changes table metadata
+  by setting <code>table_metadata_updates.replace</code> or providing an <code>update_entries</code> entry)</li>
 </ul>
+<p>A config-only UpdateConfig and an empty, non-replacing <code>table_metadata_updates</code> are
+compatible with Restore. Any other table metadata change is an incompatible conflict:
+it must not be rebased over Restore, because Restore rewinds <code>Manifest.table_metadata</code>
+and provider metadata keys are opaque to Lance and may refer to clustering definitions
+the restore discarded. The writer must recompute the update from the restored snapshot.</p>
 <h3 id="reservefragments">ReserveFragments<a class="headerlink" href="#reservefragments" title="Permanent link">&para;</a></h3>
 <p>Pre-allocates fragment IDs for use in future <code>Rewrite</code> operations.
 This allows rewrite operations to reference fragment IDs before the rewrite transaction is committed.</p>
@@ -1111,11 +1117,13 @@ are rebaseable conflicts with Update:</p>
 </details>
 
 <h4 id="updateconfig-compatibility">UpdateConfig Compatibility<a class="headerlink" href="#updateconfig-compatibility" title="Permanent link">&para;</a></h4>
-<p>An UpdateConfig operation only modifies table config and tends to be compatible with other operations. Here
+<p>An UpdateConfig operation does not change data and tends to be compatible with other operations. Here
 are the operations that conflict with UpdateConfig:</p>
 <ul>
 <li>Overwrite</li>
-<li>Restore (only if the UpdateConfig updates schema or field metadata)</li>
+<li>Restore (only if the UpdateConfig changes schema or field metadata, or changes table
+  metadata by setting <code>table_metadata_updates.replace</code> or providing an <code>update_entries</code>
+  entry)</li>
 <li>UpdateConfig (only if the two operations modify the same config)</li>
 </ul>
 <h3 id="datareplacement">DataReplacement<a class="headerlink" href="#datareplacement" title="Permanent link">&para;</a></h3>
