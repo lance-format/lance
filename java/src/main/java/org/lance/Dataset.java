@@ -94,9 +94,11 @@ import java.util.stream.Collectors;
  * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
  * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
  * and scale. Appending to an existing dataset, merge insert, and fragment column updates accept
- * Decimal128 values for top-level Decimal32 and Decimal64 columns of the same scale. A value
- * outside the target precision throws {@link IllegalArgumentException}. Input data that declares a
- * Decimal32 or Decimal64 field throws {@link UnsupportedOperationException}.
+ * Decimal128 values for top-level Decimal32 and Decimal64 columns of the same scale. Fragment
+ * writes also accept these values when the target schema is supplied through {@link
+ * WriteFragmentBuilder#schema(LanceSchema)}. A value outside the target precision throws {@link
+ * IllegalArgumentException}. Input data that declares a Decimal32 or Decimal64 field throws {@link
+ * UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
   static {
