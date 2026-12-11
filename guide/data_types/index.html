@@ -235,8 +235,10 @@
 </table>
 <p>String and binary columns can opt in to general compression with the field metadata
 <code>lance-encoding:compression</code> (<code>zstd</code>, <code>lz4</code>, <code>fsst</code> or <code>none</code>) and <code>lance-encoding:compression-level</code>.
-Values of 32 KiB or more are compressed one value at a time (the full-zip layout) so that a random read
-decodes only the values it needs. In the stable 2.1 and 2.2 formats that per-value path honors only
+Pages containing a value larger than 32 KiB are compressed one value at a time (the full-zip layout) so that a random read
+decodes only the values it needs. Without an explicit <code>lance-encoding:compression</code>, the writer first
+compresses a small sample of a page's values and stores the page uncompressed when that saves less than
+15%, so already-compressed payloads such as JPEG, PNG or video chunks may skip compression. In the stable 2.1 and 2.2 formats that per-value path honors only
 <code>zstd</code>: an <code>lz4</code> request on such a column falls back to the default <code>zstd</code>, because released readers
 cannot decode nullable <code>lz4</code> full-zip pages, and the writer logs a warning. Lance 2.3 honors the
 requested scheme. <code>compression-level</code> applies on the per-value path only together with an explicit
