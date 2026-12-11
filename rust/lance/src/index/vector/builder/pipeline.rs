@@ -290,6 +290,10 @@ pub(in crate::index::vector) async fn build_ivf_index<
     Ok(VectorIndexBuildSummary {
         indices_merged,
         files,
+        coarse_quantizer_fingerprint: super::CoarseQuantizerFingerprint::from_model(
+            ivf,
+            options.distance_type,
+        ),
         num_vectors_shuffled,
     })
 }

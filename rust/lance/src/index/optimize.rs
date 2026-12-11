@@ -137,6 +137,7 @@ use super::segment::{
     segment_has_merge_primitive, segment_has_minhashlsh_details, segment_has_vector_details,
     segment_has_zonemap_details, unsupported_index_version, validate_segment_metadata,
 };
+use super::vector::coarse_quantizer::with_fingerprint;
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::{
     IVFIndex as LegacyIvfIndex, VectorSegmentCompatibility, check_legacy_segment_readable,
@@ -1310,6 +1311,7 @@ async fn train_model_segment(
         index_details: Some(Arc::new(vector_index_details(
             params,
             built.target_partition_size,
+            built.coarse_quantizer_fingerprint,
         ))),
         index_version: params.index_type().version(),
         created_at: Some(Utc::now()),
@@ -1762,7 +1764,7 @@ async fn merge_vector_segments(
         pairs.push((metadata.clone(), index));
     }
     let logical_index = LogicalVectorIndex::try_new(last.name.clone(), field_path.clone(), pairs)?;
-    let (uuid, merged_count, files) = optimize_vector_indices(
+    let (uuid, summary) = optimize_vector_indices(
         dataset.clone(),
         Option::<
             lance_io::stream::RecordBatchStreamAdapter<
@@ -1775,9 +1777,10 @@ async fn merge_vector_segments(
     )
     .boxed()
     .await?;
-    if merged_count != inputs.len() {
+    if summary.indices_merged != inputs.len() {
         return Err(Error::internal(format!(
-            "optimize merge combined {merged_count} segments, expected {}",
+            "optimize merge combined {} segments, expected {}",
+            summary.indices_merged,
             inputs.len()
         )));
     }
@@ -1794,15 +1797,17 @@ async fn merge_vector_segments(
         // Split plans exclude legacy writers and tagged histories. The writer
         // drops postings from fragments retired at the plan's read version.
         fragment_bitmap: Some(covered_fragments & dataset.table_state.fragment_bitmap.as_ref()),
-        index_details: last.index_details.clone().or_else(|| {
-            Some(Arc::new(
-                super::vector::details::vector_index_details_default(),
-            ))
-        }),
+        index_details: Some(Arc::new(with_fingerprint(
+            last.index_details
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(super::vector::details::vector_index_details_default),
+            summary.coarse_quantizer_fingerprint,
+        )?)),
         index_version: last.index_version,
         created_at: Some(Utc::now()),
         base_id: None,
-        files: Some(files),
+        files: Some(summary.files),
         clustering_id: None,
         metadata: Default::default(),
     })
@@ -1984,6 +1989,7 @@ mod tests {
         fixture_with_index, install, persist_fixture, prepare,
     };
     use crate::index::scalar::zonemap::SEED_REUSE_REPORTS;
+    use crate::index::vector::coarse_quantizer::{CoarseQuantizerFingerprint, common_fingerprint};
 
     #[rstest::rstest]
     #[case::worker_merge(8)]
@@ -2478,6 +2484,7 @@ mod tests {
         assert_eq!(dataset.manifest.version, before_commit + 1);
         let segments = segments(&dataset, VECTOR_INDEX).await;
         assert_eq!(segments.len(), 3);
+        assert!(common_fingerprint(&segments).is_some());
         assert_eq!(coverage(&segments), RoaringBitmap::from_iter(0u32..=5));
         assert_eq!(indexed_rows(&dataset, &segments).await, 2000);
 
@@ -2570,6 +2577,7 @@ mod tests {
             vec![(0, vec![0]), (1, vec![1]), (2, vec![2, 3])]
         );
         let model = &plan.tasks[0].reference;
+        let fingerprint = CoarseQuantizerFingerprint::from_metadata(model).unwrap();
         assert_ne!(model.uuid, original);
         assert_eq!(model.fragment_bitmap, Some(RoaringBitmap::new()));
         // The model segment carries the trained model only: no rows, no graphs.
@@ -2591,6 +2599,7 @@ mod tests {
             .unwrap();
         let rebuilt = segments(&dataset, VECTOR_INDEX).await;
         assert_eq!(rebuilt.len(), 1);
+        assert_eq!(common_fingerprint(&rebuilt), Some(fingerprint));
         assert_ne!(rebuilt[0].uuid, original);
         assert_eq!(coverage(&rebuilt), RoaringBitmap::from_iter([0u32]));
 

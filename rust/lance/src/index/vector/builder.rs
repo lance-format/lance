@@ -95,6 +95,7 @@ use crate::index::append::build_old_data_filter;
 use crate::index::vector::bounded_partition_stream::{
     BoundedPartitionStream, Budgeted, OrderedPartitionResults, WeightedJob,
 };
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::index::vector::utils::{
     estimate_multivector_vectors_per_row, infer_vector_dim, multivector_row_bytes,
 };
@@ -827,9 +828,11 @@ struct FreshPartitionInput {
     loss: f64,
 }
 
+#[derive(Debug)]
 pub struct VectorIndexBuildSummary {
     pub indices_merged: usize,
     pub files: Vec<IndexFile>,
+    pub(crate) coarse_quantizer_fingerprint: Option<CoarseQuantizerFingerprint>,
     /// Vectors the shuffle assigned to partitions. Null and non-finite vectors
     /// are not indexed. Old vectors reread for repartitioning are included;
     /// old entries copied directly into the output are excluded. A train-only
@@ -2934,6 +2937,13 @@ mod tests {
         )
         .await?;
         assert_eq!(index.ivf_model().centroids.as_ref(), Some(&centroids));
+        assert_eq!(
+            summary.coarse_quantizer_fingerprint,
+            Some(
+                CoarseQuantizerFingerprint::from_model(index.ivf_model(), DistanceType::L2)
+                    .unwrap()
+            )
+        );
         for (partition, expected_ids) in expected.iter().enumerate() {
             assert_eq!(index.partition_size(partition), expected_ids.len());
             if !expected_ids.is_empty() {
@@ -2980,6 +2990,16 @@ mod tests {
         assert_eq!(summary.num_vectors_shuffled, 0);
         // A fresh build with the same empty input would retain all three centroids.
         assert_eq!(builder.ivf.as_ref().unwrap().num_partitions(), 1);
+        assert_eq!(
+            summary.coarse_quantizer_fingerprint,
+            Some(
+                CoarseQuantizerFingerprint::from_model(
+                    builder.ivf.as_ref().unwrap(),
+                    DistanceType::L2,
+                )
+                .unwrap()
+            )
+        );
         Ok(())
     }
 
