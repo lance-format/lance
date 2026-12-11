@@ -2,8 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::scalar::inverted::DocumentGranularity;
-use crate::scalar::inverted::document_tokenizer::DocType;
+use crate::scalar::inverted::document_tokenizer::{DocType, encode_json_query, is_json_path_query};
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
+use arrow_schema::Field as ArrowField;
+use lance_arrow::json::JsonEncoding;
+use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
@@ -123,6 +126,67 @@ impl Default for FtsSearchParams {
     }
 }
 
+/// Callback mapping a stored legacy row ID to its physical snapshot `_rowaddr`
+/// (`Ok(None)` when the row is deleted/absent, `Err` on row-id-index corruption).
+pub type RowIdToAddrFn = std::sync::Arc<dyn Fn(u64) -> Result<Option<u64>> + Send + Sync>;
+
+/// Normalize negative zero (`-0.0`) to positive zero (`+0.0`) so FTS score
+/// ordering and [`FtsSearchAfter`] cursor bit comparisons are canonical.
+#[inline]
+pub fn normalize_fts_score(score: f32) -> f32 {
+    if score == 0.0 { 0.0 } else { score }
+}
+
+/// Exclusive cursor bound for exact `(score DESC, _rowaddr ASC)` FTS pagination.
+///
+/// Passed orthogonally to [`FtsSearchParams`] so existing struct-literal callers
+/// remain source-compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FtsSearchAfter {
+    /// Canonical IEEE-754 `f32::to_bits` of the last delivered row's normalized score.
+    pub score_bits: u32,
+    /// Physical `_rowaddr` of the last delivered row (tie-breaker in ascending order).
+    pub row_addr: u64,
+}
+
+impl FtsSearchAfter {
+    /// Construct a cursor from a score and physical `_rowaddr`, normalizing `-0.0` to `+0.0`.
+    pub fn new(score: f32, row_addr: u64) -> Self {
+        Self {
+            score_bits: normalize_fts_score(score).to_bits(),
+            row_addr,
+        }
+    }
+
+    /// Construct a cursor from raw IEEE-754 score bits and `_rowaddr`, normalizing `-0.0` bits.
+    pub fn from_raw(score_bits: u32, row_addr: u64) -> Self {
+        Self::new(f32::from_bits(score_bits), row_addr)
+    }
+
+    /// Return the normalized `f32` score of this cursor.
+    #[inline]
+    pub fn score(&self) -> f32 {
+        f32::from_bits(self.score_bits)
+    }
+
+    /// Return `true` iff `(score, row_addr)` comes strictly after this cursor in
+    /// canonical `(score DESC, _rowaddr ASC)` order.
+    #[inline]
+    pub fn accepts(&self, score: f32, row_addr: u64) -> bool {
+        let cursor_score = self.score();
+        let normalized = normalize_fts_score(score);
+        if !cursor_score.is_finite() || !normalized.is_finite() {
+            return false;
+        }
+        match normalized.total_cmp(&cursor_score) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => row_addr > self.row_addr,
+            std::cmp::Ordering::Greater => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub enum Operator {
     And,
@@ -215,6 +279,72 @@ impl FtsQueryNode for FtsQuery {
 }
 
 impl FtsQuery {
+    /// Validate the targets of literal JSON-path match queries against a schema.
+    ///
+    /// Resolve missing query columns before calling this method. It checks every
+    /// match leaf, including negative clauses and per-column multi-match queries,
+    /// so all execution paths reject JSON-path queries against ordinary text.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
+    /// # fn example(schema: &lance_core::datatypes::Schema) -> lance_core::Result<()> {
+    /// let query: FtsQuery = MatchQuery::new("x;y".to_owned())
+    ///     .with_column(Some("document".to_owned()))
+    ///     .with_json_path("a,b")?
+    ///     .into();
+    /// query.validate_json_path_targets(schema)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn validate_json_path_targets(&self, schema: &Schema) -> Result<()> {
+        fn validate_match(query: &MatchQuery, schema: &Schema) -> Result<()> {
+            if !is_json_path_query(&query.terms) {
+                return Ok(());
+            }
+            let column = query
+                .column
+                .as_deref()
+                .ok_or_else(|| Error::invalid_input("json_path requires a target column"))?;
+            let field = schema.field(column).ok_or_else(|| {
+                Error::invalid_input(format!("json_path target column {column:?} does not exist"))
+            })?;
+            let field = ArrowField::from(field);
+            if JsonEncoding::of_field(&field).is_none() {
+                return Err(Error::invalid_input(format!(
+                    "json_path requires a JSON column; column {column:?} has type {}",
+                    field.data_type()
+                )));
+            }
+            Ok(())
+        }
+
+        match self {
+            Self::Match(query) => validate_match(query, schema),
+            Self::MultiMatch(query) => {
+                for child in &query.match_queries {
+                    validate_match(child, schema)?;
+                }
+                Ok(())
+            }
+            Self::Boost(query) => {
+                query.positive.validate_json_path_targets(schema)?;
+                query.negative.validate_json_path_targets(schema)
+            }
+            Self::Boolean(query) => {
+                for child in query
+                    .must
+                    .iter()
+                    .chain(&query.should)
+                    .chain(&query.must_not)
+                {
+                    child.validate_json_path_targets(schema)?;
+                }
+                Ok(())
+            }
+            Self::Phrase(_) | Self::CombinedFields(_) => Ok(()),
+        }
+    }
+
     pub fn query(&self) -> String {
         match self {
             Self::Match(query) => query.terms.clone(),
@@ -439,6 +569,38 @@ impl MatchQuery {
     pub fn with_prefix_length(mut self, prefix_length: u32) -> Self {
         self.prefix_length = prefix_length;
         self
+    }
+
+    /// Match this query's text at a JSON path without triplet-syntax escaping.
+    ///
+    /// The path and text may contain commas, semicolons, and quotes. This form
+    /// requires exact matching (`fuzziness=Some(0)` and `prefix_length=0`) and
+    /// must target a JSON column with a whole-column INVERTED index. Without
+    /// that index, the current flat-search fallback does not enforce the JSON
+    /// path. It uses the existing index token encoding.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::query::MatchQuery;
+    /// # fn example() -> lance_core::Result<()> {
+    /// let query = MatchQuery::new("x;y".to_string())
+    ///     .with_column(Some("document".to_string()))
+    ///     .with_json_path("a,b")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_json_path(mut self, json_path: &str) -> Result<Self> {
+        if self.fuzziness != Some(0) || self.prefix_length != 0 {
+            let fuzziness = self
+                .fuzziness
+                .map_or_else(|| "None".to_string(), |distance| distance.to_string());
+            return Err(Error::invalid_input(format!(
+                "json_path requires fuzziness=0 and prefix_length=0; \
+                 got fuzziness={fuzziness}, prefix_length={}",
+                self.prefix_length
+            )));
+        }
+        self.terms = encode_json_query(json_path, &self.terms)?;
+        Ok(self)
     }
 
     pub fn with_document_granularity(mut self, document_granularity: DocumentGranularity) -> Self {

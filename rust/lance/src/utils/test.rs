@@ -25,6 +25,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::Dataset;
 use crate::dataset::WriteParams;
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::fragment::write::FragmentCreateBuilder;
 use crate::dataset::transaction::Operation;
 
@@ -35,6 +36,23 @@ mod throttle_store;
 
 pub use failing_store::FailingProxyStore;
 pub use throttle_store::ThrottledStoreWrapper;
+
+/// Reopen a fixture using the base bindings carried by its authorized handle.
+pub fn reopen_with_base_bindings(dataset: &Dataset) -> DatasetBuilder {
+    let mut builder = match dataset.refs.table_root_and_branch() {
+        Some((root, branch)) => DatasetBuilder::from_uri(root).with_branch(branch, None),
+        None => DatasetBuilder::from_uri(dataset.uri()),
+    };
+    for (prefix, params) in dataset
+        .table_state
+        .base_store_params
+        .iter()
+        .flat_map(|params| params.iter())
+    {
+        builder = builder.with_base_store_params(prefix, params.clone());
+    }
+    builder
+}
 
 /// A dataset generator that can generate random layouts. This is used to test
 /// dataset operations are robust to different layouts.
@@ -1463,7 +1481,6 @@ pub async fn as_legacy_row_id_fts_segment(
 ) -> crate::Result<lance_table::format::IndexMetadata> {
     use crate::dataset::index::LanceIndexStoreExt;
     use lance_index::scalar::IndexStore;
-    use lance_index::scalar::index_files_to_table;
     use lance_index::scalar::inverted::{InvertedIndexParams, InvertedIndexPlugin, METADATA_FILE};
     use lance_index::scalar::lance_format::LanceIndexStore;
 
@@ -1489,7 +1506,7 @@ pub async fn as_legacy_row_id_fts_segment(
     if let Some(files) =
         crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment).await?
     {
-        segment.files = Some(index_files_to_table(files));
+        segment.files = Some(files);
     }
     Ok(segment)
 }

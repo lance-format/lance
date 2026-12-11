@@ -15,6 +15,7 @@ mod prefilter_union;
 #[cfg(feature = "slow_tests")]
 mod query;
 mod scalar_merge;
+mod scan_ordering;
 mod topk_late_materialization;
 mod transaction_file;
 #[cfg(feature = "slow_tests")]

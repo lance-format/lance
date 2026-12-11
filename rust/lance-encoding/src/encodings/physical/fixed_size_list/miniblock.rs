@@ -63,11 +63,11 @@ impl FixedSizeListValues<'_> {
         candidates.into_iter().flatten()
     }
 
-    pub(crate) fn compress_miniblock_leaf(
+    pub(crate) fn plan_miniblock_leaf_rows(
         &self,
         codec: ListLeafCodec,
         context: MiniBlockCompressionContext,
-    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+    ) -> Result<Option<(usize, usize)>> {
         validate_fixed_buffer(
             &self.leaf.data,
             self.leaf.num_values,
@@ -108,9 +108,42 @@ impl FixedSizeListValues<'_> {
         {
             return Ok(None);
         }
+        Ok(Some((rows_per_chunk as usize, dimension as usize)))
+    }
 
-        let rows = rows_per_chunk as usize;
-        let dimension = dimension as usize;
+    pub(crate) fn finish_miniblock_leaf(
+        &self,
+        mut compressed: MiniBlockCompressed,
+        leaf: CompressiveEncoding,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        debug_assert_eq!(compressed.num_values, self.num_rows);
+        if !self.validity.is_empty() {
+            let mut validity = self.compress_validity(&compressed.chunks);
+            let mut row_offset = 0;
+            for chunk in &mut compressed.chunks {
+                let rows = chunk.num_values(row_offset, self.num_rows);
+                let sizes = self
+                    .validity_bytes(rows)
+                    .map(u32::try_from)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|_| Error::invalid_input("FSL validity buffer exceeds u32 bytes"))?;
+                chunk.buffer_sizes.splice(..0, sizes);
+                row_offset += rows;
+            }
+            validity.extend(compressed.data);
+            compressed.data = validity;
+        }
+        Ok((compressed, self.encoding(leaf)))
+    }
+
+    pub(crate) fn compress_miniblock_leaf(
+        &self,
+        codec: ListLeafCodec,
+        context: MiniBlockCompressionContext,
+    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        let Some((rows, dimension)) = self.plan_miniblock_leaf_rows(codec, context)? else {
+            return Ok(None);
+        };
         let encoded = match codec {
             ListLeafCodec::Alp => AlpMiniBlockEncoder::new(self.leaf.bits_per_value)
                 .try_compress_rows(&self.leaf, rows, dimension)?,
@@ -131,26 +164,9 @@ impl FixedSizeListValues<'_> {
                     .compress_rows_with_general(&self.leaf, rows, dimension, config)?
             }
         };
-        let Some((mut compressed, leaf)) = encoded else {
+        let Some((compressed, leaf)) = encoded else {
             return Ok(None);
         };
-        debug_assert_eq!(compressed.num_values, self.num_rows);
-        if !self.validity.is_empty() {
-            let mut validity = self.compress_validity(&compressed.chunks);
-            let mut row_offset = 0;
-            for chunk in &mut compressed.chunks {
-                let rows = chunk.num_values(row_offset, self.num_rows);
-                let sizes = self
-                    .validity_bytes(rows)
-                    .map(u32::try_from)
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|_| Error::invalid_input("FSL validity buffer exceeds u32 bytes"))?;
-                chunk.buffer_sizes.splice(..0, sizes);
-                row_offset += rows;
-            }
-            validity.extend(compressed.data);
-            compressed.data = validity;
-        }
-        Ok(Some((compressed, self.encoding(leaf))))
+        self.finish_miniblock_leaf(compressed, leaf).map(Some)
     }
 }

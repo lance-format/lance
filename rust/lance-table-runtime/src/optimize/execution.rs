@@ -403,7 +403,7 @@ pub(super) async fn resolve_rewrite_output_base(
     Ok(TargetBaseInfo {
         base_id,
         object_store: dataset.object_store(Some(base_id)).await?,
-        base_dir: base.extract_path(dataset.state.session.store_registry())?,
+        base_dir: dataset.view().blob_base_path(Some(base_id))?,
         is_dataset_root: base.is_dataset_root,
     })
 }

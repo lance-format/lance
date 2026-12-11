@@ -23,7 +23,7 @@ use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
-use lance_table_runtime::{Table, TakeOptions, TakeProjection, TakeSelection};
+use lance_table_runtime::{MissingRowPolicy, Table, TakeOptions, TakeProjection, TakeSelection};
 use tracing::Span;
 
 use super::{
@@ -295,6 +295,7 @@ async fn execute_take(
         })
         .transpose()?;
     let table = dataset.table_view().to_table();
+    let io_stats = io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>);
     match projection {
         ProjectionRequest::Schema(schema) => {
             let projection = TakeProjection::try_new(Arc::new(table.clone()), &schema)?;
@@ -306,7 +307,7 @@ async fn execute_take(
                         io_parallelism,
                         ..Default::default()
                     },
-                    io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>),
+                    io_stats,
                 )
                 .await
         }
@@ -332,7 +333,7 @@ async fn take_expressions(
     selection: TakeSelection<'_>,
     mut projection: Arc<ProjectionPlan>,
     options: TakeOptions,
-    io_stats: Option<Arc<TakeIoStats>>,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> Result<RecordBatch> {
     let batch = table
         .take_physical_with_io_stats(
@@ -340,7 +341,7 @@ async fn take_expressions(
             &projection.physical_projection,
             projection.must_add_row_offset,
             options,
-            io_stats.map(|stats| stats as Arc<dyn IoStatsRecorder>),
+            io_stats,
         )
         .await?;
     let Some(batch) = batch else {
@@ -436,6 +437,7 @@ pub struct TakeBuilder {
     output: TakeOutput,
     with_row_address: bool,
     ignore_deletions: bool,
+    missing_row_policy: MissingRowPolicy,
     io_parallelism: Option<u32>,
 }
 
@@ -460,6 +462,7 @@ impl TakeBuilder {
             output,
             with_row_address: false,
             ignore_deletions: false,
+            missing_row_policy: MissingRowPolicy::Ignore,
             io_parallelism: None,
         })
     }
@@ -476,6 +479,7 @@ impl TakeBuilder {
             output: TakeOutput::Expressions(projection),
             with_row_address: false,
             ignore_deletions: false,
+            missing_row_policy: MissingRowPolicy::Ignore,
             io_parallelism: None,
         })
     }
@@ -498,6 +502,51 @@ impl TakeBuilder {
     /// live, for example row ids from an index built after the last deletion.
     pub fn with_ignore_deletions(mut self, ignore_deletions: bool) -> Self {
         self.ignore_deletions = ignore_deletions;
+        self
+    }
+
+    /// Sets how the take handles requested rows that are deleted or unknown.
+    ///
+    /// With the default [`MissingRowPolicy::Ignore`], the outcome depends on
+    /// the row-ID mode. Without stable row IDs, a row ID is a physical address.
+    ///
+    /// | Requested ID | Physical addresses | Stable row IDs |
+    /// | --- | --- | --- |
+    /// | Deleted row | Omitted¹ | Omitted |
+    /// | Unknown offset in an existing fragment | [`Error::InvalidInput`] | Omitted |
+    /// | Unknown fragment, such as ID 2^63 when no fragment 2^31 exists | [`Error::InvalidInput`] | Omitted |
+    ///
+    /// ¹ An output that reads the `_rowoffset` system column, or one with
+    /// [`Self::with_row_address`], needs one row per address, so the take
+    /// fails with [`Error::NotSupported`].
+    ///
+    /// The other rows keep request order and duplicates. With
+    /// [`Self::with_ignore_deletions`], deleted rows can come back instead of
+    /// being omitted.
+    ///
+    /// [`MissingRowPolicy::Error`] fails with [`Error::InvalidInput`] instead
+    /// of omitting rows. With stable row IDs, the error gives the number of
+    /// missing request positions and the first missing IDs. With physical
+    /// addresses, the errors above are unchanged, and an omitted deleted row
+    /// fails with the returned and requested row counts. This policy cannot
+    /// be combined with [`Self::with_ignore_deletions`].
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::dataset::MissingRowPolicy;
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: Arc<Dataset>, row_ids: &[u64]) -> Result<()> {
+    /// let batch = dataset
+    ///     .take_builder(row_ids, dataset.schema().clone())?
+    ///     .with_missing_row_policy(MissingRowPolicy::Error)
+    ///     .execute()
+    ///     .await?;
+    /// assert_eq!(batch.num_rows(), row_ids.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_missing_row_policy(mut self, missing_row_policy: MissingRowPolicy) -> Self {
+        self.missing_row_policy = missing_row_policy;
         self
     }
 
@@ -532,6 +581,20 @@ impl TakeBuilder {
 
     /// Execute the take operation and return a single batch
     pub async fn execute(self) -> Result<RecordBatch> {
+        self.execute_with_io_stats(None).await
+    }
+
+    pub(crate) async fn execute_with_io_stats(
+        self,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<RecordBatch> {
+        let strict = self.missing_row_policy == MissingRowPolicy::Error;
+        if strict && self.ignore_deletions {
+            return Err(Error::invalid_input(
+                "TakeBuilder missing_row_policy Error cannot be combined with ignore_deletions, \
+                 which skips the deletion files needed to detect deleted rows",
+            ));
+        }
         let io_parallelism = self
             .io_parallelism
             .map(|limit| {
@@ -558,6 +621,22 @@ impl TakeBuilder {
                 )
                 .await?
                 {
+                    if strict {
+                        let missing = ids
+                            .iter()
+                            .zip(&resolved)
+                            .filter(|(_, address)| address.is_none())
+                            .map(|(&id, _)| id)
+                            .collect::<Vec<_>>();
+                        if !missing.is_empty() {
+                            return Err(Error::invalid_input(format!(
+                                "{} of {} requested row IDs are deleted or unknown; first missing: {:?}",
+                                missing.len(),
+                                ids.len(),
+                                &missing[..missing.len().min(10)]
+                            )));
+                        }
+                    }
                     resolved_addrs = resolved.into_iter().flatten().map(u64::from).collect();
                     TakeSelection::RowAddresses(&resolved_addrs)
                 } else {
@@ -566,16 +645,27 @@ impl TakeBuilder {
             }
             TakeRows::Addresses(addrs) => TakeSelection::RowAddresses(addrs),
         };
-        match self.output {
+        let requested = match &self.rows {
+            TakeRows::Ids(rows) | TakeRows::Addresses(rows) => rows.len(),
+        };
+        let batch = match self.output {
             TakeOutput::Schema(projection) => {
                 table
-                    .take_with_options(selection, &projection, options)
-                    .await
+                    .take_with_options_with_io_stats(selection, &projection, options, io_stats)
+                    .await?
             }
             TakeOutput::Expressions(projection) => {
-                take_expressions(&table, selection, projection, options, None).await
+                take_expressions(&table, selection, projection, options, io_stats).await?
             }
+        };
+        // A physical-address take omits deleted rows without naming them.
+        if strict && batch.num_rows() != requested {
+            return Err(Error::invalid_input(format!(
+                "take returned {} of {requested} requested rows; the others are deleted",
+                batch.num_rows()
+            )));
         }
+        Ok(batch)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -628,6 +718,7 @@ mod test {
         optimize::{CompactionOptions, compact_files},
         scanner::test_dataset::TestVectorDataset,
     };
+    use crate::session::Session;
     use crate::utils::test::ThrottledStoreWrapper;
 
     use super::*;
@@ -2868,5 +2959,155 @@ mod test {
             &[0, 4]
         );
         assert!(reads_deletion_file(&dataset));
+    }
+
+    /// Six rows `i = 0..6` in two fragments of three, with `i = 1` deleted.
+    /// The session caches nothing, so every take reads its inputs from storage.
+    async fn deleted_row_dataset(enable_stable_row_ids: bool) -> Arc<Dataset> {
+        let data = test_batch(0..6);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                enable_stable_row_ids,
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("i = 1").await.unwrap();
+        Arc::new(dataset)
+    }
+
+    /// The row ID of row `i` in [`deleted_row_dataset`].
+    fn deleted_row_dataset_id(enable_stable_row_ids: bool, i: u64) -> u64 {
+        if enable_stable_row_ids {
+            i
+        } else {
+            RowAddress::new_from_parts((i / 3) as u32, (i % 3) as u32).into()
+        }
+    }
+
+    fn i_values(batch: &RecordBatch) -> Vec<i32> {
+        batch["i"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec()
+    }
+
+    /// Each kind of ID that names no live row, in both row-ID modes. The
+    /// default policy keeps its per-mode result, with and without ignored
+    /// deletions. The strict policy fails instead of omitting rows.
+    #[rstest]
+    #[case::deleted(1, false)]
+    #[case::unknown_offset((1 << 32) + 3, true)]
+    #[case::unknown_fragment(2 << 32, true)]
+    #[case::high_id(1 << 63, true)]
+    #[tokio::test]
+    async fn test_take_rows_missing_row_policy(
+        #[case] missing_id: u64,
+        #[case] unknown: bool,
+        #[values(false, true)] enable_stable_row_ids: bool,
+        #[values(false, true)] ignore_deletions: bool,
+    ) {
+        let dataset = deleted_row_dataset(enable_stable_row_ids).await;
+        let id = |i| deleted_row_dataset_id(enable_stable_row_ids, i);
+        let ids = [id(0), missing_id, id(5), missing_id];
+        let take = || {
+            dataset
+                .take_builder(&ids, dataset.schema().clone())
+                .unwrap()
+                .with_ignore_deletions(ignore_deletions)
+        };
+
+        let default = take().execute().await;
+        if unknown && !enable_stable_row_ids {
+            assert!(
+                matches!(default, Err(Error::InvalidInput { .. })),
+                "{default:?}"
+            );
+        } else {
+            let expected = if ignore_deletions && !unknown {
+                vec![0, 1, 5, 1]
+            } else {
+                vec![0, 5]
+            };
+            assert_eq!(i_values(default.as_ref().unwrap()), expected);
+        }
+
+        let strict = take()
+            .with_missing_row_policy(MissingRowPolicy::Error)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(strict, Error::InvalidInput { .. }), "{strict}");
+        let expected = if ignore_deletions {
+            "cannot be combined with ignore_deletions".to_string()
+        } else if enable_stable_row_ids {
+            format!(
+                "2 of 4 requested row IDs are deleted or unknown; first missing: [{missing_id}, {missing_id}]"
+            )
+        } else if unknown {
+            default.unwrap_err().to_string()
+        } else {
+            "take returned 2 of 4 requested rows; the others are deleted".to_string()
+        };
+        assert!(strict.to_string().contains(&expected), "{strict}");
+
+        if !unknown && !enable_stable_row_ids && !ignore_deletions {
+            // An output with one row per address keeps the default's error.
+            let take_with_address = |policy| {
+                take()
+                    .with_row_address(true)
+                    .with_missing_row_policy(policy)
+                    .execute()
+            };
+            let default = take_with_address(MissingRowPolicy::Ignore)
+                .await
+                .unwrap_err();
+            let strict = take_with_address(MissingRowPolicy::Error)
+                .await
+                .unwrap_err();
+            assert!(matches!(strict, Error::NotSupported { .. }), "{strict}");
+            assert_eq!(strict.to_string(), default.to_string());
+        }
+    }
+
+    /// For live rows across fragments, the strict policy returns what the
+    /// default returns, in request order with duplicates, from the same reads.
+    #[rstest]
+    #[tokio::test]
+    async fn test_take_rows_strict_matches_default(
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let dataset = deleted_row_dataset(enable_stable_row_ids).await;
+        let rows = [5, 0, 2, 5, 3];
+        let ids = rows.map(|i| deleted_row_dataset_id(enable_stable_row_ids, i));
+        let store = &dataset.table_state.object_store;
+        let take = async |policy| {
+            store.io_stats_incremental();
+            let batch = dataset
+                .take_builder(&ids, dataset.schema().clone())
+                .unwrap()
+                .with_missing_row_policy(policy)
+                .execute()
+                .await
+                .unwrap();
+            let mut reads = store
+                .io_stats_incremental()
+                .requests
+                .iter()
+                .map(|request| format!("{request:?}"))
+                .collect::<Vec<_>>();
+            reads.sort();
+            (batch, reads)
+        };
+        let (default, default_reads) = take(MissingRowPolicy::Ignore).await;
+        let (strict, strict_reads) = take(MissingRowPolicy::Error).await;
+        assert_eq!(i_values(&default), [5, 0, 2, 5, 3]);
+        assert_eq!(strict, default);
+        assert_eq!(strict_reads, default_reads);
     }
 }

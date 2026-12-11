@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{any::Any, collections::VecDeque, fmt::Debug, ops::Range, sync::Arc, vec};
+use std::{
+    any::Any,
+    collections::VecDeque,
+    fmt::Debug,
+    ops::Range,
+    sync::{Arc, atomic::AtomicU64},
+    vec,
+};
 
 use crate::format::metadata::{self, CompressiveEncoding};
 use arrow_buffer::BooleanBufferBuilder;
@@ -55,6 +62,7 @@ pub use field::{
     PageSchedulerPool, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
     StructuralPrimitiveFieldScheduler,
 };
+pub(crate) use field::{fixed_width_decoded_bytes, has_dictionary};
 pub use fullzip_decode::FullZipScheduler;
 pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
 pub use structural_encoder::{PrimitivePageEncoding, PrimitiveStructuralEncoder};
@@ -228,6 +236,18 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>>;
+
+    /// Schedule ranges with an optional shared tile-fill budget across pages of
+    /// a single column read job. Schedulers that do not expand ranges into
+    /// cached value tiles delegate directly to [`Self::schedule_ranges`].
+    fn schedule_ranges_with_tile_budget(
+        &self,
+        ranges: &[Range<u64>],
+        io: &Arc<dyn EncodingsIo>,
+        _tile_fill_budget: Option<&Arc<AtomicU64>>,
+    ) -> Result<Vec<PageLoadTask>> {
+        self.schedule_ranges(ranges, io)
+    }
 }
 
 /// A chunk that has been loaded by the miniblock scheduler (but not

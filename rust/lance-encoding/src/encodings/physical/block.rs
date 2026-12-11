@@ -819,7 +819,7 @@ impl CompressedBufferEncoder {
         let offsets = data.offsets.borrow_to_typed_view::<T>();
         let total = input_bytes(offsets.as_ref());
         let in_flight = LargePagesInFlight::enter(total);
-        let chunks = parallelism(total, in_flight.count, get_num_compute_intensive_cpus());
+        let chunks = in_flight.parallelism(total);
         if chunks <= 1 {
             let compressor = self.compressor.clone();
             let chunk_data = data.clone();
@@ -976,42 +976,53 @@ impl CompressedBufferEncoder {
 }
 
 /// Below this many input bytes a page's values are processed in one CPU task.
-const PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
 /// Each parallel chunk gets at least this many input bytes.
-const PARALLEL_MIN_CHUNK_BYTES: usize = 1024 * 1024;
+pub(crate) const PARALLEL_MIN_CHUNK_BYTES: usize = 1024 * 1024;
 
-/// Pages of at least [`PARALLEL_MIN_BYTES`] currently in async per-value compression.
+/// Pages of at least [`PARALLEL_MIN_BYTES`] currently in async general compression.
 static LARGE_PAGES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// Registers a page while it is being compressed. A page splits over the pool only
 /// while at most half of it is claimed by other large pages; once concurrent page
 /// tasks fill the pool on their own they take the serial loop, which stages and
 /// copies nothing.
-struct LargePagesInFlight {
+pub(crate) struct LargePagesInFlight {
+    counter: &'static AtomicUsize,
     /// Large pages in flight, this one included; 1 for a small page.
     count: usize,
     registered: bool,
 }
 
 impl LargePagesInFlight {
-    fn enter(total: usize) -> Self {
+    pub(crate) fn enter(total: usize) -> Self {
+        Self::enter_with_counter(total, &LARGE_PAGES_IN_FLIGHT)
+    }
+
+    fn enter_with_counter(total: usize, counter: &'static AtomicUsize) -> Self {
         if total < PARALLEL_MIN_BYTES {
             return Self {
+                counter,
                 count: 1,
                 registered: false,
             };
         }
         Self {
-            count: LARGE_PAGES_IN_FLIGHT.fetch_add(1, Ordering::Relaxed) + 1,
+            counter,
+            count: counter.fetch_add(1, Ordering::Relaxed) + 1,
             registered: true,
         }
+    }
+
+    pub(crate) fn parallelism(&self, total: usize) -> usize {
+        parallelism(total, self.count, get_num_compute_intensive_cpus())
     }
 }
 
 impl Drop for LargePagesInFlight {
     fn drop(&mut self) {
         if self.registered {
-            LARGE_PAGES_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+            self.counter.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -1028,7 +1039,7 @@ fn input_bytes<T: ArrowNativeType>(offsets: &[T]) -> usize {
 /// than its share, so it still fills the pool after its neighbours finish; with more
 /// than half the pool claimed, staging the chunks costs more than the idle threads
 /// would gain (21% at full load in a four-page, four-thread encode).
-fn parallelism(total: usize, in_flight: usize, cpus: usize) -> usize {
+pub(crate) fn parallelism(total: usize, in_flight: usize, cpus: usize) -> usize {
     if total < PARALLEL_MIN_BYTES || in_flight > cpus / 2 {
         return 1;
     }
@@ -1036,7 +1047,7 @@ fn parallelism(total: usize, in_flight: usize, cpus: usize) -> usize {
 }
 
 /// Chunk boundaries are indices into `offsets`, balanced by input bytes.
-fn chunk_bounds<T: ArrowNativeType>(offsets: &[T], chunks: usize) -> Vec<usize> {
+pub(crate) fn chunk_bounds<T: ArrowNativeType>(offsets: &[T], chunks: usize) -> Vec<usize> {
     let first = offsets[0].as_usize();
     let total = offsets[offsets.len() - 1].as_usize() - first;
     let target = (total / chunks).max(1);
@@ -1107,7 +1118,7 @@ fn chunk_offsets<T: ArrowNativeType>(ends: Vec<usize>) -> Result<LanceBuffer> {
     Ok(LanceBuffer::reinterpret_vec(offsets))
 }
 
-fn stitch_chunks<T: ArrowNativeType>(
+pub(crate) fn stitch_chunks<T: ArrowNativeType>(
     parts: Vec<(Vec<u8>, Vec<usize>)>,
 ) -> Result<(Vec<u8>, LanceBuffer)> {
     let total = parts.iter().map(|(out, _)| out.len()).sum();
@@ -1467,6 +1478,52 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("produced 3 bytes, expected 4"));
+    }
+
+    #[test]
+    fn test_large_pages_in_flight_raii_cleanup() {
+        static TEST_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+        // Pages smaller than PARALLEL_MIN_BYTES must not touch the counter.
+        let small = LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES - 1, &TEST_IN_FLIGHT);
+        assert_eq!(small.count, 1);
+        assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 0);
+        drop(small);
+        assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 0);
+
+        // Concurrent large pages increment and release on normal scope exit.
+        {
+            let first = LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES, &TEST_IN_FLIGHT);
+            assert_eq!(first.count, 1);
+            assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 1);
+
+            let second =
+                LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES * 2, &TEST_IN_FLIGHT);
+            assert_eq!(second.count, 2);
+            assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 2);
+        }
+        assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 0);
+
+        // Early error return releases the guard.
+        fn fail_with_guard(counter: &'static AtomicUsize) -> Result<()> {
+            let _guard = LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES, counter);
+            assert_eq!(counter.load(Ordering::Relaxed), 1);
+            Err(Error::internal("simulated compression error"))?;
+            Ok(())
+        }
+        let err_res = fail_with_guard(&TEST_IN_FLIGHT);
+        assert!(matches!(err_res, Err(Error::Internal { .. })));
+        assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 0);
+
+        // Panic unwind also releases the guard.
+        let unwind = std::panic::catch_unwind(|| {
+            let _guard =
+                LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES, &TEST_IN_FLIGHT);
+            assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 1);
+            panic!("simulated compression panic");
+        });
+        assert!(unwind.is_err());
+        assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 0);
     }
 
     #[rstest::rstest]

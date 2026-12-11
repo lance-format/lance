@@ -6,6 +6,7 @@
 //! and concurrently, and release everything they reserve, including when they
 //! are cancelled or fail.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,14 +29,20 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::{BlobHandling, OnMissing};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{ArrayGenerator, ArrayGeneratorExt, ByteCount, array, gen_batch};
+use lance_encoding::constants::{
+    COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+};
+use lance_encoding::decoder::DecoderConfig;
+use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, RngCore, SeedableRng};
 use rstest::rstest;
 
 use super::dataset_scanner_read::v2_blob_array;
@@ -44,12 +51,14 @@ use crate::blob::blob_field;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::fragment::FragReadConfig;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::{ProjectionRequest, WriteParams};
+use crate::dataset::scanner::DecodedColumnWidths;
+use crate::dataset::{ColumnAlteration, ProjectionRequest, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::{
     FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode, GatherProbe, io_buffer_size,
 };
+use crate::io::exec::read_budget::{PROBE_UNIT_ROWS, ScanBudget, UnitSplitter, plan_units};
 use crate::io::exec::{LanceScanConfig, LanceScanExec, TakeExec};
 use crate::session::Session;
 use crate::utils::test::{DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount};
@@ -157,6 +166,373 @@ pub(super) async fn open(dir: &str, limit: Option<u64>) -> Arc<Dataset> {
         .await
         .unwrap();
     Arc::new(dataset)
+}
+
+#[tokio::test]
+async fn decoded_width_requires_a_complete_file_and_survives_append() {
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("value", DataType::Utf8, false).with_metadata(HashMap::from([(
+            COMPRESSION_META_KEY.into(),
+            "zstd".into(),
+        )])),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(vec![
+            "small".to_owned(),
+            "a".repeat(4096),
+            "b".repeat(4096),
+        ]))],
+    )
+    .unwrap();
+    let input = || RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone());
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(input(), &dir, Some(params)).await.unwrap();
+    let mut dataset = open(&dir, Some(16 * 1024 * 1024)).await.as_ref().clone();
+    dataset.append(input(), None).await.unwrap();
+
+    let estimate = async |dataset: &Dataset, frag_id| {
+        dataset
+            .get_fragment(frag_id)
+            .unwrap()
+            .open(dataset.schema(), FragReadConfig::default())
+            .await
+            .unwrap()
+            .estimate_read_for_budget(Arc::from([0..3]))
+            .await
+            .unwrap()
+    };
+    let cold = estimate(&dataset, 0).await;
+    assert!(cold.baseline.unknown_bytes > 0);
+    assert!(cold.with_widths.is_none());
+    let reader = dataset
+        .get_fragment(0)
+        .unwrap()
+        .open(dataset.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    let partial = reader
+        .read_ranges(Arc::from([0..1]), 1)
+        .await
+        .unwrap()
+        .buffered(1)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(partial[0].num_rows(), 1);
+    assert_eq!(estimate(&dataset, 0).await, cold);
+
+    // A complete fragment can be learned even when the scan covers only a
+    // subset of the dataset and produces more than one batch.
+    let full = dataset
+        .scan()
+        .with_fragments(vec![dataset.fragments()[0].clone()])
+        .batch_size(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        full["value"].as_string::<i32>(),
+        batch["value"].as_string::<i32>()
+    );
+    let warm = estimate(&dataset, 0).await;
+    assert_eq!(warm.baseline, cold.baseline);
+    let initial = warm.with_widths.unwrap();
+    assert_eq!(initial.bytes, warm.baseline.bytes);
+    assert!(initial.decoded_bytes >= 2 * 4096);
+    assert!(estimate(&dataset, 1).await.with_widths.is_none());
+
+    dataset.append(input(), None).await.unwrap();
+    assert_eq!(estimate(&dataset, 0).await, warm);
+    assert!(estimate(&dataset, 2).await.with_widths.is_none());
+
+    const CALLER_BYTES_PER_ROW: u64 = 128 * 1024;
+    let mut widths = DecodedColumnWidths::default();
+    widths
+        .insert(
+            dataset.schema().field("value").unwrap(),
+            CALLER_BYTES_PER_ROW as f64,
+        )
+        .unwrap();
+    let budget = dataset.session.read_budget().unwrap();
+    budget.reset_peak();
+    let reread = dataset
+        .scan()
+        .with_fragments(vec![dataset.fragments()[0].clone()])
+        .with_decoded_column_widths(widths)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        reread["value"].as_string::<i32>(),
+        batch["value"].as_string::<i32>()
+    );
+    let peak = budget.stats().peak_reserved_bytes;
+    assert!(
+        peak >= initial.decoded_bytes && peak < CALLER_BYTES_PER_ROW,
+        "{peak}"
+    );
+    assert_released(&dataset);
+}
+
+#[rstest]
+#[case::scanner(false)]
+#[case::row_stream(true)]
+#[tokio::test]
+async fn caller_decoded_width_sizes_first_reservation(#[case] row_stream: bool) {
+    const TEXT_BYTES_PER_ROW: u64 = 128 * 1024;
+    let dir = TempStrDir::default();
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Utf8, ["a", "bb", "ccc", "dddd"])
+    )
+    .unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    let dataset = open(&dir, Some(16 * 1024 * 1024)).await;
+    let mut widths = DecodedColumnWidths::default();
+    widths
+        .insert(
+            dataset.schema().field("value").unwrap(),
+            TEXT_BYTES_PER_ROW as f64,
+        )
+        .unwrap();
+    widths
+        .insert(dataset.schema().field("id").unwrap(), 8.0 * 1024.0 * 1024.0)
+        .unwrap();
+    let batches = if row_stream {
+        let keys = arrow_array::record_batch!((ROW_ID, UInt64, [0, 1, 2, 3])).unwrap();
+        let keys_schema = keys.schema();
+        let input = MemorySourceConfig::try_new_exec(&[vec![keys]], keys_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(4);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input))
+            .unwrap()
+            .with_decoded_column_widths(widths);
+        collect(&plan).await
+    } else {
+        vec![
+            dataset
+                .scan()
+                .batch_size(4)
+                .with_decoded_column_widths(widths)
+                .try_into_batch()
+                .await
+                .unwrap(),
+        ]
+    };
+    let read = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(
+        read["value"].as_string::<i32>(),
+        batch["value"].as_string::<i32>()
+    );
+    let stats = dataset.session.read_budget().unwrap().stats();
+    assert!(
+        stats.peak_reserved_bytes >= 4 * TEXT_BYTES_PER_ROW,
+        "{stats:?}"
+    );
+    assert!(stats.peak_reserved_bytes < 1024 * 1024, "{stats:?}");
+    assert_released(&dataset);
+}
+
+#[tokio::test]
+async fn warmed_decoded_width_still_probes_a_skewed_tail() {
+    const SMALL_ROWS: usize = 4096;
+    const TAIL_ROWS: usize = 384;
+    const TAIL_WIDTH: usize = 8 * 1024;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let dir = TempStrDir::default();
+    let field = Field::new("value", DataType::Utf8, false).with_metadata(HashMap::from([(
+        COMPRESSION_META_KEY.into(),
+        "zstd".into(),
+    )]));
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    let mut rng = rand::rngs::StdRng::seed_from_u64(4);
+    let mut values = vec!["x".to_owned(); SMALL_ROWS];
+    values.extend((0..TAIL_ROWS).map(|_| {
+        let mut value: String = (0..512)
+            .map(|_| char::from(rng.random_range(b'a'..=b'z')))
+            .collect();
+        value.extend(std::iter::repeat_n('x', TAIL_WIDTH - value.len()));
+        value
+    }));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(values))]).unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    let dataset = open(&dir, Some(LIMIT)).await;
+    let mut full = dataset
+        .scan()
+        .batch_size(64)
+        .try_into_stream()
+        .await
+        .unwrap();
+    while full.try_next().await.unwrap().is_some() {}
+
+    let reader = dataset
+        .get_fragment(0)
+        .unwrap()
+        .open(dataset.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    let tail = SMALL_ROWS as u64..(SMALL_ROWS + TAIL_ROWS) as u64;
+    let budget = dataset.session.read_budget().unwrap();
+    let scan = ScanBudget::new(budget.reader(QueryId::unique()), Default::default());
+    let warmed = reader
+        .estimate_read_for_budget(Arc::from([tail.clone()]))
+        .await
+        .unwrap()
+        .with_widths
+        .unwrap();
+    assert!(warmed.bytes + warmed.decoded_bytes <= scan.unit_bytes());
+
+    let batch_size = TAIL_ROWS as u32;
+    let mut planned = plan_units(&reader, &[tail], batch_size, &scan)
+        .await
+        .unwrap();
+    assert_eq!(planned.len(), 1);
+    let mut splitter = UnitSplitter::new(planned.pop().unwrap(), batch_size);
+    let mut probe = splitter.next_unit(&reader, &scan).await.unwrap().unwrap();
+    let probe_rows = probe.rows();
+    assert!(probe_rows <= PROBE_UNIT_ROWS);
+    let reservation = scan.admission().reserve_unit(&mut probe).await;
+    let mut batches = reader
+        .with_io_stats(reservation.clone())
+        .read_ranges(probe.ranges.into(), batch_size)
+        .await
+        .unwrap()
+        .buffered(1);
+    let batch = batches.try_next().await.unwrap().unwrap();
+    assert_eq!(batch.num_rows() as u64, probe_rows);
+    assert_eq!(batch["value"].as_string::<i32>().value(0).len(), TAIL_WIDTH);
+    reservation.observe_decoded(&batch);
+    drop(batches);
+    drop(reservation);
+
+    assert!(scan.is_measured());
+    let next = splitter.next_unit(&reader, &scan).await.unwrap().unwrap();
+    assert!(next.rows() < TAIL_ROWS as u64 - probe_rows);
+    assert_released(&dataset);
+}
+
+#[tokio::test]
+async fn decoded_width_follows_physical_children_across_a_rename() {
+    let dir = TempStrDir::default();
+    let children = Fields::from(vec![
+        Field::new("a", DataType::Utf8, false),
+        Field::new("b", DataType::Utf8, false),
+    ]);
+    let wide = "wide".repeat(1024);
+    let nested = StructArray::new(
+        children,
+        vec![
+            Arc::new(StringArray::from(vec!["x"; 4])),
+            Arc::new(StringArray::from(vec![wide.as_str(); 4])),
+        ],
+        None,
+    );
+    let batch = RecordBatch::try_from_iter([("s", Arc::new(nested) as ArrayRef)]).unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    let mut dataset = open(&dir, Some(16 * 1024 * 1024)).await.as_ref().clone();
+    let version_before_rename = dataset.version().version;
+    let before_rename = dataset.schema().project(&["s.a"]).unwrap();
+    let path = dataset.fragments()[0].files[0].path.clone();
+    let estimate = async |dataset: &Dataset| {
+        let projection = dataset.schema().project(&["s.a"]).unwrap();
+        dataset
+            .get_fragment(0)
+            .unwrap()
+            .open(&projection, FragReadConfig::default())
+            .await
+            .unwrap()
+            .estimate_read_for_budget(Arc::from([0..4]))
+            .await
+            .unwrap()
+    };
+    dataset
+        .scan()
+        .project(&["s.a"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let warm = estimate(&dataset).await;
+    assert!(warm.with_widths.is_some());
+
+    dataset
+        .alter_columns(&[
+            ColumnAlteration::new("s.a".into()).rename("old".into()),
+            ColumnAlteration::new("s.b".into()).rename("a".into()),
+        ])
+        .await
+        .unwrap();
+    let renamed = dataset.schema().project(&["s.a"]).unwrap();
+    assert_eq!(dataset.fragments()[0].files[0].path, path);
+    assert_eq!(renamed.fields[0].id, before_rename.fields[0].id);
+    assert_eq!(
+        renamed.fields[0].data_type(),
+        before_rename.fields[0].data_type()
+    );
+    assert_ne!(
+        renamed.fields[0].children[0].id,
+        before_rename.fields[0].children[0].id
+    );
+    assert!(estimate(&dataset).await.with_widths.is_none());
+
+    let reopened = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+        .with_session(dataset.session.clone())
+        .load()
+        .await
+        .unwrap();
+    let old_version = reopened
+        .checkout_version(version_before_rename)
+        .await
+        .unwrap();
+    assert_eq!(estimate(&old_version).await, warm);
+    assert!(estimate(&reopened).await.with_widths.is_none());
+    let read = reopened
+        .scan()
+        .project(&["s.a"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let values = read["s.a"].as_string::<i32>();
+    assert_eq!(values, batch["s"].as_struct().column(1).as_string::<i32>());
+    let learned = estimate(&reopened).await.with_widths.unwrap();
+    assert!(learned.decoded_bytes >= (4 * wide.len()) as u64);
+    assert_released(&reopened);
 }
 
 /// The rows of `batches` in `id` order, so reads that return rows in any
@@ -1249,6 +1625,111 @@ async fn test_read_budget_blob_v2_payloads(#[case] limit: u64) {
         assert!(concurrent.iter().all(|rows| *rows == expected));
     }
     assert_released(&budgeted);
+}
+
+#[rstest]
+#[case::no_read_budget(None)]
+#[case::session_read_budget(Some(32 * 1024))]
+#[tokio::test]
+async fn test_take_respects_session_read_budget_for_fullzip_prefetch(#[case] limit: Option<u64>) {
+    const PAGES: usize = 24;
+    const PAGE_ROWS: usize = 128;
+    const SELECTED_PAGE: usize = 9;
+    let field = Field::new("text", DataType::Utf8, false).with_metadata(HashMap::from([
+        (
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        ),
+        (COMPRESSION_META_KEY.into(), "none".into()),
+    ]));
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    let strings = StringArray::from_iter_values(
+        (0..PAGES * PAGE_ROWS).map(|row| format!("{row:04}-{}", "x".repeat(25 + row % 13))),
+    );
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(strings)]).unwrap();
+    let batches = (0..PAGES)
+        .map(|page| Ok(batch.slice(page * PAGE_ROWS, PAGE_ROWS)))
+        .collect::<Vec<_>>();
+    let session = limit.map_or_else(Session::default, |limit| {
+        Session::default().with_read_memory_limit(limit)
+    });
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(batches, schema),
+        "memory://",
+        Some(WriteParams {
+            session: Some(Arc::new(session)),
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            file_writer_options: Some(FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .with_file_reader_options(Some(FileReaderOptions {
+        decoder_config: DecoderConfig {
+            cache_repetition_index: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    assert_eq!(dataset.session.read_budget().is_some(), limit.is_some());
+    let fragments = dataset.get_fragments();
+    assert_eq!(fragments.len(), 1);
+    let fragment = &fragments[0];
+    let data_file = &fragment.metadata().files[0];
+    let path = dataset.data_dir().join(data_file.path.as_str());
+    let store = &dataset.table_state.object_store;
+    let scan_scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
+    let file = scan_scheduler
+        .open_file(&path, &data_file.file_size_bytes)
+        .await
+        .unwrap();
+    let metadata = FileReader::read_all_metadata(&file).await.unwrap();
+    let pages = &metadata.column_infos[0].page_infos;
+    assert_eq!(pages.len(), PAGES);
+    let first_index = pages[0].buffer_offsets_and_sizes[1].0;
+    let (last_index, last_index_size) = pages[PAGES - 1].buffer_offsets_and_sizes[1];
+    let (index_start, index_size) = pages[SELECTED_PAGE].buffer_offsets_and_sizes[1];
+    let index_range = if limit.is_some() {
+        index_start..index_start + index_size
+    } else {
+        first_index..last_index + last_index_size
+    };
+    let row = SELECTED_PAGE * PAGE_ROWS + 1;
+    let strings = batch["text"].as_string::<i32>();
+    let payload_start = pages[SELECTED_PAGE].buffer_offsets_and_sizes[0].0
+        + 4
+        + strings.value(row - 1).len() as u64;
+    let payload_range = payload_start..payload_start + 4 + strings.value(row).len() as u64;
+
+    // Warm the fragment's metadata cache before counting the take's reads.
+    fragment
+        .open(dataset.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    store.io_stats_incremental();
+    let projection = ProjectionRequest::from_columns(["text"], dataset.schema());
+    let actual = dataset.take(&[row as u64], projection).await.unwrap();
+    let expected = batch.slice(row, 1);
+    assert_eq!(
+        actual["text"].as_string::<i32>(),
+        expected["text"].as_string::<i32>()
+    );
+    let reads = store
+        .io_stats_incremental()
+        .requests
+        .into_iter()
+        .filter(|request| request.path == path)
+        .filter_map(|request| request.range)
+        .collect::<Vec<_>>();
+    assert_eq!(reads, [index_range, payload_range]);
+    if let Some(budget) = dataset.session.read_budget() {
+        assert!(budget.stats().peak_reserved_bytes > 0);
+        assert_released(&dataset);
+    }
 }
 
 /// A take's blob payloads wait for room before they are read, and a take

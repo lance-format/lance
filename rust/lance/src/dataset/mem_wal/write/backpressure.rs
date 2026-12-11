@@ -13,7 +13,7 @@ use lance_core::{Error, Result};
 use log::{debug, warn};
 
 use super::config::ShardWriterConfig;
-use super::writer::ResidentMemTables;
+use super::writer::{ResidentMemTables, RetiredMemTable};
 use crate::dataset::mem_wal::scanner::InMemoryMemTableRef;
 use crate::dataset::mem_wal::util::{WatchableOnceCell, WatchableOnceCellReader};
 use crate::dataset::mem_wal::wal::WalOnlyState;
@@ -322,14 +322,13 @@ impl ShardMemory {
         }
     }
 
-    /// Every resident byte the shard is holding: [`Self::unflushed_bytes`] plus
-    /// the generations already flushed but still inside `frozen_memtable_grace`.
+    /// Resident bytes attributable to the shard. Includes unflushed memory
+    /// and flushed generations held through grace or by existing readers.
     ///
     /// This is the figure a process-wide budget wants. `unflushed_bytes` is the
     /// narrower one — what a flush can still reclaim — and is what the per-shard
     /// valve throttles on, because throttling on grace-retained memory would
-    /// stall the writer waiting for a sweeper tick. The two differ only when a
-    /// grace is configured; under the default zero grace they are equal.
+    /// stall the writer waiting for a sweeper tick or for a reader to finish.
     ///
     /// The sum over the writers of the process is reported as the `mem_wal`
     /// component of `lance_memory_component_bytes` while `LANCE_MEMORY_OBSERVE`
@@ -355,6 +354,11 @@ impl ShardMemory {
                 .iter()
                 .chain(tables.grace.iter())
                 .map(InMemoryMemTableRef::resident_bytes)
+                .sum::<usize>()
+            + tables
+                .retired
+                .iter()
+                .map(RetiredMemTable::retained_bytes)
                 .sum::<usize>()
     }
 

@@ -38,6 +38,7 @@ use lance_core::{
     error::LanceOptionExt,
     utils::tokio::get_num_compute_intensive_cpus,
 };
+use lance_index_utils::filter_keeps_nothing;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{NullableRowAddrSet, RowAddrSelection, RowAddrTreeMap, RowSetOps};
@@ -50,8 +51,7 @@ use super::{
     AnyQuery, IndexFile, IndexStore, LOOKUP_BATCH_SIZE, ScalarIndex, SearchOptions, lookup_batch,
 };
 use super::{
-    BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchResult,
-    btree::{OrderableScalarValue, filter_keeps_nothing},
+    BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchResult, btree::OrderableScalarValue,
 };
 use crate::cache_pb::BitmapIndexHeader;
 use crate::pbold;
@@ -5544,13 +5544,26 @@ mod tests {
         assert_eq!(expected, read_bitmap_contents(dest_store.as_ref()).await);
     }
 
+    #[rstest]
+    #[case::local(false)]
+    #[case::scoped_local(true)]
     #[tokio::test]
-    async fn test_wide_bitmap_merge_does_not_pin_source_files() {
+    async fn test_wide_bitmap_merge_does_not_pin_source_files(#[case] scoped_local: bool) {
+        let table_dir = TempObjDir::default();
+        let object_store = Arc::new(ObjectStore::local());
+        let object_store = if scoped_local {
+            object_store.scoped_to(&table_dir).unwrap()
+        } else {
+            object_store
+        };
         let keys = MERGE_BITMAP_BATCH_ROWS + 1;
-        let mut dirs = Vec::new();
         let mut sources = Vec::new();
-        for source in 0..256 {
-            let (dir, store) = test_util::index_store();
+        for source in 0..=MAX_OPEN_LOCAL_MERGE_SOURCES as u64 {
+            let store = Arc::new(LanceIndexStore::new(
+                object_store.clone(),
+                table_dir.as_ref().clone().join(source.to_string()),
+                Arc::new(LanceCache::no_cache()),
+            ));
             let values = (0..keys).map(|i| Some(format!("k-{i:05}")));
             let stream = utf8_value_stream(values, (0..keys).map(|i| source * keys + i));
             BitmapIndexPlugin::train_bitmap_index(stream, store.as_ref())
@@ -5559,7 +5572,6 @@ mod tests {
             let index = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
                 .await
                 .unwrap();
-            dirs.push(dir);
             sources.push(index);
         }
 

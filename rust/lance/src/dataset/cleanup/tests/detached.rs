@@ -46,6 +46,45 @@ async fn scanned_rows(dataset: &Dataset, version: u64) -> usize {
         .num_rows()
 }
 
+#[tokio::test]
+async fn test_version_as_of_skips_detached_external_versions() {
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: Arc::new(IdentifiedStore::default()),
+    });
+    let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+    let dataset = Arc::new(
+        InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                commit_handler: Some(handler.clone()),
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap(),
+    );
+    let detached_version = commit_detached_delete(&dataset, "id = 1").await;
+    assert!(is_detached_version(detached_version));
+
+    let listed_versions: Vec<_> = handler
+        .list_manifest_locations(
+            &dataset.table_state.base,
+            &dataset.table_state.object_store,
+            true,
+        )
+        .map_ok(|location| location.version)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(listed_versions, [detached_version, dataset.version_id()]);
+    assert_eq!(
+        dataset
+            .version_as_of(DateTime::<Utc>::MAX_UTC)
+            .await
+            .unwrap(),
+        Some(dataset.version_id())
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn cleanup_keeps_files_of_detached_versions(

@@ -4,7 +4,7 @@
 //! Shard writer lifecycle and write coordination.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -43,10 +43,12 @@ use super::stats::{
     MemTableStats, SharedWriteStats, WalStats, WriteStatsSnapshot, new_shared_stats,
 };
 use super::tasks::TaskExecutor;
+use crate::Dataset;
 use crate::dataset::DATA_DIR;
 use crate::dataset::blob::BlobPreprocessor;
 use crate::dataset::mem_wal::MemTableDataTarget;
 use crate::dataset::mem_wal::MemTableScanner;
+use crate::dataset::mem_wal::arrow_schema_with_field_ids;
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::memtable::MemTable;
@@ -75,6 +77,43 @@ pub struct WriteResult {
 pub(super) struct FrozenMemTable {
     pub(super) memtable: Arc<MemTable>,
     pub(super) flushed_at_ms: Option<u64>,
+}
+
+/// The two allocations a reader can retain independently after a flush.
+#[derive(Clone)]
+pub(super) struct RetiredMemTable {
+    batches: Weak<BatchStore>,
+    indexes: Option<Weak<IndexStore>>,
+}
+
+impl RetiredMemTable {
+    fn of(memtable: &MemTable) -> Self {
+        Self {
+            batches: Arc::downgrade(&memtable.batch_store()),
+            indexes: memtable.indexes_arc().as_ref().map(Arc::downgrade),
+        }
+    }
+
+    fn has_live_store(&self) -> bool {
+        self.batches.strong_count() > 0
+            || self
+                .indexes
+                .as_ref()
+                .is_some_and(|index| index.strong_count() > 0)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        let batches = self
+            .batches
+            .upgrade()
+            .map_or(0, |store| store.retained_bytes());
+        let indexes = self
+            .indexes
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0, |store| store.resident_bytes());
+        batches.saturating_add(indexes)
+    }
 }
 
 /// What one shard holds in memory: detached size handles, plus the flush a
@@ -115,6 +154,8 @@ pub(super) struct ResidentMemTables {
     /// [`ShardMemory::retained_bytes`] alongside
     /// [`ShardMemory::unflushed_bytes`].
     pub(super) grace: Vec<InMemoryMemTableRef>,
+    /// No longer queryable by the writer; existing readers may still hold data.
+    pub(super) retired: Vec<RetiredMemTable>,
     /// The oldest flush still outstanding, or `None` when none is.
     ///
     /// Deliberately not backfilled with the active memtable's watcher. That
@@ -148,6 +189,12 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
         active: Some(in_memory_ref(&state.memtable)),
         frozen: refs(frozen),
         grace: refs(grace),
+        retired: state
+            .retired_memtables
+            .iter()
+            .filter(|memtable| memtable.has_live_store())
+            .cloned()
+            .collect(),
         // Oldest first, so the front of the queue is what a waiter parks on.
         oldest_flush: state.frozen_flush_watchers.front().cloned(),
     }));
@@ -290,6 +337,7 @@ pub(super) struct WriterState {
     /// flush or WAL replay on reopen); swept after the grace by
     /// [`sweep_expired_frozen`].
     pub(super) frozen_memtables: VecDeque<FrozenMemTable>,
+    retired_memtables: Vec<RetiredMemTable>,
     /// Flag to prevent duplicate memtable flush requests.
     flush_requested: bool,
     /// Current memtable's claimed WAL-size threshold crossings.
@@ -297,6 +345,28 @@ pub(super) struct WriterState {
     /// Last write-path interval trigger. Its boundary is resolved when handled,
     /// so this recovers sequential-write latency without defeating group commit.
     last_wal_flush_trigger_time: u64,
+}
+
+impl WriterState {
+    /// Move read allocations into weak accounting with the next memory publish.
+    pub(super) fn retire_frozen(
+        &mut self,
+        should_retire: impl Fn(&FrozenMemTable) -> bool,
+    ) -> bool {
+        let before = self.frozen_memtables.len();
+        self.retired_memtables
+            .retain(RetiredMemTable::has_live_store);
+        let retired = &mut self.retired_memtables;
+        self.frozen_memtables.retain(|frozen| {
+            if should_retire(frozen) {
+                retired.push(RetiredMemTable::of(&frozen.memtable));
+                false
+            } else {
+                true
+            }
+        });
+        self.frozen_memtables.len() != before
+    }
 }
 
 /// Capture a point-in-time handle to one in-memory memtable (active or frozen
@@ -786,14 +856,15 @@ impl SharedWriterState {
             return Ok(FreezeOutcome::Settled);
         }
 
-        let should_flush = memtable_reached_flush_threshold(
-            &state.memtable,
-            self.config.max_memtable_size,
-            self.config.max_memtable_rows,
-            self.config.max_unflushed_memtable_bytes,
-            incoming_batches,
-            incoming_rows,
-        );
+        let should_flush = self.target_from_previous_epoch(&state.memtable.batch_store())
+            || memtable_reached_flush_threshold(
+                &state.memtable,
+                self.config.max_memtable_size,
+                self.config.max_memtable_rows,
+                self.config.max_unflushed_memtable_bytes,
+                incoming_batches,
+                incoming_rows,
+            );
 
         if !should_flush {
             return Ok(FreezeOutcome::Settled);
@@ -807,8 +878,9 @@ impl SharedWriterState {
         }
 
         state.flush_requested = true;
-        self.freeze_memtable(state)?;
+        let frozen = self.freeze_memtable(state);
         state.flush_requested = false;
+        frozen?;
         Ok(FreezeOutcome::Settled)
     }
 
@@ -820,6 +892,15 @@ impl SharedWriterState {
             Some(controller) => controller.may_freeze_memtable(),
             None => true,
         }
+    }
+
+    /// A predecessor may already have materialized its reserved target, even
+    /// if no data file was visible at replay. Freeze the recovered rows before
+    /// admitting new ones so the target keeps the same ordered WAL contents.
+    fn target_from_previous_epoch(&self, batch_store: &BatchStore) -> bool {
+        batch_store
+            .target()
+            .is_some_and(|target| target.creator_epoch < self.epoch)
     }
 
     /// Whether a put of this shape can only land after a freeze — the predicate
@@ -837,15 +918,16 @@ impl SharedWriterState {
         if active.batch_store.is_empty() {
             return false;
         }
-        fill_reached_flush_threshold(
-            &active.batch_store,
-            active.resident_bytes(),
-            self.config.max_memtable_size,
-            self.config.max_memtable_rows,
-            self.config.max_unflushed_memtable_bytes,
-            incoming_batches,
-            incoming_rows,
-        )
+        self.target_from_previous_epoch(&active.batch_store)
+            || fill_reached_flush_threshold(
+                &active.batch_store,
+                active.resident_bytes(),
+                self.config.max_memtable_size,
+                self.config.max_memtable_rows,
+                self.config.max_unflushed_memtable_bytes,
+                incoming_batches,
+                incoming_rows,
+            )
     }
 
     /// Check whether the current memtable crossed a WAL size or time threshold.
@@ -1024,7 +1106,6 @@ impl ShardWriter {
     /// A writer with a memtable is refused with an invalid-input error while
     /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean, since none of
     /// its flushes could run.
-    #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     pub async fn open(
         object_store: Arc<ObjectStore>,
         base_path: Path,
@@ -1040,11 +1121,33 @@ impl ShardWriter {
             config,
             schema,
             index_specs,
+            None,
         ))
         .await
     }
 
-    /// Body of [`Self::open`].
+    pub(in crate::dataset::mem_wal) async fn open_with_dataset(
+        dataset: &Dataset,
+        mut config: ShardWriterConfig,
+        index_specs: Vec<MemIndexSpec>,
+    ) -> Result<Self> {
+        // Derived generations use the same storage identity and store registry.
+        config.store_params = dataset.store_params().cloned();
+        config.session = Some(dataset.session());
+        let store = dataset.object_store(None).await?;
+        Box::pin(Self::open_inner(
+            store,
+            dataset.branch_location().path,
+            dataset.uri().to_string(),
+            config,
+            Arc::new(arrow_schema_with_field_ids(dataset.schema())),
+            index_specs,
+            Some(dataset.clone()),
+        ))
+        .await
+    }
+
+    #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     async fn open_inner(
         object_store: Arc<ObjectStore>,
         base_path: Path,
@@ -1052,6 +1155,7 @@ impl ShardWriter {
         config: ShardWriterConfig,
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
+        base_dataset: Option<Dataset>,
     ) -> Result<Self> {
         // Every memtable flush checks LANCE_MEMORY_OBSERVE, and the flush
         // handler gives up on an invalid value for good; refuse the writer
@@ -1230,6 +1334,7 @@ impl ShardWriter {
                 object_store.clone(),
                 base_path,
                 base_uri,
+                base_dataset,
                 shard_id,
                 epoch,
                 manifest_store.clone(),
@@ -1273,6 +1378,7 @@ impl ShardWriter {
         object_store: Arc<ObjectStore>,
         base_path: Path,
         base_uri: String,
+        base_dataset: Option<Dataset>,
         shard_id: Uuid,
         epoch: u64,
         manifest_store: Arc<ShardManifestStore>,
@@ -1306,13 +1412,14 @@ impl ShardWriter {
             MemTableFlusher::new(
                 object_store.clone(),
                 base_path.clone(),
-                base_uri.clone(),
+                base_uri,
                 config.dir_id.clone(),
                 shard_id,
                 manifest_store.clone(),
             )
             .with_warmer(config.warmer.clone())
-            .with_storage_context(config.store_params.clone(), config.session.clone()),
+            .with_storage_context(config.store_params.clone(), config.session.clone())
+            .with_base_dataset(base_dataset),
         );
 
         // Replay any WAL entries written after the last successfully-flushed
@@ -1410,6 +1517,7 @@ impl ShardWriter {
             last_flushed_wal_entry_position: initial_covered_wal_entry_position,
             frozen_flush_watchers: VecDeque::new(),
             frozen_memtables: VecDeque::new(),
+            retired_memtables: Vec::new(),
             flush_requested: false,
             wal_flush_trigger_count: 0,
             last_wal_flush_trigger_time: 0,
@@ -1420,19 +1528,6 @@ impl ShardWriter {
         let state = Arc::new(RwLock::new(state));
 
         let (memtable_flush_tx, memtable_flush_rx) = mpsc::unbounded_channel();
-
-        let flusher = Arc::new(
-            MemTableFlusher::new(
-                object_store.clone(),
-                base_path.clone(),
-                base_uri,
-                config.dir_id.clone(),
-                shard_id,
-                manifest_store,
-            )
-            .with_warmer(config.warmer.clone())
-            .with_storage_context(config.store_params.clone(), config.session.clone()),
-        );
 
         // Background WAL flush handler — parallel WAL I/O + index updates.
         let wal_handler = WalFlushHandler::new(

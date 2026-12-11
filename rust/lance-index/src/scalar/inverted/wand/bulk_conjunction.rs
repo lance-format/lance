@@ -13,7 +13,8 @@ use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
 use crate::scalar::inverted::index::dequantize_doc_length;
 use crate::scalar::inverted::query::FtsSearchParams;
 use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
-use crate::scalar::inverted::{DocInfo, PostingList, RawDocInfo};
+use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_vec};
+use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
 use super::bounds::{exclusive_partial_score_limit, score_sum_upper_bound_factor};
 use super::collector::TopKCollector;
@@ -86,6 +87,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 let win = &wins[clause_index];
                 let posting = &lead[clause_index];
                 let off = offs[clause_index];
+                // SAFETY: merge kernels record each offset from the matching
+                // decoded block; its frequency vector remains live for the window.
                 let freq = unsafe { *win.freqs.add(off as usize) };
                 score += match norm_addend {
                     Some(addend) => posting.query_weight * bm25_doc_weight_with_norm(freq, addend),
@@ -135,6 +138,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         let (d0, mut p0, e0) = (wins[0].docs, wins[0].pos, wins[0].end);
                         let (d1, mut p1, e1) = (wins[1].docs, wins[1].pos, wins[1].end);
                         let f0 = wins[0].freqs;
+                        // SAFETY: each WindowList points into a live decoded block.
+                        // Cursors stay below their matching end before dereference,
+                        // and both vectors have the same block length.
                         unsafe {
                             while p0 < e0 {
                                 let doc = *d0.add(p0);
@@ -174,6 +180,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         let (d1, mut p1, e1) = (wins[1].docs, wins[1].pos, wins[1].end);
                         let (d2, mut p2, e2) = (wins[2].docs, wins[2].pos, wins[2].end);
                         let f0 = wins[0].freqs;
+                        // SAFETY: each WindowList points into a live decoded block.
+                        // Cursors stay below their matching end before dereference,
+                        // and both vectors have the same block length.
                         unsafe {
                             'outer: while p0 < e0 {
                                 let doc = *d0.add(p0);
@@ -224,6 +233,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         cursors.extend(wins.iter().map(|win| win.pos));
                         let (d0, mut p0, e0) = (wins[0].docs, wins[0].pos, wins[0].end);
                         let f0 = wins[0].freqs;
+                        // SAFETY: each WindowList points into a live decoded block.
+                        // Cursors stay below their matching end before dereference,
+                        // and both vectors have the same block length.
                         unsafe {
                             'outer: while p0 < e0 {
                                 let doc = *d0.add(p0);
@@ -266,6 +278,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     ) {
                         let (d0, mut p0, e0) = (wins[0].docs, wins[0].pos, wins[0].end);
                         let (d1, mut p1, e1) = (wins[1].docs, wins[1].pos, wins[1].end);
+                        // SAFETY: each WindowList points into a live decoded block.
+                        // Cursors stay below their matching end before dereference,
+                        // and the search functions return positions no greater than end.
                         unsafe {
                             while p0 < e0 {
                                 let doc = *d0.add(p0);
@@ -298,6 +313,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         let (d0, mut p0, e0) = (wins[0].docs, wins[0].pos, wins[0].end);
                         let (d1, mut p1, e1) = (wins[1].docs, wins[1].pos, wins[1].end);
                         let (d2, mut p2, e2) = (wins[2].docs, wins[2].pos, wins[2].end);
+                        // SAFETY: each WindowList points into a live decoded block.
+                        // Cursors stay below their matching end before dereference,
+                        // and the search functions return positions no greater than end.
                         unsafe {
                             'outer: while p0 < e0 {
                                 let doc = *d0.add(p0);
@@ -380,6 +398,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         fn merge_window_1(wins: &[WindowList], docs_out: &mut Vec<u32>, offs_out: &mut Vec<u8>) {
             let win = &wins[0];
             for pos in win.pos..win.end {
+                // SAFETY: pos is inside this window's live decoded doc-ID block.
                 docs_out.push(unsafe { *win.docs.add(pos) });
                 offs_out.push(pos as u8);
             }
@@ -395,16 +414,23 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             cursors.clear();
             cursors.extend(wins.iter().map(|win| win.pos));
             'outer: while cursors[0] < wins[0].end {
+                // SAFETY: the lead cursor is below its block end and its
+                // WindowList pointer remains live for the whole window.
                 let doc = unsafe { *wins[0].docs.add(cursors[0]) };
                 for j in 1..wins.len() {
                     let win = &wins[j];
+                    // SAFETY: win.docs addresses win.end readable values, and
+                    // cursors[j] never exceeds win.end after initialization or search.
                     let pos = unsafe { find_next_geq(win.docs, cursors[j], win.end, doc) };
                     cursors[j] = pos;
                     if pos >= win.end {
                         return;
                     }
+                    // SAFETY: the end check above proves pos is in this decoded block.
                     let clause_doc = unsafe { *win.docs.add(pos) };
                     if clause_doc > doc {
+                        // SAFETY: the lead doc load proved cursors[0] < end, so
+                        // cursors[0] + 1 <= end and the lead pointer is valid for end values.
                         cursors[0] = unsafe {
                             find_next_geq(wins[0].docs, cursors[0] + 1, wins[0].end, clause_doc)
                         };
@@ -436,6 +462,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 std::slice::from_raw_parts(first.docs.add(first.pos), first.end - first.pos)
             });
             for win in &wins[1..] {
+                // SAFETY: window construction keeps each decoded block alive and
+                // unchanged through intersection; pos <= end within that block.
                 let slice =
                     unsafe { std::slice::from_raw_parts(win.docs.add(win.pos), win.end - win.pos) };
                 let first_doc = slice[0];
@@ -466,7 +494,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             // frequencies or intermediate per-clause offset tables are needed.
             offs_out.resize(docs_out.len() * wins.len(), 0);
             for (clause, win) in wins.iter().enumerate() {
+                // SAFETY: window construction pushed only nonempty ranges, so
+                // win.pos is a readable document offset in this live block.
                 let first_doc = unsafe { *win.docs.add(win.pos) };
+                // SAFETY: the same nonempty range makes win.end - 1 readable.
                 let last_doc = unsafe { *win.docs.add(win.end - 1) };
                 let is_dense =
                     u64::from(last_doc) - u64::from(first_doc) + 1 == (win.end - win.pos) as u64;
@@ -475,6 +506,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     pos = if is_dense {
                         win.pos + (doc - first_doc) as usize
                     } else {
+                        // SAFETY: win.docs addresses win.end readable values;
+                        // pos starts at win.pos and each search returns at most win.end.
                         unsafe { find_next_geq(win.docs, pos, win.end, doc) }
                     };
                     debug_assert!(
@@ -486,7 +519,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
         }
 
-        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
+        let mut candidates = TopKCollector::new_with_search_after(
+            limit,
+            std::cmp::min(limit, BLOCK_SIZE * 10),
+            self.search_after,
+            self.memory,
+            self.candidate_memory,
+        );
         let mut num_comparisons: usize = 0;
         let mut wins: Vec<WindowList> = Vec::with_capacity(num_lists);
         // Per-window candidate batch. The merge kernel only records matches;
@@ -512,6 +551,20 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // starts where the previous one ended instead of at a binary search.
         let mut slice_prev: SmallVec<[(usize, usize); 8]> =
             std::iter::repeat_n((usize::MAX, 0), num_lists).collect();
+        let workspace_memory = self.memory.map(FtsSearchMemory::reservation);
+        reserve_bytes(
+            workspace_memory.as_ref(),
+            wins.capacity() * size_of::<WindowList>()
+                + (batch_docs.capacity() + batch_lens.capacity()) * size_of::<u32>()
+                + batch_offs.capacity()
+                + batch_norms.capacity()
+                + (score_order.capacity() + cursor_scratch.capacity()) * size_of::<usize>()
+                + if slice_prev.spilled() {
+                    slice_prev.capacity() * size_of::<(usize, usize)>()
+                } else {
+                    0
+                },
+        )?;
         // Norm cache: one byte-norm load plus a cached addend replaces the
         // per-clause BM25 denominator recompute in pass B.
         let mut norm_k = None;
@@ -606,6 +659,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     unreachable!("bulk AND requires compressed postings");
                 };
                 let block_idx = posting.block_idx;
+                // SAFETY: each boxed posting owns a distinct live state cell;
+                // this loop has no other state reference while preparing its block.
                 let state = unsafe { &mut *posting.ensure_compressed_doc_ids_ptr(list, block_idx) };
                 let doc_ids = state.doc_ids.as_slice();
                 let len = doc_ids.len();
@@ -679,6 +734,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     let PostingList::Compressed(ref list) = posting.list else {
                         unreachable!("bulk AND requires compressed postings");
                     };
+                    // SAFETY: this posting owns the live state cell. Its doc-ID
+                    // block is already prepared and nonempty, so adding frequencies
+                    // does not replace the doc-ID buffer referenced by wins[0].
                     let state = unsafe {
                         &mut *posting.ensure_compressed_block_ptr(list, posting.block_idx)
                     };
@@ -747,6 +805,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         {
                             self.and_window_stats.pairwise_intersections += 1;
                         }
+                        let additional =
+                            MAX_POSTING_BLOCK_SIZE.saturating_sub(intersection_scratch.len());
+                        reserve_vec(
+                            &mut intersection_scratch,
+                            additional,
+                            workspace_memory.as_ref(),
+                        )?;
                         merge_window_docs_pairwise(
                             &wins,
                             &mut intersection_scratch,
@@ -786,6 +851,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         let PostingList::Compressed(ref list) = posting.list else {
                             unreachable!("bulk AND requires compressed postings");
                         };
+                        // SAFETY: each posting owns its live state cell. The
+                        // doc-ID block is already prepared and nonempty, so decoding
+                        // frequencies preserves the buffer referenced by this window.
                         let state = unsafe {
                             &mut *posting.ensure_compressed_block_ptr(list, posting.block_idx)
                         };
@@ -849,6 +917,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         && num_lists >= 2
                         && let Some(others_block_max) = others_block_max
                     {
+                        // SAFETY: frequency preparation filled every WindowList
+                        // freq pointer, and offs[0] came from that lead block's merge.
                         let first_freq = unsafe { *wins[0].freqs.add(offs[0] as usize) };
                         let first_score = match norm_addend {
                             Some(addend) => {
@@ -923,6 +993,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             posting.index = win.block_start + off as usize;
                             posting.current_doc = Some(DocInfo::Raw(RawDocInfo {
                                 doc_id: doc,
+                                // SAFETY: off is this candidate's offset in win's
+                                // decoded block, whose frequency buffer is live.
                                 frequency: unsafe { *win.freqs.add(off as usize) },
                             }));
                         }
@@ -953,6 +1025,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         u64::from(doc),
                         wins.iter().zip(self.lead.iter()).zip(offs.iter()).map(
                             |((win, posting), &off)| {
+                                // SAFETY: off is this candidate's offset in win's
+                                // decoded block, whose frequency buffer is live.
                                 (posting.term_index(), unsafe {
                                     *win.freqs.add(off as usize)
                                 })

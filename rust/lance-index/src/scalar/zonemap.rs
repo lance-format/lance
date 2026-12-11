@@ -25,13 +25,16 @@ use crate::scalar::{
     compute_next_prefix,
 };
 use lance_arrow::stats::StatisticsAccumulator;
-use lance_core::cache::{LanceCache, WeakLanceCache};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
-use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_addrs_tree_map_async};
+use lance_index_core::remapping::{
+    BatchRowIdRemapper, remap_row_addrs_tree_map_async, stored_addresses_unchanged,
+};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::{
     ArrayRef, RecordBatch, UInt32Array, UInt64Array, new_empty_array, new_null_array,
@@ -220,6 +223,129 @@ impl AsRef<ZoneBound> for ZoneMapStatistics {
     }
 }
 
+static NEXT_NULL_BITMAP_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy)]
+struct ZoneMapNullBitmapKey {
+    instance_id: u64,
+    buffer_index: u32,
+}
+
+impl CacheKey for ZoneMapNullBitmapKey {
+    type ValueType = RowAddrTreeMap;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        format!(
+            "zonemap_null_bitmap_{}_{}",
+            self.instance_id, self.buffer_index
+        )
+        .into()
+    }
+
+    fn type_name() -> &'static str {
+        "ZoneMapNullBitmap"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.zonemap.null-bitmap-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u64(self.instance_id);
+        builder.write_u32(self.buffer_index);
+    }
+}
+
+#[derive(Clone)]
+struct LazyNullBitmap {
+    instance_id: u64,
+    buffer_index: u32,
+    store: Arc<dyn IndexStore>,
+    index_cache: WeakLanceCache,
+}
+
+impl std::fmt::Debug for LazyNullBitmap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyNullBitmap")
+            .field("instance_id", &self.instance_id)
+            .field("buffer_index", &self.buffer_index)
+            .finish()
+    }
+}
+
+impl LazyNullBitmap {
+    fn new(buffer_index: u32, store: Arc<dyn IndexStore>, index_cache: WeakLanceCache) -> Self {
+        let instance_id = NEXT_NULL_BITMAP_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            instance_id,
+            buffer_index,
+            store,
+            index_cache,
+        }
+    }
+
+    async fn load(&self, metrics: Option<&dyn MetricsCollector>) -> Result<Arc<RowAddrTreeMap>> {
+        let key = ZoneMapNullBitmapKey {
+            instance_id: self.instance_id,
+            buffer_index: self.buffer_index,
+        };
+        let store = self.store.clone();
+        let buffer_index = self.buffer_index;
+        let result = self
+            .index_cache
+            .get_or_insert_with_key_hit(key, || async move {
+                let file = store.open_index_file(ZONEMAP_FILENAME).await?;
+                let bytes = file.read_global_buffer(buffer_index).await?;
+                RowAddrTreeMap::deserialize_from(bytes.as_ref())
+            })
+            .await;
+        if let Some(metrics) = metrics {
+            match &result {
+                Ok((_, true)) => metrics.record_index_cache_hit(),
+                _ => metrics.record_index_cache_miss(),
+            }
+        }
+        result.map(|(rows, _)| rows)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum NullRowsState {
+    /// No null bitmap persisted (legacy format or `store_null_bitmap = false`).
+    Absent,
+    /// Eagerly materialized bitmap (legacy V0 FRI or unit-test construction).
+    Loaded(Arc<RowAddrTreeMap>),
+    /// Persisted global buffer in `zonemap.lance`, loaded lazily on `IS NULL`,
+    /// `prewarm`, or maintenance writes and cached independently in `index_cache`.
+    Lazy(LazyNullBitmap),
+}
+
+impl From<Option<RowAddrTreeMap>> for NullRowsState {
+    fn from(rows: Option<RowAddrTreeMap>) -> Self {
+        match rows {
+            Some(rows) => Self::Loaded(Arc::new(rows)),
+            None => Self::Absent,
+        }
+    }
+}
+
+impl NullRowsState {
+    fn is_present(&self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+
+    async fn load(
+        &self,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Option<Arc<RowAddrTreeMap>>> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Loaded(rows) => Ok(Some(rows.clone())),
+            Self::Lazy(lazy) => Ok(Some(lazy.load(metrics).await?)),
+        }
+    }
+}
+
 /// ZoneMap index
 /// At high level it's a columnar database technique for predicate push down and scan pruning.
 /// It breaks data into fixed-size chunks called `zones` and store summary statistics(min, max, null_count,
@@ -261,9 +387,10 @@ pub struct ZoneMapIndex {
     /// Asynchronous batch remapper (tagged histories).
     batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
     index_cache: WeakLanceCache,
-    // Exact set of null row addresses across all zones; None when loaded from an
-    // older index that did not persist this bitmap.
-    null_rows: Option<RowAddrTreeMap>,
+    // Exact set of null row addresses across all zones; Absent when loaded from an
+    // older index that did not persist this bitmap, or Lazy when deferred until
+    // `IS NULL` / maintenance.
+    null_rows: NullRowsState,
 }
 
 impl std::fmt::Debug for ZoneMapIndex {
@@ -284,7 +411,11 @@ impl std::fmt::Debug for ZoneMapIndex {
 
 impl DeepSizeOf for ZoneMapIndex {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        self.zones.deep_size_of_children(context) + self.null_rows.deep_size_of_children(context)
+        let null_rows_size = match &self.null_rows {
+            NullRowsState::Loaded(rows) => rows.deep_size_of_children(context),
+            NullRowsState::Absent | NullRowsState::Lazy(_) => 0,
+        };
+        self.zones.deep_size_of_children(context) + null_rows_size
     }
 }
 
@@ -390,7 +521,14 @@ impl ZoneMapIndex {
 
     /// Whether this loaded index actually carries exact null positions.
     pub fn has_null_bitmap(&self) -> bool {
-        self.null_rows.is_some()
+        self.null_rows.is_present()
+    }
+
+    async fn load_null_rows(
+        &self,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Option<Arc<RowAddrTreeMap>>> {
+        self.null_rows.load(metrics).await
     }
 
     /// Number of zones in this index.
@@ -1006,14 +1144,25 @@ impl ZoneMapIndex {
             let idx = idx_str.parse::<u32>().map_err(|e| {
                 Error::invalid_input(format!("invalid null bitmap buffer index: {e}"))
             })?;
-            let bytes = index_file.read_global_buffer(idx).await?;
-            Some(RowAddrTreeMap::deserialize_from(bytes.as_ref())?)
+            if fri.is_some() {
+                let bytes = index_file.read_global_buffer(idx).await?;
+                NullRowsState::Loaded(Arc::new(RowAddrTreeMap::deserialize_from(bytes.as_ref())?))
+            } else {
+                NullRowsState::Lazy(LazyNullBitmap::new(
+                    idx,
+                    store.clone(),
+                    WeakLanceCache::from(index_cache),
+                ))
+            }
         } else {
-            None
+            NullRowsState::Absent
         };
         let store_null_bitmap = stores_null_bitmap(file_schema);
+        // Release the file reader immediately so neither local FDs nor remote
+        // `SmallReader` whole-file buffers stay pinned across queries.
+        drop(index_file);
 
-        Ok(Arc::new(Self::try_from_serialized(
+        Ok(Arc::new(Self::try_from_serialized_with_null_state(
             zone_maps,
             store,
             fri,
@@ -1026,6 +1175,7 @@ impl ZoneMapIndex {
         )?))
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn try_from_serialized(
         data: RecordBatch,
@@ -1034,6 +1184,31 @@ impl ZoneMapIndex {
         index_cache: &LanceCache,
         rows_per_zone: u64,
         null_rows: Option<RowAddrTreeMap>,
+        use_seeds: bool,
+        store_null_bitmap: bool,
+        version: ZoneMapIndexVersion,
+    ) -> Result<Self> {
+        Self::try_from_serialized_with_null_state(
+            data,
+            store,
+            fri,
+            index_cache,
+            rows_per_zone,
+            NullRowsState::from(null_rows),
+            use_seeds,
+            store_null_bitmap,
+            version,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_from_serialized_with_null_state(
+        data: RecordBatch,
+        store: Arc<dyn IndexStore>,
+        fri: Option<Arc<dyn RowIdRemapper>>,
+        index_cache: &LanceCache,
+        rows_per_zone: u64,
+        null_rows: NullRowsState,
         use_seeds: bool,
         store_null_bitmap: bool,
         version: ZoneMapIndexVersion,
@@ -1213,7 +1388,9 @@ impl Index for ZoneMapIndex {
     }
 
     async fn prewarm(&self) -> Result<()> {
-        // Not much to prewarm
+        if self.has_null_bitmap() {
+            let _ = self.load_null_rows(None).await?;
+        }
         Ok(())
     }
 
@@ -1249,7 +1426,7 @@ impl ScalarIndex for ZoneMapIndex {
     ) -> Result<SearchResult> {
         let query = query.as_any().downcast_ref::<SargableQuery>().unwrap();
         let result = if let SargableQuery::IsNull() = query
-            && let Some(null_rows) = &self.null_rows
+            && self.has_null_bitmap()
         {
             if self.data_type == DataType::Null {
                 // An older writer stored an empty bitmap for a Null-typed
@@ -1258,8 +1435,12 @@ impl ScalarIndex for ZoneMapIndex {
                 // filters them out as it does rows deleted later.
                 let spans = search_zones(&self.zones, metrics, |_| Ok(true))?;
                 SearchResult::exact(spans.row_addrs().selected_rows().clone())
+            } else if let Some(null_rows) = self.load_null_rows(Some(metrics)).await? {
+                SearchResult::exact(null_rows.as_ref().clone())
             } else {
-                SearchResult::exact(null_rows.clone())
+                search_zones(&self.zones, metrics, |zone| {
+                    self.evaluate_zone_against_query(zone, query)
+                })?
             }
         } else {
             search_zones(&self.zones, metrics, |zone| {
@@ -1311,7 +1492,8 @@ impl ScalarIndex for ZoneMapIndex {
         // Older writers could leave the null bitmap empty for a Null column.
         if self.data_type != DataType::Null
             && matches!(typed_query, SargableQuery::IsNull())
-            && let Some(null_rows) = &self.null_rows
+            && self.has_null_bitmap()
+            && let Some(null_rows) = self.load_null_rows(Some(metrics)).await?
         {
             return Ok(Some(null_rows.iter().map(|(&id, _)| id).collect()));
         }
@@ -1368,7 +1550,7 @@ impl ScalarIndex for ZoneMapIndex {
             move || ZoneMapProcessor::new(value_type.clone()),
             self.rows_per_zone,
         )?
-        .with_null_tracking(self.null_rows.is_some());
+        .with_null_tracking(self.has_null_bitmap());
         let (new_zones, new_null_rows) = trainer.train(new_data).await?;
 
         // Additive: the stream is "the new data", with no claim about the
@@ -1384,8 +1566,8 @@ impl ScalarIndex for ZoneMapIndex {
         // (legacy format — null positions unknown), preserve that None: updating cannot
         // recover the missing information, and claiming the result has zero nulls would
         // be a false negative.  Only a full retrain produces a fresh, complete bitmap.
-        let merged_null_rows = self.null_rows.as_ref().map(|existing| {
-            let mut merged = existing.clone();
+        let merged_null_rows = self.load_null_rows(None).await?.map(|existing| {
+            let mut merged = existing.as_ref().clone();
             merged |= &new_null_rows;
             merged
         });
@@ -1397,7 +1579,7 @@ impl ScalarIndex for ZoneMapIndex {
         builder.options.rows_per_zone = self.rows_per_zone;
         builder.maps = updated_zones;
         builder.set_null_rows(merged_null_rows);
-        let has_null_bitmap = builder.null_rows.is_some();
+        let has_null_bitmap = builder.keeps_null_positions();
         let files = builder.write_index(dest_store).await?;
 
         Ok(CreatedIndex {
@@ -1449,7 +1631,7 @@ impl ZoneMapIndex {
         if self.version != ZoneMapIndexVersion::V1 {
             return Ok(None);
         }
-        let need_positions = self.null_rows.is_some();
+        let need_positions = self.has_null_bitmap();
         let mut reused = ReusedZones::new(need_positions);
         for seed in seeds {
             let harvested = HarvestedZoneSeed {
@@ -1615,7 +1797,16 @@ pub async fn merge_zonemap_indices_with_filters(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
-    collect_zonemap_sources(sources)?
+    let mut preloaded_nulls = Vec::with_capacity(sources.len());
+    for &(source, fragment_filter) in sources {
+        if source.batch_remapper.is_some() || (!fragment_filter.is_empty() && source.fri.is_some())
+        {
+            preloaded_nulls.push(source.load_null_rows(None).await?);
+        } else {
+            preloaded_nulls.push(None);
+        }
+    }
+    collect_zonemap_sources_inner(sources, Some(&preloaded_nulls))?
         .write_segment(dest_store)
         .await
 }
@@ -1624,6 +1815,13 @@ pub async fn merge_zonemap_indices_with_filters(
 #[doc(hidden)]
 pub fn collect_zonemap_sources(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
+) -> Result<ZoneMapIndexBuilder> {
+    collect_zonemap_sources_inner(sources, None)
+}
+
+fn collect_zonemap_sources_inner(
+    sources: &[(&ZoneMapIndex, &RoaringBitmap)],
+    preloaded_fri_nulls: Option<&[Option<Arc<RowAddrTreeMap>>]>,
 ) -> Result<ZoneMapIndexBuilder> {
     let &(first, _) = sources.first().ok_or_else(|| {
         Error::invalid_input("merge_zonemap_indices requires at least one source index")
@@ -1647,12 +1845,33 @@ pub fn collect_zonemap_sources(
     }
 
     let mut zones = Vec::new();
-    let mut merged_null_rows = store_null_bitmap.then(RowAddrTreeMap::new);
-    for &(source, fragment_filter) in sources {
-        if source.batch_remapper.is_some() {
-            return Err(Error::not_supported(
-                "this index maintenance operation does not support asynchronous row-ID remapping",
-            ));
+    let mut merged_null_rows = store_null_bitmap.then(|| BuilderNullRows::Pending {
+        eager: RowAddrTreeMap::new(),
+        deferred: Vec::new(),
+    });
+    for (source_idx, &(source, fragment_filter)) in sources.iter().enumerate() {
+        let preloaded = preloaded_fri_nulls.and_then(|all| all[source_idx].as_ref());
+        // A source whose stored addresses the remapper leaves unchanged needs
+        // no translation and takes the plain filter path below.
+        if let Some(remapper) = source.batch_remapper.as_deref() {
+            let null_rows_for_check = match (preloaded, &source.null_rows) {
+                (Some(rows), _) | (_, NullRowsState::Loaded(rows)) => Some(rows.as_ref()),
+                (_, NullRowsState::Absent) => None,
+                (None, NullRowsState::Lazy(_)) => {
+                    return Err(Error::not_supported(
+                        "this index maintenance operation does not support asynchronous row-ID remapping",
+                    ));
+                }
+            };
+            if !stored_addresses_unchanged(
+                remapper,
+                source.zones.iter().map(|zone| zone.bound.fragment_id),
+                null_rows_for_check,
+            ) {
+                return Err(Error::not_supported(
+                    "this index maintenance operation does not support asynchronous row-ID remapping",
+                ));
+            }
         }
         if source.rows_per_zone != rows_per_zone {
             return Err(Error::invalid_input(format!(
@@ -1677,10 +1896,17 @@ pub fn collect_zonemap_sources(
         }
         let previous_zone_count = zones.len();
         let remapped_null_rows = if let Some(remapper) = source.fri.as_deref() {
-            let null_rows = source
-                .null_rows
-                .as_ref()
-                .map(|rows| remapper.remap_row_addrs_tree_map(rows));
+            let null_rows = match (preloaded, &source.null_rows) {
+                (Some(rows), _) | (_, NullRowsState::Loaded(rows)) => {
+                    Some(remapper.remap_row_addrs_tree_map(rows.as_ref()))
+                }
+                (_, NullRowsState::Absent) => None,
+                (None, NullRowsState::Lazy(_)) => {
+                    return Err(Error::internal(
+                        "ZoneMap segment with synchronous FRI must load null rows before remap",
+                    ));
+                }
+            };
             for zone in &source.zones {
                 for remapped in remap_zone(
                     zone,
@@ -1711,21 +1937,35 @@ pub fn collect_zonemap_sources(
         };
         // Sources with no retained zones contribute no NULLs.
         if zones.len() > previous_zone_count
-            && let Some(merged) = &mut merged_null_rows
+            && let Some(BuilderNullRows::Pending { eager, deferred }) = &mut merged_null_rows
         {
-            match remapped_null_rows.or_else(|| source.null_rows.clone()) {
-                Some(mut filtered) => {
-                    filtered.retain_fragments(fragment_filter.iter());
-                    *merged |= &filtered;
+            if let Some(mut remapped) = remapped_null_rows {
+                remapped.retain_fragments(fragment_filter.iter());
+                *eager |= &remapped;
+            } else if source.fri.is_none() {
+                match (preloaded, &source.null_rows) {
+                    (Some(rows), _) | (_, NullRowsState::Loaded(rows)) => {
+                        let mut filtered = rows.as_ref().clone();
+                        filtered.retain_fragments(fragment_filter.iter());
+                        *eager |= &filtered;
+                    }
+                    (None, NullRowsState::Lazy(_)) => {
+                        deferred.push(DeferredNullRows {
+                            state: source.null_rows.clone(),
+                            filter: NullRowsFilter::RetainFragments(fragment_filter.clone()),
+                        });
+                    }
+                    (_, NullRowsState::Absent) => merged_null_rows = None,
                 }
-                None => merged_null_rows = None,
+            } else {
+                merged_null_rows = None;
             }
         }
     }
     let mut builder =
         ZoneMapIndexBuilder::try_new(first.builder_params(), data_type)?.with_version(version);
     builder.maps = zones;
-    builder.set_null_rows(merged_null_rows);
+    builder.set_pending_null_rows(merged_null_rows);
     Ok(builder)
 }
 
@@ -1841,6 +2081,24 @@ impl ZoneMapIndexBuilderParams {
     }
 }
 
+enum NullRowsFilter {
+    RetainFragments(RoaringBitmap),
+    WithoutFragments(HashSet<u64>),
+}
+
+struct DeferredNullRows {
+    state: NullRowsState,
+    filter: NullRowsFilter,
+}
+
+enum BuilderNullRows {
+    Eager(RowAddrTreeMap),
+    Pending {
+        eager: RowAddrTreeMap,
+        deferred: Vec<DeferredNullRows>,
+    },
+}
+
 // A builder for zonemap index
 pub struct ZoneMapIndexBuilder {
     options: ZoneMapIndexBuilderParams,
@@ -1849,10 +2107,11 @@ pub struct ZoneMapIndexBuilder {
 
     items_type: DataType,
     maps: Vec<ZoneMapStatistics>,
-    // None means "legacy index — null positions unknown"; Some means a complete bitmap.
+    // None means "legacy index — null positions unknown"; Some means a complete bitmap
+    // (either already materialized or deferred from lazy sources to be resolved on write).
     // write_index omits the null-bitmap global buffer when this is None, preserving the
     // legacy format so that downstream searches remain conservative.
-    null_rows: Option<RowAddrTreeMap>,
+    null_rows: Option<BuilderNullRows>,
 }
 
 impl ZoneMapIndexBuilder {
@@ -1914,7 +2173,7 @@ impl ZoneMapIndexBuilder {
                 "cannot add data to legacy ZoneMap segments; rebuild them from their data (optimize_indices) instead".into(),
             ));
         }
-        if let Some(rows) = self.null_rows.as_mut() {
+        if let Some(rows) = self.resolve_null_rows().await? {
             if !reused.with_null_positions && !reused.zones.is_empty() {
                 return Err(Error::internal(
                     "zone map seeds were reused without null positions for an index that keeps them",
@@ -1978,10 +2237,54 @@ impl ZoneMapIndexBuilder {
     /// a bitmap, in which case they are dropped here so no path can write one.
     fn set_null_rows(&mut self, null_rows: Option<RowAddrTreeMap>) {
         self.null_rows = if self.options.store_null_bitmap {
-            null_rows
+            null_rows.map(BuilderNullRows::Eager)
         } else {
             None
         };
+    }
+
+    fn set_pending_null_rows(&mut self, pending: Option<BuilderNullRows>) {
+        self.null_rows = if self.options.store_null_bitmap {
+            pending
+        } else {
+            None
+        };
+    }
+
+    async fn resolve_null_rows(&mut self) -> Result<Option<&mut RowAddrTreeMap>> {
+        let Some(current) = self.null_rows.take() else {
+            return Ok(None);
+        };
+        let resolved = match current {
+            BuilderNullRows::Eager(rows) => rows,
+            BuilderNullRows::Pending {
+                mut eager,
+                deferred,
+            } => {
+                for source in deferred {
+                    let loaded = source.state.load(None).await?.ok_or_else(|| {
+                        Error::internal("deferred ZoneMap null rows source unexpectedly absent")
+                    })?;
+                    let filtered = match source.filter {
+                        NullRowsFilter::RetainFragments(fragments) => {
+                            let mut rows = loaded.as_ref().clone();
+                            rows.retain_fragments(fragments.iter());
+                            rows
+                        }
+                        NullRowsFilter::WithoutFragments(removed) => {
+                            without_fragments(loaded.as_ref(), removed)
+                        }
+                    };
+                    eager |= &filtered;
+                }
+                eager
+            }
+        };
+        self.null_rows = Some(BuilderNullRows::Eager(resolved));
+        match self.null_rows.as_mut() {
+            Some(BuilderNullRows::Eager(rows)) => Ok(Some(rows)),
+            _ => unreachable!(),
+        }
     }
 
     fn zonemap_stats_as_batch(&self) -> Result<RecordBatch> {
@@ -2102,7 +2405,8 @@ impl ZoneMapIndexBuilder {
         Ok(RecordBatch::try_new(schema, columns)?)
     }
 
-    pub async fn write_index(self, index_store: &dyn IndexStore) -> Result<Vec<IndexFile>> {
+    pub async fn write_index(mut self, index_store: &dyn IndexStore) -> Result<Vec<IndexFile>> {
+        let resolved_null_rows = self.resolve_null_rows().await?.map(std::mem::take);
         let record_batch = self.zonemap_stats_as_batch()?;
 
         let mut file_schema = record_batch.schema().as_ref().clone();
@@ -2121,7 +2425,7 @@ impl ZoneMapIndexBuilder {
             .await?;
         index_file.write_record_batch(record_batch).await?;
 
-        let zonemap_file = if let Some(null_rows) = self.null_rows {
+        let zonemap_file = if let Some(null_rows) = resolved_null_rows {
             let mut null_bitmap_bytes = Vec::with_capacity(null_rows.serialized_size());
             null_rows.serialize_into(&mut null_bitmap_bytes)?;
             let null_bitmap_idx = index_file
@@ -3633,7 +3937,7 @@ impl ZoneMapSegmentBase<'_> {
     pub fn keeps_null_positions(&self) -> bool {
         match self {
             Self::New(params) => params.store_null_bitmap,
-            Self::Update(index) => index.null_rows.is_some(),
+            Self::Update(index) => index.has_null_bitmap(),
         }
     }
 
@@ -3672,12 +3976,24 @@ impl ZoneMapSegmentBase<'_> {
                         .filter(|zone| !refreshed.contains(&zone.bound.fragment_id))
                         .cloned(),
                 );
-                builder.set_null_rows(
-                    index
-                        .null_rows
-                        .as_ref()
-                        .map(|rows| without_fragments(rows, refreshed.iter().copied())),
-                );
+                match &index.null_rows {
+                    NullRowsState::Absent => builder.set_null_rows(None),
+                    NullRowsState::Loaded(rows) => {
+                        builder.set_null_rows(Some(without_fragments(
+                            rows.as_ref(),
+                            refreshed.iter().copied(),
+                        )));
+                    }
+                    NullRowsState::Lazy(_) => {
+                        builder.set_pending_null_rows(Some(BuilderNullRows::Pending {
+                            eager: RowAddrTreeMap::new(),
+                            deferred: vec![DeferredNullRows {
+                                state: index.null_rows.clone(),
+                                filter: NullRowsFilter::WithoutFragments(refreshed),
+                            }],
+                        }));
+                    }
+                }
                 builder
             }
         };
@@ -3786,5 +4102,7 @@ pub async fn write_zonemap_segment(
         .await
 }
 
+#[cfg(test)]
+mod lazy_null_bitmap_tests;
 #[cfg(test)]
 mod tests;

@@ -7,34 +7,48 @@ mod selection;
 pub use selection::load_segments_with_index_name;
 pub(crate) use selection::{ResolvedFtsIndex, resolve_named_fts_index};
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    any::Any,
+    collections::{BTreeMap, HashMap, VecDeque},
+    ops::Range,
+    sync::Arc,
+};
 
 use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use arrow_array::{
     Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt32Array,
     UInt64Array,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use async_trait::async_trait;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
+use lance_core::cache::LanceCache;
+use lance_core::deepsize::DeepSizeOf;
 use lance_core::{
     ROW_ADDR, ROW_ID,
     datatypes::{Field, LogicalType, Schema, format_field_path, parse_field_path},
 };
+use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::inverted::builder::{FinalizeOptions, finalize_staged_index_to};
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
     DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams,
-    doc_index_storage_column,
+    InvertedIndexPlugin, METADATA_FILE, TOKENS_FILE, doc_index_storage_column,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::registry::VALUE_COLUMN_NAME;
-use lance_index::scalar::{IndexFile, IndexStore, index_files_to_table};
+use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
+use lance_index::scalar::{
+    BatchRowIdRemapper, IndexFile, IndexReader, IndexStore, IndexWriter, OldIndexDataFilter,
+    RowIdRemapper, ScalarIndex, index_files_to_table,
+};
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -43,9 +57,177 @@ use super::segment_merge::{SegmentMerge, open_source};
 use crate::{
     Dataset, Error, Result,
     dataset::index::LanceIndexStoreExt,
-    index::{DatasetIndexExt, scalar::fetch_index_details},
+    index::{
+        DatasetIndexExt,
+        frag_reuse::{
+            OpenPurpose, ResolvedRemapping, StagedRemappingPlans, open_row_id_remapping_with_plan,
+        },
+        scalar::fetch_index_details,
+    },
     session::index_caches::InvertedIndexParamsKey,
 };
+
+/// Resolve a persisted declaration at the pinned dataset version, also after rename.
+pub(crate) fn covering_training_params(
+    dataset: &Dataset,
+    mut params: lance_index::scalar::ScalarIndexParams,
+    ids: &[i32],
+) -> Result<lance_index::scalar::ScalarIndexParams> {
+    if !ids.is_empty() {
+        let names = ids
+            .iter()
+            .map(|&id| {
+                dataset
+                    .schema()
+                    .field_by_id(id)
+                    .map(|field| &field.name)
+                    .ok_or_else(|| Error::invalid_input(format!("no covering field {id}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut json: serde_json::Value =
+            serde_json::from_str(params.params.as_deref().unwrap_or("{}"))?;
+        json["covering_columns"] = serde_json::to_value(names)?;
+        params.params = Some(serde_json::to_string(&json)?);
+    }
+    Ok(params)
+}
+
+#[derive(Debug)]
+struct DatasetDocumentColumns {
+    dataset: Dataset,
+    projection: Schema,
+    fields: Vec<(String, Arc<ArrowField>)>,
+    field_ids: String,
+    source: Option<String>,
+}
+
+pub(crate) async fn bind_document_columns(
+    dataset: &Dataset,
+    store: LanceIndexStore,
+    ids: &[i32],
+) -> Result<LanceIndexStore> {
+    if ids.is_empty() {
+        return Ok(store);
+    }
+    let mut fields = Vec::with_capacity(ids.len());
+    for id in ids {
+        let field = dataset
+            .schema()
+            .fields
+            .iter()
+            .find(|field| field.id == *id)
+            .ok_or_else(|| Error::invalid_input(format!("no top-level covering field {id}")))?;
+        // Merges can keep a tombstoned ordinal; its payload is null.
+        let mut name = field.name.clone();
+        if name.is_empty()
+            || name.contains(['.', '`'])
+            || lance_index::scalar::inverted::is_reserved_document_column(&name)
+        {
+            name = format!("__covering_{id}");
+            // Keep valid source names, even when one already uses our alias.
+            // Distinct field IDs also make generated base aliases distinct.
+            while dataset
+                .schema()
+                .fields
+                .iter()
+                .any(|field| field.name == name)
+            {
+                name.push('_');
+            }
+        }
+        let stored =
+            lance_index::scalar::lance_format::CoveringFile::stored_field(name, field.data_type());
+        fields.push((field.name.clone(), Arc::new(stored)));
+    }
+    Ok(
+        store.with_fts_document_columns(Arc::new(DatasetDocumentColumns {
+            dataset: dataset.clone(),
+            fields,
+            source: crate::index::fts_covering::source_snapshot(dataset).await?,
+            field_ids: ids.iter().map(i32::to_string).collect::<Vec<_>>().join(","),
+            projection: dataset.schema().project_by_ids(ids, true),
+        })),
+    )
+}
+
+#[async_trait::async_trait]
+impl lance_index::scalar::lance_format::FtsDocumentColumns for DatasetDocumentColumns {
+    fn schema(&self, documents: &ArrowSchema) -> Arc<ArrowSchema> {
+        let mut fields = documents.fields.iter().cloned().collect::<Vec<_>>();
+        fields.extend(self.fields.iter().map(|(_, field)| field.clone()));
+        let mut metadata = documents.metadata.clone();
+        metadata.insert("covering_field_ids".to_owned(), self.field_ids.clone());
+        if let Some(source) = &self.source {
+            metadata.insert(
+                lance_index::scalar::inverted::COVERING_SOURCE.into(),
+                source.clone(),
+            );
+        }
+        Arc::new(ArrowSchema::new_with_metadata(fields, metadata))
+    }
+
+    async fn append(
+        &self,
+        documents: RecordBatch,
+        schema: Arc<ArrowSchema>,
+    ) -> Result<RecordBatch> {
+        let identity = if documents.column_by_name(ROW_ADDR).is_some() {
+            ROW_ADDR
+        } else {
+            ROW_ID
+        };
+        let ids = documents
+            .column_by_name(identity)
+            .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+            .ok_or_else(|| {
+                Error::internal(format!("FTS documents are missing a u64 {identity}"))
+            })?;
+        let selection = if identity == ROW_ADDR {
+            TakeSelection::RowAddresses(ids.values())
+        } else {
+            TakeSelection::RowIds(ids.values())
+        };
+        let mut requested = self.projection.clone();
+        requested.fields.push(Field::try_from(
+            documents.schema_ref().field_with_name(identity)?,
+        )?);
+        let table = self.dataset.table_view().to_table();
+        let projection = TakeProjection::try_new(Arc::new(table.clone()), &requested)?;
+        let values = table
+            .take_with_options(selection, &projection, TakeOptions::default())
+            .await?;
+        let positions = if values.num_rows() == ids.len() {
+            None
+        } else {
+            // Take omits deleted rows but preserves input order. Put a null in
+            // every absent slot without changing the ordinals in posting lists.
+            let live = values
+                .column_by_name(identity)
+                .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+                .ok_or_else(|| Error::internal(format!("covering lookup omitted {identity}")))?;
+            let indices: HashMap<u64, u32> = live
+                .values()
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, i as u32))
+                .collect();
+            Some(UInt32Array::from_iter(
+                ids.values().iter().map(|id| indices.get(id).copied()),
+            ))
+        };
+        let mut arrays = documents.columns().to_vec();
+        for (name, _) in &self.fields {
+            let value = values
+                .column_by_name(name)
+                .ok_or_else(|| Error::internal("covering projection omitted a requested column"))?;
+            arrays.push(match &positions {
+                Some(indices) => arrow_select::take::take(value.as_ref(), indices, None)?,
+                None => value.clone(),
+            });
+        }
+        Ok(RecordBatch::try_new(schema, arrays)?)
+    }
+}
 
 #[derive(Debug, Clone)]
 enum FtsTraversal {
@@ -963,6 +1145,8 @@ impl Dataset {
     ///
     /// The callback reports each input's finalization stages followed by the stages of
     /// the final segment merge, when one is needed. It can also observe individual file copies.
+    /// Merging multiple current covered segments reuses their postings and reads the
+    /// projected covering values from the table when writing consolidated documents.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -995,21 +1179,39 @@ impl Dataset {
                     LanceIndexStore::from_dataset_for_existing(self, &source).await?;
                 let uuid = Uuid::new_v4();
                 let destination = LanceIndexStore::from_dataset_for_new(self, &uuid)?;
+                let destination = Arc::new(
+                    bind_document_columns(self, destination, &source.covering_fields).await?,
+                );
                 intermediates.push(uuid);
-                let files = finalize_staged_index_to(
+                let copy = finalize_staged_index_to(
                     self.table_state.object_store.as_ref(),
                     Arc::new(source_store),
-                    Arc::new(destination),
-                    FinalizeOptions::default(),
+                    destination.clone(),
+                    if source.covering_fields.is_empty() {
+                        FinalizeOptions::default()
+                    } else {
+                        FinalizeOptions::copy_only()
+                    },
                     progress.clone(),
-                )
-                .await?;
-                finalized.push(IndexMetadata {
+                );
+                let (files, verified) =
+                    crate::index::provenance::verify_staged_fts_copy(self, &source, copy).await?;
+                // The covering population is bound to the UUID that built it.
+                // Verify it under the source UUID before rebinding a byte-for-byte
+                // copy. A stale or missing source proof must still force a rescan.
+                let carry_population = verified
+                    && !source.covering_fields.is_empty()
+                    && !crate::index::fts_covering::needs_rescan(self, &source);
+                let mut copied = IndexMetadata {
                     uuid,
                     base_id: None,
-                    files: Some(index_files_to_table(files)),
+                    files: Some(destination.enrich_table_index_files(files)),
                     ..source
-                });
+                };
+                if carry_population {
+                    crate::index::fts_covering::record_population(&mut copied, self);
+                }
+                finalized.push(copied);
             }
             self.merge_existing_index_segments_with_fts_progress(finalized, progress)
                 .await
@@ -1029,39 +1231,65 @@ impl Dataset {
     }
 }
 
-/// Finalize a staged segment in place. Returns the final index files, or
-/// `None` when the segment already had its root metadata.
+/// Finalize a staged segment in place. Returns the final index files enriched
+/// with `file_metadata_size_bytes` hints where known, or `None` for an already
+/// finalized segment without a staged build receipt.
 pub(crate) async fn finalize_segment_files_if_needed(
     dataset: &Dataset,
     segment: &IndexMetadata,
-) -> Result<Option<Vec<IndexFile>>> {
+) -> Result<Option<Vec<lance_table::format::IndexFile>>> {
     let index_dir = dataset.indices_dir().join(segment.uuid.to_string());
     let metadata_path = index_dir
         .clone()
         .join(lance_index::scalar::inverted::METADATA_FILE);
-    if dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .exists(&metadata_path)
-        .await?
-    {
+    let object_store = dataset.table_state.object_store.as_ref();
+    let receipt_path = index_dir
+        .clone()
+        .join(crate::index::provenance::STAGED_COVERAGE_FILE);
+    if object_store.exists(&metadata_path).await? && !object_store.exists(&receipt_path).await? {
         return Ok(None);
     }
 
-    let store = Arc::new(LanceIndexStore::from_dataset_for_new(
-        dataset,
-        &segment.uuid,
-    )?);
+    let listed_sizes: HashMap<String, u64> =
+        lance_table::format::list_index_files_with_sizes(object_store, &index_dir)
+            .await?
+            .into_iter()
+            .map(|f| (f.path, f.size_bytes))
+            .collect();
+    let verified_metadata_sizes: HashMap<String, u64> = segment
+        .files
+        .as_ref()
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|f| {
+                    let meta_size = f.file_metadata_size_bytes?.get();
+                    (listed_sizes.get(&f.path) == Some(&f.size_bytes))
+                        .then(|| (f.path.clone(), meta_size))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?
+        .with_file_sizes(listed_sizes)
+        .with_file_metadata_sizes(verified_metadata_sizes);
+    let store = Arc::new(bind_document_columns(dataset, store, &segment.covering_fields).await?);
     let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
-        dataset.table_state.object_store.as_ref(),
+        object_store,
         &index_dir,
-        store,
-        lance_index::scalar::inverted::builder::FinalizeOptions::default(),
+        store.clone(),
+        // Staged rows belong to the builder's snapshot. Preserve their embedded
+        // values when promoting a segment after a concurrent table update.
+        if segment.covering_fields.is_empty() {
+            FinalizeOptions::default()
+        } else {
+            FinalizeOptions::copy_only()
+        },
         lance_index::progress::noop_progress(),
     )
     .await?;
-    Ok(Some(files))
+    Ok(Some(store.enrich_table_index_files(files)))
 }
 
 /// A lone staged segment is the merged segment as it stands only while its
@@ -1091,18 +1319,39 @@ async fn promote_finalized_segment(
     segment: &IndexMetadata,
     details: InvertedIndexDetails,
 ) -> Result<IndexMetadata> {
-    let files = match finalize_segment_files_if_needed(dataset, segment).await? {
+    let mut files = match finalize_segment_files_if_needed(dataset, segment).await? {
         Some(files) => files,
         None => {
             let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
-            store
-                .list_files_with_sizes()
-                .await?
-                .into_iter()
-                .filter(|file| !lance_index::scalar::inverted::builder::is_staged_path(&file.path))
-                .collect()
+            index_files_to_table(
+                store
+                    .list_files_with_sizes()
+                    .await?
+                    .into_iter()
+                    .filter(|file| {
+                        !lance_index::scalar::inverted::builder::is_staged_path(&file.path)
+                    })
+                    .collect(),
+            )
         }
     };
+    if let Some(input_files) = &segment.files {
+        let input_hints: HashMap<&str, (u64, std::num::NonZero<u64>)> = input_files
+            .iter()
+            .filter_map(|f| {
+                f.file_metadata_size_bytes
+                    .map(|meta_size| (f.path.as_str(), (f.size_bytes, meta_size)))
+            })
+            .collect();
+        for file in &mut files {
+            if file.file_metadata_size_bytes.is_none()
+                && let Some(&(expected_size, meta_size)) = input_hints.get(file.path.as_str())
+                && file.size_bytes == expected_size
+            {
+                file.file_metadata_size_bytes = Some(meta_size);
+            }
+        }
+    }
     let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
         Error::io(format!(
             "failed to encode InvertedIndexDetails payload: {error}"
@@ -1111,9 +1360,620 @@ async fn promote_finalized_segment(
     Ok(IndexMetadata {
         dataset_version: dataset.manifest.version,
         index_details: Some(Arc::new(details_any)),
-        files: Some(index_files_to_table(files)),
+        files: Some(files),
         ..segment.clone()
     })
+}
+
+/// Cached segment-level `metadata.lance` payload read once per FTS segment so
+/// partition-by-partition opens never reread `metadata.lance` or reparse the
+/// full segment partition list on every partition.
+#[derive(Debug)]
+struct CachedFtsSegmentMetadata {
+    partition_ids: Vec<u64>,
+    base_schema: Schema,
+    row_batch: Option<RecordBatch>,
+    file_size: Option<u64>,
+}
+
+impl CachedFtsSegmentMetadata {
+    fn store_for_partition(
+        &self,
+        inner: Arc<dyn IndexStore>,
+        part_id: u64,
+        include_row_batch: bool,
+    ) -> Arc<dyn IndexStore> {
+        let mut schema = self.base_schema.clone();
+        schema
+            .metadata
+            .insert("partitions".to_owned(), format!("[{part_id}]"));
+        let reader = Arc::new(InMemoryMetadataReader {
+            schema,
+            row_batch: include_row_batch.then(|| self.row_batch.clone()).flatten(),
+            file_size: self.file_size,
+        });
+        Arc::new(CachedMetadataIndexStore {
+            inner,
+            metadata_reader: reader,
+        })
+    }
+
+    fn store_for_empty(&self, inner: Arc<dyn IndexStore>) -> Arc<dyn IndexStore> {
+        let mut schema = self.base_schema.clone();
+        schema
+            .metadata
+            .insert("partitions".to_owned(), "[]".to_owned());
+        let reader = Arc::new(InMemoryMetadataReader {
+            schema,
+            row_batch: self.row_batch.clone(),
+            file_size: self.file_size,
+        });
+        Arc::new(CachedMetadataIndexStore {
+            inner,
+            metadata_reader: reader,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct InMemoryMetadataReader {
+    schema: Schema,
+    row_batch: Option<RecordBatch>,
+    file_size: Option<u64>,
+}
+
+#[async_trait]
+impl IndexReader for InMemoryMetadataReader {
+    async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+        let start = n.saturating_mul(batch_size) as usize;
+        let end = start
+            .saturating_add(batch_size as usize)
+            .min(self.num_rows());
+        self.read_range(start..end, None).await
+    }
+
+    async fn read_range(
+        &self,
+        range: Range<usize>,
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        let Some(batch) = &self.row_batch else {
+            let arrow_schema: ArrowSchema = (&self.schema).into();
+            return Ok(RecordBatch::new_empty(Arc::new(arrow_schema)));
+        };
+        let start = range.start.min(batch.num_rows());
+        let end = range.end.min(batch.num_rows());
+        let sliced = batch.slice(start, end.saturating_sub(start));
+        if let Some(cols) = projection {
+            let indices: Vec<usize> = cols
+                .iter()
+                .map(|name| sliced.schema().index_of(name))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(sliced.project(&indices)?)
+        } else {
+            Ok(sliced)
+        }
+    }
+
+    async fn num_batches(&self, _batch_size: u64) -> u32 {
+        u32::from(self.row_batch.as_ref().is_some_and(|b| b.num_rows() > 0))
+    }
+
+    fn num_rows(&self) -> usize {
+        self.row_batch.as_ref().map_or(0, |b| b.num_rows())
+    }
+
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn file_size_bytes(&self) -> Option<u64> {
+        self.file_size
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedMetadataIndexStore {
+    inner: Arc<dyn IndexStore>,
+    metadata_reader: Arc<InMemoryMetadataReader>,
+}
+
+impl DeepSizeOf for CachedMetadataIndexStore {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[async_trait]
+impl IndexStore for CachedMetadataIndexStore {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(self.clone())
+    }
+
+    fn is_same_storage_binding(&self, other: &dyn IndexStore) -> bool {
+        self.inner.is_same_storage_binding(other)
+    }
+
+    fn readers_may_pin_local_files(&self) -> bool {
+        self.inner.readers_may_pin_local_files()
+    }
+
+    fn io_parallelism(&self) -> usize {
+        self.inner.io_parallelism()
+    }
+
+    async fn new_index_file(
+        &self,
+        name: &str,
+        schema: Arc<ArrowSchema>,
+    ) -> Result<Box<dyn IndexWriter>> {
+        self.inner.new_index_file(name, schema).await
+    }
+
+    async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+        if name == METADATA_FILE {
+            return Ok(self.metadata_reader.clone());
+        }
+        self.inner.open_index_file(name).await
+    }
+
+    fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+        // `InvertedIndex::load` reads `metadata.lance` before calling
+        // `with_io_priority` for each partition, so partitions keep direct
+        // access to the underlying `LanceIndexStore` (for zero-decode copies
+        // and storage binding checks).
+        self.inner.with_io_priority(io_priority)
+    }
+
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        self.inner.with_io_buffer_size(bytes)
+    }
+
+    fn with_write_buffer_size(&self, bytes: u64) -> Result<Arc<dyn IndexStore>> {
+        self.inner.with_write_buffer_size(bytes)
+    }
+
+    async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
+        self.inner.copy_index_file(name, dest_store).await
+    }
+
+    async fn copy_index_file_to(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+    ) -> Result<IndexFile> {
+        self.inner
+            .copy_index_file_to(name, new_name, dest_store)
+            .await
+    }
+
+    async fn copy_index_file_to_with_observer(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+        observer: Option<&dyn lance_io::object_store::CopyObserver>,
+    ) -> Result<IndexFile> {
+        self.inner
+            .copy_index_file_to_with_observer(name, new_name, dest_store, observer)
+            .await
+    }
+
+    async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+        self.inner.rename_index_file(name, new_name).await
+    }
+
+    async fn delete_index_file(&self, name: &str) -> Result<()> {
+        self.inner.delete_index_file(name).await
+    }
+
+    async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+        self.inner.list_files_with_sizes().await
+    }
+}
+
+/// Read `metadata.lance` once for an FTS segment.
+///
+/// Returns `Ok(None)` when `metadata.lance` cannot be opened and a legacy root
+/// `tokens.lance` file is readable — matching `InvertedIndex`'s legacy fallback
+/// (including S3 buckets without `s3:ListBucket` that return 403 for missing
+/// objects) and exact error precedence.
+async fn read_fts_segment_metadata(
+    store: &dyn IndexStore,
+) -> Result<Option<CachedFtsSegmentMetadata>> {
+    match store.open_index_file(METADATA_FILE).await {
+        Ok(reader) => {
+            let raw = reader
+                .schema()
+                .metadata
+                .get("partitions")
+                .ok_or_else(|| Error::index("partitions not found in metadata".to_owned()))?;
+            let mut partition_ids: Vec<u64> = serde_json::from_str(raw)?;
+            partition_ids.sort_unstable();
+            partition_ids.dedup();
+            let row_batch = if reader.num_rows() > 0 {
+                Some(reader.read_range(0..1, None).await?)
+            } else {
+                None
+            };
+            let mut base_schema = reader.schema().clone();
+            // Drop the full JSON partition list from the shared template so
+            // per-partition views never hold or reparse all partition IDs.
+            base_schema.metadata.remove("partitions");
+            Ok(Some(CachedFtsSegmentMetadata {
+                partition_ids,
+                base_schema,
+                row_batch,
+                file_size: reader.file_size_bytes(),
+            }))
+        }
+        Err(metadata_error) => match store.open_index_file(TOKENS_FILE).await {
+            Ok(_) => Ok(None),
+            Err(token_error) => {
+                if metadata_error.is_not_found() && !token_error.is_not_found() {
+                    Err(token_error)
+                } else {
+                    Err(metadata_error)
+                }
+            }
+        },
+    }
+}
+
+/// Read sorted partition IDs from a modern FTS segment's `metadata.lance`.
+///
+/// Returns `Ok(None)` for legacy unpartitioned segments (including S3 403 on
+/// missing `metadata.lance` when legacy root `tokens.lance` is readable), or
+/// `Ok(Some(ids))` for modern partitioned segments (which may be empty).
+#[cfg(test)]
+pub(crate) async fn read_fts_partition_ids(store: &dyn IndexStore) -> Result<Option<Vec<u64>>> {
+    Ok(read_fts_segment_metadata(store)
+        .await?
+        .map(|meta| meta.partition_ids))
+}
+
+type SplitRemapping = (
+    Option<Arc<dyn RowIdRemapper>>,
+    Option<Arc<dyn BatchRowIdRemapper>>,
+);
+
+fn split_resolved_remapping(resolved: Option<(Uuid, ResolvedRemapping)>) -> SplitRemapping {
+    match resolved.as_ref().map(|(_, remapping)| remapping) {
+        Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
+        Some(ResolvedRemapping::V1Identity) => (None, None),
+        Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
+        None => (None, None),
+    }
+}
+
+async fn load_whole_fts_segment_uncached(
+    index_store: Arc<dyn IndexStore>,
+    index_details: &prost_types::Any,
+    index_version: u32,
+    frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    batch_remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+) -> Result<Arc<InvertedIndex>> {
+    let no_cache = LanceCache::no_cache();
+    let loaded = match batch_remapping {
+        Some(remapping) => {
+            InvertedIndexPlugin
+                .load_index_with_remapping(
+                    index_store,
+                    index_details,
+                    index_version,
+                    Some(remapping),
+                    &no_cache,
+                )
+                .await?
+        }
+        None => {
+            InvertedIndexPlugin
+                .load_index(
+                    index_store,
+                    index_details,
+                    index_version,
+                    frag_reuse_index,
+                    &no_cache,
+                )
+                .await?
+        }
+    };
+    let inverted = loaded
+        .as_any()
+        .downcast_ref::<InvertedIndex>()
+        .cloned()
+        .ok_or_else(|| {
+            Error::internal("uncached FTS segment load returned an unexpected index type")
+        })?;
+    Ok(Arc::new(inverted))
+}
+
+async fn uncached_index_store_for_existing(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<Arc<dyn IndexStore>> {
+    let index_dir = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string());
+    let format_version = crate::dataset::index::dataset_format_version(dataset);
+    let object_store = dataset.object_store_for_index(segment).await?;
+    let store = LanceIndexStore::with_format_version(
+        object_store,
+        index_dir,
+        Arc::new(LanceCache::no_cache()),
+        format_version,
+    );
+    Ok(Arc::new(
+        store
+            .with_file_sizes(segment.file_size_map())
+            .with_file_metadata_sizes(segment.file_metadata_size_map()),
+    ))
+}
+
+/// Open an FTS segment solely to read reference training parameters and update
+/// criteria without populating `dataset.index_cache` or loading every partition.
+///
+/// Modern non-empty segments load at most one partition (the lowest partition ID
+/// in `metadata.lance`) with `LanceCache::no_cache()`. Empty modern segments and
+/// legacy unpartitioned segments load uncached as a whole segment. Non-inverted
+/// wrapper indices fall back to the standard maintenance opener.
+pub(crate) async fn open_fts_segment_for_reference(
+    dataset: &Dataset,
+    field_path: &str,
+    segment: &IndexMetadata,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let index_details = fetch_index_details(dataset, field_path, segment).await?;
+    if !is_inverted_details_type(&index_details.type_url) {
+        return super::open_scalar_index_with_plan(
+            dataset,
+            field_path,
+            segment,
+            None,
+            OpenPurpose::Maintenance,
+            metrics,
+        )
+        .await;
+    }
+
+    let resolved =
+        open_row_id_remapping_with_plan(dataset, segment, None, OpenPurpose::Maintenance, metrics)
+            .await?;
+    let index_store = uncached_index_store_for_existing(dataset, segment).await?;
+    let (frag_reuse_index, batch_remapping) = split_resolved_remapping(resolved);
+    let index_version = u32::try_from(segment.index_version).unwrap_or(0);
+
+    let loaded = match read_fts_segment_metadata(index_store.as_ref()).await? {
+        Some(meta) if !meta.partition_ids.is_empty() => {
+            let no_cache = LanceCache::no_cache();
+            let first_id = meta.partition_ids[0];
+            let scoped_store = meta.store_for_partition(index_store, first_id, true);
+            InvertedIndexPlugin
+                .load_index_partitions(
+                    scoped_store,
+                    &index_details,
+                    index_version,
+                    frag_reuse_index,
+                    batch_remapping,
+                    Arc::from([first_id]),
+                    &no_cache,
+                )
+                .await?
+        }
+        Some(meta) => {
+            let scoped_store = meta.store_for_empty(index_store);
+            load_whole_fts_segment_uncached(
+                scoped_store,
+                &index_details,
+                index_version,
+                frag_reuse_index,
+                batch_remapping,
+            )
+            .await?
+        }
+        None => {
+            load_whole_fts_segment_uncached(
+                index_store,
+                &index_details,
+                index_version,
+                frag_reuse_index,
+                batch_remapping,
+            )
+            .await?
+        }
+    };
+    metrics.record_index_load();
+    Ok(loaded as Arc<dyn ScalarIndex>)
+}
+
+struct ActiveSegmentPartitions<'a> {
+    segment: &'a IndexMetadata,
+    filter: Option<OldIndexDataFilter>,
+    index_store: Arc<dyn IndexStore>,
+    metadata: Arc<CachedFtsSegmentMetadata>,
+    index_details: Arc<prost_types::Any>,
+    index_version: u32,
+    frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    batch_remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+    remaining_partitions: VecDeque<u64>,
+}
+
+struct FtsPartitionStreamState<'a, F> {
+    dataset: &'a Dataset,
+    field_path: &'a str,
+    staged: Option<&'a StagedRemappingPlans>,
+    map_error: F,
+    pending_segments: VecDeque<(&'a IndexMetadata, Option<OldIndexDataFilter>)>,
+    active: Option<ActiveSegmentPartitions<'a>>,
+}
+
+/// Stream FTS merge inputs one physical partition at a time without populating
+/// `dataset.index_cache`.
+///
+/// Modern partitioned segments yield one 1-partition `Arc<InvertedIndex>` per
+/// partition ID so only a single partition's `TokenSet` FST and document
+/// metadata stay resident at once. Empty modern segments, legacy unpartitioned
+/// segments, and non-inverted wrapper indices (e.g. JSON) yield one whole
+/// segment item.
+pub(crate) fn stream_fts_source_partitions<'a, F>(
+    dataset: &'a Dataset,
+    field_path: &'a str,
+    sources: Vec<(&'a IndexMetadata, Option<OldIndexDataFilter>)>,
+    staged: Option<&'a StagedRemappingPlans>,
+    map_error: F,
+) -> futures::stream::BoxStream<'a, Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>>
+where
+    F: Fn(&IndexMetadata, Error) -> Error + Send + Sync + 'a,
+{
+    let initial = FtsPartitionStreamState {
+        dataset,
+        field_path,
+        staged,
+        map_error,
+        pending_segments: VecDeque::from(sources),
+        active: None,
+    };
+
+    futures::stream::try_unfold(initial, |mut state| async move {
+        if let Some(mut active) = state.active.take()
+            && let Some(part_id) = active.remaining_partitions.pop_front()
+        {
+            let no_cache = LanceCache::no_cache();
+            // `deleted_fragments` was already carried by the segment's first
+            // partition; reuse cached schema metadata without rereading
+            // `metadata.lance` or reparsing the segment's full partition list.
+            let scoped_store =
+                active
+                    .metadata
+                    .store_for_partition(active.index_store.clone(), part_id, false);
+            let part_index = InvertedIndexPlugin
+                .load_index_partitions(
+                    scoped_store,
+                    &active.index_details,
+                    active.index_version,
+                    active.frag_reuse_index.clone(),
+                    active.batch_remapping.clone(),
+                    Arc::from([part_id]),
+                    &no_cache,
+                )
+                .await
+                .map_err(|err| (state.map_error)(active.segment, err))?;
+            let filter = active.filter.clone();
+            if !active.remaining_partitions.is_empty() {
+                state.active = Some(active);
+            }
+            return Ok(Some(((part_index, filter), state)));
+        }
+
+        let Some((segment, filter)) = state.pending_segments.pop_front() else {
+            return Ok(None);
+        };
+
+        let index_details = fetch_index_details(state.dataset, state.field_path, segment)
+            .await
+            .map_err(|err| (state.map_error)(segment, err))?;
+        if !is_inverted_details_type(&index_details.type_url) {
+            let opened = open_source::<InvertedIndex>(
+                state.dataset,
+                state.field_path,
+                segment,
+                state.staged.and_then(|plans| plans.get(&segment.uuid)),
+                "Inverted",
+            )
+            .await
+            .map_err(|err| (state.map_error)(segment, err))?;
+            return Ok(Some(((opened, filter), state)));
+        }
+
+        let resolved = open_row_id_remapping_with_plan(
+            state.dataset,
+            segment,
+            state.staged.and_then(|plans| plans.get(&segment.uuid)),
+            OpenPurpose::Maintenance,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .map_err(|err| (state.map_error)(segment, err))?;
+        let index_store = uncached_index_store_for_existing(state.dataset, segment)
+            .await
+            .map_err(|err| (state.map_error)(segment, err))?;
+        let (frag_reuse_index, batch_remapping) = split_resolved_remapping(resolved);
+        let index_version = u32::try_from(segment.index_version).unwrap_or(0);
+
+        match read_fts_segment_metadata(index_store.as_ref())
+            .await
+            .map_err(|err| (state.map_error)(segment, err))?
+        {
+            Some(meta) if !meta.partition_ids.is_empty() => {
+                let mut remaining_partitions = VecDeque::from(meta.partition_ids.clone());
+                let metadata = Arc::new(meta);
+                let first_id = remaining_partitions
+                    .pop_front()
+                    .expect("non-empty partition list");
+                let no_cache = LanceCache::no_cache();
+                let scoped_store =
+                    metadata.store_for_partition(index_store.clone(), first_id, true);
+                let first_index = InvertedIndexPlugin
+                    .load_index_partitions(
+                        scoped_store,
+                        &index_details,
+                        index_version,
+                        frag_reuse_index.clone(),
+                        batch_remapping.clone(),
+                        Arc::from([first_id]),
+                        &no_cache,
+                    )
+                    .await
+                    .map_err(|err| (state.map_error)(segment, err))?;
+                let filter_out = filter.clone();
+                if !remaining_partitions.is_empty() {
+                    state.active = Some(ActiveSegmentPartitions {
+                        segment,
+                        filter,
+                        index_store,
+                        metadata,
+                        index_details,
+                        index_version,
+                        frag_reuse_index,
+                        batch_remapping,
+                        remaining_partitions,
+                    });
+                }
+                Ok(Some(((first_index, filter_out), state)))
+            }
+            Some(meta) => {
+                let scoped_store = meta.store_for_empty(index_store);
+                let whole = load_whole_fts_segment_uncached(
+                    scoped_store,
+                    &index_details,
+                    index_version,
+                    frag_reuse_index,
+                    batch_remapping,
+                )
+                .await
+                .map_err(|err| (state.map_error)(segment, err))?;
+                Ok(Some(((whole, filter), state)))
+            }
+            None => {
+                let whole = load_whole_fts_segment_uncached(
+                    index_store,
+                    &index_details,
+                    index_version,
+                    frag_reuse_index,
+                    batch_remapping,
+                )
+                .await
+                .map_err(|err| (state.map_error)(segment, err))?;
+                Ok(Some(((whole, filter), state)))
+            }
+        }
+    })
+    .boxed()
 }
 
 /// Merge one caller-defined group of source FTS segments into a single segment.
@@ -1179,19 +2039,16 @@ pub(crate) async fn merge_segments(
         .await?;
 
     let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let sources =
-        futures::stream::iter(segments.iter().zip(old_data_filters)).then(|(segment, filter)| {
-            let open = open_source::<InvertedIndex>(
-                dataset,
-                &resolved.canonical_path,
-                segment,
-                staged.and_then(|plans| plans.get(&segment.uuid)),
-                "Inverted",
-            );
-            async move { Ok((open.await?, filter)) }
-        });
+    let new_store = bind_document_columns(dataset, new_store, &segments[0].covering_fields).await?;
+    let sources = stream_fts_source_partitions(
+        dataset,
+        &resolved.canonical_path,
+        segments.iter().zip(old_data_filters).collect(),
+        staged,
+        |_, err| err,
+    );
     let created_index = InvertedIndex::merge_source_stream(
-        sources.boxed(),
+        sources,
         None,
         empty_inverted_update_stream(dataset, &resolved)?,
         &new_store,
@@ -1203,7 +2060,7 @@ pub(crate) async fn merge_segments(
         new_uuid,
         dataset.manifest.version,
         fragment_bitmap,
-        created_index,
+        super::BuiltScalarIndex::from_created(created_index, &new_store),
     ))
 }
 
@@ -1741,6 +2598,7 @@ mod tests {
                 excluded_fragments: RoaringBitmap::new(),
                 ownership: None,
                 fingerprint: [0; 32],
+                keeps_live_addresses: false,
             },
         );
         assert!(!single_segment_keeps_row_addresses(
@@ -1892,6 +2750,7 @@ mod tests {
     #[case::multiple(2)]
     #[tokio::test]
     async fn staged_fts_attempts_preserve_shared_files(#[case] input_count: usize) {
+        use crate::index::provenance::STAGED_COVERAGE_FILE;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_index::progress::noop_progress;
         use lance_index::scalar::FullTextSearchQuery;
@@ -1924,7 +2783,13 @@ mod tests {
                 .await
                 .unwrap();
             let files = index_file_contents(&dataset, segment.uuid).await;
-            assert!(!files.is_empty() && files.keys().all(|path| path.starts_with("staging/")));
+            assert!(files.contains_key(STAGED_COVERAGE_FILE));
+            assert!(files.keys().any(|path| path.starts_with("staging/")));
+            assert!(
+                files
+                    .keys()
+                    .all(|path| { path == STAGED_COVERAGE_FILE || path.starts_with("staging/") })
+            );
             originals.push((segment.uuid, files));
             sources.push(segment);
         }
@@ -1973,7 +2838,9 @@ mod tests {
             .flat_map(|(_, files)| {
                 files
                     .iter()
-                    .filter(|(path, _)| !path.ends_with("metadata.lance"))
+                    .filter(|(path, _)| {
+                        path.starts_with("staging/") && !path.ends_with("metadata.lance")
+                    })
                     .map(|(_, data)| data.len() as u64)
             })
             .collect();
@@ -2030,6 +2897,127 @@ mod tests {
             .collect::<Vec<_>>();
         texts.sort_unstable();
         assert_eq!(texts, ["one match", "two match"]);
+    }
+
+    #[rstest::rstest]
+    #[case::promote(vec![vec![0, 1]], false, false)]
+    #[case::merge(vec![vec![0], vec![1]], false, false)]
+    #[case::stable_id_deletion(vec![vec![0, 1]], true, false)]
+    #[case::unreceipted_build(vec![vec![0, 1]], false, true)]
+    #[tokio::test]
+    async fn staged_fts_copy_preserves_only_current_covering_population(
+        #[case] groups: Vec<Vec<u32>>,
+        #[case] delete_after_build: bool,
+        #[case] explicit_uuid: bool,
+    ) {
+        use lance_core::utils::tempfile::TempDir;
+        use lance_index::IndexType;
+
+        lance_testing::define_stage_event_progress!(
+            RecordingProgress,
+            IndexBuildProgress,
+            Result<()>
+        );
+        let input_count = groups.len();
+        let dir = TempDir::default();
+        let uri = dir.path_str();
+        let batch = arrow_array::record_batch!(
+            ("text", Utf8, ["kiwifruit", "papaya", "banana", "apricot"]),
+            ("id", Int32, [10, 20, 30, 40])
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 2,
+                max_rows_per_group: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = InvertedIndexParams::default()
+            .num_workers(1)
+            .with_covering_columns(vec!["id".into()]);
+        let mut sources = Vec::new();
+        for fragments in groups {
+            let mut builder = dataset
+                .create_index_builder(&["text"], IndexType::Inverted, &params)
+                .name("text_idx".into())
+                .fragments(fragments);
+            if explicit_uuid {
+                builder = builder.index_uuid(Uuid::new_v4());
+            }
+            sources.push(builder.execute_uncommitted().await.unwrap());
+        }
+        if delete_after_build {
+            // The fragment still exists, but its stable-ID deletion vector changed.
+            dataset.delete("id = 20").await.unwrap();
+        } else if input_count == 1 && !explicit_uuid {
+            // Promotion only copies files and publishes metadata.
+            std::fs::rename(dir.std_path().join("data"), dir.std_path().join("offline")).unwrap();
+        }
+        let coordinator = Dataset::open(&uri).await.unwrap();
+        let progress = Arc::new(RecordingProgress::default());
+        let merged = coordinator
+            .merge_staged_fts_segments(sources, progress.clone())
+            .await
+            .unwrap();
+        let events = progress.recorded_events();
+        let completed = |expected: &str| {
+            events
+                .iter()
+                .filter(|(kind, stage, _)| kind == "progress" && stage == expected)
+                .map(|(_, _, rows)| *rows)
+                .max()
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            completed("tokenize_docs"),
+            if delete_after_build {
+                3
+            } else if explicit_uuid {
+                4
+            } else {
+                0
+            }
+        );
+        assert_eq!(completed("merge_fts_partitions") > 0, input_count > 1);
+        let store = LanceIndexStore::from_dataset_for_existing(&coordinator, &merged)
+            .await
+            .unwrap();
+        // Read the physical documents. A query mask could hide a stale copied
+        // row even if the coordinator incorrectly reused its population.
+        let mut ids = Vec::new();
+        for file in merged
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|file| file.path.ends_with("_docs.lance"))
+        {
+            let docs = store.open_index_file(&file.path).await.unwrap();
+            let batch = docs
+                .read_range(0..docs.num_rows(), Some(&["id"]))
+                .await
+                .unwrap();
+            ids.extend_from_slice(
+                batch["id"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values(),
+            );
+        }
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            if delete_after_build {
+                vec![10, 30, 40]
+            } else {
+                vec![10, 20, 30, 40]
+            }
+        );
     }
 
     /// A single staged intermediate covering every fragment is finalized in
@@ -2111,10 +3099,11 @@ mod tests {
                 .all(|meta| !meta.location.as_ref().contains("/staging/")),
             "staging is cleared after the root metadata is published"
         );
-        let listed = final_paths
+        let mut listed = final_paths
             .iter()
             .map(|meta| meta.location.filename().unwrap().to_string())
             .collect::<std::collections::BTreeSet<_>>();
+        assert!(listed.remove(crate::index::provenance::STAGED_COVERAGE_FILE));
         let reported = merged
             .files
             .as_ref()
@@ -2374,5 +3363,420 @@ mod tests {
                 .then(a.0.cmp(&b.0))
         });
         hits
+    }
+
+    #[tokio::test]
+    async fn test_merge_segments_streams_multi_partition_without_index_cache_growth() {
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_index::optimize::OptimizeOptions;
+
+        let dir = TempStrDir::default();
+        let make_batch = |start_id: i32, count: i32| {
+            let ids = arrow_array::Int32Array::from_iter_values(start_id..start_id + count);
+            let texts = StringArray::from_iter_values((start_id..start_id + count).map(|id| {
+                let mut words = Vec::with_capacity(64);
+                words.push("sharedanchor".to_string());
+                for w in 0..63 {
+                    words.push(format!("tok{}w{}", id, w));
+                }
+                words.join(" ")
+            }));
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("i", DataType::Int32, false),
+                ArrowField::new("text", DataType::Utf8, false),
+            ]));
+            RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(texts)]).unwrap()
+        };
+
+        // Write fragment 0 with enough unique tokens to force >= 2 partitions at 1 MiB.
+        let batch0 = make_batch(0, 600);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch0.clone())], batch0.schema()),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let params = InvertedIndexParams::default()
+            .with_position(true)
+            .num_workers(1)
+            .memory_limit_mb(1);
+        dataset
+            .create_index(
+                &["text"],
+                lance_index::IndexType::Inverted,
+                None,
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        let first_seg = dataset.load_indices().await.unwrap()[0].clone();
+        let first_store = LanceIndexStore::from_dataset_for_existing(&dataset, &first_seg)
+            .await
+            .unwrap();
+        let part_ids = read_fts_partition_ids(&first_store)
+            .await
+            .unwrap()
+            .expect("modern FTS segment should have metadata.lance");
+        assert!(
+            part_ids.len() >= 2,
+            "expected multi-partition first segment, got {part_ids:?}"
+        );
+
+        // Append fragment 1 and create a second segment via optimize append.
+        let batch1 = make_batch(600, 100);
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch1.clone())], batch1.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let segments = dataset.load_indices().await.unwrap();
+        assert_eq!(segments.len(), 2);
+
+        // 1. Test `merge_existing_index_segments` leaves `index_cache` free of FTS entries.
+        dataset.index_cache.clear().await;
+        let _ = dataset.load_indices().await.unwrap();
+        let cache_before_merge = dataset.index_cache_entry_count().await;
+        let _merged_seg = dataset
+            .merge_existing_index_segments(segments.to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset.index_cache_entry_count().await,
+            cache_before_merge,
+            "merge_existing_index_segments must not populate session.index_cache"
+        );
+        for seg in segments.iter() {
+            assert!(
+                crate::index::scalar::cached_scalar_index_container(&dataset, &seg.uuid)
+                    .await
+                    .is_none(),
+                "source segment {} must not be cached in session.index_cache",
+                seg.uuid
+            );
+        }
+
+        // 2. Test `optimize_indices` merging both segments + a newly appended fragment
+        //    also leaves `index_cache` free of FTS segment/partition entries.
+        let batch2 = make_batch(700, 50);
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch2.clone())], batch2.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        let pre_opt_segments = dataset.load_indices().await.unwrap();
+        dataset.index_cache.clear().await;
+        // Warm only the metadata index-listing key before measuring index_cache growth.
+        let _ = dataset.load_indices().await.unwrap();
+        let ref_index = open_fts_segment_for_reference(
+            &dataset,
+            "text",
+            &pre_opt_segments[0],
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        let ref_inverted = ref_index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .expect("reference index must be InvertedIndex");
+        assert_eq!(
+            ref_inverted.partition_count(),
+            1,
+            "open_fts_segment_for_reference must load at most 1 partition from a multi-partition segment"
+        );
+        drop(ref_index);
+        for seg in pre_opt_segments.iter() {
+            assert!(
+                crate::index::scalar::cached_scalar_index_container(&dataset, &seg.uuid)
+                    .await
+                    .is_none(),
+                "open_fts_segment_for_reference must not cache segment {}",
+                seg.uuid
+            );
+        }
+
+        dataset
+            .optimize_indices(&OptimizeOptions::merge(2))
+            .await
+            .unwrap();
+        for seg in pre_opt_segments.iter() {
+            assert!(
+                crate::index::scalar::cached_scalar_index_container(&dataset, &seg.uuid)
+                    .await
+                    .is_none(),
+                "optimize_indices FTS merge must not populate session.index_cache with segment {}",
+                seg.uuid
+            );
+        }
+
+        let hits = fts_hits_by_id(&dataset, "text", "sharedanchor").await;
+        assert_eq!(hits.len(), 750);
+    }
+
+    #[derive(Debug, Clone)]
+    struct MetadataOpenCountingStore {
+        inner: Arc<dyn IndexStore>,
+        metadata_opens: Arc<std::sync::atomic::AtomicUsize>,
+        metadata_error: Option<String>,
+        tokens_not_found: bool,
+        tokens_other_error: Option<String>,
+    }
+
+    impl DeepSizeOf for MetadataOpenCountingStore {
+        fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+            self.inner.deep_size_of_children(context)
+        }
+    }
+
+    #[async_trait]
+    impl IndexStore for MetadataOpenCountingStore {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn clone_arc(&self) -> Arc<dyn IndexStore> {
+            Arc::new(self.clone())
+        }
+
+        fn io_parallelism(&self) -> usize {
+            self.inner.io_parallelism()
+        }
+
+        async fn new_index_file(
+            &self,
+            name: &str,
+            schema: Arc<ArrowSchema>,
+        ) -> Result<Box<dyn IndexWriter>> {
+            self.inner.new_index_file(name, schema).await
+        }
+
+        async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+            if name == METADATA_FILE {
+                self.metadata_opens
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(kind) = &self.metadata_error {
+                    if kind == "not_found" {
+                        return Err(Error::not_found(format!("{METADATA_FILE} missing")));
+                    }
+                    return Err(Error::io(kind.clone()));
+                }
+            }
+            if name == TOKENS_FILE {
+                if self.tokens_not_found {
+                    return Err(Error::not_found(format!("{TOKENS_FILE} missing")));
+                }
+                if let Some(msg) = &self.tokens_other_error {
+                    return Err(Error::io(msg.clone()));
+                }
+            }
+            self.inner.open_index_file(name).await
+        }
+
+        fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_priority(io_priority),
+                ..self.clone()
+            })
+        }
+
+        fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_buffer_size(bytes),
+                ..self.clone()
+            })
+        }
+
+        async fn copy_index_file(
+            &self,
+            name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<IndexFile> {
+            self.inner.copy_index_file(name, dest_store).await
+        }
+
+        async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+            self.inner.rename_index_file(name, new_name).await
+        }
+
+        async fn delete_index_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_index_file(name).await
+        }
+
+        async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+            self.inner.list_files_with_sizes().await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_fts_segment_metadata_reuses_root_and_preserves_legacy_s3_403_fallback() {
+        let tmp_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let make_batch = |offset: usize, count: usize| {
+            let texts: Vec<String> = (offset..offset + count)
+                .map(|i| {
+                    let mut words = Vec::with_capacity(64);
+                    words.push("metaanchor".to_string());
+                    for w in 0..63 {
+                        words.push(format!("mtok{i}w{w}"));
+                    }
+                    words.join(" ")
+                })
+                .collect();
+            let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                "text",
+                DataType::Utf8,
+                false,
+            )]));
+            RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(texts))]).unwrap()
+        };
+        let batch0 = make_batch(0, 600);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch0.clone())], batch0.schema()),
+            tmp_dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        let params = InvertedIndexParams::default()
+            .with_position(true)
+            .num_workers(1)
+            .memory_limit_mb(1);
+        dataset
+            .create_index(
+                &["text"],
+                lance_index::IndexType::Inverted,
+                None,
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        let seg = dataset.load_indices().await.unwrap()[0].clone();
+        let raw_store = uncached_index_store_for_existing(&dataset, &seg)
+            .await
+            .unwrap();
+        let meta_opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting_store = Arc::new(MetadataOpenCountingStore {
+            inner: raw_store.clone(),
+            metadata_opens: meta_opens.clone(),
+            metadata_error: None,
+            tokens_not_found: false,
+            tokens_other_error: None,
+        });
+
+        // 1. Reading metadata once and opening every partition through
+        //    `CachedMetadataIndexStore` must open `metadata.lance` exactly once.
+        let cached = read_fts_segment_metadata(counting_store.as_ref())
+            .await
+            .unwrap()
+            .expect("modern segment should have metadata.lance");
+        assert!(
+            cached.partition_ids.len() >= 2,
+            "expected multi-partition segment, got {:?}",
+            cached.partition_ids
+        );
+        let details = fetch_index_details(&dataset, "text", &seg).await.unwrap();
+        let index_version = u32::try_from(seg.index_version).unwrap_or(0);
+        let no_cache = LanceCache::no_cache();
+        for (idx, &part_id) in cached.partition_ids.iter().enumerate() {
+            let scoped = cached.store_for_partition(counting_store.clone(), part_id, idx == 0);
+            let loaded = InvertedIndexPlugin
+                .load_index_partitions(
+                    scoped,
+                    &details,
+                    index_version,
+                    None,
+                    None,
+                    Arc::from([part_id]),
+                    &no_cache,
+                )
+                .await
+                .unwrap();
+            assert_eq!(loaded.partition_ids(), vec![part_id]);
+        }
+        assert_eq!(
+            meta_opens.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "metadata.lance must be opened exactly once across all partitions"
+        );
+
+        // 2. Simulate S3 403 on missing `metadata.lance` with a readable legacy
+        //    root `tokens.lance` (copied from part_0_tokens.lance into a sibling
+        //    temp store) -> must fall back cleanly to `Ok(None)`.
+        let legacy_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let (legacy_obj, legacy_path) =
+            lance_io::object_store::ObjectStore::from_uri(legacy_dir.as_str())
+                .await
+                .unwrap();
+        let legacy_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            legacy_obj,
+            legacy_path,
+            Arc::new(LanceCache::no_cache()),
+        ));
+        raw_store
+            .copy_index_file_to(
+                &format!("part_{}_{TOKENS_FILE}", cached.partition_ids[0]),
+                TOKENS_FILE,
+                legacy_store.as_ref(),
+            )
+            .await
+            .unwrap();
+        let s3_403_legacy = MetadataOpenCountingStore {
+            inner: legacy_store.clone(),
+            metadata_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            metadata_error: Some("403 Forbidden".to_owned()),
+            tokens_not_found: false,
+            tokens_other_error: None,
+        };
+        assert!(
+            read_fts_segment_metadata(&s3_403_legacy)
+                .await
+                .unwrap()
+                .is_none(),
+            "S3 403 on missing metadata.lance must fall back to legacy root tokens.lance"
+        );
+
+        // 3. Preserve error precedence when `tokens.lance` also fails:
+        //    - non-NotFound metadata error + NotFound tokens -> return metadata error
+        //    - NotFound metadata error + non-NotFound tokens -> return tokens error
+        let s3_403_both_fail = MetadataOpenCountingStore {
+            inner: legacy_store.clone(),
+            metadata_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            metadata_error: Some("403 Forbidden".to_owned()),
+            tokens_not_found: true,
+            tokens_other_error: None,
+        };
+        let err = read_fts_segment_metadata(&s3_403_both_fail)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("403 Forbidden"),
+            "expected metadata 403 error, got: {err}"
+        );
+
+        let not_found_meta_io_tokens = MetadataOpenCountingStore {
+            inner: legacy_store,
+            metadata_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            metadata_error: Some("not_found".to_owned()),
+            tokens_not_found: false,
+            tokens_other_error: Some("tokens I/O failure".to_owned()),
+        };
+        let err = read_fts_segment_metadata(&not_found_meta_io_tokens)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("tokens I/O failure"),
+            "expected tokens I/O error precedence when metadata is NotFound, got: {err}"
+        );
     }
 }

@@ -9,21 +9,23 @@
 //! rest is released once the unit is decoded. Units are admitted in the
 //! order the scan consumes them.
 //!
-//! Page metadata gives the decoded size of fixed-width pages.
-//! For the other bytes, each reader of a scan first reads a small unit to
-//! measure; after that the scan sizes units from what its batches decoded to,
-//! per byte read and per row.
+//! Page metadata gives the decoded size of fixed-width pages. Complete-file
+//! measurements and caller hints can size the other pages' first reservation.
+//! Each reader still starts with a probe for those pages, then the scan sizes
+//! units from decoded batches, per byte read and per row.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
-use lance_core::Result;
+use arrow_schema::DataType;
+use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
-use lance_file::reader::ReadEstimate;
+use lance_core::{Error, Result};
+use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_io::read_budget::{Admission, BudgetReader, Reservation};
 
 use crate::FragmentReader;
@@ -49,10 +51,82 @@ pub const PROBE_UNIT_ROWS: u64 = 128;
 /// it within one unit, and a short scan is spared a second round of requests.
 const WHOLE_PROBE_HEADROOM: f64 = 16.0;
 
+/// Identity of the projected field whose Arrow bytes a width describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WidthProjection {
+    /// Physical field IDs in projection order, including the root.
+    pub(crate) field_ids: Vec<i32>,
+    pub(crate) layout: DataType,
+}
+
+impl WidthProjection {
+    pub(crate) fn new(field: &Field) -> Self {
+        fn append_ids(field: &Field, ids: &mut Vec<i32>) {
+            ids.push(field.id);
+            for child in &field.children {
+                append_ids(child, ids);
+            }
+        }
+
+        let mut field_ids = Vec::new();
+        append_ids(field, &mut field_ids);
+        Self {
+            field_ids,
+            layout: field.data_type(),
+        }
+    }
+}
+
+/// Estimates of Arrow bytes per row for top-level fields of one dataset.
+///
+/// A read budget uses these estimates before it has decode feedback, where
+/// page metadata leaves the size unknown and the file has no measured width.
+/// A hint matches the ordered field IDs and Arrow layout of the supplied field.
+#[derive(Clone, Debug, Default)]
+pub struct DecodedColumnWidths(BTreeMap<i32, (WidthProjection, f64)>);
+
+impl DecodedColumnWidths {
+    /// Supply or replace an estimate for a projected field of this dataset.
+    /// `bytes_per_row` must be finite and positive.
+    ///
+    /// ```
+    /// # use lance_core::{Result, datatypes::Field};
+    /// # use lance_table_runtime::read_budget::DecodedColumnWidths;
+    /// # fn example(field: &Field) -> Result<()> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// widths.insert(field, 1024.0)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn insert(&mut self, field: &Field, bytes_per_row: f64) -> Result<()> {
+        if !bytes_per_row.is_finite() || bytes_per_row <= 0.0 || bytes_per_row >= u64::MAX as f64 {
+            return Err(Error::invalid_input(format!(
+                "Decoded width for field '{}' must be positive and fit in u64 bytes per row, got {bytes_per_row}",
+                field.name
+            )));
+        }
+        self.0
+            .insert(field.id, (WidthProjection::new(field), bytes_per_row));
+        Ok(())
+    }
+
+    pub(crate) fn for_projection(&self, schema: &Schema) -> BTreeMap<i32, f64> {
+        schema
+            .fields
+            .iter()
+            .filter_map(|field| {
+                let (projection, width) = self.0.get(&field.id)?;
+                (*projection == WidthProjection::new(field)).then_some((field.id, *width))
+            })
+            .collect()
+    }
+}
+
 /// Ranges of one fragment that a budgeted scan admits and reads together.
 pub struct ReadUnit {
     pub ranges: Vec<Range<u64>>,
     pub estimate: ReadEstimate,
+    with_widths: Option<ReadEstimate>,
     /// Set if this is the unit its reader's start gate let through to be
     /// measured.
     probe: Option<GateProbe>,
@@ -60,10 +134,26 @@ pub struct ReadUnit {
 
 impl ReadUnit {
     pub fn new(ranges: Vec<Range<u64>>, estimate: ReadEstimate) -> Self {
+        Self::with_estimates(ranges, estimate.into(), None)
+    }
+
+    fn with_estimates(
+        ranges: Vec<Range<u64>>,
+        estimates: ReadEstimates,
+        probe: Option<GateProbe>,
+    ) -> Self {
         Self {
             ranges,
-            estimate,
-            probe: None,
+            estimate: estimates.baseline,
+            with_widths: estimates.with_widths,
+            probe,
+        }
+    }
+
+    fn estimates(&self) -> ReadEstimates {
+        ReadEstimates {
+            baseline: self.estimate,
+            with_widths: self.with_widths,
         }
     }
 
@@ -113,7 +203,7 @@ fn rows_per_unit_for_memory(rows: u64, memory: f64, batch_size: u64, unit_bytes:
 
 /// The rows of a unit of about one of `scan`'s units of memory, for a read of
 /// `rows` rows loading `estimate`, assuming each row takes an even share.
-fn rows_per_unit(rows: u64, estimate: ReadEstimate, batch_size: u64, scan: &ScanBudget) -> u64 {
+fn rows_per_unit(rows: u64, estimate: ReadEstimates, batch_size: u64, scan: &ScanBudget) -> u64 {
     rows_per_unit_for_memory(
         rows,
         scan.memory(estimate, rows),
@@ -135,12 +225,13 @@ pub async fn plan_units(
     batch_size: u32,
     scan: &ScanBudget,
 ) -> Result<Vec<ReadUnit>> {
-    let estimate = reader.estimate_read(ranges.to_vec().into()).await?;
+    let estimates = scan.estimate_read(reader, ranges.to_vec().into()).await?;
     let rows = range_rows(ranges);
-    let planning_memory = if !scan.is_measured() && estimate.unknown_bytes > 0 {
-        estimate.bytes as f64 + estimate.decoded_bytes as f64
+    let baseline = estimates.baseline;
+    let planning_memory = if !scan.is_measured() && baseline.unknown_bytes > 0 {
+        baseline.bytes as f64 + baseline.decoded_bytes as f64
     } else {
-        scan.memory(estimate, rows)
+        scan.memory(baseline, rows)
     };
     let rows_per_unit = rows_per_unit_for_memory(
         rows,
@@ -149,7 +240,11 @@ pub async fn plan_units(
         scan.unit_bytes(),
     );
     if rows_per_unit >= rows {
-        return Ok(vec![ReadUnit::new(ranges.to_vec(), estimate)]);
+        return Ok(vec![ReadUnit::with_estimates(
+            ranges.to_vec(),
+            estimates,
+            None,
+        )]);
     }
     let mut remaining = VecDeque::from(ranges.to_vec());
     let mut units = Vec::new();
@@ -157,8 +252,8 @@ pub async fn plan_units(
         units.push(take_rows(&mut remaining, rows_per_unit));
     }
     futures::future::try_join_all(units.into_iter().map(|ranges| async move {
-        let estimate = reader.estimate_read(ranges.clone().into()).await?;
-        Ok(ReadUnit::new(ranges, estimate))
+        let estimates = scan.estimate_read(reader, ranges.clone().into()).await?;
+        Ok(ReadUnit::with_estimates(ranges, estimates, None))
     }))
     .await
 }
@@ -175,28 +270,21 @@ pub struct UnitSplitter {
     remaining: VecDeque<Range<u64>>,
     remaining_rows: u64,
     rows: u64,
-    estimate: ReadEstimate,
+    estimates: ReadEstimates,
     batch_size: u64,
 }
 
 impl UnitSplitter {
     pub fn new(unit: ReadUnit, batch_size: u32) -> Self {
         let rows = unit.rows();
+        let estimates = unit.estimates();
         Self {
             remaining: unit.ranges.into(),
             remaining_rows: rows,
             rows,
-            estimate: unit.estimate,
+            estimates,
             batch_size: (batch_size as u64).max(1),
         }
-    }
-
-    /// Whether the unit the gate let through is cut down to
-    /// [`PROBE_UNIT_ROWS`]: the reader's first, unless it is small already.
-    fn cuts_probe(&self, scan: &ScanBudget) -> bool {
-        let small = scan.memory(self.estimate, self.rows) * WHOLE_PROBE_HEADROOM
-            <= scan.unit_bytes() as f64;
-        !small && !scan.gate.probe_cut.swap(true, Ordering::Relaxed)
     }
 
     /// The next unit, or `None` once every row is in a unit.
@@ -209,11 +297,12 @@ impl UnitSplitter {
             return Ok(None);
         }
         let mut probe = None;
-        if self.estimate.unknown_bytes > 0 {
+        if self.estimates.baseline.unknown_bytes > 0 {
             probe = scan.probe_or_wait().await;
         }
-        let conservative = rows_per_unit(self.rows, self.estimate, self.batch_size, scan);
-        let rows = if probe.is_some() && self.cuts_probe(scan) {
+        let conservative = rows_per_unit(self.rows, self.estimates, self.batch_size, scan);
+        let rows = if probe.is_some() && scan.should_cut_probe(self.estimates, self.rows) {
+            scan.mark_probe_cut();
             PROBE_UNIT_ROWS.min(conservative)
         } else {
             conservative
@@ -221,16 +310,12 @@ impl UnitSplitter {
         .min(self.remaining_rows);
         let ranges = take_rows(&mut self.remaining, rows);
         self.remaining_rows -= rows;
-        let estimate = if rows == self.rows {
-            self.estimate
+        let estimates = if rows == self.rows {
+            self.estimates
         } else {
-            reader.estimate_read(ranges.clone().into()).await?
+            scan.estimate_read(reader, ranges.clone().into()).await?
         };
-        Ok(Some(ReadUnit {
-            ranges,
-            estimate,
-            probe,
-        }))
+        Ok(Some(ReadUnit::with_estimates(ranges, estimates, probe)))
     }
 }
 
@@ -446,6 +531,7 @@ impl Drop for GateProbe {
 pub struct ScanBudget {
     reader: BudgetReader,
     whole_read: bool,
+    decoded_widths: Option<Arc<DecodedColumnWidths>>,
     decoded: Arc<DecodedRatio>,
     gate: Arc<StartGate>,
     /// Where the scan's reads add the time they waited for the budget.
@@ -457,6 +543,7 @@ impl ScanBudget {
         Self {
             reader,
             whole_read: false,
+            decoded_widths: None,
             decoded: Arc::new(DecodedRatio::new()),
             gate: Arc::default(),
             wait_time,
@@ -479,10 +566,34 @@ impl ScanBudget {
         Self {
             reader: self.reader.sibling(),
             whole_read: self.whole_read,
+            decoded_widths: self.decoded_widths.clone(),
             decoded: self.decoded.clone(),
             gate: Arc::default(),
             wait_time: self.wait_time.clone(),
         }
+    }
+
+    /// Supply caller widths for initial reservations of this scan's readers.
+    #[doc(hidden)]
+    pub fn with_decoded_column_widths(mut self, widths: Option<Arc<DecodedColumnWidths>>) -> Self {
+        self.decoded_widths = widths;
+        self
+    }
+
+    /// Combine this scan's width information with the fragment's read estimate.
+    #[doc(hidden)]
+    pub async fn estimate_read(
+        &self,
+        reader: &FragmentReader,
+        ranges: Arc<[Range<u64>]>,
+    ) -> Result<ReadEstimates> {
+        let widths = self
+            .decoded_widths
+            .as_deref()
+            .filter(|_| !self.is_measured());
+        reader
+            .estimate_read_with_decoded_widths(ranges, widths)
+            .await
     }
 
     pub fn is_whole_read(&self) -> bool {
@@ -507,13 +618,24 @@ impl ScanBudget {
 
     /// The memory a read of `rows` loading `estimate` is expected to take:
     /// its pages and their decoded data.
-    pub fn memory(&self, estimate: ReadEstimate, rows: u64) -> f64 {
-        estimate.bytes as f64 + self.decoded.expected(estimate, rows)
+    pub fn memory(&self, estimates: impl Into<ReadEstimates>, rows: u64) -> f64 {
+        let estimates = estimates.into();
+        estimates.baseline.bytes as f64 + self.decoded_expected(estimates, rows)
     }
 
-    /// Expected decoded bytes for `rows` loading `estimate`.
-    pub fn decoded_expected(&self, estimate: ReadEstimate, rows: u64) -> f64 {
-        self.decoded.expected(estimate, rows)
+    /// Expected decoded bytes for splitting a read of `rows`. An initial width
+    /// can shrink a probe, while the metadata baseline bounds the probe even
+    /// when a file mean underestimates the selected rows.
+    pub fn decoded_expected(&self, estimates: impl Into<ReadEstimates>, rows: u64) -> f64 {
+        let estimates = estimates.into();
+        let baseline = self.decoded.expected(estimates.baseline, rows);
+        if let Some(with_widths) = estimates.with_widths
+            && !self.is_measured()
+        {
+            baseline.max(self.decoded.expected(with_widths, rows))
+        } else {
+            baseline
+        }
     }
 
     /// Whether the scan has measured a batch of unknown decoded size.
@@ -534,7 +656,7 @@ impl ScanBudget {
     /// Whether a reader's first unmeasured probe of `rows` loading `estimate`
     /// should be cut down to [`PROBE_UNIT_ROWS`], without consuming the
     /// one-shot probe-cut flag.
-    pub fn should_cut_probe(&self, estimate: ReadEstimate, rows: u64) -> bool {
+    pub fn should_cut_probe(&self, estimate: impl Into<ReadEstimates>, rows: u64) -> bool {
         let small = self.memory(estimate, rows) * WHOLE_PROBE_HEADROOM <= self.unit_bytes() as f64;
         !small && !self.gate.probe_cut.load(Ordering::Relaxed)
     }
@@ -570,34 +692,48 @@ pub struct UnitAdmission {
 impl UnitAdmission {
     /// Waits until `rows` loading `estimate` may be read and reserves their
     /// pages and decoded data, which are in memory at once.
-    pub async fn reserve(self, rows: u64, estimate: ReadEstimate) -> Arc<UnitReservation> {
-        self.reserve_with_probe(rows, estimate, None).await
+    pub async fn reserve(
+        self,
+        rows: u64,
+        estimates: impl Into<ReadEstimates>,
+    ) -> Arc<UnitReservation> {
+        self.reserve_with_probe(rows, estimates, None).await
     }
 
     /// Reserves `unit`, which may be the unit its reader's gate let through.
     pub async fn reserve_unit(self, unit: &mut ReadUnit) -> Arc<UnitReservation> {
-        self.reserve_with_probe(unit.rows(), unit.estimate, unit.probe.take())
+        self.reserve_with_probe(unit.rows(), unit.estimates(), unit.probe.take())
             .await
     }
 
     pub async fn reserve_with_probe(
         self,
         rows: u64,
-        estimate: ReadEstimate,
+        estimates: impl Into<ReadEstimates>,
         mut probe: Option<GateProbe>,
     ) -> Arc<UnitReservation> {
         let scan = self.scan;
+        let estimates = estimates.into();
+        let baseline = estimates.baseline;
+        let mut has_unknown_at_admission = false;
         let reservation = {
             let _waiting = scan.wait_time.timer();
             let (decoded, gate, reader) = (&scan.decoded, &scan.gate, &scan.reader);
             let unit_bytes = scan.unit_bytes();
             self.admission
                 .reserve_when(|| {
-                    if estimate.unknown_bytes > 0 && !decoded.measured() && probe.is_none() {
+                    let measured = decoded.measured();
+                    if baseline.unknown_bytes > 0 && !measured && probe.is_none() {
                         probe = Some(gate.try_probe(reader)?);
                     }
-                    // Sized in turn, so a unit admitted once the scan has
-                    // measured a batch reserves the measured size.
+                    // Use feedback available at admission, including for units
+                    // whose estimates were prepared before the probe decoded.
+                    let estimate = if measured {
+                        baseline
+                    } else {
+                        estimates.initial()
+                    };
+                    has_unknown_at_admission = estimate.unknown_bytes > 0;
                     Some(estimate.bytes + decoded.decoded(estimate, rows, unit_bytes))
                 })
                 .await
@@ -605,12 +741,13 @@ impl UnitAdmission {
         Arc::new(UnitReservation {
             reservation,
             scan,
-            estimate,
+            estimate: baseline,
             rows,
             loaded: Mutex::new(UnitLoad {
                 measured: false,
                 requested: 0,
-                reserved_pages: estimate.bytes,
+                reserved_pages: baseline.bytes,
+                has_unknown_at_admission,
                 probe,
             }),
         })
@@ -656,6 +793,8 @@ struct UnitLoad {
     /// Bytes of the reservation that are for pages: the estimate, or what was
     /// requested once that is more.
     reserved_pages: u64,
+    /// Whether the admitted estimate used a raw-to-decoded ratio.
+    has_unknown_at_admission: bool,
     /// Set if this is the unit its reader's start gate let through to be
     /// measured; dropped once it is.
     probe: Option<GateProbe>,
@@ -738,7 +877,7 @@ impl IoStatsRecorder for UnitReservation {
             return;
         }
         loaded.reserved_pages = loaded.requested;
-        let decoded = if loaded.measured || self.estimate.unknown_bytes == 0 {
+        let decoded = if loaded.measured || !loaded.has_unknown_at_admission {
             0
         } else {
             (extra as f64 * self.scan.decoded.per_raw()) as u64
@@ -749,6 +888,7 @@ impl IoStatsRecorder for UnitReservation {
 
 #[cfg(test)]
 mod tests {
+    use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
     use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 
     use super::*;
@@ -780,30 +920,32 @@ mod tests {
         (budget, scan)
     }
 
-    /// Before a batch is decoded, units reserve what the metadata knows plus
-    /// the assumed ratio for the rest; after, what batches decoded to per
-    /// unknown byte read.
+    /// The first reservation uses widths wherever supplied. Decode feedback
+    /// sizes later admissions even for units planned before the probe.
+    #[rstest::rstest]
+    #[case::no_width(None, 1100 + 4 * 500)]
+    #[case::low_width(Some((1, 0)), 1100 + 1)]
+    #[case::high_width(Some((128 * 1024, 0)), 1100 + 128 * 1024)]
+    #[case::mixed_widths(Some((1024, 250)), 1100 + 1024 + 4 * 250)]
     #[tokio::test]
-    async fn test_unit_reservation_learns_decoded_size() {
+    async fn test_unit_reservation_learns_decoded_size(
+        #[case] widths: Option<(u64, u64)>,
+        #[case] initial_reservation: u64,
+    ) {
         let (budget, scan) = scan_budget();
-        let unmeasured = 1000 + 100 + (500.0 * UNMEASURED_DECODED_PER_RAW) as u64;
-        let unit = scan
-            .admission()
-            .reserve(100, estimate(1000, 100, 500))
-            .await;
-        // Another reader's unit: the scan's own next one waits until the
-        // first is measured.
-        let unused = scan
-            .sibling()
-            .admission()
-            .reserve(100, estimate(1000, 100, 500))
-            .await;
-        assert_eq!(budget.reserved_bytes(), 2 * unmeasured);
+        let estimates = ReadEstimates {
+            baseline: estimate(1000, 100, 500),
+            with_widths: widths.map(|(known, unknown)| estimate(1000, 100 + known, unknown)),
+        };
+        let unit = scan.admission().reserve(100, estimates).await;
+        // A sibling can probe independently before either reader measures.
+        let unused = scan.sibling().admission().reserve(100, estimates).await;
+        assert_eq!(budget.reserved_bytes(), 2 * initial_reservation);
         drop(unused);
         // Exactly what the metadata says when it knows every byte, and nothing
         // is learned from it.
         let known = scan.admission().reserve(100, estimate(1000, 100, 0)).await;
-        assert_eq!(budget.reserved_bytes(), unmeasured + 1100);
+        assert_eq!(budget.reserved_bytes(), initial_reservation + 1100);
         drop(known);
         let batch =
             arrow_array::record_batch!(("x", Int32, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).unwrap();
@@ -814,10 +956,8 @@ mod tests {
         // byte.
         let per_unknown = (decoded as f64 - 100.0) / 500.0;
         assert_eq!(scan.decoded.learned(), Some(per_unknown));
-        let _next = scan
-            .admission()
-            .reserve(100, estimate(1000, 100, 500))
-            .await;
+        assert_eq!(scan.memory(estimates, 100).round() as u64, 1000 + decoded);
+        let _next = scan.admission().reserve(100, estimates).await;
         assert_eq!(budget.reserved_bytes(), 2 * (1000 + decoded));
     }
 
@@ -941,24 +1081,62 @@ mod tests {
         assert!(!within_5s(waiting).await, "a measured scan needs no probe");
     }
 
-    /// A unit that requests more than estimated grows its reservation for
-    /// the extra bytes and, until a batch is measured, their expected decoded
-    /// size; the scan learns its decoded size per byte actually read.
+    #[test]
+    fn decoded_width_matches_field_id_and_layout() {
+        let layout = DataType::Struct(
+            vec![
+                ArrowField::new("text", DataType::Utf8, false),
+                ArrowField::new("id", DataType::Int32, false),
+            ]
+            .into(),
+        );
+        let schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("payload", layout.clone(), false),
+            ArrowField::new("other", layout.clone(), false),
+        ]))
+        .unwrap();
+        let payload = schema.field("payload").unwrap();
+        let mut widths = DecodedColumnWidths::default();
+        let error = widths.insert(payload, f64::NAN).unwrap_err();
+        assert!(matches!(&error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("payload"));
+        widths.insert(payload, 1024.0).unwrap();
+
+        assert_eq!(
+            widths.for_projection(&schema),
+            BTreeMap::from([(payload.id, 1024.0)])
+        );
+        let subset = schema.project(&["payload.text"]).unwrap();
+        assert_eq!(subset.field("payload").unwrap().id, payload.id);
+        assert!(widths.for_projection(&subset).is_empty());
+
+        let mut reassigned = schema.project(&["payload"]).unwrap();
+        reassigned.fields[0].children[0].id = schema.field("other.text").unwrap().id;
+        assert_eq!(reassigned.fields[0].data_type(), layout);
+        assert!(widths.for_projection(&reassigned).is_empty());
+    }
+
+    /// Growth covers extra I/O. Its decoded share grows only if the admission
+    /// sized unknown bytes from I/O. Feedback always uses the metadata baseline.
+    #[rstest::rstest]
+    #[case::raw_ratio(None, 3100, 1500)]
+    #[case::width(Some(2048), 3048, 300)]
     #[tokio::test]
-    async fn test_unit_reservation_grows_to_what_it_requests() {
+    async fn test_unit_reservation_grows_to_what_it_requests(
+        #[case] width: Option<u64>,
+        #[case] initial_reservation: u64,
+        #[case] grown: u64,
+    ) {
         let (budget, scan) = scan_budget();
-        let unit = scan
-            .admission()
-            .reserve(100, estimate(1000, 100, 500))
-            .await;
-        let unmeasured = 1000 + 100 + 500 * UNMEASURED_DECODED_PER_RAW as u64;
-        // Within the estimate: nothing changes.
+        let estimates = ReadEstimates {
+            baseline: estimate(1000, 100, 500),
+            with_widths: width.map(|width| estimate(1000, width, 0)),
+        };
+        let unit = scan.admission().reserve(100, estimates).await;
         unit.record_request(&[0..400, 400..1000]);
-        assert_eq!(budget.reserved_bytes(), unmeasured);
-        // Past it: the extra bytes and their expected decoded size.
+        assert_eq!(budget.reserved_bytes(), initial_reservation);
         unit.record_request(&[1000..1300]);
-        let grown = 300 + 300 * UNMEASURED_DECODED_PER_RAW as u64;
-        assert_eq!(budget.reserved_bytes(), unmeasured + grown);
+        assert_eq!(budget.reserved_bytes(), initial_reservation + grown);
         assert_eq!(budget.stats().grown_bytes, grown);
 
         let batch =
@@ -1080,15 +1258,25 @@ mod tests {
 
         // Inside UnitSplitter for the 64-row unit (2 MiB raw, 4× assumed = 10 MiB):
         // conservative rows_per_unit = ceil(64 / ceil(10 / 4)) = ceil(64 / 3) = 22.
-        let unit_est = estimate(planned_rows * (32 << 10), 0, planned_rows * (32 << 10));
+        let baseline = estimate(planned_rows * (32 << 10), 0, planned_rows * (32 << 10));
+        let unit_est = ReadEstimates::from(baseline);
+        let narrow = ReadEstimates {
+            baseline,
+            with_widths: Some(estimate(baseline.bytes, planned_rows, 0)),
+        };
+        let wide = ReadEstimates {
+            baseline,
+            with_widths: Some(estimate(baseline.bytes, planned_rows << 20, 0)),
+        };
         let conservative = rows_per_unit(planned_rows, unit_est, 512, &scan);
         assert_eq!(conservative, 22);
-        assert_eq!(PROBE_UNIT_ROWS.min(conservative), 22);
+        assert_eq!(rows_per_unit(planned_rows, narrow, 512, &scan), 22);
+        assert_eq!(rows_per_unit(planned_rows, wide, 512, &scan), 4);
 
         // Once measured as 1× uncompressed (32 KiB/row), the 64-row unit stays whole.
         scan.decoded.learn(1.0, (32 << 10) as f64);
         scan.decoded.measured.store(true, Ordering::Release);
-        assert_eq!(rows_per_unit(planned_rows, unit_est, 512, &scan), 64);
+        assert_eq!(rows_per_unit(planned_rows, wide, 512, &scan), 64);
 
         // If instead measured as 32× compressed (1 MiB/row), units shrink to 4 rows.
         scan.decoded.learn(32.0, (1 << 20) as f64);

@@ -177,6 +177,14 @@ impl<'a> FixedSizeListValues<'a> {
         }))
     }
 
+    pub(crate) fn leaf_block(&self) -> FixedWidthDataBlock {
+        self.leaf.clone()
+    }
+
+    pub(crate) fn leaf_data_len(&self) -> usize {
+        self.leaf.data.len()
+    }
+
     fn encoding(&self, leaf: metadata::CompressiveEncoding) -> metadata::CompressiveEncoding {
         self.shape
             .layers

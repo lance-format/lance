@@ -5,6 +5,7 @@
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
@@ -18,11 +19,14 @@ use arrow_array::{
     cast::AsArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
+use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ChildStats;
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::StatisticsArgs;
+use datafusion::physical_plan::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
@@ -76,6 +80,10 @@ use crate::dataset::{Dataset, ProjectionRequest};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::ivf::VectorQueryContract;
+use crate::index::vector::ivf::search_memory::{
+    PartitionSearchMemory, SegmentSearchMemory, admit_partitions, with_partition_memory,
+    with_search_memory,
+};
 use crate::index::vector::ivf::v2::{PreparedRqQuantizedQuery, RabitIndex};
 use crate::index::vector::utils::{get_vector_type, validate_distance_type_for};
 use crate::session::index_caches::{
@@ -93,6 +101,7 @@ use super::utils::{
 mod adaptive_probe;
 mod batch;
 mod batch_probe;
+mod batch_quantized;
 #[cfg(test)]
 mod empty_prefilter_tests;
 mod refine;
@@ -101,6 +110,7 @@ pub use topk::AnnTopK;
 pub mod warp;
 
 pub use batch::{ANNIvfBatchExec, new_knn_batch_exec};
+pub use batch_quantized::QuantizedBatchOptions;
 pub use refine::BatchRefineExec;
 
 use adaptive_probe::AutoProbePolicy;
@@ -154,7 +164,9 @@ impl AnnIndexMetrics {
 /// wakeup latency (~200-600us on large multi-core hosts).
 const INLINE_FIND_PARTITIONS_ELEMENTS: usize = 262_144;
 
-async fn find_partitions_on_cpu(
+/// Find IVF partitions for `query`, running inline when the centroid work is small
+/// and offloading to the CPU pool otherwise.
+pub async fn find_partitions_on_cpu(
     index: Arc<dyn VectorIndex>,
     query: Query,
 ) -> DataFusionResult<(UInt32Array, Float32Array)> {
@@ -168,10 +180,23 @@ async fn find_partitions_on_cpu(
         .map_err(|e| DataFusionError::Execution(format!("Failed to find partitions: {}", e)))
 }
 
+/// Apply Lance's adaptive probe policy to `query` given ranked centroid distances.
+pub async fn apply_auto_probe_policy(
+    query: &mut Query,
+    index: &dyn VectorIndex,
+    prefilter: &dyn PreFilter,
+    segment_prefilter: &dyn PreFilter,
+    centroid_distances: &[f32],
+) -> DataFusionResult<()> {
+    let policy = AutoProbePolicy::from_env(query, index, prefilter, segment_prefilter).await?;
+    policy.apply(query, centroid_distances, index.metric_type());
+    Ok(())
+}
+
 /// Holds the segments of one search to the contract of the first one opened:
 /// merging distances ranked by different metrics or index types would rank
 /// part of the data by the wrong one, whichever path left them under one name.
-fn check_segment_contract(
+pub fn check_segment_contract(
     first: &mut Option<(Uuid, VectorQueryContract)>,
     uuid: Uuid,
     contract: VectorQueryContract,
@@ -190,7 +215,9 @@ fn check_segment_contract(
     }
 }
 
-fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
+/// Normalize a single query vector for a cosine index, returning `query` unchanged
+/// for other metrics.
+pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
     if index.metric_type() != DistanceType::Cosine {
         return Ok(query);
     }
@@ -203,6 +230,33 @@ fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusio
     Ok(query)
 }
 
+/// Scale candidate distances while forwarding the other columns unchanged.
+pub fn scale_distance(plan: Arc<dyn ExecutionPlan>, factor: f32) -> Result<Arc<dyn ExecutionPlan>> {
+    if factor == 1.0 {
+        return Ok(plan);
+    }
+    let schema = plan.schema();
+    let projections: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let column = Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>;
+            let expr = if field.name() == DIST_COL {
+                Arc::new(BinaryExpr::new(
+                    column,
+                    Operator::Multiply,
+                    Arc::new(Literal::new(ScalarValue::Float32(Some(factor)))),
+                )) as Arc<dyn PhysicalExpr>
+            } else {
+                column
+            };
+            (expr, field.name().clone())
+        })
+        .collect();
+    Ok(Arc::new(ProjectionExec::try_new(projections, plan)?))
+}
+
 /// Normalize a batch query's concatenated key for a cosine index.
 ///
 /// `query.key` holds `query_count` vectors of length `dim` concatenated, so each
@@ -210,7 +264,7 @@ fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusio
 /// would divide every vector by a single global norm that depends on the other
 /// queries in the batch, corrupting per-query cosine distances. Returns the
 /// query unchanged for non-cosine metrics.
-fn normalize_batch_query_for_index(
+pub fn normalize_batch_query_for_index(
     index: &dyn VectorIndex,
     mut query: Query,
     query_count: usize,
@@ -1162,6 +1216,8 @@ struct BatchKnnCandidate {
 #[derive(Clone)]
 enum BatchKnnExtra {
     RowIdOnly,
+    RetainedVectorRoot(ArrayRef),
+    RetainedVectorPosition(u32),
     WithSlimBatch {
         slim_batch: Arc<RecordBatch>,
         row_index: u32,
@@ -1585,6 +1641,17 @@ impl ExecutionPlan for ANNIvfPartitionExec {
 /// `cpu_parallelism` until min(K, num_filtered_results) are found or `maximum_nprobes` partitions
 /// have been searched.
 ///
+/// For a task pool with a finite or unknown limit, this operator reserves IVF
+/// payload bytes per partition before preparing it. All segments of one search
+/// share a single progress exception that can grow the pool when no partition
+/// is in flight. Request admission must leave room for one partition's peak,
+/// including its decoded buffers and scoring scratch. Search strategies that
+/// prefetch outside this admission use the built-in partition scorer in this
+/// mode. A pool reporting an infinite limit uses the configured strategy.
+/// V2.0 and other modern layouts without attributable sizes prepare one
+/// partition at a time across all segments. Legacy readers continue to use
+/// their existing search path.
+///
 /// TODO: In the future, if we can know that a filter will be highly selective (through cost estimation or
 /// user-provided hints) we wait for the prefilter results before we load any partitions.  If there are less
 /// than K (or some threshold) results then we can return without search.
@@ -1928,19 +1995,35 @@ struct LatePartitionSearchControl {
 /// The shared dataset prefilter covers the union of every segment.  When an in-place
 /// update removes a fragment from an older segment's metadata, this additional mask
 /// keeps that segment's stale physical rows out of its local top-k.
-struct SegmentPreFilter {
+pub struct SegmentPreFilter {
     base: Arc<DatasetPreFilter>,
     ownership_mask: Arc<RowAddrMask>,
+    always_intersect: bool,
     final_mask: Mutex<Option<Arc<RowAddrMask>>>,
     lookup_mask: OnceLock<PreparedRowAddrMask>,
     probed_rows: AtomicUsize,
 }
 
 impl SegmentPreFilter {
-    fn new(base: Arc<DatasetPreFilter>, ownership_mask: Arc<RowAddrMask>) -> Self {
+    pub fn new(base: Arc<DatasetPreFilter>, ownership_mask: Arc<RowAddrMask>) -> Self {
         Self {
             base,
             ownership_mask,
+            always_intersect: false,
+            final_mask: Mutex::new(None),
+            lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
+        }
+    }
+
+    /// Always intersect `base` with `ownership_mask`, even when `base.only_deletions()`
+    /// is true (e.g., when `base` restricts to an explicit fragment subset that may be
+    /// narrower than the segment's owned fragments).
+    pub fn with_mask(base: Arc<DatasetPreFilter>, ownership_mask: Arc<RowAddrMask>) -> Self {
+        Self {
+            base,
+            ownership_mask,
+            always_intersect: true,
             final_mask: Mutex::new(None),
             lookup_mask: OnceLock::new(),
             probed_rows: AtomicUsize::new(0),
@@ -1975,7 +2058,7 @@ impl PreFilter for SegmentPreFilter {
             // fragments at the dataset's current version, all of which a deletions-only
             // base also selects, so the intersection is the ownership mask itself.
             // Reusing it avoids copying the dataset-wide mask for every segment.
-            if self.base.only_deletions() {
+            if !self.always_intersect && self.base.only_deletions() {
                 return self.ownership_mask.clone();
             }
             let base_mask = self.base.mask();
@@ -2006,15 +2089,17 @@ impl PreFilter for SegmentPreFilter {
     // `wait_for_ready`), so a partition the ownership mask fully selects can still
     // take the no-filter fast path.
     fn needs_partition_row_ids(&self) -> bool {
-        self.base.only_deletions()
+        !self.always_intersect && self.base.only_deletions()
     }
 
     fn deletions_only(&self) -> bool {
-        self.base.only_deletions()
+        !self.always_intersect && self.base.only_deletions()
     }
 
     fn is_empty_for(&self, rows: &RowAddrTreeMap) -> bool {
-        self.base.only_deletions() && self.ownership_mask.selects_all(rows)
+        !self.always_intersect
+            && self.base.only_deletions()
+            && self.ownership_mask.selects_all(rows)
     }
 
     fn mask(&self) -> Arc<RowAddrMask> {
@@ -2049,7 +2134,7 @@ impl PreFilter for SegmentPreFilter {
 
 /// The cached [`SegmentOwnershipMaskKey`] entry of `index` at the dataset's
 /// version; `None` when the segment needs no restriction.
-async fn segment_ownership_mask(
+pub async fn segment_ownership_mask(
     dataset: &Arc<Dataset>,
     index: &IndexMetadata,
 ) -> Result<Option<Arc<RowAddrMask>>> {
@@ -2305,6 +2390,30 @@ impl PreFilter for CachedRestrictedPreFilter {
     fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
         self.mask().selected_indices(row_ids)
     }
+}
+
+async fn cached_quantized_partition<Fut: Future<Output = DataFusionResult<RecordBatch>> + Send>(
+    cache: Option<&QuantizedRefinementCache>,
+    partition_id: usize,
+    dist_q_c: f32,
+    load: impl FnOnce() -> Fut + Send,
+) -> DataFusionResult<RecordBatch> {
+    let Some(cache) = cache else {
+        return load().await;
+    };
+    let key = QuantizedRefinementKey {
+        identity: cache.identity,
+        partition_id,
+        dist_q_c,
+    };
+    let result = cache
+        .cache
+        .get_or_insert_with_key(key, || async {
+            let batch = load().await?;
+            QuantizedRefinementResult::copy_from(&batch)
+        })
+        .await?;
+    Ok(result.0.clone())
 }
 
 fn quantized_top_k(batch: &RecordBatch, query: &Query) -> Result<RecordBatch> {
@@ -2660,6 +2769,28 @@ fn validate_initial_partition_inputs(
     Ok(())
 }
 
+fn search_admitted_partitions<St, Search, Fut, Output>(
+    probes: St,
+    partitions: Arc<UInt32Array>,
+    memory: Option<SegmentSearchMemory>,
+    parallelism: usize,
+    mut search: Search,
+) -> impl Stream<Item = Output>
+where
+    St: Stream<Item = usize> + Unpin,
+    Search: FnMut(usize) -> Fut,
+    Fut: Future<Output = Output>,
+{
+    admit_partitions(probes, memory, move |idx| partitions.value(*idx) as usize)
+        .map(move |probe| {
+            let work =
+                probe.map(|work| with_partition_memory(work.reservation, search(work.probe)));
+            async move { Some(work?.await) }
+        })
+        .buffered(parallelism)
+        .filter_map(std::future::ready)
+}
+
 impl ANNIvfSubIndexExec {
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
@@ -3003,6 +3134,7 @@ impl ANNIvfSubIndexExec {
             result_cache,
             None,
             None,
+            None,
         )
     }
 
@@ -3025,6 +3157,7 @@ impl ANNIvfSubIndexExec {
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
         vector_column: Option<(Arc<Dataset>, String)>,
+        memory: Option<SegmentSearchMemory>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let stream = futures::stream::once(async move {
             let max_nprobes = query
@@ -3154,8 +3287,9 @@ impl ANNIvfSubIndexExec {
                     let prefilter: Arc<dyn PreFilter> = prefilter;
                     let index_metrics: Arc<dyn MetricsCollector> =
                         Arc::new(metrics.index_metrics.clone());
-                    let stream = index
-                        .search_partitions(
+                    let stream = with_search_memory(
+                        memory,
+                        index.search_partitions(
                             query,
                             partitions,
                             q_c_dists,
@@ -3168,7 +3302,8 @@ impl ANNIvfSubIndexExec {
                                 seg_mask: seg_mask.clone(),
                             })),
                             index_metrics,
-                        )
+                        ),
+                    )
                         .await
                         .map_err(|e| {
                             DataFusionError::from(e).context("Failed to search partitions")
@@ -3190,8 +3325,16 @@ impl ANNIvfSubIndexExec {
             }
 
             let shared_candidate_prefilter = wrap_candidate_prefilter(&prefilter, &seg_mask);
-            futures::stream::iter(min_nprobes..max_nprobes)
-                .map(move |idx| {
+            let probes = futures::stream::iter(min_nprobes..max_nprobes).take_while(move |_| {
+                let found_so_far = state_clone.num_results_found.load(Ordering::Relaxed);
+                std::future::ready(found_so_far < max_results)
+            });
+            search_admitted_partitions(
+                probes,
+                partitions.clone(),
+                memory,
+                query_parallelism,
+                move |idx| {
                     let part_id = partitions.value(idx);
                     let mut query = query.clone();
                     query.dist_q_c = q_c_dists.value(idx);
@@ -3222,13 +3365,9 @@ impl ANNIvfSubIndexExec {
                         state.record_late_batch(batch.num_rows());
                         Ok(batch)
                     }
-                })
-                .take_while(move |_| {
-                    let found_so_far = state_clone.num_results_found.load(Ordering::Relaxed);
-                    std::future::ready(found_so_far < max_results)
-                })
-                .buffered(query_parallelism)
-                .boxed()
+                },
+            )
+            .boxed()
         });
         stream.flatten()
     }
@@ -3261,6 +3400,7 @@ impl ANNIvfSubIndexExec {
             quantized_refine_factor,
             result_cache,
             None,
+            None,
         )
     }
 
@@ -3278,6 +3418,7 @@ impl ANNIvfSubIndexExec {
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
+        memory: Option<SegmentSearchMemory>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let minimum_nprobes = query.minimum_nprobes.min(partitions.len());
 
@@ -3305,8 +3446,9 @@ impl ANNIvfSubIndexExec {
                 let probe_metrics =
                     Arc::new(ProbeCountingMetrics::new(metrics.index_metrics.clone()));
                 let index_metrics: Arc<dyn MetricsCollector> = probe_metrics.clone();
-                let stream = index
-                    .search_partitions(
+                let stream = with_search_memory(
+                    memory,
+                    index.search_partitions(
                         query,
                         partitions,
                         q_c_dists,
@@ -3315,9 +3457,10 @@ impl ANNIvfSubIndexExec {
                         prefilter,
                         None,
                         index_metrics,
-                    )
-                    .await
-                    .map_err(|e| DataFusionError::from(e).context("Failed to search partitions"))?;
+                    ),
+                )
+                .await
+                .map_err(|e| DataFusionError::from(e).context("Failed to search partitions"))?;
                 let initial_partitions_searched =
                     is_shared_heap.then_some((minimum_nprobes, prefilter_check, probe_metrics));
                 Ok::<stream::BoxStream<'static, DataFusionResult<RecordBatch>>, DataFusionError>(
@@ -3461,8 +3604,13 @@ impl ANNIvfSubIndexExec {
                         let result = cache
                             .cache
                             .get_or_insert_with_key(key, || async {
-                                let batch = rabit_index
-                                    .search_and_refine_quantized_partition(
+                                let reservation = match &memory {
+                                    Some(memory) => Some(memory.reserve(part_id).await),
+                                    None => None,
+                                };
+                                let batch = with_partition_memory(
+                                    reservation,
+                                    rabit_index.search_and_refine_quantized_partition(
                                         part_id,
                                         &part_query,
                                         prefilter.clone(),
@@ -3471,8 +3619,9 @@ impl ANNIvfSubIndexExec {
                                         &metrics.index_metrics,
                                         candidate_limit,
                                         rq_query_context.as_ref(),
-                                    )
-                                    .await?;
+                                    ),
+                                )
+                                .await?;
                                 Ok(QuantizedRefinementResult::from_owned(batch))
                             })
                             .await?;
@@ -3480,8 +3629,9 @@ impl ANNIvfSubIndexExec {
                         top_k.push_batch(&result.0);
                     }
                 } else {
-                    rabit_index
-                        .search_and_refine_quantized_partitions_chunked(
+                    with_search_memory(
+                        memory,
+                        rabit_index.search_and_refine_quantized_partitions_chunked(
                             partitions.as_ref(),
                             q_c_dists.as_ref(),
                             minimum_nprobes,
@@ -3496,12 +3646,13 @@ impl ANNIvfSubIndexExec {
                                 state.record_batch(&batch);
                                 top_k.push_batch(&batch);
                             },
-                        )
-                        .await
-                        .map_err(|e| {
-                            DataFusionError::from(e)
-                                .context("failed to search and refine quantized partitions")
-                        })?;
+                        ),
+                    )
+                    .await
+                    .map_err(|e| {
+                        DataFusionError::from(e)
+                            .context("failed to search and refine quantized partitions")
+                    })?;
                 }
                 let merged = top_k.finish().map_err(|e| {
                     DataFusionError::from(e).context("failed to merge quantized refinement results")
@@ -3512,8 +3663,12 @@ impl ANNIvfSubIndexExec {
             .try_filter_map(|batch| std::future::ready(Ok(batch)))
             .boxed();
         }
-        futures::stream::iter(0..minimum_nprobes)
-            .map(move |idx| {
+        search_admitted_partitions(
+            futures::stream::iter(0..minimum_nprobes),
+            partitions.clone(),
+            memory,
+            query_parallelism,
+            move |idx| {
                 let part_id = partitions.value(idx);
                 let mut query = query.clone();
                 query.dist_q_c = q_c_dists.value(idx);
@@ -3556,10 +3711,10 @@ impl ANNIvfSubIndexExec {
                     state.record_batch(&batch);
                     Ok(Some(batch))
                 }
-            })
-            .buffered(query_parallelism)
-            .try_filter_map(|batch| std::future::ready(Ok(batch)))
-            .boxed()
+            },
+        )
+        .try_filter_map(|batch| std::future::ready(Ok(batch)))
+        .boxed()
     }
 }
 
@@ -3712,6 +3867,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 async move { DataFusionResult::Ok(stream::iter(plan)) }
             })
             .try_flatten();
+        let memory = PartitionSearchMemory::for_pool(context.memory_pool());
         let pre_filter = build_prefilter(
             context,
             partition,
@@ -3749,6 +3905,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     let restricted_segments = restricted_segments.clone();
                     let quantized_refine_factor = quantized_refine_factor;
                     let opened_indices = opened_indices.clone();
+                    let memory = memory.clone();
                     let mut query = query.clone();
                     if let Some(ef) = delta_efs.get(&index_uuid) {
                         query.ef = Some(*ef);
@@ -3839,6 +3996,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             && raw_index.as_any().is::<RabitIndex>())
                         .then(|| Arc::new(PreparedRqQuantizedQuery::new()));
 
+                        let memory = memory
+                            .filter(|_| raw_index.supports_prepared_partition_search())
+                            .map(|memory| SegmentSearchMemory::new(memory, raw_index.as_ref()));
                         let early_search = Self::initial_search_with_rq_context(
                             raw_index.clone(),
                             query.clone(),
@@ -3852,6 +4012,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             quantized_refine_factor,
                             result_cache.clone(),
                             rq_query_context.clone(),
+                            memory.clone(),
                         );
                         let late_search = Self::late_search_with_rq_context(
                             raw_index.clone(),
@@ -3868,6 +4029,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             result_cache,
                             rq_query_context,
                             Some((ds, column)),
+                            memory,
                         );
                         DataFusionResult::Ok(early_search.chain(late_search).boxed())
                     }
@@ -4121,12 +4283,17 @@ mod tests {
     use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
     use async_trait::async_trait;
     use datafusion::error::Result as DataFusionResult;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::prelude::SessionContext;
     use lance_core::deepsize::DeepSizeOf;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts};
     use lance_datafusion::utils::FIND_PARTITIONS_ELAPSED_METRIC;
     use lance_datagen::{BatchCount, RowCount, array};
+    use lance_file::version::LanceFileVersion;
+    use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::optimize::OptimizeOptions;
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
@@ -4150,6 +4317,250 @@ mod tests {
     use crate::index::vector::ivf::v2::STREAMING_SEARCH_BATCH_SIZE;
     use crate::io::exec::testing::TestingExec;
     use lance_index::vector::segment_ef::SegmentEfParams;
+
+    #[derive(Clone, Copy)]
+    enum IvfPoolCase {
+        Exhausted,
+        TwoPartitions,
+        Unsized,
+    }
+
+    #[rstest]
+    #[case::shared_heap(1, false, IvfPoolCase::Exhausted)]
+    #[case::partition_parallel(2, false, IvfPoolCase::Exhausted)]
+    #[case::equal_distance_at_cutoff(1, true, IvfPoolCase::Exhausted)]
+    #[case::two_partitions_at_a_time(1, false, IvfPoolCase::TwoPartitions)]
+    #[case::unsized_segments(2, false, IvfPoolCase::Unsized)]
+    #[tokio::test]
+    // The builder's colocation test temporarily changes the process override.
+    #[serial_test::serial]
+    async fn ivf_partition_search_uses_the_task_pool(
+        #[case] query_parallelism: i32,
+        #[case] has_cutoff_tie: bool,
+        #[case] pool_case: IvfPoolCase,
+    ) {
+        let dir = TempStrDir::default();
+        let input = |values: [f32; 6]| {
+            let values = Float32Array::from_iter_values(values.into_iter().flat_map(|v| [v, 0.]));
+            let vectors = FixedSizeListArray::try_new_from_values(values, 2).unwrap();
+            let batch =
+                RecordBatch::try_from_iter([("vector", Arc::new(vectors) as ArrayRef)]).unwrap();
+            let schema = batch.schema();
+            RecordBatchIterator::new([Ok(batch)], schema)
+        };
+        let (first, second, centroids, expected) = if has_cutoff_tie {
+            (
+                [-1., 1., -3., 3., 98., 99.],
+                [-2., 2., -4., 4., 96., 97.],
+                [-10., 0., 10., 0., 100., 0.],
+                vec![1., 4.],
+            )
+        } else {
+            (
+                [1., 2., 48., 49., 98., 99.],
+                [3., 4., 46., 47., 96., 97.],
+                [0., 0., 50., 0., 100., 0.],
+                vec![
+                    1., 4., 9., 16., 2116., 2209., 2304., 2401., 9216., 9409., 9604., 9801.,
+                ],
+            )
+        };
+        let file_version = match pool_case {
+            IvfPoolCase::Unsized => LanceFileVersion::V2_0,
+            _ => LanceFileVersion::V2_1,
+        };
+        let mut dataset = Dataset::write(
+            input(first),
+            &dir,
+            Some(WriteParams {
+                data_storage_version: Some(file_version),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let centroids = Arc::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(centroids.to_vec()), 2)
+                .unwrap(),
+        );
+        let num_partitions = centroids.len();
+        let ivf = IvfBuildParams::try_with_centroids(num_partitions, centroids).unwrap();
+        let params = if matches!(pool_case, IvfPoolCase::Unsized) {
+            VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf)
+        } else {
+            // IVF_PQ flushes the auxiliary pages at partition boundaries.
+            // The 8-bit codebook represents every test residual exactly, so
+            // scoring it yields the same squared distances as IVF_FLAT.
+            let codebook = Float32Array::from_iter_values(
+                (i8::MIN..=i8::MAX).flat_map(|residual| [f32::from(residual), 0.0]),
+            );
+            let pq = PQBuildParams::with_codebook(1, 8, Arc::new(codebook));
+            VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq)
+        };
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, false)
+            .await
+            .unwrap();
+        let mut dataset = Dataset::write(
+            input(second),
+            &dir,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+        let indices = dataset.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 2);
+        let mut segments = Vec::new();
+        let mut partition_bytes = Vec::new();
+        for segment in indices.iter() {
+            let index = dataset
+                .open_vector_index("vector", &segment.uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            assert!(index.supports_prepared_partition_search());
+            let bytes = index.ivf_partition_payload_bytes().unwrap();
+            if matches!(pool_case, IvfPoolCase::Unsized) {
+                assert!(bytes.is_none());
+            } else {
+                let bytes = bytes.expect("IVF_PQ fixture must have partition-owned pages");
+                assert_eq!(bytes.len(), num_partitions);
+                assert!(bytes.iter().all(|&size| size > 0));
+                partition_bytes
+                    .extend(bytes.into_iter().map(|size| usize::try_from(size).unwrap()));
+            }
+            segments.push(index);
+        }
+        partition_bytes.sort_unstable();
+        let largest_partition = partition_bytes.last().copied().unwrap_or(0);
+
+        let query = Query {
+            column: "vector".to_owned(),
+            key: Arc::new(Float32Array::from(vec![0., 0.])),
+            k: if has_cutoff_tie { 1 } else { 6 },
+            minimum_nprobes: num_partitions,
+            maximum_nprobes: Some(num_partitions),
+            lower_bound: None,
+            upper_bound: None,
+            ef: None,
+            refine_factor: None,
+            metric_type: Some(MetricType::L2),
+            use_index: true,
+            dist_q_c: 0.,
+            query_parallelism,
+            search_effort: 1.,
+            approx_mode: Default::default(),
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
+        };
+        let plan = new_knn_exec(
+            dataset,
+            &indices,
+            &query,
+            PreFilterSource::None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let pool_capacity = match pool_case {
+            IvfPoolCase::Exhausted => 0,
+            IvfPoolCase::TwoPartitions => {
+                // Any two probes fit. A third probe needs memory back from
+                // scoring, regardless of which segment supplies each probe.
+                let capacity = partition_bytes.iter().rev().take(2).sum::<usize>();
+                let smallest_three = partition_bytes.iter().take(3).sum::<usize>();
+                assert!(
+                    capacity < smallest_three,
+                    "partition bytes: {partition_bytes:?}"
+                );
+                capacity
+            }
+            IvfPoolCase::Unsized => 1,
+        };
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(
+            pool_capacity,
+        ))));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build_arc()
+            .unwrap();
+        let context = SessionContext::new_with_config_rt(SessionConfig::new(), runtime).task_ctx();
+        if matches!(pool_case, IvfPoolCase::Unsized) {
+            // An unknown size contributes zero bytes, so the pool alone
+            // cannot observe serialization. Exercise the shared admission
+            // with the actual V2.0 segment metadata used by the plan below.
+            let admission = PartitionSearchMemory::for_pool(context.memory_pool()).unwrap();
+            let first = SegmentSearchMemory::new(admission.clone(), segments[0].as_ref());
+            let second = SegmentSearchMemory::new(admission, segments[1].as_ref());
+            let active = first.reserve(0).await;
+            let waiting = second.reserve(0);
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert_eq!(pool.reserved(), 0);
+            drop(active);
+            assert!(futures::poll!(&mut waiting).is_ready());
+        }
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, context)
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut distances: Vec<f32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch[DIST_COL]
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        distances.sort_by(f32::total_cmp);
+        assert_eq!(distances, expected);
+        match pool_case {
+            IvfPoolCase::Exhausted => assert_eq!(pool.peak_reserved(), largest_partition),
+            IvfPoolCase::TwoPartitions => {
+                assert!(pool.peak_reserved() > largest_partition);
+                assert!(pool.peak_reserved() <= pool_capacity);
+            }
+            IvfPoolCase::Unsized => assert_eq!(pool.peak_reserved(), 0),
+        }
+        assert_eq!(pool.reserved(), 0);
+        if has_cutoff_tie {
+            let unbounded = plan
+                .execute(0, SessionContext::new().task_ctx())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let row_ids = |batches: &[RecordBatch]| {
+                let mut ids: Vec<u64> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch[ROW_ID]
+                            .as_primitive::<UInt64Type>()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect();
+                ids.sort_unstable();
+                ids
+            };
+            // With one scoring task, splitting the preparation windows cannot
+            // reorder the partition that supplies the equal-distance candidate.
+            assert_eq!(row_ids(&batches), row_ids(&unbounded));
+        }
+    }
 
     #[tokio::test]
     async fn query_membership_wraps_small_segment_filter_without_preparation() {
@@ -8095,6 +8506,7 @@ mod tests {
             Some(2),
             None,
             Some(rq_ctx),
+            None,
         )
         .try_collect()
         .await
@@ -8139,6 +8551,7 @@ mod tests {
             Some(2),
             None,
             Some(rq_ctx2),
+            None,
         )
         .try_collect()
         .await

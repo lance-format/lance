@@ -25,7 +25,7 @@ use lance_core::{Error, Result, datatypes::Field as LanceField, utils::bit::pad_
 use lance_datagen::{ArrayGenerator, RowCount, Seed, array, gen_batch};
 
 use crate::compression::PerValueGeneralCompression;
-use crate::compression::try_packed_struct_per_value;
+use crate::compression::{try_packed_struct_per_value, try_planar_packed_struct_per_value};
 use crate::{
     EncodingsIo,
     buffer::LanceBuffer,
@@ -235,8 +235,11 @@ impl CompressionStrategy for TestCompressionStrategy {
             TestEncoding::Array | TestEncoding::StructuralU16 => {
                 reject_packed_struct_per_value(field, data)?
             }
-            TestEncoding::StructuralU32 | TestEncoding::StructuralSparse => {
+            TestEncoding::StructuralU32 => {
                 try_packed_struct_per_value(Arc::new(self.clone()), field, data)?
+            }
+            TestEncoding::StructuralSparse => {
+                try_planar_packed_struct_per_value(Arc::new(self.clone()), field, data)?
             }
         };
         if let Some(compressor) = packed {

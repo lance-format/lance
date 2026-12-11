@@ -30,7 +30,6 @@ pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_fr
 
 #[cfg(test)]
 use lance_table::transaction::RewriteGroup;
-use object_store::path::Path;
 #[cfg(test)]
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -173,10 +172,30 @@ pub(crate) enum SegmentRemappingPlan {
         /// resolved row.
         ownership: Option<SegmentOwnership>,
         fingerprint: [u8; 32],
+        /// Set only for a staged source that is not registered in the
+        /// manifest and whose derived coverage lies within its own declared
+        /// live coverage: the addresses its file stores on that coverage are
+        /// then already current, and the remapper reports those fragments as
+        /// unchanged.
+        keeps_live_addresses: bool,
     },
     /// Committed metadata exists but the reader derives no query coverage
     /// for this segment; the reason decides what maintenance may do with it.
     MissingCoverage(MissingCoverageReason),
+}
+
+/// The cache identity of a `Translate` plan. A plan that keeps live addresses
+/// opens an object that answers differently from one that does not, so it
+/// gets its own identity; every other plan keeps the translation fingerprint
+/// as it is.
+fn plan_fingerprint(translation: [u8; 32], keeps_live_addresses: bool) -> [u8; 32] {
+    if !keeps_live_addresses {
+        return translation;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fri-translation/keeps-live-addresses");
+    hasher.update(&translation);
+    *hasher.finalize().as_bytes()
 }
 
 /// Why the reader derives no coverage for a registered segment. Queries
@@ -266,6 +285,7 @@ impl DeepSizeOf for FriQueryPlan {
                     excluded_fragments,
                     ownership,
                     fingerprint,
+                    keeps_live_addresses: _,
                 } => {
                     coverage.serialized_size()
                         + excluded_fragments.serialized_size()
@@ -419,6 +439,7 @@ async fn fri_query_plan(
                         excluded_fragments: parts.excluded,
                         ownership,
                         fingerprint,
+                        keeps_live_addresses: false,
                     }
                 } else if unverifiable.contains(&source.name) {
                     // This segment's own logical group lost a segment to an
@@ -468,6 +489,16 @@ pub(crate) async fn resolve_query_segment_coverages(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let stored = super::loading::load_all_indices(dataset).await?;
+    resolve_query_segment_coverages_from_metadata(dataset, segments, &stored).await
+}
+
+/// Resolve query coverage using the unfiltered index listing for this snapshot.
+pub(crate) async fn resolve_query_segment_coverages_from_metadata(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    stored: &[IndexMetadata],
+) -> lance_core::Result<Vec<RoaringBitmap>> {
     let direct = |segment: &IndexMetadata| {
         segment
             .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
@@ -479,7 +510,6 @@ pub(crate) async fn resolve_query_segment_coverages(
             })
     };
 
-    let stored = super::loading::load_all_indices(dataset).await?;
     let Some(fri) = stored
         .iter()
         .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
@@ -497,7 +527,7 @@ pub(crate) async fn resolve_query_segment_coverages(
     }
 
     let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
-    let plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+    let plan = fri_query_plan(dataset, fri, stored, &mapping).await?;
     let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
         stored.iter().map(|entry| (entry.uuid, entry)).collect();
     segments
@@ -722,7 +752,9 @@ pub(crate) type StagedRemappingPlans = HashMap<Uuid, SegmentRemappingPlan>;
 /// provenance is its stored bitmap, its siblings for direct coverage and
 /// exclusions are the other staged segments, and a destination the group only
 /// partly covers is simply absent from its coverage (the caller shrinks what it
-/// claims; nothing is claimed that the group cannot serve). `None` on a table
+/// claims; nothing is claimed that the group cannot serve). A source the
+/// manifest does not list whose derived coverage lies within its declared
+/// live coverage is marked as keeping live addresses. `None` on a table
 /// without a tagged history, where the snapshot lookup applies.
 pub(crate) async fn plan_staged_segments(
     dataset: &Dataset,
@@ -744,10 +776,15 @@ pub(crate) async fn plan_staged_segments(
         .collect::<lance_core::Result<_>>()?;
     let parts = mapping.segment_plans(&provenance);
     let stored = super::loading::load_all_indices(dataset).await?;
-    let manifest_bitmaps: HashMap<Uuid, &RoaringBitmap> = stored
-        .iter()
-        .filter_map(|entry| Some((entry.uuid, entry.fragment_bitmap.as_ref()?)))
-        .collect();
+    // Every listed uuid, with its manifest bitmap if one is listed; the last
+    // listed bitmap wins and an entry without one never clears it.
+    let mut manifest_bitmaps: HashMap<Uuid, Option<&RoaringBitmap>> = HashMap::new();
+    for entry in stored.iter() {
+        let slot = manifest_bitmaps.entry(entry.uuid).or_default();
+        if let Some(bitmap) = entry.fragment_bitmap.as_ref() {
+            *slot = Some(bitmap);
+        }
+    }
     let mut plans = HashMap::with_capacity(segments.len());
     for (segment, parts) in segments.iter().zip(parts) {
         let plan = if !mapping.may_need_translation(segment.fragment_bitmap.as_ref()) {
@@ -758,6 +795,8 @@ pub(crate) async fn plan_staged_segments(
             // resolved row: its admission is not decided here.
             let ownership = manifest_bitmaps
                 .get(&segment.uuid)
+                .copied()
+                .flatten()
                 .map(|stored| mapping.segment_ownership(stored));
             let fingerprint = mapping.translation_fingerprint_with_ownership(
                 &parts.coverage,
@@ -765,11 +804,21 @@ pub(crate) async fn plan_staged_segments(
                 ownership.as_ref(),
                 &parts.path,
             );
+            // The planner can derive a destination from declared sources; a
+            // source that did not itself declare the live fragment is not
+            // vouched for by its file.
+            let keeps_live_addresses = !manifest_bitmaps.contains_key(&segment.uuid)
+                && segment.fragment_bitmap.as_ref().is_some_and(|declared| {
+                    parts
+                        .coverage
+                        .is_subset(&(declared & mapping.live_fragments()))
+                });
             SegmentRemappingPlan::Translate {
                 coverage: parts.coverage,
                 excluded_fragments: parts.excluded,
                 ownership,
-                fingerprint,
+                fingerprint: plan_fingerprint(fingerprint, keeps_live_addresses),
+                keeps_live_addresses,
             }
         };
         plans.insert(segment.uuid, plan);
@@ -996,6 +1045,18 @@ pub(super) async fn open_row_id_remapping_with_plan(
     // listing (whose tagged post-processing recomputes coverage) is only
     // consulted inside the once-per-snapshot plan build.
     let stored = super::loading::load_all_indices(dataset).await?;
+    open_row_id_remapping_from_metadata(dataset, index, &stored, staged, purpose, metrics).await
+}
+
+/// Resolve the remapper using the unfiltered index listing for this snapshot.
+pub(super) async fn open_row_id_remapping_from_metadata(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    staged: Option<&SegmentRemappingPlan>,
+    purpose: OpenPurpose,
+    metrics: &dyn MetricsCollector,
+) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
     let Some(fri) = stored
         .iter()
         .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
@@ -1004,7 +1065,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
     };
     super::frag_reuse_with_stable_row_ids::ensure_frag_reuse_applies(
         &dataset.manifest,
-        &stored,
+        stored,
         index,
     )?;
     if fri.index_version == 0 {
@@ -1040,7 +1101,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
     let plan = match staged {
         Some(plan) => plan,
         None => {
-            snapshot_plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+            snapshot_plan = fri_query_plan(dataset, fri, stored, &mapping).await?;
             match snapshot_plan.segments.get(&index.uuid) {
                 Some(plan) => plan,
                 // A registered segment the reader left out of the plan: it
@@ -1106,6 +1167,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
                         RoaringBitmap::new(),
                         RoaringBitmap::new(),
                         None,
+                        false,
                     )),
                     fingerprint,
                 },
@@ -1116,6 +1178,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
             excluded_fragments,
             ownership,
             fingerprint,
+            keeps_live_addresses,
         } => Ok(Some((
             fri.uuid,
             ResolvedRemapping::V1Translate {
@@ -1124,6 +1187,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
                     coverage.clone(),
                     excluded_fragments.clone(),
                     ownership.clone(),
+                    *keeps_live_addresses,
                 )),
                 fingerprint: *fingerprint,
             },
@@ -1190,13 +1254,6 @@ pub(crate) async fn load_raw_frag_reuse_content(
     entry: &IndexMetadata,
 ) -> lance_core::Result<Vec<u8>> {
     table_fri::load_raw_frag_reuse_content(&dataset.table_view().to_table(), entry).await
-}
-
-pub(crate) async fn collect_tagged_row_map_paths(
-    dataset: &Dataset,
-    entry: &IndexMetadata,
-) -> lance_core::Result<Vec<(String, Path)>> {
-    table_fri::collect_tagged_row_map_paths(&dataset.table_view().to_table(), entry).await
 }
 
 /// Build the complete tagged history a rewrite on this snapshot proposes.
@@ -1299,8 +1356,16 @@ mod tests {
     use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
     use lance_table::system_index::frag_reuse::metadata::is_tagged;
     use lance_table::transaction::{Operation, Transaction};
+    use object_store::path::Path;
     use roaring::RoaringTreemap;
     use std::collections::HashSet;
+
+    #[test]
+    fn plan_fingerprint_separates_keeps_live_addresses() {
+        let translation = [7u8; 32];
+        assert_eq!(plan_fingerprint(translation, false), translation);
+        assert_ne!(plan_fingerprint(translation, true), translation);
+    }
 
     /// The complete entry a rewrite appending `transitions` carries, built
     /// against `dataset` (the version the rewrite reads).
@@ -3762,7 +3827,7 @@ mod tests {
             let map_dirs = list_fri_map_dirs(&parent).await;
             assert_eq!(map_dirs.len(), 1);
 
-            let child_uri = if with_branch {
+            let child = if with_branch {
                 let version = parent.manifest.version;
                 let child = parent.create_branch("child", version, None).await.unwrap();
                 // The branch's relocated entry reads the parent's row map in
@@ -3774,7 +3839,7 @@ mod tests {
                 assert_eq!(entry.base_id, None);
                 let ledger = decode_entry(&child, &entry).await;
                 assert_eq!(stable_partition_bases(&ledger), vec![Some(0)]);
-                Some(child.uri().to_string())
+                Some(child)
             } else {
                 None
             };
@@ -3813,11 +3878,14 @@ mod tests {
             .await
             .unwrap();
 
-            if let Some(child_uri) = child_uri {
+            if let Some(child) = child {
                 // The branch pins the row map, and the child (opened fresh,
                 // no warm caches) still translates through it.
                 assert_eq!(list_fri_map_dirs(&parent).await, map_dirs);
-                let child = Dataset::open(child_uri.as_str()).await.unwrap();
+                let child = crate::utils::test::reopen_with_base_bindings(&child)
+                    .load()
+                    .await
+                    .unwrap();
                 assert_eq!(sorted_values(&child).await, before);
                 assert_eq!(filtered_values(&child, "i = 3").await, vec![3]);
                 assert_eq!(filtered_values(&child, "i >= 4").await, vec![4, 5, 6, 7]);
@@ -4027,8 +4095,8 @@ mod tests {
                 None,
             );
             let error = crate::io::commit::commit_new_dataset(
-                &dataset.table_state.object_store,
-                None,
+                &clone.table_state.object_store,
+                Some(&dataset.table_state.object_store),
                 &dataset.table_state.commit_handler,
                 &clone.table_state.base,
                 clone.uri(),

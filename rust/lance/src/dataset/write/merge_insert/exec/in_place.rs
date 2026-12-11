@@ -495,12 +495,13 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
             // A guess: a compatible transaction can commit before this one, in
             // which case the real commit version is later. `matched_offsets`
             // below is what lets `build_manifest` correct the stamp.
-            let current_version = dataset.manifest.version + 1;
+            let current_version = dataset.manifest.version.saturating_add(1);
             let PatchedFragments {
                 updated_fragments,
                 new_fragments,
                 fields_modified,
                 matched_offsets,
+                ..
             } = MergeInsertJob::update_fragments(
                 dataset.clone(),
                 patch_stream,
@@ -510,6 +511,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 (current_version, params.write_version(&dataset)),
                 &params.on,
                 write_params,
+                false,
             )
             .await?;
 

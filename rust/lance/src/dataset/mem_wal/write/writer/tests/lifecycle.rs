@@ -7,6 +7,7 @@ use super::super::*;
 use super::support::*;
 use crate::Dataset;
 use crate::dataset::mem_wal::memtable::CacheConfig;
+use crate::dataset::mem_wal::scanner::{FreshTierWatermark, LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::{failing_memory_store, observable_store_params};
 use crate::dataset::mem_wal::wal::apply_index_range;
 use crate::dataset::mem_wal::write::backpressure::{
@@ -19,6 +20,97 @@ use arrow_schema::{DataType, Field};
 use lance_core::FenceReason;
 use lance_io::object_store::ObjectStoreRegistry;
 use rstest::rstest;
+
+#[tokio::test]
+async fn count_and_membership_follow_the_published_prefix_after_flush() {
+    let (store, base_path, base_uri, _temp) = create_local_store().await;
+    let schema = create_pk_test_schema();
+    let shard = Uuid::new_v4();
+    let config = freeze_fence_test_config(shard);
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri.clone(),
+        config,
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let make_batch = |ids: Vec<i32>, names: Vec<Option<&str>>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(names)),
+            ],
+        )
+        .unwrap()
+    };
+    writer
+        .put(vec![make_batch(vec![1, 2, 3], vec![Some("match"); 3])])
+        .await
+        .unwrap();
+    writer
+        .put(vec![make_batch(
+            vec![1, 3, 4],
+            vec![Some("other"), None, Some("match")],
+        )])
+        .await
+        .unwrap();
+    writer.delete(vec![id_only_keys(&[2])]).await.unwrap();
+    let refs = writer.in_memory_memtable_refs().await.unwrap();
+    let watermark = FreshTierWatermark {
+        active_generation: refs.active.generation,
+        active_batch_count: refs.active.index_store.visible_count() as u64,
+    };
+
+    for flush in [false, true] {
+        if flush {
+            writer
+                .put(vec![make_batch(vec![1, 7], vec![Some("match"); 2])])
+                .await
+                .unwrap();
+            writer.delete(vec![id_only_keys(&[4])]).await.unwrap();
+            writer
+                .force_freeze_active()
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            writer.wait_for_flush_drain().await.unwrap();
+        }
+        let manifest = writer.manifest().await.unwrap().unwrap();
+        let mut snapshot =
+            ShardSnapshot::new(shard).with_current_generation(manifest.current_generation);
+        for sstable in manifest.sstables {
+            snapshot = snapshot.with_sstable(sstable.generation, sstable.path);
+        }
+        let scanner = LsmScanner::without_base_table(
+            schema.clone(),
+            base_uri.clone(),
+            vec![snapshot],
+            vec!["id".into()],
+        )
+        .with_in_memory_memtables(shard, refs.clone())
+        .with_fresh_tier_watermark(shard, watermark)
+        .filter("name = 'match'")
+        .unwrap();
+        let count = scanner.count_rows().await.unwrap();
+        let mask = scanner
+            .contains_pks(&id_only_keys(&[1, 2, 3, 7]))
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(mask, [true, true, true, false]);
+        assert_eq!(
+            count + mask.iter().filter(|&&shadowed| !shadowed).count() as u64,
+            2
+        );
+    }
+    writer.close().await.unwrap();
+}
 
 /// A PK-only flush must wait for the asynchronous index apply before it
 /// publishes the SSTable. Otherwise the manifest can name a generation

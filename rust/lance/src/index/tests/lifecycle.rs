@@ -229,7 +229,7 @@ async fn test_shallow_clone_with_index() {
 
         round_cloned_dataset = Dataset::write(
             new_data,
-            round_cloned_uri,
+            Arc::new(round_cloned_dataset),
             Some(WriteParams {
                 mode: WriteMode::Append,
                 ..Default::default()
