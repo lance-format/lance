@@ -259,9 +259,7 @@ impl GenerationRead {
                     // Bind it here so the rest of the predicate can still read
                     // stored fields, including one sharing a search output's name.
                     if let Expr::Column(column) = &expr
-                        && self.stored_filter_field(&column.name).is_none()
-                        && self.stored_system_column(&column.name).is_none()
-                        && let Ok(field) = self.table_schema.field_with_name(&column.name)
+                        && let Some(field) = self.missing_filter_field(&column.name)
                     {
                         return Ok(Transformed::yes(Expr::Literal(
                             ScalarValue::try_from(field.data_type())?,
@@ -288,6 +286,15 @@ impl GenerationRead {
             }
         }
         Ok(filters)
+    }
+
+    /// A table field whose values this generation does not store.
+    pub(super) fn missing_filter_field(&self, name: &str) -> Option<&Field> {
+        if self.stored_filter_field(name).is_none() && self.stored_system_column(name).is_none() {
+            self.table_schema.field_with_name(name).ok()
+        } else {
+            None
+        }
     }
 
     /// An expression names one top-level Arrow field. The mapping uses paths,

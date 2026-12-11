@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, SchemaRef};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::DataFusionError;
@@ -169,13 +169,15 @@ impl<'a> CountRead<'a> {
                         self.keys,
                         self.keys.to_vec(),
                     );
-                    let (stored, _) = generation.split_filter(filter);
+                    let read_filter = bind_missing_count_null_tests(&generation, filter)?;
+                    let (stored, above) = generation.split_filter(read_filter.as_ref());
+                    check_count_reconciliation(identity_schema, above.as_ref())?;
                     let columns = count_projection(
                         &generation,
                         stored.as_ref(),
                         schema.column_with_name(TOMBSTONE).is_some(),
                     );
-                    let nodes = expression_nodes(filter)?;
+                    let nodes = expression_nodes(read_filter.as_ref())?;
                     let maximum = (0..*visible_batch_count)
                         .filter_map(|pos| batch_store.get(pos))
                         .map(|stored| {
@@ -196,7 +198,7 @@ impl<'a> CountRead<'a> {
                         .budget
                         .reserve(maximum, "count memtable predicate workspace")?;
                     let scan = planner
-                        .build_source_scan(source, Some(self.keys), filter, None)
+                        .build_source_scan(source, Some(self.keys), read_filter.as_ref(), None)
                         .await?;
                     let mut batches = execute_stream(scan, context.task_ctx())?;
                     while let Some(batch) = batches.try_next().await? {
@@ -234,7 +236,9 @@ impl<'a> CountRead<'a> {
             self.keys,
             self.keys.to_vec(),
         );
-        let (stored, above) = reader.split_filter(filter);
+        let filter = bind_missing_count_null_tests(&reader, filter)?;
+        let (stored, above) = reader.split_filter(filter.as_ref());
+        check_count_reconciliation(identity_schema, above.as_ref())?;
         let tombstone = generation.manifest.schema.field(TOMBSTONE).is_some();
         let stored = if tombstone {
             Some(fold_not_tombstone(stored.as_ref()))
@@ -245,7 +249,7 @@ impl<'a> CountRead<'a> {
         let Some(mut batches) = generation.open_rows(&columns, &self.budget).await? else {
             return Ok(0);
         };
-        let nodes = expression_nodes(filter)?;
+        let nodes = expression_nodes(filter.as_ref())?;
         let mut count = 0u64;
         while let Some((batch, _deletion_memory)) = batches.next().await? {
             let _scratch = self.budget.reserve(
@@ -290,6 +294,62 @@ impl<'a> CountRead<'a> {
             .filter(|shadowed| !shadowed)
             .count() as u64)
     }
+}
+
+fn bind_missing_count_null_tests(
+    generation: &GenerationRead,
+    filter: Option<&Expr>,
+) -> Result<Option<Expr>> {
+    Ok(filter
+        .map(|filter| {
+            filter
+                .clone()
+                .transform_up(|expr| {
+                    let (operand, result) = match &expr {
+                        Expr::IsNull(operand) => (operand, true),
+                        Expr::IsNotNull(operand) => (operand, false),
+                        _ => return Ok(Transformed::no(expr)),
+                    };
+                    if let Expr::Column(column) = operand.as_ref()
+                        && generation
+                            .missing_filter_field(&column.name)
+                            .is_some_and(|field| field.is_nullable())
+                    {
+                        // Every row in this generation has NULL here. Resolve the
+                        // test without materializing a batch of the missing type.
+                        return Ok(Transformed::yes(datafusion::prelude::lit(result)));
+                    }
+                    Ok(Transformed::no(expr))
+                })
+                .map(|transformed| transformed.data)
+        })
+        .transpose()?)
+}
+
+fn check_count_reconciliation(schema: &SchemaRef, deferred: Option<&Expr>) -> Result<()> {
+    if let Some(expr) = deferred {
+        for column in expr.column_refs() {
+            let field = schema.field_with_name(&column.name)?;
+            let data_type = field.data_type();
+            // Reconciliation can allocate Arrow child arrays for missing
+            // fields. Only defer fields whose null padding fits the per-node
+            // workspace, including offsets for empty strings and binary data.
+            let bounded = match data_type {
+                DataType::FixedSizeBinary(width) => (0..=8).contains(width),
+                _ => {
+                    bounded_count_literal(data_type)
+                        && data_type.primitive_width().is_none_or(|width| width <= 8)
+                }
+            };
+            if !bounded {
+                return Err(exhausted(format!(
+                    "count cannot bound reconciliation for field `{}` of type {data_type}",
+                    field.name(),
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn count_projection<'a>(
@@ -603,6 +663,67 @@ mod tests {
             "a IN ('east', 'west', 'north', 'south')",
         ] {
             assert!(AdmittedCountPredicate::new(&parse(filter), &schema, &budget).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_count_tests_missing_vector_without_padding() {
+        use arrow_array::Int32Array;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let shard = Uuid::new_v4();
+        let path = sstable_uri(uri, "count-test", &shard, "before-embedding");
+        let key = Field::new("id", DataType::Int32, false);
+        let stored = Arc::new(Schema::new(vec![key.clone()]));
+        let batch = RecordBatch::try_new(
+            stored.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..1025))],
+        )
+        .unwrap();
+        let generation = Dataset::write(RecordBatchIterator::new([Ok(batch)], stored), &path, None)
+            .await
+            .unwrap();
+        let embedding =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 1536);
+        let schema = Arc::new(Schema::new(vec![
+            key,
+            Field::new("embedding", embedding, true),
+        ]));
+        let snapshot = ShardSnapshot::new(shard)
+            .with_current_generation(2)
+            .with_sstable(1, "before-embedding".into());
+        let session = Arc::new(Session::default().with_read_memory_limit(1 << 20));
+        let (_caller, cancellation) = watch::channel(());
+        for (predicate, expected) in [("embedding IS NULL", 1025), ("embedding IS NOT NULL", 0)] {
+            let keys = vec!["id".to_string()];
+            let mut read = GenerationRead::new(generation.schema(), &schema, &keys, keys.clone());
+            let expr = super::super::parse_filter_expr(schema.as_ref(), predicate).unwrap();
+            let bound = bind_missing_count_null_tests(&read, Some(&expr)).unwrap();
+            assert_eq!(bound, Some(datafusion::prelude::lit(expected > 0)));
+            let (_, deferred) = read.split_filter(bound.as_ref());
+            assert!(deferred.is_none());
+            assert_eq!(read.stored_projection(), ["id"]);
+            let scanner = LsmScanner::without_base_table(
+                schema.clone(),
+                uri,
+                vec![snapshot.clone()],
+                vec!["id".into()],
+            )
+            .with_mem_wal_dir_id("count-test")
+            .with_fresh_tier_watermark(
+                shard,
+                FreshTierWatermark {
+                    active_generation: 2,
+                    active_batch_count: 0,
+                },
+            )
+            .with_session(session.clone())
+            .with_bounded_wal_count(cancellation.clone())
+            .unwrap()
+            .filter(predicate)
+            .unwrap();
+            assert_eq!(scanner.count_rows().await.unwrap(), expected, "{predicate}");
         }
     }
 
