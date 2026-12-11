@@ -977,6 +977,20 @@ impl CacheBackend for QuickCacheBackend {
         Ok(entry)
     }
 
+    async fn invalidate(&self, key: &InternalCacheKey) {
+        // Hold admission across both removals because publication can move an
+        // entry from the Quick store to the priority tier.
+        let admission = self.admission.write().unwrap_or_else(|e| e.into_inner());
+        let resident = self.cache.remove(key);
+        let prioritized = self
+            .priority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        drop(admission);
+        drop((resident, prioritized));
+    }
+
     async fn clear(&self) {
         let mut resized = Vec::new();
         let admission = self.admission.write().unwrap_or_else(|e| e.into_inner());
@@ -1552,6 +1566,40 @@ mod tests {
         assert!(!active.await.unwrap().1);
         assert!(probe.observed.load(Ordering::Relaxed));
         assert!(join.await.unwrap().1);
+    }
+
+    #[rstest::rstest]
+    #[case::clock(false, false)]
+    #[case::priority(true, false)]
+    #[case::shared_clock(false, true)]
+    #[tokio::test]
+    async fn invalidate_removes_only_the_target_entry(
+        #[case] priority: bool,
+        #[case] shared: bool,
+    ) {
+        let backend = if shared {
+            QuickCacheBackend::build(1024, 4, true)
+        } else {
+            QuickCacheBackend::with_capacity(1024)
+        };
+        let codec = priority.then(|| {
+            CacheCodec::new("test.priority", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+                .with_memory_priority(3)
+        });
+        let stale = InternalCacheKey::from_bytes([1; 16]);
+        let live = InternalCacheKey::from_bytes([2; 16]);
+        backend.insert(&stale, Arc::new(1_u64), 8, codec).await;
+        backend.insert(&live, Arc::new(2_u64), 8, codec).await;
+        assert!(backend.get(&stale, codec).await.is_some());
+
+        backend.invalidate(&stale).await;
+
+        assert!(backend.get(&stale, codec).await.is_none());
+        assert!(backend.get(&live, codec).await.is_some());
+        assert_eq!(backend.num_entries().await, 1);
+        // Invalidating an absent key is a safe no-op.
+        backend.invalidate(&stale).await;
+        assert_eq!(backend.num_entries().await, 1);
     }
 
     #[tokio::test]
