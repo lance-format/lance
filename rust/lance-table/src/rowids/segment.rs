@@ -227,20 +227,28 @@ impl U64Segment {
                     }
                     Self::RangeWithBitmap { range, bitmap }
                 } else {
-                    Self::SortedArray(EncodedU64Array::from_iter(sequence))
+                    Self::SortedArray(EncodedU64Array::from_nonempty_with_bounds(
+                        sequence, stats.min, stats.max,
+                    ))
                 }
             } else {
                 // max == u64::MAX: exclusive end is unrepresentable in Range<u64>,
                 // so no range-backed encoding can be used.
-                Self::SortedArray(EncodedU64Array::from_iter(sequence))
+                Self::SortedArray(EncodedU64Array::from_nonempty_with_bounds(
+                    sequence, stats.min, stats.max,
+                ))
             }
         } else {
-            Self::Array(EncodedU64Array::from_iter(sequence))
+            Self::Array(EncodedU64Array::from_nonempty_with_bounds(
+                sequence, stats.min, stats.max,
+            ))
         }
     }
 
     pub fn from_slice(slice: &[u64]) -> Self {
-        Self::from_iter(slice.iter().copied())
+        let values = slice.iter().copied();
+        let stats = Self::compute_stats(values.clone());
+        Self::from_stats_and_sequence(stats, values)
     }
 
     /// Two or more sorted, disjoint, non-adjacent ranges as one [`Self::Ranges`]
@@ -1138,6 +1146,35 @@ impl SegmentCursorState {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn borrowed_row_ids_keep_the_same_segment_encoding() {
+        const ROWS: u64 = 3 * 65_536;
+        let dense_with_gaps: Vec<_> = (0..ROWS).filter(|value| value % 7 != 0).collect();
+        let shuffled: Vec<_> = (0..ROWS).map(|value| (value * 7) % ROWS).collect();
+        let ordered_sparse = [0, 1 << 24, 1 << 48, u64::MAX];
+        for ids in [
+            dense_with_gaps.as_slice(),
+            shuffled.as_slice(),
+            &ordered_sparse,
+            &[],
+        ] {
+            let owned = U64Segment::from_iter(ids.iter().copied());
+            let borrowed = U64Segment::from_slice(ids);
+            assert_eq!(borrowed, owned);
+            assert!(borrowed.iter().eq(ids.iter().copied()));
+        }
+        assert!(matches!(
+            U64Segment::from_slice(&dense_with_gaps),
+            U64Segment::RangeWithBitmap { .. }
+        ));
+        for ids in [[65_535, 0, 2], [65_536, 0, 2], [u64::MAX, 0, 2]] {
+            assert_eq!(
+                U64Segment::from_slice(&ids),
+                U64Segment::Array(EncodedU64Array::from(ids.to_vec()))
+            );
+        }
+    }
 
     #[test]
     fn test_range_slice_matches_generic_path() {

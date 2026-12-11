@@ -5,17 +5,18 @@
 
 pub(super) mod write;
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
-use arrow_array::{Array, UInt64Array};
+use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField};
-use futures::{FutureExt, StreamExt, TryStreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Schema;
 use lance_core::{Error, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, Result};
-use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
+use lance_encoding::decoder::{ColumnInfo, DecoderPlugins, FilterExpression, PageEncoding};
+use lance_encoding::format::metadata::page_layout::Layout;
 use lance_file::LanceEncodingsIo;
 use lance_file::reader::{FileReader, ProjectedFileReader, ReaderProjection};
-use lance_file::versions;
+use lance_file::{version::ConcreteFileVersion, versions};
 use lance_io::ReadBatchParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::{
@@ -24,10 +25,20 @@ use lance_table::format::{
 };
 use lance_table::rowids::RowIdSequence;
 
-use crate::Table;
+use crate::{Table, fragment::FileFragment};
 
 /// Number of rows to decode per batch when reading a whole lineage column.
 const READ_BATCH_ROWS: u32 = 64 * 1024;
+
+// Keep the full metadata read small. Only the following projected page reads
+// use the single-GET reader, with its own span and added-byte limits.
+const ROW_ID_METADATA_MAX_BYTES: usize = 256 * 1024;
+const ROW_ID_PAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const ROW_ID_PAGE_MAX_PADDING: u64 = 64;
+// Permit one wave for the common five-page carrier. At most 20 MiB of
+// encoded spans are prefetched per carrier, with the scan I/O budget below
+// further restricting individual GETs.
+const ROW_ID_PAGES_IN_FLIGHT: usize = 5;
 
 /// The hidden row lineage columns by name and reserved field id, in the order
 /// a data file written by compaction stores them.
@@ -151,6 +162,7 @@ async fn read_spilled_column(
     let cache = table.state.metadata_cache.file_metadata_cache(&path);
     let io =
         Arc::new(LanceEncodingsIo::new(file.clone()).with_read_chunk_size(options.read_chunk_size));
+    let file_version = data_file.file_version()?;
     // An index past the file's columns means the data file entry and the file
     // disagree. The reader would reject the projection as invalid input without
     // naming the file, so it is checked here, once the column count is known.
@@ -167,6 +179,60 @@ async fn read_spilled_column(
             ))
         }
     };
+    if field_id == ROW_ID_FIELD_ID
+        && file_version == ConcreteFileVersion::V2_2
+        && object_store.scheme() == "s3"
+        && table.state.session.read_budget().is_none()
+        && let Some(metadata_size) =
+            FileFragment::full_metadata_read_size(data_file, file.io_buffer_size())
+                .filter(|size| *size <= ROW_ID_METADATA_MAX_BYTES)
+    {
+        let metadata = Arc::new(
+            FileReader::read_all_metadata(&file.with_metadata_read_size(metadata_size)?).await?,
+        );
+        check_column_index(metadata.column_infos.len())?;
+        let page_ranges = aligned_page_ranges(
+            &metadata.column_infos[column_index as usize],
+            metadata.num_rows,
+            file.max_single_prefetch_size()
+                .unwrap_or_default()
+                .min(options.read_chunk_size)
+                .min(ROW_ID_PAGE_MAX_BYTES),
+        );
+        let reader = FileReader::try_open_with_file_metadata(
+            io,
+            path,
+            Some(projection),
+            Arc::<DecoderPlugins>::default(),
+            metadata,
+            &cache,
+            options,
+        )
+        .await?;
+        let batches = if let Some(page_ranges) = page_ranges {
+            read_aligned_pages(&reader, page_ranges).boxed()
+        } else {
+            reader
+                .read_tasks(
+                    ReadBatchParams::RangeFull,
+                    READ_BATCH_ROWS,
+                    None,
+                    FilterExpression::no_filter(),
+                )
+                .await?
+                .map(|task| task.task)
+                .buffered(8)
+                .boxed()
+        };
+        return collect_spilled_values(
+            batches,
+            reader.num_rows(),
+            fragment,
+            &data_file.path,
+            field_id,
+        )
+        .await;
+    }
     // A compaction output holds the lineage next to every user column, and
     // decoding all their metadata to read one column would cost as much as
     // opening the file for a scan. Past a few columns, only the one read here
@@ -177,7 +243,7 @@ async fn read_spilled_column(
         .filter(|column_index| **column_index >= 0)
         .count();
     let reader = versions::open_projected_reader(
-        data_file.file_version()?,
+        file_version,
         &projection,
         projection.column_indices.len().saturating_mul(4) < live_columns,
         || async {
@@ -212,8 +278,7 @@ async fn read_spilled_column(
     )
     .await?;
 
-    let mut values: Vec<u64> = Vec::with_capacity(reader.num_rows() as usize);
-    let mut batches = reader
+    let batches = reader
         .read_tasks(
             ReadBatchParams::RangeFull,
             READ_BATCH_ROWS,
@@ -223,6 +288,84 @@ async fn read_spilled_column(
         .await?
         .map(|task| task.task)
         .buffered(8);
+    collect_spilled_values(
+        batches,
+        reader.num_rows(),
+        fragment,
+        &data_file.path,
+        field_id,
+    )
+    .await
+}
+
+/// Resolve one whole-column read into physical page ranges. Reading each range
+/// separately lets the existing single-GET reader combine that page's decoder
+/// metadata and data without bridging unrelated user columns.
+fn aligned_page_ranges(
+    column: &ColumnInfo,
+    file_rows: u64,
+    max_page_bytes: u64,
+) -> Option<Vec<Range<usize>>> {
+    if !column.buffer_offsets_and_sizes.is_empty() {
+        return None;
+    }
+    let mut start = 0usize;
+    let mut ranges = Vec::with_capacity(column.page_infos.len());
+    for page in column.page_infos.iter() {
+        let &[(header_start, header_size), (data_start, data_size)] =
+            page.buffer_offsets_and_sizes.as_ref()
+        else {
+            return None;
+        };
+        if !matches!(&page.encoding, PageEncoding::Structural(layout) if matches!(layout.layout, Some(Layout::MiniBlockLayout(_))))
+            || page.num_rows == 0
+            || page.priority != start as u64
+            || header_size == 0
+            || data_size == 0
+        {
+            return None;
+        }
+        let padding = data_start.checked_sub(header_start.checked_add(header_size)?)?;
+        let span = data_start
+            .checked_add(data_size)?
+            .checked_sub(header_start)?;
+        if padding > ROW_ID_PAGE_MAX_PADDING || span > max_page_bytes {
+            return None;
+        }
+        let end = start.checked_add(usize::try_from(page.num_rows).ok()?)?;
+        ranges.push(start..end);
+        start = end;
+    }
+    (start as u64 == file_rows).then_some(ranges)
+}
+
+fn read_aligned_pages(
+    reader: &FileReader,
+    page_ranges: Vec<Range<usize>>,
+) -> impl Stream<Item = Result<RecordBatch>> + '_ {
+    stream::iter(page_ranges)
+        .map(move |range| async move {
+            reader
+                .read_stream(
+                    ReadBatchParams::Range(range),
+                    READ_BATCH_ROWS,
+                    2,
+                    FilterExpression::no_filter(),
+                )
+                .await
+        })
+        .buffered(ROW_ID_PAGES_IN_FLIGHT)
+        .try_flatten()
+}
+
+async fn collect_spilled_values(
+    mut batches: impl Stream<Item = Result<RecordBatch>> + Unpin,
+    file_rows: u64,
+    fragment: &Fragment,
+    file_path: &str,
+    field_id: i32,
+) -> Result<Vec<u64>> {
+    let mut values = Vec::with_capacity(file_rows as usize);
     while let Some(batch) = batches.try_next().await? {
         let column = batch
             .column(0)
@@ -230,7 +373,7 @@ async fn read_spilled_column(
             .downcast_ref::<UInt64Array>()
             .ok_or_else(|| {
                 Error::corrupt_file_named(
-                    &data_file.path,
+                    file_path,
                     format!("spilled row lineage column {field_id} is not UInt64"),
                 )
             })?;
@@ -238,7 +381,7 @@ async fn read_spilled_column(
         // value for every physical row.
         if column.null_count() > 0 {
             return Err(Error::corrupt_file_named(
-                &data_file.path,
+                file_path,
                 format!("spilled row lineage column {field_id} holds nulls"),
             ));
         }
@@ -248,7 +391,7 @@ async fn read_spilled_column(
         && values.len() != physical_rows
     {
         return Err(Error::corrupt_file_named(
-            &data_file.path,
+            file_path,
             format!(
                 "spilled row lineage column {field_id} holds {} values for a fragment of {} \
                  physical rows",
@@ -259,4 +402,134 @@ async fn read_spilled_column(
     }
 
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::Schema as ArrowSchema;
+    use lance_core::cache::LanceCache;
+    use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK};
+    use lance_file::writer::FileWriterOptions;
+    use lance_io::object_store::ObjectStore;
+    use object_store::path::Path;
+
+    #[tokio::test]
+    async fn aligned_row_id_pages_read_one_range_per_page() {
+        const PAGE_ROWS: usize = 4_096;
+        let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+        let path = Path::from("spilled-row-ids.lance");
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new(ROW_ID, DataType::UInt64, false).with_metadata(
+                [(
+                    STRUCTURAL_ENCODING_META_KEY.into(),
+                    STRUCTURAL_ENCODING_MINIBLOCK.into(),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        ]));
+        let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        let mut writer = versions::create_writer(
+            ConcreteFileVersion::V2_2,
+            store.create(&path).await.unwrap(),
+            schema.clone(),
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        let ids: Vec<u64> = (0..(3 * PAGE_ROWS) as u64)
+            .map(|offset| offset.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        let (pages, remainder) = ids.as_chunks::<PAGE_ROWS>();
+        assert!(remainder.is_empty());
+        for page in pages {
+            writer.prepare_for_flush();
+            let batch = RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![Arc::new(UInt64Array::from(page.to_vec()))],
+            )
+            .unwrap();
+            writer.write_batch(&batch).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+        let file = scheduler.open_file_for_ranges(&path).await.unwrap();
+        let metadata = Arc::new(FileReader::read_all_metadata(&file).await.unwrap());
+        let column = &metadata.column_infos[0];
+        let ranges = aligned_page_ranges(column, metadata.num_rows, ROW_ID_PAGE_MAX_BYTES).unwrap();
+        assert_eq!(
+            ranges,
+            vec![
+                0..PAGE_ROWS,
+                PAGE_ROWS..2 * PAGE_ROWS,
+                2 * PAGE_ROWS..3 * PAGE_ROWS
+            ]
+        );
+        assert!(aligned_page_ranges(column, metadata.num_rows, 1).is_none());
+        assert!(
+            aligned_page_ranges(column, metadata.num_rows + 1, ROW_ID_PAGE_MAX_BYTES).is_none()
+        );
+        let expected_ranges: Vec<_> = column
+            .page_infos
+            .iter()
+            .map(|page| {
+                let buffers = &page.buffer_offsets_and_sizes;
+                buffers[0].0..buffers[1].0 + buffers[1].1
+            })
+            .collect();
+        let reader = FileReader::try_open_with_file_metadata(
+            Arc::new(LanceEncodingsIo::new(file)),
+            path,
+            Some(ReaderProjection {
+                schema: Arc::new(schema),
+                column_indices: vec![0],
+            }),
+            Arc::default(),
+            metadata,
+            &LanceCache::no_cache(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        store.io_tracker().incremental_stats();
+        let mut fragment = Fragment::new(0);
+        fragment.physical_rows = Some(ids.len());
+        let actual = collect_spilled_values(
+            read_aligned_pages(&reader, ranges.clone()).boxed(),
+            reader.num_rows(),
+            &fragment,
+            "spilled-row-ids.lance",
+            ROW_ID_FIELD_ID,
+        )
+        .await
+        .unwrap();
+        assert_eq!(actual, ids);
+        let mut actual_ranges = store
+            .io_tracker()
+            .incremental_stats()
+            .requests
+            .into_iter()
+            .filter_map(|request| request.range)
+            .collect::<Vec<_>>();
+        actual_ranges.sort_unstable_by_key(|range| range.start);
+        assert_eq!(actual_ranges, expected_ranges);
+
+        let mut interrupted = read_aligned_pages(&reader, ranges.clone()).boxed();
+        assert_eq!(
+            interrupted.try_next().await.unwrap().unwrap().num_rows(),
+            PAGE_ROWS
+        );
+        drop(interrupted);
+        let retried = collect_spilled_values(
+            read_aligned_pages(&reader, ranges).boxed(),
+            reader.num_rows(),
+            &fragment,
+            "spilled-row-ids.lance",
+            ROW_ID_FIELD_ID,
+        )
+        .await
+        .unwrap();
+        assert_eq!(retried, ids);
+    }
 }

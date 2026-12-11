@@ -150,7 +150,10 @@ impl FileFragment {
 
     /// Use a plausible persisted suffix to fetch full metadata in one scheduled read.
     /// Invalid or over-budget hints preserve footer-directed loading as the fallback.
-    fn full_metadata_read_size(data_file: &DataFile, io_buffer_size: u64) -> Option<usize> {
+    pub(crate) fn full_metadata_read_size(
+        data_file: &DataFile,
+        io_buffer_size: u64,
+    ) -> Option<usize> {
         let metadata_size = data_file.file_metadata_size_bytes?;
         let file_size = data_file.file_size_bytes.get()?;
         if metadata_size > file_size || metadata_size.get() < lance_file::reader::FOOTER_LEN as u64
