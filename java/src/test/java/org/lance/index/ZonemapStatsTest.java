@@ -39,10 +39,13 @@ import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -307,6 +310,48 @@ public class ZonemapStatsTest {
           fragmentIds.add(z.getFragmentId());
         }
         assertEquals(2, fragmentIds.size(), "Expected zones from 2 committed segments");
+      }
+    }
+  }
+
+  @Test
+  public void testGetAllZonemapStatsReadsEveryZonemap(@TempDir Path tempDir) {
+    String path = tempDir.resolve("all_zonemaps").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Dataset.create(allocator, path, intSchema(), new WriteParams.Builder().build()).close();
+      writeIntFragment(allocator, path, 1, 0, 50).close();
+      writeIntFragment(allocator, path, 2, 50, 50).close();
+
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        IndexParams indexParams =
+            IndexParams.builder()
+                .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{}"))
+                .build();
+        Map<String, UUID> segments = new HashMap<>();
+        for (String name : Arrays.asList("zm_a", "zm_b")) {
+          Index index =
+              dataset.createIndex(
+                  IndexOptions.builder(
+                          Collections.singletonList("value"), IndexType.ZONEMAP, indexParams)
+                      .withIndexName(name)
+                      .build());
+          segments.put(name, index.uuid());
+        }
+
+        // The original method still reads one zonemap, and names it too.
+        List<ZoneStats> first = dataset.getZonemapStats("value");
+        assertEquals(2, first.size());
+        for (ZoneStats zone : first) {
+          assertEquals(segments.get(zone.getIndexName()), zone.getSegmentUuid());
+        }
+        List<ZoneStats> stats = dataset.getAllZonemapStats("value");
+        assertEquals(4, stats.size());
+        for (ZoneStats zone : stats) {
+          assertEquals(segments.get(zone.getIndexName()), zone.getSegmentUuid());
+        }
+        // A quoted column name finds the same zonemaps.
+        assertEquals(4, dataset.getAllZonemapStats("`value`").size());
+        assertTrue(dataset.getAllZonemapStats("id").isEmpty());
       }
     }
   }

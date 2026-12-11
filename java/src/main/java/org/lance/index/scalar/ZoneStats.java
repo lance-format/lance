@@ -14,6 +14,7 @@
 package org.lance.index.scalar;
 
 import java.io.Serializable;
+import java.util.UUID;
 
 /**
  * Per-zone statistics from a zonemap index.
@@ -44,6 +45,43 @@ public class ZoneStats implements Serializable {
   private final Comparable<?> max;
   private final long nullCount;
   private final long nanCount;
+  private final String indexName;
+  private final UUID segmentUuid;
+
+  /**
+   * Constructs a zone read from an index segment.
+   *
+   * @param fragmentId the fragment this zone belongs to
+   * @param zoneStart the starting row offset within the fragment
+   * @param zoneLength the span of row offsets (last_offset - first_offset + 1); may differ from
+   *     physical row count if rows have been deleted
+   * @param min the minimum value in the zone, or null if the zone has no comparable value
+   * @param max the maximum value in the zone, or null if the zone has no comparable value
+   * @param nullCount the number of null values in the zone
+   * @param nanCount the number of NaN values in the zone; see {@link #getNanCount()}
+   * @param indexName the name of the zonemap index the zone was read from
+   * @param segmentUuid the UUID of the index segment the zone was read from
+   */
+  public ZoneStats(
+      int fragmentId,
+      long zoneStart,
+      long zoneLength,
+      Comparable<?> min,
+      Comparable<?> max,
+      long nullCount,
+      long nanCount,
+      String indexName,
+      UUID segmentUuid) {
+    this.fragmentId = fragmentId;
+    this.zoneStart = zoneStart;
+    this.zoneLength = zoneLength;
+    this.min = min;
+    this.max = max;
+    this.nullCount = nullCount;
+    this.nanCount = nanCount;
+    this.indexName = indexName;
+    this.segmentUuid = segmentUuid;
+  }
 
   /**
    * Constructs a new ZoneStats instance.
@@ -65,13 +103,7 @@ public class ZoneStats implements Serializable {
       Comparable<?> max,
       long nullCount,
       long nanCount) {
-    this.fragmentId = fragmentId;
-    this.zoneStart = zoneStart;
-    this.zoneLength = zoneLength;
-    this.min = min;
-    this.max = max;
-    this.nullCount = nullCount;
-    this.nanCount = nanCount;
+    this(fragmentId, zoneStart, zoneLength, min, max, nullCount, nanCount, null, null);
   }
 
   /** Constructs a zone with no NaN values; see {@link #getNanCount()}. */
@@ -145,11 +177,31 @@ public class ZoneStats implements Serializable {
     return nanCount;
   }
 
+  /**
+   * Returns the name of the zonemap index this zone was read from.
+   *
+   * @return the index name, or null if the zone was not read from an index
+   */
+  public String getIndexName() {
+    return indexName;
+  }
+
+  /**
+   * Returns the UUID of the index segment this zone was read from. A segment can keep the zones of
+   * a fragment it no longer covers; {@link org.lance.Dataset#getAllZonemapStats(String)} tells how
+   * to keep only the zones that still describe the data.
+   *
+   * @return the segment UUID, or null if the zone was not read from an index
+   */
+  public UUID getSegmentUuid() {
+    return segmentUuid;
+  }
+
   @Override
   public String toString() {
     return String.format(
         "ZoneStats{fragmentId=%d, zoneStart=%d, zoneLength=%d,"
-            + " min=%s, max=%s, nullCount=%d, nanCount=%d}",
-        fragmentId, zoneStart, zoneLength, min, max, nullCount, nanCount);
+            + " min=%s, max=%s, nullCount=%d, nanCount=%d, indexName=%s, segmentUuid=%s}",
+        fragmentId, zoneStart, zoneLength, min, max, nullCount, nanCount, indexName, segmentUuid);
   }
 }
