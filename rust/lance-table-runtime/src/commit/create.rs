@@ -113,6 +113,7 @@ pub(super) async fn commit_new_dataset_with_source(
     mut publication: Option<&mut ManifestPublication>,
 ) -> Result<(Manifest, ManifestLocation)> {
     commit_handler.check_can_commit()?;
+    super::transaction::ensure_prepared_on_published(transaction)?;
     let build_config = build_config
         .clone()
         .with_timestamp_nanos(hooks.timestamp_nanos());

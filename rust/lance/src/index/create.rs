@@ -815,6 +815,7 @@ impl<'a> CreateIndexBuilder<'a> {
 
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
+        self.dataset.ensure_published()?;
         let mut cleanup = IndexBuildCleanup::new(self.dataset);
         let result = self.execute_impl(&mut cleanup).await;
         if result.is_err() {

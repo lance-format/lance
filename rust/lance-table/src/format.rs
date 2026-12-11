@@ -32,7 +32,7 @@ pub use index::{
 pub(crate) use manifest::pb_manifest_without_fragments;
 pub use manifest::{
     BasePath, DETACHED_VERSION_MASK, DataStorageFormat, Manifest, ManifestBuildConfig,
-    SelfDescribingFileReader, WriterVersion, is_detached_version,
+    STAGED_VERSION, SelfDescribingFileReader, WriterVersion, is_detached_version,
     populate_manifest_schema_dictionaries,
 };
 pub use row_ids::{
