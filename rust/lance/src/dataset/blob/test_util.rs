@@ -84,7 +84,7 @@ pub struct MultiBaseBlobFixture {
     pub expected: Vec<u8>,
 }
 
-pub(crate) struct TrackedExternalBlob {
+pub struct TrackedExternalBlob {
     _directory: TempDir,
     pub base: BasePath,
     pub uri: String,
