@@ -29,6 +29,7 @@ mod prefilter_union;
 mod query;
 mod scalar_merge;
 mod scan_ordering;
+mod stable_row_ids;
 mod topk_late_materialization;
 mod transaction_file;
 #[cfg(feature = "slow_tests")]

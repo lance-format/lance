@@ -1867,9 +1867,105 @@ async fn test_migrate_to_stable_row_ids_with_deletions() {
 }
 
 #[tokio::test]
+async fn test_migrate_legacy_stable_row_ids_then_take_after_compaction() -> Result<()> {
+    let dir = copy_test_data_to_tmp("v0.8.0/migrated_from_v0.7.5").unwrap();
+    let uri = dir.path_str();
+    let mut dataset = Dataset::open(&uri).await?;
+    let expected: Vec<_> = (0..10).chain(20..100).chain(0..2).collect();
+    assert!(dataset.manifest.writer_version.is_none());
+    assert!(!dataset.manifest.uses_stable_row_ids());
+    assert_eq!(dataset.count_rows(None).await?, expected.len());
+    assert_ne!(dataset.manifest.fragments[0].physical_rows, Some(100));
+
+    let original_version = dataset.version_id();
+    dataset.delete("false").await?;
+    let mut dataset = Dataset::open(&uri).await?;
+    assert!(dataset.version_id() > original_version);
+    assert!(dataset.manifest.writer_version.is_some());
+    assert_eq!(
+        dataset
+            .manifest
+            .fragments
+            .iter()
+            .map(|fragment| fragment.physical_rows)
+            .collect::<Vec<_>>(),
+        [Some(100), Some(2)]
+    );
+
+    dataset.migrate_to_stable_row_ids().await?;
+    assert!(dataset.manifest.uses_stable_row_ids());
+    assert_eq!(dataset.manifest.next_row_id, 102);
+    let before = dataset
+        .scan()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await?;
+    let row_ids = before["_rowid"].as_primitive::<UInt64Type>().values();
+    let old_addresses = before["_rowaddr"].as_primitive::<UInt64Type>().values();
+    assert_eq!(
+        before
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .values()
+            .as_ref(),
+        expected
+    );
+    let mut unique_ids = row_ids.to_vec();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    assert_eq!(unique_ids.len(), expected.len());
+
+    let metrics = compact_files(&mut dataset, CompactionOptions::default(), None).await?;
+    assert!(metrics.fragments_removed > 0, "{metrics:?}");
+    let dataset = Dataset::open(&uri).await?;
+    let scanned = dataset
+        .scan()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await?;
+    let addresses_by_id: HashMap<_, _> = scanned["_rowid"]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .zip(
+            scanned["_rowaddr"]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied(),
+        )
+        .collect();
+    assert_eq!(scanned.num_rows(), expected.len());
+    assert_eq!(addresses_by_id.len(), expected.len());
+    let after = Arc::new(dataset.clone())
+        .take_builder(row_ids, dataset.schema().clone())?
+        .with_row_address(true)
+        .execute()
+        .await?;
+    assert_eq!(
+        after
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .values()
+            .as_ref(),
+        expected
+    );
+    let new_addresses = after["_rowaddr"].as_primitive::<UInt64Type>().values();
+    let expected_addresses: Vec<_> = row_ids.iter().map(|id| addresses_by_id[id]).collect();
+    assert_eq!(new_addresses.as_ref(), expected_addresses);
+    assert_ne!(old_addresses, new_addresses);
+    dataset.validate().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_migrate_to_stable_row_ids_blocked_by_index() {
     // Create a 2-fragment dataset and build a BTree index on it.
-    let mut dataset = make_simple_dataset("memory://btree_blocked", 10).await;
+    let dir = TempStrDir::default();
+    let mut dataset = make_simple_dataset(dir.as_str(), 10).await;
     let schema = Arc::new(ArrowSchema::from(dataset.schema()));
     let batch2 = RecordBatch::try_new(
         schema.clone(),
@@ -1879,11 +1975,13 @@ async fn test_migrate_to_stable_row_ids_blocked_by_index() {
     dataset = InsertBuilder::new(Arc::new(dataset))
         .with_params(&WriteParams {
             mode: WriteMode::Append,
+            enable_stable_row_ids: true,
             ..Default::default()
         })
         .execute(vec![batch2])
         .await
         .unwrap();
+    assert!(!dataset.manifest.uses_stable_row_ids());
 
     dataset
         .create_index(
@@ -1895,6 +1993,12 @@ async fn test_migrate_to_stable_row_ids_blocked_by_index() {
         )
         .await
         .unwrap();
+    let version_before = dataset.version_id();
+    let indexes_before = dataset.load_indices().await.unwrap();
+    let [index_before] = indexes_before.as_slice() else {
+        panic!("expected one index, got {indexes_before:?}");
+    };
+    assert_eq!(index_before.fragment_bitmap.as_ref().unwrap().len(), 2);
 
     // Migration must be rejected because the BTree index exists.
     let err = dataset
@@ -1906,6 +2010,21 @@ async fn test_migrate_to_stable_row_ids_blocked_by_index() {
         err.to_string().contains("my_btree"),
         "error should name the blocking index, got: {err}"
     );
+
+    let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(dataset.version_id(), version_before);
+    assert!(!dataset.manifest.uses_stable_row_ids());
+    let live = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        live["id"].as_primitive::<Int64Type>().values().as_ref(),
+        (0..20).collect::<Vec<_>>()
+    );
+    let indexes_after = dataset.load_indices().await.unwrap();
+    let [index_after] = indexes_after.as_slice() else {
+        panic!("expected one index, got {indexes_after:?}");
+    };
+    assert_eq!(index_after.uuid, index_before.uuid);
+    assert_eq!(index_after.fragment_bitmap, index_before.fragment_bitmap);
 
     // After dropping the index the migration succeeds.
     dataset.drop_index("my_btree").await.unwrap();
