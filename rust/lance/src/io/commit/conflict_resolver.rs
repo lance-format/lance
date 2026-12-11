@@ -73,6 +73,29 @@ impl<'a> TransactionRebase<'a> {
         self.0.check_txn(transaction, version)
     }
 
+    /// Check `committed`, every transaction from the one after `since` up to
+    /// `latest` in version order, as a commit does. Unlike
+    /// [`Self::check_txn`], this can carry the rebase across an action set.
+    pub(crate) async fn check_txns(
+        &mut self,
+        since: &Dataset,
+        latest: &Dataset,
+        committed: &[(u64, &Transaction)],
+    ) -> Result<()> {
+        if !committed.is_empty() && self.0.needs_committed_history(committed) {
+            let mut history = vec![since.manifest.clone()];
+            for &(version, _) in committed {
+                if version != latest.manifest.version {
+                    history.push(latest.checkout_version(version).await?.manifest.clone());
+                }
+            }
+            history.push(latest.manifest.clone());
+            self.0.record_history(history);
+        }
+        self.0
+            .check_txns(&since.manifest, &latest.manifest, committed)
+    }
+
     /// Finish the rebase, writing merged deletion vectors when required.
     pub async fn finish(self, dataset: &Dataset) -> Result<Transaction> {
         Ok(self.finish_with_tagged_rewrite(dataset).await?.0)
