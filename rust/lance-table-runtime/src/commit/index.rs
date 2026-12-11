@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
 use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
 use crate::io::deletion::{read_table_deletion_file, revives_rows};
-use crate::{Table, TableState};
+use crate::{Table, TableState, TableView};
 
 use super::CommitIndexHook;
 use super::migration::migrate_indices;
@@ -92,6 +92,22 @@ impl TableState {
             // generation-checked read. Derive from the pinned raw indices.
             None if self.catch_up_snapshot(manifest).is_some() => None,
             None => Some(Cow::Borrowed(parent)),
+        }
+    }
+}
+
+impl TableView<'_> {
+    /// Validate the branch registration before serving this snapshot's index metadata.
+    #[doc(hidden)]
+    pub async fn ensure_branch_exists_for_index_read(&self) -> Result<()> {
+        match self.ensure_branch_exists().await {
+            Err(Error::RefNotFound { message })
+                if self.state.selected_manifest(self.manifest).is_some() =>
+            {
+                // A tagged snapshot binds a particular branch generation.
+                Err(Error::RefConflict { message })
+            }
+            result => result,
         }
     }
 }

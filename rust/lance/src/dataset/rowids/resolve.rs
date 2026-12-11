@@ -3013,7 +3013,12 @@ mod tests {
 
     #[tokio::test]
     async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolation() {
-        let base = super::super::cache::tests::dataset(false).await;
+        let mut base = super::super::cache::tests::dataset(false).await;
+        let table_dir = tempfile::tempdir().unwrap();
+        let base = base
+            .deep_clone(table_dir.path().to_str().unwrap(), base.version_id(), None)
+            .await
+            .unwrap();
         let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
 
         let mut seq0 = RowIdSequence::from(0..100);
@@ -3542,6 +3547,10 @@ mod tests {
             .table_state
             .set_session(session.table_session.clone());
         view_a.session = session;
+        view_a.table_state.base_store_params = Some(Arc::new(std::collections::HashMap::from([
+            ("mockbucket://bucket-a/root".to_owned(), Default::default()),
+            ("mockbucket://bucket-b/root".to_owned(), Default::default()),
+        ])));
 
         let mut seq0 = RowIdSequence::from(0..10);
         seq0.mask([5]).unwrap(); // RangeWithHoles so Dataset wire path exercises deletions

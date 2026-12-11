@@ -1895,6 +1895,10 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
+        // Cached listings belong to the branch incarnation that supplied them.
+        self.table_view()
+            .ensure_branch_exists_for_index_read()
+            .await?;
         let derive = || async {
             let indices = load_all_indices(self).await?;
             // Best-effort inference and unreadable format markers must be
