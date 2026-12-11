@@ -797,9 +797,10 @@ async fn stage_action_create_index(dataset: &Arc<Dataset>, with_append: bool) ->
 /// fragments an `AddFragment` + `AddDataFile`, keeping the moved rows' ids and
 /// versions. The inserted-key filter becomes an `AssertUniqueKeys`. Every
 /// delete and update here picks its rows by `a`, so that read becomes an
-/// `AssertCellsUnchanged` over `a` on each fragment it touched. A rewrite reads
-/// no column, and none of its actions is a data change: it moves rows rather
-/// than deleting them and writing them anew.
+/// `AssertCellsUnchanged` over `a` on each fragment it touched. None of a
+/// rewrite's actions is a data change: it moves rows rather than deleting them
+/// and writing them anew. It asserts nothing, because each removal already
+/// claims the whole source fragment.
 pub(super) fn as_action_set(dataset: &Dataset, staged: Staged) -> Result<Staged> {
     let (updated, removed, added, filter, data_change) = match staged.transaction.operation {
         Operation::Delete {
