@@ -13,7 +13,10 @@
 //!
 //!
 use crate::pbold;
+#[cfg(test)]
+use crate::scalar::compute_next_prefix;
 use crate::scalar::expression::{SargableQueryParser, ScalarQueryParser};
+#[cfg(test)]
 use crate::scalar::in_list_bytes::BorrowedBytes;
 use crate::scalar::registry::{
     BasicTrainer, QueryDomain, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
@@ -22,7 +25,6 @@ use crate::scalar::registry::{
 use crate::scalar::seed::IndexSeedWriter;
 use crate::scalar::{
     BuiltinIndexType, CreatedIndex, IndexFile, SargableQuery, ScalarIndexParams, UpdateCriteria,
-    compute_next_prefix,
 };
 use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
@@ -39,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::{
     ArrayRef, RecordBatch, UInt32Array, UInt64Array, new_empty_array, new_null_array,
 };
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field};
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
@@ -65,9 +67,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_derive::async_trait;
 use roaring::RoaringBitmap;
 
-use super::zoned::{
-    ParallelZoneTrainer, ZoneBound, ZoneProcessor, matching_zone_fragments, search_zones,
-};
+use super::zoned::{ParallelZoneTrainer, ZoneBound, ZoneProcessor};
 use std::collections::HashSet;
 
 /// `rows` without the positions of `fragments`.
@@ -368,7 +368,7 @@ impl NullRowsState {
 /// 2           | 15  | 16  | 2
 /// 3           | 20  | 23  | 4
 pub struct ZoneMapIndex {
-    zones: Vec<ZoneMapStatistics>,
+    soa: soa::ZoneMapSoa,
     data_type: DataType,
     // The maximum rows per zone provided by user
     rows_per_zone: u64,
@@ -396,7 +396,7 @@ pub struct ZoneMapIndex {
 impl std::fmt::Debug for ZoneMapIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZoneMapIndex")
-            .field("zones", &self.zones)
+            .field("soa", &self.soa)
             .field("data_type", &self.data_type)
             .field("rows_per_zone", &self.rows_per_zone)
             .field("use_seeds", &self.use_seeds)
@@ -415,10 +415,11 @@ impl DeepSizeOf for ZoneMapIndex {
             NullRowsState::Loaded(rows) => rows.deep_size_of_children(context),
             NullRowsState::Absent | NullRowsState::Lazy(_) => 0,
         };
-        self.zones.deep_size_of_children(context) + null_rows_size
+        self.soa.deep_size_of_children(context) + null_rows_size
     }
 }
 
+#[cfg(test)]
 fn zone_scalar_column(
     data_type: &DataType,
     values: impl IntoIterator<Item = ScalarValue>,
@@ -432,57 +433,8 @@ fn zone_scalar_column(
     })
 }
 
-/// The record batch behind [`ZoneMapIndex::zones_as_batch`], built from the
-/// parsed zones alone so a caller can have it without loading the index.
-fn zone_statistics_batch(
-    zones: &[ZoneMapStatistics],
-    data_type: &DataType,
-    rows_per_zone: u64,
-) -> lance_core::Result<RecordBatch> {
-    let min_array = zone_scalar_column(data_type, zones.iter().map(|zone| zone.min.clone()))?;
-    let max_array = zone_scalar_column(data_type, zones.iter().map(|zone| zone.max.clone()))?;
-    let null_count = UInt32Array::from_iter_values(zones.iter().map(|zone| zone.null_count));
-    let nan_count = UInt32Array::from_iter_values(zones.iter().map(|zone| zone.nan_count));
-    let negative_nan_count =
-        UInt32Array::from_iter(zones.iter().map(|zone| zone.negative_nan_count));
-    let fragment_id =
-        UInt64Array::from_iter_values(zones.iter().map(|zone| zone.bound.fragment_id));
-    let zone_start = UInt64Array::from_iter_values(zones.iter().map(|zone| zone.bound.start));
-    let zone_length =
-        UInt64Array::from_iter_values(zones.iter().map(|zone| zone.bound.length as u64));
-
-    let mut metadata = std::collections::HashMap::new();
-    metadata.insert("rows_per_zone".to_string(), rows_per_zone.to_string());
-    let schema = Arc::new(
-        Schema::new(vec![
-            Field::new("min", min_array.data_type().clone(), true),
-            Field::new("max", max_array.data_type().clone(), true),
-            Field::new("null_count", DataType::UInt32, false),
-            Field::new("nan_count", DataType::UInt32, false),
-            Field::new("negative_nan_count", DataType::UInt32, true),
-            Field::new("fragment_id", DataType::UInt64, false),
-            Field::new("zone_start", DataType::UInt64, false),
-            Field::new("zone_length", DataType::UInt64, false),
-        ])
-        .with_metadata(metadata),
-    );
-    RecordBatch::try_new(
-        schema,
-        vec![
-            min_array,
-            max_array,
-            Arc::new(null_count),
-            Arc::new(nan_count),
-            Arc::new(negative_nan_count),
-            Arc::new(fragment_id),
-            Arc::new(zone_start),
-            Arc::new(zone_length),
-        ],
-    )
-    .map_err(|err| {
-        lance_core::Error::invalid_input(format!("failed to build zone statistics batch: {err}"))
-    })
-}
+// The record batch behind `ZoneMapIndex::zones_as_batch` is constructed
+// directly from `soa::ZoneMapSoa::to_record_batch`.
 
 impl ZoneMapIndex {
     /// Returns the rows-per-zone parameter for this index.
@@ -506,7 +458,7 @@ impl ZoneMapIndex {
     /// not persist their sign split; callers must not interpret that null as
     /// zero. Schema metadata carries this segment's `rows_per_zone`.
     pub fn zones_as_batch(&self) -> lance_core::Result<RecordBatch> {
-        zone_statistics_batch(&self.zones, &self.data_type, self.rows_per_zone)
+        self.soa.to_record_batch(self.rows_per_zone)
     }
 
     /// The file version this segment was loaded from.
@@ -533,7 +485,7 @@ impl ZoneMapIndex {
 
     /// Number of zones in this index.
     pub fn num_zones(&self) -> usize {
-        self.zones.len()
+        self.soa.len()
     }
 
     /// The indexed column's value type.
@@ -545,16 +497,22 @@ impl ZoneMapIndex {
     /// diagnostics).
     #[doc(hidden)]
     pub fn zone_summaries(&self) -> Vec<ZoneSummary> {
-        self.zones
-            .iter()
-            .map(|zone| ZoneSummary {
-                bound: zone.bound.clone(),
-                min: zone.min.clone(),
-                max: zone.max.clone(),
-                null_count: zone.null_count,
-                nan_count: zone.nan_count,
-            })
-            .collect()
+        self.soa.zone_summaries()
+    }
+
+    #[cfg(test)]
+    fn zones(&self) -> Vec<ZoneMapStatistics> {
+        self.soa
+            .to_zone_statistics()
+            .expect("materialize zones for test")
+    }
+
+    #[cfg(test)]
+    fn mutate_zones(&mut self, f: impl FnOnce(&mut Vec<ZoneMapStatistics>)) {
+        let mut zones = self.zones();
+        f(&mut zones);
+        self.soa = soa::ZoneMapSoa::from_zones(&self.data_type, &zones, self.version)
+            .expect("rebuild ZoneMapSoa after test mutation");
     }
 
     /// The builder parameters that reproduce this index's configuration.
@@ -587,6 +545,7 @@ impl ZoneMapIndex {
     /// Whether the zone may contain a positive NaN (sorts above positive
     /// infinity under Arrow Rust ordering). Conservative `true` when the NaN
     /// sign split is unknown.
+    #[cfg(test)]
     fn zone_positive_nan_possible(zone: &ZoneMapStatistics) -> bool {
         match zone.negative_nan_count {
             Some(negative) => zone.nan_count > negative,
@@ -597,6 +556,7 @@ impl ZoneMapIndex {
     /// Whether the zone may contain a negative NaN (sorts below negative
     /// infinity under Arrow Rust ordering). Conservative `true` when the NaN
     /// sign split is unknown.
+    #[cfg(test)]
     fn zone_negative_nan_possible(zone: &ZoneMapStatistics) -> bool {
         match zone.negative_nan_count {
             Some(negative) => negative > 0,
@@ -607,17 +567,20 @@ impl ZoneMapIndex {
     /// Whether the zone may contain any non-null value (finite or NaN).
     /// Recorded bounds win over counts: a remapped legacy zone inherits its
     /// source's counts, which are not exact for the shorter run.
+    #[cfg(test)]
     fn zone_non_null_possible(zone: &ZoneMapStatistics) -> bool {
         !Self::zone_has_missing_extrema(zone)
             || zone.bound.length as u64 > u64::from(zone.null_count)
     }
 
     /// Returns true if the zone has a non-null, non-NaN min value.
+    #[cfg(test)]
     fn zone_has_finite_min(zone: &ZoneMapStatistics) -> bool {
         !(zone.min.is_null() || Self::scalar_is_nan(&zone.min))
     }
 
     /// Returns true if both min and max are non-null / non-NaN.
+    #[cfg(test)]
     fn zone_has_finite_extrema(zone: &ZoneMapStatistics) -> bool {
         Self::zone_has_finite_min(zone) && !(zone.max.is_null() || Self::scalar_is_nan(&zone.max))
     }
@@ -628,6 +591,7 @@ impl ZoneMapIndex {
 
     /// Counts prove whether missing extrema mean "no comparable values" or
     /// "bounds unknown". Only the latter must conservatively retain the zone.
+    #[cfg(test)]
     fn zone_has_comparable_values(zone: &ZoneMapStatistics) -> bool {
         zone.bound.length as u128 > u128::from(zone.null_count) + u128::from(zone.nan_count)
     }
@@ -649,49 +613,7 @@ impl ZoneMapIndex {
     pub fn value_range_over<'a>(
         segments: impl IntoIterator<Item = &'a Self>,
     ) -> Option<(ScalarValue, ScalarValue)> {
-        Self::zone_value_range(
-            segments
-                .into_iter()
-                .map(|segment| (&segment.data_type, segment.zones.as_slice())),
-        )
-    }
-
-    fn zone_value_range<'a>(
-        segments: impl Iterator<Item = (&'a DataType, &'a [ZoneMapStatistics])>,
-    ) -> Option<(ScalarValue, ScalarValue)> {
-        let mut min: Option<&ScalarValue> = None;
-        let mut max: Option<&ScalarValue> = None;
-        for (data_type, zones) in segments {
-            if data_type.is_nested() {
-                return None;
-            }
-            for zone in zones {
-                // Legacy Decimal and FixedSizeBinary zones can contain comparable values
-                // even though their extrema were never written, so skipping them would
-                // produce a subset.
-                if Self::zone_has_missing_extrema(zone) && Self::zone_has_comparable_values(zone) {
-                    return None;
-                }
-                // Any NaN breaks the fold: positive NaNs sort above every
-                // finite value and negative NaNs below, so no finite global
-                // range bounds a NaN-bearing zone. Legacy zones mark this with
-                // a NaN max; fresh zones keep finite bounds plus the counts.
-                if zone.nan_count > 0 || Self::scalar_is_nan(&zone.max) {
-                    return None;
-                }
-                if Self::scalar_is_finite_bound(&zone.min)
-                    && min.is_none_or(|cur| zone.min.partial_cmp(cur).is_some_and(|o| o.is_lt()))
-                {
-                    min = Some(&zone.min);
-                }
-                if Self::scalar_is_finite_bound(&zone.max)
-                    && max.is_none_or(|cur| zone.max.partial_cmp(cur).is_some_and(|o| o.is_gt()))
-                {
-                    max = Some(&zone.max);
-                }
-            }
-        }
-        Some((min?.clone(), max?.clone()))
+        soa::ZoneMapSoa::value_range_over(segments.into_iter().map(|segment| &segment.soa))
     }
 
     /// A scalar usable as a global-range bound: non-null and, for floats, non-NaN.
@@ -706,6 +628,7 @@ impl ZoneMapIndex {
     /// each sign a zone holds, never their payloads, so a zone is pruned only
     /// when the statistics prove no value can match; anything short of proof
     /// keeps the zone for the predicate recheck.
+    #[cfg(test)]
     fn evaluate_zone_against_query(
         &self,
         zone: &ZoneMapStatistics,
@@ -1053,21 +976,21 @@ impl ZoneMapIndex {
         store: &dyn IndexStore,
         version: ZoneMapIndexVersion,
     ) -> Result<RecordBatch> {
-        let (data_type, zones, rows_per_zone) = Self::read_zone_summaries(store, version).await?;
-        zone_statistics_batch(&zones, &data_type, rows_per_zone)
+        let (soa, rows_per_zone) = Self::read_zone_soa(store, version).await?;
+        soa.to_record_batch(rows_per_zone)
     }
 
-    async fn read_zone_summaries(
+    async fn read_zone_soa(
         store: &dyn IndexStore,
         version: ZoneMapIndexVersion,
-    ) -> Result<(DataType, Vec<ZoneMapStatistics>, u64)> {
+    ) -> Result<(soa::ZoneMapSoa, u64)> {
         let index_file = store.open_index_file(ZONEMAP_FILENAME).await?;
         let zone_maps = index_file
             .read_range(0..index_file.num_rows(), None)
             .await?;
         let rows_per_zone = rows_per_zone_from_schema(index_file.schema());
-        let (data_type, zones) = parse_zones(&zone_maps, version)?;
-        Ok((data_type, zones, rows_per_zone))
+        let soa = soa::ZoneMapSoa::from_record_batch(&zone_maps, version)?;
+        Ok((soa, rows_per_zone))
     }
 
     /// Aggregate stored zone summaries without reading the null bitmap.
@@ -1076,27 +999,25 @@ impl ZoneMapIndex {
         version: ZoneMapIndexVersion,
         key_type: &DataType,
     ) -> Result<Option<ZoneMapScanSummary>> {
-        let (data_type, zones, _) = Self::read_zone_summaries(store, version).await?;
-        if &data_type != key_type {
+        let (soa, _) = Self::read_zone_soa(store, version).await?;
+        if soa.data_type() != key_type {
             return Ok(None);
         }
-        let bounds = Self::zone_value_range(std::iter::once((&data_type, zones.as_slice())));
+        let bounds = soa::ZoneMapSoa::value_range_over(std::iter::once(&soa));
         let mut null_count = 0u64;
         let mut nan_count = 0u64;
-        for zone in &zones {
-            null_count = null_count
-                .checked_add(u64::from(zone.null_count))
-                .ok_or_else(|| {
-                    Error::corrupt_file_named(ZONEMAP_FILENAME, "zone null count overflows u64")
-                })?;
-            nan_count = nan_count
-                .checked_add(u64::from(zone.nan_count))
-                .ok_or_else(|| {
-                    Error::corrupt_file_named(ZONEMAP_FILENAME, "zone NaN count overflows u64")
-                })?;
+        for &nc in soa.null_counts() {
+            null_count = null_count.checked_add(u64::from(nc)).ok_or_else(|| {
+                Error::corrupt_file_named(ZONEMAP_FILENAME, "zone null count overflows u64")
+            })?;
+        }
+        for &nc in soa.nan_counts() {
+            nan_count = nan_count.checked_add(u64::from(nc)).ok_or_else(|| {
+                Error::corrupt_file_named(ZONEMAP_FILENAME, "zone NaN count overflows u64")
+            })?;
         }
         Ok(Some(ZoneMapScanSummary {
-            zone_count: zones.len() as u64,
+            zone_count: soa.len() as u64,
             bounds,
             null_count,
             nan_count,
@@ -1213,9 +1134,10 @@ impl ZoneMapIndex {
         store_null_bitmap: bool,
         version: ZoneMapIndexVersion,
     ) -> Result<Self> {
-        let (data_type, zones) = parse_zones(&data, version)?;
+        let soa = soa::ZoneMapSoa::from_record_batch(&data, version)?;
+        let data_type = soa.data_type().clone();
         Ok(Self {
-            zones,
+            soa,
             data_type,
             rows_per_zone,
             use_seeds,
@@ -1247,136 +1169,6 @@ fn stores_null_bitmap(schema: &lance_core::datatypes::Schema) -> bool {
         .is_none_or(|value| value != "false")
 }
 
-/// Decode the zones of a ZoneMap file under the contract of `version`,
-/// checking the version 1 invariants and restoring the typed-null bounds of
-/// nested types. Returns the value type with the zones.
-fn parse_zones(
-    data: &RecordBatch,
-    version: ZoneMapIndexVersion,
-) -> Result<(DataType, Vec<ZoneMapStatistics>)> {
-    // The RecordBatch should have columns: min, max, null_count
-    let min_col = data
-        .column_by_name("min")
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: missing 'min' column"))?;
-    let max_col = data
-        .column_by_name("max")
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: missing 'max' column"))?;
-    let null_count_col = data
-        .column_by_name("null_count")
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: missing 'null_count' column"))?
-        .as_any()
-        .downcast_ref::<arrow_array::UInt32Array>()
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: 'null_count' column is not UInt32"))?;
-    let nan_count_col = data
-        .column_by_name("nan_count")
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: missing 'nan_count' column"))?
-        .as_any()
-        .downcast_ref::<arrow_array::UInt32Array>()
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: 'nan_count' column is not UInt32"))?;
-    let zone_length = data
-        .column_by_name("zone_length")
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: missing 'zone_length' column"))?
-        .as_any()
-        .downcast_ref::<arrow_array::UInt64Array>()
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: 'zone_length' column is not UInt64"))?;
-
-    let fragment_id_col = data
-        .column_by_name("fragment_id")
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: missing 'fragment_id' column"))?
-        .as_any()
-        .downcast_ref::<arrow_array::UInt64Array>()
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: 'fragment_id' column is not UInt64"))?;
-
-    let zone_start_col = data
-        .column_by_name("zone_start")
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: missing 'zone_start' column"))?
-        .as_any()
-        .downcast_ref::<arrow_array::UInt64Array>()
-        .ok_or_else(|| Error::invalid_input("ZoneMapIndex: 'zone_start' column is not UInt64"))?;
-
-    // Only version 1 stores the NaN sign split.
-    let negative_nan_count_col = match version {
-        ZoneMapIndexVersion::V1 => Some(
-            data.column_by_name("negative_nan_count")
-                .ok_or_else(|| {
-                    Error::corrupt_file_named(
-                        ZONEMAP_FILENAME,
-                        "ZoneMapIndex: version 1 file has no 'negative_nan_count' column",
-                    )
-                })?
-                .as_any()
-                .downcast_ref::<arrow_array::UInt32Array>()
-                .ok_or_else(|| {
-                    Error::corrupt_file_named(
-                        ZONEMAP_FILENAME,
-                        "ZoneMapIndex: 'negative_nan_count' column is not UInt32",
-                    )
-                })?,
-        ),
-        ZoneMapIndexVersion::V0 => None,
-    };
-
-    let data_type = min_col.data_type().clone();
-
-    let num_zones = data.num_rows();
-    let mut zones = Vec::with_capacity(num_zones);
-
-    for i in 0..num_zones {
-        let (min, max) = if data_type.is_nested() {
-            (
-                ScalarValue::try_new_null(&data_type)?,
-                ScalarValue::try_new_null(&data_type)?,
-            )
-        } else {
-            (
-                ScalarValue::try_from_array(min_col, i)?,
-                ScalarValue::try_from_array(max_col, i)?,
-            )
-        };
-        let null_count = null_count_col.value(i);
-        let nan_count = nan_count_col.value(i);
-        let length = zone_length.value(i);
-        let negative_nan_count = match negative_nan_count_col {
-            Some(col) => {
-                let negative = col.value(i);
-                if let Some(violation) = v1_zone_violation(
-                    &min,
-                    &max,
-                    null_count,
-                    nan_count,
-                    negative,
-                    length,
-                    data_type.is_nested(),
-                ) {
-                    return Err(Error::corrupt_file_named(
-                        ZONEMAP_FILENAME,
-                        format!("ZoneMapIndex: version 1 zone {i} has {violation}"),
-                    ));
-                }
-                Some(negative)
-            }
-            // Version 0 stores no split: unknown, unless the zone has no
-            // NaNs at all.
-            None if nan_count == 0 => Some(0),
-            None => None,
-        };
-        zones.push(ZoneMapStatistics {
-            min,
-            max,
-            null_count,
-            nan_count,
-            negative_nan_count,
-            bound: ZoneBound {
-                fragment_id: fragment_id_col.value(i),
-                start: zone_start_col.value(i),
-                length: length as usize,
-            },
-        });
-    }
-
-    Ok((data_type, zones))
-}
-
 #[async_trait]
 impl Index for ZoneMapIndex {
     fn as_any(&self) -> &dyn Any {
@@ -1396,7 +1188,7 @@ impl Index for ZoneMapIndex {
 
     fn statistics(&self) -> Result<serde_json::Value> {
         Ok(serde_json::json!({
-            "num_zones": self.zones.len(),
+            "num_zones": self.soa.len(),
             "rows_per_zone": self.rows_per_zone,
         }))
     }
@@ -1409,8 +1201,8 @@ impl Index for ZoneMapIndex {
         let mut frag_ids = RoaringBitmap::new();
 
         // Loop through zones and add unique fragment IDs to the bitmap
-        for zone in &self.zones {
-            frag_ids.insert(zone.bound.fragment_id as u32);
+        for &fragment_id in self.soa.fragment_ids() {
+            frag_ids.insert(fragment_id as u32);
         }
 
         Ok(frag_ids)
@@ -1433,19 +1225,15 @@ impl ScalarIndex for ZoneMapIndex {
                 // column. Every row a zone covers is NULL; offsets deleted
                 // before training are in the span too, and the deletion mask
                 // filters them out as it does rows deleted later.
-                let spans = search_zones(&self.zones, metrics, |_| Ok(true))?;
-                SearchResult::exact(spans.row_addrs().selected_rows().clone())
+                let spans = self.soa.all_zone_spans(metrics);
+                SearchResult::exact(spans)
             } else if let Some(null_rows) = self.load_null_rows(Some(metrics)).await? {
                 SearchResult::exact(null_rows.as_ref().clone())
             } else {
-                search_zones(&self.zones, metrics, |zone| {
-                    self.evaluate_zone_against_query(zone, query)
-                })?
+                self.soa.search_zones(query, metrics)?
             }
         } else {
-            search_zones(&self.zones, metrics, |zone| {
-                self.evaluate_zone_against_query(zone, query)
-            })?
+            self.soa.search_zones(query, metrics)?
         };
 
         let (selected, nulls) = if let Some(remapper) = &self.fri {
@@ -1497,10 +1285,9 @@ impl ScalarIndex for ZoneMapIndex {
         {
             return Ok(Some(null_rows.iter().map(|(&id, _)| id).collect()));
         }
-        matching_zone_fragments(&self.zones, metrics, |zone| {
-            self.evaluate_zone_against_query(zone, typed_query)
-        })
-        .map(Some)
+        self.soa
+            .candidate_fragment_ids(typed_query, metrics)
+            .map(Some)
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -1558,7 +1345,7 @@ impl ScalarIndex for ZoneMapIndex {
         // re-summarized fragment is the dataset builder's job
         // (`build_zonemap_segment`), which knows the refreshed fragment set
         // and the physical row counts.
-        let mut updated_zones = self.zones.clone();
+        let mut updated_zones = self.soa.to_zone_statistics()?;
         updated_zones.extend(new_zones);
         updated_zones.sort_by_key(|z| (z.bound.fragment_id, z.bound.start));
 
@@ -1865,7 +1652,7 @@ fn collect_zonemap_sources_inner(
             };
             if !stored_addresses_unchanged(
                 remapper,
-                source.zones.iter().map(|zone| zone.bound.fragment_id),
+                source.soa.fragment_ids().iter().copied(),
                 null_rows_for_check,
             ) {
                 return Err(Error::not_supported(
@@ -1907,7 +1694,8 @@ fn collect_zonemap_sources_inner(
                     ));
                 }
             };
-            for zone in &source.zones {
+            let source_zones = source.soa.to_zone_statistics()?;
+            for zone in &source_zones {
                 for remapped in remap_zone(
                     zone,
                     remapper,
@@ -1923,16 +1711,11 @@ fn collect_zonemap_sources_inner(
             }
             null_rows
         } else {
-            zones.extend(
-                source
-                    .zones
-                    .iter()
-                    .filter(|zone| {
-                        u32::try_from(zone.bound.fragment_id)
-                            .is_ok_and(|fragment| fragment_filter.contains(fragment))
-                    })
-                    .cloned(),
-            );
+            let source_zones = source.soa.to_zone_statistics()?;
+            zones.extend(source_zones.into_iter().filter(|zone| {
+                u32::try_from(zone.bound.fragment_id)
+                    .is_ok_and(|fragment| fragment_filter.contains(fragment))
+            }));
             None
         };
         // Sources with no retained zones contribute no NULLs.
@@ -3969,12 +3752,11 @@ impl ZoneMapSegmentBase<'_> {
                 let refreshed: HashSet<u64> = refreshed_fragments.iter().copied().collect();
                 let mut builder =
                     ZoneMapIndexBuilder::try_new(index.builder_params(), index.data_type.clone())?;
+                let existing_zones = index.soa.to_zone_statistics()?;
                 builder.maps.extend(
-                    index
-                        .zones
-                        .iter()
-                        .filter(|zone| !refreshed.contains(&zone.bound.fragment_id))
-                        .cloned(),
+                    existing_zones
+                        .into_iter()
+                        .filter(|zone| !refreshed.contains(&zone.bound.fragment_id)),
                 );
                 match &index.null_rows {
                     NullRowsState::Absent => builder.set_null_rows(None),
@@ -4102,7 +3884,12 @@ pub async fn write_zonemap_segment(
         .await
 }
 
+mod simd;
+mod soa;
+
 #[cfg(test)]
 mod lazy_null_bitmap_tests;
+#[cfg(test)]
+mod soa_tests;
 #[cfg(test)]
 mod tests;
