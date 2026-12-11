@@ -4,14 +4,16 @@
 //! Compare planar list value layouts after dictionary selection.
 
 use super::*;
-use crate::compression::try_planar_fixed_size_list_miniblock;
+use crate::compression::{has_half_float_leaf, try_planar_fixed_size_list_miniblock};
 use crate::compression_config::CompressionFieldParams;
 use crate::encodings::physical::block::{CompressionConfig, PARALLEL_MIN_BYTES};
 use crate::encodings::physical::byte_stream_split::ByteStreamSplitEncoder;
 use crate::encodings::physical::cost::{BlockCost, wire_bytes};
 #[cfg(feature = "bitpacking")]
-use crate::encodings::physical::fixed_size_list::bitpacking::InlineListPlan;
+use crate::encodings::physical::fixed_size_list::bitpacking::{InlineListPlan, ZippedListPlan};
 use crate::encodings::physical::fixed_size_list::{FixedSizeListValues, miniblock::ListLeafCodec};
+#[cfg(feature = "bitpacking")]
+use crate::encodings::physical::shifted_bitpacking::ShiftedBitpacking;
 use crate::format::{
     pb23,
     planar::{from_dense_execution, sparse_values_from_execution},
@@ -428,7 +430,10 @@ impl FixedSizeListPage<'_> {
         &self,
         data: &DataBlock,
         has_compact: bool,
+        row_validity: Option<&BooleanBuffer>,
     ) -> Result<Option<CompressionConfig>> {
+        #[cfg(not(feature = "bitpacking"))]
+        let _ = row_validity;
         if data.data_size() < PARALLEL_MIN_BYTES as u64
             || !self.allows_chunked_candidates(has_compact)
         {
@@ -445,11 +450,24 @@ impl FixedSizeListPage<'_> {
         }
         let (_, context) = self.miniblock_context()?;
         let data_type = self.field.data_type();
+        // Skip the default async BSS + LZ4 fan-out when ShiftedBitpacking
+        // already saves >= 25% losslessly without general compression CPU
+        // (e.g. widened f16/bf16 embeddings).
+        #[cfg(feature = "bitpacking")]
+        let skip_default_split = params.compression.is_none()
+            && self.allows_shifted_bitpacking()
+            && values
+                .shifted_bitpacking(row_validity)?
+                .is_some_and(|codec| codec.replaces_default_split());
+        #[cfg(not(feature = "bitpacking"))]
+        let skip_default_split = false;
         let mut codecs = values.miniblock_leaf_codecs(
             &data_type,
+            has_half_float_leaf(self.field),
             &params,
             self.layouts.flat_is_chunked(),
             context,
+            skip_default_split,
         )?;
         match (codecs.next(), codecs.next()) {
             (Some(ListLeafCodec::ByteStreamSplit(config)), None) => Ok(Some(config)),
@@ -473,7 +491,7 @@ impl FixedSizeListPage<'_> {
         } else {
             None
         };
-        if !bitpack && leaf_params.is_none() {
+        if !bitpack && !self.allows_shifted_bitpacking() && leaf_params.is_none() {
             return Ok(None);
         }
         let data = if allows_chunked {
@@ -488,8 +506,20 @@ impl FixedSizeListPage<'_> {
         };
         let (target, context) = self.miniblock_context()?;
         let num_items = data.num_values();
+        #[cfg(feature = "bitpacking")]
+        let skip_default_split = leaf_params
+            .as_ref()
+            .is_some_and(|p| p.compression.is_none())
+            && self.allows_shifted_bitpacking()
+            && values
+                .shifted_bitpacking(row_validity)?
+                .is_some_and(|codec| codec.replaces_default_split());
+        #[cfg(not(feature = "bitpacking"))]
+        let skip_default_split = false;
         let leaf = match leaf_params {
-            Some(params) => self.leaf_candidate(&values, &params, num_items, context)?,
+            Some(params) => {
+                self.leaf_candidate(&values, &params, num_items, context, skip_default_split)?
+            }
             None => None,
         };
         self.finish_try_encode(
@@ -503,6 +533,10 @@ impl FixedSizeListPage<'_> {
             allows_chunked,
             leaf,
         )
+    }
+
+    fn allows_shifted_bitpacking(&self) -> bool {
+        cfg!(feature = "bitpacking") && self.strategy.allows_fsl_shifted_bitpacking(self.field)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -532,10 +566,25 @@ impl FixedSizeListPage<'_> {
         #[cfg(feature = "bitpacking")]
         let mut values = values;
         #[cfg(feature = "bitpacking")]
-        let (inline, zipped, mut compact_values) = if bitpack {
+        let mut shifted_leaf = None;
+        #[cfg(feature = "bitpacking")]
+        let shifted = self.allows_shifted_bitpacking();
+        #[cfg(feature = "bitpacking")]
+        let (inline, zipped, mut compact_values) = if bitpack || shifted {
             let inline = if allows_chunked {
-                values.clear_masked_values(row_validity)?;
-                self.inline_candidate(&values, num_items, context)?
+                // Masked items still occupy packed positions, so both codecs pack
+                // them as zero. Shifted bitpacking skips them when it scans.
+                if shifted && let Some(codec) = values.shifted_bitpacking(row_validity)? {
+                    values.clear_masked_values(row_validity)?;
+                    shifted_leaf =
+                        self.shifted_leaf_candidate(&values, codec, num_items, context)?;
+                }
+                if bitpack {
+                    values.clear_masked_values(row_validity)?;
+                    self.inline_candidate(&values, num_items, context)?
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -545,25 +594,36 @@ impl FixedSizeListPage<'_> {
                 || (target.is_some() && self.layouts.flat_is_chunked()));
             let mut compact_values = None;
             let zipped = if allows_zip {
-                let plan = match (allows_chunked, compact) {
+                // Chunked candidates cover all slots, while zipped rows may use
+                // compact values that hold only the materialized rows.
+                let zipped_values = match (allows_chunked, compact) {
                     (true, Some(compact)) => {
                         compact_values = FixedSizeListValues::try_new(compact)?;
-                        if let Some(values) = &compact_values {
-                            values.zipped_plan(None)?
-                        } else {
-                            None
-                        }
+                        compact_values.as_mut()
                     }
-                    (true, None) => values.zipped_plan_from_normalized_values()?,
-                    (false, _) => values.zipped_plan(zipped_row_validity)?,
+                    _ => Some(&mut values),
                 };
-                if let Some(plan) = plan {
+                let mut plans = Vec::with_capacity(2);
+                if let Some(zipped_values) = zipped_values {
+                    if shifted
+                        && let Some(codec) =
+                            zipped_values.shifted_bitpacking(zipped_row_validity)?
+                    {
+                        plans.extend(zipped_values.shifted_zipped_plan(codec)?);
+                    }
+                    if bitpack {
+                        plans.extend(zipped_values.zipped_plan(zipped_row_validity)?);
+                    }
+                }
+                let mut best: Option<(ZippedListPlan, u64)> = None;
+                for plan in plans {
                     let cost =
                         self.zipped_cost(zipped_rows, plan.row_bytes, plan.encoding.clone(), true)?;
-                    Some((plan, cost))
-                } else {
-                    None
+                    if best.as_ref().is_none_or(|(_, best_cost)| cost < *best_cost) {
+                        best = Some((plan, cost));
+                    }
                 }
+                best
             } else {
                 None
             };
@@ -572,7 +632,7 @@ impl FixedSizeListPage<'_> {
             (None, None, None)
         };
         #[cfg(feature = "bitpacking")]
-        let has_bitpacked = inline.is_some() || zipped.is_some();
+        let has_bitpacked = shifted_leaf.is_some() || inline.is_some() || zipped.is_some();
         #[cfg(not(feature = "bitpacking"))]
         let has_bitpacked = false;
         if leaf.is_none() && !has_bitpacked {
@@ -596,7 +656,16 @@ impl FixedSizeListPage<'_> {
             let row_bytes = ValueDecompressor::from_fsl(list)?.bits_per_value() / 8;
             self.zipped_cost(zipped_rows, row_bytes, encoding, false)?
         };
+        #[cfg(feature = "bitpacking")]
+        let mut leaf = leaf.filter(|candidate| candidate.beats_flat(flat_cost));
+        #[cfg(not(feature = "bitpacking"))]
         let leaf = leaf.filter(|candidate| candidate.beats_flat(flat_cost));
+        #[cfg(feature = "bitpacking")]
+        if let Some(candidate) = shifted_leaf.filter(|candidate| candidate.beats_flat(flat_cost))
+            && leaf.as_ref().is_none_or(|leaf| candidate.cost < leaf.cost)
+        {
+            leaf = Some(candidate);
+        }
         #[cfg(feature = "bitpacking")]
         {
             let wins =
@@ -616,12 +685,10 @@ impl FixedSizeListPage<'_> {
                     values.clear_masked_values(None)?;
                     values
                 } else {
-                    if !allows_chunked {
-                        values.clear_masked_values(zipped_row_validity)?;
-                    }
+                    values.clear_masked_values(zipped_row_validity)?;
                     &mut values
                 };
-                let compressed = values.compress_zipped(&plan);
+                let compressed = values.compress_zipped(&plan)?;
                 return PrimitiveStructuralEncoder::finish_full_zip(
                     self.column_idx,
                     self.repdef,
@@ -668,13 +735,16 @@ impl FixedSizeListPage<'_> {
         params: &CompressionFieldParams,
         num_items: u64,
         context: MiniBlockCompressionContext,
+        skip_default_split: bool,
     ) -> Result<Option<CompressedLeafCandidate>> {
         let mut best: Option<CompressedLeafCandidate> = None;
         for codec in values.miniblock_leaf_codecs(
             &self.field.data_type(),
+            has_half_float_leaf(self.field),
             params,
             self.layouts.flat_is_chunked(),
             context,
+            skip_default_split,
         )? {
             let is_default_split =
                 matches!(codec, ListLeafCodec::ByteStreamSplit(_)) && params.compression.is_none();
@@ -707,6 +777,31 @@ impl FixedSizeListPage<'_> {
             }
         }
         Ok(best)
+    }
+
+    /// A shifted bitpacking mini-block leaf whose chunks fit the levels.
+    /// Masked items in `values` must already be cleared.
+    #[cfg(feature = "bitpacking")]
+    fn shifted_leaf_candidate(
+        &self,
+        values: &FixedSizeListValues<'_>,
+        codec: ShiftedBitpacking,
+        num_items: u64,
+        mut context: MiniBlockCompressionContext,
+    ) -> Result<Option<CompressedLeafCandidate>> {
+        let codec = ListLeafCodec::Shifted(codec);
+        while let Some((data, encoding)) = values.compress_miniblock_leaf(codec, context)? {
+            match self.eval_leaf_candidate(num_items, data, encoding, context, false)? {
+                FslLeafEval::Selected(candidate) => return Ok(Some(*candidate)),
+                FslLeafEval::Retry { first_chunk_values } => {
+                    if !context.reduce_fixed_width_chunk_limit(first_chunk_values) {
+                        break;
+                    }
+                }
+                FslLeafEval::Stop => break,
+            }
+        }
+        Ok(None)
     }
 
     #[cfg(feature = "bitpacking")]

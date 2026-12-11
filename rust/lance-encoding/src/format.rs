@@ -402,6 +402,26 @@ impl EncodingUtils {
         }
     }
 
+    /// Describes an unstable Lance 2.3 fixed-size-list leaf that packs bits
+    /// `trailing_zero_bits..trailing_zero_bits + compressed_bits_per_value` of each word.
+    pub fn shifted_bitpacking(
+        uncompressed_bits_per_value: u64,
+        compressed_bits_per_value: u64,
+        trailing_zero_bits: u64,
+    ) -> metadata::CompressiveEncoding {
+        metadata::CompressiveEncoding {
+            compression: Some(
+                metadata::compressive_encoding::Compression::ShiftedBitpacking(
+                    metadata::ShiftedBitpacking {
+                        uncompressed_bits_per_value,
+                        compressed_bits_per_value,
+                        trailing_zero_bits,
+                    },
+                ),
+            ),
+        }
+    }
+
     pub fn buffer_compression(
         compression: CompressionConfig,
     ) -> Result<metadata::BufferCompression> {
