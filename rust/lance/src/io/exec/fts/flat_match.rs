@@ -24,7 +24,7 @@ use datafusion_physical_plan::metrics::BaselineMetrics;
 use futures::stream::{self};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::iter_str_array;
-use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
+use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
@@ -36,6 +36,7 @@ use crate::io::exec::PreFilterSource;
 use crate::io::exec::row_addr_mask::apply_mask;
 use crate::io::exec::utils::{
     FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter, is_prefilter_union,
+    row_id_mask_to_row_addr_domain,
 };
 use lance_index::prefilter::FilterLoader;
 use lance_index::scalar::inverted::builder::document_input;
@@ -45,16 +46,15 @@ use lance_index::scalar::inverted::query::{
     uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, MemBM25Scorer,
-    PreparedBm25Query, build_global_bm25_scorer, flat_bm25_search_stream_with_fuzzy_and_scorer,
-    fts_schema,
+    DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, FtsIdentityDomain,
+    MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
+    flat_bm25_search_stream_with_fuzzy_and_scorer, fts_schema,
 };
 use tracing::instrument;
 
 use super::corpus::{SharedFtsScorer, SharedFtsScorerProducer};
 use super::query_tokens::{
     TokenizedQuery, default_text_tokenizer, fmt_tokenized_query, record_tokenized_query,
-    tokenizer_for_match_query_from_base,
 };
 use super::segments::{open_fts_segment, open_fts_segments};
 use super::selection::{FtsIndexMetrics, validate_index_name};
@@ -798,7 +798,7 @@ impl FlatMatchQueryExec {
         document_granularity: DocumentGranularity,
         document_column: String,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -859,7 +859,7 @@ impl FlatMatchQueryExec {
         document_granularity: DocumentGranularity,
         document_column: String,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -1162,26 +1162,34 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         // open every committed segment. Read tokenizer metadata
                         // from the pinned snapshot without constructing an index
                         // or borrowing any of its document/term statistics.
-                        let doc_tokenizer = match load_segments_with_index_name(
-                            &ds,
-                            &column,
-                            document_granularity,
-                            index_name.as_deref(),
-                        )
-                        .await?
-                        {
-                            Some(metadata) => {
-                                let segment = metadata.first().ok_or_else(|| {
-                                    Error::internal("FTS tokenizer metadata has no segment")
-                                })?;
-                                load_segment_params(&ds, segment).await?.build()?
-                            }
-                            None => default_text_tokenizer(),
-                        };
-                        let mut query_tokenizer = tokenizer_for_match_query_from_base(
-                            doc_tokenizer.as_ref(),
-                            query.fuzziness,
-                        );
+                        let (doc_tokenizer, mut query_tokenizer) =
+                            match load_segments_with_index_name(
+                                &ds,
+                                &column,
+                                document_granularity,
+                                index_name.as_deref(),
+                            )
+                            .await?
+                            {
+                                Some(metadata) => {
+                                    let segment = metadata.first().ok_or_else(|| {
+                                        Error::internal("FTS tokenizer metadata has no segment")
+                                    })?;
+                                    let params = load_segment_params(&ds, segment).await?;
+                                    let tokenizer = params.build()?;
+                                    let query_tokenizer = params
+                                        .match_query_tokenizer_override(
+                                            tokenizer.as_ref(),
+                                            query.fuzziness,
+                                        )
+                                        .unwrap_or_else(|| tokenizer.clone());
+                                    (tokenizer, query_tokenizer)
+                                }
+                                None => {
+                                    let tokenizer = default_text_tokenizer();
+                                    (tokenizer.clone(), tokenizer)
+                                }
+                            };
                         let query_tokens =
                             try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
                         record_tokenized_query(&tokenized_query, &query_tokens);
@@ -1204,10 +1212,8 @@ impl ExecutionPlan for FlatMatchQueryExec {
                             format!("FTS index for column {} has no segments", column),
                         ))?;
                         let doc_tokenizer = first_index.tokenizer();
-                        let mut query_tokenizer = tokenizer_for_match_query_from_base(
-                            doc_tokenizer.as_ref(),
-                            query.fuzziness,
-                        );
+                        let mut query_tokenizer =
+                            first_index.tokenizer_for_match_query(query.fuzziness);
                         let query_tokens =
                             try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
                         record_tokenized_query(&tokenized_query, &query_tokens);
@@ -1232,10 +1238,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     }
                     None => {
                         let doc_tokenizer = default_text_tokenizer();
-                        let mut query_tokenizer = tokenizer_for_match_query_from_base(
-                            doc_tokenizer.as_ref(),
-                            query.fuzziness,
-                        );
+                        let mut query_tokenizer = doc_tokenizer.clone();
                         let query_tokens =
                             try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
                         record_tokenized_query(&tokenized_query, &query_tokens);
@@ -1304,10 +1307,18 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         }
                         PreFilterSource::None => return Ok(stream),
                     };
+                    // Both sources finalize to the row-id domain every
+                    // `PreFilter` mask is expressed in, while this node emits
+                    // the row addresses the FTS path ranks on -- the same
+                    // translation `build_prefilter_in_domain` does for the
+                    // indexed sibling's masks.
+                    let mask = row_id_mask_to_row_addr_domain(&ds, mask).await?;
                     let schema = stream.schema();
                     let stream = stream.map(move |batch| {
                         let _timer = metrics.baseline_metrics.elapsed_compute().timer();
-                        apply_mask(&mask, batch?)
+                        // The mask was translated into the row-address space
+                        // above, which is what this node emits.
+                        apply_mask(&mask, batch?, ROW_ADDR)
                     });
                     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream))
                         as SendableRecordBatchStream)

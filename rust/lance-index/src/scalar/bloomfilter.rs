@@ -15,10 +15,8 @@ use crate::scalar::registry::{
 use crate::scalar::{
     BloomFilterQuery, BuiltinIndexType, CreatedIndex, IndexFile, ScalarIndexParams, UpdateCriteria,
 };
-use arrow_array::cast::AsArray;
-use arrow_array::types;
 use arrow_array::{Array, BooleanArray, UInt64Array};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::TryStreamExt;
 use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::utils::bloomfilter::as_bytes;
@@ -27,6 +25,7 @@ use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_row_addrs_tree_map_async, remap_row_ids_async,
+    stored_addresses_unchanged,
 };
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use serde::{Deserialize, Serialize};
@@ -44,17 +43,21 @@ use crate::scalar::{
 };
 use crate::{Index, IndexType};
 use arrow_array::{ArrayRef, RecordBatch};
-use async_trait::async_trait;
 use lance_core::Error;
 use lance_core::Result;
 use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
+use lance_derive::async_trait;
 use roaring::RoaringBitmap;
 
 use super::zoned::{
     ParallelZoneTrainer, ZoneBound, ZoneProcessor, matching_zone_fragments, rebuild_zones_parallel,
     search_zones,
 };
+
+mod query;
+
+use query::BloomFilterProbe;
 
 pub const BLOOMFILTER_FILENAME: &str = "bloomfilter.lance";
 const BLOOMFILTER_ITEM_META_KEY: &str = "bloomfilter_item";
@@ -399,164 +402,6 @@ impl BloomFilterIndex {
 
         Ok(blocks)
     }
-
-    fn evaluate_block_against_query(
-        &self,
-        block: &BloomFilterStatistics,
-        query: &BloomFilterQuery,
-    ) -> Result<bool> {
-        let sbbf = &block.bloom_filter;
-
-        match query {
-            BloomFilterQuery::IsNull() => {
-                // Use the has_null information to determine if this block contains nulls
-                Ok(block.has_null)
-            }
-            BloomFilterQuery::Equals(target) => {
-                if target.is_null() {
-                    // Handle null values using has_null information
-                    return Ok(block.has_null);
-                }
-
-                // Check the bloom filter for the target value
-                match target {
-                    // Signed integers
-                    datafusion_common::ScalarValue::Int8(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Int16(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Int32(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Int64(Some(val)) => Ok(sbbf.check(val)),
-                    // Unsigned integers
-                    datafusion_common::ScalarValue::UInt8(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::UInt16(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::UInt32(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::UInt64(Some(val)) => Ok(sbbf.check(val)),
-                    // Floating point
-                    datafusion_common::ScalarValue::Float32(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Float64(Some(val)) => Ok(sbbf.check(val)),
-                    // String types
-                    datafusion_common::ScalarValue::Utf8(Some(val)) => Ok(sbbf.check(val.as_str())),
-                    datafusion_common::ScalarValue::LargeUtf8(Some(val)) => {
-                        Ok(sbbf.check(val.as_str()))
-                    }
-                    // Binary types
-                    datafusion_common::ScalarValue::Binary(Some(val)) => {
-                        Ok(sbbf.check(val.as_slice()))
-                    }
-                    datafusion_common::ScalarValue::LargeBinary(Some(val)) => {
-                        Ok(sbbf.check(val.as_slice()))
-                    }
-                    // Date and time types
-                    datafusion_common::ScalarValue::Date32(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Date64(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Time32Second(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Time32Millisecond(Some(val)) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::Time64Microsecond(Some(val)) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::Time64Nanosecond(Some(val)) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::TimestampSecond(Some(val), _) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::TimestampMillisecond(Some(val), _) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::TimestampMicrosecond(Some(val), _) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::TimestampNanosecond(Some(val), _) => {
-                        Ok(sbbf.check(val))
-                    }
-                    _ => Err(Error::invalid_input_source(
-                        format!("Unsupported data type in bloom filter query: {:?}", target).into(),
-                    )),
-                }
-            }
-            BloomFilterQuery::IsIn(values) => {
-                macro_rules! check_primitive {
-                    ($ty:ty) => {
-                        values
-                            .as_primitive::<$ty>()
-                            .iter()
-                            .any(|value| value.map_or(block.has_null, |v| sbbf.check(&v)))
-                    };
-                }
-
-                Ok(match values.data_type() {
-                    DataType::Int8 => check_primitive!(types::Int8Type),
-                    DataType::Int16 => check_primitive!(types::Int16Type),
-                    DataType::Int32 => check_primitive!(types::Int32Type),
-                    DataType::Int64 => check_primitive!(types::Int64Type),
-                    DataType::UInt8 => check_primitive!(types::UInt8Type),
-                    DataType::UInt16 => check_primitive!(types::UInt16Type),
-                    DataType::UInt32 => check_primitive!(types::UInt32Type),
-                    DataType::UInt64 => check_primitive!(types::UInt64Type),
-                    DataType::Float32 => check_primitive!(types::Float32Type),
-                    DataType::Float64 => check_primitive!(types::Float64Type),
-                    DataType::Date32 => check_primitive!(types::Date32Type),
-                    DataType::Date64 => check_primitive!(types::Date64Type),
-                    DataType::Time32(TimeUnit::Second) => check_primitive!(types::Time32SecondType),
-                    DataType::Time32(TimeUnit::Millisecond) => {
-                        check_primitive!(types::Time32MillisecondType)
-                    }
-                    DataType::Time64(TimeUnit::Microsecond) => {
-                        check_primitive!(types::Time64MicrosecondType)
-                    }
-                    DataType::Time64(TimeUnit::Nanosecond) => {
-                        check_primitive!(types::Time64NanosecondType)
-                    }
-                    DataType::Timestamp(TimeUnit::Second, _) => {
-                        check_primitive!(types::TimestampSecondType)
-                    }
-                    DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                        check_primitive!(types::TimestampMillisecondType)
-                    }
-                    DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                        check_primitive!(types::TimestampMicrosecondType)
-                    }
-                    DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                        check_primitive!(types::TimestampNanosecondType)
-                    }
-                    DataType::Utf8 => values
-                        .as_string::<i32>()
-                        .iter()
-                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
-                    DataType::LargeUtf8 => values
-                        .as_string::<i64>()
-                        .iter()
-                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
-                    DataType::Binary => values
-                        .as_binary::<i32>()
-                        .iter()
-                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
-                    DataType::LargeBinary => values
-                        .as_binary::<i64>()
-                        .iter()
-                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
-                    DataType::Null => block.has_null && !values.is_empty(),
-                    data_type => {
-                        // A matching NULL short-circuits the list, but only if it
-                        // occurs before the first unsupported non-null value.
-                        let nulls = values.logical_nulls();
-                        for i in 0..values.len() {
-                            if nulls.as_ref().is_none_or(|n| n.is_valid(i)) {
-                                return Err(Error::invalid_input(format!(
-                                    "Unsupported data type in bloom filter query: {data_type}"
-                                )));
-                            }
-                            if block.has_null {
-                                return Ok(true);
-                            }
-                        }
-                        false
-                    }
-                })
-            }
-        }
-    }
 }
 
 #[async_trait]
@@ -587,14 +432,12 @@ impl Index for BloomFilterIndex {
     }
 
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
-        let mut frag_ids = RoaringBitmap::new();
-
-        // Loop through zones and add unique fragment IDs to the bitmap
-        for block in &self.zones {
-            frag_ids.insert(block.bound.fragment_id as u32);
-        }
-
-        Ok(frag_ids)
+        super::zoned::zone_bounds_included_frags(
+            self.zones.iter().map(|block| &block.bound),
+            self.frag_reuse_index.as_deref(),
+            self.batch_remapper.as_deref(),
+        )
+        .await
     }
 }
 
@@ -611,9 +454,8 @@ impl ScalarIndex for BloomFilterIndex {
         {
             SearchResult::exact(null_rows.clone())
         } else {
-            search_zones(&self.zones, metrics, |block| {
-                self.evaluate_block_against_query(block, query)
-            })?
+            let mut probe = BloomFilterProbe::new(query);
+            search_zones(&self.zones, metrics, |block| probe.matches(block))?
         };
 
         let (selected, nulls) = if let Some(remapper) = &self.frag_reuse_index {
@@ -662,10 +504,8 @@ impl ScalarIndex for BloomFilterIndex {
         {
             return Ok(Some(null_rows.iter().map(|(&id, _)| id).collect()));
         }
-        matching_zone_fragments(&self.zones, metrics, |zone| {
-            self.evaluate_block_against_query(zone, typed_query)
-        })
-        .map(Some)
+        let mut probe = BloomFilterProbe::new(typed_query);
+        matching_zone_fragments(&self.zones, metrics, |zone| probe.matches(zone)).map(Some)
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -964,7 +804,8 @@ fn zone_kept_by(filter: &OldIndexDataFilter, bound: &ZoneBound) -> bool {
 /// Each source contributes the zones and null rows of the fragments its filter
 /// keeps, and a source with an empty filter contributes nothing. At least one
 /// source is required. The contributing sources must share their parameters,
-/// and no source may translate row ids asynchronously. If a contributing source
+/// and a source that translates row ids asynchronously is accepted only when its
+/// translator returns every address it stores unchanged. If a contributing source
 /// does not record its null rows, the merged segment does not either.
 pub async fn merge_bloomfilter_indices(
     source_indices: &[(&BloomFilterIndex, &RoaringBitmap)],
@@ -1028,7 +869,15 @@ async fn merge_bloomfilter_segments(
     let mut merged_null_rows = RowAddrTreeMap::new();
     let mut has_missing_null_bitmap = false;
     for (source, fragment_filter) in source_indices {
-        if source.batch_remapper.is_some() {
+        // A source whose stored addresses the remapper leaves unchanged needs
+        // no translation and takes the plain filter path below.
+        if let Some(remapper) = source.batch_remapper.as_deref()
+            && !stored_addresses_unchanged(
+                remapper,
+                source.zones.iter().map(|block| block.bound.fragment_id),
+                source.null_rows.as_ref(),
+            )
+        {
             return Err(Error::not_supported(
                 "this index maintenance operation does not support asynchronous row-ID remapping",
             ));
@@ -1959,6 +1808,7 @@ impl TrainingRequest for BloomFilterIndexTrainingRequest {
 
 #[cfg(test)]
 mod tests {
+    use super::BloomFilterProbe;
     use crate::frag_reuse::{FragReuseIndex, FragReuseIndexDetails, FragReuseIndexHandle};
     use crate::progress::NoopIndexBuildProgress;
     use crate::scalar::registry::VALUE_COLUMN_NAME;
@@ -2968,26 +2818,75 @@ mod tests {
         }
         let block = &index.zones[0];
         let empty = BloomFilterQuery::IsIn(arrow_array::new_empty_array(&DataType::Int64));
-        assert!(!index.evaluate_block_against_query(block, &empty).unwrap());
+        assert!(!BloomFilterProbe::new(&empty).matches(block).unwrap());
         let only_null = BloomFilterQuery::IsIn(arrow_array::new_null_array(&DataType::Null, 1));
-        assert!(
-            index
-                .evaluate_block_against_query(block, &only_null)
-                .unwrap()
-        );
+        assert!(BloomFilterProbe::new(&only_null).matches(block).unwrap());
 
         let unsupported =
             |values| BloomFilterQuery::IsIn(Arc::new(arrow_array::BooleanArray::from(values)));
-        let error = index
-            .evaluate_block_against_query(block, &unsupported(vec![Some(true), None]))
+        let error = BloomFilterProbe::new(&unsupported(vec![Some(true), None]))
+            .matches(block)
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("Boolean"));
         assert!(
-            index
-                .evaluate_block_against_query(block, &unsupported(vec![None, Some(true)]))
+            BloomFilterProbe::new(&unsupported(vec![None, Some(true)]))
+                .matches(block)
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_bloomfilter_candidate_fragment_validation_order() {
+        let (_dir, store) = test_store();
+        write_two_fragment_index(store.as_ref()).await;
+        let mut index = BloomFilterIndex::load_with_max_array_length(
+            store,
+            None,
+            &LanceCache::no_cache(),
+            super::MAX_BLOOMFILTER_ARRAY_LENGTH,
+        )
+        .await
+        .unwrap();
+
+        // The first zone has a null, the second does not. Once the first
+        // matches, the fragment path skips the second zone.
+        index.zones.truncate(2);
+        index.zones[1].has_null = false;
+        let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::BooleanArray::from(vec![
+            None,
+            Some(true),
+        ])));
+        let metrics = &NoOpMetricsCollector;
+        let equals_null = BloomFilterQuery::Equals(ScalarValue::Int64(None));
+        let result = index.search(&equals_null, metrics).await.unwrap();
+        let SearchResult::AtMost(mask) = result else {
+            panic!("null equality must remain a zone-level result");
+        };
+        assert_eq!(mask.selected_rows(), &row_addrs(&[(0, 0), (0, 1)]));
+        assert_eq!(
+            index
+                .candidate_fragment_ids(&equals_null, metrics)
+                .await
+                .unwrap(),
+            Some(RoaringBitmap::from_iter([0]))
+        );
+        assert_eq!(
+            index.candidate_fragment_ids(&query, metrics).await.unwrap(),
+            Some(RoaringBitmap::from_iter([0]))
+        );
+        let error = index.search(&query, metrics).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("Boolean"));
+
+        index.zones[0].bound.length = 0;
+        index.zones[1].bound.fragment_id = u64::from(u32::MAX) + 1;
+        let error = index
+            .candidate_fragment_ids(&query, metrics)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("Invalid zone fragment ID"));
     }
 
     #[test]
@@ -3486,7 +3385,7 @@ mod tests {
     #[derive(Debug)]
     struct MappedRows(HashMap<u64, Option<u64>>);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BatchRowIdRemapper for MappedRows {
         async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
             Ok(row_ids
@@ -3545,6 +3444,20 @@ mod tests {
         let (_old_dir, old_store) = test_store();
         write_two_fragment_index(old_store.as_ref()).await;
         let index = load_remapped(old_store, &mapping, tagged).await;
+        let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::Int64Array::from(vec![10])));
+        let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        let SearchResult::AtMost(mask) = result else {
+            panic!("expected an inexact result");
+        };
+        assert_eq!(mask.selected_rows(), &row_addrs(&[(3, 0), (3, 2)]));
+        assert_eq!(
+            index
+                .candidate_fragment_ids(&query, &NoOpMetricsCollector)
+                .await
+                .unwrap(),
+            None
+        );
+
         let (_new_dir, new_store) = test_store();
         let old_data_filter = OldIndexDataFilter::Fragments {
             to_keep: RoaringBitmap::from_iter([3]),
@@ -4042,6 +3955,119 @@ mod tests {
             error.to_string().contains("different parameters"),
             "{error}"
         );
+    }
+
+    /// Returns every address as it is and reports the fragments in `.0` as
+    /// unchanged.
+    #[derive(Debug)]
+    struct UnchangedFragments(RoaringBitmap);
+
+    #[lance_derive::async_trait]
+    impl BatchRowIdRemapper for UnchangedFragments {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
+            Ok(row_ids.iter().copied().map(Some).collect())
+        }
+
+        fn returns_fragment_unchanged(&self, fragment: u32) -> bool {
+            self.0.contains(fragment)
+        }
+    }
+
+    fn with_batch_remapper(
+        index: &BloomFilterIndex,
+        remapper: Arc<dyn BatchRowIdRemapper>,
+    ) -> BloomFilterIndex {
+        let mut index = index.clone();
+        index.batch_remapper = Some(remapper);
+        index
+    }
+
+    fn unchanged(fragments: &[u32]) -> Arc<dyn BatchRowIdRemapper> {
+        Arc::new(UnchangedFragments(RoaringBitmap::from_iter(
+            fragments.iter().copied(),
+        )))
+    }
+
+    fn assert_remapping_refused(result: lance_core::Result<CreatedIndex>) {
+        let Err(error) = result else {
+            panic!("a source with a batch remapper was merged");
+        };
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("does not support asynchronous row-ID remapping"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_keeps_sources_whose_remapper_leaves_their_addresses_unchanged() {
+        let params = BloomFilterIndexBuilderParams::new(1000, 0.01);
+        let (_first_dir, _, first) =
+            train_segment(&params, &[(10, vec![Some(10), None, Some(30)])]).await;
+        let (_second_dir, _, second) = train_segment(&params, &[(11, vec![Some(40), None])]).await;
+        let first = with_batch_remapper(&first, unchanged(&[10, 11]));
+        let second = with_batch_remapper(&second, unchanged(&[10, 11]));
+
+        let (_merged_dir, merged_store) = index_store();
+        merge_bloomfilter_indices(
+            &[
+                (&first, &RoaringBitmap::from_iter([10])),
+                (&second, &RoaringBitmap::from_iter([11])),
+            ],
+            merged_store.as_ref(),
+        )
+        .await
+        .unwrap();
+        let merged = load_index(merged_store).await;
+        assert_eq!(zone_fragments(&merged), vec![10, 11]);
+        assert_eq!(
+            null_search(&merged).await,
+            SearchResult::exact(RowAddrTreeMap::from_iter([
+                (10u64 << 32) + 1,
+                (11u64 << 32) + 1
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_refuses_a_remapped_source_unless_every_stored_address_is_unchanged() {
+        let params = BloomFilterIndexBuilderParams::new(1000, 0.01);
+        let (_dir, _, trained) =
+            train_segment(&params, &[(10, vec![Some(10), None]), (12, vec![Some(20)])]).await;
+        let refused = async |source: &BloomFilterIndex, filter: RoaringBitmap| {
+            let (_merged_dir, merged_store) = index_store();
+            assert_remapping_refused(
+                merge_bloomfilter_indices(&[(source, &filter)], merged_store.as_ref()).await,
+            );
+        };
+
+        // A block in a fragment the remapper does not vouch for, even one the
+        // filter leaves out, and even when the filter is empty.
+        let source = with_batch_remapper(&trained, unchanged(&[10]));
+        refused(&source, RoaringBitmap::from_iter([10])).await;
+        refused(&source, RoaringBitmap::new()).await;
+
+        // Every block is vouched for, a null-row key is not.
+        let mut source = with_batch_remapper(&trained, unchanged(&[10, 12]));
+        source.null_rows.as_mut().unwrap().insert(13u64 << 32);
+        refused(&source, RoaringBitmap::from_iter([10, 12])).await;
+
+        // A null-row entry selecting a whole fragment has no explicit addresses.
+        let mut source = with_batch_remapper(&trained, unchanged(&[10, 12]));
+        source.null_rows.as_mut().unwrap().insert_fragment(10);
+        refused(&source, RoaringBitmap::from_iter([10, 12])).await;
+
+        // Nothing stored vouches for an empty source.
+        let mut source = with_batch_remapper(&trained, unchanged(&[10, 12]));
+        source.zones.clear();
+        source.null_rows = Some(RowAddrTreeMap::new());
+        refused(&source, RoaringBitmap::from_iter([10, 12])).await;
+
+        // A remapper that does not answer keeps the refusal.
+        let source = with_batch_remapper(&trained, Arc::new(MappedRows(HashMap::new())));
+        refused(&source, RoaringBitmap::from_iter([10, 12])).await;
     }
 
     // Deep size counts each zone's filter as its serialized payload size.

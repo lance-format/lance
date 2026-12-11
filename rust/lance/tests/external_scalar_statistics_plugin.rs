@@ -11,7 +11,6 @@ use std::{
 
 use arrow_array::{RecordBatchIterator, record_batch};
 use arrow_schema::{DataType, Field};
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::TryStreamExt;
 use lance::{
@@ -25,6 +24,7 @@ use lance::{
 use lance_core::{
     Error, Result, cache::LanceCache, deepsize::DeepSizeOf, utils::row_addr_remap::RowAddrRemap,
 };
+use lance_derive::async_trait;
 use lance_index::{
     Index, IndexType,
     metrics::{MetricsCollector, NoOpMetricsCollector},

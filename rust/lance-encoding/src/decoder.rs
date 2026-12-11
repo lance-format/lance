@@ -524,6 +524,9 @@ impl PageEncoding {
     }
 }
 
+#[doc(hidden)]
+pub use crate::encodings::logical::primitive::bounded_count::bounded_page_decode_bytes;
+
 /// Metadata describing a page in a file
 ///
 /// This is typically created by reading the metadata section of a Lance file
@@ -1615,6 +1618,7 @@ impl DecodeBatchScheduler {
         mut schedule_action: impl FnMut(Result<DecoderMessage>) -> bool,
     ) {
         let root_scheduler = self.root_scheduler.as_structural();
+        let io = io.with_cloud_burst_coalescing().unwrap_or(io);
         let mut context = SchedulerContext::new(io, self.cache.clone());
         let maybe_root_job = root_scheduler.schedule_ranges(ranges, filter);
         if let Err(schedule_ranges_err) = maybe_root_job {
@@ -2308,12 +2312,12 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
         }
     }
 
-    /// Waits for I/O until `scheduled_need` rows have been loaded
+    /// Waits for I/O until `scheduled_need` rows have been scheduled
     ///
     /// Note that `scheduled_need` is cumulative.  E.g. this method
     /// should be called with 5, 10, 15 and not 5, 5, 5
     #[instrument(level = "debug", skip_all)]
-    fn wait_for_io(&mut self, scheduled_need: u64, to_take: u64) -> Result<u64> {
+    fn wait_for_io(&mut self, scheduled_need: u64) -> Result<u64> {
         while self.rows_scheduled < scheduled_need && !self.messages.is_empty() {
             let message = self.messages.pop_front().unwrap()?;
             self.rows_scheduled = message.scheduled_so_far;
@@ -2334,10 +2338,6 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
                 }
             }
         }
-
-        let loaded_need = self.rows_drained + to_take.min(self.rows_per_batch as u64) - 1;
-
-        self.root_decoder.wait(loaded_need)?;
         Ok(self.rows_scheduled)
     }
 
@@ -2364,7 +2364,7 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
                 "Draining from scheduler (desire at least {} scheduled rows)",
                 desired_scheduled
             );
-            let actually_scheduled = self.wait_for_io(desired_scheduled, to_take)?;
+            let actually_scheduled = self.wait_for_io(desired_scheduled)?;
             if actually_scheduled < desired_scheduled {
                 let under_scheduled = desired_scheduled - actually_scheduled;
                 to_take -= under_scheduled;
@@ -2374,6 +2374,13 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
         if to_take == 0 {
             return Ok(None);
         }
+
+        // Rows can be scheduled long before their data is loaded: a 2.0 list
+        // schedules all of its rows at once but loads item pages on demand. So
+        // wait on every batch, not only when more rows had to be scheduled.
+        // `wait` waits for *more than* `loaded_need` rows, hence the -1.
+        let loaded_need = self.rows_drained + to_take - 1;
+        self.root_decoder.wait(loaded_need)?;
 
         let limit = self
             .root_decoder
@@ -3186,6 +3193,7 @@ fn schedule_structural_ranges(
     cache: Arc<LanceCache>,
     mut schedule_action: impl FnMut(Result<DecoderMessage>) -> bool,
 ) {
+    let io = io.with_cloud_burst_coalescing().unwrap_or(io);
     let mut context = SchedulerContext::new(io, cache);
     let maybe_root_job = root_scheduler.schedule_ranges(ranges, filter);
     if let Err(schedule_ranges_err) = maybe_root_job {
@@ -4372,6 +4380,22 @@ impl EncodingsIo for RequestBatch {
     ) -> Option<Arc<dyn EncodingsIo>> {
         self.shared.inner.with_request_planner(planner)
     }
+
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.shared.inner.with_cloud_burst_coalescing()
+    }
+
+    fn io_buffer_size(&self) -> Option<u64> {
+        self.shared.inner.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.shared.inner.max_single_prefetch_size()
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.shared.inner.coalesce_gap()
+    }
 }
 
 pub struct SchedulerContext {
@@ -4416,6 +4440,12 @@ impl SchedulerContext {
 
     pub fn io(&self) -> &Arc<dyn EncodingsIo> {
         &self.io
+    }
+
+    /// Use a separate request for speculative I/O so it cannot merge with
+    /// required reads or propagate its failures to other columns.
+    pub(crate) fn unbatched_io(&self) -> &dyn EncodingsIo {
+        self.batch.shared.inner.as_ref()
     }
 
     /// Submits the reads the schedulers queued since the last step as one request.
@@ -4762,7 +4792,44 @@ pub struct RepeatedSizeEstimate {
     pub max_items: u64,
 }
 
+/// A decoded-size bound for retained Arrow dictionary output.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DictionarySizeEstimate {
+    /// Decoded keys, shared value buffers and layout-specific allocation padding.
+    /// Field decoders account for logical key validity separately.
+    pub bytes: u64,
+    /// Bound on retained values, used for validity when dictionaries are joined.
+    pub dictionary_items: u64,
+}
+
+/// A decoded-size bound for retained dictionaries inside repeated fields.
+///
+/// For example, selecting an empty list retains no dictionary values, but still
+/// requires list offsets. Keep the dictionary cardinality separate from the
+/// item bound used by enclosing List/Struct fields.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RepeatedDictionarySizeEstimate {
+    /// Decoded buffers and the item bound for enclosing structural layers.
+    pub repeated: RepeatedSizeEstimate,
+    /// Bound on retained values, used for validity when dictionaries are joined.
+    pub dictionary_items: u64,
+}
+
 pub trait StructuralPageDecoder: std::fmt::Debug + Send {
+    /// Bounds restored leaf and enclosing structural slots when the selected
+    /// rows materialize only null values. Bytes account for structural allocation
+    /// padding; field decoders add schema-based null buffers. `None` means this
+    /// page cannot prove that its selection has no materialized values; it is
+    /// not an empty bound.
+    ///
+    /// For example, an all-null dictionary page still restores its key buffer,
+    /// whereas selecting empty lists needs offsets but no keys. Field decoders
+    /// combine this bound with their output schema to size those buffers.
+    /// Like byte estimates, this does not perform I/O or advance any cursor.
+    fn all_null_size(&self, _num_rows: u64) -> Result<Option<RepeatedSizeEstimate>> {
+        Ok(None)
+    }
+
     /// Number of stored dictionary values, if this decoder preserves dictionary encoding.
     fn dictionary_len(&self) -> Option<u64> {
         None
@@ -4777,6 +4844,26 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
         Err(Error::not_supported(
             "decoded_bytes is not implemented for this page decoder".to_string(),
         ))
+    }
+
+    /// Bounds retained dictionary keys and shared values for the next `num_rows`
+    /// without consuming them. Field decoders add key validity and any validity
+    /// introduced by joining dictionaries from different pages.
+    ///
+    /// Selecting one key may retain every dictionary value, including unused
+    /// entries. This estimate is independent of [`Self::dictionary_len`]'s use
+    /// in limiting recovery batches for narrow dictionary keys.
+    fn decoded_dictionary_bytes(&self, num_rows: u64) -> Result<DictionarySizeEstimate> {
+        if num_rows == 0 {
+            return Ok(DictionarySizeEstimate::default());
+        }
+        let dictionary_items = self.dictionary_len().ok_or_else(|| {
+            Error::not_supported("Cannot bound materialized buffers without a retained dictionary")
+        })?;
+        Ok(DictionarySizeEstimate {
+            bytes: self.decoded_bytes(num_rows)?,
+            dictionary_items,
+        })
     }
 
     /// Returns a decoded payload bound when a physical dictionary is expanded
@@ -4804,6 +4891,12 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// retain the chunk containing its unselected neighbors.
     /// `bits_per_value` supplies the fixed-width output size from the schema,
     /// including one bit for Boolean; variable-width fields pass `None`.
+    /// A fixed-size-list field passes zero and bounds its materialized buffers
+    /// separately using `max_items`, including child validity and null slots.
+    /// Sparse pages can delegate this zero-width request to a row-preserving
+    /// fixed-width value plane after mapping parent rows to stored slots. Its
+    /// bound accounts for stored allocations, while the sparse page retains the
+    /// parent mapping and counts materialized scalar or composite buffers.
     fn decoded_repeated_bytes(
         &self,
         _num_rows: u64,
@@ -4812,6 +4905,39 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
         Err(Error::not_supported(
             "Repeated byte planning is unavailable for this page decoder",
         ))
+    }
+
+    /// Bounds retained dictionary keys and shared values for the next parent
+    /// rows without consuming them. Unlike expanded repeated estimates, keys
+    /// refer to one dictionary per page, even when a list repeats a large value.
+    /// Field decoders add key validity and cross-page concatenation buffers.
+    /// The item bound includes null slots and enclosing List/Struct layers.
+    fn decoded_repeated_dictionary_bytes(&self, _num_rows: u64) -> Result<RepeatedSizeEstimate> {
+        Err(Error::not_supported(
+            "Retained dictionary repeated byte planning is unavailable for this page decoder",
+        ))
+    }
+
+    /// Bounds retained dictionary output for the next parent rows, including
+    /// cardinality for cross-page concatenation, without consuming any rows.
+    ///
+    /// Unlike [`Self::dictionary_len`], this metadata does not enable dictionary
+    /// recovery batch limits. The default preserves existing repeated estimates;
+    /// layouts whose parent and key row domains differ can override it.
+    fn decoded_repeated_dictionary_size(
+        &self,
+        num_rows: u64,
+    ) -> Result<RepeatedDictionarySizeEstimate> {
+        if num_rows == 0 {
+            return Ok(RepeatedDictionarySizeEstimate::default());
+        }
+        let dictionary_items = self.dictionary_len().ok_or_else(|| {
+            Error::not_supported("Cannot bound repeated buffers without a retained dictionary")
+        })?;
+        Ok(RepeatedDictionarySizeEstimate {
+            repeated: self.decoded_repeated_dictionary_bytes(num_rows)?,
+            dictionary_items,
+        })
     }
 }
 
@@ -7694,5 +7820,129 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_structural_schedule_opts_in_burst_coalescing_only_for_data_reads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct TrackingBurstIo {
+            burst_enabled: bool,
+            saw_baseline_read: Arc<AtomicBool>,
+            saw_burst_read: Arc<AtomicBool>,
+        }
+
+        impl crate::EncodingsIo for TrackingBurstIo {
+            fn submit_request(
+                &self,
+                ranges: Vec<Range<u64>>,
+                _priority: u64,
+            ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+                if self.burst_enabled {
+                    self.saw_burst_read.store(true, Ordering::SeqCst);
+                } else {
+                    self.saw_baseline_read.store(true, Ordering::SeqCst);
+                }
+                let out = ranges
+                    .into_iter()
+                    .map(|r| Bytes::from(vec![0u8; (r.end - r.start) as usize]))
+                    .collect();
+                std::future::ready(Ok(out)).boxed()
+            }
+
+            fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn crate::EncodingsIo>> {
+                Some(Arc::new(Self {
+                    burst_enabled: true,
+                    saw_baseline_read: self.saw_baseline_read.clone(),
+                    saw_burst_read: self.saw_burst_read.clone(),
+                }))
+            }
+        }
+
+        #[derive(Debug)]
+        struct RecordingFieldScheduler;
+
+        struct RecordingJob<'a> {
+            _marker: std::marker::PhantomData<&'a ()>,
+            pending: Option<BoxFuture<'static, Result<Vec<Bytes>>>>,
+        }
+
+        impl std::fmt::Debug for RecordingJob<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("RecordingJob").finish()
+            }
+        }
+
+        impl super::StructuralSchedulingJob for RecordingJob<'_> {
+            fn schedule_next(
+                &mut self,
+                context: &mut super::SchedulerContext,
+            ) -> Result<Vec<super::ScheduledScanLine>> {
+                if self.pending.is_some() {
+                    return Ok(Vec::new());
+                }
+                self.pending = Some(context.io().submit_request(vec![0..16], 0));
+                Ok(Vec::new())
+            }
+        }
+
+        impl super::StructuralFieldScheduler for RecordingFieldScheduler {
+            fn initialize<'a>(
+                &'a mut self,
+                _requested_ranges: Option<&'a [Range<u64>]>,
+                _filter: &'a super::FilterExpression,
+                context: &'a super::SchedulerContext,
+            ) -> BoxFuture<'a, Result<()>> {
+                async move {
+                    let fut = context.io().submit_request(vec![0..16], 0);
+                    context.flush_io();
+                    let _ = fut.await?;
+                    Ok(())
+                }
+                .boxed()
+            }
+
+            fn schedule_ranges<'a>(
+                &'a self,
+                _ranges: &[Range<u64>],
+                _filter: &super::FilterExpression,
+            ) -> Result<Box<dyn super::StructuralSchedulingJob + 'a>> {
+                Ok(Box::new(RecordingJob {
+                    _marker: std::marker::PhantomData,
+                    pending: None,
+                }))
+            }
+        }
+
+        let saw_baseline_read = Arc::new(AtomicBool::new(false));
+        let saw_burst_read = Arc::new(AtomicBool::new(false));
+        let io: Arc<dyn crate::EncodingsIo> = Arc::new(TrackingBurstIo {
+            burst_enabled: false,
+            saw_baseline_read: saw_baseline_read.clone(),
+            saw_burst_read: saw_burst_read.clone(),
+        });
+        let cache = Arc::new(LanceCache::no_cache());
+
+        // Initialization path uses plain baseline I/O (never enables burst coalescing).
+        let mut scheduler = RecordingFieldScheduler;
+        let init_ctx = super::SchedulerContext::new(io.clone(), cache.clone());
+        scheduler
+            .initialize(None, &super::FilterExpression::no_filter(), &init_ctx)
+            .await
+            .unwrap();
+        assert!(saw_baseline_read.load(Ordering::SeqCst));
+        assert!(!saw_burst_read.load(Ordering::SeqCst));
+
+        // Data scheduling via schedule_structural_ranges opts in to burst coalescing.
+        super::schedule_structural_ranges(
+            &scheduler,
+            &[0..1],
+            &super::FilterExpression::no_filter(),
+            io,
+            cache,
+            |_| true,
+        );
+        assert!(saw_burst_read.load(Ordering::SeqCst));
     }
 }

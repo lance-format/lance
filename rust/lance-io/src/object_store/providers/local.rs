@@ -27,7 +27,7 @@ struct FileSystemDirOperations {
 }
 
 #[cfg(any(windows, test, feature = "test-util"))]
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl LocalDirOperations for FileSystemDirOperations {
     fn directory_to_filesystem(&self, path: &Path) -> Result<std::path::PathBuf> {
         // This maps directory prefixes, which may themselves end in '#<digits>'.
@@ -142,7 +142,7 @@ mod windows {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for FileStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
@@ -185,15 +185,20 @@ impl ObjectStoreProvider for FileStoreProvider {
                 },
                 Arc::downgrade(&inner),
             )),
+            opendal_path_encoding: None,
+            native_s3_lister_backend: None,
             commit_handler_type: cfg!(windows)
                 .then(|| (CommitHandlerType::Rename, Arc::downgrade(&inner))),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync,
             scheme: base_path.scheme().to_owned(),
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: false,

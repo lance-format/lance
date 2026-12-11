@@ -45,6 +45,7 @@ struct ProjectionBuilder {
     output: HashMap<String, Expr>,
     output_cols: Vec<OutputColumn>,
     scoring_exprs: HashMap<String, String>,
+    raw_output_exprs: HashMap<String, Expr>,
     physical_cols_set: HashSet<String>,
     physical_cols: Vec<String>,
     needs_row_id: bool,
@@ -67,6 +68,7 @@ impl ProjectionBuilder {
             output: HashMap::default(),
             output_cols: Vec::default(),
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
             physical_cols_set: HashSet::default(),
             physical_cols: Vec::default(),
             needs_row_id: false,
@@ -92,6 +94,8 @@ impl ProjectionBuilder {
         self.check_duplicate_column(output_name)?;
 
         let expr = self.planner.parse_expr(raw_expr)?;
+        self.raw_output_exprs
+            .insert(output_name.to_string(), expr.clone());
         let expr = if Self::references_scoring_column(&expr) {
             // A scoring name can refer to either a stored column or a search-generated
             // Float32 column. Reparse and coerce once the physical input schema disambiguates it.
@@ -193,6 +197,7 @@ impl ProjectionBuilder {
             must_add_row_offset: self.must_add_row_offset,
             requested_output_expr: self.output_cols,
             scoring_exprs: self.scoring_exprs,
+            raw_output_exprs: self.raw_output_exprs,
         })
     }
 }
@@ -218,6 +223,36 @@ pub struct ProjectionPlan {
 
     /// Original SQL for scoring expressions that must be replanned against the physical schema.
     scoring_exprs: HashMap<String, String>,
+
+    /// Unoptimized parsed expressions before constant folding (for volatility inspection).
+    raw_output_exprs: HashMap<String, Expr>,
+}
+
+/// Like [`inlinable_derived_columns`], but returns the pre-optimization parsed AST for every
+/// non-scoring derived column (without filtering out non-immutable definitions) so callers such
+/// as cursor pagination can reject filters referencing non-deterministic aliases like `now()`.
+pub fn raw_derived_columns(
+    plan: &ProjectionPlan,
+    filterable_schema: &ArrowSchema,
+) -> HashMap<String, Expr> {
+    let known_columns: HashSet<&str> = filterable_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    plan.requested_output_expr
+        .iter()
+        .filter(|column| !known_columns.contains(column.name.as_str()))
+        .filter(|column| !plan.scoring_exprs.contains_key(&column.name))
+        .map(|column| {
+            let raw = plan
+                .raw_output_exprs
+                .get(&column.name)
+                .unwrap_or(&column.expr)
+                .clone();
+            (column.name.clone(), raw)
+        })
+        .collect()
 }
 
 pub fn inlinable_derived_columns(
@@ -436,6 +471,7 @@ impl ProjectionPlan {
             requested_output_expr: exprs,
             must_add_row_offset,
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
         })
     }
 
@@ -463,6 +499,7 @@ impl ProjectionPlan {
             must_add_row_offset: false,
             requested_output_expr,
             scoring_exprs: HashMap::default(),
+            raw_output_exprs: HashMap::default(),
         })
     }
 
@@ -563,6 +600,39 @@ impl ProjectionPlan {
     /// something like `SELECT 1 AS foo` which would have an output column (foo) but no physical projection
     pub fn has_output_cols(&self) -> bool {
         !self.requested_output_expr.is_empty()
+    }
+
+    /// The output expressions as parsed, before constant folding, so callers
+    /// can inspect their volatility.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    /// # use datafusion::logical_expr::{Expr, Volatility};
+    /// # use lance_core::datatypes::Schema;
+    /// # use lance_datafusion::projection::ProjectionPlan;
+    /// # fn example() -> lance_core::Result<()> {
+    /// let x = Field::new("x", DataType::Int64, false);
+    /// let schema = Schema::try_from(&ArrowSchema::new(vec![x]))?;
+    /// let columns = [("x", "x"), ("at", "now()")];
+    /// let plan = ProjectionPlan::from_expressions(Arc::new(schema), &columns)?;
+    /// let is_volatile = |expr: &Expr| {
+    ///     matches!(expr, Expr::ScalarFunction(f)
+    ///         if f.func.signature().volatility != Volatility::Immutable)
+    /// };
+    /// assert!(plan.raw_output_exprs().any(is_volatile));
+    /// // The output plan holds `now()` folded into a literal.
+    /// assert!(!plan.requested_output_expr.iter().any(|column| is_volatile(&column.expr)));
+    /// # Ok(())
+    /// # }
+    /// # example().unwrap();
+    /// ```
+    pub fn raw_output_exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.requested_output_expr.iter().map(|column| {
+            self.raw_output_exprs
+                .get(&column.name)
+                .unwrap_or(&column.expr)
+        })
     }
 
     pub fn output_schema(&self) -> Result<ArrowSchema> {

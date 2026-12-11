@@ -13,13 +13,13 @@ use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
 use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE,
-    HfRevisionResolution, ObjectStore, ObjectStoreParams, ObjectStoreProvider, ParsedHfUrl,
-    StorageOptions, is_hf_repo_type_prefix, parse_hf_url, resolve_hf_revision,
+    HF_DEFAULT_REVISION, HfRevisionResolution, ObjectStore, ObjectStoreParams, ObjectStoreProvider,
+    ParsedHfUrl, StorageOptions, is_hf_repo_type_prefix, parse_hf_url, resolve_hf_revision,
     resolve_hf_revision_inner, validate_hf_revision_option,
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_huggingface_operator;
+use super::opendal::finish_huggingface_store;
 
 /// Hugging Face object store provider backed by OpenDAL.
 #[derive(Default, Debug)]
@@ -197,9 +197,7 @@ fn build_hf_store_inner(
     let operator = Operator::new(builder).map_err(|e| {
         Error::invalid_input(format!("Failed to create Huggingface operator: {:?}", e))
     })?;
-    let operator = finish_huggingface_operator(operator, max_retries);
-
-    Ok(OpendalStore::new_huggingface(operator))
+    Ok(finish_huggingface_store(operator, max_retries))
 }
 
 /// Repository identity used by the store prefix.
@@ -242,6 +240,24 @@ fn hf_object_store_prefix(url: &Url, parsed: &ParsedHfUrl, revision: Option<&str
     prefix
 }
 
+pub(in crate::object_store) fn needs_default_revision_pin(
+    url: &Url,
+    params: &ObjectStoreParams,
+) -> Result<bool> {
+    if url.scheme() != "hf"
+        || !params
+            .storage_options_accessor
+            .as_ref()
+            .is_some_and(|accessor| accessor.has_provider())
+    {
+        return Ok(false);
+    }
+    let parsed = parse_hf_url(url)?;
+    let params = params.scoped_to_base(None);
+    Ok(parsed.repo_type != "bucket"
+        && resolve_hf_revision(parsed.revision.as_deref(), params.storage_options())?.is_none())
+}
+
 impl HuggingfaceStoreProvider {
     async fn new_store_impl(
         &self,
@@ -249,6 +265,7 @@ impl HuggingfaceStoreProvider {
         params: &ObjectStoreParams,
         #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_variables))]
         endpoint: Option<&str>,
+        pin_default_revision: bool,
     ) -> Result<ObjectStore> {
         let ParsedHfUrl {
             repo_type,
@@ -262,9 +279,12 @@ impl HuggingfaceStoreProvider {
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
         let revision = resolve_hf_revision(revision.as_deref(), Some(&storage_options.0))?;
         let download_retry_count = storage_options.download_retry_count();
+        let bound_revision = revision.as_deref().or_else(|| {
+            (pin_default_revision && repo_type != "bucket").then_some(HF_DEFAULT_REVISION)
+        });
 
         let mut base_options =
-            build_hf_base_options(&repo_type, &repo_id, revision.as_deref(), &storage_options);
+            build_hf_base_options(&repo_type, &repo_id, bound_revision, &storage_options);
         if !base_options.contains_key("hf_token") && !base_options.contains_key("token") {
             if let Ok(token) = std::env::var("HF_TOKEN") {
                 base_options.insert("hf_token".to_string(), token);
@@ -277,48 +297,55 @@ impl HuggingfaceStoreProvider {
             base_options.insert(TEST_ENDPOINT_OPTION.to_string(), endpoint.to_string());
         }
 
-        let accessor = params.get_accessor();
-        let inner: Arc<dyn OSObjectStore> =
-            if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                let mut protected_keys = vec!["repo_type", "repo_id"];
-                if revision.is_some() {
-                    protected_keys.extend(["revision", "hf_revision"]);
-                }
-                #[cfg(any(test, feature = "test-util"))]
-                if endpoint.is_some() {
-                    protected_keys.push(TEST_ENDPOINT_OPTION);
-                }
-                Arc::new(
-                    DynamicOpenDalStore::new(
-                        format!("hf:{}", base_path),
-                        base_options,
-                        accessor,
-                        normalize_hf_config,
-                        build_hf_store,
-                    )
-                    .with_protected_keys(protected_keys),
+        let accessor = params
+            .get_accessor()
+            .filter(|accessor| accessor.has_provider());
+        let hf_revision_can_change =
+            accessor.is_some() && bound_revision.is_none() && repo_type != "bucket";
+        let inner: Arc<dyn OSObjectStore> = if let Some(accessor) = accessor {
+            let mut protected_keys = vec!["repo_type", "repo_id"];
+            if !hf_revision_can_change {
+                protected_keys.extend(["revision", "hf_revision"]);
+            }
+            #[cfg(any(test, feature = "test-util"))]
+            if endpoint.is_some() {
+                protected_keys.push(TEST_ENDPOINT_OPTION);
+            }
+            Arc::new(
+                DynamicOpenDalStore::new(
+                    format!("hf:{}", base_path),
+                    base_options,
+                    accessor,
+                    normalize_hf_config,
+                    build_hf_store,
                 )
-            } else {
-                let config_map = normalize_hf_config(&base_options)?;
-                #[cfg(any(test, feature = "test-util"))]
-                let store = match endpoint {
-                    Some(endpoint) => build_hf_store_with_endpoint(config_map, endpoint)?,
-                    None => build_hf_store(config_map)?,
-                };
-                #[cfg(not(any(test, feature = "test-util")))]
-                let store = build_hf_store(config_map)?;
-                Arc::new(store)
+                .with_protected_keys(protected_keys),
+            )
+        } else {
+            let config_map = normalize_hf_config(&base_options)?;
+            #[cfg(any(test, feature = "test-util"))]
+            let store = match endpoint {
+                Some(endpoint) => build_hf_store_with_endpoint(config_map, endpoint)?,
+                None => build_hf_store(config_map)?,
             };
+            #[cfg(not(any(test, feature = "test-util")))]
+            let store = build_hf_store(config_map)?;
+            Arc::new(store)
+        };
 
         Ok(ObjectStore {
             scheme: "hf".to_string(),
+            opendal_path_encoding: Some(Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change,
             local_fsync: false,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
@@ -330,6 +357,7 @@ impl HuggingfaceStoreProvider {
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
+            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }
@@ -342,7 +370,8 @@ impl HuggingfaceStoreProvider {
         params: &ObjectStoreParams,
         endpoint: &str,
     ) -> Result<ObjectStore> {
-        self.new_store_impl(base_path, params, Some(endpoint)).await
+        self.new_store_impl(base_path, params, Some(endpoint), false)
+            .await
     }
 
     /// Build a store against an explicit local endpoint. This is a test-only
@@ -355,14 +384,23 @@ impl HuggingfaceStoreProvider {
         params: &ObjectStoreParams,
         endpoint: &str,
     ) -> Result<ObjectStore> {
-        self.new_store_impl(base_path, params, Some(endpoint)).await
+        self.new_store_impl(base_path, params, Some(endpoint), false)
+            .await
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for HuggingfaceStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        self.new_store_impl(base_path, params, None).await
+        self.new_store_impl(base_path, params, None, false).await
+    }
+
+    async fn new_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<ObjectStore> {
+        self.new_store_impl(base_path, params, None, true).await
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
@@ -405,7 +443,7 @@ mod tests {
 
     use bytes::Bytes;
     use rstest::rstest;
-    use wiremock::matchers::{method, path_regex};
+    use wiremock::matchers::{header, method, path, path_regex};
     use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 
     use crate::object_store::StorageOptionsAccessor;
@@ -957,6 +995,48 @@ mod tests {
             .unwrap()
     }
 
+    #[rstest]
+    #[case::same_oid("\"abcdef\"", true)]
+    #[case::different_oid("\"fedcba\"", false)]
+    #[tokio::test]
+    async fn snapshot_huggingface_normalizes_listing_and_download_etags(
+        #[case] header: &str,
+        #[case] is_same_generation: bool,
+    ) {
+        use futures::TryStreamExt as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/datasets/acme/repo/tree/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"[{"type":"file","oid":"abcdef","size":8,"path":"data.manifest"}]"#,
+                "application/json",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/datasets/acme/repo/resolve/main/data.manifest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", header)
+                    .set_body_bytes(b"manifest".to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = hf_store(&server, &[("download_mode", "http")]).await;
+        let listed = store.inner.list(None).try_next().await.unwrap().unwrap();
+        let (downloaded, _, _) = store
+            .read_snapshot_stream(&listed.location, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(listed.e_tag.as_deref(), Some("abcdef"));
+        assert_eq!(listed.e_tag == downloaded.e_tag, is_same_generation);
+    }
+
     #[tokio::test]
     async fn hf_store_honors_retry_after_before_first_retry() {
         use std::sync::Mutex;
@@ -1421,6 +1501,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorized_reads_keep_the_default_revision() {
+        let server = MockServer::start().await;
+        for revision in ["main", "dynamic"] {
+            Mock::given(method("GET"))
+                .and(header("authorization", TEST_AUTH))
+                .and(path(format!(
+                    "/datasets/acme/repo/resolve/{revision}/table/payload.bin"
+                )))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_bytes(revision.as_bytes().to_vec()),
+                )
+                .mount(&server)
+                .await;
+        }
+        let accessor = Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+            HashMap::from([
+                (TEST_ENDPOINT_OPTION.to_string(), server.uri()),
+                ("hf_token".to_string(), "expired-test-token".to_string()),
+                ("expires_at_millis".to_string(), "0".to_string()),
+            ]),
+            Arc::new(StaticMockStorageOptionsProvider {
+                options: HashMap::from([
+                    ("hf_token".to_string(), TEST_TOKEN.to_string()),
+                    ("hf_revision".to_string(), "dynamic".to_string()),
+                    ("revision".to_string(), "dynamic".to_string()),
+                ]),
+            }),
+        ));
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(accessor),
+            ..Default::default()
+        };
+        let registry = Arc::new(crate::object_store::ObjectStoreRegistry::default());
+        let uri = "hf://datasets/acme/repo/table";
+        let (unscoped, root) = ObjectStore::from_uri_and_params(registry.clone(), uri, &params)
+            .await
+            .unwrap();
+        let payload = root.clone().join("payload.bin");
+        let error = unscoped.clone().scoped_to(&root).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("revision can change"), "{error}");
+
+        let (scoped, _) =
+            ObjectStore::from_uri_and_params_for_table(registry.clone(), uri, &params)
+                .await
+                .unwrap();
+        let (uncached, _) =
+            ObjectStore::from_uri_and_params_for_table_uncached(registry.clone(), uri, &params)
+                .await
+                .unwrap();
+        let (external, _) =
+            ObjectStore::from_uri_and_params_for_authorized_read(registry, uri, &params)
+                .await
+                .unwrap();
+        assert_eq!(scoped.table_root(), Some(&root));
+        assert_eq!(uncached.table_root(), Some(&root));
+        for store in [scoped, uncached, external] {
+            assert_eq!(
+                store.read_one_all(&payload).await.unwrap(),
+                Bytes::from_static(b"main")
+            );
+        }
+        assert_eq!(
+            unscoped.read_one_all(&payload).await.unwrap(),
+            Bytes::from_static(b"dynamic")
+        );
+    }
+
+    #[tokio::test]
     async fn dynamic_refresh_cannot_override_url_revision() {
         let server = MockServer::start().await;
         let auth = RecordedAuth::default();
@@ -1463,11 +1612,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.store_prefix, "hf$datasets@acme/repo@pinned");
+        let payload = Path::from("payload.bin");
+        let store = Arc::new(store).scoped_to(&payload).unwrap();
         assert_eq!(
-            store
-                .read_one_all(&Path::from("payload.bin"))
-                .await
-                .unwrap(),
+            store.read_one_all(&payload).await.unwrap(),
             Bytes::from_static(b"pinned")
         );
         auth.assert_all_synthetic();

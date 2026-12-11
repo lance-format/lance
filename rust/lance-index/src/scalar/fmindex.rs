@@ -29,7 +29,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::LanceCache;
@@ -40,6 +39,7 @@ use lance_core::utils::tokio::{
     get_global_num_compute_intensive_cpus, limit_compute_concurrency, spawn_cpu,
 };
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_derive::async_trait;
 use lance_index_core::remapping::{RowAddrTranslator, RowAddrTranslatorRef};
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
@@ -2637,7 +2637,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl IndexStore for FailNewFileStore {
         fn as_any(&self) -> &dyn std::any::Any {
             self

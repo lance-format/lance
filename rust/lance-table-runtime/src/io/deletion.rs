@@ -1,12 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::Table;
 use crate::caches::DeletionFileKey;
+use crate::{Table, TableView};
 use lance_core::utils::deletion::DeletionVector;
 use lance_table::format::DeletionFile;
 use lance_table::io::deletion::read_deletion_file;
 use std::sync::Arc;
+
+impl TableView<'_> {
+    /// Read and cache the deletion vector referenced by a fragment's metadata.
+    pub async fn read_deletion_file(
+        &self,
+        fragment_id: u64,
+        deletion_file: &DeletionFile,
+    ) -> lance_core::Result<Arc<DeletionVector>> {
+        let key = DeletionFileKey::try_new(fragment_id, deletion_file, &self.manifest.base_paths)?;
+
+        self.state
+            .metadata_cache
+            .get_or_insert_with_key(key, || async {
+                // Resolve the store inside the loader so cache hits skip it.
+                let dataset_dir = self.dataset_dir_for_deletion(deletion_file)?;
+                let object_store = self.object_store(deletion_file.base_id).await?;
+                read_deletion_file(
+                    fragment_id,
+                    deletion_file,
+                    &dataset_dir,
+                    object_store.as_ref(),
+                )
+                .await
+            })
+            .await
+    }
+}
 
 /// Read and cache the deletion vector referenced by a fragment's metadata.
 pub async fn read_table_deletion_file(
@@ -14,26 +41,9 @@ pub async fn read_table_deletion_file(
     fragment_id: u64,
     deletion_file: &DeletionFile,
 ) -> lance_core::Result<Arc<DeletionVector>> {
-    let key = DeletionFileKey {
-        fragment_id,
-        deletion_file,
-    };
-
     table
-        .state
-        .metadata_cache
-        .get_or_insert_with_key(key, || async {
-            // Resolve the store inside the loader so cache hits skip it.
-            let dataset_dir = table.view().dataset_dir_for_deletion(deletion_file)?;
-            let object_store = table.object_store(deletion_file.base_id).await?;
-            read_deletion_file(
-                fragment_id,
-                deletion_file,
-                &dataset_dir,
-                object_store.as_ref(),
-            )
-            .await
-        })
+        .view()
+        .read_deletion_file(fragment_id, deletion_file)
         .await
 }
 
@@ -104,4 +114,69 @@ pub fn inline_deletions_max_bytes(
             "table config {INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY} must be a number of bytes, got `{value}`: {err}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_io::object_store::ObjectStore;
+    use lance_table::format::{BasePath, DeletionFileType};
+    use lance_table::io::deletion::deletion_file_path;
+    use roaring::RoaringBitmap;
+
+    #[tokio::test]
+    async fn read_table_deletion_file_separates_rebound_base_ids() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let dir_a = root_dir.path().join("base_a");
+        let dir_b = root_dir.path().join("base_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let base_table =
+            crate::test_util::test_commit_table_at_uri(root_dir.path().to_str().unwrap(), 4, 1)
+                .await;
+        let uri_a = dir_a.to_str().unwrap().to_string();
+        let uri_b = dir_b.to_str().unwrap().to_string();
+
+        let file = DeletionFile {
+            read_version: 1,
+            id: 1,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: Some(7),
+            path: Some("_deletions/shared.bin".to_string()),
+            inline: None,
+        };
+
+        for (uri, row) in [(&uri_a, 1_u32), (&uri_b, 2_u32)] {
+            let (store, root) = ObjectStore::from_uri(uri).await.unwrap();
+            let mut encoded = Vec::new();
+            RoaringBitmap::from_iter([row])
+                .serialize_into(&mut encoded)
+                .unwrap();
+            let path = deletion_file_path(&root, 0, &file);
+            store.put(&path, &encoded).await.unwrap();
+        }
+
+        let mut table_a = base_table.clone();
+        let mut manifest_a = (*table_a.manifest).clone();
+        manifest_a.base_paths.insert(
+            7,
+            BasePath::new(7, uri_a.clone(), Some("base_a".to_string()), true),
+        );
+        table_a.manifest = Arc::new(manifest_a);
+
+        let mut table_b = base_table;
+        let mut manifest_b = (*table_b.manifest).clone();
+        manifest_b.base_paths.insert(
+            7,
+            BasePath::new(7, uri_b.clone(), Some("base_b".to_string()), true),
+        );
+        table_b.manifest = Arc::new(manifest_b);
+
+        let dv_a = read_table_deletion_file(&table_a, 0, &file).await.unwrap();
+        let dv_b = read_table_deletion_file(&table_b, 0, &file).await.unwrap();
+
+        assert_eq!(dv_a.to_sorted_iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(dv_b.to_sorted_iter().collect::<Vec<_>>(), vec![2]);
+    }
 }

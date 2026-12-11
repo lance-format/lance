@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::record_batch;
-use async_trait::async_trait;
 use futures::stream::BoxStream;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheMetricsKind, InternalCacheKey,
@@ -15,6 +14,7 @@ use lance_core::cache::{
 };
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
 use lance_table::format::{DataStorageFormat, IndexMetadata, Manifest};
@@ -326,6 +326,7 @@ async fn write_table_with_index(
         files: None,
         clustering_id: None,
         metadata: HashMap::new(),
+        local_fragment_aliases: Default::default(),
     };
     let manifest_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
     let write_res = write_manifest_file_to_path(
@@ -948,6 +949,7 @@ async fn test_opt_b_cache_zero_out_of_tail_precondition_propagates_conflict() {
         files: None,
         clustering_id: None,
         metadata: HashMap::new(),
+        local_fragment_aliases: Default::default(),
     };
     write_manifest_file_to_path(
         &store,

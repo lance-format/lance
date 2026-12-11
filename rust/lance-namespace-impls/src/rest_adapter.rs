@@ -1870,7 +1870,7 @@ mod tests {
 
         macro_rules! forward {
             ($($method:ident($request:ty $(, $data:ident)?) -> $response:ty $(= $answer:expr)?;)*) => {
-                #[async_trait::async_trait]
+                #[lance_derive::async_trait]
                 impl LanceNamespace for RecordingNamespace {
                     $(
                         async fn $method(
@@ -3140,6 +3140,54 @@ mod tests {
                 "Error should be 'Root namespace cannot be dropped', got: {}",
                 err_msg
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_ids_with_spaces_round_trip() {
+            let fixture = RestServerFixture::new().await;
+
+            let ns_id = vec!["my ns".to_string()];
+            fixture
+                .namespace
+                .create_namespace(CreateNamespaceRequest {
+                    id: Some(ns_id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let table_id = vec!["my ns".to_string(), "my table".to_string()];
+            fixture
+                .namespace
+                .create_table(
+                    CreateTableRequest {
+                        id: Some(table_id.clone()),
+                        ..Default::default()
+                    },
+                    create_test_arrow_data(),
+                )
+                .await
+                .unwrap();
+
+            let tables = fixture
+                .namespace
+                .list_tables(ListTablesRequest {
+                    id: Some(ns_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(tables.tables, vec!["my table".to_string()]);
+
+            let described = fixture
+                .namespace
+                .describe_table(DescribeTableRequest {
+                    id: Some(table_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(described.location.is_some());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

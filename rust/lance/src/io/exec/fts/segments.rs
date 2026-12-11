@@ -5,33 +5,43 @@
 //!
 //! Segment algorithms live in `lance-index`; this module only adapts dataset
 //! metadata and prefilters into calls on opened inverted indexes.
+//!
+//! The cross-segment merge here is cut 3 of the four a bounded FTS query
+//! passes through, and the tie-completion and exhaustive-replay helpers below
+//! exist because cuts 1-3 rank on the identity the index holds at cut time
+//! rather than on the row address the plan sorts by. Before changing any of
+//! them, read "Ordering and cutoffs in a bounded search" in the
+//! `lance_index::scalar::inverted` module docs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use futures::TryStreamExt;
-use futures::future::try_join_all;
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+use futures::future::{BoxFuture, try_join_all};
 use futures::stream::{self, StreamExt};
+use futures::{FutureExt, TryStreamExt};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, Result};
 use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
-use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
-use lance_index::scalar::inverted::{CombinedFieldColumn, InvertedIndex, MemBM25Scorer};
+use lance_index::scalar::inverted::query::{
+    FtsSearchParams, FtsStableRowIdResolver, Operator, Tokens,
+};
+use lance_index::scalar::inverted::{
+    CombinedFieldColumn, FtsRankedDocumentHeap, FtsSearchMemory, FtsSearchResults, InvertedIndex,
+    MemBM25Scorer, reserve_heap,
+};
+use lance_index::vector::graph::OrderedFloat;
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
-use super::matches::PreparedMatch;
+use super::matches::{PreparedMatch, stable_row_id_lookup_for_fragments, stable_row_id_rank_order};
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
-use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
 use crate::index::prefilter::prefilter_may_match_segment;
 use crate::index::scalar::open_inverted_index_partitions;
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
-
-/// The translation from a stored physical row address to its row id.
-pub(super) type RowAddrToRowId = dyn Fn(u64) -> Option<u64> + Send + Sync;
 
 /// Whether `segments`' own stored identifiers are physical row addresses, for
 /// code that must pick between an address-domain and a row-id-domain
@@ -62,14 +72,18 @@ pub(super) type RowAddrToRowId = dyn Fn(u64) -> Option<u64> + Send + Sync;
 /// index is a legitimate commit on its own, and only a query spanning both
 /// makes the pair wrong. Disagreement is therefore rejected here, at the one
 /// point that sees every index a query reads.
-pub(super) fn fts_segments_are_address_domain(
+pub fn fts_segments_are_address_domain(
     dataset: &Dataset,
     segments: &[IndexMetadata],
 ) -> Result<bool> {
     if !dataset.manifest.uses_stable_row_ids() {
         return Ok(true);
     }
-    shared_segment_domain(segments)
+    let address_domain = shared_segment_domain(segments)?;
+    if !address_domain && let Some(first) = segments.first() {
+        warn_legacy_row_id_segments(first);
+    }
+    Ok(address_domain)
 }
 
 /// The one domain every segment in `segments` agrees on, or an error naming
@@ -114,6 +128,125 @@ fn shared_segment_domain(segments: &[IndexMetadata]) -> Result<bool> {
         )));
     }
     Ok(first_is_row_addrs)
+}
+
+/// Warn once per process: a workload reading a legacy index reads it on every
+/// query, and the operator only needs telling once.
+fn warn_legacy_row_id_segments(segment: &IndexMetadata) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    log::warn!(
+        "Full-text index '{}' ({}, index_version {}) stores row ids, which predates \
+         INVERTED_ROW_ADDR_DOMAIN_VERSION. Querying it on a dataset with stable row IDs costs a \
+         row-id lookup per hit; support will be removed in a future release. Rebuild it with \
+         create_index(..., replace: true).",
+        segment.name,
+        segment.uuid,
+        segment.index_version,
+    );
+}
+
+/// Bind a stable-ID resolver to the pinned dataset. The index supplies the
+/// actual scoring fragment scope after opening its selected partitions.
+pub(super) fn indexed_stable_row_id_resolver(
+    dataset: Arc<Dataset>,
+    address_domain: bool,
+    memory: Option<Arc<FtsSearchMemory>>,
+) -> FtsStableRowIdResolver {
+    if !address_domain {
+        return FtsStableRowIdResolver::StoredIds;
+    }
+    FtsStableRowIdResolver::RowAddresses(Arc::new(move |fragments| {
+        let dataset = dataset.clone();
+        let memory = memory.clone();
+        async move { stable_row_id_lookup_for_fragments(&dataset, fragments, memory.as_deref()).await }.boxed()
+    }))
+}
+
+/// Convert a legacy segment's hits from the row ids it stores into the row
+/// addresses the rest of the plan ranks, pages and fetches on.
+///
+/// Only reachable when [`fts_segments_are_address_domain`] answered `false`:
+/// an index written before `INVERTED_ROW_ADDR_DOMAIN_VERSION`, on a dataset
+/// with stable row ids. Everything inside the index still reads and prefilters
+/// in that segment's own domain -- this converts only the result, once the
+/// search has already cut to its limit, so the cost is one lookup per
+/// *surviving* candidate rather than per match.
+///
+/// A row id with no live address was deleted after the segment was written;
+/// its hit is dropped, as the prefilter would have dropped it had the index
+/// known about the deletion.
+pub async fn translate_legacy_row_ids(
+    dataset: &Dataset,
+    documents: &mut Vec<ScoredDoc>,
+) -> Result<()> {
+    translate_legacy_hits(dataset, documents, |doc| doc).await
+}
+
+pub(super) async fn translate_legacy_hits<T>(
+    dataset: &Dataset,
+    documents: &mut Vec<T>,
+    document_mut: impl Fn(&mut T) -> &mut ScoredDoc,
+) -> Result<()> {
+    if documents.is_empty() {
+        return Ok(());
+    }
+    let row_id_index = legacy_row_id_index(dataset).await?;
+    // Compact in place so the segment result keeps its reserved allocation.
+    let mut live = 0;
+    for i in 0..documents.len() {
+        let document = document_mut(&mut documents[i]);
+        if let Some(address) = row_id_index.get(document.row_id)? {
+            document.row_id = u64::from(address);
+            documents.swap(live, i);
+            live += 1;
+        }
+    }
+    documents.truncate(live);
+    Ok(())
+}
+
+/// [`translate_legacy_row_ids`] for the `(identity, score)` pair the compound
+/// and cross-field searches return instead of [`ScoredDoc`]s. The two vectors
+/// stay aligned, and a hit whose row id no longer resolves is dropped from
+/// both.
+pub(super) async fn translate_legacy_row_ids_and_scores(
+    dataset: &Dataset,
+    row_ids: Vec<u64>,
+    scores: Vec<f32>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    if row_ids.is_empty() {
+        return Ok((row_ids, scores));
+    }
+    let row_id_index = legacy_row_id_index(dataset).await?;
+    let mut translated_ids = Vec::with_capacity(row_ids.len());
+    let mut translated_scores = Vec::with_capacity(scores.len());
+    for (row_id, score) in row_ids.into_iter().zip(scores) {
+        if let Some(address) = row_id_index.get(row_id)? {
+            translated_ids.push(u64::from(address));
+            translated_scores.push(score);
+        }
+    }
+    Ok((translated_ids, translated_scores))
+}
+
+/// The dataset's row id index, which a legacy FTS index needs to place its
+/// hits. A dataset with stable row ids always has one; the error is for a
+/// manifest that somehow lost it, where answering would mean inventing
+/// addresses.
+async fn legacy_row_id_index(dataset: &Dataset) -> Result<Arc<lance_table::rowids::RowIdIndex>> {
+    crate::dataset::rowids::get_row_id_index(dataset)
+        .await?
+        .ok_or_else(|| {
+            Error::invalid_input(
+                "an FTS index that stores row ids needs the dataset's row id index to answer a \
+                 query, and this dataset has none; rebuild the index with \
+                 create_index(..., replace: true)"
+                    .to_string(),
+            )
+        })
 }
 
 /// Open one FTS segment as an [`InvertedIndex`].
@@ -163,7 +296,7 @@ async fn open_fts_segment_with_partitions(
 /// another segment may cover, so the old segment still lists it under its old tokens. The
 /// shared prefilter only knows the union of all segments, so each segment is restricted to
 /// the live rows currently stored in the fragments it covers.
-pub(super) async fn open_fts_segments(
+pub async fn open_fts_segments(
     dataset: &Dataset,
     column: &str,
     segments: &[IndexMetadata],
@@ -214,53 +347,6 @@ pub(super) async fn open_fts_segments_with_partitions(
     .await
 }
 
-/// Build the row-address-to-row-id translation this query's final output
-/// needs, for a query whose segments resolved to `address_domain` via
-/// [`fts_segments_are_address_domain`]. Taking the resolved domain rather
-/// than re-deriving one from a representative index keeps the translation of
-/// the results and the domain the postings and masks were read in from
-/// drifting apart -- on a multi-column query they are not the same index.
-///
-/// `None` (a no-op) when the two coincide: no stable row ids, or a
-/// row-id-domain segment. The latter is a transient state right after a
-/// dataset turns stable row ids on, before its existing segments are next
-/// rebuilt or merged -- that does not happen eagerly, so a query can still
-/// land here with a row-id-domain segment under stable row ids, and the
-/// segment's own values are already row ids needing no translation.
-///
-/// Unlike MinHash's per-segment lookup (`live_row_addr_to_row_id_lookup`
-/// scoped to one segment's own fragments), FTS merges per-segment top-k hits
-/// into one global ranking before this can run, so it must already cover
-/// every fragment any segment of the index could answer from; this uses the
-/// dataset's whole current fragment set rather than tracking each query's
-/// narrower per-segment union.
-/// Whether FTS results in `address_domain` must be translated from physical
-/// row addresses to stable row IDs before returning.
-pub(super) fn fts_needs_row_addr_translation(dataset: &Dataset, address_domain: bool) -> bool {
-    dataset.manifest.uses_stable_row_ids() && address_domain
-}
-
-/// Build the `row_addr -> row_id` lookup table lazily for ONLY the fragments
-/// present in `row_addrs`, avoiding loading every fragment's `row_id_sequence`
-/// and `deletion_vector` on every bounded FTS query.
-pub(super) async fn fts_row_addr_to_row_id_for_addrs(
-    dataset: &Dataset,
-    address_domain: bool,
-    row_addrs: impl IntoIterator<Item = u64>,
-) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !fts_needs_row_addr_translation(dataset, address_domain) {
-        return Ok(None);
-    }
-    let mut fragment_ids: Vec<u32> = row_addrs
-        .into_iter()
-        .map(|addr| lance_core::utils::address::RowAddress::from(addr).fragment_id())
-        .collect();
-    fragment_ids.sort_unstable();
-    fragment_ids.dedup();
-    let lookup = live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?;
-    Ok(Some(Arc::new(lookup)))
-}
-
 /// Extra candidates to retain past a query's own `limit` so that a tie
 /// straddling the top-k cutoff survives long enough to be re-ranked on row id.
 ///
@@ -270,11 +356,11 @@ pub(super) async fn fts_row_addr_to_row_id_for_addrs(
 pub(super) const FTS_TIE_RERANK_BUDGET: usize = 128;
 
 /// The limit a search should actually run with, given the one the query asked
-/// for. Widened only when results will be translated afterward, so a query
-/// that needs no translation pays nothing.
-pub(super) fn widen_limit_for_tie_rerank(limit: Option<usize>, translating: bool) -> Option<usize> {
+/// for. Widened only for a query that re-ranks its survivors afterwards (see
+/// [`fts_completes_cutoff_ties`]), so a query that does not pays nothing.
+pub fn widen_limit_for_tie_rerank(limit: Option<usize>, completing_ties: bool) -> Option<usize> {
     match limit {
-        Some(limit) if translating => Some(limit.saturating_add(FTS_TIE_RERANK_BUDGET)),
+        Some(limit) if completing_ties => Some(limit.saturating_add(FTS_TIE_RERANK_BUDGET)),
         other => other,
     }
 }
@@ -290,7 +376,7 @@ pub(super) fn widen_limit_for_tie_rerank(limit: Option<usize>, translating: bool
 /// False when the search was unbounded (no cutoff exists), asked for nothing,
 /// ran out of matches before reaching its cap (nothing was cut), or returned
 /// no more than the requested limit (everything it found survives anyway).
-pub(super) fn cutoff_may_be_tied(
+pub fn cutoff_may_be_tied(
     count: usize,
     requested_limit: Option<usize>,
     searched_limit: Option<usize>,
@@ -313,7 +399,7 @@ pub(super) fn cutoff_may_be_tied(
 /// [`FTS_TIE_RERANK_BUDGET`] alone silently truncates a larger tie, and equal
 /// scores across many short documents are an ordinary FTS case, not a corner
 /// one.
-pub(super) fn cutoff_tie_unresolved(
+pub fn cutoff_tie_unresolved(
     scores: &[f32],
     requested_limit: Option<usize>,
     searched_limit: Option<usize>,
@@ -352,67 +438,84 @@ pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
     total.max(1)
 }
 
-/// Translate a final `(row_ids, scores)` pair out of the index's stored domain
-/// and put it back into the order a caller sees, dropping unresolvable rows
-/// and keeping the two vectors aligned.
+/// Whether a query's results are re-ranked onto the plan's sort key before
+/// `limit` is applied, and its search widened so a tie group at the cutoff
+/// survives to be re-ranked.
 ///
-/// Selection ranks by `(score DESC, stored identifier ASC)` and cannot do
-/// otherwise: `combined_maxscore` discovers candidates in ascending stored-id
-/// order (`.min()` over the cursor heads), and its pruning is only sound
-/// because a candidate that ties the threshold arrives after -- and so loses
-/// to -- every incumbent. Once that stored identifier is a row address, the
-/// order selection imposes among tied scores is physical, while the plan above
-/// sorts by `(score DESC, _rowid ASC)`. Paging through a tie would then skip
-/// and repeat rows, because each page's selection keeps the lowest *address*
-/// while the sort reorders by *row id*.
+/// Every FTS node emits the row address, and the plan above sorts on
+/// `(score DESC, _rowaddr ASC)`. On a dataset with stable row ids, selection
+/// never cuts on that key:
 ///
-/// Re-ranking the survivors here settles it: with [`FTS_TIE_RERANK_BUDGET`]
-/// extra candidates retained (see [`widen_limit_for_tie_rerank`]), a tie group
-/// at the cutoff is held whole, translated, and ordered by row id before
-/// `limit` is applied -- so the rows that survive are the ones the plan's own
-/// ordering would have picked. Translating earlier, inside selection, is not
-/// an option: it would key the heap on row ids while candidates still arrive
-/// in address order, breaking the invariant the pruning rests on.
-pub(super) fn finalize_row_ids_and_scores(
-    row_ids: Vec<u64>,
+/// * an address-domain segment keeps the lowest *posting doc id* of a tie, and
+///   doc id order equals address order only while a partition's addresses
+///   ascend with its doc ids -- which a fragment-reuse remap, a parallel build
+///   or a consolidation all break (see `AddressDocIdLookup::build`, which
+///   tests exactly that and falls back to a sorted view);
+/// * a legacy segment keeps the lowest *row id*, and its hits are converted to
+///   addresses afterwards (see [`translate_legacy_row_ids`]), so the order it
+///   cut in is not the order it leaves in at all.
+///
+/// Either way a bounded search's result is not a prefix of the order the plan
+/// emits in, so a tie straddling the cutoff is cut on a key the sort
+/// disagrees with, and paging widens into rows that sort ahead of ones
+/// already returned. Both cases therefore complete the tie and re-rank, which
+/// is why the segments' own domain does not appear here.
+///
+/// Without stable row ids a row id *is* a row address, and such a dataset has
+/// never paid for completion. The mismatch above exists there too -- selection
+/// still cuts on the doc id -- but closing it would widen every bounded search
+/// by [`FTS_TIE_RERANK_BUDGET`] candidates for a case that predates this
+/// domain move, so it belongs in its own change rather than being smuggled in
+/// here.
+pub fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
+    dataset.manifest.uses_stable_row_ids()
+}
+
+/// Apply the final limit after ordering score ties by the requested identity.
+///
+/// `rerank` is [`fts_completes_cutoff_ties`]' answer for the query. When it is
+/// false the search ran at the caller's own limit and nothing was held back,
+/// so there is no tie group to settle and the result is returned untouched.
+///
+/// When it is true the search ran [`FTS_TIE_RERANK_BUDGET`] candidates wide
+/// (see [`widen_limit_for_tie_rerank`]), which holds a tie group at the cutoff
+/// whole; sorting those survivors by the requested key and truncating picks the
+/// rows the plan's own sort would have picked, so paging through the tie
+/// neither skips nor repeats.
+///
+/// Re-ranking inside selection is not an option and never was: the heap's
+/// pruning is only sound because a candidate that ties the threshold arrives
+/// after -- and so loses to -- every incumbent, which is a statement about the
+/// order candidates are *discovered* in, not the order they are emitted in.
+pub(super) async fn finalize_row_addrs_and_scores(
+    row_addrs: Vec<u64>,
     scores: Vec<f32>,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
+    rerank: bool,
     limit: Option<usize>,
-) -> (Vec<u64>, Vec<f32>) {
-    if row_addr_to_row_id.is_none() {
-        // Stored identifiers are already row ids, so selection ordered by the
-        // same key the plan sorts on and the limit was never widened.
-        return (row_ids, scores);
+    stable_row_id_dataset: Option<&Dataset>,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    if !rerank {
+        return Ok((row_addrs, scores));
     }
-    let (row_ids, scores) = translate_row_ids_and_scores(row_ids, scores, row_addr_to_row_id);
-    let mut ranked = row_ids.into_iter().zip(scores).collect::<Vec<_>>();
-    ranked.sort_by(|(left_row, left_score), (right_row, right_score)| {
+    let mut ranked = row_addrs.into_iter().zip(scores).collect::<Vec<_>>();
+    if let Some(dataset) = stable_row_id_dataset {
+        let order = stable_row_id_rank_order(dataset, &ranked, limit, memory, |&(addr, score)| {
+            (addr, score, &[])
+        })
+        .await?;
+        return Ok(order.iter().map(|&(index, _)| ranked[index]).unzip());
+    }
+    ranked.sort_by(|(left_addr, left_score), (right_addr, right_score)| {
         right_score
             .partial_cmp(left_score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left_row.cmp(right_row))
+            .then_with(|| left_addr.cmp(right_addr))
     });
     if let Some(limit) = limit {
         ranked.truncate(limit);
     }
-    ranked.into_iter().unzip()
-}
-
-/// Translate and drop unresolvable rows from a final `(row_ids, scores)`
-/// result pair, keeping the two aligned. A `None` translator is a no-op.
-pub(super) fn translate_row_ids_and_scores(
-    row_ids: Vec<u64>,
-    scores: Vec<f32>,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
-) -> (Vec<u64>, Vec<f32>) {
-    let Some(translate) = row_addr_to_row_id else {
-        return (row_ids, scores);
-    };
-    row_ids
-        .into_iter()
-        .zip(scores)
-        .filter_map(|(row_id, score)| translate(row_id).map(|row_id| (row_id, score)))
-        .unzip()
+    Ok(ranked.into_iter().unzip())
 }
 
 /// Open all committed FTS segments without resolving live-row coverage.
@@ -438,23 +541,42 @@ pub async fn open_fts_segments_without_coverage(
 /// `indices` order; `segments` is their metadata in the same order and the
 /// prefilter must be ready.
 ///
-/// Corpus statistics and vocabulary expansion were done over every segment
-/// before this point and are not affected: only the candidate search of a
-/// segment the complete prefilter provably excludes is skipped. Under stable
-/// row ids a segment restricted by the opener decides through its allowed
-/// rows; otherwise its resolved query coverage (not its stored provenance)
-/// decides by fragment key. When that coverage cannot be resolved, or the
-/// inputs do not line up, every segment is kept.
-pub(super) async fn segments_the_prefilter_may_match(
+/// Corpus statistics and vocabulary expansion use every segment. Pruning only
+/// skips candidate search. The prefilter uses the segment's allowed rows when
+/// available, or its resolved fragment coverage for address-domain postings.
+/// A nonempty prefilter keeps segments when both are unavailable.
+pub async fn filter_segments_for_prefilter(
     dataset: &Dataset,
     indices: &[Arc<InvertedIndex>],
     segments: &[IndexMetadata],
     pre_filter: &dyn PreFilter,
     address_domain: bool,
-    metrics: &FtsIndexMetrics,
 ) -> Vec<Arc<InvertedIndex>> {
+    matching_segments(
+        dataset,
+        indices,
+        segments,
+        pre_filter,
+        address_domain,
+        |_, index| index.clone(),
+    )
+    .await
+}
+
+pub(super) async fn matching_segments<T>(
+    dataset: &Dataset,
+    indices: &[Arc<InvertedIndex>],
+    segments: &[IndexMetadata],
+    pre_filter: &dyn PreFilter,
+    address_domain: bool,
+    select: impl Fn(usize, &Arc<InvertedIndex>) -> T,
+) -> Vec<T> {
     if indices.len() != segments.len() {
-        return indices.to_vec();
+        return indices
+            .iter()
+            .enumerate()
+            .map(|(i, index)| select(i, index))
+            .collect();
     }
     let segment_refs: Vec<&IndexMetadata> = segments.iter().collect();
     let coverages = if address_domain {
@@ -471,7 +593,7 @@ pub(super) async fn segments_the_prefilter_may_match(
         None
     };
     let mask = pre_filter.mask();
-    let retained: Vec<Arc<InvertedIndex>> = indices
+    indices
         .iter()
         .enumerate()
         .filter(|(position, index)| {
@@ -482,8 +604,21 @@ pub(super) async fn segments_the_prefilter_may_match(
                 address_domain,
             )
         })
-        .map(|(_, index)| index.clone())
-        .collect();
+        .map(|(position, index)| select(position, index))
+        .collect()
+}
+
+/// Prune candidate segments and record skips in the execution metrics.
+pub(super) async fn segments_the_prefilter_may_match(
+    dataset: &Dataset,
+    indices: &[Arc<InvertedIndex>],
+    segments: &[IndexMetadata],
+    pre_filter: &dyn PreFilter,
+    address_domain: bool,
+    metrics: &FtsIndexMetrics,
+) -> Vec<Arc<InvertedIndex>> {
+    let retained =
+        filter_segments_for_prefilter(dataset, indices, segments, pre_filter, address_domain).await;
     metrics.record_segments_skipped(indices.len() - retained.len());
     retained
 }
@@ -522,102 +657,235 @@ pub(super) async fn combined_columns_the_prefilter_may_match(
     retained
 }
 
-pub(super) async fn search_prepared_segments(
+/// One segment's hit under the order a multi-segment search emits in: higher
+/// score first, then the lower segment ordinal, then the segment's own rank.
+///
+/// A segment cannot be ranked here on its stored identifier. Each one has
+/// already cut to its own top-k keyed on `(score DESC, partition ASC, doc id
+/// ASC)`, so ordering the merge on the identifier would cut on a key the
+/// segments did not select by, and a bounded result would stop being a prefix
+/// of either order. `rank` -- the hit's position in the list its segment
+/// returned -- *is* that segment's key, already materialized, so keying on
+/// `(segment, rank)` extends each segment's own order into a total one across
+/// all of them. This is what Lucene's `TopDocs.merge` does with
+/// `(shardIndex, doc)`.
+///
+/// Both ordinals are stored reversed so the derived order ranks a later
+/// segment and a later rank lower: the heap's smallest element is then the
+/// candidate a full heap should evict.
+#[derive(Debug)]
+struct RankedSegmentDoc<D> {
+    score: OrderedFloat,
+    segment_ordinal: std::cmp::Reverse<usize>,
+    rank: std::cmp::Reverse<usize>,
+    document: D,
+    coordinate_charge: Option<MemoryReservation>,
+}
+
+impl<D> RankedSegmentDoc<D> {
+    fn new(segment_ordinal: usize, rank: usize, score: OrderedFloat, document: D) -> Self {
+        Self {
+            score,
+            segment_ordinal: std::cmp::Reverse(segment_ordinal),
+            rank: std::cmp::Reverse(rank),
+            document,
+            coordinate_charge: None,
+        }
+    }
+
+    fn key(
+        &self,
+    ) -> (
+        OrderedFloat,
+        std::cmp::Reverse<usize>,
+        std::cmp::Reverse<usize>,
+    ) {
+        (self.score, self.segment_ordinal, self.rank)
+    }
+}
+
+impl<D> PartialEq for RankedSegmentDoc<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl<D> Eq for RankedSegmentDoc<D> {}
+
+impl<D> Ord for RankedSegmentDoc<D> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl<D> PartialOrd for RankedSegmentDoc<D> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Merge one segment's hits into a bounded best-`limit` heap on
+/// [`RankedSegmentDoc`]'s order.
+///
+/// Both segment searches route through this. They had separate copies of the
+/// loop before, and only one of them was given a tie key -- which left the
+/// Phrase path deciding ties by whichever segment finished first.
+fn merge_segment_hits<D>(
+    candidates: &mut std::collections::BinaryHeap<std::cmp::Reverse<RankedSegmentDoc<D>>>,
+    limit: usize,
+    segment_ordinal: usize,
+    documents: FtsSearchResults<D>,
+    memory: Option<&MemoryReservation>,
+    scored: impl Fn(&D) -> &ScoredDoc,
+) -> Result<()> {
+    let (documents, segment_memory) = documents.into_parts();
+    for (rank, document) in documents.into_iter().enumerate() {
+        let doc = scored(&document);
+        let coordinate_bytes = doc.doc_index.capacity() * size_of::<u32>();
+        let mut document = RankedSegmentDoc::new(segment_ordinal, rank, doc.score, document);
+        let coordinate_memory = segment_memory
+            .reservation()
+            .filter(|_| coordinate_bytes > 0);
+        if candidates.len() < limit {
+            reserve_heap(candidates, memory)?;
+        } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
+            candidates.pop();
+        } else {
+            drop(document);
+            if let Some(reservation) = coordinate_memory {
+                reservation.shrink(coordinate_bytes);
+            }
+            continue;
+        }
+        // The coordinate Vec moves into the heap. Its existing reservation
+        // follows it, while the segment's Vec still owns its own capacity.
+        document.coordinate_charge =
+            coordinate_memory.map(|reservation| reservation.split(coordinate_bytes));
+        candidates.push(std::cmp::Reverse(document));
+    }
+    Ok(())
+}
+
+// Erase the individual search future before combining it with the executor's
+// stream so its Send bound is checked where it owns the segment inputs.
+pub(super) type SegmentSearch<D = ScoredDoc> =
+    BoxFuture<'static, Result<(usize, FtsSearchResults<D>)>>;
+
+#[allow(clippy::too_many_arguments)]
+pub async fn search_prepared_segments(
     indices: &[Arc<InvertedIndex>],
     prepared: Arc<PreparedMatch>,
     pre_filter: Arc<dyn PreFilter>,
-    metrics: Arc<FtsIndexMetrics>,
+    metrics: Arc<dyn MetricsCollector>,
     initial_score_floor: Option<f32>,
     unordered_results: bool,
-) -> Result<Vec<ScoredDoc>> {
-    if indices.len() == 1 {
-        let index = &indices[0];
-        let mut documents = if let Some(initial_score_floor) = initial_score_floor {
-            index
-                .bm25_search_prepared_documents_with_score_floor(
-                    prepared.query.clone(),
-                    prepared.params.clone(),
-                    prepared.operator,
-                    pre_filter,
-                    metrics,
-                    initial_score_floor,
-                )
-                .await?
-        } else {
-            index
-                .bm25_search_prepared_documents(
-                    prepared.query.clone(),
-                    prepared.params.clone(),
-                    prepared.operator,
-                    pre_filter,
-                    metrics,
-                )
-                .await?
-        };
-        if let Some(limit) = prepared.params.limit {
-            documents.truncate(limit);
-        }
-        return Ok(documents);
-    }
-
+    memory: Option<Arc<FtsSearchMemory>>,
+) -> Result<FtsSearchResults<ScoredDoc>> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
-    let mut candidates = std::collections::BinaryHeap::new();
     let searches = indices
         .iter()
-        .map(|index| {
-            let index = Arc::clone(index);
+        .cloned()
+        .enumerate()
+        .map(|(ordinal, index)| -> SegmentSearch {
             let prepared = prepared.clone();
             let pre_filter = pre_filter.clone();
             let metrics = metrics.clone();
+            let memory = memory.clone();
             async move {
-                if let Some(initial_score_floor) = initial_score_floor {
-                    index
-                        .bm25_search_prepared_documents_with_score_floor(
-                            prepared.query.clone(),
-                            prepared.params.clone(),
-                            prepared.operator,
-                            pre_filter,
-                            metrics,
-                            initial_score_floor,
-                        )
-                        .await
-                } else {
-                    index
-                        .bm25_search_prepared_documents(
-                            prepared.query.clone(),
-                            prepared.params.clone(),
-                            prepared.operator,
-                            pre_filter,
-                            metrics,
-                        )
-                        .await
-                }
+                let documents = index
+                    .bm25_search_prepared_documents_with_memory(
+                        prepared.query.clone(),
+                        prepared.params.clone(),
+                        prepared.operator,
+                        pre_filter,
+                        metrics,
+                        initial_score_floor,
+                        memory,
+                    )
+                    .await?;
+                Ok((ordinal, documents))
             }
+            .boxed()
         })
         .collect::<Vec<_>>();
-    let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
-    let mut searches = searches;
+    merge_segment_results(
+        searches.into_iter(),
+        limit,
+        unordered_results,
+        memory.as_deref(),
+        |doc| doc,
+    )
+    .await
+}
 
-    while let Some(documents) = searches.try_next().await? {
-        for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+/// Search each segment using the final tie key, then merge at the original limit.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn search_prepared_segments_with_stable_row_ids(
+    indices: &[Arc<InvertedIndex>],
+    prepared: Arc<PreparedMatch>,
+    pre_filter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    boost: f32,
+    stable_row_id: FtsStableRowIdResolver,
+    pool: Arc<dyn MemoryPool>,
+    memory: Option<Arc<FtsSearchMemory>>,
+) -> Result<FtsSearchResults<ScoredDoc>> {
+    let limit = prepared.params.limit.ok_or_else(|| {
+        Error::internal("stable row ID FTS segment collector requires a bounded limit")
+    })?;
+    if let [index] = indices {
+        return index
+            .bm25_search_prepared_with_stable_row_ids(
+                prepared.query.clone(),
+                prepared.params.clone(),
+                prepared.operator,
+                pre_filter,
+                metrics,
+                boost,
+                stable_row_id,
+                Some(pool),
+                memory,
+                |mut doc, stored| {
+                    doc.row_id = stored;
+                    doc
+                },
+            )
+            .await;
     }
-
-    let documents = if unordered_results {
-        candidates.into_vec()
-    } else {
-        candidates.into_sorted_vec()
-    };
-    Ok(documents
-        .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
-        .collect())
+    let mut searches = Vec::with_capacity(indices.len());
+    for index in indices {
+        let index = Arc::clone(index);
+        let prepared = prepared.clone();
+        let pre_filter = pre_filter.clone();
+        let metrics = metrics.clone();
+        let stable_row_id = stable_row_id.clone();
+        let pool = pool.clone();
+        let memory = memory.clone();
+        let search: BoxFuture<'static, _> = async move {
+            index
+                .bm25_search_prepared_with_stable_row_ids(
+                    prepared.query.clone(),
+                    prepared.params.clone(),
+                    prepared.operator,
+                    pre_filter,
+                    metrics,
+                    boost,
+                    stable_row_id,
+                    Some(pool),
+                    memory,
+                    |doc, stored| (doc, stored),
+                )
+                .await
+        }
+        .boxed();
+        searches.push(search);
+    }
+    let mut searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
+    let mut ranked = FtsRankedDocumentHeap::new(limit, memory.as_deref());
+    while let Some(documents) = searches.try_next().await? {
+        ranked.merge_segment(documents)?;
+    }
+    ranked.into_documents()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,101 +898,167 @@ pub(super) async fn search_segments(
     metrics: Arc<FtsIndexMetrics>,
     base_scorer: Arc<MemBM25Scorer>,
     initial_score_floor: Option<f32>,
-) -> Result<Vec<ScoredDoc>> {
-    if indices.len() == 1 {
-        let index = &indices[0];
-        let mut documents = if let Some(initial_score_floor) = initial_score_floor {
-            index
-                .bm25_search_documents_with_score_floor(
-                    tokens,
-                    params.clone(),
-                    operator,
-                    pre_filter,
-                    metrics,
-                    Some(base_scorer.as_ref()),
-                    initial_score_floor,
-                )
-                .await?
-        } else {
-            index
-                .bm25_search_documents(
-                    tokens,
-                    params.clone(),
-                    operator,
-                    pre_filter,
-                    metrics,
-                    Some(base_scorer.as_ref()),
-                )
-                .await?
-        };
-        if let Some(limit) = params.limit {
-            documents.truncate(limit);
-        }
-        return Ok(documents);
-    }
-
+    memory: Option<Arc<FtsSearchMemory>>,
+) -> Result<FtsSearchResults<ScoredDoc>> {
     let limit = params.limit.unwrap_or(usize::MAX);
-    let mut candidates = std::collections::BinaryHeap::new();
     let searches = indices
         .iter()
-        .map(|index| {
-            let index = Arc::clone(index);
+        .cloned()
+        .enumerate()
+        .map(|(ordinal, index)| -> SegmentSearch {
             let tokens = tokens.clone();
             let params = params.clone();
             let pre_filter = pre_filter.clone();
             let metrics = metrics.clone();
             let base_scorer = base_scorer.clone();
+            let memory = memory.clone();
             async move {
-                if let Some(initial_score_floor) = initial_score_floor {
-                    index
-                        .bm25_search_documents_with_score_floor(
-                            tokens,
-                            params,
-                            operator,
-                            pre_filter,
-                            metrics,
-                            Some(base_scorer.as_ref()),
-                            initial_score_floor,
-                        )
-                        .await
-                } else {
-                    index
-                        .bm25_search_documents(
-                            tokens,
-                            params,
-                            operator,
-                            pre_filter,
-                            metrics,
-                            Some(base_scorer.as_ref()),
-                        )
-                        .await
-                }
+                let documents = index
+                    .bm25_search_documents_with_memory(
+                        tokens,
+                        params,
+                        operator,
+                        pre_filter,
+                        metrics,
+                        Some(&base_scorer),
+                        initial_score_floor,
+                        memory,
+                    )
+                    .await?;
+                Ok((ordinal, documents))
             }
+            .boxed()
         })
         .collect::<Vec<_>>();
-    let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
-    let mut searches = searches;
+    merge_segment_results(
+        searches.into_iter(),
+        limit,
+        false,
+        memory.as_deref(),
+        |doc| doc,
+    )
+    .await
+}
 
-    while let Some(documents) = searches.try_next().await? {
-        for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+pub(super) async fn merge_segment_results<D: Send + 'static>(
+    mut searches: impl ExactSizeIterator<Item = SegmentSearch<D>> + Send,
+    limit: usize,
+    unordered_results: bool,
+    memory: Option<&FtsSearchMemory>,
+    scored: impl Fn(&D) -> &ScoredDoc + Send + Sync,
+) -> Result<FtsSearchResults<D>> {
+    if searches.len() == 1
+        && let Some(search) = searches.next()
+    {
+        let (_, mut documents) = search.await?;
+        documents.rows.truncate(limit);
+        return Ok(documents);
     }
-
-    Ok(candidates
-        .into_sorted_vec()
-        .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
-        .collect())
+    let mut candidates = std::collections::BinaryHeap::new();
+    let heap_memory = memory.map(FtsSearchMemory::reservation);
+    let mut searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
+    while let Some((segment_ordinal, documents)) = searches.try_next().await? {
+        merge_segment_hits(
+            &mut candidates,
+            limit,
+            segment_ordinal,
+            documents,
+            heap_memory.as_ref(),
+            &scored,
+        )?;
+    }
+    let documents = if unordered_results {
+        candidates.into_vec()
+    } else {
+        candidates.into_sorted_vec()
+    };
+    if memory.is_none() {
+        return Ok(FtsSearchResults::unaccounted(
+            documents
+                .into_iter()
+                .map(|std::cmp::Reverse(document)| document.document)
+                .collect(),
+        ));
+    }
+    let mut results = FtsSearchResults::with_capacity(documents.len(), memory)?;
+    for std::cmp::Reverse(document) in documents {
+        if let Some(charge) = document.coordinate_charge {
+            results.retain_allocation(charge)?;
+        }
+        results.rows.push(document.document);
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
 mod tests {
+    #[rstest::rstest]
+    #[case::all(4)]
+    #[case::cutoff_tie(3)]
+    #[tokio::test]
+    async fn multisegment_list_element_moves_coordinate_reservations(#[case] limit: usize) {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use lance_index::scalar::inverted::reserve_bytes;
+
+        const COORDINATE_CAPACITY: usize = 256;
+        let coordinate_bytes = COORDINATE_CAPACITY * size_of::<u32>();
+        let input_bytes = 4 * size_of::<ScoredDoc>();
+        let heap_bytes = 4 * size_of::<RankedSegmentDoc<ScoredDoc>>();
+        let output_bytes = limit * size_of::<ScoredDoc>() + 4 * size_of::<MemoryReservation>();
+        // Both segments can be live when the heap first allocates. Only the
+        // output Vec and its reservation Vec are allocated during the final
+        // handoff. Charging any one coordinate Vec twice exceeds this pool.
+        let budget = 4 * coordinate_bytes + heap_bytes + input_bytes.max(output_bytes);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let make_segment = |ordinal, rows: [(u64, u32, f32); 2]| -> SegmentSearch {
+            let mut docs = Vec::with_capacity(rows.len());
+            for (row_id, coordinate, score) in rows {
+                let mut doc_index = Vec::with_capacity(COORDINATE_CAPACITY);
+                doc_index.push(coordinate);
+                docs.push(ScoredDoc::with_doc_index(row_id, doc_index, score));
+            }
+            let reservation = memory.reservation();
+            reserve_bytes(
+                Some(&reservation),
+                docs.capacity() * size_of::<ScoredDoc>()
+                    + docs
+                        .iter()
+                        .map(|doc| doc.doc_index.capacity() * size_of::<u32>())
+                        .sum::<usize>(),
+            )
+            .unwrap();
+            std::future::ready(Ok((
+                ordinal,
+                FtsSearchResults::from_reserved(docs, Some(reservation)),
+            )))
+            .boxed()
+        };
+        let segments = [
+            make_segment(0, [(40, 7, 4.0), (40, 8, 2.0)]),
+            make_segment(1, [(10, 3, 4.0), (10, 4, 2.0)]),
+        ];
+        let expected = [(40, 7, 4.0_f32), (10, 3, 4.0), (40, 8, 2.0), (10, 4, 2.0)];
+        let results =
+            merge_segment_results(segments.into_iter(), limit, false, Some(&memory), |doc| doc)
+                .await
+                .unwrap();
+        assert_eq!(results.len(), limit);
+        let physical_rows = results.rows.capacity() * size_of::<ScoredDoc>();
+        for (hit, &(row_id, coordinate, score)) in results.iter().zip(&expected[..limit]) {
+            assert_eq!(
+                (hit.row_id, hit.doc_index.as_slice(), hit.score.0.to_bits()),
+                (row_id, &[coordinate][..], score.to_bits())
+            );
+        }
+        assert_eq!(
+            pool.reserved(),
+            physical_rows + limit * coordinate_bytes + 4 * size_of::<MemoryReservation>()
+        );
+        drop(results);
+        assert_eq!(pool.reserved(), 0);
+    }
+
     /// The cheap gate never hides a tie the full check would have found: for
     /// every shape of (count, requested, searched), `cutoff_tie_unresolved`
     /// implies `cutoff_may_be_tied`. Callers skip materializing scores on the
@@ -800,6 +1134,7 @@ mod tests {
             base_id: None,
             files: None,
             clustering_id: None,
+            local_fragment_aliases: Default::default(),
             metadata: Default::default(),
         }
     }

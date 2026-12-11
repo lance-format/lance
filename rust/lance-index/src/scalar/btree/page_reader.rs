@@ -5,10 +5,12 @@ use std::{collections::HashMap, fmt::Debug, pin::Pin, sync::Arc};
 
 use arrow_array::{RecordBatch, cast::AsArray, types::UInt64Type};
 use arrow_schema::Schema;
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
+use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::stream::RecordBatchStream;
 use rangemap::RangeInclusiveMap;
 use tokio::sync::{Mutex, OnceCell};
@@ -24,15 +26,17 @@ use crate::scalar::{IndexReader, IndexStore};
 impl BTreeLookup {
     /// Partition `missing` pages into `(ids_only, full)` for cold page reads.
     ///
-    /// Keeps short `Matches::All` runs sandwiched next to `Matches::Some` pages in
-    /// `full` so contiguous page runs coalesce into a single storage read instead
-    /// of punching holes and multiplying object-store GET requests.
+    /// Keeps short `Matches::All` / `Matches::AllUnknown` runs sandwiched next to
+    /// `Matches::Some` pages in `full` so contiguous page runs coalesce into a
+    /// single storage read instead of punching holes and multiplying object-store
+    /// GET requests.
     pub(super) fn split_ids_only_pages(
         &self,
         mut missing: Vec<Matches>,
         can_project_all_ids: bool,
-    ) -> (Vec<u32>, Vec<Matches>) {
-        // Minimum contiguous `Matches::All` run length worth splitting out when
+        all_pages_include_nulls: bool,
+    ) -> (Vec<Matches>, Vec<Matches>) {
+        // Minimum contiguous ids-only run length worth splitting out when
         // `Matches::Some` pages are also present.
         const MIN_IDS_ONLY_RUN_PAGES: usize = 4;
 
@@ -41,12 +45,14 @@ impl BTreeLookup {
             return (Vec::new(), missing);
         }
 
-        let is_eligible =
-            |m: Matches| matches!(m, Matches::All(page_id) if self.page_has_no_nulls(page_id));
+        let is_eligible = |m: Matches| match m {
+            Matches::All(page_id) => all_pages_include_nulls || self.page_has_no_nulls(page_id),
+            Matches::AllUnknown(_) => true,
+            Matches::Some(_) => false,
+        };
 
         if missing.iter().copied().all(is_eligible) {
-            let ids_only = missing.iter().map(PageQuery::page_id).collect();
-            return (ids_only, Vec::new());
+            return (missing, Vec::new());
         }
 
         let mut ids_only = Vec::new();
@@ -67,7 +73,7 @@ impl BTreeLookup {
                 i += 1;
             }
             if i - start >= MIN_IDS_ONLY_RUN_PAGES {
-                ids_only.extend(missing[start..i].iter().map(PageQuery::page_id));
+                ids_only.extend_from_slice(&missing[start..i]);
             } else {
                 full.extend_from_slice(&missing[start..i]);
             }
@@ -76,21 +82,22 @@ impl BTreeLookup {
     }
 }
 
-/// Read `ids`-only projections for fully-matched, null-free cold BTree pages in
-/// bounded chunks without decoding the `values` column.
+/// Read `ids`-only projections for fully-matched (`Matches::All`) or
+/// all-unknown (`Matches::AllUnknown`) cold BTree pages in bounded chunks
+/// without decoding the `values` column, preserving each page's tag.
 pub(super) async fn read_ids_only_pages(
     page_reader: &LazyIndexReader,
-    page_ids: &[u32],
+    pages: &[Matches],
     batch_size: u64,
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<PageMatches>> {
-    let mut out = Vec::with_capacity(page_ids.len());
-    if page_ids.is_empty() {
+    let mut out = Vec::with_capacity(pages.len());
+    if pages.is_empty() {
         return Ok(out);
     }
     let reader = page_reader.get().await?;
-    for chunk in page_ids.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
-        let batch_numbers: Vec<u64> = chunk.iter().map(|&p| p as u64).collect();
+    for chunk in pages.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
+        let batch_numbers: Vec<u64> = chunk.iter().map(|m| m.page_id() as u64).collect();
         let batches = reader
             .read_record_batches_projected(&batch_numbers, batch_size, Some(&[BTREE_IDS_COLUMN]))
             .await?;
@@ -102,7 +109,8 @@ pub(super) async fn read_ids_only_pages(
                 chunk.len()
             )));
         }
-        for (&page_id, batch) in chunk.iter().zip(batches) {
+        for (&m, batch) in chunk.iter().zip(batches) {
+            let page_id = m.page_id();
             metrics.record_part_load();
             metrics.record_index_cache_miss();
             info!(
@@ -116,21 +124,125 @@ pub(super) async fn read_ids_only_pages(
                 .ok_or_else(|| Error::internal("projected BTree page missing ids column"))?
                 .as_primitive::<UInt64Type>()
                 .clone();
-            out.push(PageMatches::from_all_ids(ids));
+            match m {
+                Matches::All(_) => out.push(PageMatches::from_all_ids(ids)),
+                Matches::AllUnknown(_) => out.push(PageMatches::from_all_ids_as_nulls(ids)),
+                Matches::Some(_) => {
+                    return Err(Error::internal(format!(
+                        "unexpected Matches::Some({page_id}) in ids-only page reader"
+                    )));
+                }
+            }
         }
     }
     Ok(out)
 }
 
+/// Cached remote page-file reader stored in `index_cache` as an independently
+/// weighted entry so retained file metadata and page-scheduler structures stay
+/// strictly bounded by the index cache capacity.
+struct CachedPageFileReader {
+    store: Arc<dyn IndexStore>,
+    reader: Arc<dyn IndexReader>,
+    retained_bytes: usize,
+}
+
+impl std::fmt::Debug for CachedPageFileReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedPageFileReader")
+            .field("store", &self.store)
+            .field("retained_bytes", &self.retained_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CachedPageFileReader {
+    fn try_new(store: Arc<dyn IndexStore>, reader: Arc<dyn IndexReader>) -> Option<Self> {
+        let retained_bytes = reader.retained_size_bytes()?;
+        Some(Self {
+            store,
+            reader,
+            retained_bytes,
+        })
+    }
+}
+
+impl DeepSizeOf for CachedPageFileReader {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.store.deep_size_of_children(context) + self.retained_bytes
+    }
+}
+
+/// Per-index cache key for an opened remote BTree page file.
+///
+/// The cache is already namespaced per index, so keying by `file_name` isolates
+/// both single-file (`page_data.lance`) and range-partitioned
+/// (`part_i_page_file.lance`) readers while letting the cache evict each file
+/// independently.
+struct BTreePageReaderKey<'a> {
+    file_name: &'a str,
+}
+
+impl CacheKey for BTreePageReaderKey<'_> {
+    type ValueType = CachedPageFileReader;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        format!("page-reader-{}", self.file_name).into()
+    }
+
+    fn type_name() -> &'static str {
+        "BTreePageReader"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.btree-page-reader-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_str(self.file_name);
+    }
+}
+
+async fn open_or_reuse_page_file(
+    store: &Arc<dyn IndexStore>,
+    file_name: &str,
+    reader_cache: Option<&WeakLanceCache>,
+) -> Result<Arc<dyn IndexReader>> {
+    let Some(cache) =
+        reader_cache.filter(|cache| cache.is_enabled() && store.can_cache_readers_in(cache))
+    else {
+        return store.open_index_file(file_name).await;
+    };
+
+    let key = BTreePageReaderKey { file_name };
+    if let Some(cached) = cache.get_with_key(&key).await
+        && store.is_same_storage_binding(cached.store.as_ref())
+    {
+        return Ok(cached.reader.clone());
+    }
+
+    // Open on miss or storage-binding rotation. Only admit readers that report
+    // a complete retained-size estimate so legacy readers remain query scoped.
+    let reader = store.open_index_file(file_name).await?;
+    if let Some(entry) = CachedPageFileReader::try_new(store.clone(), reader.clone()) {
+        cache.insert_with_key(&key, Arc::new(entry)).await;
+    }
+    Ok(reader)
+}
+
 /// Lazily opens the BTree page file reader on first miss and shares it across reads.
 ///
 /// If all pages are cached we never open the page file. Once opened, subsequent
-/// callers reuse the initialized reader without acquiring a mutex.
+/// callers reuse the initialized reader without acquiring a mutex. When backed
+/// by a `reader_cache`, remote readers with stable storage bindings are cached
+/// per page file with weighted eviction so cross-query opens reuse them without
+/// pinning unbounded memory in `BTreeIndexState`.
 #[derive(Clone)]
 pub(super) struct LazyIndexReader {
     index_reader: Arc<ReaderCell>,
     store: Arc<dyn IndexStore>,
     ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
+    reader_cache: Option<WeakLanceCache>,
 }
 
 type ReaderCell = OnceCell<Arc<dyn IndexReader>>;
@@ -152,6 +264,20 @@ impl LazyIndexReader {
             index_reader: Arc::new(OnceCell::new()),
             store,
             ranges_to_files,
+            reader_cache: None,
+        }
+    }
+
+    pub(super) fn with_reader_cache(
+        store: Arc<dyn IndexStore>,
+        ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
+        reader_cache: WeakLanceCache,
+    ) -> Self {
+        Self {
+            index_reader: Arc::new(OnceCell::new()),
+            store,
+            ranges_to_files,
+            reader_cache: Some(reader_cache),
         }
     }
 
@@ -163,9 +289,15 @@ impl LazyIndexReader {
                     Ok(Arc::new(LazyRangedIndexReader::new(
                         self.store.clone(),
                         ranges_to_files.clone(),
+                        self.reader_cache.clone(),
                     )) as Arc<dyn IndexReader>)
                 } else {
-                    self.store.open_index_file(BTREE_PAGES_NAME).await
+                    open_or_reuse_page_file(
+                        &self.store,
+                        BTREE_PAGES_NAME,
+                        self.reader_cache.as_ref(),
+                    )
+                    .await
                 }
             })
             .await?;
@@ -179,17 +311,20 @@ struct LazyRangedIndexReader {
     readers: Arc<Mutex<HashMap<String, Arc<ReaderCell>>>>,
     store: Arc<dyn IndexStore>,
     ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
+    reader_cache: Option<WeakLanceCache>,
 }
 
 impl LazyRangedIndexReader {
     fn new(
         store: Arc<dyn IndexStore>,
         ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
+        reader_cache: Option<WeakLanceCache>,
     ) -> Self {
         Self {
             readers: Arc::new(Mutex::new(HashMap::new())),
             store,
             ranges_to_files,
+            reader_cache,
         }
     }
 
@@ -202,7 +337,9 @@ impl LazyRangedIndexReader {
                 .clone()
         };
         let reader = reader_cell
-            .get_or_try_init(|| async { self.store.open_index_file(file_name).await })
+            .get_or_try_init(|| async {
+                open_or_reuse_page_file(&self.store, file_name, self.reader_cache.as_ref()).await
+            })
             .await?;
         Ok(reader.clone())
     }
@@ -371,29 +508,53 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream;
-    use lance_core::{ROW_ADDR, cache::LanceCache, utils::address::RowAddress};
+    use lance_core::{
+        ROW_ADDR,
+        cache::LanceCache,
+        utils::{address::RowAddress, tempfile::TempDir},
+    };
     use lance_file::version::ConcreteFileVersion;
     use lance_io::object_store::ObjectStore;
     use lance_select::RowAddrTreeMap;
     use object_store::path::Path;
+    use rand::{Rng, SeedableRng, rngs::SmallRng};
+    use rstest::rstest;
 
-    use super::super::{BTreeIndex, BTreeLookup, Matches, train_btree_index};
+    use super::super::{BTREE_PAGES_NAME, BTreeIndex, BTreeLookup, Matches, train_btree_index};
     use crate::metrics::LocalMetricsCollector;
     use crate::scalar::{SargableQuery, ScalarIndex, SearchResult, lance_format::LanceIndexStore};
 
+    #[rstest]
+    #[case::memory(false)]
+    #[case::scoped_local(true)]
     #[tokio::test]
-    async fn test_null_heavy_range_reads_projected_pages() {
+    async fn test_null_heavy_range_reads_projected_pages(#[case] scoped_local: bool) {
+        let tempdir = scoped_local.then(TempDir::default);
+        let (object_store, index_dir) = if let Some(tempdir) = &tempdir {
+            let root = tempdir.obj_path();
+            let object_store = Arc::new(ObjectStore::local()).scoped_to(&root).unwrap();
+            (object_store, root)
+        } else {
+            (Arc::new(ObjectStore::memory()), Path::default())
+        };
         let store = Arc::new(LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::memory()),
-            Path::default(),
+            object_store.clone(),
+            index_dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
         ));
         // Eight all-null pages, one mixed page, and a run of fully covered
         // pages between two pages that still need predicate evaluation.
         let null_count = 8_u32 * 16 + 3;
+        // Keep the compressed page file large enough to use a native reader
+        // with the default local block size.
+        let mut rng = SmallRng::seed_from_u64(42);
         let values = std::iter::repeat_n(None, null_count as usize)
-            .chain((0..140).map(|key| Some(format!("{key:03}"))))
+            .chain((0..140).map(|key| {
+                let first: u128 = rng.random();
+                let second: u128 = rng.random();
+                Some(format!("{key:03}-{first:032x}{second:032x}"))
+            }))
             .collect::<Vec<_>>();
         let address = |row: u32| u64::from(RowAddress::new_from_parts(row % 3, row / 3));
         let ids = (0..null_count + 140).map(address).collect::<Vec<_>>();
@@ -405,6 +566,13 @@ mod tests {
         train_btree_index(input, store.as_ref(), 16, None, None)
             .await
             .unwrap();
+        if scoped_local {
+            let pages_size = object_store
+                .size(&index_dir.join(BTREE_PAGES_NAME))
+                .await
+                .unwrap();
+            assert!(pages_size > object_store.block_size() as u64);
+        }
 
         let cache = LanceCache::no_cache();
         let index = BTreeIndex::load(store, None, &cache, true).await.unwrap();
@@ -430,9 +598,10 @@ mod tests {
             "one projected read and one full read"
         );
 
+        assert_eq!(index.page_reader.index_reader.initialized(), !scoped_local);
         let reader = index.page_reader().get().await.unwrap();
         let reused = index.page_reader().get().await.unwrap();
-        assert!(Arc::ptr_eq(&reader, &reused));
+        assert_eq!(Arc::ptr_eq(&reader, &reused), !scoped_local);
         let rebound = index.with_io_buffer_size(1024 * 1024);
         let rebound_reader = rebound.page_reader().get().await.unwrap();
         assert!(!Arc::ptr_eq(&reader, &rebound_reader));
@@ -477,7 +646,8 @@ mod tests {
         }
 
         // Sandwiched short All runs (< 4 contiguous pages) stay in `full` so
-        // contiguous storage reads stay coalesced; long runs (>= 4) split out.
+        // contiguous storage reads stay coalesced; long runs (>= 4) split out,
+        // preserving mixed `All` and `AllUnknown` tags.
         let (ids_only, full) = lookup.split_ids_only_pages(
             vec![
                 Matches::Some(10),
@@ -485,14 +655,23 @@ mod tests {
                 Matches::Some(12),
                 Matches::Some(20),
                 Matches::All(21),
-                Matches::All(22),
+                Matches::AllUnknown(22),
                 Matches::All(23),
-                Matches::All(24),
+                Matches::AllUnknown(24),
                 Matches::Some(25),
             ],
             true,
+            false,
         );
-        assert_eq!(ids_only, vec![21, 22, 23, 24]);
+        assert_eq!(
+            ids_only,
+            vec![
+                Matches::All(21),
+                Matches::AllUnknown(22),
+                Matches::All(23),
+                Matches::AllUnknown(24),
+            ]
+        );
         assert_eq!(
             full,
             vec![
@@ -506,14 +685,20 @@ mod tests {
 
         // When every missing page is eligible, all go to `ids_only` even if < 4.
         let (all_ids, no_full) =
-            lookup.split_ids_only_pages(vec![Matches::All(5), Matches::All(2)], true);
-        assert_eq!(all_ids, vec![2, 5]);
+            lookup.split_ids_only_pages(vec![Matches::All(5), Matches::AllUnknown(2)], true, false);
+        assert_eq!(all_ids, vec![Matches::AllUnknown(2), Matches::All(5)]);
         assert!(no_full.is_empty());
 
-        // Pages containing nulls stay in `full` even when marked `Matches::All`.
+        // Pages containing nulls stay in `full` when marked `Matches::All` unless
+        // `all_pages_include_nulls` is true (e.g. unbounded Range).
         let (no_null_ids, has_null_full) =
-            lookup.split_ids_only_pages(vec![Matches::All(1), Matches::All(2)], true);
+            lookup.split_ids_only_pages(vec![Matches::All(1), Matches::All(2)], true, false);
         assert!(no_null_ids.is_empty());
         assert_eq!(has_null_full, vec![Matches::All(1), Matches::All(2)]);
+
+        let (unbounded_ids, unbounded_full) =
+            lookup.split_ids_only_pages(vec![Matches::All(1), Matches::All(2)], true, true);
+        assert_eq!(unbounded_ids, vec![Matches::All(1), Matches::All(2)]);
+        assert!(unbounded_full.is_empty());
     }
 }

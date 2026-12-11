@@ -194,14 +194,8 @@ async fn can_use_binary_copy_current(
             }
 
             // check file global buffer
-            let object_store = match data_file.base_id {
-                Some(base_id) => dataset.object_store(Some(base_id)).await?,
-                None => dataset.state.object_store.clone(),
-            };
-            let full_path = dataset
-                .data_file_dir(data_file)?
-                .clone()
-                .join(data_file.path.as_str());
+            let (object_store, full_path) =
+                dataset.view().resolve_data_file_location(data_file).await?;
             let scan_scheduler = ScanScheduler::new(
                 object_store.clone(),
                 SchedulerConfig::max_bandwidth(&object_store),
@@ -403,7 +397,7 @@ pub(super) async fn resolve_rewrite_output_base(
     Ok(TargetBaseInfo {
         base_id,
         object_store: dataset.object_store(Some(base_id)).await?,
-        base_dir: base.extract_path(dataset.state.session.store_registry())?,
+        base_dir: dataset.view().blob_base_path(Some(base_id))?,
         is_dataset_root: base.is_dataset_root,
     })
 }
@@ -1028,12 +1022,24 @@ async fn compute_row_lineage(
     for (index, frag) in old_fragments.iter().enumerate() {
         if let Some(deletion_file) = &frag.deletion_file {
             let deletions = read_table_deletion_file(dataset, frag.id, deletion_file).await?;
-
-            let mut new_seq = old_sequences[index].as_ref().clone();
-            new_seq.mask(deletions.to_sorted_iter())?;
-            old_sequences[index] = Arc::new(new_seq);
-            old_created_at_sequences[index].mask(deletions.to_sorted_iter())?;
-            old_last_updated_sequences[index].mask(deletions.to_sorted_iter())?;
+            match deletions.as_ref() {
+                lance_core::utils::deletion::DeletionVector::NoDeletions => {}
+                lance_core::utils::deletion::DeletionVector::Bitmap(bitmap) => {
+                    let mut new_seq = old_sequences[index].as_ref().clone();
+                    new_seq.mask(bitmap.iter())?;
+                    old_sequences[index] = Arc::new(new_seq);
+                    old_created_at_sequences[index].mask(bitmap.iter())?;
+                    old_last_updated_sequences[index].mask(bitmap.iter())?;
+                }
+                lance_core::utils::deletion::DeletionVector::Set(_) => {
+                    let sorted: Vec<u32> = deletions.to_sorted_iter().collect();
+                    let mut new_seq = old_sequences[index].as_ref().clone();
+                    new_seq.mask(sorted.iter().copied())?;
+                    old_sequences[index] = Arc::new(new_seq);
+                    old_created_at_sequences[index].mask(sorted.iter().copied())?;
+                    old_last_updated_sequences[index].mask(sorted.iter().copied())?;
+                }
+            }
         }
     }
 

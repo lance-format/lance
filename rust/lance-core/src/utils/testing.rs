@@ -4,10 +4,10 @@
 //! Testing utilities
 
 use crate::Result;
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use lance_derive::async_trait;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,

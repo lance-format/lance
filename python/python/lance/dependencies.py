@@ -236,8 +236,10 @@ def _is_pydantic_base_model_class(obj: Any) -> bool:
     return isinstance(obj, type) and issubclass(obj, BaseModel)
 
 
-def model_to_dict(obj: Any) -> dict[str, Any]:
-    data = obj.model_dump() if hasattr(obj, "model_dump") else obj.dict()
+def model_to_dict(obj: Any, *, use_field_names: bool = False) -> dict[str, Any]:
+    """Dump a model using its serialization settings or its declared field names."""
+    dump = obj.model_dump if hasattr(obj, "model_dump") else obj.dict
+    data = dump(by_alias=False) if use_field_names else dump()
     return _enum_values(data)
 
 

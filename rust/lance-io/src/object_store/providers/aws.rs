@@ -38,13 +38,12 @@ use object_store::{
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
 
-use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, MutationBackend,
     ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
     dynamic_credentials::{NamespaceCredentialsProvider, build_dynamic_credential_provider},
     throttle::{
-        AimdThrottleConfig, AimdThrottleState, Transport, cloud_http_connector,
+        AimdThrottleConfig, AimdThrottleState, ThrottleDefaults, Transport, cloud_http_connector,
         reject_http_connector_for_opendal, shared_throttle_state, with_throttling,
     },
 };
@@ -59,7 +58,7 @@ pub(in crate::object_store) use multipart_update::{
     ConditionalUpdate, MultipartUpdate, conditional_operator,
 };
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::{configure_opendal_transport, finish_opendal_store};
 
 #[derive(Default, Debug)]
 pub struct AwsStoreProvider;
@@ -137,18 +136,38 @@ impl ResolvedS3StorageOptions {
         effective_s3_endpoint(&self.options)
     }
 
-    fn throttle_defaults(&self, is_s3_express: bool, use_opendal: bool) -> AimdThrottleConfig {
+    fn throttle_defaults(&self, is_s3_express: bool, use_opendal: bool) -> ThrottleDefaults {
         let defaults = AimdThrottleConfig::default();
-        if is_s3_express || use_opendal || self.effective_endpoint().is_some() {
-            return defaults;
+        if use_opendal || self.effective_endpoint().is_some() {
+            return ThrottleDefaults::from(defaults);
+        }
+        if is_s3_express {
+            // AWS S3 Express One Zone directory buckets sustain up to 200,000
+            // GET/HEAD and 100,000 PUT/DELETE requests/s per bucket without
+            // prefix sharding. Keep write, delete, and list on the conservative
+            // defaults (burst 100, initial 2,000, max 10,000), give reads a
+            // 250-request burst buffer for parallel cold reads, and ramp reads
+            // from 5,000 to 20,000 requests/s (+2,000 per healthy 1 s window).
+            // Read AIMD observes post-SDK-retry outcomes per 1 s window.
+            return ThrottleDefaults::from(
+                defaults.with_read_aimd(
+                    AimdConfig::default()
+                        .with_initial_rate(5_000.0)
+                        .with_additive_increment(2_000.0)
+                        .with_max_rate(20_000.0),
+                ),
+            )
+            .with_read_burst_capacity(250);
         }
         // A bucket may spread reads across several partitioned prefixes. Keep
         // the initial pressure per process and let healthy windows probe above
         // the single-prefix request rate. A throttled window halves the rate.
-        defaults.with_read_aimd(
-            AimdConfig::default()
-                .with_additive_increment(600.0)
-                .with_max_rate(20_000.0),
+        ThrottleDefaults::from(
+            defaults.with_read_aimd(
+                AimdConfig::default()
+                    .with_additive_increment(600.0)
+                    .with_max_rate(20_000.0),
+            ),
         )
     }
 
@@ -300,14 +319,16 @@ impl AwsStoreProvider {
         // OpenDAL's RetryLayer takes ownership of the writer during write/close.
         // Cancellation would leave no writer to abort. Both handles share the
         // same service and HTTP client; staged parts retry at the transport.
-        let conditional =
-            conditional_operator(&finish_opendal_operator(operator.clone(), 0), retries);
-        let operator = finish_opendal_operator(operator, retries);
-        Ok(Arc::new(OpendalStore::new_s3(operator, conditional)) as Arc<dyn OSObjectStore>)
+        let conditional = conditional_operator(
+            &configure_opendal_transport(operator.clone(), false),
+            retries,
+        );
+        let store = finish_opendal_store(operator, retries).with_s3_conditionals(conditional);
+        Ok(Arc::new(store) as Arc<dyn OSObjectStore>)
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for AwsStoreProvider {
     async fn new_store(
         &self,
@@ -381,6 +402,8 @@ impl ObjectStoreProvider for AwsStoreProvider {
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
+            native_s3_lister_backend: (!use_opendal && !is_s3_express)
+                .then(|| Arc::downgrade(&inner)),
             mutation_backend: update_conditions.then(|| {
                 let kind = if use_opendal {
                     MutationBackend::OpenDalS3
@@ -389,13 +412,17 @@ impl ObjectStoreProvider for AwsStoreProvider {
                 };
                 (kind, Arc::downgrade(&inner))
             }),
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme: String::from(base_path.scheme()),
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts,
             list_is_lexically_ordered: !is_s3_express,
@@ -796,7 +823,7 @@ fn to_system_time(time: std::time::SystemTime) -> SystemTime {
     UNIX_EPOCH + duration_since_epoch
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CredentialProvider for AwsCredentialAdapter {
     type Credential = ObjectStoreAwsCredential;
 
@@ -1057,6 +1084,13 @@ mod tests {
         .await
         .unwrap();
 
+        assert!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let (bytes, version) = store.read_for_update(&path).await.unwrap().unwrap();
         assert_eq!(bytes.as_ref(), b"old");
         assert_eq!(version.e_tag.as_deref(), Some(old_etag));
@@ -1146,7 +1180,7 @@ mod tests {
         called: AtomicBool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CredentialProvider for MockAwsCredentialsProvider {
         type Credential = ObjectStoreAwsCredential;
 
@@ -1690,19 +1724,53 @@ mod tests {
     fn test_s3_read_rate_defaults() {
         let native = ResolvedS3StorageOptions::new(HashMap::new(), None, None).unwrap();
         let defaults = native.throttle_defaults(false, false);
+        assert_eq!(defaults.read_burst_capacity, None);
         assert_eq!(
-            defaults.read.initial_rate,
+            defaults.config.burst_capacity,
+            AimdThrottleConfig::default().burst_capacity
+        );
+        assert_eq!(
+            defaults.config.read.initial_rate,
             AimdConfig::default().initial_rate
         );
-        assert_eq!(defaults.read.additive_increment, 600.0);
-        assert_eq!(defaults.read.max_rate, 20_000.0);
-        for category in [defaults.write, defaults.delete, defaults.list] {
+        assert_eq!(defaults.config.read.additive_increment, 600.0);
+        assert_eq!(defaults.config.read.max_rate, 20_000.0);
+        for category in [
+            defaults.config.write,
+            defaults.config.delete,
+            defaults.config.list,
+        ] {
+            assert_eq!(category.initial_rate, AimdConfig::default().initial_rate);
             assert_eq!(
                 category.additive_increment,
                 AimdConfig::default().additive_increment
             );
             assert_eq!(category.max_rate, AimdConfig::default().max_rate);
         }
+
+        // Native AWS S3 Express One Zone raises only read defaults and read burst.
+        let express = native.throttle_defaults(true, false);
+        assert_eq!(express.read_burst_capacity, Some(250));
+        assert_eq!(
+            express.config.burst_capacity,
+            AimdThrottleConfig::default().burst_capacity
+        );
+        assert_eq!(express.config.read.initial_rate, 5_000.0);
+        assert_eq!(express.config.read.additive_increment, 2_000.0);
+        assert_eq!(express.config.read.max_rate, 20_000.0);
+        for category in [
+            express.config.write,
+            express.config.delete,
+            express.config.list,
+        ] {
+            assert_eq!(category.initial_rate, AimdConfig::default().initial_rate);
+            assert_eq!(
+                category.additive_increment,
+                AimdConfig::default().additive_increment
+            );
+            assert_eq!(category.max_rate, AimdConfig::default().max_rate);
+        }
+
         let custom = ResolvedS3StorageOptions::new(
             HashMap::from([(
                 AmazonS3ConfigKey::Endpoint,
@@ -1712,16 +1780,29 @@ mod tests {
             None,
         )
         .unwrap();
-        for config in [
-            native.throttle_defaults(true, false),
+        for defaults in [
             native.throttle_defaults(false, true),
+            native.throttle_defaults(true, true),
             custom.throttle_defaults(false, false),
+            custom.throttle_defaults(true, false),
         ] {
+            assert_eq!(defaults.read_burst_capacity, None);
             assert_eq!(
-                config.read.additive_increment,
+                defaults.config.burst_capacity,
+                AimdThrottleConfig::default().burst_capacity
+            );
+            assert_eq!(
+                defaults.config.read.initial_rate,
+                AimdConfig::default().initial_rate
+            );
+            assert_eq!(
+                defaults.config.read.additive_increment,
                 AimdConfig::default().additive_increment
             );
-            assert_eq!(config.read.max_rate, AimdConfig::default().max_rate);
+            assert_eq!(
+                defaults.config.read.max_rate,
+                AimdConfig::default().max_rate
+            );
         }
     }
 
@@ -1942,7 +2023,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl StorageOptionsProvider for MockStorageOptionsProvider {
         async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
             let count = {

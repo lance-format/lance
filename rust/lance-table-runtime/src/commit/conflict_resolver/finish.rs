@@ -61,7 +61,7 @@ impl<'a> TransactionRebase<'a> {
             // An action set needs no rewriting to move to a newer version: its
             // minted ids are allocated when the actions are applied, against
             // whichever manifest they land on, and its committed references
-            // name coordinates that do not move.
+            // name parts that do not move.
             | Operation::CompositeOperation(_) => Ok(self.transaction),
             Operation::Unknown { .. } => Err(Error::not_supported(format!(
                 "Transaction {} has an operation written by a newer version of Lance \
@@ -189,10 +189,11 @@ impl<'a> TransactionRebase<'a> {
 
                     // Make sure this is available in the cache for future conflict resolution.
                     if let Some(deletion_file) = &new_deletion_file {
-                        let key = crate::caches::DeletionFileKey {
-                            fragment_id: *fragment_id,
+                        let key = crate::caches::DeletionFileKey::try_new(
+                            *fragment_id,
                             deletion_file,
-                        };
+                            &dataset.manifest.base_paths,
+                        )?;
                         dataset
                             .state
                             .metadata_cache
@@ -432,6 +433,31 @@ impl<'a> TransactionRebase<'a> {
                 if let Some(moved) = &read.moved_files {
                     keep_unmoved_rewrites(&mut rewrites, dataset.fragments(), moved);
                 }
+                // A restore can remove or bring back an overlay without
+                // changing any base file. The query path only masks overlays
+                // committed after the build.
+                let read_version = self.transaction.read_version;
+                let historical_overlays = dataset
+                    .fragments()
+                    .iter()
+                    .filter(|fragment| {
+                        fragment
+                            .overlays
+                            .iter()
+                            .any(|overlay| overlay.committed_version <= read_version)
+                    })
+                    .map(|fragment| fragment.id)
+                    .collect::<HashSet<_>>();
+                let current = dataset.view();
+                rewrites.extend(read.fragments.iter().filter_map(|before| {
+                    if before.overlays.is_empty() && !historical_overlays.contains(&before.id) {
+                        return None;
+                    }
+                    let after = current.find_fragment(before.id)?;
+                    let mut fields = missing_overlay_fields(before, after, read_version);
+                    fields.extend(missing_overlay_fields(after, before, read_version));
+                    (!fields.is_empty()).then_some((before.id, fields))
+                }));
                 Transaction::withdraw_in_place_rewrites(
                     new_indices,
                     rewrites,
@@ -840,6 +866,35 @@ async fn read_fragment_deletion_bitmap(
         }
         None => Ok(RoaringBitmap::new()),
     }
+}
+
+/// Fields supplied by an overlay at or before the build version whose data is
+/// missing from the other snapshot. Tombstones preserve other field positions.
+fn missing_overlay_fields(source: &Fragment, other: &Fragment, read_version: u64) -> Vec<u32> {
+    let mut missing = Vec::new();
+    for overlay in source
+        .overlays
+        .iter()
+        .filter(|overlay| overlay.committed_version <= read_version)
+    {
+        let file = &overlay.data_file;
+        let matching = other.overlays.iter().find(|candidate| {
+            candidate.committed_version == overlay.committed_version
+                && candidate.data_file.path == file.path
+                && candidate.data_file.base_id == file.base_id
+                && candidate.data_file.column_indices == file.column_indices
+                && candidate.data_file.file_major_version == file.file_major_version
+                && candidate.data_file.file_minor_version == file.file_minor_version
+                && candidate.coverage == overlay.coverage
+        });
+        missing.extend(file.fields.iter().enumerate().filter_map(|(pos, &field)| {
+            let field_id = u32::try_from(field).ok()?;
+            let retained =
+                matching.is_some_and(|overlay| overlay.data_file.fields.get(pos) == Some(&field));
+            (!retained).then_some(field_id)
+        }));
+    }
+    missing
 }
 
 /// Drop from `rewrites` (`Transaction::merge_rewritten_fields` against the read

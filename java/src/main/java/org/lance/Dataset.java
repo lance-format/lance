@@ -93,8 +93,10 @@ import java.util.stream.Collectors;
  *
  * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
  * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
- * and scale, and writing data that declares a Decimal32 or Decimal64 field throws {@link
- * UnsupportedOperationException} (https://github.com/lance-format/lance/issues/11681).
+ * and scale. Appending to an existing dataset, merge insert, and fragment column updates accept
+ * Decimal128 values for top-level Decimal32 and Decimal64 columns of the same scale. A value
+ * outside the target precision throws {@link IllegalArgumentException}. Input data that declares a
+ * Decimal32 or Decimal64 field throws {@link UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
   static {
@@ -476,23 +478,26 @@ public class Dataset implements Closeable {
     if (effectiveSession == null && options.getSession().isPresent()) {
       effectiveSession = options.getSession().get();
     }
-    long sessionHandle = effectiveSession != null ? effectiveSession.getNativeHandle() : 0;
-
-    Dataset dataset =
-        openNative(
-            path,
-            options.getVersion(),
-            options.getRef(),
-            options.getBlockSize(),
-            options.getIndexCacheSizeBytes(),
-            options.getMetadataCacheSizeBytes(),
-            options.getStorageOptions(),
-            baseStoreParams,
-            options.getSerializedManifest(),
-            sessionHandle,
-            namespaceClient,
-            tableId,
-            namespaceClientManagedVersioning);
+    Dataset dataset;
+    // Pin the session so a concurrent close() cannot free the handle during the native call.
+    try (Session pinnedSession = effectiveSession == null ? null : effectiveSession.pin()) {
+      long sessionHandle = pinnedSession != null ? pinnedSession.getNativeHandle() : 0;
+      dataset =
+          openNative(
+              path,
+              options.getVersion(),
+              options.getRef(),
+              options.getBlockSize(),
+              options.getIndexCacheSizeBytes(),
+              options.getMetadataCacheSizeBytes(),
+              options.getStorageOptions(),
+              baseStoreParams,
+              options.getSerializedManifest(),
+              sessionHandle,
+              namespaceClient,
+              tableId,
+              namespaceClientManagedVersioning);
+    }
     dataset.separateDerivedAllocators = selfManagedAllocator;
     if (selfManagedAllocator) {
       dataset.ownAllocator(allocator == null ? new RootAllocator(Long.MAX_VALUE) : allocator);
@@ -2022,6 +2027,22 @@ public class Dataset implements Closeable {
   private native FragmentStatistics nativeGetFragmentStatistics();
 
   /**
+   * Get per-fragment physical row counts, base data-file sizes, and row slicing eligibility for
+   * scan planning. Like {@link #getFragmentStatistics()}, this reads only the open snapshot's
+   * metadata and returns arrays in manifest order.
+   *
+   * @return planning statistics including the basic fragment statistics from the same snapshot
+   */
+  public FragmentPlanningStatistics getFragmentPlanningStatistics() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetFragmentPlanningStatistics();
+    }
+  }
+
+  private native FragmentPlanningStatistics nativeGetFragmentPlanningStatistics();
+
+  /**
    * Get per-fragment column-layout statistics for this dataset version: how many data files hold a
    * column of the schema, each file's size and schema field count, the share of dead field slots,
    * and how many overlay files each fragment carries. Only manifest metadata is read.
@@ -2861,8 +2882,65 @@ public class Dataset implements Closeable {
 
   private native Map<String, String> nativeGetTableMetadata();
 
+  /**
+   * Get the clustering definitions recorded in the manifest of this version.
+   *
+   * <p>Change them with {@link CommitBuilder#clusteringDefinitions(List)}.
+   *
+   * @return the clustering definitions, in manifest order; empty if the table has none
+   */
+  public List<ClusteringDefinition> getClusteringDefinitions() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetClusteringDefinitions();
+    }
+  }
+
+  private native List<ClusteringDefinition> nativeGetClusteringDefinitions();
+
+  /**
+   * Get the highest clustering definition id ever allocated in this table's lineage.
+   *
+   * <p>A new definition takes an id above this value. Ids are never reused, so the value stays when
+   * definitions are removed.
+   *
+   * @return the highest allocated clustering id, within the unsigned 32-bit range; 0 if the table
+   *     never had a definition
+   */
+  public long getMaxClusteringId() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetMaxClusteringId();
+    }
+  }
+
+  private native long nativeGetMaxClusteringId();
+
   /** Tag operations of the dataset. */
   public class Tags {
+
+    /**
+     * Observe a canonical tag for a later generation-checked update. Supported by native memory,
+     * supported Unix filesystems, and native GCS and Azure stores using the default HTTP transport.
+     * Local writers must use Lance's inode coordination. Cloud updates must fit the single PUT
+     * threshold (LANCE_INITIAL_UPLOAD_SIZE). Keep the observation in a try-with-resources block to
+     * release any local file descriptor.
+     *
+     * <pre>{@code
+     * try (TagSnapshot release = dataset.tags().observe("release")) {
+     *   if (release.getContents().getVersion() == 1) {
+     *     release.update(Ref.ofMain(2));
+     *   }
+     * }
+     * }</pre>
+     */
+    public TagSnapshot observe(String tag) {
+      Preconditions.checkNotNull(tag, "tag");
+      try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+        Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+        return nativeObserveTag(tag);
+      }
+    }
 
     /**
      * Create a new tag on the default branch. This is left for compatibility. We should use {@link
@@ -3241,6 +3319,8 @@ public class Dataset implements Closeable {
   private native void nativeDeleteTag(String tag);
 
   private native void nativeUpdateTag(String tag, Ref ref);
+
+  private native TagSnapshot nativeObserveTag(String tag);
 
   private native void nativeReplaceTagMetadata(String tag, Map<String, String> metadata);
 

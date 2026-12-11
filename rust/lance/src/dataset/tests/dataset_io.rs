@@ -12,13 +12,14 @@ use std::time::Duration;
 use std::vec;
 
 use super::dataset_common::{create_file, require_send};
+use super::dataset_versioning::FixedMemoryStoreProvider;
 
 use crate::dataset::WriteDestination;
 use crate::dataset::WriteMode::Overwrite;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
-use crate::dataset::transaction::Operation;
+use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
 use crate::dataset::{
     DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
@@ -382,16 +383,28 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
     let base = BasePath::new(1, base_uri, Some("base".to_string()), true);
     dataset.add_bases(vec![base.clone()], None).await.unwrap();
 
-    // Reopen with a single flat storage options map carrying base-scoped
-    // entries (`base_<id>.<key>`) next to shared defaults.
+    // External bases receive the caller's independently scoped options.
+    let scoped_params = ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            HashMap::from([
+                ("shared_option".to_string(), "shared".to_string()),
+                (
+                    "base_1.scoped_option".to_string(),
+                    "base1-value".to_string(),
+                ),
+            ]),
+        ))),
+        ..Default::default()
+    };
     let dataset = DatasetBuilder::from_uri(uri)
-        .with_storage_options(HashMap::from([
-            ("shared_option".to_string(), "shared".to_string()),
-            (
-                "base_1.scoped_option".to_string(),
-                "base1-value".to_string(),
-            ),
-        ]))
+        .with_storage_options(HashMap::from([(
+            "shared_option".to_string(),
+            "shared".to_string(),
+        )]))
+        .with_base_store_params(
+            &base.path,
+            scoped_params.scoped_to_base(Some(1)).into_owned(),
+        )
         .load()
         .await
         .unwrap();
@@ -510,6 +523,107 @@ async fn test_create_data_file_uses_base_object_store() {
 
     assert_eq!(data_file.base_id, Some(base.id));
     assert!(tracker.incremental_stats().read_iops > 0);
+}
+
+#[tokio::test]
+async fn test_native_data_file_path_scan_and_cleanup() {
+    check_data_file_path_scan_and_cleanup(ObjectStore::memory(), false).await;
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn test_opendal_data_file_path_scan_and_cleanup() {
+    check_data_file_path_scan_and_cleanup(ObjectStore::opendal_memory_for_test(), true).await;
+}
+
+async fn check_data_file_path_scan_and_cleanup(store: ObjectStore, opendal: bool) {
+    let store = Arc::new(store);
+    let session = Arc::new(Session::default());
+    session
+        .store_registry()
+        .insert("memory", Arc::new(FixedMemoryStoreProvider(store.clone())));
+    let uri = "memory:///table";
+    let input = arrow_array::record_batch!(("id", Int32, [0, 1])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+        uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let nested = Path::parse("table/data/shard/part.lance").unwrap();
+    let flat = if opendal {
+        Path::parse("table/data/shard%252Fpart.lance").unwrap()
+    } else {
+        Path::parse("table/data/shard%2Fpart.lance").unwrap()
+    };
+    for (path, value) in [(&nested, 11), (&flat, 22)] {
+        let batch = arrow_array::record_batch!(("id", Int32, [value])).unwrap();
+        let mut writer = lance_file::versions::v2_2::create_writer(
+            store.create(path).await.unwrap(),
+            dataset.schema().clone(),
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+    }
+    let sidecar = Path::from("table/data/part/00000000000000000000000000000000.blob");
+    store.put(&sidecar, b"sidecar contents").await.unwrap();
+    let (live, orphan, value) = if opendal {
+        (&nested, &flat, 11)
+    } else {
+        (&flat, &nested, 22)
+    };
+    let file = dataset
+        .create_data_file("shard/part.lance", None)
+        .await
+        .unwrap();
+    assert_eq!(file.path, "shard/part.lance");
+    assert_eq!(
+        dataset.resolve_data_file_location(&file).await.unwrap().1,
+        *live
+    );
+    let read_version = dataset.version_id();
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(Transaction::new(
+            read_version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(0, file)],
+                data_change: true,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut dataset = DatasetBuilder::from_uri(uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+    let expected = arrow_array::record_batch!(("id", Int32, [value, 1])).unwrap();
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+    dataset
+        .cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
+        .await
+        .unwrap();
+    assert!(store.exists(live).await.unwrap());
+    assert!(!store.exists(orphan).await.unwrap());
+    assert!(store.exists(&sidecar).await.unwrap());
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+
+    let version = dataset.version_id();
+    let cloned = dataset
+        .deep_clone("memory:///clone", version, None)
+        .await
+        .unwrap();
+    assert_eq!(cloned.scan().try_into_batch().await.unwrap(), expected);
 }
 
 #[tokio::test]
@@ -963,7 +1077,7 @@ impl std::fmt::Display for DelayedDeletionReadStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for DelayedDeletionReadStore {
     async fn put_opts(
         &self,
@@ -1133,6 +1247,7 @@ async fn test_shallow_clone_reuses_base_object_store() {
 
     let fresh = DatasetBuilder::from_uri(&clone_uri)
         .with_session(Arc::new(Session::default()))
+        .with_base_store_params(&source_uri, Default::default())
         .load()
         .await
         .unwrap();
@@ -1147,7 +1262,7 @@ async fn test_shallow_clone_reuses_base_object_store() {
     assert_eq!(
         registry_attempts(&fresh) - attempts_before,
         1,
-        "concurrent resolutions must resolve the store exactly once"
+        "concurrent resolutions must resolve the scoped store exactly once"
     );
 
     // A caller can derive wrapper-scoped datasets by applying the same shared
@@ -1251,7 +1366,7 @@ async fn test_base_files_share_one_scheduler_per_scan() {
 }
 
 #[rstest]
-#[case::dataset_defaults(false)]
+#[case::legacy_opt_in(false)]
 #[case::source_bindings(true)]
 #[tokio::test]
 async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: bool) {
@@ -1263,12 +1378,13 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
 
     let mut source = write_multi_fragment_source(&source_uri).await;
     let cloned = tag_and_shallow_clone(&mut source, &clone_uri).await;
-    // Reopening without runtime source bindings exercises dataset-level fallback params.
+    // Compatibility reads without an explicit source binding use independent options.
     let mut cloned = if has_source_bindings {
         cloned
     } else {
         DatasetBuilder::from_uri(&clone_uri)
             .with_session(cloned.session.clone())
+            .with_allow_external_blob_outside_bases(true)
             .load()
             .await
             .unwrap()
@@ -1288,21 +1404,9 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
     assert_eq!(
         registry_attempts(&rebound) - attempts_before,
         1,
-        "changed store params must invalidate the dataset's base store cache"
+        "rebinding must revalidate and resolve the base store"
     );
-    assert_eq!(
-        Arc::ptr_eq(&store, &rebound_store),
-        has_source_bindings,
-        "explicit source bindings must take precedence over changed dataset defaults"
-    );
-    assert_eq!(
-        rebound_store.block_size(),
-        if has_source_bindings {
-            store.block_size()
-        } else {
-            32 * 1024
-        }
-    );
+    assert_eq!(rebound_store.block_size(), store.block_size());
 
     cloned.delete("id = 0").await.unwrap();
     let attempts_before = registry_attempts(&cloned);
@@ -1334,7 +1438,7 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
     assert_eq!(
         registry_attempts(&with_extra) - attempts_before,
         1,
-        "base_paths changes must reset the cache and re-resolve the store"
+        "base changes must re-resolve the store"
     );
 }
 
@@ -1383,7 +1487,7 @@ async fn test_object_store_uses_runtime_base_store_params() {
     };
 
     let dataset = DatasetBuilder::from_uri(uri)
-        .with_store_params(default_store_params)
+        .with_base_store_params(&base_b.path, default_store_params)
         .with_base_store_params(&base_a.path, base_a_store_params)
         .load()
         .await
@@ -2682,16 +2786,17 @@ async fn test_deep_clone(
     let branch_root = branch.table_state.base.clone();
     let dst_root = cloned_dataset.table_state.base.clone();
 
+    let destination_store = &cloned_dataset.table_state.object_store;
     let src_data = count_files(store, &src_root, "data").await;
-    let dst_data = count_files(store, &dst_root, "data").await;
+    let dst_data = count_files(destination_store, &dst_root, "data").await;
     assert_eq!(src_data, dst_data);
 
     let src_idx = count_files(store, &branch_root, "_indices").await;
-    let dst_idx = count_files(store, &dst_root, "_indices").await;
+    let dst_idx = count_files(destination_store, &dst_root, "_indices").await;
     assert_eq!(src_idx, dst_idx);
 
     let src_del = count_files(store, &branch_root, "_deletions").await;
-    let dst_del = count_files(store, &dst_root, "_deletions").await;
+    let dst_del = count_files(destination_store, &dst_root, "_deletions").await;
     assert_eq!(src_del, dst_del);
 
     // Validate index exists in cloned dataset
@@ -2733,7 +2838,7 @@ async fn test_deep_clone(
         )
         .await
         .unwrap();
-    let store = branch.table_state.object_store.as_ref();
+    let store = cloned_dataset.table_state.object_store.as_ref();
     let dst_root = cloned_dataset.table_state.base.clone();
 
     // Validate target dataset rows
@@ -3305,7 +3410,7 @@ struct RotatingStorageOptionsProvider {
     fetches: Arc<AtomicUsize>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl StorageOptionsProvider for RotatingStorageOptionsProvider {
     async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
@@ -3329,7 +3434,7 @@ struct CredentialCheckingProvider {
     expired: Arc<AtomicBool>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for CredentialCheckingProvider {
     async fn new_store(
         &self,
@@ -3395,7 +3500,7 @@ impl std::fmt::Display for CredentialCheckingStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for CredentialCheckingStore {
     async fn put_opts(
         &self,
@@ -3624,7 +3729,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Reusable dataset writer with configurable mode
     async fn write_dataset(
-        uri: &str,
+        dest: impl Into<WriteDestination<'_>>,
         data_reader: impl RecordBatchReader + Send + 'static,
         mode: WriteMode,
         version: LanceFileVersion,
@@ -3636,7 +3741,7 @@ async fn test_shallow_clone_with_hybrid_paths(
             mode,
             ..Default::default()
         };
-        Dataset::write(data_reader, uri, Some(params))
+        Dataset::write(data_reader, dest, Some(params))
             .await
             .unwrap()
     }
@@ -3685,7 +3790,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Append data to cloned dataset
     let updated_cloned = write_dataset(
-        cloned_uri,
+        Arc::new(cloned_dataset),
         generate_data("cloned_new", 50, 30),
         WriteMode::Append,
         data_storage_version,
@@ -3713,7 +3818,11 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Final validations
     // Verify cloned dataset isolation
-    let final_cloned = Dataset::open(cloned_uri).await.unwrap();
+    let final_cloned = DatasetBuilder::from_uri(cloned_uri)
+        .with_base_store_params(test_uri, Default::default())
+        .load()
+        .await
+        .unwrap();
     let (final_cloned_rows, _) = collect_rows(&final_cloned).await;
 
     // Data integrity check
@@ -5523,7 +5632,7 @@ async fn test_dataset_uri_roundtrips() {
 #[derive(Debug)]
 struct ErroringCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_table::io::commit::CommitHandler for ErroringCommitHandler {
     async fn resolve_latest_location(
         &self,
@@ -5669,6 +5778,60 @@ async fn test_get_fragment_on_legacy_manifest(#[case] ids: Vec<u64>) {
         );
     }
     assert!(dataset.get_fragment(4).is_none());
+}
+
+#[rstest]
+#[case::unsorted(vec![3, 1, 2, 0])]
+#[case::duplicate_ids(vec![0, 0, 2, 3])]
+#[tokio::test]
+async fn test_get_frags_from_ordered_ids_returns_requested_id_on_legacy_manifest(
+    #[case] ids: Vec<u64>,
+) {
+    let data = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(10), BatchCount::from(4));
+    let mut dataset = Dataset::write(
+        data,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let by_id: HashMap<u64, Fragment> = dataset
+        .manifest
+        .fragments
+        .iter()
+        .map(|fragment| (fragment.id, fragment.clone()))
+        .collect();
+    let fragments: Vec<Fragment> = ids.iter().map(|id| by_id[id].clone()).collect();
+    install_fragments(&mut dataset, fragments);
+
+    let rank_misses = ids.iter().any(|id| {
+        let index = dataset.table_state.fragment_bitmap.rank(*id as u32) as usize - 1;
+        dataset
+            .manifest
+            .fragments
+            .get(index)
+            .map(|fragment| fragment.id)
+            != Some(*id)
+    });
+    assert!(
+        rank_misses,
+        "fixture ids {ids:?} must put a requested id at a different position than bitmap rank"
+    );
+
+    let requested: Vec<u32> = ids.iter().map(|id| *id as u32).collect();
+    let resolved = dataset.get_frags_from_ordered_ids(&requested);
+    assert_eq!(resolved.len(), requested.len());
+    for (id, fragment) in requested.iter().zip(resolved) {
+        let fragment = fragment.expect("fragment id is present in the manifest");
+        assert_eq!(fragment.id(), *id as usize);
+    }
+    assert!(dataset.get_frags_from_ordered_ids(&[4])[0].is_none());
 }
 
 async fn write_tiny_dataset(uri: &str) -> Dataset {
@@ -6857,4 +7020,358 @@ async fn test_append_converts_all_null_dictionary(#[case] table_type: DataType) 
     assert_eq!(result["value"].data_type(), &table_type);
     assert_eq!(result.num_rows(), 4);
     assert_eq!(result["value"].slice(2, 2).null_count(), 2);
+}
+
+/// Reading a `FixedSizeList<Struct, 3>` whose fixed-width child page exceeds 64 MiB
+/// forces a simple FullZip shard boundary at 32 MiB (`32_768 % 3 == 2`, mid-parent-row).
+/// All parent rows and struct fields must survive intact.
+#[tokio::test]
+async fn test_fullzip_simple_fsl_struct_dim3_mid_row_sharding() {
+    let tmpdir = TempStdDir::default();
+    let uri = tmpdir.to_str().unwrap();
+
+    const DIM: i32 = 3;
+    const ITEM_BYTES: i32 = 1024;
+    const PARENT_ROWS: usize = 22_000; // 66,000 child items * 1024 B = 64.45 MiB (> 64 MiB)
+    let child_rows = PARENT_ROWS * DIM as usize;
+
+    let mut raw = vec![0_u8; child_rows * ITEM_BYTES as usize];
+    for child_idx in 0..child_rows {
+        let base = child_idx * ITEM_BYTES as usize;
+        let tag = (child_idx as u32).to_le_bytes();
+        raw[base..base + 4].copy_from_slice(&tag);
+        raw[base + ITEM_BYTES as usize - 4..base + ITEM_BYTES as usize].copy_from_slice(&tag);
+    }
+
+    let bytes_field = Arc::new(ArrowField::new(
+        "v",
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+            ITEM_BYTES,
+        ),
+        false,
+    ));
+    let fsl_bytes = FixedSizeListArray::try_new(
+        Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+        ITEM_BYTES,
+        Arc::new(UInt8Array::from(raw)),
+        None,
+    )
+    .unwrap();
+    let struct_array = StructArray::try_new(
+        vec![bytes_field.clone()].into(),
+        vec![Arc::new(fsl_bytes)],
+        None,
+    )
+    .unwrap();
+    let struct_field = Arc::new(ArrowField::new(
+        "item",
+        struct_array.data_type().clone(),
+        false,
+    ));
+    let triples =
+        FixedSizeListArray::try_new(struct_field.clone(), DIM, Arc::new(struct_array), None)
+            .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "triples",
+        triples.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(triples)]).unwrap();
+
+    let ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let batches: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["triples"])
+            .unwrap()
+            .batch_size(1024)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("FixedSizeList<Struct, 3> sharded scan timed out")
+    .unwrap();
+
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, PARENT_ROWS);
+
+    let mut parent_idx = 0usize;
+    for batch in &batches {
+        let triples = batch["triples"].as_fixed_size_list();
+        let structs = triples.values().as_struct();
+        let vectors = structs.column(0).as_fixed_size_list();
+        let flat = vectors
+            .values()
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .values();
+        for row in 0..batch.num_rows() {
+            for slot in 0..DIM as usize {
+                let expected = (parent_idx * DIM as usize + slot) as u32;
+                let offset = (row * DIM as usize + slot) * ITEM_BYTES as usize;
+                let head = u32::from_le_bytes(flat[offset..offset + 4].try_into().unwrap());
+                let tail = u32::from_le_bytes(
+                    flat[offset + ITEM_BYTES as usize - 4..offset + ITEM_BYTES as usize]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(
+                    head, expected,
+                    "mismatch at parent={parent_idx} slot={slot}"
+                );
+                assert_eq!(
+                    tail, expected,
+                    "tail mismatch at parent={parent_idx} slot={slot}"
+                );
+            }
+            parent_idx += 1;
+        }
+    }
+    assert_eq!(parent_idx, PARENT_ROWS);
+}
+
+/// Multi-file (`add_columns`) and shared-pool (`[A]` then `[A, B]`) scan mixing a
+/// simple FullZip page starting at row `r > 0` with a cached-repetition-index FullZip
+/// page starting at row `0` under a 4 MiB `io_buffer_size` window must complete without
+/// deadlock and return exact values for both columns.
+#[tokio::test]
+async fn test_fullzip_simple_and_cached_rep_two_column_add_columns_no_deadlock() {
+    let tmpdir = TempStdDir::default();
+    let uri = tmpdir.to_str().unwrap();
+
+    const ITEM_BYTES: usize = 1024;
+    const PAGE0_ROWS: usize = 9_000; // > 8 MiB cache_bytes_per_column so Page 0 flushes separately
+    const PAGE1_ROWS: usize = 66_000; // 64.45 MiB (> 64 MiB) starting at row r = 9_000 > 0
+    const TOTAL_ROWS: usize = PAGE0_ROWS + PAGE1_ROWS;
+
+    let make_fsl_batch = |start_row: usize, count: usize| -> RecordBatch {
+        let mut raw = vec![0_u8; count * ITEM_BYTES];
+        for i in 0..count {
+            let tag = ((start_row + i) as u32).to_le_bytes();
+            let base = i * ITEM_BYTES;
+            raw[base..base + 4].copy_from_slice(&tag);
+        }
+        let item_field = Arc::new(ArrowField::new("item", DataType::UInt8, false));
+        let arr = FixedSizeListArray::try_new(
+            item_field,
+            ITEM_BYTES as i32,
+            Arc::new(UInt8Array::from(raw)),
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            arr.data_type().clone(),
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap()
+    };
+
+    let b0 = make_fsl_batch(0, PAGE0_ROWS);
+    let b1 = make_fsl_batch(PAGE0_ROWS, PAGE1_ROWS);
+    let schema_a = b0.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema_a),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            max_rows_per_file: TOTAL_ROWS + 1024,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Add variable-width column `b` in a separate data file with a single >64 MiB
+    // repetition-indexed page starting at row 0.
+    let mut offsets = Vec::with_capacity(TOTAL_ROWS + 1);
+    offsets.push(0_i64);
+    let mut payload = vec![0_u8; TOTAL_ROWS * ITEM_BYTES];
+    for row in 0..TOTAL_ROWS {
+        let tag = ((row as u32).wrapping_mul(3).wrapping_add(7)).to_le_bytes();
+        let base = row * ITEM_BYTES;
+        payload[base..base + 4].copy_from_slice(&tag);
+        offsets.push(((row + 1) * ITEM_BYTES) as i64);
+    }
+    let col_b = arrow_array::LargeBinaryArray::new(
+        arrow_buffer::OffsetBuffer::new(offsets.into()),
+        arrow_buffer::Buffer::from_vec(payload),
+        None,
+    );
+    let schema_b = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "b",
+        DataType::LargeBinary,
+        false,
+    )]));
+    use crate::dataset::NewColumnTransform;
+    let batch_b = RecordBatch::try_new(schema_b.clone(), vec![Arc::new(col_b)]).unwrap();
+    ds.add_columns(
+        NewColumnTransform::Reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(batch_b)],
+            schema_b,
+        ))),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.get_fragments()[0].metadata().files.len(), 2);
+
+    // First scan `[a]` alone, then `[a, b]` together under a 4 MiB io_buffer_size
+    // (covers both shared PageSchedulerPool reuse and multi-file MergeStream liveness).
+    let a_only: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["a"])
+            .unwrap()
+            .batch_size(4096)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("single-column simple FullZip scan timed out")
+    .unwrap();
+    assert_eq!(
+        a_only.iter().map(|b| b.num_rows()).sum::<usize>(),
+        TOTAL_ROWS
+    );
+
+    let both: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["a", "b"])
+            .unwrap()
+            .batch_size(4096)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("multi-file [a, b] scan under 4 MiB io_buffer_size timed out")
+    .unwrap();
+
+    let mut row_idx = 0usize;
+    for batch in &both {
+        let a_col = batch["a"].as_fixed_size_list();
+        let a_flat = a_col
+            .values()
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .values();
+        let b_col = batch["b"].as_binary::<i64>();
+        for i in 0..batch.num_rows() {
+            let a_off = i * ITEM_BYTES;
+            let a_tag = u32::from_le_bytes(a_flat[a_off..a_off + 4].try_into().unwrap());
+            assert_eq!(a_tag, row_idx as u32, "column a mismatch at row {row_idx}");
+
+            let b_val = b_col.value(i);
+            assert_eq!(b_val.len(), ITEM_BYTES);
+            let b_tag = u32::from_le_bytes(b_val[0..4].try_into().unwrap());
+            assert_eq!(
+                b_tag,
+                (row_idx as u32).wrapping_mul(3).wrapping_add(7),
+                "column b mismatch at row {row_idx}"
+            );
+            row_idx += 1;
+        }
+    }
+    assert_eq!(row_idx, TOTAL_ROWS);
+}
+
+/// Deterministic negative + positive control for the multi-file (`add_columns`)
+/// waiting cycle where sibling file B holds an unconsumed priority-0 response
+/// filling the 4 MiB `ScanScheduler` window while file A (page start row `r > 0`)
+/// has already consumed shard 0 and triggers lazy shard 1.
+#[tokio::test]
+async fn test_fullzip_lazy_shard_bypass_breaks_multi_file_priority_waiting_cycle() {
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::utils::CachedFileSize;
+    use object_store::path::Path as ObjectPath;
+
+    let tmpdir = TempStdDir::default();
+    let store = Arc::new(ObjectStore::local());
+    let base = ObjectPath::from_filesystem_path(std::path::Path::new(&*tmpdir)).unwrap();
+    let path_a = base.clone().join("col_a.lance");
+    let path_b = base.join("col_b.lance");
+
+    const WINDOW: u64 = 4 * 1024 * 1024;
+    let data_a: Vec<u8> = (0..(WINDOW as usize * 2))
+        .map(|i| ((i * 7 + 1) & 0xff) as u8)
+        .collect();
+    let data_b: Vec<u8> = (0..(WINDOW as usize * 2))
+        .map(|i| ((i * 13 + 3) & 0xff) as u8)
+        .collect();
+    store.put(&path_a, &data_a).await.unwrap();
+    store.put(&path_b, &data_b).await.unwrap();
+
+    let scan_scheduler = ScanScheduler::new(store, SchedulerConfig::new(WINDOW));
+    let file_a = scan_scheduler
+        .open_file_with_priority(&path_a, 0, &CachedFileSize::new(data_a.len() as u64))
+        .await
+        .unwrap();
+    let file_b = scan_scheduler
+        .open_file_with_priority(&path_b, 0, &CachedFileSize::new(data_b.len() as u64))
+        .await
+        .unwrap();
+
+    // 1. File A consumes shard 0 at page start row r = 9_000 > 0.
+    let a_shard0 = file_a
+        .submit_request(vec![0..1024 * 1024], 9_000)
+        .await
+        .unwrap();
+    assert_eq!(a_shard0[0].as_ref(), &data_a[0..1024 * 1024]);
+
+    // 2. File B holds an unconsumed priority-0 response occupying the full 4 MiB window.
+    let b_held = file_b.submit_request(vec![0..WINDOW], 0);
+    // Allow the scheduler task to dispatch B's priority-0 read into the window.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 3. Negative control: without bypass, file A's lazy shard 1 (priority 9_000 > 0)
+    // blocks indefinitely on bytes_avail and times out.
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        file_a.submit_request(vec![1024 * 1024..2 * 1024 * 1024], 9_000),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "without bypass_backpressure, priority-r shard 1 must block behind B's priority-0 window"
+    );
+
+    // 4. Positive control: with `with_bypass_backpressure()` (used by lazy shards 1..N
+    // via LanceEncodingsIo::with_bypass_backpressure), file A's shard 1 completes
+    // immediately and returns exact bytes.
+    let bypass_a = file_a.with_bypass_backpressure();
+    let a_shard1 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bypass_a.submit_request(vec![1024 * 1024..2 * 1024 * 1024], 9_000),
+    )
+    .await
+    .expect("bypass_backpressure shard 1 should not time out")
+    .unwrap();
+    assert_eq!(a_shard1[0].as_ref(), &data_a[1024 * 1024..2 * 1024 * 1024]);
+
+    // 5. File B's held response also completes with exact bytes.
+    let b_bytes = b_held.await.unwrap();
+    assert_eq!(b_bytes[0].as_ref(), &data_b[0..WINDOW as usize]);
 }

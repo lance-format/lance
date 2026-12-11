@@ -136,6 +136,31 @@ async fn test_full_text_search_matches_the_table_through_v0_fragment_reuse() {
 }
 
 #[rstest]
+#[case::btree(IndexKind::BTree, HistoryForm::V0WithStableRowIds, false, false)]
+#[case::fts(IndexKind::Inverted, HistoryForm::V0, false, false)]
+#[case::covering_fts(IndexKind::Inverted, HistoryForm::V0, true, false)]
+#[case::ivf(IndexKind::IvfFlat, HistoryForm::V0, false, false)]
+#[case::overlap(IndexKind::BTree, HistoryForm::V0, false, true)]
+#[tokio::test]
+async fn test_publish_staged_index_after_v0_compaction(
+    #[case] kind: IndexKind,
+    #[case] form: HistoryForm,
+    #[case] covering: bool,
+    #[case] check_overlap: bool,
+) {
+    let mut table = TestDataset::new(kind, form).await;
+    let params: Box<dyn lance_index::IndexParams> = if covering {
+        Box::new(
+            lance_index::scalar::InvertedIndexParams::default()
+                .with_covering_columns(vec!["i".into()]),
+        )
+    } else {
+        kind.params()
+    };
+    Box::pin(table.publish_staged_after_v0_compaction(params.as_ref(), check_overlap)).await;
+}
+
+#[rstest]
 #[case::ordered(HistoryForm::TaggedOrdered)]
 #[case::partition(HistoryForm::TaggedPartition)]
 #[ignore = "https://github.com/lance-format/lance/issues/10623"]

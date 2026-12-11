@@ -23,15 +23,16 @@ use tracing::info;
 use url::Url;
 
 use crate::branch_location::BranchLocation;
-use crate::refs::Refs;
-use crate::{Table, TableBuilder, TableSession, TableState};
+use crate::refs::{Ref, Refs};
+use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
 
 use super::conflict_resolver::AppendIdempotencyKey;
 use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
+use super::transaction::ensure_prepared_on_published;
 use super::{
     CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
-    ManifestPublication, commit_new_dataset_with_publication, commit_transaction,
+    ManifestPublication, commit_transaction, ensure_clone_target_absent,
 };
 
 /// The table snapshot or URI to commit to.
@@ -108,9 +109,12 @@ pub struct CommitBuilder<'a> {
     enable_v2_manifest_paths: bool,
     manifest_config: ManifestBuildConfig,
     commit_handler: Option<Arc<dyn CommitHandler>>,
+    initial_insert_mode: Option<WriteMode>,
     store_params: Option<ObjectStoreParams>,
+    base_store_params: Option<HashMap<String, ObjectStoreParams>>,
     object_store: Option<Arc<ObjectStore>>,
     source_store: Option<Arc<ObjectStore>>,
+    clone_source: Option<Table>,
     session: Option<Arc<TableSession>>,
     detached: bool,
     commit_config: CommitConfig,
@@ -125,6 +129,7 @@ pub struct CommitBuilder<'a> {
     inherited_field_ids: bool,
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
+    expected_latest_version: Option<u64>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -142,9 +147,12 @@ impl<'a> CommitBuilder<'a> {
             enable_v2_manifest_paths: true,
             manifest_config: ManifestBuildConfig::default(),
             commit_handler: None,
+            initial_insert_mode: None,
             store_params: None,
+            base_store_params: None,
             object_store: None,
             source_store: None,
+            clone_source: None,
             session: None,
             detached: false,
             commit_config: Default::default(),
@@ -157,7 +165,13 @@ impl<'a> CommitBuilder<'a> {
             deep_clone_files_copied: false,
             inherited_field_ids: false,
             allow_composite_operations: false,
+            expected_latest_version: None,
         }
+    }
+
+    pub(crate) fn with_initial_insert_mode(mut self, mode: WriteMode) -> Self {
+        self.initial_insert_mode = Some(mode);
+        self
     }
 
     /// Whether to use stable row ids. A row then keeps the same `_rowid` for
@@ -231,6 +245,13 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Pass the checked-out source and its read bindings when cloning a table.
+    #[doc(hidden)]
+    pub fn with_clone_source(mut self, source: Table) -> Self {
+        self.clone_source = Some(source);
+        self
+    }
+
     /// Pass a commit handler to use for the dataset.
     ///
     /// Takes precedence over the destination dataset's own handler. If not
@@ -284,6 +305,16 @@ impl<'a> CommitBuilder<'a> {
     /// If an object store is passed, these parameters will be ignored.
     pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
         self.store_params = Some(store_params);
+        self
+    }
+
+    /// Carry the caller's base bindings through the commit and returned snapshot.
+    #[doc(hidden)]
+    pub fn with_base_store_params(
+        mut self,
+        params: Option<HashMap<String, ObjectStoreParams>>,
+    ) -> Self {
+        self.base_store_params = params;
         self
     }
 
@@ -451,8 +482,11 @@ impl<'a> CommitBuilder<'a> {
     ///
     /// A committed append is matched by its stored property, including appends
     /// written before this option was introduced. Every writer submitting the
-    /// logical append concurrently must use the option. This is for individual,
-    /// non-detached appends to an existing dataset.
+    /// logical append concurrently must use the option. This is for individual
+    /// and batched, non-detached appends to an existing dataset. A batch
+    /// commit merges its transactions into one keyed append, so every
+    /// transaction in the batch must carry the property with the same value,
+    /// identifying the whole batch as one logical append.
     ///
     /// ```
     /// # use lance_table_runtime::CommitBuilder;
@@ -538,6 +572,15 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Publish only if `version` is still the latest version, with no rebase or retry.
+    ///
+    /// `version` must equal the transaction's read version. Detached commits and
+    /// new datasets ignore it.
+    pub fn with_expected_latest_version(mut self, version: u64) -> Self {
+        self.expected_latest_version = Some(version);
+        self
+    }
+
     /// Use the supplied user index implementation during this commit.
     pub fn with_index_hook(mut self, hook: Arc<dyn CommitIndexHook>) -> Self {
         self.index_hook = Some(hook);
@@ -573,6 +616,16 @@ impl<'a> CommitBuilder<'a> {
                  committed after opting in with \
                  CommitBuilder::with_experimental_composite_operations"
                     .into(),
+            ));
+        }
+        // Read version 0 makes the commit substitute the handle's version, so an
+        // action set would be judged against a version it never read.
+        if matches!(transaction.operation, Operation::CompositeOperation(_))
+            && transaction.read_version == 0
+        {
+            return Err(Error::invalid_input(
+                "an action set must name the version it read: a CompositeOperation \
+                 transaction cannot have read version 0",
             ));
         }
         let timeout = self.timeout;
@@ -614,6 +667,7 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: Option<&mut ManifestPublication>,
     ) -> Result<Table> {
+        ensure_prepared_on_published(&transaction)?;
         let hooks = CommitHooks {
             index: self.index_hook.as_deref(),
             lifecycle,
@@ -718,12 +772,17 @@ impl<'a> CommitBuilder<'a> {
                         ObjectStore::extract_path_from_uri(session.store_registry(), uri)?,
                     )
                 } else {
-                    ObjectStore::from_uri_and_params(
+                    ObjectStore::from_uri_and_params_for_table(
                         session.store_registry(),
                         uri,
                         &self.store_params.clone().unwrap_or_default(),
                     )
                     .await?
+                };
+                let object_store = if object_store.table_root().is_none() {
+                    object_store.scoped_to(&base_path)?
+                } else {
+                    object_store
                 };
                 let commit_handler = match commit_handler {
                     Some(handler) => handler,
@@ -736,25 +795,71 @@ impl<'a> CommitBuilder<'a> {
             }
         };
 
+        let base_store_params = self.base_store_params.unwrap_or_default();
+        let mut new_bindings = HashMap::new();
+        let registered_bases = match &transaction.operation {
+            Operation::Overwrite { initial_bases, .. } => {
+                initial_bases.as_deref().unwrap_or_default()
+            }
+            Operation::UpdateBases { new_bases } => new_bases.as_slice(),
+            _ => &[],
+        };
+        let dataset = self.dest.table();
+        let inherited_bindings = dataset.and_then(|table| table.state.base_store_params.as_deref());
+        let write_params = self
+            .store_params
+            .as_ref()
+            .or_else(|| dataset.and_then(|table| table.state.store_params.as_deref()));
+        for base in registered_bases {
+            if crate::base::matching_base_params(&base.path, Some(&base_store_params))?.is_none()
+                && crate::base::matching_base_params(&base.path, inherited_bindings)?.is_none()
+            {
+                let params =
+                    crate::base::read_params_for_registered_write_base(write_params, base.id);
+                new_bindings.insert(base.path.clone(), params);
+            }
+        }
+        new_bindings.extend(base_store_params);
+
         let dest = match &self.dest {
-            CommitDestination::Table(dataset) => CommitDestination::Table(dataset.clone()),
+            CommitDestination::Table(dataset) => {
+                if new_bindings.is_empty() {
+                    CommitDestination::Table(dataset.clone())
+                } else {
+                    let mut dataset = dataset.as_ref().clone();
+                    dataset.state.merge_base_store_params(new_bindings.clone());
+                    CommitDestination::Table(Arc::new(dataset))
+                }
+            }
+            CommitDestination::Uri(uri)
+                if matches!(transaction.operation, Operation::Clone { .. }) =>
+            {
+                // Check for a concurrent winner without opening its snapshot.
+                ensure_clone_target_absent(commit_handler.as_ref(), &base_path, &object_store, uri)
+                    .await?;
+                CommitDestination::Uri(uri)
+            }
             CommitDestination::Uri(uri) => {
-                // Check if it already exists.
-                let mut builder = TableBuilder::from_uri(uri)
-                    .with_store_params(self.store_params.clone().unwrap_or_default())
-                    .with_session(session.clone());
-                if let Some(handler) = &self.commit_handler {
-                    builder = builder.with_commit_handler(handler.clone());
-                }
-
-                // If we are using a detached version, we need to load the dataset.
-                // Otherwise, we are writing to the main history, and need to check
-                // out the latest version.
-                if is_detached_version(transaction.read_version) {
-                    builder = builder.with_version(transaction.read_version)
-                }
-
-                match builder.load().await {
+                // Use the same binding for the destination probe and commit so
+                // the transaction cache recognizes the committed manifest.
+                let version = is_detached_version(transaction.read_version)
+                    .then_some(transaction.read_version);
+                let probe = TableBuilder::load_by_uri_with_read_options(
+                    session.clone(),
+                    None,
+                    None,
+                    uri.to_string(),
+                    version,
+                    object_store.clone(),
+                    base_path.clone(),
+                    commit_handler.clone(),
+                    Some(self.store_params.clone().unwrap_or_default()),
+                    (!new_bindings.is_empty()).then(|| Arc::new(new_bindings.clone())),
+                    false,
+                )
+                .await;
+                TableBuilder::log_load_result(uri, version.map(Ref::from).as_ref(), &probe);
+                match probe {
                     Ok(dataset) => CommitDestination::Table(Arc::new(dataset)),
                     Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
                         CommitDestination::Uri(uri)
@@ -764,8 +869,22 @@ impl<'a> CommitBuilder<'a> {
             }
         };
 
-        // A clone creates a new dataset. The destination may have appeared
-        // after the caller's preflight; never rebase a clone onto its winner.
+        // Insert stages an Overwrite transaction when the destination is missing.
+        // Another writer can create the table before this second lookup.
+        if let Some(dataset) = dest.table() {
+            match self.initial_insert_mode {
+                Some(WriteMode::Create) => return Err(Error::dataset_already_exists(dest.uri())),
+                Some(WriteMode::Append) => {
+                    return Err(Error::retryable_commit_conflict_source(
+                        dataset.version_id(),
+                        "The table was created while preparing an append. Retry against the new table.".into(),
+                    ));
+                }
+                Some(WriteMode::Overwrite) | None => {}
+            }
+        }
+
+        // An existing dataset handle cannot be a clone's destination.
         if dest.table().is_some() && matches!(transaction.operation, Operation::Clone { .. }) {
             return Err(Error::dataset_already_exists(dest.uri()));
         }
@@ -859,6 +978,9 @@ impl<'a> CommitBuilder<'a> {
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);
                 options.publication = publication;
+                if let Some(version) = self.expected_latest_version {
+                    options = options.with_expected_latest_version(version);
+                }
                 commit_transaction(
                     dataset,
                     object_store.as_ref(),
@@ -875,9 +997,10 @@ impl<'a> CommitBuilder<'a> {
                 "detached commits cannot currently be used to create new datasets".into(),
             ));
         } else {
-            commit_new_dataset_with_publication(
+            super::create::commit_new_dataset_with_source(
                 object_store.as_ref(),
                 source_store.as_deref(),
+                self.clone_source.as_ref(),
                 &commit_handler,
                 &base_path,
                 &dest.uri(),
@@ -906,20 +1029,19 @@ impl<'a> CommitBuilder<'a> {
         match &self.dest {
             CommitDestination::Table(dataset) => {
                 let mut committed = dataset.as_ref().clone();
+                committed.state.merge_base_store_params(new_bindings);
                 committed.set_manifest(Arc::new(manifest), manifest_location);
                 committed.state.session = session;
                 Ok(committed)
             }
             CommitDestination::Uri(uri) => {
-                let refs = Refs::new(
-                    object_store.clone(),
-                    commit_handler.clone(),
-                    BranchLocation {
-                        path: base_path.clone(),
-                        uri: uri.to_string(),
-                        branch: manifest.branch.clone(),
-                    },
-                );
+                let location = BranchLocation {
+                    path: base_path.clone(),
+                    uri: uri.to_string(),
+                    branch: manifest.branch.clone(),
+                };
+                let object_store = object_store.scoped_to(&location.find_main()?.path)?;
+                let refs = Refs::new(object_store.clone(), commit_handler.clone(), location);
                 let branch_identifier = if let Some(dataset) = dest.table() {
                     dataset.view().ensure_branch_exists().await?;
                     dataset.state.branch_identifier.clone()
@@ -942,7 +1064,7 @@ impl<'a> CommitBuilder<'a> {
                     branch_identifier,
                     None,
                     self.store_params.clone(),
-                    None,
+                    (!new_bindings.is_empty()).then(|| Arc::new(new_bindings)),
                 );
                 Ok(Table::from_parts(table_state, Arc::new(manifest), refs))
             }
@@ -955,6 +1077,15 @@ impl<'a> CommitBuilder<'a> {
     ///   Only works for append transactions right now. Other kinds of transactions
     ///   will be supported in the future.
     /// </div>
+    ///
+    /// Without [`Self::with_append_idempotency_property`], a re-submission of
+    /// the same transactions after an ambiguous outcome (a lost response or a
+    /// timeout that fired after the manifest landed) appends every fragment a
+    /// second time. With the property set, the merged append is keyed like an
+    /// individual append: every transaction in the batch must carry the
+    /// property with the same nonempty value identifying the batch, and a
+    /// re-submission reports the winning version with
+    /// [`Error::append_already_committed_version`] instead of duplicating.
     pub async fn execute_batch(self, transactions: Vec<Transaction>) -> Result<BatchCommitResult> {
         self.execute_batch_with_lifecycle(transactions, None).await
     }
@@ -965,11 +1096,6 @@ impl<'a> CommitBuilder<'a> {
         transactions: Vec<Transaction>,
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<BatchCommitResult> {
-        if self.append_idempotency_property.is_some() {
-            return Err(Error::invalid_input(
-                "append idempotency requires an individual Append transaction",
-            ));
-        }
         if transactions.is_empty() {
             return Err(Error::invalid_input_source(
                 "No transactions to commit".into(),
@@ -984,8 +1110,56 @@ impl<'a> CommitBuilder<'a> {
             ));
         }
 
+        for tx in &transactions {
+            ensure_prepared_on_published(tx)?;
+        }
+
+        // A keyed batch extends the keyed-append mechanism to the merged
+        // transaction: a retry after an ambiguous outcome re-submits the same
+        // logical batch, and the commit loop recognizes it by the forwarded
+        // property instead of appending every fragment a second time.
+        let mut batch_key: Option<(&str, &str)> = None;
+        if let Some(property) = self.append_idempotency_property.as_deref() {
+            if self.detached
+                || transactions
+                    .iter()
+                    .any(|t| t.read_version == 0 || is_detached_version(t.read_version))
+            {
+                return Err(Error::invalid_input(
+                    "append idempotency requires a non-detached Append based on an existing version",
+                ));
+            }
+            for transaction in &transactions {
+                let submitted = transaction
+                    .transaction_properties
+                    .as_deref()
+                    .and_then(|properties| properties.get(property))
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "append idempotency requires a nonempty transaction property \
+                             {property:?} on every transaction in the batch"
+                        ))
+                    })?;
+                match batch_key {
+                    None => batch_key = Some((property, submitted)),
+                    Some((_, value)) if value != submitted => {
+                        return Err(Error::invalid_input(format!(
+                            "append idempotency keys one logical batch, but transactions \
+                             carry conflicting values {value:?} and {submitted:?} for \
+                             property {property:?}"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
         let read_version = transactions.iter().map(|t| t.read_version).min().unwrap();
 
+        let transaction_properties = batch_key.map(|(property, value)| {
+            Arc::new(HashMap::from([(property.to_string(), value.to_string())]))
+        });
         let merged = Transaction {
             uuid: uuid::Uuid::new_v4().hyphenated().to_string(),
             operation: Operation::Append {
@@ -999,7 +1173,7 @@ impl<'a> CommitBuilder<'a> {
             },
             read_version,
             tag: None,
-            transaction_properties: None,
+            transaction_properties,
         };
         let dataset = self
             .execute_with_lifecycle(merged.clone(), lifecycle)
@@ -1078,6 +1252,11 @@ pub fn validate_commit_handler_override(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::record_batch;
+    use rstest::rstest;
+
+    use crate::{InsertBuilder, WriteMode, WriteParams};
+
     use super::*;
 
     #[test]
@@ -1095,5 +1274,85 @@ mod tests {
             super::super::retry::DEFAULT_COMMIT_RETRY_TIMEOUT,
             Duration::from_secs(30)
         );
+    }
+
+    async fn stage_append_batch(keys: [Option<&str>; 2]) -> (Table, Vec<Transaction>) {
+        let table = InsertBuilder::new("memory://")
+            .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
+            .await
+            .unwrap();
+        let mut transactions = Vec::with_capacity(keys.len());
+        for (key, value) in keys.into_iter().zip([1, 2]) {
+            let params = WriteParams {
+                mode: WriteMode::Append,
+                transaction_properties: key
+                    .map(|key| Arc::new(HashMap::from([("job".to_string(), key.to_string())]))),
+                ..Default::default()
+            };
+            let rows = record_batch!(("id", Int32, [value])).unwrap();
+            let transaction = InsertBuilder::new(table.clone())
+                .with_params(&params)
+                .execute_uncommitted(vec![rows])
+                .await
+                .unwrap();
+            transactions.push(transaction);
+        }
+        (table, transactions)
+    }
+
+    #[tokio::test]
+    async fn test_execute_batch_retry_with_idempotency_key_is_deduplicated() {
+        let (table, batch) = stage_append_batch([Some("batch-1"); 2]).await;
+        let first = CommitBuilder::new(table.clone())
+            .with_append_idempotency_property("job")
+            .execute_batch(batch.clone())
+            .await
+            .expect("first submission commits");
+        assert_eq!(first.table.manifest.version, 2);
+        assert_eq!(first.table.fragments().len(), 3);
+        assert_eq!(first.table.count_rows().await.unwrap(), 3);
+        assert_eq!(
+            first.merged.transaction_properties.as_ref().unwrap()["job"],
+            "batch-1"
+        );
+
+        let Err(error) = CommitBuilder::new(table)
+            .with_append_idempotency_property("job")
+            .execute_batch(batch)
+            .await
+        else {
+            panic!("replaying a keyed batch must report the existing commit");
+        };
+        assert_eq!(error.append_already_committed_version(), Some(2), "{error}");
+
+        let mut latest = first.table;
+        latest.checkout_latest().await.unwrap();
+        assert_eq!(latest.manifest.version, 2);
+        assert_eq!(latest.fragments().len(), 3);
+        assert_eq!(latest.count_rows().await.unwrap(), 3);
+    }
+
+    #[rstest]
+    #[case::missing(None, "nonempty transaction property")]
+    #[case::empty(Some(""), "nonempty transaction property")]
+    #[case::conflicting(Some("batch-2"), "conflicting values")]
+    #[tokio::test]
+    async fn test_execute_batch_rejects_invalid_later_idempotency_key(
+        #[case] key: Option<&str>,
+        #[case] message: &str,
+    ) {
+        let (mut table, batch) = stage_append_batch([Some("batch-1"), key]).await;
+        let Err(error) = CommitBuilder::new(table.clone())
+            .with_append_idempotency_property("job")
+            .execute_batch(batch)
+            .await
+        else {
+            panic!("a batch with incompatible keys must fail");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(message), "{error}");
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.manifest.version, 1);
     }
 }

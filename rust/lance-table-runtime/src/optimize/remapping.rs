@@ -5,10 +5,10 @@
 
 use std::collections::HashMap;
 
-use async_trait::async_trait;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_table::format::{Fragment, IndexFile};
 use lance_table::system_index::frag_reuse::FragDigest;
 use lance_table::transaction::RewriteGroup;

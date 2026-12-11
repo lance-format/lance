@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use lance_derive::async_trait;
 
 use super::row_addr_remap::RowAddrRemap;
 use crate::deepsize::{Context, DeepSizeOf};

@@ -229,7 +229,7 @@ async fn test_shallow_clone_with_index() {
 
         round_cloned_dataset = Dataset::write(
             new_data,
-            round_cloned_uri,
+            Arc::new(round_cloned_dataset),
             Some(WriteParams {
                 mode: WriteMode::Append,
                 ..Default::default()
@@ -1508,6 +1508,7 @@ async fn test_commit_existing_index_segments_rejects_mixed_index_detail_types() 
         files: seg0.files.clone(),
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
     };
 
     let err = dataset

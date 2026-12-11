@@ -30,6 +30,24 @@ public class JniTestHelper {
   }
 
   /**
+   * Calls the JNI integer helper selected by {@code targetType} for the given getter.
+   *
+   * <p>For example, {@code getIntegerFromMethod(10, "intValue", "usize")} returns {@code 10L}.
+   * Targets are {@code usize}, {@code u8}, {@code u32}, {@code u64}, {@code u64_opt}, {@code
+   * u32_bits}, {@code u64_bits}, {@code u64_bits_opt}, and {@code optional_} followed by {@code
+   * usize}, {@code u8}, {@code u32}, {@code u64}, {@code i32}, or {@code i64}. The bits helpers
+   * preserve the Java value's bit pattern; unsigned numerical helpers reject negative values.
+   *
+   * @param value the object providing the getter
+   * @param methodName the getter to invoke
+   * @param targetType the integer helper to test
+   * @return the converted value as a {@link Long}, or {@code null} for an absent optional value
+   * @throws IllegalArgumentException if the numerical conversion is out of range
+   */
+  public static native Long getIntegerFromMethod(
+      Object value, String methodName, String targetType);
+
+  /**
    * JNI parse ints test.
    *
    * @param intsList the given list of integers

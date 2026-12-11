@@ -11,6 +11,7 @@ use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, StructArray, UInt64Array};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_io::object_store::ObjectStore;
+use lance_table::format::DataFile;
 use object_store::path::Path;
 
 use super::file::{BlobFile, BlobSource, BlobSourceKey, shared_blob_source};
@@ -214,10 +215,7 @@ pub(super) async fn collect_blob_files_v1(
                     blob_field_id, frag_id, row_addr
                 ))
             })?;
-        let data_file_path = table
-            .data_file_dir(&data_file)?
-            .join(data_file.path.as_str());
-        let store = table.object_store(data_file.base_id).await?;
+        let (store, data_file_path) = table.view().resolve_data_file_location(&data_file).await?;
         files.push(Some(
             BlobFile::with_source(
                 shared_blob_source(&mut source_cache, store, &data_file_path),
@@ -269,7 +267,7 @@ struct BlobReadLocation {
     base_id: Option<u32>,
     data_file_dir: Path,
     data_file_key: String,
-    data_file_path: Path,
+    data_file_relative_path: String,
 }
 
 /// Resolves [`StoredBlob`]s of one blob field to physical locations.
@@ -286,6 +284,7 @@ pub struct BlobLocator<'a> {
     base_roots: HashMap<u32, Path>,
     stores: HashMap<u32, Arc<ObjectStore>>,
     external_stores: HashMap<u32, Arc<ObjectStore>>,
+    unregistered_targets: HashMap<String, (Arc<ObjectStore>, Path)>,
     sources: HashMap<BlobSourceKey, Arc<BlobSource>>,
     external_sizes: ExternalBlobSizes,
 }
@@ -299,6 +298,7 @@ impl<'a> BlobLocator<'a> {
             base_roots: HashMap::new(),
             stores: HashMap::new(),
             external_stores: HashMap::new(),
+            unregistered_targets: HashMap::new(),
             sources: HashMap::new(),
             external_sizes: HashMap::new(),
         }
@@ -327,14 +327,17 @@ impl<'a> BlobLocator<'a> {
         let mut pending = Vec::new();
         for idx in 0..descriptions.len() {
             let Some(StoredBlob::External {
-                base_id,
-                uri,
-                size: 0,
-                ..
+                base_id, uri, size, ..
             }) = StoredBlob::parse(descriptions, idx)?
             else {
                 continue;
             };
+            if base_id == 0 {
+                self.ensure_unregistered_external_allowed()?;
+            }
+            if size != 0 {
+                continue;
+            }
             let key = (base_id, uri.to_string());
             if self.external_sizes.contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
@@ -356,29 +359,40 @@ impl<'a> BlobLocator<'a> {
         Ok(())
     }
 
+    fn ensure_unregistered_external_allowed(&self) -> Result<()> {
+        if self.table.state.session.unregistered_external_blob_policy()
+            == UnregisteredExternalBlobPolicy::Deny
+        {
+            return Err(Error::invalid_input(
+                "External blob with base_id=0 is not allowed by this session; external blobs must reference a registered storage base",
+            ));
+        }
+        if !self.table.state.allow_external_blob_outside_bases {
+            return Err(Error::invalid_input(
+                "External blob with base_id=0 is not allowed by default starting in Lance v16. \
+                 Reference a registered storage base and authorize its prefix with base_store_params. \
+                 For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn external_target(
         &mut self,
         base_id: u32,
         uri: &str,
     ) -> Result<(Arc<ObjectStore>, Path)> {
         if base_id == 0 {
-            if self.table.state.session.unregistered_external_blob_policy()
-                == UnregisteredExternalBlobPolicy::Deny
-            {
-                return Err(Error::invalid_input(
-                    "External blob with base_id=0 is not allowed by this session; external blobs must reference a registered storage base",
-                ));
+            self.ensure_unregistered_external_allowed()?;
+            if let Some(target) = self.unregistered_targets.get(uri) {
+                return Ok(target.clone());
             }
-            let registry = self.table.state.session.store_registry();
-            let params = self
-                .table
-                .state
-                .store_params
-                .as_deref()
-                .cloned()
-                .unwrap_or_default();
-            let (store, path) = ObjectStore::from_uri_and_params(registry, uri, &params).await?;
-            return Ok((store.for_external_blobs(), path));
+            let target = self.table.view().unregistered_blob_target(uri).await?;
+            // Keep wrapped stores within this locator, including across size
+            // discovery and the payload reads that follow it.
+            self.unregistered_targets
+                .insert(uri.to_owned(), target.clone());
+            return Ok(target);
         }
         let root = self.base_root(Some(base_id))?;
         let store = self.external_store(base_id).await?;
@@ -470,15 +484,13 @@ impl<'a> BlobLocator<'a> {
     async fn locate_inline(&mut self, row_addr: u64, position: u64, size: u64) -> Result<BlobFile> {
         let location = self.data_file(row_addr)?.clone();
         let store = self.store(location.base_id).await?;
+        let path = DataFile::resolve_path(
+            location.data_file_dir,
+            &location.data_file_relative_path,
+            &store,
+        );
         Ok(self
-            .file(
-                store,
-                &location.data_file_path,
-                position,
-                size,
-                BlobKind::Inline,
-                None,
-            )
+            .file(store, &path, position, size, BlobKind::Inline, None)
             .with_base_id(location.base_id))
     }
 
@@ -528,7 +540,7 @@ impl<'a> BlobLocator<'a> {
             let data_file_dir = self.table.data_file_dir(data_file)?;
             let location = BlobReadLocation {
                 base_id: data_file.base_id,
-                data_file_path: data_file_dir.clone().join(data_file.path.as_str()),
+                data_file_relative_path: data_file.path.clone(),
                 data_file_key: data_file_key_from_path(data_file.path.as_str()).to_string(),
                 data_file_dir,
             };

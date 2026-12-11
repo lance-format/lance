@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU32,
+    sync::Arc,
+};
 
 use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::{StreamExt, join};
-use lance_core::datatypes::{BlobHandling, OnMissing, OnTypeMismatch};
+use lance_core::datatypes::{BlobHandling, Field as LanceField, OnMissing, OnTypeMismatch, Schema};
 use lance_core::utils::deletion::DeletionVector;
-use lance_core::{Error, ROW_ADDR, ROW_ID, Result, datatypes::Schema};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_table::format::{DataFile, Fragment};
@@ -15,12 +20,139 @@ use lance_table::utils::stream::ReadBatchFutStream;
 
 use crate::write::{
     GenericWriter, SchemaAdapter, SeedCollector, TargetBaseInfo, WriteSeedHook,
-    cleanup_data_fragments, open_update_writer_in_base_with_options,
+    cleanup_data_fragments, open_update_writer_in_base_with_options, writes_blob_v2,
 };
 use crate::{FileFragment, FragReadConfig, FragmentReader, Table};
 
 mod blanks;
-use blanks::{BlankPlan, add_blanks, add_blanks_with_plans, blank_plans, compact_blank_source};
+use blanks::{
+    BlankPlan, RestoredSubChunk, add_blanks, add_blanks_with_plans, batch_blank_row_bytes,
+    blank_plans, compact_blank_source, plan_inter_live_subchunks,
+};
+
+/// Matches each file version's exact cache-owner divisor (`v2_0::cache_owner_count` vs
+/// `structural::physical_column_count`) so bounded updates never enlarge the per-column default
+/// cache when the aggregate default already fits within the merge budget.
+fn writer_cache_owner_count(
+    version: ConcreteFileVersion,
+    field: &lance_core::datatypes::Field,
+) -> usize {
+    if version == ConcreteFileVersion::V2_0 {
+        if field.is_blob() || field.is_packed_struct() || field.children.is_empty() {
+            1
+        } else if field.logical_type.is_struct() {
+            field
+                .children
+                .iter()
+                .map(|child| writer_cache_owner_count(version, child))
+                .sum()
+        } else {
+            1 + field
+                .children
+                .iter()
+                .map(|child| writer_cache_owner_count(version, child))
+                .sum::<usize>()
+        }
+    } else {
+        lance_file::versions::physical_column_count(version, field)
+    }
+}
+
+/// Sum of per-cache-owner `(data_bytes + pure_validity_def_bytes) / data_bytes` expansion
+/// weights across all physical cache owners in `field` for V2.1+ writers (e.g. a nullable flat
+/// `Boolean` contributes `17`, nullable `Int8`/`UInt8`/`FixedSizeBinary(1)` contributes `3`,
+/// while wider flat columns and structural `List`/`Map`/`FSL<Struct>` columns — which are
+/// bounded directly by `RepDefSummary` — contribute `1` per physical cache owner).
+fn weighted_flat_def_cache_owners(
+    version: ConcreteFileVersion,
+    field: &lance_core::datatypes::Field,
+    enclosing_nullable: bool,
+) -> u64 {
+    let nullable = enclosing_nullable || field.nullable;
+    if field.is_blob() || field.is_packed_struct() {
+        return 1;
+    }
+    match field.data_type() {
+        arrow_schema::DataType::Struct(_) => field
+            .children
+            .iter()
+            .map(|child| weighted_flat_def_cache_owners(version, child, nullable))
+            .sum::<u64>()
+            .max(1),
+        arrow_schema::DataType::List(_)
+        | arrow_schema::DataType::LargeList(_)
+        | arrow_schema::DataType::ListView(_)
+        | arrow_schema::DataType::LargeListView(_)
+        | arrow_schema::DataType::Map(_, _) => {
+            writer_cache_owner_count(version, field).max(1) as u64
+        }
+        arrow_schema::DataType::FixedSizeList(inner, size) => {
+            if matches!(inner.data_type(), arrow_schema::DataType::Struct(_)) {
+                return writer_cache_owner_count(version, field).max(1) as u64;
+            }
+            if !nullable {
+                return 1;
+            }
+            let stride = size.max(0) as usize;
+            if matches!(inner.data_type(), arrow_schema::DataType::Boolean) {
+                if stride == 0 {
+                    1
+                } else if stride < 16 {
+                    // 1..15 booleans pack into 1..2 bytes vs 2 B u16 def levels.
+                    1 + 16usize.div_ceil(stride) as u64
+                } else {
+                    1
+                }
+            } else if let Some(w) = inner.data_type().primitive_width() {
+                let bytes = stride.saturating_mul(w);
+                if bytes == 1 { 3 } else { 1 }
+            } else {
+                1
+            }
+        }
+        arrow_schema::DataType::Boolean if nullable => 17,
+        arrow_schema::DataType::Int8 | arrow_schema::DataType::UInt8 if nullable => 3,
+        arrow_schema::DataType::FixedSizeBinary(width) if nullable && width == 1 => 3,
+        arrow_schema::DataType::Dictionary(key_type, _)
+            if nullable
+                && matches!(
+                    key_type.as_ref(),
+                    arrow_schema::DataType::Int8 | arrow_schema::DataType::UInt8
+                ) =>
+        {
+            3
+        }
+        _ => 1,
+    }
+}
+
+fn bounded_writer_data_cache_bytes(
+    version: ConcreteFileVersion,
+    write_schema: &Schema,
+    budget: u64,
+) -> Option<u64> {
+    let cache_owners = write_schema
+        .fields
+        .iter()
+        .map(|field| writer_cache_owner_count(version, field))
+        .sum::<usize>()
+        .max(1) as u64;
+    let default_aggregate_cache = (8 * 1024 * 1024u64).saturating_mul(cache_owners);
+    let weighted_owners = if version == ConcreteFileVersion::V2_0 {
+        cache_owners
+    } else {
+        write_schema
+            .fields
+            .iter()
+            .map(|field| weighted_flat_def_cache_owners(version, field, false))
+            .sum::<u64>()
+            .max(cache_owners)
+    };
+    let effective_cache_budget = ((u128::from(budget) * u128::from(cache_owners))
+        / u128::from(weighted_owners))
+    .clamp(1, u128::from(u64::MAX)) as u64;
+    (effective_cache_budget < default_aggregate_cache).then_some(effective_cache_budget)
+}
 
 /// Update or insert a new column.
 ///
@@ -72,6 +204,13 @@ pub struct Updater {
     /// A live output row that can supply fixed-width values for later blank-only
     /// batches. This keeps trailing deleted runs bounded without inventing values.
     blank_source: Option<RecordBatch>,
+
+    /// Live rows already written for the current `last_input` via bounded chunk streaming.
+    batch_chunks_rows_written: usize,
+
+    /// Physical rows (live + restored deleted) already emitted for the current `last_input`
+    /// via bounded chunk streaming.
+    batch_chunks_physical_rows: u32,
 }
 
 impl Updater {
@@ -182,6 +321,8 @@ impl Updater {
                 write_version,
             ),
             blank_source: None,
+            batch_chunks_rows_written: 0,
+            batch_chunks_physical_rows: 0,
         })
     }
 
@@ -337,6 +478,366 @@ impl Updater {
         self.update_batches(vec![batch]).await
     }
 
+    /// Returns `true` when this updater targets a Legacy V1 fragment whose row groups are
+    /// indivisible.
+    #[doc(hidden)]
+    pub fn is_legacy_v1(&self) -> bool {
+        !self.deletion_restorer.can_defer()
+    }
+
+    /// Non-mutating lookahead returning how many deleted rows will be restored alongside the
+    /// next `num_live_rows` live rows.
+    #[doc(hidden)]
+    pub fn peek_next_deleted_count(&mut self, num_live_rows: u32) -> Result<u32> {
+        self.deletion_restorer
+            .peek_deleted_count_for_live_rows(num_live_rows)
+    }
+
+    /// Estimate the per-deleted-row restored byte cost for `sample_batch` under this
+    /// updater's storage format and write schema.
+    #[doc(hidden)]
+    pub fn estimate_blank_row_bytes(&self, sample_batch: &RecordBatch) -> Result<usize> {
+        if sample_batch.num_rows() == 0 {
+            return Ok(1);
+        }
+        let plans = blank_plans(
+            sample_batch,
+            self.deletion_restorer.storage_version,
+            self.write_schema.as_ref(),
+        )?;
+        Ok(batch_blank_row_bytes(sample_batch, &plans))
+    }
+
+    fn ensure_write_schema(&mut self, output_schema: &ArrowSchema) -> Result<Schema> {
+        if let Some(write_schema) = &self.write_schema {
+            validate_output_layout(output_schema, write_schema, self.write_version)?;
+        } else {
+            // A leading deleted run may not produce any writable rows until a later batch.
+            let mut final_schema = self.fragment.schema().merge(output_schema)?;
+            final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
+            final_schema.validate()?;
+            let write_schema = final_schema.project_by_schema(
+                output_schema,
+                OnMissing::Error,
+                OnTypeMismatch::Error,
+            )?;
+            self.final_schema = Some(final_schema);
+            self.write_schema = Some(write_schema);
+        }
+        self.write_schema
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Error::internal("Fragment Updater: missing write schema"))
+    }
+
+    async fn write_blank_run_bounded(
+        &mut self,
+        blank_source: &RecordBatch,
+        plans: &[BlankPlan],
+        mut remaining: u32,
+        max_blank_rows: u32,
+    ) -> Result<()> {
+        let cap = max_blank_rows.max(1);
+        while remaining > 0 {
+            let chunk_rows = remaining.min(cap);
+            let offsets = (0..chunk_rows).collect::<Vec<_>>();
+            let with_source = add_blanks_with_plans(blank_source.clone(), &offsets, plans)?;
+            debug_assert_eq!(with_source.num_rows(), chunk_rows as usize + 1);
+            let blanks = with_source.slice(0, chunk_rows as usize);
+            self.write_batches(&[blanks]).await?;
+            remaining -= chunk_rows;
+        }
+        Ok(())
+    }
+
+    /// Stream one bounded output chunk for the current V2 `next()` batch, splitting any
+    /// leading or previously deferred deleted runs so each restored write stays within
+    /// `max_restored_bytes`.
+    #[doc(hidden)]
+    pub async fn write_batch_chunk_bounded(
+        &mut self,
+        chunk: RecordBatch,
+        max_restored_bytes: usize,
+    ) -> Result<()> {
+        if !self.deletion_restorer.can_defer() {
+            return Err(Error::not_supported(
+                "Fragment Updater: bounded chunk streaming is only supported on V2 fragments"
+                    .to_string(),
+            ));
+        }
+        let expected_rows = self
+            .last_input
+            .as_ref()
+            .ok_or_else(|| {
+                Error::invalid_input(
+                    "Fragment Updater: no input data is available before update".to_string(),
+                )
+            })?
+            .num_rows();
+        let next_written = self
+            .batch_chunks_rows_written
+            .checked_add(chunk.num_rows())
+            .ok_or_else(|| {
+                Error::internal("Fragment Updater: chunk row count overflow".to_string())
+            })?;
+        if next_written > expected_rows {
+            return Err(Error::invalid_input(format!(
+                "Fragment Updater: chunk rows {next_written} exceed source batch rows {expected_rows}"
+            )));
+        }
+
+        let write_schema = self.ensure_write_schema(chunk.schema().as_ref())?;
+        let max_restored_bytes = max_restored_bytes.max(1);
+        if self.writer.is_none() {
+            let budget = max_restored_bytes as u64;
+            if self.file_writer_options.data_cache_bytes.is_none() {
+                self.file_writer_options.data_cache_bytes =
+                    bounded_writer_data_cache_bytes(self.write_version, &write_schema, budget);
+            }
+            if self.file_writer_options.max_page_bytes.is_none() {
+                let default_max_page = std::env::var("LANCE_FILE_WRITER_MAX_PAGE_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(32 * 1024 * 1024);
+                if budget < default_max_page {
+                    self.file_writer_options.max_page_bytes = Some(budget);
+                }
+            }
+        }
+
+        if chunk.num_rows() == 0 {
+            if expected_rows != 0 {
+                return Ok(());
+            }
+            // Fully deleted V2 input batch: defer its deleted rows, then flush immediately
+            // if a blank source is already available from an earlier live batch.
+            let _ = self.deletion_restorer.restore(chunk, Some(&write_schema))?;
+            if let Some(blank_source) = self.blank_source.clone()
+                && self.deletion_restorer.has_pending_blanks()
+            {
+                let pending = self.deletion_restorer.take_all_pending_blanks();
+                self.flush_blank_run_bounded(
+                    &blank_source,
+                    Some(&write_schema),
+                    pending,
+                    max_restored_bytes,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+
+        let plans = blank_plans(
+            &chunk,
+            self.deletion_restorer.storage_version,
+            Some(&write_schema),
+        )?;
+        let blank_source_for_runs = if self.deletion_restorer.has_pending_blanks()
+            || !self.deletion_restorer.is_exhausted()
+        {
+            match self.blank_source.clone() {
+                Some(source) => Some(source),
+                None => {
+                    let compacted = compact_blank_source(
+                        &chunk.slice(0, 1),
+                        self.deletion_restorer.storage_version,
+                        Some(&write_schema),
+                    )?;
+                    self.blank_source = Some(compacted.clone());
+                    Some(compacted)
+                }
+            }
+        } else {
+            None
+        };
+
+        // Flush any blanks deferred by earlier empty batches in bounded chunks.
+        if self.deletion_restorer.has_pending_blanks() {
+            let blank_source = blank_source_for_runs
+                .as_ref()
+                .expect("blank source initialized when pending blanks exist");
+            let pending = self.deletion_restorer.take_all_pending_blanks();
+            self.flush_blank_run_bounded(
+                blank_source,
+                Some(&write_schema),
+                pending,
+                max_restored_bytes,
+            )
+            .await?;
+        }
+
+        // Split any contiguous leading deleted rows before live row 0 of `chunk` into
+        // bounded blank-only chunks.
+        let max_output_rows = self.deletion_restorer.max_output_rows.get();
+        let remaining_physical = max_output_rows.saturating_sub(self.batch_chunks_physical_rows);
+        let leading_deleted = self
+            .deletion_restorer
+            .drain_contiguous_deleted_run(remaining_physical)?;
+        if leading_deleted > 0 {
+            let blank_source = blank_source_for_runs
+                .as_ref()
+                .expect("blank source initialized when restorer is not exhausted");
+            self.flush_blank_run_bounded(
+                blank_source,
+                Some(&write_schema),
+                leading_deleted,
+                max_restored_bytes,
+            )
+            .await?;
+            self.batch_chunks_physical_rows = self
+                .batch_chunks_physical_rows
+                .checked_add(leading_deleted)
+                .ok_or_else(|| {
+                    Error::internal("Fragment Updater: physical row count overflow".to_string())
+                })?;
+        }
+
+        // Now `current_row_id` aligns with live row 0 of `chunk`. Restore only strictly
+        // inter-live deleted rows; any trailing deleted run after the last live row stays
+        // in the restorer to be split cleanly before the next chunk or in `finish_batch_chunks`.
+        let num_live_rows = u32::try_from(chunk.num_rows()).map_err(|_| {
+            Error::internal(format!(
+                "Fragment Updater: chunk has {} rows, exceeding u32 limit",
+                chunk.num_rows()
+            ))
+        })?;
+        let inter_live_deleted = self
+            .deletion_restorer
+            .inter_live_deleted_offsets(num_live_rows)?;
+        let restored_rows = num_live_rows
+            .checked_add(u32::try_from(inter_live_deleted.len()).map_err(|_| {
+                Error::internal("Fragment Updater: inter-live deleted count overflow".to_string())
+            })?)
+            .ok_or_else(|| {
+                Error::internal("Fragment Updater: restored row count overflow".to_string())
+            })?;
+        if inter_live_deleted.is_empty() {
+            self.write_batches(&[chunk]).await?;
+        } else {
+            let steps =
+                plan_inter_live_subchunks(&chunk, &plans, &inter_live_deleted, max_restored_bytes);
+            for step in steps {
+                match step {
+                    RestoredSubChunk::BlankRun(count) => {
+                        let blank_source = blank_source_for_runs
+                            .as_ref()
+                            .expect("blank source initialized for inter-live blank run");
+                        self.flush_blank_run_bounded(
+                            blank_source,
+                            Some(&write_schema),
+                            count,
+                            max_restored_bytes,
+                        )
+                        .await?;
+                    }
+                    RestoredSubChunk::Live {
+                        start,
+                        len,
+                        inter_live_offsets,
+                    } => {
+                        let sub = if start == 0 && len == chunk.num_rows() {
+                            chunk.clone()
+                        } else {
+                            chunk.slice(start, len)
+                        };
+                        let to_write = if inter_live_offsets.is_empty() {
+                            sub
+                        } else {
+                            add_blanks_with_plans(sub, &inter_live_offsets, &plans)?
+                        };
+                        self.write_batches(&[to_write]).await?;
+                    }
+                }
+            }
+        }
+        self.deletion_restorer
+            .advance_current_row_id(restored_rows)?;
+        self.batch_chunks_physical_rows = self
+            .batch_chunks_physical_rows
+            .checked_add(restored_rows)
+            .ok_or_else(|| {
+                Error::internal("Fragment Updater: physical row count overflow".to_string())
+            })?;
+        self.batch_chunks_rows_written = next_written;
+
+        Ok(())
+    }
+
+    /// Finish the current V2 `next()` batch after all live chunks have been written,
+    /// emitting any trailing deleted run in bounded chunks within `max_restored_bytes`.
+    #[doc(hidden)]
+    pub async fn finish_batch_chunks(&mut self, max_restored_bytes: usize) -> Result<()> {
+        let expected_rows = self
+            .last_input
+            .as_ref()
+            .ok_or_else(|| {
+                Error::invalid_input(
+                    "Fragment Updater: no input data is available before update".to_string(),
+                )
+            })?
+            .num_rows();
+        if self.batch_chunks_rows_written != expected_rows {
+            return Err(Error::invalid_input(format!(
+                "Fragment Updater: new batch has different size with the source batch: {} != {}",
+                expected_rows, self.batch_chunks_rows_written
+            )));
+        }
+
+        if expected_rows > 0 {
+            let max_restored_bytes = max_restored_bytes.max(1);
+            let max_output_rows = self.deletion_restorer.max_output_rows.get();
+            let remaining_physical =
+                max_output_rows.saturating_sub(self.batch_chunks_physical_rows);
+            let trailing_deleted = self
+                .deletion_restorer
+                .drain_contiguous_deleted_run(remaining_physical)?;
+            if trailing_deleted > 0 {
+                let write_schema = self.write_schema.clone();
+                let blank_source = self.blank_source.clone().ok_or_else(|| {
+                    Error::internal(
+                        "Fragment Updater: missing blank source for trailing deleted run"
+                            .to_string(),
+                    )
+                })?;
+                self.flush_blank_run_bounded(
+                    &blank_source,
+                    write_schema.as_ref(),
+                    trailing_deleted,
+                    max_restored_bytes,
+                )
+                .await?;
+            }
+        }
+
+        if self.deletion_restorer.is_exhausted() {
+            self.blank_source = None;
+        }
+        self.batch_chunks_rows_written = 0;
+        self.batch_chunks_physical_rows = 0;
+        self.last_input = None;
+        Ok(())
+    }
+
+    async fn flush_blank_run_bounded(
+        &mut self,
+        blank_source: &RecordBatch,
+        write_schema: Option<&Schema>,
+        total_blanks: u32,
+        max_restored_bytes: usize,
+    ) -> Result<()> {
+        let plans = blank_plans(
+            blank_source,
+            self.deletion_restorer.storage_version,
+            write_schema,
+        )?;
+        let per_blank_bytes = batch_blank_row_bytes(blank_source, &plans);
+        let max_blank_rows = u32::try_from((max_restored_bytes / per_blank_bytes).max(1))
+            .unwrap_or(u32::MAX)
+            .min(self.deletion_restorer.max_output_rows.get());
+        self.write_blank_run_bounded(blank_source, &plans, total_blanks, max_blank_rows)
+            .await
+    }
+
     /// Update one input batch with output split across several batches.
     ///
     /// The batches together must have as many rows as the batch returned by
@@ -369,22 +870,34 @@ impl Updater {
         };
 
         let output_schema = first.schema();
-        if let Some(mismatch) = batches.iter().find(|batch| {
+        let concatenates = !self.deletion_restorer.can_defer() && batches.len() > 1;
+        if let Some(mismatch) = batches.iter().skip(1).find(|batch| {
             batch.num_columns() != first.num_columns()
                 || batch
-                    .columns()
+                    .schema_ref()
+                    .fields()
                     .iter()
-                    .zip(first.columns())
-                    .any(|(a, b)| a.data_type() != b.data_type())
+                    .zip(output_schema.fields())
+                    .any(|(actual, expected)| {
+                        actual.data_type() != expected.data_type()
+                            || (concatenates && actual.name() != expected.name())
+                    })
         }) {
             return Err(Error::invalid_input(format!(
-                "Fragment Updater: new batches have different column types: {:?} != {:?}",
-                mismatch.schema().fields(),
+                "Fragment Updater: new batches have different column types or names: {:?} != {:?}",
+                mismatch.schema_ref().fields(),
                 output_schema.fields()
             )));
         }
 
-        let batches = if !self.deletion_restorer.can_defer() && batches.len() > 1 {
+        let write_schema = self.ensure_write_schema(&output_schema)?;
+        for batch in batches.iter().skip(1) {
+            if !Arc::ptr_eq(batch.schema_ref(), &output_schema) {
+                validate_output_layout(batch.schema_ref(), &write_schema, self.write_version)?;
+            }
+        }
+
+        let batches = if concatenates {
             vec![arrow_select::concat::concat_batches(
                 &output_schema,
                 &batches,
@@ -400,30 +913,10 @@ impl Updater {
                 .collect::<Vec<_>>()
         };
 
-        if self.write_schema.is_none() {
-            // Infer from the caller's batch even when it has no rows. A leading
-            // deleted run may not produce anything writable until a later batch.
-            let mut final_schema = self.fragment.schema().merge(output_schema.as_ref())?;
-            final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
-            final_schema.validate()?;
-            let write_schema = final_schema.project_by_schema(
-                output_schema.as_ref(),
-                OnMissing::Error,
-                OnTypeMismatch::Error,
-            )?;
-            self.final_schema = Some(final_schema);
-            self.write_schema = Some(write_schema);
-        }
-
         let current_blank_source = batches
             .first()
             .filter(|batch| batch.num_rows() > 0)
             .map(|batch| batch.slice(0, 1));
-        let write_schema = self
-            .write_schema
-            .as_ref()
-            .ok_or_else(|| Error::internal("Fragment Updater: missing write schema"))?
-            .clone();
 
         // Add back deletions that belong to this input batch. Blanks deferred by
         // earlier empty batches are emitted separately below so each write stays
@@ -626,6 +1119,87 @@ impl Updater {
     }
 }
 
+fn validate_output_layout(
+    output: &ArrowSchema,
+    write_schema: &Schema,
+    write_version: ConcreteFileVersion,
+) -> Result<()> {
+    let expected = &write_schema.fields;
+    let actual = output.fields();
+    if actual.len() == expected.len() {
+        let matches = |actual: &ArrowField, expected: &LanceField| {
+            actual.name() == &expected.name && struct_children_match(actual, expected)
+        };
+        if actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| matches(actual, expected))
+        {
+            return Ok(());
+        }
+
+        // The V2 encoders select top-level columns by name. Blob preprocessing
+        // binds columns by position, including legacy blobs promoted on write.
+        if write_version != ConcreteFileVersion::V1
+            && !(writes_blob_v2(write_version)
+                && write_schema.fields_pre_order().any(LanceField::is_blob))
+        {
+            let by_name: HashMap<_, _> = actual.iter().map(|field| (field.name(), field)).collect();
+            if by_name.len() == expected.len()
+                && expected.iter().all(|field| {
+                    by_name
+                        .get(&field.name)
+                        .is_some_and(|actual| struct_children_match(actual, field))
+                })
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(Error::invalid_input(format!(
+        "Fragment Updater: output batch schema does not match write schema: \
+         expected {:?}, got {:?}",
+        ArrowSchema::from(write_schema).fields(),
+        actual
+    )))
+}
+
+// Struct encoders bind children by position. Physical types and Blob layouts
+// are validated by the adapters and file writer after conversion.
+fn struct_children_match(actual: &ArrowField, expected: &LanceField) -> bool {
+    if expected.is_blob_v2() {
+        return true;
+    }
+    match (actual.data_type(), expected.children.as_slice()) {
+        (DataType::Struct(children), expected_children) if expected.logical_type.is_struct() => {
+            children.len() == expected_children.len()
+                && children
+                    .iter()
+                    .zip(expected_children)
+                    .all(|(actual, expected)| {
+                        actual.name() == &expected.name && struct_children_match(actual, expected)
+                    })
+        }
+        (
+            DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _),
+            [expected_item],
+        ) => struct_children_match(item, expected_item),
+        (DataType::Map(entries, _), [expected_entries]) => {
+            if let DataType::Struct(children) = entries.data_type() {
+                children.len() == expected_entries.children.len()
+                    && children
+                        .iter()
+                        .zip(&expected_entries.children)
+                        .all(|(actual, expected)| struct_children_match(actual, expected))
+            } else {
+                false
+            }
+        }
+        _ => true,
+    }
+}
+
 /// Restores deleted rows.
 ///
 /// All data files in a fragment must have the same # of rows (including deleted rows)
@@ -651,7 +1225,7 @@ struct DeletionRestorer {
 
     deletion_vector_iter: Option<Box<dyn Iterator<Item = u32> + Send>>,
 
-    last_deleted_row_id: Option<u32>,
+    stashed_deleted: VecDeque<u32>,
 
     /// Blank rows owed to batches that had no live row to copy a placeholder from
     ///
@@ -678,18 +1252,156 @@ impl DeletionRestorer {
             legacy_batch_size,
             max_output_rows,
             deletion_vector_iter,
-            last_deleted_row_id: None,
+            stashed_deleted: VecDeque::new(),
             pending_blank_rows: 0,
             storage_version,
         }
     }
 
     fn is_exhausted(&self) -> bool {
-        self.deletion_vector_iter.is_none() && self.pending_blank_rows == 0
+        self.deletion_vector_iter.is_none()
+            && self.stashed_deleted.is_empty()
+            && self.pending_blank_rows == 0
     }
 
     fn has_pending_blanks(&self) -> bool {
         self.pending_blank_rows != 0
+    }
+
+    fn take_all_pending_blanks(&mut self) -> u32 {
+        let count = self.pending_blank_rows;
+        self.pending_blank_rows = 0;
+        count
+    }
+
+    fn advance_current_row_id(&mut self, rows: u32) -> Result<()> {
+        self.current_row_id = self
+            .current_row_id
+            .checked_add(rows)
+            .ok_or_else(|| Error::internal("Fragment Updater: restored row id overflow"))?;
+        Ok(())
+    }
+
+    fn next_deleted_id(&mut self) -> Option<u32> {
+        if let Some(id) = self.stashed_deleted.pop_front() {
+            return Some(id);
+        }
+        let iter = self.deletion_vector_iter.as_mut()?;
+        match iter.next() {
+            Some(id) => Some(id),
+            None => {
+                self.deletion_vector_iter = None;
+                None
+            }
+        }
+    }
+
+    fn peek_deleted_id(&mut self) -> Option<u32> {
+        if let Some(&id) = self.stashed_deleted.front() {
+            return Some(id);
+        }
+        let id = self.next_deleted_id()?;
+        self.stashed_deleted.push_front(id);
+        Some(id)
+    }
+
+    fn peek_deleted_count_for_live_rows(&mut self, mut num_rows: u32) -> Result<u32> {
+        let first_row_id = self.current_row_id;
+        let max_output_rows = self.max_output_rows.get();
+        let mut last_row_id = first_row_id.checked_add(num_rows).ok_or_else(|| {
+            Error::internal(format!(
+                "Fragment Updater: row range overflow for first row {first_row_id} and {num_rows} live rows"
+            ))
+        })?;
+        let mut count = 0u32;
+        let mut cursor = 0usize;
+        loop {
+            let next_id = if cursor < self.stashed_deleted.len() {
+                Some(self.stashed_deleted[cursor])
+            } else if let Some(iter) = self.deletion_vector_iter.as_mut() {
+                if let Some(id) = iter.next() {
+                    self.stashed_deleted.push_back(id);
+                    Some(id)
+                } else {
+                    self.deletion_vector_iter = None;
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(next_deleted_id) = next_id else {
+                return Ok(count);
+            };
+            if next_deleted_id > last_row_id
+                || (next_deleted_id == last_row_id && num_rows >= max_output_rows)
+            {
+                return Ok(count);
+            }
+            count = count.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: deleted row count overflow".to_string())
+            })?;
+            last_row_id = last_row_id.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: deleted row range overflow".to_string())
+            })?;
+            num_rows = num_rows.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: restored batch row count overflow".to_string())
+            })?;
+            cursor += 1;
+        }
+    }
+
+    /// Consume up to `max_rows` contiguous deleted row IDs starting at `self.current_row_id`,
+    /// advancing `self.current_row_id` by the consumed count.
+    fn drain_contiguous_deleted_run(&mut self, max_rows: u32) -> Result<u32> {
+        let mut drained = 0u32;
+        while drained < max_rows {
+            let Some(next_id) = self.peek_deleted_id() else {
+                break;
+            };
+            if next_id != self.current_row_id {
+                break;
+            }
+            let _ = self.next_deleted_id();
+            self.advance_current_row_id(1)?;
+            drained = drained.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: deleted run count overflow".to_string())
+            })?;
+        }
+        // Probe once more so an iterator exhausted right on the last drained row clears
+        // `self.deletion_vector_iter` and makes `self.is_exhausted()` accurate immediately.
+        let _ = self.peek_deleted_id();
+        Ok(drained)
+    }
+
+    /// Collect strictly inter-live deleted offsets (`next_deleted_id < last_row_id`) for
+    /// `num_live_rows` live rows starting at `self.current_row_id` (assuming `current_row_id`
+    /// itself is live). Trailing deleted rows (`next_deleted_id == last_row_id`) are left
+    /// unconsumed in the restorer.
+    fn inter_live_deleted_offsets(&mut self, num_live_rows: u32) -> Result<Vec<u32>> {
+        let mut deleted = Vec::new();
+        let first_row_id = self.current_row_id;
+        let mut last_row_id = first_row_id.checked_add(num_live_rows).ok_or_else(|| {
+            Error::internal(format!(
+                "Fragment Updater: row range overflow for first row {first_row_id} and {num_live_rows} live rows"
+            ))
+        })?;
+        loop {
+            let Some(next_deleted_id) = self.peek_deleted_id() else {
+                return Ok(deleted);
+            };
+            if next_deleted_id >= last_row_id {
+                return Ok(deleted);
+            }
+            let _ = self.next_deleted_id();
+            deleted.push(next_deleted_id.checked_sub(first_row_id).ok_or_else(|| {
+                Error::internal(format!(
+                    "Fragment Updater: deletion row id {next_deleted_id} is before the current row {first_row_id}"
+                ))
+            })?);
+            last_row_id = last_row_id.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: deleted row range overflow".to_string())
+            })?;
+        }
     }
 
     /// Whether blanks owed by a batch with no live row can be deferred to a later one.
@@ -728,19 +1440,12 @@ impl DeletionRestorer {
             ))
         })?;
         // If there are zero deleted rows then the range covered will be first_row_id..last_row_id
-        let Some(deletion_vector_iter) = self.deletion_vector_iter.as_mut() else {
+        if self.deletion_vector_iter.is_none() && self.stashed_deleted.is_empty() {
             return Ok(deleted);
-        };
+        }
 
         // Now we need to walk through our deletion vector and figure out where to insert blanks
-        // Take the stashed id rather than peeking at it: leaving a consumed id in the
-        // field relies on the early return above to never read it again. `or_else` has
-        // to stay lazy — `or` would pull from the iterator even when a stash is waiting,
-        // silently dropping a deleted row.
-        let mut next_deleted_id = self
-            .last_deleted_row_id
-            .take()
-            .or_else(|| deletion_vector_iter.next());
+        let mut next_deleted_id = self.next_deleted_id();
         loop {
             if let Some(next_deleted_id) = next_deleted_id {
                 if next_deleted_id > last_row_id
@@ -748,7 +1453,7 @@ impl DeletionRestorer {
                 {
                     // Either the next deleted id is out of range or it is the next row but
                     // we are full.  Either way, stash it and return
-                    self.last_deleted_row_id = Some(next_deleted_id);
+                    self.stashed_deleted.push_front(next_deleted_id);
                     return Ok(deleted);
                 }
                 // We only fold an in-range deleted row here, and the reader chunks by
@@ -776,13 +1481,10 @@ impl DeletionRestorer {
                 })?;
             } else {
                 // Deleted row ids iterator is exhausted
-                self.deletion_vector_iter = None;
-                // `is_exhausted` reads these two together, so a stash left behind here
-                // would make it report exhaustion while a deleted row is still owed.
-                debug_assert!(self.last_deleted_row_id.is_none());
+                debug_assert!(self.stashed_deleted.is_empty());
                 return Ok(deleted);
             }
-            next_deleted_id = deletion_vector_iter.next();
+            next_deleted_id = self.next_deleted_id();
         }
     }
 
@@ -977,7 +1679,8 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, FixedSizeListArray,
         GenericListArray, Int32Array, LargeBinaryArray, LargeStringArray, MapArray,
-        OffsetSizeTrait, RecordBatch, StringArray, StringViewArray, StructArray, UInt64Array,
+        OffsetSizeTrait, RecordBatch, RecordBatchIterator, StringArray, StringViewArray,
+        StructArray, UInt64Array, record_batch,
     };
     use arrow_array::{cast::AsArray, types::Int32Type};
     use arrow_buffer::{NullBuffer, OffsetBuffer};
@@ -988,8 +1691,11 @@ mod tests {
     use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_datagen::RowCount;
-    use lance_file::version::ConcreteFileVersion;
+    use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+    use lance_table::transaction::{Operation, Transaction};
     use rstest::rstest;
+
+    use crate::{CommitBuilder, FragReadConfig, InsertBuilder, Table, WriteParams};
 
     use super::{
         BlankPlan, DeletionRestorer, Error, add_blanks, blank_plans, compact_blank_source,
@@ -2539,5 +3245,362 @@ mod tests {
             r#"{"name":"Alice"}"#
         );
         assert_eq!(try_decode_json(json.value(1)).unwrap(), "null");
+    }
+
+    #[test]
+    fn test_bounded_writer_data_cache_bytes_sums_weights_across_columns() {
+        // 1 nullable Boolean (weight 17) + 7 Int64 (weight 1 each) = 8 cache owners, weight 24.
+        // Default 8 MiB per column needs 8 MiB * 24 = 192 MiB peak, so a 256 MiB budget preserves
+        // the default (`None`) instead of shrinking unrelated Int64 columns.
+        let mut fields = vec![Field::new("flag", DataType::Boolean, true)];
+        for i in 0..7 {
+            fields.push(Field::new(format!("c{i}"), DataType::Int64, false));
+        }
+        let arrow_schema = arrow_schema::Schema::new(fields);
+        let schema = lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap();
+
+        assert_eq!(
+            super::bounded_writer_data_cache_bytes(
+                ConcreteFileVersion::V2_1,
+                &schema,
+                256 * 1024 * 1024,
+            ),
+            None
+        );
+        // Under a 16 MiB budget, aggregate cache is scaled by `8 / 24 = 1/3` (~5.33 MiB,
+        // giving ~682 KiB/col -> 682 KiB * 24 = 16 MiB total peak).
+        assert_eq!(
+            super::bounded_writer_data_cache_bytes(
+                ConcreteFileVersion::V2_1,
+                &schema,
+                16 * 1024 * 1024,
+            ),
+            Some((16 * 1024 * 1024u64 * 8) / 24)
+        );
+        // On V2.0, `Struct<Struct<Int32>>` has 1 cache owner (not 3 physical columns), so a
+        // 16 MiB budget preserves the 8 MiB default (`None`) instead of doubling it to 16 MiB.
+        let nested_arrow = arrow_schema::Schema::new(vec![Field::new(
+            "outer",
+            DataType::Struct(Fields::from(vec![Field::new(
+                "inner",
+                DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, true)])),
+                true,
+            )])),
+            true,
+        )]);
+        let nested_schema = lance_core::datatypes::Schema::try_from(&nested_arrow).unwrap();
+        assert_eq!(
+            super::bounded_writer_data_cache_bytes(
+                ConcreteFileVersion::V2_0,
+                &nested_schema,
+                16 * 1024 * 1024,
+            ),
+            None
+        );
+    }
+
+    async fn int_table_with_deletions(
+        rows: i32,
+        deleted_offsets: &[u32],
+        version: LanceFileVersion,
+        max_rows_per_group: usize,
+    ) -> Table {
+        let batch = batch_of(
+            Field::new("id", DataType::Int32, false),
+            Arc::new(Int32Array::from((0..rows).collect::<Vec<_>>())),
+        );
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let params = WriteParams {
+            data_storage_version: Some(version),
+            max_rows_per_group,
+            ..Default::default()
+        };
+        let table = InsertBuilder::new("memory://")
+            .with_params(&params)
+            .execute_stream(reader)
+            .await
+            .unwrap();
+        if deleted_offsets.is_empty() {
+            return table;
+        }
+        let fragment = table.get_fragment(0).unwrap();
+        let deleted = fragment
+            .extend_deletions(deleted_offsets.iter().copied())
+            .await
+            .unwrap()
+            .unwrap();
+        let operation = Operation::Delete {
+            updated_fragments: vec![deleted.into()],
+            deleted_fragment_ids: vec![],
+            predicate: "physical offset".into(),
+        };
+        CommitBuilder::new(&table)
+            .execute(Transaction::new(table.version_id(), operation, None))
+            .await
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::different_name_deleted_in_second_batch(&[3], record_batch!(("b", Int32, [10])).unwrap())]
+    #[case::different_name_deleted_in_first_batch(&[0], record_batch!(("b", Int32, [10, 11])).unwrap())]
+    #[case::different_name_trailing_empty_batch(&[2, 3], record_batch!(("b", Int32, Vec::<i32>::new())).unwrap())]
+    #[case::extra_column(&[0], record_batch!(("a", Int32, [10, 11]), ("b", Int32, [20, 21])).unwrap())]
+    #[tokio::test]
+    async fn test_update_batches_rejects_cross_call_schema_drift(
+        #[case] deleted_offsets: &[u32],
+        #[case] second_batch: RecordBatch,
+    ) {
+        let table =
+            int_table_with_deletions(4, deleted_offsets, LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        let first_len = updater.next().await.unwrap().unwrap().num_rows();
+        let first_batch = batch_of(
+            Field::new("a", DataType::Int32, false),
+            Arc::new(Int32Array::from((0..first_len as i32).collect::<Vec<_>>())),
+        );
+        updater.update(first_batch).await.unwrap();
+        let row_id_after_first = updater.deletion_restorer.current_row_id;
+
+        let second_len = updater.next().await.unwrap().unwrap().num_rows();
+        assert_eq!(second_len, second_batch.num_rows());
+        let err = updater
+            .update_batches(vec![second_batch])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Fragment Updater") && msg.contains("schema"),
+            "expected Fragment Updater schema mismatch error, got: {msg}"
+        );
+        assert_eq!(
+            updater.deletion_restorer.current_row_id, row_id_after_first,
+            "rejected batch should fail before advancing the deletion restorer"
+        );
+    }
+
+    #[rstest]
+    #[case::v2(LanceFileVersion::V2_2, ConcreteFileVersion::V2_2)]
+    #[case::legacy(LanceFileVersion::Legacy, ConcreteFileVersion::V1)]
+    #[tokio::test]
+    async fn test_update_batches_rejects_within_call_field_name_mismatch(
+        #[case] storage_version: LanceFileVersion,
+        #[case] write_version: ConcreteFileVersion,
+    ) {
+        let table = int_table_with_deletions(4, &[], storage_version, 4).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(4),
+                None,
+                write_version,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 4);
+        let first = record_batch!(("a", Int32, [0, 1])).unwrap();
+        let second = record_batch!(("b", Int32, [2, 3])).unwrap();
+        let err = updater
+            .update_batches(vec![first, second])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Fragment Updater"),
+            "expected Fragment Updater validation error, got: {msg}"
+        );
+        assert!(
+            updater.writer.is_none(),
+            "within-call schema mismatch should fail before opening the writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_batches_rejects_mismatch_against_prespecified_write_schema() {
+        let table = int_table_with_deletions(4, &[0], LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let expected_arrow = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let mut final_schema = fragment.schema().merge(&expected_arrow).unwrap();
+        final_schema
+            .try_set_field_id(Some(table.manifest.max_field_id()))
+            .unwrap();
+        let write_schema = final_schema
+            .project_by_schema(
+                &expected_arrow,
+                lance_core::datatypes::OnMissing::Error,
+                lance_core::datatypes::OnTypeMismatch::Error,
+            )
+            .unwrap();
+
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                Some((write_schema, final_schema)),
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 1);
+        let err = updater
+            .update(record_batch!(("b", Int32, [42])).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("output batch schema does not match write schema")
+                && msg.contains("name: \"a\"")
+                && msg.contains("name: \"b\""),
+            "expected field names and types in error message, got: {msg}"
+        );
+        assert_eq!(updater.deletion_restorer.current_row_id, 0);
+        assert!(updater.writer.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_update_batches_accepts_view_and_json_with_reordered_columns() {
+        // Multi-call updates with Utf8View and Arrow JSON must continue to succeed
+        // because write_schema records their stored representations (Utf8 and lance.json).
+        let table = int_table_with_deletions(4, &[3], LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        let view_and_json_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, false),
+            arrow_json_field("j", DataType::Utf8, false),
+        ]));
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 2);
+        let batch1 = RecordBatch::try_new(
+            view_and_json_schema.clone(),
+            vec![
+                Arc::new(StringViewArray::from(vec!["one", "two"])),
+                Arc::new(StringArray::from(vec![r#"{"k":1}"#, r#"{"k":2}"#])),
+            ],
+        )
+        .unwrap();
+        updater.update(batch1).await.unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 1);
+        let reordered = Arc::new(Schema::new(vec![
+            view_and_json_schema.field(1).clone(),
+            view_and_json_schema.field(0).clone(),
+        ]));
+        let batch2 = RecordBatch::try_new(
+            reordered,
+            vec![
+                Arc::new(StringArray::from(vec![r#"{"k":3}"#])),
+                Arc::new(StringViewArray::from(vec!["three"])),
+            ],
+        )
+        .unwrap();
+        updater.update(batch2).await.unwrap();
+        assert!(updater.next().await.unwrap().is_none());
+        let updated = updater.finish().await.unwrap();
+        assert_eq!(updated.files.len(), 2);
+    }
+
+    #[rstest]
+    #[case::update(false)]
+    #[case::bounded_chunks(true)]
+    #[tokio::test]
+    async fn test_update_batches_rejects_nested_struct_child_name_drift(#[case] bounded: bool) {
+        let table = int_table_with_deletions(4, &[], LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        let batch = |name| {
+            let fields = Fields::from(vec![Field::new(name, DataType::Int32, false)]);
+            batch_of(
+                Field::new("s", DataType::Struct(fields.clone()), false),
+                Arc::new(StructArray::new(
+                    fields,
+                    vec![Arc::new(Int32Array::from(vec![1, 2]))],
+                    None,
+                )),
+            )
+        };
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 2);
+        let budget = 1024 * 1024;
+        if bounded {
+            updater
+                .write_batch_chunk_bounded(batch("x"), budget)
+                .await
+                .unwrap();
+            updater.finish_batch_chunks(budget).await.unwrap();
+        } else {
+            updater.update(batch("x")).await.unwrap();
+        }
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 2);
+        let row_id = updater.deletion_restorer.current_row_id;
+        let err = if bounded {
+            updater.write_batch_chunk_bounded(batch("y"), budget).await
+        } else {
+            updater.update(batch("y")).await
+        }
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("output batch schema does not match write schema"),
+            "{err}"
+        );
+        assert_eq!(updater.deletion_restorer.current_row_id, row_id);
     }
 }

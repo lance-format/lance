@@ -107,6 +107,7 @@ pub(crate) fn index_description_to_java<'a>(
     env: &mut JNIEnv<'a>,
     include_metadata: bool,
     fallback_details: &HashMap<Uuid, Arc<Any>>,
+    stored: &HashMap<Uuid, IndexMetadata>,
 ) -> Result<JObject<'a>> {
     let field_ids = description
         .field_ids()
@@ -121,9 +122,13 @@ pub(crate) fn index_description_to_java<'a>(
     let metadata_list = if include_metadata {
         let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
         for meta in description.metadata() {
+            let mut stored_meta = meta.clone();
+            if let Some(stored) = stored.get(&meta.uuid) {
+                stored_meta.fragment_bitmap = stored.fragment_bitmap.clone();
+            }
             let java_index = index_metadata_to_java(
                 env,
-                meta,
+                &stored_meta,
                 fallback_details.get(&meta.uuid).map(Arc::as_ref),
             )?;
             env.call_method(
@@ -202,7 +207,7 @@ pub(crate) fn index_description_to_java<'a>(
 
 impl IntoJava for &Arc<dyn IndexDescription> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        index_description_to_java(self, env, true, &HashMap::new())
+        index_description_to_java(self, env, true, &HashMap::new(), &HashMap::new())
     }
 }
 
@@ -212,7 +217,7 @@ pub(crate) struct IndexDescriptionSummary<'a>(pub &'a Arc<dyn IndexDescription>)
 
 impl IntoJava for &IndexDescriptionSummary<'_> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        index_description_to_java(self.0, env, false, &HashMap::new())
+        index_description_to_java(self.0, env, false, &HashMap::new(), &HashMap::new())
     }
 }
 
@@ -307,11 +312,30 @@ pub(crate) fn index_metadata_to_java<'a>(
         None => JObject::null(),
     };
     let metadata = to_java_map(env, &index_meta.metadata)?;
+    let local_fragment_aliases = env.new_object("java/util/HashMap", "()V", &[])?;
+    for (&local_id, &committed_id) in &index_meta.local_fragment_aliases {
+        let key = env.new_object(
+            "java/lang/Long",
+            "(J)V",
+            &[JValue::Long(i64::from(local_id))],
+        )?;
+        let val = env.new_object(
+            "java/lang/Long",
+            "(J)V",
+            &[JValue::Long(i64::from(committed_id))],
+        )?;
+        env.call_method(
+            &local_fragment_aliases,
+            "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            &[JValue::Object(&key), JValue::Object(&val)],
+        )?;
+    }
 
     // Create Index object
     Ok(env.new_object(
         "org/lance/index/Index",
-        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BILjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;)V",
+        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BILjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;Ljava/util/Map;)V",
         &[
             JValue::Object(&uuid),
             JValue::Object(&fields),
@@ -328,6 +352,7 @@ pub(crate) fn index_metadata_to_java<'a>(
             JValue::Object(&index_type),
             JValue::Object(&clustering_id),
             JValue::Object(&metadata),
+            JValue::Object(&local_fragment_aliases),
         ],
     )?)
 }
@@ -488,6 +513,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: HashMap::new(),
+            local_fragment_aliases: Default::default(),
         }
     }
 

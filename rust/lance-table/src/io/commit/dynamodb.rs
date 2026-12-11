@@ -7,7 +7,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use async_trait::async_trait;
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::RequestId;
@@ -18,6 +17,7 @@ use aws_sdk_dynamodb::operation::{
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, DeleteRequest, KeyType, WriteRequest,
 };
+use lance_derive::async_trait;
 use object_store::path::Path;
 use snafu::OptionExt;
 use tokio::sync::RwLock;
@@ -161,6 +161,19 @@ fn parse_size_attribute(item: &HashMap<String, AttributeValue>) -> Result<Option
     size.parse().map(Some).map_err(|e| {
         Error::invalid_input(format!(
             "dynamodb error: could not parse the size returned {size}, error: {e}"
+        ))
+    })
+}
+
+/// Read the `path` attribute of a manifest row back into an object store path.
+///
+/// The writers store `Path::to_string()`, which keeps characters such as `~`
+/// or `[` as they are. `Path::from` would percent-encode them again and name a
+/// different object, so parse the stored string instead.
+fn parse_path_attribute(path: &str) -> Result<Path> {
+    Path::parse(path).map_err(|e| {
+        Error::invalid_input(format!(
+            "dynamodb error: could not parse the manifest path {path}, error: {e}"
         ))
     })
 }
@@ -429,7 +442,7 @@ impl ExternalManifestStore for DynamoDBExternalManifestStore {
             .as_s()
             .map_err(|_| Error::invalid_input(format!("key {} is not a string", path!())))?
             .as_str();
-        let path = Path::from(path);
+        let path = parse_path_attribute(path)?;
 
         let size = parse_size_attribute(&item)?;
 
@@ -504,7 +517,7 @@ impl ExternalManifestStore for DynamoDBExternalManifestStore {
                 match (version_attribute, path_attribute) {
                     (AttributeValue::N(version), AttributeValue::S(path)) => {
                         let version = version.parse().map_err(|e| Error::invalid_input(format!("dynamodb error: could not parse the version number returned {}, error: {}", version, e)))?;
-                        let path = Path::from(path.as_str());
+                        let path = parse_path_attribute(path)?;
                         let naming_scheme = detect_naming_scheme_from_path(&path)?;
                         let location = ManifestLocation {
                             version,

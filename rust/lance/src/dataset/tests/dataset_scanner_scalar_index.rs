@@ -804,7 +804,7 @@ async fn test_inexact_scalar_index_plans() {
         "LanceRead: uri=..., projection=[ngram, exact, no_index], num_fragments=1, \
          range_before=None, range_after=None, row_id=false, row_addr=false, \
          full_filter=contains(ngram, Utf8(\"test string\")), refine_filter=--
-           ScalarIndexQuery: query=[contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram)",
+           ScalarIndexQuery: query=[contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram), indexed_rows=64/64",
     )
     .await
     .unwrap();
@@ -817,7 +817,7 @@ async fn test_inexact_scalar_index_plans() {
         range_before=None, range_after=None, row_id=false, row_addr=false, \
         full_filter=contains(ngram, Utf8(\"test string\")) AND exact < UInt32(50), \
         refine_filter=--
-          ScalarIndexQuery: query=AND([contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram),[exact < 50]@exact_idx(BTree))",
+          ScalarIndexQuery: query=AND([contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram),[exact < 50]@exact_idx(BTree)), indexed_rows=64/64",
     )
     .await
     .unwrap();
@@ -832,7 +832,7 @@ async fn test_inexact_scalar_index_plans() {
   LanceRead: uri=..., projection=[ngram, exact, no_index], num_fragments=1, range_before=None, \
   range_after=None, row_id=true, row_addr=false, full_filter=contains(ngram, Utf8(\"test string\")) AND exact < UInt32(50) AND no_index > UInt32(100), \
   refine_filter=no_index > UInt32(100)
-ScalarIndexQuery: query=AND([contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram),[exact < 50]@exact_idx(BTree))",
+ScalarIndexQuery: query=AND([contains(ngram, Utf8(\"test string\"))]@ngram_idx(NGram),[exact < 50]@exact_idx(BTree)), indexed_rows=64/64",
     )
     .await
     .unwrap();
@@ -1390,15 +1390,21 @@ async fn test_ngram_regex_classes(#[case] filter: &str, #[case] expected: &str) 
 #[case::partly_tokenizable("_k77", vec![6], true)]
 #[case::only_punctuation("!!!", vec![9], true)]
 #[case::no_matches("_x7", vec![], true)]
+#[case::missing_trigram("ababaz9", vec![], true)]
+#[case::repeated_trigrams("abababa", vec![13], true)]
 #[tokio::test]
-async fn test_ngram_contains_untokenizable_needle(
+async fn test_ngram_contains_indexed_scan_matches_full_scan(
     #[case] needle: &str,
     #[case] expected_ids: Vec<u32>,
     #[case] is_index_used: bool,
     #[values(false, true)] has_stable_row_ids: bool,
 ) {
     let batch = arrow_array::record_batch!(
-        ("id", UInt32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        (
+            "id",
+            UInt32,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        ),
         (
             "text",
             Utf8,
@@ -1415,6 +1421,9 @@ async fn test_ngram_contains_untokenizable_needle(
                 Some("!!!"),
                 Some(""),
                 None,
+                Some("ababa"),
+                Some("abababa"),
+                Some("ABABABA"),
             ]
         )
     )
@@ -1428,7 +1437,7 @@ async fn test_ngram_contains_untokenizable_needle(
     let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
         .await
         .unwrap();
-    assert_eq!(dataset.get_fragments().len(), 3);
+    assert_eq!(dataset.get_fragments().len(), 4);
     dataset
         .create_index(
             &["text"],
@@ -1511,7 +1520,7 @@ async fn test_like_prefix_with_btree_index() {
         "LanceRead: uri=..., projection=[name, id], num_fragments=1, \
          range_before=None, range_after=None, row_id=false, row_addr=false, \
          full_filter=name LIKE Utf8(\"app%\"), refine_filter=--
-           ScalarIndexQuery: query=[name LIKE 'app%']@name_idx(BTree)",
+           ScalarIndexQuery: query=[name LIKE 'app%']@name_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();
@@ -1545,7 +1554,7 @@ async fn test_like_prefix_with_btree_index() {
         "LanceRead: uri=..., projection=[name, id], num_fragments=1, \
          range_before=None, range_after=None, row_id=false, row_addr=false, \
          full_filter=name LIKE Utf8(\"ban%\"), refine_filter=--
-           ScalarIndexQuery: query=[name LIKE 'ban%']@name_idx(BTree)",
+           ScalarIndexQuery: query=[name LIKE 'ban%']@name_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();
@@ -1579,7 +1588,7 @@ async fn test_like_prefix_with_btree_index() {
   LanceRead: uri=..., projection=[name, id], num_fragments=1, \
 range_before=None, range_after=None, row_id=true, row_addr=false, \
 full_filter=name LIKE Utf8(\"test%2\"), refine_filter=name LIKE Utf8(\"test%2\")
-ScalarIndexQuery: query=[name LIKE 'test%']@name_idx(BTree)",
+ScalarIndexQuery: query=[name LIKE 'test%']@name_idx(BTree), indexed_rows=100/100",
     )
     .await
     .unwrap();

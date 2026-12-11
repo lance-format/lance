@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicUsize};
 
 use datafusion::execution::context::SessionContext;
 
@@ -88,6 +88,10 @@ pub struct Session {
     /// that is also in the key prefix. This prevents collisions between different
     /// datasets and indices.
     pub(crate) index_cache: GlobalIndexCache,
+
+    /// Speculative document column reads across all FTS queries sharing this session.
+    /// Resident payloads are charged separately to the existing index cache.
+    pub(crate) fts_covering_fill_bytes: Arc<AtomicUsize>,
 
     pub(crate) table_session: Arc<TableSession>,
 
@@ -326,6 +330,8 @@ impl Session {
     /// It applies to IVF indexes with a flat sub-index other than IVF_RQ
     /// (e.g. IVF_PQ, IVF_SQ and IVF_FLAT), opened after it is set.
     /// `LANCE_IVF_REQUEST_PLANNER` set to `off` or `warp` overrides it.
+    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit loads
+    /// each partition after reservation, which can issue more I/O requests.
     ///
     /// Scoring waits until the planned read finishes, and that read holds all
     /// of a search's uncached partitions in memory at once. Concurrent
@@ -355,6 +361,11 @@ impl Session {
     /// Install a runtime scan strategy for native RaBitQ indices
     /// with current plane storage, including reconstruction from cached metadata.
     /// Without a factory, queries use Lance's built-in full scan.
+    ///
+    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit uses the
+    /// built-in scorer so preparations can be reserved per partition. Index
+    /// opening still creates the strategy and resolves its cache layout. Its
+    /// search methods are skipped, which can lose sparse reads and promotion.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -530,6 +541,7 @@ impl Session {
         }
         Self {
             index_cache,
+            fts_covering_fill_bytes: Arc::default(),
             table_session: Arc::new(table_session),
             row_id_fragment_registry: Default::default(),
             index_extensions: HashMap::new(),
@@ -627,11 +639,16 @@ impl Session {
         self.table_session.metadata_cache()
     }
 
-    /// Clone this session with both caches scoped to a snapshot identity.
+    /// Clone this session with caches and row ID preparation scoped to a snapshot identity.
     ///
-    /// Equal identities reuse entries. Distinct identities share capacity and
-    /// keep their entries separate. An unknown identity disables caching.
-    /// Scoped manifest reads require an ETag because a branch can republish a version.
+    /// A known identity extends the current namespace and shares its cache
+    /// capacity. Handles derived with the same identity from the same scope
+    /// reuse entries and active row ID preparation for a dataset. Scoped
+    /// manifest reads require an ETag because a branch can republish a version.
+    ///
+    /// An unknown identity creates fresh disabled caches and an independent
+    /// preparation registry. Clones of that handle can share active preparation
+    /// within a dataset, and child scopes inherit the disabled caches.
     /// All handles retain the original providers and runtime settings.
     ///
     /// ```
@@ -643,11 +660,14 @@ impl Session {
     /// ```
     pub fn with_cache_identity(&self, identity: Option<&str>) -> Self {
         let table_session = self.table_session.with_cache_identity(identity);
-        Self {
-            index_cache: GlobalIndexCache(table_session.index_cache().clone()),
-            table_session: Arc::new(table_session),
-            ..self.clone()
+        let mut session = self.clone();
+        session.index_cache = GlobalIndexCache(table_session.index_cache().clone());
+        session.table_session = Arc::new(table_session);
+        if identity.is_none() {
+            // Disabled caches start at the root namespace on a fresh backend.
+            session.row_id_fragment_registry = Arc::default();
         }
+        session
     }
 
     /// Get a reference to the raw metadata cache (for use in index reconstruction).

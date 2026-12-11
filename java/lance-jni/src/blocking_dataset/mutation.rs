@@ -16,6 +16,7 @@ use jni::sys::jlong;
 use lance::dataset::CommitBuilder;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::io::ObjectStoreParams;
+use lance::table::format::ClusteringDefinition;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::LanceFileVersion;
 use lance_table::io::commit::CommitHandler;
@@ -36,6 +37,7 @@ impl BlockingDataset {
         skip_auto_cleanup: bool,
         commit_handler: Option<Arc<dyn CommitHandler>>,
         commit_timeout: Option<std::time::Duration>,
+        clustering_definitions: Option<Vec<ClusteringDefinition>>,
     ) -> Result<Self> {
         let mut builder = CommitBuilder::new(Arc::new(self.clone().inner))
             .with_store_params(store_params)
@@ -56,6 +58,9 @@ impl BlockingDataset {
         }
         if let Some(handler) = commit_handler {
             builder = builder.with_commit_handler(handler);
+        }
+        if let Some(definitions) = clustering_definitions {
+            builder = builder.with_clustering_definitions(definitions);
         }
         let builder = commit_metadata.configure_builder(builder);
         let new_dataset = block_on(builder.execute(transaction))?;
@@ -103,7 +108,7 @@ pub fn inner_commit_append<'local>(
     }
     let op = Operation::Append { fragments };
     let path_str = path.extract(env)?;
-    let read_version = env.get_u64_opt(&read_version_obj)?;
+    let read_version = env.get_u64_bits_opt(&read_version_obj)?;
     let storage_options = extract_storage_options(env, &storage_options_obj)?;
     let dataset = BlockingDataset::commit(&path_str, op, read_version, storage_options)?;
     dataset.into_java(env)
@@ -157,7 +162,7 @@ pub fn inner_commit_overwrite<'local>(
         initial_bases: None,
     };
     let path_str = path.extract(env)?;
-    let read_version = env.get_u64_opt(&read_version_obj)?;
+    let read_version = env.get_u64_bits_opt(&read_version_obj)?;
     let jmap = JMap::from_env(env, &storage_options_obj)?;
     let storage_options = to_rust_map(env, &jmap)?;
     let dataset = BlockingDataset::commit(&path_str, op, read_version, storage_options)?;

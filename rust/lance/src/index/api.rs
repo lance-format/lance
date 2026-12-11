@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
+use lance_derive::async_trait;
 use lance_index::{
     FtsPrewarmResult, IndexParams, IndexType, PrewarmOptions, optimize::OptimizeOptions,
 };
@@ -273,6 +273,7 @@ impl IndexSegment {
             files,
             clustering_id: self.clustering_id,
             metadata: self.metadata,
+            local_fragment_aliases: Default::default(),
         }
     }
 }
@@ -285,6 +286,12 @@ impl IntoIndexSegment for IndexSegment {
 
 impl IntoIndexSegment for IndexMetadata {
     fn into_index_segment(self) -> Result<IndexSegment> {
+        if !self.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores provisional fragment ids. Rewrite the index files before committing the segment",
+                self.uuid
+            )));
+        }
         let fragment_bitmap = self.fragment_bitmap.ok_or_else(|| {
             Error::invalid_input(format!(
                 "CreateIndex: segment {} is missing fragment coverage",
@@ -631,6 +638,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
 
         let segment = metadata.into_index_segment().unwrap();
@@ -689,6 +697,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         };
 
         let segment = metadata.into_index_segment().unwrap();

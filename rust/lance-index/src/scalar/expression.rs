@@ -41,13 +41,13 @@ use std::{
 
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field};
-use async_trait::async_trait;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{
     Between, BinaryExpr, Expr, Operator, ReturnFieldArgs, ScalarUDF,
     expr::{InList, Like, ScalarFunction},
     utils::{conjunction, split_conjunction},
 };
+use lance_derive::async_trait;
 
 use super::{
     AnyQuery, BloomFilterQuery, LabelListQuery, MetricsCollector, SargableQuery, ScalarIndex,
@@ -5005,7 +5005,7 @@ mod tests {
         matches: RowAddrTreeMap,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl Index for MockScalarIndex {
         fn as_any(&self) -> &dyn std::any::Any {
             self
@@ -5032,7 +5032,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ScalarIndex for MockScalarIndex {
         async fn search(
             &self,
@@ -5125,7 +5125,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ScalarIndexLoader for MockLoader {
         async fn load_index(
             &self,

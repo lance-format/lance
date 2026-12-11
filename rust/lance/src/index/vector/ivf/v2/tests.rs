@@ -20,6 +20,7 @@ use arrow_array::{
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use futures::TryStreamExt;
 use itertools::Itertools;
 use lance_arrow::FixedSizeListArrayExt;
@@ -41,6 +42,9 @@ use crate::index::vector::details::{
     target_partition_size_from_details, vector_index_details_default,
 };
 use crate::index::vector::ivf::compatibility::{VectorQueryContract, vector_segment_contract};
+use crate::index::vector::ivf::search_memory::{
+    PartitionSearchMemory, SegmentSearchMemory, with_search_memory,
+};
 use crate::index::vector::ivf::v2::rabit_scan::RabitCacheLayout;
 use crate::index::vector::ivf::v2::{
     IVFPartitionKey, IvfFlatIndex, IvfHnswSqIndex, IvfPq, IvfStateEntryBox, PartitionEntry,
@@ -294,7 +298,7 @@ struct PartitionCoverageTestFilter {
     mask_reads: AtomicUsize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl PreFilter for PartitionCoverageTestFilter {
     async fn wait_for_ready(&self) -> Result<()> {
         Ok(())
@@ -4652,6 +4656,136 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
     ));
 }
 
+#[rstest]
+#[case::rq_declared_flat(IndexType::IvfRq, true)]
+#[case::flat_declared_rq(IndexType::IvfRq, false)]
+#[case::sq_declared_flat(IndexType::IvfSq, true)]
+#[case::flat_declared_sq(IndexType::IvfSq, false)]
+#[tokio::test]
+async fn test_cosine_scanner_uses_physical_index_type_for_bounds(
+    #[case] quantized_type: IndexType,
+    #[case] physical_quantized: bool,
+) {
+    use crate::index::vector::details::vector_index_details;
+
+    let vector = |first_coords: &[f32]| {
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values(first_coords.iter().flat_map(|&x| {
+                let mut v = [0.0; DIM];
+                v[0] = x;
+                v[1] = (1.0 - x * x).sqrt();
+                v
+            })),
+            DIM as i32,
+        )
+        .unwrap()
+    };
+    let rows = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..4)) as ArrayRef,
+        ),
+        (
+            "vector",
+            Arc::new(vector(&[1.0, 0.65, 0.59, 0.40])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vector(&[0.0]))).unwrap();
+    let mut rq = RQBuildParams::with_rotation_type(8, RQRotationType::Fast);
+    let mut rotation = RabitQuantizer::new::<Float32Type>(8, DIM as i32)
+        .metadata_ref()
+        .clone();
+    for (i, signs) in rotation
+        .fast_rotation_signs
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        *signs = (i * 37 + 19) as u8;
+    }
+    rq.rotation = Some(rotation);
+    let quantized = if quantized_type == IndexType::IvfSq {
+        VectorIndexParams::with_ivf_sq_params(
+            DistanceType::Cosine,
+            ivf.clone(),
+            SQBuildParams::default(),
+        )
+    } else {
+        VectorIndexParams::with_ivf_rq_params(DistanceType::Cosine, ivf.clone(), rq)
+    };
+    let flat = VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine, ivf);
+    let (physical, declaration) = if physical_quantized {
+        (&quantized, &flat)
+    } else {
+        (&flat, &quantized)
+    };
+    let segment = build_vector_segment(&mut dataset, physical, vec![0]).await;
+    let correct = commit_raw_index_segments(
+        &dataset,
+        vec![("vector_idx", segment.clone())],
+        vec![],
+        false,
+    )
+    .await
+    .unwrap();
+    let mut mislabeled = segment.clone();
+    mislabeled.index_details = Some(Arc::new(vector_index_details(declaration, Some(4))));
+    let mislabeled = commit_raw_index_segments(
+        &correct,
+        vec![("vector_idx", mislabeled)],
+        vec![segment],
+        false,
+    )
+    .await
+    .unwrap();
+
+    let query = vector(&[1.0]).value(0);
+    for exact in [false, true] {
+        let mut results = Vec::new();
+        for table in [&correct, &mislabeled] {
+            let mut scan = table.scan();
+            scan.nearest("vector", query.as_ref(), 3)
+                .unwrap()
+                .nprobes(1)
+                .approx_mode(ApproxMode::Accurate)
+                .distance_range(Some(0.30), Some(0.50))
+                .project(&["id"])
+                .unwrap();
+            if exact {
+                scan.refine(2);
+            }
+            assert!(scan.explain_plan(false).await.unwrap().contains("ANNIvf"));
+            results.push(scan.try_into_batch().await.unwrap());
+        }
+        assert_eq!(results[0], results[1], "exact={exact}");
+        let ids = results[1]["id"].as_primitive::<Int32Type>().values();
+        let distances = results[1][DIST_COL].as_primitive::<Float32Type>().values();
+        assert_eq!(
+            ids.as_ref(),
+            &[1, 2],
+            "exact={exact}, distances={distances:?}"
+        );
+        let tolerance = if !physical_quantized || exact {
+            1e-5
+        } else {
+            0.01
+        };
+        for (&distance, expected) in distances.iter().zip([0.35, 0.41]) {
+            assert!((0.30..0.50).contains(&distance));
+            assert!((distance - expected).abs() < tolerance);
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
     let mut dataset = write_small_vector_dataset("memory://").await;
@@ -4789,6 +4923,7 @@ pub async fn build_legacy_v1_segment(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
     }
 }
 
@@ -6888,7 +7023,7 @@ impl ConcurrencyProbeStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for ConcurrencyProbeStore {
     async fn put_opts(
         &self,
@@ -9835,7 +9970,7 @@ pub fn ivf_partition_cache_keys(
         .collect()
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_core::cache::CacheBackend for PartitionBypassCacheBackend {
     async fn get(
         &self,
@@ -10182,7 +10317,7 @@ async fn test_shallow_clone_ivf_rq_uses_resolved_index_directory() {
         "the cloned index should not use the clone's primary index directory"
     );
 
-    let cloned = crate::DatasetBuilder::from_uri(&clone_uri)
+    let cloned = crate::utils::test::reopen_with_base_bindings(&cloned)
         .with_session(Arc::new(crate::session::Session::default()))
         .load()
         .await
@@ -10318,7 +10453,7 @@ async fn test_request_planner_preloads_partitions(
     // Searching every partition of a freshly opened index reads each one
     // with its own request unless the reads are planned.
     let uuid = dataset.load_indices().await.unwrap()[0].uuid;
-    let search_partitions = |session: crate::session::Session| {
+    let search_partitions = |session: crate::session::Session, is_governed: bool| {
         let query_vector = query_vector.clone();
         let uri = dir.as_str().to_owned();
         async move {
@@ -10349,12 +10484,16 @@ async fn test_request_planner_preloads_partitions(
             let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
             let num_partitions = partitions.len();
             let (partitions, q_c_dists) = (Arc::new(partitions), Arc::new(q_c_dists));
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
+            let memory = is_governed
+                .then(|| PartitionSearchMemory::for_pool(&pool).unwrap())
+                .map(|memory| SegmentSearchMemory::new(memory, index.as_ref()));
             let mut runs = Vec::new();
             for _ in 0..2 {
                 let io_stats = lance_io::scheduler::IoStats::new();
-                let results = index
-                    .clone()
-                    .search_partitions(
+                let results = with_search_memory(
+                    memory.clone(),
+                    index.clone().search_partitions(
                         query.clone(),
                         partitions.clone(),
                         q_c_dists.clone(),
@@ -10363,19 +10502,22 @@ async fn test_request_planner_preloads_partitions(
                         Arc::new(NoFilter),
                         None,
                         Arc::new(IoMetrics(io_stats.clone())),
-                    )
-                    .await
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
+                    ),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
                 runs.push((results, io_stats.snapshot()));
             }
             (num_partitions, runs)
         }
     };
-    let (num_partitions, baseline) = search_partitions(crate::session::Session::default()).await;
-    let (_, planned) = search_partitions(planned_session()).await;
+    let (num_partitions, baseline) =
+        search_partitions(crate::session::Session::default(), false).await;
+    let (_, planned) = search_partitions(planned_session(), false).await;
+    let (_, governed) = search_partitions(planned_session(), true).await;
     assert_ge!(num_partitions, NUM_PARTITIONS / 2);
     for ((baseline_results, _), (planned_results, _)) in baseline.iter().zip(&planned) {
         assert_eq!(planned_results, baseline_results);
@@ -10387,8 +10529,13 @@ async fn test_request_planner_preloads_partitions(
         baseline_cold.iops,
         "planned {planned_cold:?}, per partition {baseline_cold:?}"
     );
-    // The planned search cached every partition it loaded.
+    // Under governance the configured planner cannot preload the entire range.
+    // Individual cold loads still populate the same partition cache.
+    assert_eq!(governed[0].0, baseline[0].0);
+    assert_ge!(governed[0].1.iops, num_partitions as u64);
+    assert_eq!(governed[1].0, baseline[1].0);
     assert_eq!(planned[1].1.iops, 0, "{:?}", planned[1].1);
+    assert_eq!(governed[1].1.iops, 0, "{:?}", governed[1].1);
 }
 
 mod empty_prefilter_tests;

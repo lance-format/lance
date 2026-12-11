@@ -20,8 +20,13 @@ mod list_structure;
 mod metadata;
 mod minhash;
 mod ordered;
+pub mod pagination;
+mod pagination_exec;
+mod pagination_fts;
 mod plan;
+mod sort_view;
 mod source;
+mod split;
 #[cfg(test)]
 pub mod test_dataset;
 mod vector;
@@ -29,12 +34,20 @@ mod vector;
 pub(crate) use filter_schema::TableFilterSchema;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
+pub use lance_index::scalar::inverted::FtsSearchAfter;
+pub use lance_table_runtime::read_budget::DecodedColumnWidths;
 pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
 };
 pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
+pub use pagination::{
+    CursorState, EncodedSortKey, MAX_PAGE_TOKEN_BYTES, PageRequest, PageTokenV1, PaginationError,
+    ScanResumePoint, compute_query_fingerprint, decode_page_token,
+    decode_page_token_snapshot_version, encode_page_token,
+};
 pub use source::TakeOperation;
+pub use split::SplitOptions;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -410,6 +423,35 @@ impl ExprFilter {
         full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
         derived_columns: &HashMap<String, Expr>,
     ) -> Result<Expr> {
+        self.to_datafusion_with_arrow_impl(dataset_schema, full_arrow_schema, derived_columns, true)
+    }
+
+    /// Parse and resolve the filter expression WITHOUT running DataFusion's optimizer
+    /// (constant folding), so callers such as cursor pagination can inspect pre-folding
+    /// function volatility (e.g. SQL `now()`, `current_timestamp()`).
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    pub(crate) fn to_datafusion_with_arrow_unoptimized(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+    ) -> Result<Expr> {
+        self.to_datafusion_with_arrow_impl(
+            dataset_schema,
+            full_arrow_schema,
+            derived_columns,
+            false,
+        )
+    }
+
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    fn to_datafusion_with_arrow_impl(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+        optimize: bool,
+    ) -> Result<Expr> {
         match self {
             Self::Sql(sql) => {
                 let schema = full_arrow_schema()?;
@@ -435,10 +477,13 @@ impl ExprFilter {
                     ));
                 }
 
-                let optimized = planner.optimize_expr(filter).map_err(|e| {
-                    Error::invalid_input(format!("Error optimizing sql filter: {sql} ({e})"))
-                })?;
-                Ok(optimized)
+                if optimize {
+                    planner.optimize_expr(filter).map_err(|e| {
+                        Error::invalid_input(format!("Error optimizing sql filter: {sql} ({e})"))
+                    })
+                } else {
+                    Ok(filter)
+                }
             }
             #[cfg(feature = "substrait")]
             Self::Substrait(expr) => {
@@ -449,12 +494,16 @@ impl ExprFilter {
                 let expr = parse_substrait(expr, schema.clone(), &ctx.state())
                     .now_or_never()
                     .expect("could not parse the Substrait filter in a synchronous fashion")?;
-                let planner = Planner::new(schema);
-                planner.optimize_expr(expr.clone()).map_err(|e| {
-                    Error::invalid_input(format!(
-                        "Error optimizing substrait filter: {expr:?} ({e})"
-                    ))
-                })
+                if optimize {
+                    let planner = Planner::new(schema);
+                    planner.optimize_expr(expr.clone()).map_err(|e| {
+                        Error::invalid_input(format!(
+                            "Error optimizing substrait filter: {expr:?} ({e})"
+                        ))
+                    })
+                } else {
+                    Ok(expr)
+                }
             }
             #[cfg(not(feature = "substrait"))]
             Self::Substrait(_) => Err(Error::not_supported_source(
@@ -538,6 +587,9 @@ pub struct Scanner {
     /// the smaller row count selected by either limit.
     batch_size_bytes: Option<u64>,
 
+    /// Caller estimates used by the read budget where page metadata has no width.
+    decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
+
     /// Number of batches to decode concurrently
     batch_readahead: usize,
 
@@ -552,6 +604,7 @@ pub struct Scanner {
 
     limit: Option<i64>,
     offset: Option<i64>,
+    pagination: Option<PageRequest>,
 
     /// If Some then results will be ordered by the provided ordering
     ///
@@ -563,6 +616,9 @@ pub struct Scanner {
     /// is unordered since we are just going to reorder it anyways, unless an
     /// ordered index read serves the ordering by reading rows in key order.
     ordering: Option<Vec<ColumnOrdering>>,
+
+    /// Allow the scanner's explicit sort to use Arrow View keys.
+    use_sort_key_views: bool,
 
     nearest: Option<Query>,
     /// When set, score coarse candidates in this separate vector space.
@@ -1141,7 +1197,6 @@ mod tests {
         use arrow_array::types::UInt64Type;
         use arrow_array::{Int32Array, RecordBatchIterator, StringArray};
         use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
-        use async_trait::async_trait;
         use datafusion::logical_expr::Expr;
         use datafusion::scalar::ScalarValue;
         use futures::TryStreamExt;
@@ -1149,6 +1204,7 @@ mod tests {
         use lance_core::cache::LanceCache;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
+        use lance_derive::async_trait;
         use lance_file::version::LanceFileVersion;
         use lance_index::IndexType;
         use lance_index::metrics::NoOpMetricsCollector;

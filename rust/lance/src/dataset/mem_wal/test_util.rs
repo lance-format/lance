@@ -15,17 +15,36 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions, Result as OSResult,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
 };
 
-/// Knobs controlling injected write failures, shared with the test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardManifestRenameFailure {
+    BeforePublish,
+    AfterPublish,
+}
+
+#[derive(Debug)]
+struct HeadBarrier {
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+#[derive(Debug)]
+struct RangeBarrier {
+    start: u64,
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<bool>,
+}
+
+/// Knobs controlling injected failures, shared with the test.
 #[derive(Debug, Default)]
 pub struct FailControls {
     /// Hold generation writes while later flushes are queued, then fail a
@@ -52,11 +71,31 @@ pub struct FailControls {
     put_paths: StdMutex<Vec<String>>,
     /// Every location read through this store.
     get_paths: StdMutex<Vec<String>>,
+    next_head: StdMutex<Option<HeadBarrier>>,
+    range_barriers: StdMutex<Vec<RangeBarrier>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
+    /// Hold only writes to the selected object path until released.
+    hold_write_path: StdMutex<Option<Path>>,
+    held_put: StdMutex<Option<HeldPut>>,
+    /// Fail the atomic rename to this exact shard manifest destination.
+    manifest_rename_failure: StdMutex<Option<(Path, ShardManifestRenameFailure)>>,
+    manifest_rename_failures: AtomicUsize,
 }
 
 impl FailControls {
+    /// Pause just the next PUT to a path, so a competing writer can publish first.
+    pub fn hold_next_put(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_put) = oneshot::channel();
+        let (release_put, release) = oneshot::channel();
+        *self.held_put.lock().unwrap() = Some(HeldPut {
+            path,
+            entered,
+            release,
+        });
+        (wait_for_put, release_put)
+    }
+
     pub fn fail_sstable_puts(&self, n: usize) {
         self.sstable_put_failures.store(n, Ordering::SeqCst);
     }
@@ -64,8 +103,12 @@ impl FailControls {
         self.block_sstable_puts.store(true, Ordering::SeqCst);
     }
     pub fn release_sstable_puts(&self) {
+        self.hold_write_path.lock().unwrap().take();
         self.block_sstable_puts.store(false, Ordering::SeqCst);
         self.sstable_put_release.notify_waiters();
+    }
+    pub fn hold_write_to(&self, path: Path) {
+        *self.hold_write_path.lock().unwrap() = Some(path);
     }
     pub fn sstable_attempts(&self) -> usize {
         self.sstable_put_attempts.load(Ordering::SeqCst)
@@ -79,7 +122,8 @@ impl FailControls {
         let released = self.sstable_put_release.notified();
         tokio::pin!(released);
         released.as_mut().enable();
-        if self.block_sstable_puts.load(Ordering::SeqCst) {
+        let hold_path = self.hold_write_path.lock().unwrap().as_ref() == Some(location);
+        if self.block_sstable_puts.load(Ordering::SeqCst) || hold_path {
             released.await;
         }
         if self
@@ -111,6 +155,15 @@ impl FailControls {
     /// Stop failing the writes [`Self::fail_writes_under`] targets.
     pub fn clear_write_failures(&self) {
         *self.fail_writes_under.lock().unwrap() = None;
+    }
+    pub fn fail_manifest_rename(&self, path: Path, failure: ShardManifestRenameFailure) {
+        *self.manifest_rename_failure.lock().unwrap() = Some((path, failure));
+    }
+    pub fn clear_manifest_rename_failure(&self) {
+        self.manifest_rename_failure.lock().unwrap().take();
+    }
+    pub fn manifest_rename_failures(&self) -> usize {
+        self.manifest_rename_failures.load(Ordering::SeqCst)
     }
     /// Whether a write to `location` should fail.
     fn fails_write(&self, location: &Path) -> bool {
@@ -146,11 +199,37 @@ impl FailControls {
 
     /// Did any read land on a path containing `needle`? See [`Self::wrote_under`].
     pub fn read_under(&self, needle: &str) -> bool {
+        self.read_count_under(needle) != 0
+    }
+
+    pub(crate) fn read_count_under(&self, needle: &str) -> usize {
         self.get_paths
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p.contains(needle))
+            .filter(|p| p.contains(needle))
+            .count()
+    }
+
+    pub(crate) fn hold_next_head(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, entered) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.next_head.lock().unwrap() = Some(HeadBarrier { started, resume });
+        (entered, release)
+    }
+
+    pub(crate) fn hold_range_at(
+        &self,
+        start: u64,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        let (started, entered) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.range_barriers.lock().unwrap().push(RangeBarrier {
+            start,
+            started,
+            resume,
+        });
+        (entered, release)
     }
 }
 
@@ -176,6 +255,13 @@ impl WrappingObjectStore for FailingWrapper {
     ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
         None
     }
+}
+
+#[derive(Debug)]
+struct HeldPut {
+    path: Path,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 /// Delegates everything to `inner`, failing WAL-entry PUTs per [`FailControls`].
@@ -206,7 +292,7 @@ impl Display for FailingObjectStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for FailingObjectStore {
     async fn put_opts(
         &self,
@@ -214,6 +300,18 @@ impl OSObjectStore for FailingObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> OSResult<PutResult> {
+        let held = {
+            let mut held = self.controls.held_put.lock().unwrap();
+            if held.as_ref().is_some_and(|hold| hold.path == *location) {
+                held.take()
+            } else {
+                None
+            }
+        };
+        if let Some(held) = held {
+            let _ = held.entered.send(());
+            let _ = held.release.await;
+        }
         self.controls
             .put_paths
             .lock()
@@ -279,6 +377,28 @@ impl OSObjectStore for FailingObjectStore {
             .lock()
             .unwrap()
             .push(location.to_string());
+        if options.head {
+            let barrier = self.controls.next_head.lock().unwrap().take();
+            if let Some(barrier) = barrier {
+                let _ = barrier.started.send(());
+                let _ = barrier.resume.await;
+            }
+        }
+        if let Some(GetRange::Bounded(range)) = &options.range {
+            let barrier = {
+                let mut barriers = self.controls.range_barriers.lock().unwrap();
+                barriers
+                    .iter()
+                    .position(|barrier| barrier.start == range.start)
+                    .map(|position| barriers.swap_remove(position))
+            };
+            if let Some(barrier) = barrier {
+                let _ = barrier.started.send(());
+                if barrier.resume.await.unwrap_or(false) {
+                    return Err(Self::injected_error());
+                }
+            }
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -319,7 +439,27 @@ impl OSObjectStore for FailingObjectStore {
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        self.inner.rename_opts(from, to, opts).await
+        let failure = self
+            .controls
+            .manifest_rename_failure
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(path, _)| path == to)
+            .map(|(_, failure)| *failure);
+        if failure != Some(ShardManifestRenameFailure::BeforePublish) {
+            self.inner.rename_opts(from, to, opts).await?;
+        }
+        if failure.is_some() {
+            self.controls
+                .manifest_rename_failures
+                .fetch_add(1, Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "failing-test-store",
+                source: "injected shard manifest rename failure".into(),
+            });
+        }
+        Ok(())
     }
 }
 

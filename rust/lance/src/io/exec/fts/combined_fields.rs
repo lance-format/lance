@@ -38,17 +38,19 @@ use lance_index::scalar::inverted::query::{
 };
 use lance_index::scalar::inverted::{
     CombinedCorpusStats, CombinedFieldColumn, CombinedFieldsBM25Scorer, DocumentGranularity,
-    FTS_SCHEMA, InvertedIndexParams, build_combined_bm25_scorer, combined_fields_search,
+    FTS_SCHEMA, FtsSearchMemory, InvertedIndexParams, build_combined_bm25_scorer,
+    combined_fields_search, combined_fields_search_with_stable_row_ids,
 };
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use tracing::instrument;
 
 use super::corpus::SharedFtsScorer;
+use super::matches::native_search_error;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
-    combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_ids_and_scores,
-    fts_needs_row_addr_translation, fts_row_addr_to_row_id_for_addrs,
-    fts_segments_are_address_domain, open_fts_segments, widen_limit_for_tie_rerank,
+    combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_addrs_and_scores,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
+    open_fts_segments, translate_legacy_row_ids_and_scores, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -100,6 +102,7 @@ pub struct CombinedFieldsQueryExec {
     /// requires them to share a tokenizer, so the scan tokenizes once.
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
+    stable_row_id_tiebreak: bool,
     prefilter_source: PreFilterSource,
     /// When set, `execute()` skips `build_combined_bm25_scorer` and threads this
     /// blended scorer down to the merged scan (distributed corpus-global stats).
@@ -162,6 +165,7 @@ impl CombinedFieldsQueryExec {
             index_name: None,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
+            stable_row_id_tiebreak: false,
             prefilter_source,
             base_scorer: None,
             shared_scorer: None,
@@ -171,6 +175,13 @@ impl CombinedFieldsQueryExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Break score ties by stable row ID before applying the limit.
+    /// See [`super::MatchQueryExec::with_stable_row_id_tiebreak`].
+    pub fn with_stable_row_id_tiebreak(mut self) -> Self {
+        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self
     }
 
     /// See [`super::MatchQueryExec::with_external_mask`].
@@ -295,6 +306,7 @@ impl CombinedFieldsQueryExec {
             index_name: self.index_name.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             prefilter_source,
             base_scorer: self.base_scorer.clone(),
             shared_scorer: self.shared_scorer.clone(),
@@ -383,8 +395,8 @@ pub(super) struct CombinedFieldsScan {
 /// participate in full tokenizer validation through bounded concurrent cached
 /// parameter loads (`load_segment_params`).
 ///
-/// `stale_rows` is empty, or one entry per target column in query column order.
-/// See [`CombinedFieldColumn::stale_rows`].
+/// `stale_rows` is empty, or one entry per target column in query column order,
+/// by row address. See [`CombinedFieldColumn::stale_rows`].
 pub(super) async fn open_combined_fields_scan(
     dataset: &Dataset,
     query: &CombinedFieldsQuery,
@@ -489,28 +501,33 @@ pub(super) async fn open_combined_fields_scan(
             }
         }
 
-        // `stale_rows` is built by the scanner in row-id domain (the
-        // convention every prefilter source and external mask follows), but
-        // it is checked here against this column's own index directly --
-        // `bm25_row_stats_for_terms` compares it to the index's stored
-        // identifiers, physical addresses for the address-domain index every
-        // fresh build now produces (see `INVERTED_ROW_ADDR_DOMAIN_VERSION`).
+        // The scanner builds `stale_rows` by row address, which is the domain
+        // the flat sibling's own stats mask is read in, so that side takes the
+        // set unchanged. This side does not: `bm25_row_stats_for_terms` looks
+        // each row up in *this column's* `docs` to subtract its pre-overlay
+        // statistics, and `docs` is keyed by whatever that index stores (see
+        // `CombinedFieldColumn::stale_rows`).
         //
-        // Translate only where the two domains can actually differ, matching
-        // `row_id_mask_to_row_addr_domain`: without stable row ids a row id is
-        // already that address, and translating anyway would reject a
-        // legitimate whole-fragment entry as a mislabelled mask. The domain is
-        // this column's own, which is what its stats are compared against; a
-        // query whose columns disagree is rejected below, where their segments
-        // are resolved together.
-        let column_is_address_domain = dataset.manifest.uses_stable_row_ids()
-            && indices
-                .first()
-                .is_some_and(|index| index.results_are_row_addresses());
+        // That is the address for anything built since
+        // `INVERTED_ROW_ADDR_DOMAIN_VERSION`, and the row id for an index
+        // written before it. Handing a legacy index addresses would subtract
+        // nothing -- every lookup misses -- while the flat arm folds the
+        // overlaid row in again, so an overlay that changed no searchable value
+        // would still move every BM25F score. The domain is this column's own;
+        // a query whose columns disagree is rejected where their segments are
+        // resolved together.
         let column_stale_rows = match stale_rows.get(slot).filter(|rows| !rows.is_empty()) {
-            Some(rows) if column_is_address_domain => Some(Arc::new(
-                crate::io::exec::utils::translate_treemap_to_row_addr_domain(dataset, rows).await?,
-            )),
+            Some(rows)
+                if dataset.manifest.uses_stable_row_ids()
+                    && indices
+                        .first()
+                        .is_some_and(|index| !index.results_are_row_addresses()) =>
+            {
+                Some(Arc::new(
+                    crate::dataset::rowids::translate_addr_treemap_to_row_ids(dataset, rows)
+                        .await?,
+                ))
+            }
             other => other.cloned(),
         };
         columns.push(CombinedFieldColumn {
@@ -620,6 +637,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
+        let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
         let ds = self.dataset.clone();
         let prefilter_source = self.prefilter_source.clone();
         let preset_base_scorer = self.base_scorer.clone();
@@ -665,7 +683,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // rejects two columns' indexes that disagree on the domain: their
             // postings are merged on the stored identifier alone.
             let address_domain = fts_segments_are_address_domain(&ds_for_scope, &all_segments)?;
-            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
+            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
 
             if preset_base_scorer.is_some()
                 && covered_fragments
@@ -689,6 +707,9 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                         covered,
                         masks,
                         &exec_metrics,
+                        // The whole FTS path is address domain
+                        // (`fts_segments_are_address_domain`), so the masks pushed
+                        // into the index's own search are read in that domain.
                         address_domain,
                     )
                     .await?
@@ -753,9 +774,14 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 &metrics,
             )
             .await;
-            // Hold a tie group at the cutoff whole so it can be ordered by
-            // row id after translation; see `finalize_row_ids_and_scores`.
-            let search_params = match widen_limit_for_tie_rerank(params.limit, translating) {
+            // Hold a tie group at the cutoff whole so the survivors can be
+            // ordered on the `_rowaddr` the plan sorts by; see
+            // `fts_completes_cutoff_ties`.
+            let stable_bounded = stable_row_id_tiebreak && params.limit.is_some();
+            let search_params = match widen_limit_for_tie_rerank(
+                params.limit,
+                completing_ties && !stable_bounded,
+            ) {
                 widened if widened != params.limit => {
                     let mut widened_params = params.clone();
                     widened_params.limit = widened;
@@ -763,48 +789,79 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 }
                 _ => params.clone(),
             };
-            let (doc_ids, scores) = combined_fields_search(
-                &columns,
-                &tokens,
-                &search_params,
-                &query,
-                scorer.as_ref(),
-                pre_filter.clone(),
-                metrics.as_ref(),
-            )
-            .await?;
+            let memory = stable_row_id_tiebreak
+                .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                .flatten();
+            let (doc_ids, scores) = if stable_bounded {
+                let rank_key = indexed_stable_row_id_resolver(
+                    ds_for_scope.clone(),
+                    address_domain,
+                    memory.clone(),
+                );
+                combined_fields_search_with_stable_row_ids(
+                    &columns,
+                    &tokens,
+                    &search_params,
+                    &query,
+                    scorer.as_ref(),
+                    pre_filter.clone(),
+                    metrics.as_ref(),
+                    rank_key,
+                )
+                .await
+                .map_err(native_search_error)?
+            } else {
+                combined_fields_search(
+                    &columns,
+                    &tokens,
+                    &search_params,
+                    &query,
+                    scorer.as_ref(),
+                    pre_filter.clone(),
+                    metrics.as_ref(),
+                )
+                .await?
+            };
             // A tie larger than the widened cap cannot be ordered from what
             // came back, so complete it exactly rather than truncating it at an
             // arbitrary address.
-            let (doc_ids, scores) =
-                if cutoff_tie_unresolved(&scores, params.limit, search_params.limit) {
-                    let mut exact_params = params.clone();
-                    exact_params.limit = None;
-                    combined_fields_search(
-                        &columns,
-                        &tokens,
-                        &exact_params,
-                        &query,
-                        scorer.as_ref(),
-                        pre_filter,
-                        metrics.as_ref(),
-                    )
-                    .await?
-                } else {
-                    (doc_ids, scores)
-                };
-            let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
-                &ds_for_scope,
-                address_domain,
-                doc_ids.iter().copied(),
-            )
-            .await?;
-            let (doc_ids, scores) = finalize_row_ids_and_scores(
+            let (doc_ids, scores) = if !stable_bounded
+                && cutoff_tie_unresolved(&scores, params.limit, search_params.limit)
+            {
+                let mut exact_params = params.clone();
+                exact_params.limit = None;
+                combined_fields_search(
+                    &columns,
+                    &tokens,
+                    &exact_params,
+                    &query,
+                    scorer.as_ref(),
+                    pre_filter,
+                    metrics.as_ref(),
+                )
+                .await?
+            } else {
+                (doc_ids, scores)
+            };
+            // The one conversion boundary for this node: legacy segments
+            // searched and merged in the row ids they store, and everything
+            // above here -- the re-rank, the emitted `_rowaddr` column, the
+            // take -- is in the address domain.
+            let (doc_ids, scores) = if address_domain {
+                (doc_ids, scores)
+            } else {
+                translate_legacy_row_ids_and_scores(&ds_for_scope, doc_ids, scores).await?
+            };
+            let (doc_ids, scores) = finalize_row_addrs_and_scores(
                 doc_ids,
                 scores,
-                row_addr_to_row_id.as_deref(),
+                completing_ties && !stable_bounded,
                 params.limit,
-            );
+                (stable_row_id_tiebreak && !stable_bounded).then_some(ds_for_scope.as_ref()),
+                memory.as_deref(),
+            )
+            .await
+            .map_err(native_search_error)?;
             metrics.baseline_metrics.record_output(doc_ids.len());
 
             let batch = RecordBatch::try_new(

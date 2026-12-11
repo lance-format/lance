@@ -991,6 +991,7 @@ impl Transaction {
                 .any(|replacement| replacement.old_id != replacement.new_id)
             {
                 replacement.base_id = None;
+                replacement.local_fragment_aliases.clear();
             }
             // Independent remaps preserve the source's historical metadata. Only
             // a physical merge publishes a new segment's details and version,
@@ -1077,7 +1078,7 @@ impl Transaction {
                     .all(|(i, old)| final_fragments[start + i].id == old.id);
 
             let new_fragments = Self::fragments_with_ids(group.new_fragments.clone(), fragment_id)
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
             // These are this commit's outputs, whichever path places them.
             for fragment in &new_fragments {
                 changed_clustering_references.fragment(fragment);
@@ -1832,6 +1833,7 @@ mod tests {
             },
             new_index_version: 1,
             new_index_files: None,
+            new_minor_version: None,
         }];
 
         // Should succeed (skip missing index) instead of error
@@ -1881,6 +1883,7 @@ mod tests {
                 new_index_details: details.clone(),
                 new_index_version: 2,
                 new_index_files: None,
+                new_minor_version: None,
             },
             RewrittenIndex {
                 old_id: second_id,
@@ -1888,6 +1891,7 @@ mod tests {
                 new_index_details: details.clone(),
                 new_index_version: 2,
                 new_index_files: None,
+                new_minor_version: None,
             },
         ];
         let groups = vec![RewriteGroup {
@@ -1958,6 +1962,7 @@ mod tests {
             },
             new_index_version: 1,
             new_index_files: None,
+            new_minor_version: None,
         }];
         let groups = vec![RewriteGroup {
             old_fragments: vec![Fragment::new(1)],
@@ -1993,6 +1998,7 @@ mod tests {
         index.index_details = details.map(Arc::new);
         index.index_version = 0;
         index.base_id = Some(7);
+        index.local_fragment_aliases.insert(17, 1);
         let source_details = index.index_details.clone();
         let new_id = Uuid::new_v4();
         let replacement = RewrittenIndex {
@@ -2004,6 +2010,7 @@ mod tests {
             },
             new_index_version: 2,
             new_index_files: Some(vec![]),
+            new_minor_version: None,
         };
         let mut indices = vec![index];
         Transaction::handle_rewrite_indices(
@@ -2019,6 +2026,7 @@ mod tests {
         assert_eq!(indices[0].index_version, 0);
         assert_eq!(indices[0].uuid, new_id);
         assert_eq!(indices[0].base_id, None);
+        assert!(indices[0].local_fragment_aliases.is_empty());
         assert_eq!(indices[0].files, Some(vec![]));
         assert_eq!(
             indices[0].fragment_bitmap,
@@ -2036,16 +2044,19 @@ mod tests {
             true,
         );
         index.base_id = Some(7);
+        index.local_fragment_aliases.insert(17, 1);
         let replacement = RewrittenIndex {
             old_id: index.uuid,
             new_id: index.uuid,
             new_index_details: index.index_details.as_ref().unwrap().as_ref().clone(),
             new_index_version: index.index_version as u32,
             new_index_files: index.files.clone(),
+            new_minor_version: None,
         };
         let mut indices = vec![index];
         Transaction::handle_rewrite_indices(&mut indices, &[replacement], &[]).unwrap();
         assert_eq!(indices[0].base_id, Some(7));
+        assert_eq!(indices[0].local_fragment_aliases.get(&17), Some(&1));
     }
 
     #[test]
@@ -2284,6 +2295,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         }
     }
 
@@ -2350,6 +2362,7 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
         }
     }
 

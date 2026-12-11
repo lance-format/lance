@@ -23,7 +23,6 @@ use object_store::{
 };
 use url::Url;
 
-use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
     ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
@@ -36,7 +35,7 @@ use crate::object_store::{
 use lance_core::error::{Error, Result};
 use lance_core::utils::parse::str_is_truthy;
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct GcsStoreProvider;
@@ -108,7 +107,7 @@ fn workload_identity_error(
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CredentialProvider for WorkloadIdentityCredentialProvider {
     type Credential = GcpCredential;
 
@@ -237,9 +236,8 @@ impl GcsStoreProvider {
 
         let operator = Operator::from_iter::<Gcs>(config_map)
             .map_err(|e| Error::invalid_input(format!("Failed to create GCS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, storage_options.client_max_retries());
-
-        Ok(Arc::new(OpendalStore::new(operator)) as Arc<dyn OSObjectStore>)
+        let store = finish_opendal_store(operator, storage_options.client_max_retries());
+        Ok(Arc::new(store) as Arc<dyn OSObjectStore>)
     }
 
     async fn build_google_cloud_store(
@@ -297,7 +295,7 @@ impl GcsStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for GcsStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
@@ -349,14 +347,25 @@ impl ObjectStoreProvider for GcsStoreProvider {
 
         Ok(ObjectStore {
             // GCS XML multipart completion cannot check a destination generation.
-            mutation_backend: None,
+            mutation_backend: (!use_opendal && params.http_connector.is_none()).then(|| {
+                (
+                    crate::object_store::MutationBackend::SinglePutGeneration {
+                        use_version_id: true,
+                    },
+                    Arc::downgrade(&inner),
+                )
+            }),
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme: String::from("gs"),
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: true,
@@ -367,6 +376,7 @@ impl ObjectStoreProvider for GcsStoreProvider {
             store_prefix: self
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             paginated_lister,
+            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }
@@ -758,6 +768,13 @@ mod tests {
 
         let url = Url::parse("gs://bucket/path").unwrap();
         let store = GcsStoreProvider.new_store(url, &params).await.unwrap();
+        assert!(
+            store
+                .read_for_generation_update(&object_store::path::Path::from("path/file"))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let found = object_store::ObjectStoreExt::get(
             store.inner.as_ref(),
             &object_store::path::Path::from("path/file"),

@@ -216,7 +216,7 @@ async fn test_describe_table_snapshot_selectors(#[case] manifest_enabled: bool) 
 }
 
 #[tokio::test]
-async fn test_describe_table_snapshot_selectors_discovered_branch() {
+async fn test_describe_listed_branch_stays_within_its_prefix() {
     let (ns, _temp) = create_test_namespace().await;
     create_scalar_table(&ns, "users").await;
     let mut main = open_dataset(&ns, "users").await;
@@ -239,11 +239,9 @@ async fn test_describe_table_snapshot_selectors_discovered_branch() {
         .unwrap();
     let mut request = DescribeTableRequest {
         id: Some(vec!["dev".into()]),
-        load_detailed_metadata: Some(true),
         ..Default::default()
     };
     let local = listing.describe_table(request.clone()).await.unwrap();
-    assert_eq!(local.version, Some(2));
     assert_eq!(
         uri_to_url(&local.location.unwrap())
             .unwrap()
@@ -251,57 +249,45 @@ async fn test_describe_table_snapshot_selectors_discovered_branch() {
             .unwrap(),
         path
     );
-    for (tag, expected_error) in [
-        ("dev-tag", None),
-        ("main-tag", Some(ErrorCode::Unsupported)),
-        ("other-tag", Some(ErrorCode::Unsupported)),
-        ("missing", Some(ErrorCode::TableTagNotFound)),
-    ] {
-        let tagged = listing
+
+    request.load_detailed_metadata = Some(true);
+    let error = listing.describe_table(request.clone()).await.unwrap_err();
+    assert_eq!(
+        namespace_code(&error),
+        Some(ErrorCode::InvalidInput),
+        "{error}"
+    );
+    assert!(error.to_string().contains("base_store_params"), "{error}");
+
+    for tag in ["dev-tag", "main-tag", "other-tag"] {
+        let error = listing
             .describe_table(DescribeTableRequest {
                 tag: Some(tag.to_owned()),
                 ..request.clone()
             })
-            .await;
-        if let Some(code) = expected_error {
-            assert_eq!(namespace_code(&tagged.unwrap_err()), Some(code));
-        } else {
-            let tagged = tagged.unwrap();
-            assert_eq!(tagged.version, Some(1));
-            assert_eq!(tagged.schema.unwrap().fields[0].name, "id");
-            assert_eq!(
-                uri_to_url(&tagged.location.unwrap())
-                    .unwrap()
-                    .to_file_path()
-                    .unwrap(),
-                path
-            );
-        }
-    }
-    for branch in ["", "main"] {
-        request.branch = Some(branch.into());
-        let error = listing.describe_table(request.clone()).await.unwrap_err();
+            .await
+            .unwrap_err();
         assert_eq!(
             namespace_code(&error),
-            Some(ErrorCode::Unsupported),
+            Some(ErrorCode::TableTagNotFound),
             "{error}"
         );
     }
     request.branch = Some("dev.lance".into());
     request.version = Some(1);
-    let same_branch = listing.describe_table(request.clone()).await.unwrap();
-    assert_eq!(same_branch.version, Some(1));
-    assert_eq!(same_branch.schema.unwrap().fields[0].name, "id");
-    request.version = Some(99);
     let error = listing.describe_table(request.clone()).await.unwrap_err();
     assert_eq!(
         namespace_code(&error),
-        Some(ErrorCode::TableVersionNotFound),
+        Some(ErrorCode::TableBranchNotFound),
         "{error}"
     );
 
-    // Branch deletion removes its ref first. The version manifest can still
-    // be present when an open observes that the branch has disappeared.
+    request.id = Some(vec!["users".into()]);
+    assert_eq!(
+        ns.describe_table(request.clone()).await.unwrap().version,
+        Some(1)
+    );
+    // The version manifest may outlive its branch registration during deletion.
     let (store, base, _) = ns
         .configured_builder(main.uri())
         .build_object_store()
@@ -314,16 +300,12 @@ async fn test_describe_table_snapshot_selectors_discovered_branch() {
         ))
         .await
         .unwrap();
-    request.version = Some(1);
-    for branch in [None, Some("dev.lance".into())] {
-        request.branch = branch;
-        let error = listing.describe_table(request.clone()).await.unwrap_err();
-        assert_eq!(
-            namespace_code(&error),
-            Some(ErrorCode::TableBranchNotFound),
-            "{error}"
-        );
-    }
+    let error = ns.describe_table(request).await.unwrap_err();
+    assert_eq!(
+        namespace_code(&error),
+        Some(ErrorCode::TableBranchNotFound),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -389,21 +371,19 @@ async fn test_describe_table_snapshot_selectors_in_tree_named_directory() {
         assert_eq!(tagged.schema.unwrap().fields[0].name, field);
         assert_eq!(tagged.location, described.location);
     }
-    // Only a readable selected manifest can establish whether this table is a branch.
-    for (version, expected) in [
-        (1, ErrorCode::TableBranchNotFound),
-        (99, ErrorCode::TableVersionNotFound),
-    ] {
-        let error = ns
-            .describe_table(DescribeTableRequest {
-                branch: Some("events.lance".into()),
-                version: Some(version),
-                ..request.clone()
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(namespace_code(&error), Some(expected), "{error}");
-    }
+    let error = ns
+        .describe_table(DescribeTableRequest {
+            branch: Some("events.lance".into()),
+            version: Some(1),
+            ..request
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        namespace_code(&error),
+        Some(ErrorCode::TableBranchNotFound),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -605,15 +585,72 @@ async fn test_batch_delete_table_versions_on_branch() {
 
 #[tokio::test]
 async fn test_create_table_version_on_branch() {
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    check_create_table_version_on_branch(&namespace, "exp/nested").await;
+}
+
+#[cfg(feature = "dir-aws")]
+#[derive(Debug)]
+struct OpendalMemoryProvider(lance_io::object_store::ObjectStore);
+
+#[cfg(feature = "dir-aws")]
+#[lance_derive::async_trait]
+impl lance_io::object_store::ObjectStoreProvider for OpendalMemoryProvider {
+    async fn new_store(
+        &self,
+        _base_path: url::Url,
+        _params: &ObjectStoreParams,
+    ) -> lance_core::Result<lance_io::object_store::ObjectStore> {
+        Ok(self.0.clone())
+    }
+}
+
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
+async fn test_create_table_version_on_opendal_branch() {
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert(
+        "memory",
+        Arc::new(OpendalMemoryProvider(
+            lance_io::object_store::ObjectStore::opendal_memory_for_test(),
+        )),
+    );
+    let namespace = DirectoryNamespaceBuilder::new("memory:///catalog")
+        .session(Arc::new(Session::new(0, 0, registry)))
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    check_create_table_version_on_branch(&namespace, "exp/nested").await;
+}
+
+async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, branch: &str) {
     use futures::TryStreamExt;
     use lance_namespace::models::CreateTableVersionRequest;
 
-    let (namespace, _temp_dir) = create_test_namespace().await;
-    create_scalar_table(&namespace, "users").await;
-    let branch_uri = create_branch_with_commits(&namespace, "users", "exp", 1).await;
+    create_scalar_table(namespace, "users").await;
+    let table_uri = namespace
+        .describe_table(DescribeTableRequest {
+            id: Some(vec!["users".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+    let mut main = namespace
+        .configured_builder(&table_uri)
+        .load()
+        .await
+        .unwrap();
+    let fork_version = main.version_id();
+    let mut branch_ds = main
+        .create_branch(branch, fork_version, None)
+        .await
+        .unwrap();
+    append_scalar_version(&mut branch_ds, 100).await;
 
     // Stage a manifest by copying one of the branch's existing manifests.
-    let branch_ds = Dataset::open(&branch_uri).await.unwrap();
     let versions_dir = branch_ds.versions_dir();
     let store = branch_ds.object_store(None).await.unwrap();
     let existing = store
@@ -639,11 +676,8 @@ async fn test_create_table_version_on_branch() {
     let staging = versions_dir.join("staging_manifest");
     store.put_payload(&staging, bytes.into()).await.unwrap();
 
-    let main_before = list_versions(&namespace, "users", None)
-        .await
-        .unwrap()
-        .len();
-    let new_version = list_versions(&namespace, "users", Some("exp"))
+    let main_before = list_versions(namespace, "users", None).await.unwrap().len();
+    let new_version = list_versions(namespace, "users", Some(branch))
         .await
         .unwrap()
         .iter()
@@ -657,27 +691,24 @@ async fn test_create_table_version_on_branch() {
         version: new_version,
         manifest_path: staging.to_string(),
         naming_scheme: Some("V2".to_string()),
-        branch: Some("exp".to_string()),
+        branch: Some(branch.to_string()),
         ..Default::default()
     };
     let resp = namespace.create_table_version(req).await.unwrap();
     let info = resp.version.expect("version info");
     // The new manifest must land under the branch's tree path.
     assert!(
-        info.manifest_path.contains("tree/exp"),
+        info.manifest_path.contains(&format!("tree/{branch}/")),
         "got {}",
         info.manifest_path
     );
 
     // It is visible on the branch, and main did not gain a version.
-    let after = list_versions(&namespace, "users", Some("exp"))
+    let after = list_versions(namespace, "users", Some(branch))
         .await
         .unwrap();
     assert!(after.iter().any(|v| v.version == new_version));
-    let main_after = list_versions(&namespace, "users", None)
-        .await
-        .unwrap()
-        .len();
+    let main_after = list_versions(namespace, "users", None).await.unwrap().len();
     assert_eq!(main_after, main_before, "main must be unaffected");
 }
 
@@ -693,11 +724,10 @@ async fn test_external_manifest_store_resolves_branch_from_base_path() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await; // main: version 1
-    let branch_uri = create_branch_with_commits(&namespace, "users", "exp", 2).await;
+    let branch_ds = create_branch_with_commits(&namespace, "users", "exp", 2).await;
 
     let namespace = Arc::new(namespace);
     let table_id = vec!["users".to_string()];
-    let branch_ds = Dataset::open(&branch_uri).await.unwrap();
     let branch_base = branch_ds.branch_location().path;
     let root_base = branch_ds.branch_location().find_main().unwrap().path;
     let store = LanceNamespaceExternalManifestStore::new(
@@ -1382,9 +1412,9 @@ async fn test_batch_delete_table_versions_main_v2() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await; // version 1
-    let main_uri = open_dataset(&namespace, "users").await.uri().to_string();
-    append_scalar_version(&main_uri, 100).await; // version 2
-    append_scalar_version(&main_uri, 200).await; // version 3
+    let mut main = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main, 100).await; // version 2
+    append_scalar_version(&mut main, 200).await; // version 3
 
     let before = list_versions(&namespace, "users", None).await.unwrap();
     assert!(before.len() >= 3);
@@ -1426,9 +1456,9 @@ async fn test_batch_delete_end_is_exclusive() {
 
     let (namespace, _temp_dir) = create_test_namespace().await;
     create_scalar_table(&namespace, "users").await; // version 1
-    let main_uri = open_dataset(&namespace, "users").await.uri().to_string();
-    append_scalar_version(&main_uri, 100).await; // version 2
-    append_scalar_version(&main_uri, 200).await; // version 3
+    let mut main = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main, 100).await; // version 2
+    append_scalar_version(&mut main, 200).await; // version 3
 
     let before = list_versions(&namespace, "users", None).await.unwrap();
     let min_v = before.iter().map(|v| v.version).min().unwrap();
@@ -2330,8 +2360,8 @@ async fn test_create_branch_from_other_branch() {
     // dev: forked at v1, one append (ids 100, 101) -> dev v2
     create_branch_with_commits(&namespace, "users", "dev", 1).await;
     // Diverge main to the same version number with different content.
-    let main_ds = open_dataset(&namespace, "users").await;
-    append_scalar_version(main_ds.uri(), 500).await; // main v2: + ids [500, 501]
+    let mut main_ds = open_dataset(&namespace, "users").await;
+    append_scalar_version(&mut main_ds, 500).await; // main v2: + ids [500, 501]
 
     namespace
         .create_table_branch(CreateTableBranchRequest {
@@ -2451,8 +2481,9 @@ async fn test_delete_branch_retry_after_alias_conflict() {
         .to_file_path()
         .unwrap()
         .join("tree");
-    std::os::unix::fs::symlink("dev", tree.join("route")).unwrap();
+    // Introduce the alias after the reservation, while the child path is still absent.
     let reservation = main.reserve_branch("route/child", 1).await.unwrap();
+    std::os::unix::fs::symlink("dev", tree.join("route")).unwrap();
     let id = Some(vec!["users".into()]);
     let request = DeleteTableBranchRequest {
         id: id.clone(),

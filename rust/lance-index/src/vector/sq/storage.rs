@@ -11,10 +11,10 @@ use arrow_array::{
     types::{Float32Type, UInt8Type, UInt64Type},
 };
 use arrow_schema::{DataType, SchemaRef};
-use async_trait::async_trait;
 use lance_arrow::ArrowFloatType;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::object_store::ObjectStore;
 use lance_linalg::distance::{DistanceType, L2, dot_u8::dot_u8_u64, l2_u8::l2_u8_u64};
@@ -873,6 +873,8 @@ impl DistCalculator for SQDistCalculator<'_> {
             let dim = chunk.dim();
             let base_ptr = chunk.sq_code_slice(id - offset).as_ptr();
 
+            // SAFETY: sq_code_slice returns dim readable bytes; each offset is
+            // below dim, and x86_64 provides the SSE prefetch instruction.
             unsafe {
                 // Loop over the sq_code to prefetch each cache line
                 for offset in (0..dim).step_by(CACHE_LINE_SIZE) {

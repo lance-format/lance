@@ -198,7 +198,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
         metadata: HashMap<String, String>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CompactionPlanner for Stamping {
         async fn plan(&self, dataset: &Dataset) -> Result<CompactionPlan> {
             let mut plan = self.inner.plan(dataset).await?;
@@ -536,7 +536,10 @@ async fn grouped_compaction_writes_to_registered_bases(
     })
     .unwrap();
     let metrics = if distributed {
-        let worker = Dataset::open(primary_uri.as_str()).await.unwrap();
+        let worker = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
         let task = plan.compaction_tasks().next().unwrap();
         let mut invalid_task = serde_json::to_value(task).unwrap();
         invalid_task["compaction_task"]["task"]["kind"] = repack_kind;
@@ -587,7 +590,10 @@ async fn grouped_compaction_writes_to_registered_bases(
     assert_eq!(metrics.fragments_removed, 4);
     assert_eq!(metrics.fragments_added, 2);
     assert_eq!(initial.count_rows(None).await.unwrap(), 8);
-    let reopened = Dataset::open(primary_uri.as_str()).await.unwrap();
+    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+        .load()
+        .await
+        .unwrap();
     let second_dir = if second_base_id.is_some() {
         format!("{us}/data")
     } else {
@@ -697,7 +703,7 @@ async fn grouped_compaction_rejects_blob_v2_for_a_target_base() {
 async fn grouped_compaction_replaces_only_the_selected_fragments() {
     struct Groups(Vec<CompactionGroup>, CompactionOptions);
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CompactionPlanner for Groups {
         async fn plan(&self, dataset: &Dataset) -> Result<CompactionPlan> {
             DefaultCompactionPlanner::new(self.1.clone())?
@@ -1134,6 +1140,7 @@ async fn stable_row_id_compaction_preserves_unsupported_index_coverage(
         files: None,
         clustering_id: None,
         metadata: HashMap::new(),
+        local_fragment_aliases: Default::default(),
     };
     dataset
         .apply_commit(
@@ -2630,7 +2637,7 @@ fn test_from_dataset_config() {
         ),
         (
             "lance.compaction.index_remap_mode".to_string(),
-            "compact".to_string(),
+            "direct".to_string(),
         ),
         (
             "lance.compaction.max_source_fragments".to_string(),
@@ -2663,7 +2670,7 @@ fn test_from_dataset_config() {
     assert_eq!(opts.compaction_mode, Some(CompactionMode::TryBinaryCopy));
     assert_eq!(opts.binary_copy_read_batch_bytes, Some(8_388_608));
     // A non-default value proves the config string was actually parsed.
-    assert_eq!(opts.index_remap_mode, IndexRemapMode::Compact);
+    assert_eq!(opts.index_remap_mode, IndexRemapMode::Direct);
     assert_eq!(opts.max_source_fragments, Some(20));
     assert_eq!(opts.max_source_rows, Some(1_000_000));
     assert_eq!(opts.max_source_bytes, Some(1_073_741_824));
@@ -2683,9 +2690,14 @@ fn test_from_dataset_config() {
         .as_object_mut()
         .unwrap()
         .remove("source_budget_mode");
+    serialized
+        .as_object_mut()
+        .unwrap()
+        .remove("index_remap_mode");
     let decoded = serde_json::from_value::<CompactionOptions>(serialized).unwrap();
     assert_eq!(decoded.min_bytes_per_file, None);
     assert_eq!(decoded.source_budget_mode, SourceBudgetMode::Hard);
+    assert_eq!(decoded.index_remap_mode, IndexRemapMode::Compact);
 }
 #[test]
 fn test_from_dataset_config_empty() {
@@ -2706,7 +2718,7 @@ fn test_from_dataset_config_empty() {
     );
     assert_eq!(opts.defer_index_remap, defaults.defer_index_remap);
     assert_eq!(opts.index_remap_mode, defaults.index_remap_mode);
-    assert_eq!(opts.index_remap_mode, IndexRemapMode::Direct);
+    assert_eq!(opts.index_remap_mode, IndexRemapMode::Compact);
     assert_eq!(opts.batch_size, defaults.batch_size);
     assert_eq!(opts.compaction_mode, defaults.compaction_mode);
     assert_eq!(

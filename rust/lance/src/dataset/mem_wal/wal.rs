@@ -38,6 +38,9 @@ use super::util::{
 use super::index::IndexStore;
 use super::memtable::batch_store::{BatchStore, StoredBatch};
 
+mod prefetch;
+pub(super) use prefetch::WalReplayReader;
+
 /// Key for storing writer epoch in Arrow IPC file schema metadata.
 pub const WRITER_EPOCH_KEY: &str = "writer_epoch";
 /// The memtable generation an entry's batches belong to. Absent in WAL-only
@@ -1555,6 +1558,10 @@ impl WalTailer {
                 path, self.shard_id, e
             ))
         })?;
+        self.decode_entry(entry_position, bytes).map(Some)
+    }
+
+    fn decode_entry(&self, entry_position: u64, bytes: Bytes) -> Result<WalReadEntry> {
         let DecodedEntry {
             writer_epoch,
             target,
@@ -1565,14 +1572,14 @@ impl WalTailer {
         self.highest_read
             .fetch_max(entry_position, Ordering::Relaxed);
 
-        Ok(Some(WalReadEntry {
+        Ok(WalReadEntry {
             shard_id: self.shard_id,
             entry_position,
             writer_epoch,
             target,
             generation,
             batches,
-        }))
+        })
     }
 
     /// Find the next append position (one past the latest entry).

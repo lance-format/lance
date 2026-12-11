@@ -28,6 +28,7 @@ import org.apache.arrow.vector.types.pojo.Schema;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -278,6 +279,67 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
       return Optional.ofNullable(nativeGetStats());
     }
   }
+
+  /**
+   * Divide this scan into splits of fragment slices that workers scan independently.
+   *
+   * <p>The splits cover, in manifest order and each physical row once, the fragments of the {@link
+   * ScanOptions.Builder#fragmentIds} scope that {@link Dataset#candidateFragmentIds} keeps for the
+   * filter. With {@link ScanOptions.Builder#includeDeletedRows}, scoped fragments with a deletion
+   * file are kept even when pruning rules them out. Consecutive fragments share a split while they
+   * fit the {@link SplitOptions} caps, and a larger fragment is cut into cap-sized ranges. Beyond
+   * that pruning, planning reads only the manifest, and a data file's length for a fragment whose
+   * row count the manifest cannot vouch for.
+   *
+   * <p>Each worker scans a split with {@link ScanOptions.Builder#fragmentSlices} on a scanner with
+   * the same dataset version, filter and columns. Searches, limits, offsets, orderings, aggregates,
+   * fragment slices, filters or projections calling functions such as {@code now()} that can change
+   * between planning and the scans, and legacy (v1) storage are refused with {@link
+   * UnsupportedOperationException}. Candidate fragments that share an ID, a data file without a
+   * recorded size under {@link SplitOptions.Builder#maxBytes}, and a plan of more than 100,000
+   * splits are refused with {@link IllegalArgumentException}.
+   *
+   * <pre>{@code
+   * ScanOptions scan = new ScanOptions.Builder()
+   *     .columns(Arrays.asList("id", "score"))
+   *     .filter("score >= 0.9")
+   *     .build();
+   * SplitOptions caps = SplitOptions.builder().maxRows(1_000_000).maxBytes(256L << 20).build();
+   * List<List<FragmentSlice>> splits;
+   * try (LanceScanner planner = dataset.newScan(scan)) {
+   *   splits = planner.planSplits(caps);
+   * }
+   * // On a worker, with the dataset opened at the same version:
+   * ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(splits.get(0)).build();
+   * }</pre>
+   *
+   * @param options caps on the size of each split
+   * @return the splits, each a list of fragment slices
+   * @throws IllegalArgumentException if the scanner is closed, a cap is not positive, or the plan
+   *     is refused as described above
+   * @throws UnsupportedOperationException if the scan sets an option refused above
+   */
+  public List<List<FragmentSlice>> planSplits(SplitOptions options) {
+    long[] plan;
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
+      plan = nativePlanSplits(options.getMaxRows(), options.getMaxBytes());
+    }
+    List<List<FragmentSlice>> splits = new ArrayList<>();
+    int position = 0;
+    while (position < plan.length) {
+      int sliceCount = (int) plan[position++];
+      List<FragmentSlice> split = new ArrayList<>(sliceCount);
+      for (int slice = 0; slice < sliceCount; slice++, position += 3) {
+        // Narrowing keeps the unsigned fragment ID's bit pattern.
+        split.add(new FragmentSlice((int) plan[position], plan[position + 1], plan[position + 2]));
+      }
+      splits.add(split);
+    }
+    return splits;
+  }
+
+  private native long[] nativePlanSplits(Optional<Long> maxRows, Optional<Long> maxBytes);
 
   private native ScanStats nativeGetStats();
 

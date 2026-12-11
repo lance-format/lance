@@ -6,7 +6,6 @@
 use crate::remapping::{RowAddrTranslator, materialize_remap};
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::scalar::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
@@ -19,6 +18,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::{RoaringBitmap, RoaringTreemap};
@@ -197,6 +197,29 @@ pub trait IndexBinaryReader: std::fmt::Debug + Send + Sync {
 /// Trait for reading an index (or parts of an index) from storage
 #[async_trait]
 pub trait IndexReader: Send + Sync {
+    /// Bind an [`IoStatsRecorder`](lance_core::utils::io_stats::IoStatsRecorder)
+    /// to a copy of this immutable reader so I/O performed through the returned
+    /// handle is attributed to `stats` without affecting other callers sharing
+    /// `self`.
+    ///
+    /// Implementations without a scoped scheduler may return `None` to fall back
+    /// to the existing reader.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::utils::io_stats::IoStatsRecorder;
+    /// # use lance_index_core::scalar::IndexReader;
+    /// # fn bind(reader: &dyn IndexReader, stats: Arc<dyn IoStatsRecorder>) -> Option<Arc<dyn IndexReader>> {
+    /// reader.with_io_stats(stats)
+    /// # }
+    /// ```
+    fn with_io_stats(
+        &self,
+        _stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn IndexReader>> {
+        None
+    }
+
     /// Return this immutable file's optional, bounded metadata cache namespace.
     ///
     /// Auxiliary metadata can use this tier independently of index payload
@@ -390,6 +413,16 @@ pub trait IndexReader: Send + Sync {
     fn file_size_bytes(&self) -> Option<u64> {
         None
     }
+    /// Estimated in-memory byte footprint retained by keeping this reader alive.
+    ///
+    /// Used to weight cached remote readers in [`lance_core::cache::LanceCache`]
+    /// so retained metadata and page-scheduler state stay bounded by the cache
+    /// capacity. Returns `None` by default so legacy or custom readers without
+    /// a complete retained-size estimate remain query scoped instead of being
+    /// admitted with an understated weight.
+    fn retained_size_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Trait abstracting I/O away from index logic
@@ -432,6 +465,20 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
         false
     }
 
+    /// Whether [`IndexReader`]s opened through this store may be cached in
+    /// `cache` for reuse across queries by stores with the same storage binding.
+    ///
+    /// Defaults to `false` so custom or request-scoped stores (which may tie
+    /// credentials, leases, or lifetimes to a single request) are never
+    /// retained in a shared cache unless the store explicitly opts in.
+    /// Implementations that opt in should return `false` for local stores that
+    /// may pin OS file descriptors, stores scoped by [`Self::with_io_buffer_size`]
+    /// or non-default [`Self::with_io_priority`], and caches that share backing
+    /// storage with a cache strongly retained by the store.
+    fn can_cache_readers_in(&self, _cache: &lance_core::cache::WeakLanceCache) -> bool {
+        false
+    }
+
     /// Suggested I/O parallelism for the store
     fn io_parallelism(&self) -> usize;
 
@@ -441,6 +488,34 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
 
     /// Open an existing file for retrieval
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>>;
+
+    /// Open an existing file for retrieval, attributing both file-open metadata
+    /// reads and subsequent reads on the returned reader to `stats`.
+    ///
+    /// The default implementation opens via [`Self::open_index_file`] and binds
+    /// `stats` onto the returned reader when supported.
+    async fn open_index_file_with_io_stats(
+        &self,
+        name: &str,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let reader = self.open_index_file(name).await?;
+        Ok(reader.with_io_stats(stats).unwrap_or(reader))
+    }
+
+    /// Open an existing file while attributing any cold file-open metadata I/O
+    /// to `open_stats`, returning an **unbound** reader safe to share/cache
+    /// across unrelated future callers.
+    ///
+    /// Callers that also want their own subsequent reads attributed should bind
+    /// their recorder via [`IndexReader::with_io_stats`] on the returned handle.
+    async fn open_index_file_recording_open(
+        &self,
+        name: &str,
+        _open_stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file(name).await
+    }
 
     /// Return a store that submits its I/O at the given base priority.
     fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore>;
@@ -1081,6 +1156,26 @@ pub trait OrderedScalarIndex: ScalarIndex {
         options: SortOptions,
         metrics: Arc<dyn MetricsCollector>,
     ) -> Result<SendableRecordBatchStream>;
+
+    /// Stream rows satisfying `query` in `options` order, optionally starting at
+    /// or before `resume_after` (an inclusive key-order resume bound, including
+    /// `ScalarValue::is_null()` for null keys).
+    ///
+    /// This is a sound page-pruning optimization orthogonal to `query`: it never
+    /// skips any row whose key is equal to or after `resume_after` in `options`
+    /// order, and callers apply exact row-level tie filtering (e.g. `_rowaddr >
+    /// last_row_addr`) downstream. Implementations that do not support key-based
+    /// seeking default to [`Self::search_ordered`].
+    fn search_ordered_from(
+        &self,
+        query: Option<&dyn AnyQuery>,
+        options: SortOptions,
+        resume_after: Option<&ScalarValue>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream> {
+        let _ = resume_after;
+        self.search_ordered(query, options, metrics)
+    }
 }
 
 /// Abstraction over any type that can remap row IDs during index loading.

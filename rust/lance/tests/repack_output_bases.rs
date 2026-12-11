@@ -12,7 +12,6 @@ use arrow_array::{
     cast::AsArray, types::Int64Type,
 };
 use arrow_schema::{DataType, Field, Schema};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use lance::Dataset;
@@ -25,6 +24,7 @@ use lance::dataset::optimize::{
 use lance::dataset::{WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_core::Error as LanceError;
+use lance_derive::async_trait;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 use lance_io::object_store::{
     ObjectStore as LanceObjectStore, ObjectStoreParams, WrappingObjectStore,
@@ -516,6 +516,7 @@ async fn repack_columns_splits_hot_cold_bases_with_zero_cold_reads_on_hot_projec
         ..Default::default()
     };
     let reopened = DatasetBuilder::from_uri(&root_uri)
+        .with_base_store_params(hot_uri, Default::default())
         .with_base_store_params(cold_uri, cold_params)
         .load()
         .await
@@ -707,7 +708,7 @@ async fn repack_columns_preserves_concurrent_deletion() {
         RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
         &root_uri,
         Some(WriteParams {
-            initial_bases: Some(vec![BasePath::new(1, cold_uri, None, false)]),
+            initial_bases: Some(vec![BasePath::new(1, cold_uri.clone(), None, false)]),
             ..Default::default()
         }),
     )
@@ -729,7 +730,11 @@ async fn repack_columns_preserves_concurrent_deletion() {
     )
     .unwrap();
 
-    let mut writer = Dataset::open(&root_uri).await.unwrap();
+    let mut writer = DatasetBuilder::from_uri(&root_uri)
+        .with_base_store_params(cold_uri, Default::default())
+        .load()
+        .await
+        .unwrap();
     writer.delete("id = 1").await.unwrap();
     let deleted = writer.fragments()[0].deletion_file.clone().unwrap();
     let expected = writer.take(&[0, 1], writer.schema().clone()).await.unwrap();
@@ -771,7 +776,7 @@ async fn repack_columns_cleanup_on_mid_write_failure_not_published_and_unknown_o
             &root_uri,
             Some(WriteParams {
                 initial_bases: Some(vec![
-                    BasePath::new(1, hot_uri, Some("hot".into()), true),
+                    BasePath::new(1, hot_uri.clone(), Some("hot".into()), true),
                     BasePath::new(2, cold_uri.clone(), Some("cold".into()), true),
                 ]),
                 ..Default::default()
@@ -787,6 +792,7 @@ async fn repack_columns_cleanup_on_mid_write_failure_not_published_and_unknown_o
         .unwrap();
 
         let mut failing_ds = DatasetBuilder::from_uri(&root_uri)
+            .with_base_store_params(hot_uri, Default::default())
             .with_base_store_params(
                 cold_uri,
                 ObjectStoreParams {
@@ -839,24 +845,16 @@ async fn repack_columns_cleanup_on_mid_write_failure_not_published_and_unknown_o
         let root_uri = format!("file://{}", tmp.path().join("np_root").display());
         let hot_dir = tmp.path().join("np_hot");
         let cold_dir = tmp.path().join("np_cold");
+        let hot_uri = format!("file://{}", hot_dir.display());
+        let cold_uri = format!("file://{}", cold_dir.display());
 
         let mut ds = Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_doc_batch(&schema, 0, 4))], schema.clone()),
             &root_uri,
             Some(WriteParams {
                 initial_bases: Some(vec![
-                    BasePath::new(
-                        1,
-                        format!("file://{}", hot_dir.display()),
-                        Some("hot".into()),
-                        true,
-                    ),
-                    BasePath::new(
-                        2,
-                        format!("file://{}", cold_dir.display()),
-                        Some("cold".into()),
-                        true,
-                    ),
+                    BasePath::new(1, hot_uri.clone(), Some("hot".into()), true),
+                    BasePath::new(2, cold_uri.clone(), Some("cold".into()), true),
                 ]),
                 ..Default::default()
             }),
@@ -885,13 +883,16 @@ async fn repack_columns_cleanup_on_mid_write_failure_not_published_and_unknown_o
         .unwrap();
 
         // Concurrently overwrite the table so DataReplacement is rejected before publishing.
+        let overwrite_params = WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }
+        .with_base_store_params(hot_uri, Default::default())
+        .with_base_store_params(cold_uri, Default::default());
         Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_doc_batch(&schema, 100, 4))], schema.clone()),
             &root_uri,
-            Some(WriteParams {
-                mode: WriteMode::Overwrite,
-                ..Default::default()
-            }),
+            Some(overwrite_params),
         )
         .await
         .unwrap();

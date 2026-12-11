@@ -1485,11 +1485,12 @@ fn merge_with_schema(
                         let right_sub_array = right_columns[right_idx].as_struct();
                         let merged_sub_array =
                             merge_with_schema(left_sub_array, right_sub_array, child_fields);
-                        output_fields.push(Field::new(
-                            field.name(),
-                            merged_sub_array.data_type().clone(),
-                            field.is_nullable(),
-                        ));
+                        output_fields.push(
+                            field
+                                .as_ref()
+                                .clone()
+                                .with_data_type(merged_sub_array.data_type().clone()),
+                        );
                         columns.push(Arc::new(merged_sub_array) as ArrayRef);
                     }
                     DataType::List(child_field) => {
@@ -1698,7 +1699,7 @@ impl BufferExt for arrow_buffer::Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::types::Int32Type;
+    use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{
         BinaryArray, BinaryViewArray, FixedSizeBinaryArray, Float32Array, Int32Array,
         LargeBinaryArray, ListArray, NullArray, StringArray, StructArray, new_empty_array,
@@ -2007,6 +2008,71 @@ mod tests {
         );
         let merged = left_batch.merge(&right_batch).unwrap();
         assert_eq!(merged.schema().as_ref(), &naive_schema);
+    }
+
+    #[test]
+    fn test_merge_with_schema_preserves_nested_struct_metadata() {
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [
+                Some([Some(1.0), Some(2.0)]),
+                Some([Some(3.0), Some(4.0)]),
+                None,
+            ],
+            2,
+        );
+        let vector = Field::new("vec", vectors.data_type().clone(), true);
+        let sibling = Field::new("sibling", DataType::Int32, true);
+        let inner = Field::new(
+            "inner",
+            DataType::Struct(vec![vector.clone(), sibling.clone()].into()),
+            true,
+        )
+        .with_metadata(HashMap::from([("role".into(), "embedding".into())]));
+        let payload = Field::new(
+            "payload",
+            DataType::Struct(vec![inner.clone()].into()),
+            true,
+        );
+        let requested = Arc::new(Schema::new(vec![payload]));
+        let partial = |leaf: Field, column: ArrayRef| {
+            let inner_fields = Fields::from(vec![leaf]);
+            let array = StructArray::new(
+                inner_fields.clone(),
+                vec![column],
+                Some(vec![true, true, false].into()),
+            );
+            let payload = StructArray::new(
+                vec![inner.clone().with_data_type(DataType::Struct(inner_fields))].into(),
+                vec![Arc::new(array)],
+                Some(vec![true, true, false].into()),
+            );
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "payload",
+                    payload.data_type().clone(),
+                    true,
+                )])),
+                vec![Arc::new(payload)],
+            )
+            .unwrap()
+        };
+        let left = partial(vector, Arc::new(vectors.clone()));
+        let siblings = Arc::new(Int32Array::from(vec![Some(10), Some(20), None])) as ArrayRef;
+        let right = partial(sibling, siblings.clone());
+
+        let merged = left.merge_with_schema(&right, &requested).unwrap();
+        assert_eq!(merged.schema(), requested);
+        let payload = merged["payload"].as_struct();
+        assert!(payload.is_null(2));
+        let nested = payload.column_by_name("inner").unwrap().as_struct();
+        assert!(nested.is_null(2));
+        assert_eq!(payload.fields()[0].metadata(), inner.metadata());
+        assert_eq!(
+            nested.column_by_name("vec").unwrap().as_fixed_size_list(),
+            &vectors
+        );
+        assert_eq!(nested.column_by_name("sibling").unwrap(), &siblings);
+        RecordBatch::try_new(requested, merged.columns().to_vec()).unwrap();
     }
 
     #[test]

@@ -35,9 +35,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return false;
         };
 
+        // Every clause is on `doc` here, so a group's bound needs only the
+        // members on it.
         let remaining_upper_bound = remaining
             .iter()
-            .map(|posting| f64::from(posting.block_max_score(&self.scorer)))
+            .map(|posting| f64::from(posting.doc_max_score(doc.doc_id(), &self.scorer)))
             .sum::<f64>();
         score_sum_cannot_compete(
             first.score(&self.scorer, doc.frequency(), doc_length),
@@ -78,6 +80,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         if self.and_max_score < self.threshold {
             return;
         }
+        debug_assert!(
+            self.lead.iter().all(|posting| !posting.has_grouped_terms()),
+            "score-first windows read each clause's own posting list"
+        );
 
         let mut dense_from = 0;
         let mut dense_to = up_to;

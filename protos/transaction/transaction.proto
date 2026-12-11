@@ -126,6 +126,16 @@ message Transaction {
        * Empty if file sizes are not available (e.g. older writers).
        */
       repeated IndexFile new_index_files = 5;
+      /* The minor version of the new index segment's layout, to record as
+       * its IndexMetadata.minor_version. A writer that carries the old
+       * segment's contents over states the lower of the old segment's minor
+       * version and its own latest; one that rewrote them in its latest layout
+       * states that layout's.
+       *
+       * Absent when the writer did not state one: the new segment then
+       * records minor version 0. Not used when new_id equals old_id.
+       */
+      optional uint32 new_minor_version = 6;
     }
 
     // A group of rewrite files that are all part of the same rewrite.
