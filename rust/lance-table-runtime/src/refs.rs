@@ -711,12 +711,22 @@ impl Branches<'_> {
         branch == Some(MAIN_BRANCH)
     }
 
+    pub(crate) fn contents_path(&self, root: &Path, branch: &str) -> Path {
+        if !self.object_store().uses_opendal_path_encoding() {
+            return branch_contents_path(root, branch);
+        }
+        // OpenDAL 0.60 decoded the slash in a flat path part into a
+        // directory separator. Address those same keys with explicit parts.
+        let mut path = base_branches_contents_path(root);
+        path.extend(format!("{branch}.json").split('/'));
+        path
+    }
+
     pub async fn fetch(&self) -> Result<Vec<(String, BranchContents)>> {
         let root_location = self.refs.root()?;
         let base_path = base_branches_contents_path(&root_location.path);
-        // Branch names may contain '/'. Some object store adapters preserve the
-        // encoded separator in a flat key while others expose it as nested paths.
-        // Recursively list the metadata prefix so both layouts are discoverable.
+        // OpenDAL stores hierarchical names in nested keys. Retain the listed
+        // locations for the metadata reads so the adapter can reopen them.
         let branch_files = self
             .object_store()
             .list(Some(base_path.clone()))
@@ -766,7 +776,7 @@ impl Branches<'_> {
         check_valid_branch(branch)?;
 
         let root_location = self.refs.root()?;
-        let branch_file = branch_contents_path(&root_location.path, branch);
+        let branch_file = self.contents_path(&root_location.path, branch);
 
         BranchContents::from_path(&branch_file, self.object_store(), branch)
             .await
@@ -810,7 +820,7 @@ impl Branches<'_> {
 
         let source_branch = source_branch.and_then(standardize_branch);
         let root_location = self.refs.root()?;
-        let branch_file = branch_contents_path(&root_location.path, branch_name);
+        let branch_file = self.contents_path(&root_location.path, branch_name);
 
         let branch_location = self
             .refs
@@ -834,16 +844,7 @@ impl Branches<'_> {
         };
 
         let parent_branch_id = if let Some(ref parent_branch) = source_branch {
-            let parent_file = branch_contents_path(&root_location.path, parent_branch);
-            if self.object_store().exists(&parent_file).await? {
-                BranchContents::from_path(&parent_file, self.object_store(), parent_branch)
-                    .await?
-                    .identifier
-            } else {
-                return Err(Error::RefNotFound {
-                    message: format!("Parent branch {} does not exist", branch_name),
-                });
-            }
+            self.get(parent_branch).await?.identifier
         } else {
             BranchIdentifier::main()
         };
@@ -879,7 +880,7 @@ impl Branches<'_> {
         check_valid_branch(branch)?;
 
         let root_location = self.refs.root()?;
-        let branch_file = branch_contents_path(&root_location.path, branch);
+        let branch_file = self.contents_path(&root_location.path, branch);
         if !self.object_store().exists(&branch_file).await? {
             return Err(Error::RefNotFound {
                 message: format!("branch {} does not exist", branch),
@@ -951,7 +952,7 @@ impl Branches<'_> {
         }
 
         let root_location = self.refs.root()?;
-        let branch_file = branch_contents_path(&root_location.path, branch);
+        let branch_file = self.contents_path(&root_location.path, branch);
         if self.object_store().exists(&branch_file).await? {
             if self.object_store().is_local() || self.object_store().scheme() == "file-object-store"
             {
@@ -1041,7 +1042,7 @@ impl Branches<'_> {
                         Self::locate_reserved_directory(local_root, remaining, branch).await;
                     if !self
                         .object_store()
-                        .exists(&branch_contents_path(&root, remaining))
+                        .exists(&self.contents_path(&root, remaining))
                         .await?
                     {
                         continue;
@@ -1060,7 +1061,7 @@ impl Branches<'_> {
                     None
                 };
                 let Some(retained_dirs) = retained_dirs else {
-                    let remaining_ref = branch_contents_path(&root, remaining);
+                    let remaining_ref = self.contents_path(&root, remaining);
                     if !self.object_store().exists(&remaining_ref).await? {
                         // Another delete finished after cleanup listed the refs.
                         continue;
@@ -1942,8 +1943,14 @@ pub fn tag_name_from_selector(stem: &str) -> Result<Cow<'_, str>> {
     Ok(name)
 }
 
-// Path::join encodes '/' to '%2F'. Some object store adapters decode that
-// separator when translating the path into a provider key.
+/// Return the flat branch metadata key used by native object stores.
+///
+/// ```
+/// # use lance_table_runtime::refs::branch_contents_path;
+/// # use object_store::path::Path;
+/// let path = branch_contents_path(&Path::from("dataset"), "feature/model");
+/// assert_eq!(path.as_ref(), "dataset/_refs/branches/feature%2Fmodel.json");
+/// ```
 pub fn branch_contents_path(base_path: &Path, branch: &str) -> Path {
     base_branches_contents_path(base_path).join(format!("{}.json", branch))
 }

@@ -28,6 +28,7 @@ impl MemoryStoreProvider {
         let inner: Arc<dyn object_store::ObjectStore> = backend;
         Ok(ObjectStore {
             mutation_backend: Some((MutationBackend::Memory, Arc::downgrade(&inner))),
+            opendal_path_encoding: None,
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,

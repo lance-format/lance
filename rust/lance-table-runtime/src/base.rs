@@ -121,7 +121,11 @@ impl TableState {
             return Ok(BaseBinding::External(None));
         }
         Err(Error::invalid_input(format!(
-            "Storage base {uri} is outside dataset {}; authorize its prefix with base_store_params",
+            "Storage base {uri} is outside dataset {}; authorize its prefix with base_store_params. \
+             Starting in Lance v16, registered bases outside the table root, including shallow clone \
+             sources, require an explicit prefix grant by default. \
+             For physical branch paths, open the table root URI with a branch selector. \
+             For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters.",
             root.uri
         )))
     }

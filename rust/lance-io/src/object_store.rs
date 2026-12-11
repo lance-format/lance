@@ -88,7 +88,18 @@ mod scope;
 use rooted_local::RootedLocal;
 use scope::{ScopedStore, StoreScope};
 pub mod storage_options;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "aws",
+        feature = "azure",
+        feature = "gcp",
+        feature = "oss",
+        feature = "huggingface",
+        feature = "tos",
+        feature = "tencent",
+    )
+))]
 pub(crate) mod test_utils;
 pub mod throttle;
 mod tracing;
@@ -385,6 +396,9 @@ pub struct ObjectStore {
     // A capability belongs to the selected physical backend. Public callers
     // can replace `inner` on a clone, in which case the capability no longer applies.
     mutation_backend: Option<(MutationBackend, std::sync::Weak<dyn OSObjectStore>)>,
+    // Set by the provider that constructs the OpenDAL adapter. Keep it bound
+    // to the inner store so a caller replacing `inner` cannot inherit it.
+    opendal_path_encoding: Option<std::sync::Weak<dyn OSObjectStore>>,
     // Bind the provider's commit policy to the selected inner store as well.
     commit_handler_type: Option<(CommitHandlerType, std::sync::Weak<dyn OSObjectStore>)>,
     // Provider-owned native directory operations for rooted local stores.
@@ -1376,6 +1390,7 @@ impl ObjectStore {
                 external_blob_inner,
                 _external_blob_origin: None,
                 mutation_backend: None,
+                opendal_path_encoding: None,
                 commit_handler_type: None,
                 local_dir_operations: None,
                 table_scope: None,
@@ -1455,6 +1470,7 @@ impl ObjectStore {
     fn apply_table_scope(&mut self, root: &Path, origin: Option<Arc<Self>>) -> Result<()> {
         self.require_fixed_hf_revision()?;
         let mutation_backend = self.selected_mutation_backend();
+        let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
         // Providers may replace the native backend before the registry scopes it.
         // In that case reads must go through the selected backend.
@@ -1486,6 +1502,7 @@ impl ObjectStore {
             self.external_blob_inner = Some(ExternalBlobStore::new(scoped(external.inner)));
         }
         self.mutation_backend = mutation_backend.map(|kind| (kind, Arc::downgrade(&self.inner)));
+        self.set_opendal_path_encoding(uses_opendal_path_encoding);
         self.commit_handler_type =
             commit_handler_type.map(|kind| (kind, Arc::downgrade(&self.inner)));
         self.table_scope = Some(scope);
@@ -2031,12 +2048,29 @@ impl ObjectStore {
         self.io_tracker.incremental_stats()
     }
 
+    /// Whether the backing adapter percent-decodes path parts for storage.
+    ///
+    /// This follows the selected OpenDAL implementation through Lance wrappers
+    /// and table scopes. It is independent of the store URI scheme.
+    #[doc(hidden)]
+    pub fn uses_opendal_path_encoding(&self) -> bool {
+        self.opendal_path_encoding
+            .as_ref()
+            .is_some_and(|inner| inner.ptr_eq(&Arc::downgrade(&self.inner)))
+    }
+
+    fn set_opendal_path_encoding(&mut self, uses_opendal_path_encoding: bool) {
+        self.opendal_path_encoding =
+            uses_opendal_path_encoding.then(|| Arc::downgrade(&self.inner));
+    }
+
     /// Apply a [`WrappingObjectStore`] to both `inner` and `paginated_lister` together.
     ///
     /// Keeps both halves in sync: a wrapper returning `None` from
     /// [`WrappingObjectStore::wrap_paginated`] clears the lister so that
     /// [`Self::read_dir_page`] falls back through the (already-wrapped) `inner`.
     pub fn apply_wrapper(&mut self, wrapper: &dyn WrappingObjectStore) {
+        let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
         let external = self
             .external_blob_inner
@@ -2047,6 +2081,7 @@ impl ObjectStore {
         let (inner, external) =
             wrapper.wrap_with_external_blobs(&self.store_prefix, self.inner.clone(), external);
         self.inner = inner;
+        self.set_opendal_path_encoding(uses_opendal_path_encoding);
         self.commit_handler_type =
             commit_handler_type.map(|kind| (kind, Arc::downgrade(&self.inner)));
         self.external_blob_inner = Some(ExternalBlobStore::new(external));
@@ -2084,6 +2119,7 @@ impl ObjectStore {
         }
         let mut store = self.as_ref().clone();
         store.inner = external.inner.clone();
+        store.set_opendal_path_encoding(self.uses_opendal_path_encoding());
         store.paginated_lister = None;
         store.external_blob_inner = None;
         store._external_blob_origin = Some(self.clone());
@@ -3971,6 +4007,7 @@ impl ObjectStore {
             external_blob_inner,
             _external_blob_origin: None,
             mutation_backend: None,
+            opendal_path_encoding: None,
             commit_handler_type: None,
             local_dir_operations: None,
             table_scope: None,
@@ -7144,7 +7181,8 @@ mod tests {
             ("headers.x-ms-version".to_string(), "2023-11-03".to_string()),
             ("region".to_string(), "us-west-2".to_string()),
         ]));
-        let client_options = opts.client_options().unwrap();
+        #[cfg(not(feature = "gcp"))]
+        opts.client_options().unwrap();
 
         // Verify non-header keys are not consumed as headers by creating
         // another StorageOptions with no headers.* keys.
@@ -7161,7 +7199,7 @@ mod tests {
         {
             use object_store::gcp::GoogleCloudStorageBuilder;
             let _builder = GoogleCloudStorageBuilder::new()
-                .with_client_options(client_options)
+                .with_client_options(opts.client_options().unwrap())
                 .with_url("gs://test-bucket");
         }
     }

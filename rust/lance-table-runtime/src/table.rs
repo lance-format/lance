@@ -724,7 +724,7 @@ impl<'a> TableView<'a> {
         refs::ensure_clone_source_attached(version_number)?;
         let root = self.refs.root()?;
         let branch_location = root.find_branch(Some(branch))?;
-        let branch_file = refs::branch_contents_path(&root.path, branch);
+        let branch_file = self.branches().contents_path(&root.path, branch);
         if self.state.object_store.exists(&branch_file).await? {
             return Err(Error::RefConflict {
                 message: format!("branch {branch} already exists"),
