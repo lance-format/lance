@@ -20,7 +20,7 @@ use super::{
     MetricsCollector, OldIndexDataFilter, SargableQuery, ScalarIndex, ScalarIndexParams,
     SearchOptions, SearchResult, compute_next_prefix, lookup_batch,
 };
-use crate::metrics::{get_cached, get_or_load, get_reserved, reserve_index_load};
+use crate::metrics::{Held, get_cached, get_or_load_held, get_reserved, reserve_index_load};
 use crate::scalar::registry::TrainingCriteria;
 use crate::{Index, IndexType};
 use crate::{
@@ -1740,15 +1740,16 @@ impl BTreeIndex {
     }
 
     /// Look up a page, reading and caching it on its own if it is not already
-    /// cached.
+    /// cached. The page keeps its read charge while the cache does not keep
+    /// it in RAM.
     async fn lookup_page(
         &self,
         page_number: u32,
         index_reader: LazyIndexReader,
         metrics: &dyn MetricsCollector,
-    ) -> Result<Arc<FlatIndex>> {
+    ) -> Result<Held<FlatIndex>> {
         let estimate_reader = index_reader.clone();
-        let result = get_or_load(
+        let result = get_or_load_held(
             &self.index_cache,
             BTreePageKey { page_number },
             metrics,
@@ -4271,6 +4272,42 @@ mod tests {
             dict("a", DataType::Int16).cmp(&OrderableScalarValue(ScalarValue::Null)),
             Ordering::Greater
         );
+    }
+
+    /// A page looked up on its own keeps its read charge while its keys are
+    /// checked, unless the cache keeps it in RAM.
+    #[tokio::test]
+    async fn test_looked_up_page_keeps_its_charge_while_held() {
+        use crate::scalar::budget_test_util::{
+            assert_charge_while_held, budgeted, ram_and_below_ram_caches,
+        };
+        let tmpdir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let stream = gen_batch()
+            .col("value", array::step::<Float32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(100), BatchCount::from(2));
+        train_btree_index(stream, store.as_ref(), 100, None, None)
+            .await
+            .unwrap();
+
+        for (cache, kept_in_ram) in ram_and_below_ram_caches() {
+            let index = BTreeIndex::load(store.clone(), None, &cache, true)
+                .await
+                .unwrap();
+            let (budget, metrics) = budgeted();
+            let page = index
+                .lookup_page(1, index.page_reader(), &metrics)
+                .await
+                .unwrap();
+            assert_charge_while_held(&budget, kept_in_ram);
+            drop(page);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
     }
 
     #[tokio::test]

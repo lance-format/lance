@@ -19,8 +19,9 @@ use super::*;
 use crate::metrics::MetricsCollector;
 use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
 use crate::progress::noop_progress;
+use crate::scalar::budget_test_util::Budgeted;
 use crate::scalar::lance_format::LanceIndexStore;
-use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
+use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 
 fn test_store() -> (TempObjDir, Arc<LanceIndexStore>) {
     let tmpdir = TempObjDir::default();
@@ -1182,15 +1183,30 @@ async fn test_dense_scan_reserves_each_read() {
     assert_eq!(budget.reserved_bytes(), 0);
 }
 
-/// Searches under a read budget.
-struct Budgeted(BudgetReader);
-
-impl MetricsCollector for Budgeted {
-    fn record_parts_loaded(&self, _num_parts: usize) {}
-    fn record_index_loads(&self, _num_indexes: usize) {}
-    fn record_comparisons(&self, _num_comparisons: usize) {}
-    fn read_budget(&self) -> Option<BudgetReader> {
-        Some(self.0.sibling())
+/// Band pages fetched for a search keep their read charges while the
+/// search uses them, unless the cache keeps them in RAM.
+#[tokio::test]
+async fn test_loaded_band_pages_keep_their_charges_while_held() {
+    use crate::scalar::budget_test_util::{
+        assert_charge_while_held, budgeted, ram_and_below_ram_caches,
+    };
+    let (_tmpdir, store) = test_store();
+    let builder = default_builder();
+    let details = builder.params().details_any().unwrap();
+    let (bases, _) = near_duplicate_corpus(30, 40);
+    let texts: Vec<&str> = bases.iter().map(String::as_str).collect();
+    builder
+        .train(text_stream(&rows_from(&texts), 64), store.as_ref())
+        .await
+        .unwrap();
+    for (cache, kept_in_ram) in ram_and_below_ram_caches() {
+        let index = load(&store, &details, &cache).await;
+        let (budget, metrics) = budgeted();
+        let (pages, charges) = index.load_pages(&[0], &metrics).await.unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_charge_while_held(&budget, kept_in_ram);
+        drop((pages, charges));
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }
 

@@ -52,7 +52,7 @@ use lance_file::reader::{CachedFileMetadata, FileReader, FileReaderOptions, Read
 use lance_index::cache_pb::IvfStateHeader;
 use lance_index::metrics::{
     IndexTimer, IndexTiming, LocalMetricsCollector, MetricsCollector, get_cached,
-    get_or_load_with_reservation, get_reserved, reserve_index_load,
+    get_or_load_with_reservation, get_reserved, is_resident, reserve_index_load, unless_resident,
 };
 use lance_index::prefilter::NoFilter;
 use lance_index::vector::VectorIndexCacheEntry;
@@ -1613,31 +1613,6 @@ async fn open_reader_cached(
             .await;
         Ok(reader)
     }
-}
-
-/// `reservation`, unless `cache` keeps `key` in RAM: the caller then holds
-/// the only RAM copy, so it keeps the charge with it. A copy kept below RAM
-/// does not account for the one the caller decoded.
-async fn unless_resident<K>(
-    cache: &WeakLanceCache,
-    key: &K,
-    reservation: Option<Reservation>,
-) -> Option<Reservation>
-where
-    K: CacheKey,
-    K::ValueType: DeepSizeOf + Send + Sync + 'static,
-{
-    let reservation = reservation?;
-    (!is_resident(cache, key).await).then_some(reservation)
-}
-
-/// Whether `cache` keeps `key` in RAM, so reading it allocates nothing.
-async fn is_resident<K>(cache: &WeakLanceCache, key: &K) -> bool
-where
-    K: CacheKey,
-    K::ValueType: DeepSizeOf + Send + Sync + 'static,
-{
-    cache.peek_tier_with_key(key).await == CacheTier::Resident
 }
 
 /// Keeps `reservation` with the partition search that loaded it, so its

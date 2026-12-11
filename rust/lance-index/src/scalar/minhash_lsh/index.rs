@@ -6,7 +6,7 @@
 //! prewarming, and the rebuilds that update, remap or merge segments.
 
 use super::*;
-use crate::metrics::{get_cached, get_reserved, reserve_index_load, reserve_with};
+use crate::metrics::{get_cached, get_reserved, is_resident, reserve_index_load, reserve_with};
 use crate::progress::{IndexBuildProgress, noop_progress};
 use crate::scalar::RowAddrTranslatorRef;
 use lance_arrow::deepcopy::deep_copy_batch_sliced;
@@ -731,7 +731,7 @@ impl MinHashLshIndex {
             .collect();
         boundary_pages.sort_unstable();
         boundary_pages.dedup();
-        let pages = self.load_pages(&boundary_pages, metrics).await?;
+        let (pages, _charges) = self.load_pages(&boundary_pages, metrics).await?;
         let page = |page: usize| {
             pages.get(&(page as u32)).cloned().ok_or_else(|| {
                 Error::internal(format!("band page {page} was requested but not loaded"))
@@ -767,13 +767,16 @@ impl MinHashLshIndex {
     }
 
     /// Fetch pages through the cache; the pages missing from the cache are
-    /// read with scattered reads of at most [`IO_BATCH_BYTES`] each.
-    async fn load_pages(
+    /// read with scattered reads of at most [`IO_BATCH_BYTES`] each. The
+    /// reads' charges come back with the pages, for the caller to keep while
+    /// it uses them: a cache may keep them below RAM or not at all.
+    pub(super) async fn load_pages(
         &self,
         pages: &[u32],
         metrics: &dyn MetricsCollector,
-    ) -> Result<HashMap<u32, Arc<BandPage>>> {
+    ) -> Result<(HashMap<u32, Arc<BandPage>>, Vec<Reservation>)> {
         let mut loaded = HashMap::with_capacity(pages.len());
+        let mut charges = Vec::new();
         let mut missing = Vec::new();
         for &page in pages {
             match get_cached(&self.cache, &BandPageKey { page }, metrics).await {
@@ -788,7 +791,7 @@ impl MinHashLshIndex {
         for chunk in missing.chunks(pages_per_read) {
             let reserved: Vec<Range<usize>> =
                 chunk.iter().map(|&page| self.page_range(page)).collect();
-            let _reservation =
+            let charge =
                 reserve_index_load(metrics, || self.bands.estimate_read(&reserved, None)).await;
             let mut missing = Vec::with_capacity(chunk.len());
             for &page in chunk {
@@ -800,32 +803,40 @@ impl MinHashLshIndex {
                     None => missing.push(page),
                 }
             }
-            if missing.is_empty() {
-                continue;
+            if !missing.is_empty() {
+                metrics.record_index_cache_misses(missing.len());
+                metrics.record_parts_loaded(missing.len());
+                tracing::info!(
+                    target: TRACE_IO_EVENTS,
+                    r#type = IO_TYPE_LOAD_SCALAR_PART,
+                    index_type = "minhashlsh",
+                    num_parts = missing.len(),
+                );
+                let ranges: Vec<Range<usize>> =
+                    missing.iter().map(|&page| self.page_range(page)).collect();
+                let batch = self.bands.read_ranges(&ranges, None).await?;
+                let mut offset = 0;
+                for (&page, range) in missing.iter().zip(&ranges) {
+                    let band_page =
+                        Arc::new(BandPage::try_from_batch(&batch.slice(offset, range.len()))?);
+                    offset += range.len();
+                    self.cache
+                        .insert_with_key(&BandPageKey { page }, band_page.clone())
+                        .await;
+                    loaded.insert(page, band_page);
+                }
             }
-            metrics.record_index_cache_misses(missing.len());
-            metrics.record_parts_loaded(missing.len());
-            tracing::info!(
-                target: TRACE_IO_EVENTS,
-                r#type = IO_TYPE_LOAD_SCALAR_PART,
-                index_type = "minhashlsh",
-                num_parts = missing.len(),
-            );
-            let ranges: Vec<Range<usize>> =
-                missing.iter().map(|&page| self.page_range(page)).collect();
-            let batch = self.bands.read_ranges(&ranges, None).await?;
-            let mut offset = 0;
-            for (&page, range) in missing.iter().zip(&ranges) {
-                let band_page =
-                    Arc::new(BandPage::try_from_batch(&batch.slice(offset, range.len()))?);
-                offset += range.len();
-                self.cache
-                    .insert_with_key(&BandPageKey { page }, band_page.clone())
-                    .await;
-                loaded.insert(page, band_page);
+            // The caller holds the only RAM copy of a page the cache keeps
+            // below RAM or not at all.
+            let mut kept_in_ram = true;
+            for &page in chunk {
+                kept_in_ram &= is_resident(&self.cache, &BandPageKey { page }).await;
+            }
+            if !kept_in_ram {
+                charges.extend(charge);
             }
         }
-        Ok(loaded)
+        Ok((loaded, charges))
     }
 
     async fn load_signature_chunk(&self, chunk: usize) -> Result<SignatureChunk> {
@@ -861,7 +872,7 @@ impl MinHashLshIndex {
         let first_page = row / self.page_rows;
         let last_page = ((cursor.end - 1) / self.page_rows).min(first_page + pages - 1);
         let pages: Vec<u32> = (first_page..=last_page).map(|page| page as u32).collect();
-        let loaded = self.load_pages(&pages, metrics).await?;
+        let (loaded, _charges) = self.load_pages(&pages, metrics).await?;
         let to = cursor.end.min((last_page + 1) * self.page_rows);
         let mut window = Vec::with_capacity(to - row);
         for page in pages {

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::metrics::{get_cached, get_or_load};
+use crate::metrics::{get_cached, get_or_load_held};
 
 pub(super) fn stored_posting_lengths(batch: &RecordBatch) -> Result<&UInt32Array> {
     batch
@@ -824,7 +824,7 @@ impl PostingListReader {
             // Fallback for layouts that cannot use row-based groups: one cache
             // entry per token.
             None => {
-                let result = get_or_load(
+                let result = get_or_load_held(
                     &self.index_cache,
                     posting_list_cache_key(token_id, self.has_impacts),
                     metrics,
@@ -859,7 +859,10 @@ impl PostingListReader {
                     Ok((_, true)) => metrics.record_index_cache_hit(),
                     _ => metrics.record_index_cache_miss(),
                 }
-                result?.0.as_ref().clone()
+                let (posting, charge) = result?.0.into_parts();
+                let mut posting = posting.as_ref().clone();
+                posting.hold_read(charge);
+                posting
             }
         };
 
@@ -870,8 +873,9 @@ impl PostingListReader {
 
         if is_phrase_query && !posting.has_position() {
             // hit the cache and when the cache was populated, the positions column was not loaded
-            let positions = self.read_positions(token_id, metrics).await?;
+            let (positions, charge) = self.read_positions(token_id, metrics).await?.into_parts();
             posting.set_cached_positions(&positions);
+            posting.hold_read(charge);
         }
 
         Ok(posting)
@@ -941,7 +945,7 @@ impl PostingListReader {
         end: u32,
         metrics: &dyn MetricsCollector,
     ) -> Result<PostingList> {
-        let result = get_or_load(
+        let result = get_or_load_held(
             &self.index_cache,
             posting_list_group_cache_key(start, end, self.has_impacts),
             metrics,
@@ -967,8 +971,13 @@ impl PostingListReader {
             _ => metrics.record_index_cache_miss(),
         }
         let (group, _) = result?;
-        self.posting_from_group(token_id, start, end, group.as_ref(), metrics)
-            .await
+        let (group, charge) = group.into_parts();
+        // The query's slice keeps the whole group's buffers.
+        let mut posting = self
+            .posting_from_group(token_id, start, end, group.as_ref(), metrics)
+            .await?;
+        posting.hold_read(charge);
+        Ok(posting)
     }
 
     async fn posting_from_group(
