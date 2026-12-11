@@ -13,7 +13,7 @@ The LanceNamespace ABC interface is provided by the lance_namespace package.
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Optional, Union, overload
+from typing import Any, Dict, Mapping, Optional, Union
 
 from lance_namespace import (
     AlterTableAddColumnsRequest,
@@ -27,6 +27,10 @@ from lance_namespace import (
     AlterTransactionRequest,
     AlterTransactionResponse,
     AnalyzeTableQueryPlanRequest,
+    BatchCommitTablesRequest,
+    BatchCommitTablesResponse,
+    BatchCreateTableVersionsRequest,
+    BatchCreateTableVersionsResponse,
     BatchDeleteTableVersionsRequest,
     BatchDeleteTableVersionsResponse,
     CountTableRowsRequest,
@@ -272,6 +276,10 @@ def _filter_context_provider_properties(properties: Dict[str, str]) -> Dict[str,
     return {k: v for k, v in properties.items() if not k.startswith(prefix)}
 
 
+def _rebuild_namespace(cls, properties, context_provider):
+    return cls(context_provider=context_provider, **properties)
+
+
 class DirectoryNamespace(LanceNamespace):
     """Directory-based Lance Namespace implementation backed by Rust.
 
@@ -381,6 +389,7 @@ class DirectoryNamespace(LanceNamespace):
     def __init__(self, session=None, context_provider=None, **properties):
         # Convert all values to strings as expected by Rust from_properties
         str_properties = {str(k): str(v) for k, v in properties.items()}
+        self._pickle_args = (str_properties, context_provider)
 
         # Create context provider from properties if configured
         if context_provider is None:
@@ -397,6 +406,11 @@ class DirectoryNamespace(LanceNamespace):
     def namespace_id(self) -> str:
         """Return a human-readable unique identifier for this namespace instance."""
         return self._inner.namespace_id()
+
+    def __reduce__(self):
+        # The Rust handle cannot be pickled, so rebuild from the constructor
+        # arguments. The session is not carried; the new process starts its own.
+        return _rebuild_namespace, (type(self), *self._pickle_args)
 
     def __repr__(self) -> str:
         return f"DirectoryNamespace({self._inner.namespace_id()})"
@@ -479,103 +493,68 @@ class DirectoryNamespace(LanceNamespace):
         response_dict = self._inner.list_table_versions(request.model_dump())
         return ListTableVersionsResponse.from_dict(response_dict)
 
-    @overload
     def create_table_version(
-        self, request: CreateTableVersionRequest
-    ) -> CreateTableVersionResponse: ...
-
-    @overload
-    def create_table_version(self, request: Dict[str, Any]) -> Dict[str, Any]: ...
-
-    def create_table_version(
-        self, request: Union[CreateTableVersionRequest, Dict[str, Any]]
-    ) -> Union[CreateTableVersionResponse, Dict[str, Any]]:
+        self, request: Union[CreateTableVersionRequest, Mapping[str, Any]]
+    ) -> CreateTableVersionResponse:
         """Create a table version (for external manifest store integration).
-
-        Dict requests return dicts for backward compatibility; request models
-        return the corresponding response model.
 
         Parameters
         ----------
-        request : CreateTableVersionRequest or dict
+        request : CreateTableVersionRequest or Mapping
             Request with the table id, the version number to create, the path
             to the staging manifest, and optionally its size and ETag
 
         Returns
         -------
-        CreateTableVersionResponse or dict
+        CreateTableVersionResponse
             Response with the created version and optional transaction id
         """
-        if not isinstance(request, CreateTableVersionRequest):
-            return self._inner.create_table_version(request)
-        response_dict = self._inner.create_table_version(request.model_dump())
+        if isinstance(request, CreateTableVersionRequest):
+            request = request.model_dump()
+        response_dict = self._inner.create_table_version(request)
         return CreateTableVersionResponse.from_dict(response_dict)
 
-    @overload
     def describe_table_version(
-        self, request: DescribeTableVersionRequest
-    ) -> DescribeTableVersionResponse: ...
-
-    @overload
-    def describe_table_version(self, request: Dict[str, Any]) -> Dict[str, Any]: ...
-
-    def describe_table_version(
-        self, request: Union[DescribeTableVersionRequest, Dict[str, Any]]
-    ) -> Union[DescribeTableVersionResponse, Dict[str, Any]]:
+        self, request: Union[DescribeTableVersionRequest, Mapping[str, Any]]
+    ) -> DescribeTableVersionResponse:
         """Describe a specific table version.
-
-        Dict requests return dicts for backward compatibility; request models
-        return the corresponding response model.
 
         Parameters
         ----------
-        request : DescribeTableVersionRequest or dict
+        request : DescribeTableVersionRequest or Mapping
             Request with the table id and optionally the version to describe
             (latest when omitted)
 
         Returns
         -------
-        DescribeTableVersionResponse or dict
+        DescribeTableVersionResponse
             Response whose ``version`` holds the version number, manifest path,
             manifest size, ETag and timestamp
         """
-        if not isinstance(request, DescribeTableVersionRequest):
-            return self._inner.describe_table_version(request)
-        response_dict = self._inner.describe_table_version(request.model_dump())
+        if isinstance(request, DescribeTableVersionRequest):
+            request = request.model_dump()
+        response_dict = self._inner.describe_table_version(request)
         return DescribeTableVersionResponse.from_dict(response_dict)
 
-    @overload
     def batch_delete_table_versions(
-        self, request: BatchDeleteTableVersionsRequest
-    ) -> BatchDeleteTableVersionsResponse: ...
-
-    @overload
-    def batch_delete_table_versions(
-        self, request: Dict[str, Any]
-    ) -> Dict[str, Any]: ...
-
-    def batch_delete_table_versions(
-        self, request: Union[BatchDeleteTableVersionsRequest, Dict[str, Any]]
-    ) -> Union[BatchDeleteTableVersionsResponse, Dict[str, Any]]:
+        self, request: Union[BatchDeleteTableVersionsRequest, Mapping[str, Any]]
+    ) -> BatchDeleteTableVersionsResponse:
         """Delete multiple table versions in a single request.
-
-        Dict requests return dicts for backward compatibility; request models
-        return the corresponding response model.
 
         Parameters
         ----------
-        request : BatchDeleteTableVersionsRequest or dict
+        request : BatchDeleteTableVersionsRequest or Mapping
             Request with the table id and the version ranges to delete
 
         Returns
         -------
-        BatchDeleteTableVersionsResponse or dict
+        BatchDeleteTableVersionsResponse
             Response with the number of deleted versions and optional
             transaction id
         """
-        if not isinstance(request, BatchDeleteTableVersionsRequest):
-            return self._inner.batch_delete_table_versions(request)
-        response_dict = self._inner.batch_delete_table_versions(request.model_dump())
+        if isinstance(request, BatchDeleteTableVersionsRequest):
+            request = request.model_dump()
+        response_dict = self._inner.batch_delete_table_versions(request)
         return BatchDeleteTableVersionsResponse.from_dict(response_dict)
 
     # Data manipulation operations
@@ -1023,6 +1002,7 @@ class RestNamespace(LanceNamespace):
             )
         # Convert all values to strings as expected by Rust from_properties
         str_properties = {str(k): str(v) for k, v in properties.items()}
+        self._pickle_args = (str_properties, context_provider)
 
         # Create context provider from properties if configured
         if context_provider is None:
@@ -1039,6 +1019,9 @@ class RestNamespace(LanceNamespace):
     def namespace_id(self) -> str:
         """Return a human-readable unique identifier for this namespace instance."""
         return self._inner.namespace_id()
+
+    def __reduce__(self):
+        return _rebuild_namespace, (type(self), *self._pickle_args)
 
     def __repr__(self) -> str:
         return f"RestNamespace({self._inner.namespace_id()})"
@@ -1121,104 +1104,111 @@ class RestNamespace(LanceNamespace):
         response_dict = self._inner.list_table_versions(request.model_dump())
         return ListTableVersionsResponse.from_dict(response_dict)
 
-    @overload
     def create_table_version(
-        self, request: CreateTableVersionRequest
-    ) -> CreateTableVersionResponse: ...
-
-    @overload
-    def create_table_version(self, request: Dict[str, Any]) -> Dict[str, Any]: ...
-
-    def create_table_version(
-        self, request: Union[CreateTableVersionRequest, Dict[str, Any]]
-    ) -> Union[CreateTableVersionResponse, Dict[str, Any]]:
+        self, request: Union[CreateTableVersionRequest, Mapping[str, Any]]
+    ) -> CreateTableVersionResponse:
         """Create a table version (for external manifest store integration).
-
-        Dict requests return dicts for backward compatibility; request models
-        return the corresponding response model.
 
         Parameters
         ----------
-        request : CreateTableVersionRequest or dict
+        request : CreateTableVersionRequest or Mapping
             Request with the table id, the version number to create, the path
             to the staging manifest, and optionally its size and ETag
 
         Returns
         -------
-        CreateTableVersionResponse or dict
+        CreateTableVersionResponse
             Response with the created version and optional transaction id
         """
-        if not isinstance(request, CreateTableVersionRequest):
-            return self._inner.create_table_version(request)
-        response_dict = self._inner.create_table_version(request.model_dump())
+        if isinstance(request, CreateTableVersionRequest):
+            request = request.model_dump()
+        response_dict = self._inner.create_table_version(request)
         return CreateTableVersionResponse.from_dict(response_dict)
 
-    @overload
     def describe_table_version(
-        self, request: DescribeTableVersionRequest
-    ) -> DescribeTableVersionResponse: ...
-
-    @overload
-    def describe_table_version(self, request: Dict[str, Any]) -> Dict[str, Any]: ...
-
-    def describe_table_version(
-        self, request: Union[DescribeTableVersionRequest, Dict[str, Any]]
-    ) -> Union[DescribeTableVersionResponse, Dict[str, Any]]:
+        self, request: Union[DescribeTableVersionRequest, Mapping[str, Any]]
+    ) -> DescribeTableVersionResponse:
         """Describe a specific table version.
-
-        Dict requests return dicts for backward compatibility; request models
-        return the corresponding response model.
 
         Parameters
         ----------
-        request : DescribeTableVersionRequest or dict
+        request : DescribeTableVersionRequest or Mapping
             Request with the table id and optionally the version to describe
             (latest when omitted)
 
         Returns
         -------
-        DescribeTableVersionResponse or dict
+        DescribeTableVersionResponse
             Response whose ``version`` holds the version number, manifest path,
             manifest size, ETag and timestamp
         """
-        if not isinstance(request, DescribeTableVersionRequest):
-            return self._inner.describe_table_version(request)
-        response_dict = self._inner.describe_table_version(request.model_dump())
+        if isinstance(request, DescribeTableVersionRequest):
+            request = request.model_dump()
+        response_dict = self._inner.describe_table_version(request)
         return DescribeTableVersionResponse.from_dict(response_dict)
 
-    @overload
     def batch_delete_table_versions(
-        self, request: BatchDeleteTableVersionsRequest
-    ) -> BatchDeleteTableVersionsResponse: ...
-
-    @overload
-    def batch_delete_table_versions(
-        self, request: Dict[str, Any]
-    ) -> Dict[str, Any]: ...
-
-    def batch_delete_table_versions(
-        self, request: Union[BatchDeleteTableVersionsRequest, Dict[str, Any]]
-    ) -> Union[BatchDeleteTableVersionsResponse, Dict[str, Any]]:
+        self, request: Union[BatchDeleteTableVersionsRequest, Mapping[str, Any]]
+    ) -> BatchDeleteTableVersionsResponse:
         """Delete multiple table versions in a single request.
-
-        Dict requests return dicts for backward compatibility; request models
-        return the corresponding response model.
 
         Parameters
         ----------
-        request : BatchDeleteTableVersionsRequest or dict
+        request : BatchDeleteTableVersionsRequest or Mapping
             Request with the table id and the version ranges to delete
 
         Returns
         -------
-        BatchDeleteTableVersionsResponse or dict
+        BatchDeleteTableVersionsResponse
             Response with the number of deleted versions and optional
             transaction id
         """
-        if not isinstance(request, BatchDeleteTableVersionsRequest):
-            return self._inner.batch_delete_table_versions(request)
-        response_dict = self._inner.batch_delete_table_versions(request.model_dump())
+        if isinstance(request, BatchDeleteTableVersionsRequest):
+            request = request.model_dump()
+        response_dict = self._inner.batch_delete_table_versions(request)
         return BatchDeleteTableVersionsResponse.from_dict(response_dict)
+
+    def batch_create_table_versions(
+        self, request: Union[BatchCreateTableVersionsRequest, Mapping[str, Any]]
+    ) -> BatchCreateTableVersionsResponse:
+        """Create versions of several tables atomically.
+
+        Parameters
+        ----------
+        request : BatchCreateTableVersionsRequest or Mapping
+            Request with one entry per table version to create
+
+        Returns
+        -------
+        BatchCreateTableVersionsResponse
+            Response with the created versions, in the order of the request's
+            entries, and optional transaction id
+        """
+        if isinstance(request, BatchCreateTableVersionsRequest):
+            request = request.model_dump()
+        response_dict = self._inner.batch_create_table_versions(request)
+        return BatchCreateTableVersionsResponse.from_dict(response_dict)
+
+    def batch_commit_tables(
+        self, request: Union[BatchCommitTablesRequest, Mapping[str, Any]]
+    ) -> BatchCommitTablesResponse:
+        """Commit operations on several tables atomically.
+
+        Parameters
+        ----------
+        request : BatchCommitTablesRequest or Mapping
+            Request with the operations to commit together
+
+        Returns
+        -------
+        BatchCommitTablesResponse
+            Response with one result per operation, in the order of the
+            request's operations, and optional transaction id
+        """
+        if isinstance(request, BatchCommitTablesRequest):
+            request = request.model_dump()
+        response_dict = self._inner.batch_commit_tables(request)
+        return BatchCommitTablesResponse.from_dict(response_dict)
 
     # Data manipulation operations
 

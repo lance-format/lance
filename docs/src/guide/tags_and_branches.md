@@ -27,6 +27,29 @@ In reference contexts, `"main"` is an alias for the default branch and is equiva
     Creating or deleting tags does not generate new dataset versions.
     Tags exist as auxiliary metadata stored in a separate directory.
 
+A tag retarget or metadata replacement can report a conflict when another writer changes the same tag. Read the tag again before retrying.
+
+An S3 dataset written with both the native and OpenDAL adapters can contain two
+records for the same Unicode tag. `tags.list()` gives the usual name to the
+current adapter's record and an escaped key to the other record. Pass that key
+to `tags.get()` or `checkout_version()` on the same dataset and adapter to read
+the selected record. For typical S3 prefixes,
+a native reader can use `ds.checkout_version("%C3%A9")` to read an OpenDAL tag
+named `é`. An OpenDAL reader can use `"%25C3%25A9"` for the native spelling.
+If only one record exists, the list displays its logical name. A missing-name
+error on S3 includes the possible read selectors. Use the writer's adapter and
+the original tag name to update or delete that record.
+
+If an S3 update returns a storage error during publication, the outcome may be unknown. Another writer may already have changed the tag. Read the current tag and retry only if the intended change still makes sense for that state.
+
+The native and OpenDAL S3 clients send `If-Match` by default, including on multipart completion. S3-compatible endpoints must enforce this condition. The in-memory store also checks the tag's ETag.
+
+For local files, Lance writers lock the tag before replacing or deleting it on APFS and HFS on Apple platforms and on ext2/3/4, XFS, Btrfs, F2FS, OverlayFS and tmpfs on Linux and Android.
+
+Coordinate writers externally on other filesystems, on GCS or Azure, and whenever a client overwrites tags unconditionally. If one writer accesses an exported directory locally and another through NFS or SMB, both must use the same external coordination.
+
+On Linux, a restricted process may be unable to identify the filesystem of an opened tag. If Lance reports this, make the dataset mount visible in `/proc/self/mountinfo`, or coordinate every writer externally and set `local_tag_external_coordination` to `"true"` on local clients. This option bypasses Lance's tag locks.
+
 === "Python"
 
     ```python
@@ -227,6 +250,8 @@ The `reference` parameter works the same as for Tags (see above).
     ds.tags().delete("experiment-rc");
     ds.branches().delete("experiment");
     ```
+
+If a local branch deletion reports a path conflict and the branch is still listed, resolve the conflicting path and retry the delete. If cleanup failed after Lance removed the branch reference, ordinary deletion reports that the branch does not exist. To finish cleanup from Rust, resolve the conflict, coordinate with other writers to keep the name unused, verify that the branch is still absent, then call `Dataset::force_delete_branch`.
 
 !!! note
 

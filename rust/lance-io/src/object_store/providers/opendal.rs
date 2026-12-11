@@ -3,10 +3,49 @@
 
 use std::time::Duration;
 
-use http::header::{ACCEPT_ENCODING, HeaderValue};
-use http::{Request, Response};
+use http::header::{
+    ACCEPT_ENCODING, CONTENT_RANGE, ETAG, HeaderValue, IF_MATCH, RANGE, RETRY_AFTER,
+};
+use http::{Method, Request, Response, StatusCode};
+use object_store::GetRange;
 use opendal::layers::RetryLayer;
-use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, Operator};
+use opendal::raw::{SystemTime, Timestamp, parse_content_range, with_error_response_context};
+use opendal::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Operator};
+
+use crate::object_store::opendal_store::OpendalStore;
+
+/// Largest server-provided `Retry-After` delay this transport waits for.
+///
+/// A larger delay is surfaced as a permanent error instead of retrying before
+/// the server allowed it.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+/// Parse the delay-seconds or HTTP-date form of `Retry-After`.
+fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+
+    let deadline = Timestamp::parse_rfc2822(value).ok()?;
+    let deadline = SystemTime::from(deadline);
+    Some(
+        deadline
+            .duration_since(SystemTime::now())
+            .unwrap_or_default(),
+    )
+}
+
+fn retry_after_exceeded(delay: Duration) -> Error {
+    Error::new(
+        ErrorKind::RateLimited,
+        format!(
+            "Hugging Face asked to retry after {}s, which exceeds the {}s retry bound",
+            delay.as_secs(),
+            MAX_RETRY_AFTER.as_secs()
+        ),
+    )
+}
 
 /// Sends `Accept-Encoding: identity` unless the request already sets an encoding.
 ///
@@ -15,9 +54,22 @@ use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, Operator};
 /// compress the body and drop `Content-Length`: Alibaba Cloud OSS does this for
 /// `text/plain` objects on a full GET, and the read fails with "HTTP response does
 /// not contain file content length".
+///
+/// When `honor_retry_after` is set, a `429` carrying an in-bound `Retry-After`
+/// is held until the server-directed delay has elapsed before the response is
+/// returned to the retry layer. A delay above `MAX_RETRY_AFTER` returns a
+/// permanent error immediately instead. This is the only boundary where the
+/// header is available as a typed response header; OpenDAL's retry layer only
+/// sees the error. The retry
+/// layer keeps ownership of every attempt, so mixed responses share its
+/// `client_max_retries` budget. The transport cannot tell whether the retry layer
+/// will spend its last retry, so the final positive-header 429 is also held; the
+/// error may be delayed by up to `MAX_RETRY_AFTER`, but no extra request is sent.
 #[derive(Debug)]
 struct IdentityEncodingTransport {
     inner: HttpTransporter,
+    honor_retry_after: bool,
+    validate_snapshot: bool,
 }
 
 impl HttpTransport for IdentityEncodingTransport {
@@ -25,13 +77,160 @@ impl HttpTransport for IdentityEncodingTransport {
         req.headers_mut()
             .entry(ACCEPT_ENCODING)
             .or_insert(HeaderValue::from_static("identity"));
-        self.inner.fetch(req).await
+
+        if self.validate_snapshot && req.method() == Method::HEAD {
+            // A separate stat cannot establish the metadata for this body.
+            return Err(snapshot_error(
+                "snapshot metadata must come from the GET response",
+            ));
+        }
+        let validate_resp = self.validate_snapshot && req.method() == Method::GET;
+        let requested = if validate_resp {
+            req.headers()
+                .get(RANGE)
+                .map(parse_snapshot_range)
+                .transpose()?
+        } else {
+            None
+        };
+        let if_match = validate_resp
+            .then(|| req.headers().get(IF_MATCH).cloned())
+            .flatten();
+        let response = self.inner.fetch(req).await?;
+        if validate_resp && response.status().is_success() {
+            if let Some(etag) = if_match.as_ref()
+                && response.headers().get(ETAG) != Some(etag)
+            {
+                return Err(snapshot_error(
+                    "snapshot response did not match its requested ETag",
+                ));
+            }
+            if requested.is_some()
+                || response.status() == StatusCode::PARTIAL_CONTENT
+                || response.headers().contains_key(CONTENT_RANGE)
+            {
+                validate_snapshot_range(requested.as_ref(), &response)?;
+            }
+        }
+        if !self.honor_retry_after || response.status() != StatusCode::TOO_MANY_REQUESTS {
+            return Ok(response);
+        }
+        let Some(delay) = parse_retry_after(response.headers()) else {
+            return Ok(response);
+        };
+        if delay > MAX_RETRY_AFTER {
+            let (parts, _) = response.into_parts();
+            return Err(with_error_response_context(
+                retry_after_exceeded(delay),
+                parts,
+            ));
+        }
+        if delay.is_zero() {
+            return Ok(response);
+        }
+
+        // Release the response body and its connection before waiting. The HF
+        // service only reads error headers, so an empty body preserves the
+        // error classification while avoiding a connection held across the delay.
+        let (parts, _) = response.into_parts();
+        tokio::time::sleep(delay).await;
+        Ok(Response::from_parts(
+            parts,
+            HttpBody::new(futures::stream::empty::<opendal::Result<Buffer>>(), Some(0)),
+        ))
     }
 }
 
-pub(in crate::object_store) fn finish_opendal_operator(
+fn snapshot_error(message: &str) -> Error {
+    Error::new(ErrorKind::ConditionNotMatch, message)
+}
+
+fn parse_snapshot_range(header: &HeaderValue) -> opendal::Result<GetRange> {
+    fn parse(header: &HeaderValue) -> Option<GetRange> {
+        let (start, end) = header
+            .to_str()
+            .ok()?
+            .strip_prefix("bytes=")?
+            .split_once('-')?;
+        if start.is_empty() {
+            return Some(GetRange::Suffix(end.parse().ok()?));
+        }
+        let start = start.parse().ok()?;
+        if end.is_empty() {
+            return Some(GetRange::Offset(start));
+        }
+        let end = end.parse::<u64>().ok()?.checked_add(1)?;
+        Some(GetRange::Bounded(start..end))
+    }
+    parse(header).ok_or_else(|| snapshot_error("invalid snapshot request range"))
+}
+
+fn validate_snapshot_range(
+    requested: Option<&GetRange>,
+    response: &Response<HttpBody>,
+) -> opendal::Result<()> {
+    let matches_request = || {
+        let actual = parse_content_range(response.headers()).ok()??;
+        let size = actual.size()?;
+        let range = actual.range_inclusive()?;
+        let expected = match requested {
+            Some(requested) => requested.as_range(size).ok()?,
+            None => 0..size,
+        };
+        Some(*range.start() == expected.start && range.end().checked_add(1)? == expected.end)
+    };
+    if (requested.is_some() && response.status() != StatusCode::PARTIAL_CONTENT)
+        || matches_request() != Some(true)
+    {
+        return Err(snapshot_error(
+            "snapshot response Content-Range does not match the request",
+        ));
+    }
+    Ok(())
+}
+
+pub(in crate::object_store) fn finish_opendal_store(
     operator: Operator,
     max_retries: usize,
+) -> OpendalStore {
+    finish_opendal_store_inner(operator, max_retries, false)
+}
+
+/// Finish a Hugging Face operator.
+///
+/// The transport waits out an in-bound `Retry-After` on a `429` before the
+/// response reaches OpenDAL's retry layer, so the first retry already honors the
+/// server-directed delay and every attempt shares one `client_max_retries` budget.
+/// A delay above the transport bound is surfaced immediately without retrying.
+#[cfg(feature = "huggingface")]
+pub(in crate::object_store) fn finish_huggingface_store(
+    operator: Operator,
+    max_retries: usize,
+) -> OpendalStore {
+    finish_opendal_store_inner(operator, max_retries, true).with_huggingface_metadata()
+}
+
+fn finish_opendal_store_inner(
+    operator: Operator,
+    max_retries: usize,
+    honor_retry_after: bool,
+) -> OpendalStore {
+    let snapshot_reads = configure_transport(operator.clone(), honor_retry_after, true);
+    let operator = configure_opendal_transport(operator, honor_retry_after && max_retries > 0);
+    if max_retries == 0 {
+        return OpendalStore::new(operator).with_snapshot_reads(snapshot_reads);
+    }
+    OpendalStore::new(with_retry_layer(operator, max_retries)).with_snapshot_reads(snapshot_reads)
+}
+
+pub(super) fn configure_opendal_transport(operator: Operator, honor_retry_after: bool) -> Operator {
+    configure_transport(operator, honor_retry_after, false)
+}
+
+fn configure_transport(
+    operator: Operator,
+    honor_retry_after: bool,
+    validate_snapshot: bool,
 ) -> Operator {
     // OpenDAL's auto-registration process constructor can emit an ARM64 branch
     // outside the +/-128 MiB range in large dynamic libraries. Initialize the
@@ -42,13 +241,13 @@ pub(in crate::object_store) fn finish_opendal_operator(
     let context =
         base_context.with_http_transport(HttpTransporter::new(IdentityEncodingTransport {
             inner: base_context.http_transport().clone(),
+            honor_retry_after,
+            validate_snapshot,
         }));
-    let operator = operator.with_context(context);
+    operator.with_context(context)
+}
 
-    if max_retries == 0 {
-        return operator;
-    }
-
+fn with_retry_layer(operator: Operator, max_retries: usize) -> Operator {
     let retry_layer = RetryLayer::new()
         .with_max_times(max_retries)
         .with_min_delay(Duration::from_millis(100))
@@ -89,11 +288,45 @@ mod tests {
     fn test_finish_opendal_operator_installs_defaults() {
         let operator = Operator::new(opendal::services::Memory::default())
             .expect("memory operator should be created");
-        let _ = finish_opendal_operator(operator, 0);
+        let _ = configure_opendal_transport(operator, false);
 
         let operator =
             Operator::via_iter("memory", []).expect("memory service should be registered");
         assert_eq!(operator.info().scheme(), "memory");
+    }
+
+    #[rstest]
+    #[case::seconds("3", Some(Duration::from_secs(3)))]
+    #[case::zero("0", Some(Duration::ZERO))]
+    #[case::invalid("soon", None)]
+    fn test_parse_retry_after_delay_seconds(
+        #[case] value: &str,
+        #[case] expected: Option<Duration>,
+    ) {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(value).unwrap());
+        assert_eq!(parse_retry_after(&headers), expected);
+    }
+
+    #[test]
+    fn test_parse_retry_after_http_date() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after(&headers), Some(Duration::ZERO));
+
+        let deadline = Timestamp::now() + Duration::from_secs(10);
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_str(&deadline.format_http_date()).unwrap(),
+        );
+        let delay = parse_retry_after(&headers).expect("future HTTP date must parse");
+        assert!(
+            delay > Duration::from_secs(5),
+            "unexpected delay: {delay:?}"
+        );
     }
 
     #[derive(Debug, Clone)]
@@ -258,7 +491,12 @@ mod tests {
 
     fn build_test_operator(service: RetryTestService, max_retries: usize) -> Operator {
         let operator = Operator::from_parts(OperationContext::default(), Arc::new(service));
-        finish_opendal_operator(operator, max_retries)
+        let operator = configure_opendal_transport(operator, false);
+        if max_retries == 0 {
+            operator
+        } else {
+            with_retry_layer(operator, max_retries)
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -397,7 +635,7 @@ mod tests {
             .secret_access_key("test")
             .disable_config_load()
             .disable_ec2_metadata();
-        let operator = finish_opendal_operator(Operator::new(builder).unwrap(), 0);
+        let operator = configure_opendal_transport(Operator::new(builder).unwrap(), false);
 
         let data = operator
             .read("data.manifest")

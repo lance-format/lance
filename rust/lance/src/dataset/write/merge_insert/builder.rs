@@ -10,8 +10,10 @@ use crate::{
     Dataset,
     dataset::{ExternalBlobMode, WriteMode, WriteParams, versions},
 };
+use datafusion::execution::{memory_pool::MemoryLimit, runtime_env::RuntimeEnv};
+use itertools::Itertools;
 use lance_core::{Error, Result};
-use lance_datafusion::exec::new_session_context;
+use lance_datafusion::exec::{new_session_context, new_session_context_with_runtime};
 use lance_file::version::LanceFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use std::{sync::Arc, time::Duration};
@@ -25,40 +27,69 @@ impl MergeInsertBuilder {
     ///  - rows in the old data that do not match will be left as-is
     ///
     /// Use the methods on this builder to customize that behavior
+    ///
+    /// Join keys must identify top-level columns, including when inferred from
+    /// the schema's unenforced primary key.
     pub fn try_new(dataset: Arc<Dataset>, on: Vec<String>) -> Result<Self> {
         // Determine the join keys to use. If `on` is empty, fall back to the
         // schema's unenforced primary key (if configured).
+        let schema = dataset.schema();
+        let nested_key = |path: &str| {
+            Error::invalid_input(format!(
+                "Merge insert key '{path}' must be a top-level column"
+            ))
+        };
         let resolved_on = if on.is_empty() {
-            let schema = dataset.schema();
-            let pk_fields = schema.unenforced_primary_key();
-
-            if pk_fields.is_empty() {
+            let primary_key = schema.unenforced_primary_key();
+            if primary_key.is_empty() {
                 return Err(Error::invalid_input(
                     "A merge insert operation requires join keys: specify `on` columns explicitly or configure a primary key in the dataset schema",
                 ));
             }
 
-            pk_fields
+            primary_key
                 .iter()
-                .map(|field| schema.field_path(field.id))
+                .map(|field| {
+                    let path = schema.field_path(field.id)?;
+                    if field.parent_id >= 0 {
+                        return Err(nested_key(&path));
+                    }
+                    Ok(path)
+                })
                 .collect::<Result<Vec<_>>>()?
         } else {
             // Resolve column names using case-insensitive matching to handle
             // lowercased column names from SQL parsing or user input
-            on.iter()
-                .map(|col| {
-                    dataset
-                        .schema()
-                        .field_case_insensitive(col)
-                        .map(|f| f.name.clone())
-                        .ok_or_else(|| {
-                            Error::invalid_input(format!(
-                                "Merge insert key column '{}' does not exist in schema",
-                                col
-                            ))
-                        })
+            let mut columns = on
+                .iter()
+                .map(|path| {
+                    let fields = schema.resolve_case_insensitive(path).ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Merge insert key column '{path}' does not exist in schema"
+                        ))
+                    })?;
+                    match fields.as_slice() {
+                        [field] => Ok(*field),
+                        _ => Err(nested_key(path)),
+                    }
                 })
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?;
+            // Equality joins are order-independent. Encode composite primary keys
+            // in their declared order so independent writers compare the same tuples.
+            if columns.len() > 1
+                && columns
+                    .iter()
+                    .all(|field| field.is_unenforced_primary_key())
+                && let primary_key = schema.unenforced_primary_key()
+                && primary_key.len() == columns.len()
+                && columns.iter().map(|field| field.id).all_unique()
+            {
+                columns = primary_key;
+            }
+            columns
+                .into_iter()
+                .map(|field| field.name.clone())
+                .collect()
         };
 
         Ok(Self {
@@ -84,10 +115,15 @@ impl MergeInsertBuilder {
                 data_storage_version: None,
             },
             write_params: Arc::new(WriteParams::default()),
+            runtime_env: None,
         })
     }
 
-    /// Specify what should happen when a target row matches a row in the source
+    /// Specify what should happen when a target row matches a row in the source.
+    ///
+    /// Updates may omit target fields, but any supplied list must include all
+    /// of its item fields. Partial list item schemas are rejected because their
+    /// offsets and validity cannot safely be updated independently.
     pub fn when_matched(&mut self, behavior: WhenMatched) -> &mut Self {
         self.params.when_matched = behavior;
         self
@@ -149,9 +185,9 @@ impl MergeInsertBuilder {
     ///
     /// This is the maximum time to spend on the operation before giving up. At
     /// least one attempt will be made, regardless of how long it takes to complete.
-    /// Subsequent attempts will be cancelled once this timeout is reached. If
-    /// the timeout has been reached during the first attempt, the operation
-    /// will be cancelled immediately.
+    /// On later attempts, execution and backoff are cancelled once this timeout
+    /// is reached and no new commit is started, but a commit that has already
+    /// started finishes and its result is returned.
     ///
     /// The default is 30 seconds.
     pub fn retry_timeout(&mut self, timeout: Duration) -> &mut Self {
@@ -346,7 +382,38 @@ impl MergeInsertBuilder {
         self
     }
 
-    /// Crate a merge insert job
+    /// Uses the caller's DataFusion runtime for this merge insert.
+    ///
+    /// The merge uses the runtime's memory pool and disk manager, including for
+    /// replay files and across commit retries. When a one-shot source needs to
+    /// be replayable, Lance stages it on disk from the first batch. Replay
+    /// requires a disk manager with local file paths. A refused spill fails
+    /// the merge. Lance creates an uncached session with its own configuration.
+    ///
+    /// The pool governs DataFusion reservations. Indexed merges also use
+    /// Lance-managed Arrow buffers for source and probe replay and for sorted
+    /// source materialization. Their in-memory spill thresholds are separate
+    /// from the pool's reservations.
+    ///
+    /// By default, Lance configures its own execution resources.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use datafusion::execution::runtime_env::RuntimeEnv;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::{MergeInsertBuilder, MergeInsertJob};
+    /// # fn example(dataset: Arc<Dataset>, runtime: Arc<RuntimeEnv>) -> Result<MergeInsertJob> {
+    /// MergeInsertBuilder::try_new(dataset, vec!["id".into()])?
+    ///     .with_runtime_env(runtime)
+    ///     .try_build()
+    /// # }
+    /// ```
+    pub fn with_runtime_env(&mut self, runtime: Arc<RuntimeEnv>) -> &mut Self {
+        self.runtime_env = Some(runtime);
+        self
+    }
+
+    /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
         let write_version = self.params.write_version(&self.dataset);
         versions::validate_write_version(
@@ -380,17 +447,23 @@ impl MergeInsertBuilder {
         validate_merge_insert_write_params(&self.write_params)?;
         let mut params = self.params.clone();
         params.data_storage_version = Some(PlanFileVersion(write_version));
-        let spill_execution_options = merge_insert_execution_options();
-        // DataFusion 54.1.0 can retain a rejected spill charge. Keep its manager
-        // operation-scoped so any execution error discards that accounting and
-        // cannot reduce the quota of a later merge job.
-        let spill_session_context = new_session_context(&spill_execution_options);
+        let mut spill_execution_options = merge_insert_execution_options();
+        let uses_caller_runtime = self.runtime_env.is_some();
+        let spill_session_context = if let Some(runtime) = &self.runtime_env {
+            if let MemoryLimit::Finite(limit) = runtime.memory_pool.memory_limit() {
+                spill_execution_options.mem_pool_size = Some(limit as u64);
+            }
+            new_session_context_with_runtime(&spill_execution_options, runtime.clone())
+        } else {
+            new_session_context(&spill_execution_options)
+        };
         Ok(MergeInsertJob {
             dataset: self.dataset.clone(),
             params,
             spill_session_context,
             spill_execution_options,
             write_params: self.write_params.clone(),
+            uses_caller_runtime,
         })
     }
 }

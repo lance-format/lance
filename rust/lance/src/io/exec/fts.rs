@@ -12,13 +12,18 @@ mod boolean;
 mod combined_fields;
 mod compound;
 mod corpus;
+mod covering;
 mod document;
 mod flat_combined_fields;
 mod flat_match;
 mod match_query;
-mod matches;
+pub(crate) mod matches;
+#[cfg(test)]
+mod partition_scope_tests;
 mod phrase;
 mod query_tokens;
+pub(crate) use query_tokens::default_text_tokenizer;
+pub(crate) mod search_after;
 pub(crate) mod segments;
 mod selection;
 
@@ -30,6 +35,7 @@ pub use combined_fields::CombinedFieldsQueryExec;
 pub use compound::{CompoundQueryExec, CrossColumnCompoundQueryExec, HybridCompoundQueryExec};
 pub(crate) use corpus::SharedFtsScorer;
 pub use corpus::{FtsCorpusBinding, SharedFtsScorerExec};
+pub(crate) use covering::{FTS_DOC_LOCATION, fts_doc_location, with_fts_doc_locations};
 pub use document::FtsDocumentExec;
 pub use flat_combined_fields::{FlatCombinedFieldsExec, FlatStatsCoverage, FlatStatsScope};
 pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentBinding};
@@ -68,7 +74,7 @@ mod tests {
     use futures::{TryStreamExt, stream};
     use lance_core::utils::futures::StreamOnDropExt;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::{ROW_ID, utils::address::RowAddress};
+    use lance_core::{ROW_ADDR, ROW_ID, utils::address::RowAddress};
     use lance_datafusion::datagen::DatafusionDatagenExt;
     use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts};
     use lance_datafusion::utils::INDEX_SEGMENTS_SKIPPED_METRIC;
@@ -113,6 +119,7 @@ mod tests {
     use super::corpus::SharedFtsScorerProducer;
     use super::query_tokens::tokenizer_for_match_query;
     use super::segments::open_fts_segments;
+    use super::selection::FtsSegmentSelection;
     use super::{
         BoolSlot, BoostQueryExec, CombinedFieldsQueryExec, CompoundQueryExec,
         CrossColumnCompoundQueryExec, FlatCombinedFieldsExec, FlatMatchQueryExec,
@@ -191,6 +198,663 @@ mod tests {
         (Arc::new(dataset), committed, fragment_ids)
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn external_finite_pool_preserves_mixed_fts_page_and_snapshot(
+        #[values(false, true)] stable_row_ids: bool,
+    ) {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion_physical_plan::collect;
+
+        let rows = record_batch!(
+            (
+                "text",
+                Utf8,
+                ["lance", "lance document index", "lance lance"]
+            ),
+            ("id", Utf8, ["stored-a", "stored-b", "tail"])
+        )
+        .unwrap();
+        let indexed = rows.slice(0, 2);
+        let tail = rows.slice(2, 1);
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(indexed)], rows.schema()),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut params = InvertedIndexParams::default();
+        params.covering_columns.push("id".into());
+        ds.create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        ds.append(RecordBatchIterator::new([Ok(tail)], rows.schema()), None)
+            .await
+            .unwrap();
+        let mut scan = ds.scan();
+        let query = MatchQuery::new("lance".into()).with_column(Some("text".into()));
+        scan.full_text_search(FullTextSearchQuery::new_query(query.into()))
+            .unwrap()
+            .with_row_id()
+            .project(&["id", "_score"])
+            .unwrap()
+            .limit(Some(3), None)
+            .unwrap();
+        let plan = scan.create_plan().await.unwrap();
+        assert!(
+            scan.explain_plan(false)
+                .await
+                .unwrap()
+                .contains("FtsCoveringExec")
+        );
+        let expected = scan.try_into_batch().await.unwrap();
+        assert_eq!(expected.num_rows(), 3);
+        let mut winners = expected[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(expected["id"].as_string::<i32>().iter().map(Option::unwrap))
+            .collect::<Vec<_>>();
+        winners.sort_unstable();
+        let tail_id = if stable_row_ids {
+            2
+        } else {
+            u64::from(RowAddress::new_from_parts(1, 0))
+        };
+        assert_eq!(
+            winners,
+            vec![(0, "stored-a"), (1, "stored-b"), (tail_id, "tail")]
+        );
+        // The caller supplies a different pool after the scan plan is built.
+        // Advancing the table also makes an accidentally unpinned Take visible.
+        ds.delete("id = 'tail'").await.unwrap();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)))
+            .build_arc()
+            .unwrap();
+        let batches = collect(
+            plan.clone(),
+            Arc::new(TaskContext::default().with_runtime(runtime)),
+        )
+        .await
+        .unwrap();
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            covering_take_rows(plan.as_ref()),
+            3,
+            "the mixed ranked batch must use native Take"
+        );
+    }
+
+    fn covering_take_rows(plan: &dyn ExecutionPlan) -> usize {
+        let rows = if plan.is::<crate::index::fts_covering::FtsCoveringExec>() {
+            metric_value(plan, "covering_take_rows")
+        } else {
+            0
+        };
+        rows + plan
+            .children()
+            .iter()
+            .map(|child| covering_take_rows(child.as_ref()))
+            .sum::<usize>()
+    }
+
+    #[tokio::test]
+    async fn covering_match_paginates_large_ties_in_row_address_order() {
+        use datafusion_physical_plan::collect;
+
+        // This tie is larger than the bounded re-rank budget even after deletion.
+        let rows = record_batch!(
+            ("text", Utf8, vec!["needle"; 135]),
+            ("id", Int32, (0..135).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let schema = rows.schema();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Move the lowest stable row ID after all other rows in physical order.
+        let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id = 0")
+            .unwrap()
+            .set("text", "'needle'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let mut dataset = updated.new_dataset.as_ref().clone();
+        let first = dataset
+            .scan()
+            .with_row_address()
+            .with_row_id()
+            .filter("id = 0")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(first[ROW_ID].as_primitive::<UInt64Type>().value(0), 0);
+        assert!(
+            first[lance_core::ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .value(0)
+                > 134
+        );
+
+        let mut params = InvertedIndexParams::default();
+        params.covering_columns.push("id".into());
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        dataset.delete("id = 1").await.unwrap();
+
+        // Row 0 moved to the final physical address; row 1 was deleted.
+        for (offset, id) in [(0, 2), (1, 3), (2, 4), (133, 0)] {
+            let query = MatchQuery::new("needle".into()).with_column(Some("text".into()));
+            let plan = dataset
+                .scan()
+                .with_row_id()
+                .project(&["id"])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new_query(query.into()))
+                .unwrap()
+                .limit(Some(1), Some(offset))
+                .unwrap()
+                .create_plan()
+                .await
+                .unwrap();
+            let explanation = format!(
+                "{}",
+                datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
+            );
+            assert!(explanation.contains("FtsCoveringExec"), "{explanation}");
+            let batches = collect(plan.clone(), Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+            let result = arrow_select::concat::concat_batches(&plan.schema(), &batches).unwrap();
+            assert_eq!(
+                result["id"].as_primitive::<Int32Type>().values().as_ref(),
+                &[id]
+            );
+            assert_eq!(
+                result[ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .as_ref(),
+                &[id as u64]
+            );
+            assert_eq!(covering_take_rows(plan.as_ref()), 0);
+        }
+    }
+
+    async fn create_named_segment_selection_fixture() -> (
+        Arc<Dataset>,
+        Vec<IndexMetadata>,
+        Vec<IndexMetadata>,
+        Vec<u32>,
+    ) {
+        let batch = record_batch!((
+            "text",
+            Utf8,
+            vec![
+                Some("quick brown"),
+                Some("quick brown fox"),
+                None,
+                Some("quick brown"),
+                Some("quick brown"),
+                Some("unrelated"),
+            ]
+        ))
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let fragment_ids = dataset
+            .get_fragments()
+            .iter()
+            .map(|fragment| fragment.id() as u32)
+            .collect::<Vec<_>>();
+        assert_eq!(fragment_ids.len(), 2);
+        let params = InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .remove_stop_words(false);
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("simple_idx".into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let raw_params = params.base_tokenizer("raw".into());
+        let mut segments = Vec::with_capacity(fragment_ids.len());
+        for fragment_id in &fragment_ids {
+            segments.push(
+                dataset
+                    .create_index_builder(&["text"], IndexType::Inverted, &raw_params)
+                    .name("raw_idx".into())
+                    .fragments(vec![*fragment_id])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        dataset
+            .commit_existing_index_segments("raw_idx", "text", segments)
+            .await
+            .unwrap();
+        let first = dataset.load_indices_by_name("simple_idx").await.unwrap();
+        let mut second = dataset.load_indices_by_name("raw_idx").await.unwrap();
+        second.sort_by_key(|segment| segment.fragment_bitmap.as_ref().unwrap().min().unwrap());
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 2);
+        (Arc::new(dataset), first, second, fragment_ids)
+    }
+
+    #[rstest]
+    #[case::match_query(
+        MatchQuery::new("quick brown".into())
+            .with_operator(Operator::And)
+            .with_fuzziness(Some(0))
+            .with_document_granularity(DocumentGranularity::Row)
+            .into()
+    )]
+    #[case::phrase_query(
+        PhraseQuery::new("quick brown".into())
+            .with_document_granularity(DocumentGranularity::Row)
+            .into()
+    )]
+    #[case::compound_query(
+        BooleanQuery::new([(
+            Occur::Must,
+            MatchQuery::new("quick brown".into())
+                .with_operator(Operator::And)
+                .with_fuzziness(Some(0))
+                .with_document_granularity(DocumentGranularity::Row)
+                .into(),
+        )]).into()
+    )]
+    #[tokio::test]
+    async fn test_fts_uuid_selection_uses_named_index_analyzer(
+        #[case] query: FtsQuery,
+        #[values(false, true)] is_subset: bool,
+    ) {
+        let (dataset, first, second, fragments) = create_named_segment_selection_fixture().await;
+        let query = query.with_column("text".into());
+        let params = FtsSearchParams::default().with_limit(Some(10));
+        let plan = |segments: &[IndexMetadata], use_uuids: bool| -> Arc<dyn ExecutionPlan> {
+            let uuids = segments.iter().map(|segment| segment.uuid).collect();
+            match (&query, use_uuids) {
+                (FtsQuery::Match(query), true) => Arc::new(
+                    MatchQueryExec::new_with_segment_uuids(
+                        dataset.clone(),
+                        query.clone(),
+                        params.clone(),
+                        PreFilterSource::None,
+                        uuids,
+                    )
+                    .unwrap(),
+                ),
+                (FtsQuery::Match(query), false) => Arc::new(
+                    MatchQueryExec::new_with_segments(
+                        dataset.clone(),
+                        query.clone(),
+                        params.clone(),
+                        PreFilterSource::None,
+                        segments.to_vec(),
+                    )
+                    .unwrap(),
+                ),
+                (FtsQuery::Phrase(query), true) => Arc::new(
+                    PhraseQueryExec::new_with_segment_uuids(
+                        dataset.clone(),
+                        query.clone(),
+                        params.clone(),
+                        PreFilterSource::None,
+                        uuids,
+                    )
+                    .unwrap(),
+                ),
+                (FtsQuery::Phrase(query), false) => Arc::new(
+                    PhraseQueryExec::new_with_segments(
+                        dataset.clone(),
+                        query.clone(),
+                        params.clone(),
+                        PreFilterSource::None,
+                        segments.to_vec(),
+                    )
+                    .unwrap(),
+                ),
+                (FtsQuery::Boolean(_), true) => {
+                    Arc::new(CompoundQueryExec::new_with_segment_uuids(
+                        dataset.clone(),
+                        query.clone(),
+                        params.clone(),
+                        PreFilterSource::None,
+                        uuids,
+                    ))
+                }
+                (FtsQuery::Boolean(_), false) => Arc::new(CompoundQueryExec::new_with_segments(
+                    dataset.clone(),
+                    query.clone(),
+                    params.clone(),
+                    PreFilterSource::None,
+                    segments.to_vec(),
+                )),
+                _ => unreachable!("fixture covers Match, Phrase and Boolean queries"),
+            }
+        };
+        let first_results = execute_results(plan(&first, true).as_ref()).await.unwrap();
+        let row_id = |fragment, offset| u64::from(RowAddress::new_from_parts(fragment, offset));
+        assert_eq!(
+            first_results.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![
+                row_id(fragments[0], 0),
+                row_id(fragments[0], 1),
+                row_id(fragments[1], 0),
+                row_id(fragments[1], 1)
+            ]
+        );
+        let full_results = execute_results(plan(&second, false).as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            full_results.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![
+                row_id(fragments[0], 0),
+                row_id(fragments[1], 0),
+                row_id(fragments[1], 1)
+            ]
+        );
+        let selected = if is_subset { &second[..1] } else { &second[..] };
+        let expected = execute_results(plan(selected, false).as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            execute_results(plan(selected, true).as_ref())
+                .await
+                .unwrap(),
+            expected
+        );
+        if is_subset {
+            assert_eq!(expected.len(), 1);
+            assert_eq!(expected[0].0, row_id(fragments[0], 0));
+            assert_ne!(
+                expected[0].1, full_results[0].1,
+                "exact execution must retain local statistics unless a scorer is supplied"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::matching_name("raw_idx")]
+    #[case::different_name("simple_idx")]
+    #[case::missing_name("missing_idx")]
+    #[case::empty_name("")]
+    #[tokio::test]
+    async fn test_fts_segment_selection_validates_explicit_index_name(
+        #[case] index_name: &str,
+        #[values(false, true)] use_uuids: bool,
+    ) {
+        let (dataset, _, segments, _) = create_named_segment_selection_fixture().await;
+        let selection = if use_uuids {
+            FtsSegmentSelection::exact_uuids(segments.iter().map(|segment| segment.uuid).collect())
+        } else {
+            FtsSegmentSelection::exact_resolved(Arc::from(segments.clone()))
+        };
+        let selection = selection.with_index_name(index_name.to_owned());
+        if use_uuids && !index_name.is_empty() {
+            assert!(
+                selection.is_ok(),
+                "UUID name validation must remain deferred"
+            );
+        }
+        let result = match selection {
+            Ok(selection) => {
+                assert_eq!(selection.index_name(), Some(index_name));
+                let metrics =
+                    super::selection::FtsIndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+                selection
+                    .resolve(
+                        &dataset,
+                        "text",
+                        DocumentGranularity::Row,
+                        &metrics.segment_bind_duration,
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if index_name.is_empty() {
+            let error = result.unwrap_err();
+            assert!(matches!(error, DataFusionError::Plan(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains("FTS index_name must not be empty")
+            );
+        } else if index_name == "raw_idx" {
+            assert_eq!(
+                result
+                    .unwrap()
+                    .iter()
+                    .map(|segment| segment.uuid)
+                    .collect::<Vec<_>>(),
+                segments
+                    .iter()
+                    .map(|segment| segment.uuid)
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            assert_execution_error(
+                result.unwrap_err(),
+                &format!("belongs to index 'raw_idx', not requested index_name '{index_name}'"),
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::all_committed(false)]
+    #[case::exact_uuids(true)]
+    #[tokio::test]
+    async fn test_named_match_selection_survives_plan_reconstruction(#[case] use_uuids: bool) {
+        let (dataset, _, segments, fragments) = create_named_segment_selection_fixture().await;
+        let query = MatchQuery::new("quick brown".into())
+            .with_column(Some("text".into()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let params = FtsSearchParams::default();
+        let mut exec = if use_uuids {
+            MatchQueryExec::new_with_segment_uuids(
+                dataset,
+                query,
+                params,
+                PreFilterSource::None,
+                segments.iter().map(|segment| segment.uuid).collect(),
+            )
+        } else {
+            MatchQueryExec::new(dataset, query, params, PreFilterSource::None)
+        }
+        .unwrap();
+        if !use_uuids {
+            exec = exec.with_index_name("simple_idx").unwrap();
+            assert_eq!(execute_results(&exec).await.unwrap().len(), 4);
+        }
+        let exec = exec
+            .with_limit(10)
+            .with_index_name("raw_idx")
+            .unwrap()
+            .with_limit(10);
+        assert_eq!(exec.index_name(), Some("raw_idx"));
+        let rebuilt = Arc::new(exec)
+            .replace_children(
+                vec![],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .unwrap();
+        let rebuilt_exec = rebuilt.downcast_ref::<MatchQueryExec>().unwrap();
+        assert_eq!(rebuilt_exec.index_name(), Some("raw_idx"));
+        let result = execute_results(rebuilt.as_ref()).await.unwrap();
+        let row_id = |fragment, offset| u64::from(RowAddress::new_from_parts(fragment, offset));
+        assert_eq!(
+            result.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![
+                row_id(fragments[0], 0),
+                row_id(fragments[1], 0),
+                row_id(fragments[1], 1)
+            ]
+        );
+        let description = datafusion::physical_plan::displayable(rebuilt.as_ref())
+            .one_line()
+            .to_string();
+        assert!(
+            description.contains("tokenized_query=[(\"quick brown\", 0)]"),
+            "{description}"
+        );
+    }
+
+    #[rstest]
+    #[case::match_query(false)]
+    #[case::compound_query(true)]
+    #[tokio::test]
+    async fn test_fts_second_index_fuzzy_scorer_scope(
+        #[case] is_compound: bool,
+        #[values(false, true)] use_uuids: bool,
+    ) {
+        let (dataset, _, segments, fragments) = create_named_segment_selection_fixture().await;
+        // Explicit fuzziness uses the simple query tokenizer. Omitting the space
+        // keeps one source token and expands to the raw index's "quick brown" term.
+        let query = MatchQuery::new("quickbrown".into())
+            .with_column(Some("text".into()))
+            .with_fuzziness(Some(1))
+            .with_max_expansions(1)
+            .with_document_granularity(DocumentGranularity::Row);
+        let params = FtsSearchParams::default().with_limit(Some(10));
+        let metrics = IndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let indices = open_fts_segments(&dataset, "text", &segments, &metrics)
+            .await
+            .unwrap();
+        let mut tokenizer = tokenizer_for_match_query(&indices[0], query.fuzziness);
+        let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer).unwrap();
+        let prepared = Arc::new(
+            prepare_bm25_query(
+                &indices,
+                tokens,
+                &MatchQueryExec::effective_params(&query, params.clone()),
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(prepared.tokens().len(), 1);
+        assert_eq!(prepared.tokens().get_token(0), "quick brown");
+        let plan = |selected: &[IndexMetadata], with_prepared: bool| -> Arc<dyn ExecutionPlan> {
+            let uuids = selected.iter().map(|segment| segment.uuid).collect();
+            if is_compound {
+                let exec = if use_uuids {
+                    CompoundQueryExec::new_with_segment_uuids(
+                        dataset.clone(),
+                        query.clone().into(),
+                        params.clone(),
+                        PreFilterSource::None,
+                        uuids,
+                    )
+                } else {
+                    CompoundQueryExec::new_with_segments(
+                        dataset.clone(),
+                        query.clone().into(),
+                        params.clone(),
+                        PreFilterSource::None,
+                        selected.to_vec(),
+                    )
+                };
+                Arc::new(if with_prepared {
+                    exec.with_prepared_match(prepared.clone())
+                } else {
+                    exec.with_base_scorer(prepared.scorer().clone())
+                })
+            } else {
+                let exec = if use_uuids {
+                    MatchQueryExec::new_with_segment_uuids(
+                        dataset.clone(),
+                        query.clone(),
+                        params.clone(),
+                        PreFilterSource::None,
+                        uuids,
+                    )
+                    .unwrap()
+                } else {
+                    MatchQueryExec::new_with_segments(
+                        dataset.clone(),
+                        query.clone(),
+                        params.clone(),
+                        PreFilterSource::None,
+                        selected.to_vec(),
+                    )
+                    .unwrap()
+                };
+                Arc::new(if with_prepared {
+                    exec.with_prepared_query(prepared.clone())
+                } else {
+                    exec.with_base_scorer(prepared.scorer().clone())
+                })
+            }
+        };
+        let full_results = execute_results(plan(&segments, true).as_ref())
+            .await
+            .unwrap();
+        assert_eq!(full_results.len(), 3);
+        assert_eq!(
+            execute_results(plan(&segments, false).as_ref())
+                .await
+                .unwrap(),
+            full_results
+        );
+
+        assert_execution_error(
+            execute_results(plan(&segments[..1], false).as_ref())
+                .await
+                .unwrap_err(),
+            "cannot use a scorer-only override",
+        );
+        let subset = execute_results(plan(&segments[..1], true).as_ref())
+            .await
+            .unwrap();
+        let first_row = u64::from(RowAddress::new_from_parts(fragments[0], 0));
+        let expected = full_results
+            .into_iter()
+            .filter(|(id, _)| *id == first_row)
+            .collect::<Vec<_>>();
+        assert_eq!(subset, expected);
+        assert_eq!(subset.len(), 1);
+    }
+
     async fn create_hybrid_indexed_input_fixture(
         term: &str,
         limit: usize,
@@ -216,7 +880,9 @@ mod tests {
         let dataset = Arc::new(dataset);
         let mut scanner = dataset.scan();
         scanner.project(&["text"]).unwrap();
-        scanner.with_row_id().with_fragments(vec![tail]);
+        // The hybrid node ranks its residual rows against the indexed arm's
+        // hits, so they carry the row addresses that arm ranks on.
+        scanner.with_row_address().with_fragments(vec![tail]);
         let residual = scanner.create_plan().await.unwrap();
         let query = FtsQuery::Match(
             MatchQuery::new(term.to_string())
@@ -262,7 +928,7 @@ mod tests {
         exec: &HybridCompoundQueryExec,
         residual: Arc<dyn ExecutionPlan>,
     ) -> DataFusionResult<HybridCompoundQueryExec> {
-        let rebuilt = HybridCompoundQueryExec::new(
+        let mut rebuilt = HybridCompoundQueryExec::new(
             exec.dataset().clone(),
             exec.query().clone(),
             exec.params().clone(),
@@ -270,6 +936,9 @@ mod tests {
             exec.segments().to_vec(),
             residual,
         );
+        if let Some(index_name) = exec.index_name() {
+            rebuilt = rebuilt.with_index_name(index_name)?;
+        }
         match exec.indexed_input() {
             Some((input, scorer)) => rebuilt.with_indexed_input(
                 input.clone(),
@@ -312,7 +981,7 @@ mod tests {
         let mut scanner = hybrid.dataset().scan();
         scanner.project(&[hybrid.column()]).unwrap();
         scanner
-            .with_row_id()
+            .with_row_address()
             .with_fragments(vec![hybrid.dataset().fragments().last().unwrap().clone()]);
         let mut children = replaced.children().into_iter().cloned().collect::<Vec<_>>();
         children[0] = scanner.create_plan().await.unwrap();
@@ -488,7 +1157,7 @@ mod tests {
             let mut scan = dataset.scan();
             scan.project(&["text"])
                 .unwrap()
-                .with_row_id()
+                .with_row_address()
                 .with_fragments(vec![dataset.fragments().last().unwrap().clone()]);
             scan.create_plan().await.unwrap()
         };
@@ -499,12 +1168,15 @@ mod tests {
             "text".into(),
             selected.clone(),
             residual(fixture.dataset().clone()).await,
-        );
+        )
+        .with_index_name(&selected[0].name)
+        .unwrap();
         if has_indexed_input {
             original = original.with_indexed_input(indexed, committed).unwrap();
         }
         let restored =
             reconstruct_hybrid(&original, residual(fixture.dataset().clone()).await).unwrap();
+        assert_eq!(restored.index_name(), original.index_name());
         assert_eq!(restored.indexed_input().is_some(), has_indexed_input);
         let actual = execute_results(&restored).await.unwrap();
         assert_eq!(actual, execute_results(&original).await.unwrap());
@@ -631,7 +1303,7 @@ mod tests {
             .await?;
         let mut results = Vec::new();
         for batch in batches {
-            let row_ids = batch[ROW_ID]
+            let row_ids = batch[ROW_ADDR]
                 .as_any()
                 .downcast_ref::<UInt64Array>()
                 .unwrap();
@@ -761,7 +1433,7 @@ mod tests {
         let corpus = memory_input(
             record_batch!(
                 (document_column, Utf8, ["alpha", "beta", "alpha"]),
-                (ROW_ID, UInt64, [100, 101, 102])
+                (ROW_ADDR, UInt64, [100, 101, 102])
             )
             .unwrap(),
         );
@@ -833,7 +1505,7 @@ mod tests {
         let expanded_corpus = memory_input(
             record_batch!(
                 (document_column, Utf8, ["alpha", "beta", "alpha", "beta"]),
-                (ROW_ID, UInt64, [100, 101, 102, 103])
+                (ROW_ADDR, UInt64, [100, 101, 102, 103])
             )
             .unwrap(),
         );
@@ -877,6 +1549,73 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, DataFusionError::Internal(_)));
         assert!(error.to_string().contains("requires one input"));
+    }
+
+    /// Re-cutting both legs of a corpus owner widens its output and keeps the
+    /// scorer binding the owner checks at execution.
+    #[tokio::test]
+    async fn test_corpus_legs_with_limit_keep_shared_scorer() {
+        use datafusion::common::tree_node::{Transformed, TreeNode};
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+
+        let dataset = indexed_match_dataset().await;
+        let query = MatchQuery::new("alpha beta".to_string())
+            .with_column(Some("text".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let params = FtsSearchParams::default().with_limit(Some(1));
+        let residual = memory_input(
+            record_batch!(
+                ("text", Utf8, vec!["alpha"; 4]),
+                (ROW_ADDR, UInt64, (100..104).collect::<Vec<u64>>())
+            )
+            .unwrap(),
+        );
+        let shared = Arc::new(SharedFtsScorer::new());
+        let indexed = Arc::new(
+            MatchQueryExec::new(
+                dataset.clone(),
+                query.clone(),
+                params.clone(),
+                PreFilterSource::None,
+            )
+            .unwrap()
+            .with_shared_scorer(shared.clone()),
+        );
+        let flat = Arc::new(
+            FlatMatchQueryExec::new(dataset, query, params, residual)
+                .unwrap()
+                .with_shared_scorer(shared.clone()),
+        );
+        let union = UnionExec::try_new(vec![indexed, flat]).unwrap();
+        let owner: Arc<dyn ExecutionPlan> = Arc::new(SharedFtsScorerExec::new(
+            Arc::new(CoalescePartitionsExec::new(union)),
+            shared,
+        ));
+        // The flat leg emits every match and leaves the cut to the consumer, so
+        // only the indexed leg's limit shows: one indexed row plus four residual.
+        assert_eq!(execute_results(owner.as_ref()).await.unwrap().len(), 5);
+
+        let widened = owner
+            .transform_up(|plan| {
+                if let Some(m) = plan.downcast_ref::<MatchQueryExec>() {
+                    return Ok(Transformed::yes(
+                        Arc::new(m.with_limit(10)) as Arc<dyn ExecutionPlan>
+                    ));
+                }
+                if let Some(m) = plan.downcast_ref::<FlatMatchQueryExec>() {
+                    let widened_flat = m.with_limit(10);
+                    assert!(widened_flat.has_shared_scorer());
+                    assert_eq!(widened_flat.params().limit, Some(10));
+                    return Ok(Transformed::yes(
+                        Arc::new(widened_flat) as Arc<dyn ExecutionPlan>
+                    ));
+                }
+                Ok(Transformed::no(plan))
+            })
+            .unwrap()
+            .data;
+        // Both indexed rows match `alpha beta` once the indexed leg widens.
+        assert_eq!(execute_results(widened.as_ref()).await.unwrap().len(), 6);
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -997,7 +1736,7 @@ mod tests {
         let dataset = indexed_match_dataset().await;
         let input = Arc::new(FailingResidualExec::new(
             memory_input(
-                record_batch!(("text", Utf8, ["alpha"]), (ROW_ID, UInt64, [100])).unwrap(),
+                record_batch!(("text", Utf8, ["alpha"]), (ROW_ADDR, UInt64, [100])).unwrap(),
             ),
             failure,
         ));
@@ -1443,7 +2182,7 @@ mod tests {
         // statistics. An empty input isolates those reads: the scanned rows
         // contribute none, so the count is absolute rather than a delta.
         let flat_schema = Arc::new(arrow_schema::Schema::new(vec![
-            lance_core::ROW_ID_FIELD.clone(),
+            lance_core::ROW_ADDR_FIELD.clone(),
             arrow_schema::Field::new("title", DataType::Utf8, true),
             arrow_schema::Field::new("body", DataType::Utf8, true),
         ]));
@@ -1465,6 +2204,72 @@ mod tests {
             expected_lookups,
             "FlatCombinedFieldsExec must report the scorer build's cache lookups",
         );
+    }
+
+    #[tokio::test]
+    async fn flat_combined_fields_accepts_utf8_view() {
+        let title = [Some("quick brown fox"), None, Some("bird"), None];
+        let body = [Some("fox"), Some("a different fox"), None, None];
+        let stored = record_batch!(
+            ("title", Utf8, title.to_vec()),
+            ("body", Utf8, body.to_vec())
+        )
+        .unwrap();
+        let schema = stored.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(stored)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["title"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let fragment = dataset.get_fragments()[0].id() as u32;
+        let dataset = Arc::new(dataset);
+        let row_ids = (0..4)
+            .map(|offset| u64::from(RowAddress::new_from_parts(fragment, offset)))
+            .collect::<Vec<_>>();
+        let query = CombinedFieldsQuery::try_new("fox".into(), vec!["title".into(), "body".into()])
+            .unwrap();
+        let search = |batch| {
+            FlatCombinedFieldsExec::try_new(
+                dataset.clone(),
+                query.clone(),
+                FtsSearchParams::default(),
+                memory_input(batch),
+                roaring::RoaringBitmap::from_iter([fragment]),
+                FlatStatsScope::WholeCorpus,
+                PreFilterSource::None,
+            )
+            .unwrap()
+        };
+        let ordinary = record_batch!(
+            (ROW_ADDR, UInt64, row_ids.clone()),
+            ("title", Utf8, title.to_vec()),
+            ("body", Utf8, body.to_vec())
+        )
+        .unwrap();
+        let view = record_batch!(
+            (ROW_ADDR, UInt64, row_ids.clone()),
+            ("title", Utf8View, title.to_vec()),
+            ("body", Utf8View, body.to_vec())
+        )
+        .unwrap();
+        let expected = execute_results(&search(ordinary)).await.unwrap();
+        assert_eq!(
+            expected.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            row_ids[..2],
+        );
+        assert_eq!(execute_results(&search(view)).await.unwrap(), expected);
     }
 
     // Check the indexed leaf separately: the full scanner's fallback can hide stale
@@ -1493,6 +2298,7 @@ mod tests {
         );
         assert!(
             addresses.iter().all(|&address| dataset
+                .table_state
                 .fragment_bitmap
                 .contains(RowAddress::from(address).fragment_id())),
             "FTS must not return retired row addresses"
@@ -1615,16 +2421,14 @@ mod tests {
             ..Default::default()
         };
         let task = CompactionTask {
-            task: TaskData {
-                fragments: dataset
+            task: TaskData::rewrite_fragments(
+                dataset
                     .fragments()
                     .iter()
                     .filter(|f| f.id < 101 || f.id >= 259)
                     .cloned()
                     .collect(),
-                output_clustering_id: None,
-                output_metadata: Default::default(),
-            },
+            ),
             read_version: dataset.version().version,
             options: options.clone(),
         };
@@ -1640,8 +2444,8 @@ mod tests {
         .await
         .unwrap();
         let stored = read_manifest_indexes(
-            &dataset.object_store,
-            &dataset.manifest_location,
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
         .await
@@ -1681,8 +2485,8 @@ mod tests {
             .unwrap();
         dataset = build_snapshot;
         let raw = read_manifest_indexes(
-            &dataset.object_store,
-            &dataset.manifest_location,
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
         .await
@@ -1725,8 +2529,8 @@ mod tests {
         // postings. Warm the index while the original FRI mapping still exists.
         dataset.delete("false").await.unwrap();
         let stored = read_manifest_indexes(
-            &dataset.object_store,
-            &dataset.manifest_location,
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
         .await
@@ -2023,8 +2827,8 @@ mod tests {
         // Sanity check on FTS schema before extracting columns above.
         for batch in baseline_batches.iter().chain(override_batches.iter()) {
             assert!(
-                batch.column_by_name(ROW_ID).is_some(),
-                "FTS output is expected to carry a row id column"
+                batch.column_by_name(ROW_ADDR).is_some(),
+                "FTS output is expected to carry a row address column"
             );
             assert_eq!(
                 batch.column_by_name(SCORE_COL).unwrap().data_type(),
@@ -2179,7 +2983,7 @@ mod tests {
             let mut out: Vec<(u64, f32)> = Vec::new();
             for batch in batches {
                 let row_ids = batch
-                    .column_by_name(ROW_ID)
+                    .column_by_name(ROW_ADDR)
                     .unwrap()
                     .as_any()
                     .downcast_ref::<UInt64Array>()

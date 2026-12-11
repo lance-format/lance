@@ -18,7 +18,7 @@ use lance::{
     dataset::{WriteParams, builder::DatasetBuilder},
     io::exec::PrefilterUnionExec,
 };
-use lance_core::ROW_ID;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_select::{
     IndexExprResult, RowAddrMask, RowAddrTreeMap, result::IndexExprResultWireFormat,
 };
@@ -159,15 +159,25 @@ async fn prefilter_union_metadata_roundtrip(
         .unwrap(),
     );
     let mut scanner = dataset.scan();
-    scanner.with_row_id().project(&[ROW_ID]).unwrap();
+    scanner
+        .with_row_id()
+        .with_row_address()
+        .project(&[ROW_ID, ROW_ADDR])
+        .unwrap();
     let rows = scanner.try_into_batch().await.unwrap();
     let ids = rows[ROW_ID].as_primitive::<UInt64Type>().values();
+    let addrs = rows[ROW_ADDR].as_primitive::<UInt64Type>().values();
     // The scalar complement includes excluded fragments and unbounded addresses.
     // Its scope must survive encoding, rather than merely its serialized coverage.
+    // `ScalarIndexExec` (which this batch stands in for) is always row-address
+    // domain on the wire, so the block-list is built from `addrs`, not `ids` —
+    // they diverge when `stable_row_ids` is true.
     let scalar_batch =
-        IndexExprResult::exact(RowAddrMask::from_block(RowAddrTreeMap::from_iter([ids[3]])))
-            .serialize(&[0, 1, 2].into_iter().collect(), format)
-            .unwrap();
+        IndexExprResult::exact(RowAddrMask::from_block(RowAddrTreeMap::from_iter([
+            addrs[3]
+        ])))
+        .serialize(&[0, 1, 2].into_iter().collect(), format)
+        .unwrap();
     let scalar_bytes = encode_batch(&scalar_batch);
     let scalar =
         MemorySourceConfig::try_new_exec(&[vec![scalar_batch]], format.schema().clone(), None)
@@ -704,11 +714,15 @@ mod scanner_components {
         let actual = collect(decoded, Arc::new(TaskContext::default()))
             .await
             .unwrap();
-        let ids = |batches: &[arrow_array::RecordBatch]| {
+        // These are the search execs' own batches, not a scanner's: an FTS node
+        // identifies its documents by the `_rowaddr` its postings store, while
+        // the ANN node still emits `_rowid`.
+        let identity = if fts { ROW_ADDR } else { ROW_ID };
+        let ids_by = |batches: &[arrow_array::RecordBatch], column: &str| {
             batches
                 .iter()
                 .flat_map(|batch| {
-                    batch[ROW_ID]
+                    batch[column]
                         .as_primitive::<UInt64Type>()
                         .values()
                         .iter()
@@ -716,12 +730,20 @@ mod scanner_components {
                 })
                 .collect::<BTreeSet<_>>()
         };
+        // The search execs' own identity; the scalar-index oracle further down
+        // is a different plan and keeps its `_rowid`.
+        let ids = |batches: &[arrow_array::RecordBatch]| ids_by(batches, identity);
         assert_eq!(ids(&actual), ids(&expected));
         let mut oracle = receiver.scan();
         oracle.with_fragments(receiver.fragments()[1..].to_vec());
-        oracle.use_scalar_index(false).with_row_id();
+        oracle.use_scalar_index(false);
+        if fts {
+            oracle.with_row_address();
+        } else {
+            oracle.with_row_id();
+        }
         oracle.filter("i >= 2 AND i < 11").unwrap();
-        oracle.project(&[ROW_ID]).unwrap();
+        oracle.project(&[identity]).unwrap();
         let oracle = oracle.try_into_batch().await.unwrap();
         let oracle_ids = ids(&[oracle]);
         assert_eq!(ids(&actual), oracle_ids);
@@ -731,7 +753,7 @@ mod scanner_components {
             let batch = concat_batches(&batches[0].schema(), batches).unwrap();
             let indices = lexsort_to_indices(
                 &[SortColumn {
-                    values: batch[ROW_ID].clone(),
+                    values: batch[identity].clone(),
                     options: None,
                 }],
                 None,
@@ -833,7 +855,7 @@ mod scanner_components {
         let oracle = oracle.try_into_batch().await.unwrap();
         assert_eq!(
             result.upper,
-            RowAddrMask::from_allowed(ids(&[oracle]).into_iter().collect())
+            RowAddrMask::from_allowed(ids_by(&[oracle], ROW_ID).into_iter().collect())
         );
     }
 }

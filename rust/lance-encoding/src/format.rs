@@ -388,16 +388,16 @@ impl EncodingUtils {
 
     pub fn out_of_line_bitpacking(
         uncompressed_bits_per_value: u64,
-        values: metadata::CompressiveEncoding,
+        compressed_bits_per_value: u64,
     ) -> metadata::CompressiveEncoding {
         metadata::CompressiveEncoding {
             compression: Some(
-                metadata::compressive_encoding::Compression::OutOfLineBitpacking(Box::new(
+                metadata::compressive_encoding::Compression::OutOfLineBitpacking(
                     metadata::OutOfLineBitpacking {
                         uncompressed_bits_per_value,
-                        values: Some(Box::new(values)),
+                        compressed_bits_per_value: Some(compressed_bits_per_value),
                     },
-                )),
+                ),
             ),
         }
     }
@@ -439,16 +439,12 @@ impl EncodingUtils {
         }
     }
 
-    pub fn byte_stream_split(
-        values: metadata::CompressiveEncoding,
-    ) -> metadata::CompressiveEncoding {
+    pub fn byte_stream_split(bits_per_value: u64) -> metadata::CompressiveEncoding {
         metadata::CompressiveEncoding {
             compression: Some(
-                metadata::compressive_encoding::Compression::ByteStreamSplit(Box::new(
-                    metadata::ByteStreamSplit {
-                        values: Some(Box::new(values)),
-                    },
-                )),
+                metadata::compressive_encoding::Compression::ByteStreamSplit(
+                    metadata::ByteStreamSplit { bits_per_value },
+                ),
             ),
         }
     }
@@ -549,6 +545,7 @@ impl EncodingUtils {
                     rep_compression: rep_encoding,
                     value_compression: Some(value_encoding),
                     repetition_index_depth,
+                    repetition_index: None,
                     num_buffers,
                     dictionary,
                     num_dictionary_items,
@@ -663,14 +660,15 @@ impl EncodingUtils {
         }
     }
 
+    /// Creates a Lance 2.3 `MonotonicDelta` descriptor for an unsigned block.
     pub fn delta(
         uncompressed_bits_per_value: u64,
         base: u64,
         deltas: metadata::CompressiveEncoding,
     ) -> metadata::CompressiveEncoding {
         metadata::CompressiveEncoding {
-            compression: Some(metadata::compressive_encoding::Compression::Delta(
-                Box::new(metadata::Delta {
+            compression: Some(metadata::compressive_encoding::Compression::MonotonicDelta(
+                Box::new(metadata::MonotonicDelta {
                     uncompressed_bits_per_value,
                     base,
                     deltas: Some(Box::new(deltas)),
@@ -683,6 +681,16 @@ impl EncodingUtils {
         metadata::CompressiveEncoding {
             compression: Some(metadata::compressive_encoding::Compression::Alp(
                 metadata::Alp { bits_per_value },
+            )),
+        }
+    }
+
+    pub fn pcodec(values: metadata::CompressiveEncoding) -> metadata::CompressiveEncoding {
+        metadata::CompressiveEncoding {
+            compression: Some(metadata::compressive_encoding::Compression::Pcodec(
+                Box::new(metadata::Pcodec {
+                    values: Some(Box::new(values)),
+                }),
             )),
         }
     }

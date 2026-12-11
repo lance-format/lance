@@ -14,6 +14,8 @@
 //!   fragment in a valid manifest file then it will be deleted.
 //! * Unreferenced delete files - If a delete file is not referenced by
 //!   any fragment in a valid manifest file then it will be deleted.
+//! * Unreferenced transaction files - If a transaction file is not referenced
+//!   by any valid manifest file then it will be deleted.
 //! * Unreferenced index files - If an index file is not referenced by
 //!   any valid manifest file then it will be deleted.
 //! * Orphaned staging manifests - If a staging manifest is not recorded by
@@ -38,17 +40,22 @@
 //! (which should only be done if the caller can guarantee there are no updates
 //! happening at the same time)
 
+mod expiry;
+mod file_verdict;
 pub mod retention;
 
-use retention::{CleanupPolicy as RetentionPolicy, MIN_THINNING_AGE, validate_retention_policy};
-pub use retention::{CleanupRule, parse_cleanup_policy};
+// Two independent decisions share the name `Verdict`: expiry decides whether a
+// version is kept, file_verdict decides whether a listed file is kept.
+use expiry::Verdict as ExpiryVerdict;
+use expiry::{ThinningAnchor, ThinningCandidate, ThinningSurvivors, VersionExpiry};
+use file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
+pub use retention::{CleanupRule, RetentionPolicy, parse_cleanup_policy};
+use retention::{MIN_THINNING_AGE, validate_retention_policy};
 
-use super::mem_wal::util::is_mem_wal_dir_name;
 use super::refs::{REFS_DIR, TagContents, normalize_branch};
 use crate::dataset::TRANSACTIONS_DIR;
 use crate::{Dataset, utils::temporal::utc_now};
 use chrono::{DateTime, TimeDelta, Utc};
-use dashmap::DashSet;
 use futures::future::try_join_all;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use humantime::parse_duration;
@@ -71,17 +78,20 @@ use lance_table::{
         deletion::deletion_file_path,
         manifest::{read_manifest, read_manifest_indexes},
     },
+    system_index::mem_wal::is_mem_wal_dir_name,
 };
 use object_store::ObjectMeta;
 use object_store::path::Path;
 use prost::Message;
+use roaring::RoaringBitmap;
 
 use std::fmt::Debug;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     future,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -100,6 +110,24 @@ struct ReferencedFiles {
     /// fragment-reuse-index entries. Resolved from
     /// [`CleanupInspection::frag_reuse_entries`] before deletion decisions.
     frag_reuse_map_ids: HashSet<String>,
+}
+
+#[derive(Default)]
+struct BaseDataReferences {
+    directories: HashMap<u32, Path>,
+    local_external_data: Vec<((String, u32), LocalExternalData)>,
+    skip_local_data_gc: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LocalExternalData {
+    store: Arc<ObjectStore>,
+    paths: HashSet<Path>,
+}
+
+struct LocalDataReferences {
+    canonical_dir: PathBuf,
+    retained: HashSet<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -188,20 +216,6 @@ impl CleanupCandidateFile {
             size_bytes: file.size_bytes,
         }
     }
-}
-
-fn cleanup_file(
-    path: Path,
-    kind: CleanupFileKind,
-    unverified: bool,
-    size_bytes: u64,
-) -> Option<CleanupFile> {
-    Some(CleanupFile {
-        path,
-        kind,
-        unverified,
-        size_bytes,
-    })
 }
 
 #[derive(Clone, Debug)]
@@ -331,6 +345,34 @@ fn remove_prefix(path: &Path, prefix: &Path) -> Path {
     Path::from_iter(relative_parts.unwrap())
 }
 
+fn is_local_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "file" | "file-object-store" | "file+uring" | "file+direct"
+    )
+}
+
+fn relative_local_data_path(
+    owner: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<Option<Path>> {
+    // Check the native path before converting to an object key, which does not
+    // carry a UNC server name.
+    if !path.starts_with(owner) {
+        return Ok(None);
+    }
+    let owner = Path::from_absolute_path(owner)?;
+    let path = Path::from_absolute_path(path)?;
+    let parts = path.prefix_match(&owner).ok_or_else(|| {
+        Error::internal(format!(
+            "Cannot map canonical local path {path} under {owner}"
+        ))
+    })?;
+    Ok(Some(Path::from_iter(
+        std::iter::once("data".into()).chain(parts),
+    )))
+}
+
 /// Whether `uri` may refer to `base`.
 /// Unknown locations match so cleanup does not delete live files.
 fn may_be_same_location(
@@ -357,8 +399,7 @@ fn may_be_same_location(
     if !same_store {
         return false;
     }
-    let is_local = |scheme: &str| matches!(scheme, "file" | "file-object-store" | "file+uring");
-    if !is_local(store.scheme()) || !is_local(url.scheme()) {
+    if !is_local_scheme(store.scheme()) || !is_local_scheme(url.scheme()) {
         return path == *base;
     }
     if path == *base {
@@ -432,13 +473,12 @@ struct CleanupTask<'a> {
     dataset: &'a Dataset,
     policy: CleanupPolicy,
     retention_policy: Option<Vec<CleanupRule>>,
-    thinning_rules: Vec<ThinningRule>,
-    thinning_version_floor: Option<u64>,
     action: CleanupAction,
     read_version: u64,
     ignored_manifests: HashSet<Path>,
     track_removed_manifests: bool,
     include_referenced_branches: bool,
+    canonical_local_data_dir: OnceCell<Option<PathBuf>>,
 }
 
 /// Cache identity includes the cleanup owner's base IDs.
@@ -471,7 +511,6 @@ struct CleanupInspection {
     // only whether they found owner paths, not another copy of all references.
     managed_scans: HashMap<ManagedScanKey, Arc<OnceCell<bool>>>,
     old_manifests: HashMap<Path, ExpiredManifest>,
-    bucket_survivors: HashMap<(usize, u128), (u128, ManifestLocation)>,
     /// Store records to retire once their manifests are gone, by version;
     /// see `CommitHandler::forget_version`.
     retired_records: HashMap<u64, String>,
@@ -481,6 +520,10 @@ struct CleanupInspection {
     /// referenced by at least one manifest file (potentially an old one) and
     /// so we know that they are not part of an ongoing operation.
     verified_files: ReferencedFiles,
+    /// A retained local base reference could not be mapped to a physical path.
+    skip_local_data_gc: bool,
+    /// Retained files in external local directories may be symlink aliases.
+    local_external_data: HashMap<(String, u32), LocalExternalData>,
     /// Track tagged old versions in case we want to raise a `CleanupError`.
     tagged_old_versions: HashSet<u64>,
     /// Source versions whose files are still referenced by descendant branches.
@@ -499,30 +542,31 @@ struct CleanupInspection {
     earliest_retained_manifest_time: Option<DateTime<Utc>>,
     /// The latest timestamp of all manifests that will be removed.
     latest_deleted_manifest_time: Option<DateTime<Utc>>,
-    /// Set when an expired manifest was classified from the listing instead of read, so
-    /// its commit time is unknown and the listing cutoff cannot be trusted.
-    skipped_expired_manifest_read: bool,
 }
 
 impl CleanupInspection {
-    /// Cutoff for `read_dir_all(..., unmodified_since)`.
-    ///
-    /// Listing only files with `last_modified <= earliest_retained` is valid
-    /// when the working set is a time suffix: every retained version is newer
-    /// than every deleted one. A tagged old version (or any other sparse
-    /// retain) pulls that cutoff backwards, so files from newer deleted
-    /// versions are never listed. Their manifests are still removed, which
-    /// permanently orphans the data files ([#8705](https://github.com/lance-format/lance/issues/8705)).
-    ///
-    /// When a deleted manifest is newer than the earliest retained one, drop
-    /// the cutoff and scan the whole subtree — the same approach already used
-    /// for `_indices/`.
-    fn listing_unmodified_since(&self) -> Option<DateTime<Utc>> {
-        if self.skipped_expired_manifest_read {
-            // At least one deleted manifest's commit time was never read, so the
-            // comparison below cannot be made safely. Scan everything.
-            return None;
+    fn retain_external_local_data(&mut self, data: Vec<((String, u32), LocalExternalData)>) {
+        for (binding, files) in data {
+            match self.local_external_data.entry(binding) {
+                Entry::Occupied(mut entry) => entry.get_mut().paths.extend(files.paths),
+                Entry::Vacant(entry) => {
+                    entry.insert(files);
+                }
+            }
         }
+    }
+
+    /// Retained-manifest floor of the cutoff for `read_dir_all(..., unmodified_since)`.
+    ///
+    /// When every retained version is newer than every deleted one, the files of
+    /// deleted versions are all at or below this floor. A tagged old version (or
+    /// any other sparse retain) pulls it below files of newer deleted versions
+    /// ([#8705](https://github.com/lance-format/lance/issues/8705)), so the cutoff
+    /// is dropped then, as for `_indices/`. Callers raise it to the unverified
+    /// threshold, since files no manifest references can be newer than the floor.
+    /// Only meaningful when `delete_unverified` is off: the fast path in
+    /// `process_manifest_file` does not record commit times.
+    fn listing_unmodified_since(&self) -> Option<DateTime<Utc>> {
         match (
             self.earliest_retained_manifest_time,
             self.latest_deleted_manifest_time,
@@ -543,14 +587,19 @@ fn is_removed_detached_version(location: &ManifestLocation, base: &Path, error: 
         && error.is_not_found()
 }
 
-async fn read_manifest_and_indexes(
+async fn read_cleanup_manifest(
     object_store: &ObjectStore,
     location: &ManifestLocation,
+    include_indexes: bool,
 ) -> Result<(Manifest, Vec<IndexMetadata>)> {
     let manifest = read_manifest(object_store, &location.path, location.size).await?;
     ensure_can_read_manifest(&manifest)?;
-    ensure_can_write_manifest(&manifest)?;
-    let indexes = read_manifest_indexes(object_store, location, &manifest).await?;
+    let indexes = if include_indexes {
+        ensure_can_write_manifest(&manifest)?;
+        read_manifest_indexes(object_store, location, &manifest).await?
+    } else {
+        Vec::new()
+    };
     Ok((manifest, indexes))
 }
 
@@ -562,9 +611,10 @@ async fn read_listed_manifest(
     object_store: &ObjectStore,
     location: ManifestLocation,
     base: &Path,
+    include_indexes: bool,
 ) -> (ManifestLocation, Result<(Manifest, Vec<IndexMetadata>)>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
-    match read_manifest_and_indexes(object_store, &location).await {
+    match read_cleanup_manifest(object_store, &location, include_indexes).await {
         Err(error)
             if is_detached_version(location.version)
                 && location.path != canonical
@@ -576,7 +626,7 @@ async fn read_listed_manifest(
                 e_tag: None,
                 ..location
             };
-            let read = read_manifest_and_indexes(object_store, &location).await;
+            let read = read_cleanup_manifest(object_store, &location, include_indexes).await;
             (location, read)
         }
         read => (location, read),
@@ -652,16 +702,16 @@ impl std::error::Error for DetachedBlobScanError {
 /// If a file cannot be verified then it will only be deleted if it is at least
 /// this many days old.
 const UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
+/// Paths handed to one bulk-delete request. S3's `DeleteObjects` accepts up to
+/// 1000 keys per request; other stores may split or process them individually.
+const BULK_DELETE_BATCH_FILES: usize = 1_000;
+/// Below this many paths a single-object delete per path issues no more requests than
+/// a bulk request, while preserving precise per-path outcomes.
+const BULK_DELETE_MIN_FILES: usize = 100;
 const DEFAULT_EXPLANATION_MAX_CANDIDATE_FILES: usize = 1_000;
 /// Overlap fragment I/O even for a single manifest without queuing all its scans.
 /// The operation's shared permits bound active scans across manifests and branches.
 const MANAGED_FRAGMENT_SCAN_CONCURRENCY: usize = 8;
-
-#[derive(Clone, Copy, Debug)]
-struct ThinningRule {
-    per_interval: Duration,
-    cutoff: DateTime<Utc>,
-}
 
 /// Builder-style cleanup operation.
 ///
@@ -726,13 +776,12 @@ impl<'a> CleanupOperation<'a> {
 
     /// Set age bands for thinning and expiration. Ages must strictly increase;
     /// `RemoveAll` is optional and must be last. Without it, samples never expire
-    /// unless the legacy policy specifies `before_timestamp`. Version filters
-    /// constrain every rule. A policy replaces a previous retention policy.
+    /// unless the dataset-level `CleanupPolicy` sets `before_timestamp`. Version
+    /// filters constrain every rule. A policy replaces a previous retention policy.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
-    /// # use lance::dataset::cleanup::{CleanupPolicy, CleanupRule};
-    /// # use lance::dataset::cleanup::retention::CleanupPolicy as RetentionPolicy;
+    /// # use lance::dataset::cleanup::{CleanupPolicy, CleanupRule, RetentionPolicy};
     /// # use std::time::Duration;
     /// # async fn example(dataset: &Dataset) -> Result<()> {
     /// dataset.cleanup(CleanupPolicy::default()).with_retention_policy(RetentionPolicy::new(vec![
@@ -750,9 +799,10 @@ impl<'a> CleanupOperation<'a> {
         Ok(self)
     }
 
-    /// Set the maximum in-flight file deletes shared with all cascaded branches.
+    /// Set the maximum in-flight delete operations shared with all cascaded branches.
     ///
-    /// If unset, the initiating dataset's object store I/O parallelism is used.
+    /// Each operation is one manifest delete or one bulk request (which may carry many
+    /// paths). If unset, the initiating dataset's object store I/O parallelism is used.
     /// Returns an invalid-input error outside `1..=tokio::sync::Semaphore::MAX_PERMITS`.
     ///
     /// ```
@@ -772,10 +822,12 @@ impl<'a> CleanupOperation<'a> {
         Ok(self)
     }
 
-    /// Set the maximum delete requests per second shared with all cascaded branches.
+    /// Set the maximum delete paths per second shared with all cascaded branches.
     ///
     /// Overrides [`CleanupPolicy::delete_rate_limit`]; without an override, the
     /// policy's rate applies. If neither is set, deletes are not rate limited.
+    /// Bulk deletes may carry several paths per request, so this bounds the paths
+    /// removed per second, not the HTTP request rate.
     /// Returns a cleanup error if `rate` is zero. See [`Self::with_delete_concurrency`]
     /// for an example configuring both limits.
     pub fn with_delete_rate_limit(mut self, rate: u64) -> Result<Self> {
@@ -825,33 +877,13 @@ impl<'a> CleanupOperation<'a> {
 
     /// Execute cleanup by re-evaluating the current dataset state.
     pub async fn execute(&self) -> Result<RemovalStats> {
-        info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&self.dataset.uri);
+        info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&self.dataset.table_state.uri);
         let cleanup = CleanupTask::new(self, CleanupAction::Execute)?;
         Ok(cleanup.run().await?.stats)
     }
 }
 
 impl<'a> CleanupTask<'a> {
-    fn cleanup_candidates(&self, manifest: &Manifest) -> (bool, Option<usize>) {
-        if !self.policy.matches_version_filters(manifest) {
-            return (false, None);
-        }
-        let hard_expired = (self.retention_policy.is_none()
-            || self.policy.before_timestamp.is_some())
-            && self.policy.should_clean(manifest);
-        let tier = if self
-            .thinning_version_floor
-            .is_some_and(|floor| manifest.version < floor)
-        {
-            self.thinning_rules
-                .iter()
-                .rposition(|rule| manifest.timestamp() < rule.cutoff)
-        } else {
-            None
-        };
-        (hard_expired, tier)
-    }
-
     fn new(operation: &CleanupOperation<'a>, action: CleanupAction) -> Result<Self> {
         let track_removed_manifests = operation.policy.clean_referenced_branches;
         let include_referenced_branches = action.candidate_file_limit().is_some();
@@ -891,7 +923,7 @@ impl<'a> CleanupTask<'a> {
         if action.deletes_files() && delete_execution.is_none() {
             let concurrency = operation
                 .delete_concurrency
-                .unwrap_or_else(|| operation.dataset.object_store.io_parallelism());
+                .unwrap_or_else(|| operation.dataset.table_state.object_store.io_parallelism());
             validate_delete_concurrency(concurrency)?;
             delete_execution = Some(Arc::new(DeleteExecution {
                 concurrency,
@@ -905,7 +937,7 @@ impl<'a> CleanupTask<'a> {
         }
         let managed_scan_permits = managed_scan_permits.unwrap_or_else(|| {
             Arc::new(Semaphore::new(
-                operation.dataset.object_store.io_parallelism(),
+                operation.dataset.table_state.object_store.io_parallelism(),
             ))
         });
         Ok(Self {
@@ -914,137 +946,123 @@ impl<'a> CleanupTask<'a> {
             dataset: operation.dataset,
             policy: operation.policy.clone(),
             retention_policy: operation.retention_policy.clone(),
-            thinning_rules: Vec::new(),
-            thinning_version_floor: None,
             action,
             read_version,
             ignored_manifests,
             track_removed_manifests,
             include_referenced_branches,
+            canonical_local_data_dir: OnceCell::new(),
         })
     }
 
-    async fn run(mut self) -> Result<CleanupRunResult> {
-        if let Some(rules) = &self.retention_policy {
-            for rule in rules {
-                if let CleanupRule::RemoveAll { older_than } = rule {
-                    let delta = TimeDelta::from_std(*older_than).map_err(|_| {
-                        Error::invalid_input(format!(
-                            "remove_all.older_than is out of range: {older_than:?}"
-                        ))
-                    })?;
-                    let cutoff = utc_now().checked_sub_signed(delta).ok_or_else(|| {
-                        Error::invalid_input(format!(
-                            "remove_all.older_than={older_than:?} underflows current time"
-                        ))
-                    })?;
-                    self.policy.before_timestamp = Some(
-                        self.policy
-                            .before_timestamp
-                            .map_or(cutoff, |existing| existing.max(cutoff)),
-                    );
-                }
+    /// The commit `KeepOne` ages are measured from.
+    async fn resolve_thinning_anchor(&self) -> Result<ThinningAnchor> {
+        // Other readers can use a durable hint even when this process disables it.
+        let hinted_version = if !self
+            .dataset
+            .table_state
+            .object_store
+            .list_is_lexically_ordered
+        {
+            read_version_hint(
+                &self.dataset.table_state.object_store,
+                &self.dataset.table_state.base,
+            )
+            .await?
+        } else {
+            None
+        };
+        let hinted_manifest = if let Some(version) = hinted_version {
+            let result = async {
+                let location = self
+                    .dataset
+                    .table_state
+                    .commit_handler
+                    .resolve_version_location(
+                        &self.dataset.table_state.base,
+                        version,
+                        self.dataset.table_state.object_store.inner.as_ref(),
+                    )
+                    .await?;
+                let manifest = read_manifest(
+                    &self.dataset.table_state.object_store,
+                    &location.path,
+                    location.size,
+                )
+                .await?;
+                ensure_can_read_manifest(&manifest)?;
+                Ok::<_, Error>(manifest)
             }
-        }
-        if self.retention_policy.as_ref().is_some_and(|rules| {
+            .await;
+            match result {
+                Ok(manifest) => Some(manifest),
+                // Explicit expiration can remove an old hint target. Discovery
+                // also falls back to listing when that target no longer exists.
+                Err(error) if error.is_not_found() && version < self.read_version => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let manifest = hinted_manifest.as_ref().unwrap_or(&self.dataset.manifest);
+        Ok(ThinningAnchor {
+            timestamp: manifest.timestamp(),
+            version: manifest.version,
+        })
+    }
+
+    async fn run(self) -> Result<CleanupRunResult> {
+        let now = utc_now();
+        // Measure unverified file age at the start of manifest discovery so
+        // files cannot age into eligibility while this run inspects manifests.
+        let verification_threshold =
+            now - TimeDelta::try_days(UNVERIFIED_THRESHOLD_DAYS).expect("TimeDelta::try_days");
+        let has_keep_one = self.retention_policy.as_ref().is_some_and(|rules| {
             rules
                 .iter()
                 .any(|rule| matches!(rule, CleanupRule::KeepOne { .. }))
-        }) {
-            let anchor = {
-                // Other readers can use a durable hint even when this process disables it.
-                let hinted_version = if !self.dataset.object_store.list_is_lexically_ordered {
-                    read_version_hint(&self.dataset.object_store, &self.dataset.base).await?
-                } else {
-                    None
-                };
-                let hinted_manifest = if let Some(version) = hinted_version {
-                    let result = async {
-                        let location = self
-                            .dataset
-                            .commit_handler
-                            .resolve_version_location(
-                                &self.dataset.base,
-                                version,
-                                self.dataset.object_store.inner.as_ref(),
-                            )
-                            .await?;
-                        let manifest = read_manifest(
-                            &self.dataset.object_store,
-                            &location.path,
-                            location.size,
-                        )
-                        .await?;
-                        ensure_can_read_manifest(&manifest)?;
-                        Ok::<_, Error>(manifest)
-                    }
-                    .await;
-                    match result {
-                        Ok(manifest) => Some(manifest),
-                        // Explicit expiration can remove an old hint target. Discovery
-                        // also falls back to listing when that target no longer exists.
-                        Err(error) if error.is_not_found() && version < self.read_version => None,
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    None
-                };
-                self.thinning_version_floor = Some(
-                    hinted_manifest
-                        .as_ref()
-                        .map_or(self.read_version, |manifest| {
-                            manifest.version.min(self.read_version)
-                        }),
-                );
-                hinted_manifest
-                    .as_ref()
-                    .unwrap_or(&self.dataset.manifest)
-                    .timestamp()
-            };
-            if let Some(rules) = &self.retention_policy {
-                for rule in rules {
-                    if let CleanupRule::KeepOne {
-                        per_interval,
-                        older_than,
-                    } = rule
-                    {
-                        let delta = TimeDelta::from_std(*older_than).map_err(|_| {
-                            Error::invalid_input(format!(
-                                "keep_one.older_than is out of range: {older_than:?}"
-                            ))
-                        })?;
-                        let cutoff = anchor.checked_sub_signed(delta).ok_or_else(|| Error::invalid_input(
-                            format!("keep_one.older_than={older_than:?} underflows anchor timestamp {anchor}")))?;
-                        self.thinning_rules.push(ThinningRule {
-                            per_interval: *per_interval,
-                            cutoff,
-                        });
-                    }
-                }
-            }
-        }
+        });
+        let anchor = if has_keep_one {
+            Some(self.resolve_thinning_anchor().await?)
+        } else {
+            None
+        };
+        let expiry = VersionExpiry::new(
+            &self.policy,
+            self.retention_policy.as_deref(),
+            now,
+            anchor,
+            self.read_version,
+        )?;
         let mut final_result = CleanupRunResult::default();
         let candidate_file_limit = self.action.candidate_file_limit();
-        // First check if we need to clean referenced branches
-        // For cases that referenced branches never clean and the current cleanup cannot clean anything
-        // This must happen before cleaning the current branch if the setting is enabled.
-
-        let referenced_branches: Vec<(String, u64)> = self.find_referenced_branches().await?;
-        if self.include_referenced_branches {
-            final_result.referenced_branches = referenced_branches
+        let referenced_branches = self.find_referenced_branches().await?;
+        let expiring_sources = self
+            .expiring_branch_sources(&referenced_branches, &expiry)
+            .await?;
+        if self.include_referenced_branches || self.policy.clean_referenced_branches {
+            // Keep the descendant-first traversal order for cascaded cleanup.
+            let cascade_candidates: Vec<_> = referenced_branches
                 .iter()
-                .map(|(name, referenced_version)| CleanupReferencedBranch {
-                    name: name.clone(),
-                    referenced_version: *referenced_version,
-                    cleanup_candidate: self.policy.clean_referenced_branches,
-                })
+                .filter(|(_, version)| expiring_sources.contains(version))
+                .cloned()
                 .collect();
-        }
-        if self.policy.clean_referenced_branches {
-            final_result.merge(
-                self.clean_referenced_branches(&referenced_branches).await?,
-                candidate_file_limit,
-            );
+            if self.include_referenced_branches {
+                final_result.referenced_branches = cascade_candidates
+                    .iter()
+                    .map(|(name, referenced_version)| CleanupReferencedBranch {
+                        name: name.clone(),
+                        referenced_version: *referenced_version,
+                        cleanup_candidate: self.policy.clean_referenced_branches,
+                    })
+                    .collect();
+            }
+            if self.policy.clean_referenced_branches {
+                final_result.merge(
+                    self.clean_referenced_branches(&cascade_candidates).await?,
+                    candidate_file_limit,
+                );
+            }
         }
 
         // we process all manifest files in parallel to figure
@@ -1070,7 +1088,9 @@ impl<'a> CleanupTask<'a> {
 
         // Discover retained branch roots before classifying their files. A source
         // version that remains in history must keep its entire snapshot, including
-        // files that descendants no longer use.
+        // files that descendants no longer use. Descendants may also write files
+        // into this dataset's managed directories after branching, so their
+        // references matter even if their source version is already retained.
         let mut inspection = CleanupInspection::default();
         if !referenced_branches.is_empty() {
             let ignored_manifests: HashSet<_> = final_result
@@ -1079,10 +1099,19 @@ impl<'a> CleanupTask<'a> {
                 .cloned()
                 .collect();
             inspection = self
-                .retain_branch_lineage_files(inspection, &referenced_branches, &ignored_manifests)
+                .retain_branch_lineage_files(
+                    inspection,
+                    &referenced_branches,
+                    &expiring_sources,
+                    &ignored_manifests,
+                )
                 .await?
         };
-        let inspection = self.process_manifests(&tagged_versions, inspection).await?;
+        let branch_held = std::mem::take(&mut inspection.branch_referenced_versions);
+        let expiry = expiry
+            .with_tagged(tagged_versions)
+            .with_branch_held(branch_held);
+        let inspection = self.process_manifests(&expiry, inspection).await?;
 
         if self.policy.error_if_tagged_old_versions && !inspection.tagged_old_versions.is_empty() {
             return Err(tagged_old_versions_cleanup_error(
@@ -1092,7 +1121,8 @@ impl<'a> CleanupTask<'a> {
         }
 
         final_result.merge(
-            self.delete_unreferenced_files(inspection).await?,
+            self.delete_unreferenced_files(inspection, verification_threshold)
+                .await?,
             candidate_file_limit,
         );
         Ok(final_result)
@@ -1101,37 +1131,42 @@ impl<'a> CleanupTask<'a> {
     #[instrument(level = "debug", skip_all)]
     async fn process_manifests(
         &'a self,
-        tagged_versions: &HashSet<u64>,
+        expiry: &VersionExpiry,
         inspection: CleanupInspection,
     ) -> Result<CleanupInspection> {
-        let branch_versions = inspection.branch_referenced_versions.clone();
         let inspection = Mutex::new(inspection);
-        self.manifest_locations(&self.dataset.base)
+        let survivors = Mutex::new(ThinningSurvivors::default());
+        self.manifest_locations(&self.dataset.table_state.base)
             .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
-            .try_for_each_concurrent(self.dataset.object_store.io_parallelism(), |location| {
-                self.process_manifest_file(
-                    location,
-                    &inspection,
-                    tagged_versions,
-                    &branch_versions,
-                    false,
-                )
-            })
-            .await?;
-        let survivors = std::mem::take(&mut inspection.lock().unwrap().bucket_survivors);
-        // Re-read only one manifest per occupied bucket, keeping the planning pass
-        // bounded by bucket count rather than retaining large manifests in memory.
-        stream::iter(survivors.into_values().map(Ok))
             .try_for_each_concurrent(
-                self.dataset.object_store.io_parallelism(),
-                |(_, location)| {
-                    self.process_manifest_file(
-                        location,
-                        &inspection,
-                        tagged_versions,
-                        &branch_versions,
-                        true,
-                    )
+                self.dataset.table_state.object_store.io_parallelism(),
+                |location| {
+                    let (inspection, survivors) = (&inspection, &survivors);
+                    async move {
+                        if let Some(candidate) = self
+                            .process_manifest_file(location.clone(), inspection, expiry, false)
+                            .await?
+                        {
+                            survivors.lock().unwrap().offer(candidate, location);
+                        }
+                        Ok(())
+                    }
+                },
+            )
+            .await?;
+        // Survivors are only known once every manifest has been seen. Re-read
+        // one manifest per occupied bucket, keeping the planning pass bounded by
+        // bucket count rather than retaining large manifests in memory.
+        stream::iter(survivors.into_inner().unwrap().into_survivors().map(Ok))
+            .try_for_each_concurrent(
+                self.dataset.table_state.object_store.io_parallelism(),
+                |location| {
+                    let inspection = &inspection;
+                    async move {
+                        self.process_manifest_file(location, inspection, expiry, true)
+                            .await
+                            .map(|_| ())
+                    }
                 },
             )
             .await?;
@@ -1145,8 +1180,8 @@ impl<'a> CleanupTask<'a> {
         &'b self,
         base: &'b Path,
     ) -> stream::BoxStream<'b, Result<ManifestLocation>> {
-        let commit_handler = &self.dataset.commit_handler;
-        let object_store = &self.dataset.object_store;
+        let commit_handler = &self.dataset.table_state.commit_handler;
+        let object_store = &self.dataset.table_state.object_store;
         // A staging copy of a detached manifest shares its name prefix and is deleted
         // once the commit is finalized. It is the version's manifest only while the
         // commit handler names it, as when the copy to the canonical path failed.
@@ -1225,11 +1260,11 @@ impl<'a> CleanupTask<'a> {
         stream::iter(dataset.get_fragments())
             .map(|fragment| {
                 let key = ManagedScanKey {
-                    store_prefix: dataset.object_store.store_prefix.clone(),
+                    store_prefix: dataset.table_state.object_store.store_prefix.clone(),
                     data_dir: dataset.data_dir(),
                     bases: bases.clone(),
                     owner_base_ids: owner_base_ids.clone(),
-                    fragment: lance_table::format::pb::DataFragment::from(&fragment.metadata)
+                    fragment: lance_table::format::pb::DataFragment::from(fragment.metadata())
                         .encode_to_vec(),
                     fields: fields.clone(),
                     field_ids: field_ids.clone(),
@@ -1245,11 +1280,11 @@ impl<'a> CleanupTask<'a> {
                 let scan_owner_base_ids = owner_base_ids.clone();
                 let descriptor_files = detached_manifest
                     .is_some()
-                    .then(|| BlobDescriptorFiles::new(dataset, &fragment.metadata, &field_ids));
+                    .then(|| BlobDescriptorFiles::new(dataset, fragment.metadata(), &field_ids));
                 let detached_manifest = detached_manifest.clone();
                 let version = dataset.manifest.version;
                 let fragment_id = fragment.id();
-                let store = dataset.object_store.clone();
+                let store = dataset.table_state.object_store.clone();
                 async move {
                     let scanned = cell
                         .get_or_try_init(|| async {
@@ -1269,12 +1304,14 @@ impl<'a> CleanupTask<'a> {
                             .await?;
                             let paths: Vec<_> = paths
                                 .into_iter()
-                                .filter(|path| in_blob_deletion_scope(&self.dataset.base, path))
+                                .filter(|path| {
+                                    in_blob_deletion_scope(&self.dataset.table_state.base, path)
+                                })
                                 .collect();
                             let found = !paths.is_empty();
                             let mut inspection = inspection.lock().unwrap();
                             for path in paths {
-                                let relative = remove_prefix(&path, &self.dataset.base);
+                                let relative = remove_prefix(&path, &self.dataset.table_state.base);
                                 if retained {
                                     inspection
                                         .verified_files
@@ -1337,14 +1374,15 @@ impl<'a> CleanupTask<'a> {
             .await
     }
 
+    /// Returns the thinning candidate when the manifest expires unless it
+    /// survives its bucket.
     async fn process_manifest_file(
         &self,
         location: ManifestLocation,
         inspection: &Mutex<CleanupInspection>,
-        tagged_versions: &HashSet<u64>,
-        branch_versions: &HashSet<u64>,
+        expiry: &VersionExpiry,
         retain_bucket_survivor: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<ThinningCandidate>> {
         // Reading an expired manifest only ever produced `verified_files`, the evidence
         // that a file came from a version we are deleting. `delete_unverified` says that
         // evidence is not required, so there is nothing left to learn from the read: the
@@ -1353,13 +1391,7 @@ impl<'a> CleanupTask<'a> {
         // This is the whole cost on a table that has accumulated versions faster than it
         // cleaned them, where almost every manifest is expired. Retained branch roots
         // must also be read so all of their files join the working set.
-        if self.policy.delete_unverified
-            && self.retention_policy.is_none()
-            && !tagged_versions.contains(&location.version)
-            && !branch_versions.contains(&location.version)
-            && location.version < self.read_version
-            && self.policy.proven_expired(location.version)
-        {
+        if self.policy.delete_unverified && expiry.is_expired_by_version(location.version) {
             let mut inspection = inspection.lock().unwrap();
             inspection.old_manifests.insert(
                 location.path.clone(),
@@ -1373,11 +1405,9 @@ impl<'a> CleanupTask<'a> {
                     .retired_records
                     .insert(location.version, identity);
             }
-            // Without the commit time there is nothing to compare against the retained
-            // side, so give up the listing cutoff and scan the whole subtree. Missing a
-            // file would orphan it permanently; an extra listing only costs time.
-            inspection.skipped_expired_manifest_read = true;
-            return Ok(());
+            // The commit time stays unknown, which is safe because `delete_unverified`
+            // lists without a cutoff.
+            return Ok(None);
         }
 
         // TODO: We can't cleanup invalid manifests.  There is no way to distinguish
@@ -1386,17 +1416,28 @@ impl<'a> CleanupTask<'a> {
         // ignore it then we might delete valid data files thinking they are not
         // referenced.
 
-        let (location, manifest_and_indexes) =
-            read_listed_manifest(&self.dataset.object_store, location, &self.dataset.base).await;
+        let (location, manifest_and_indexes) = read_listed_manifest(
+            &self.dataset.table_state.object_store,
+            location,
+            &self.dataset.table_state.base,
+            true,
+        )
+        .await;
         let (manifest, indexes) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
-            Err(error) if is_removed_detached_version(&location, &self.dataset.base, &error) => {
+            Err(error)
+                if is_removed_detached_version(
+                    &location,
+                    &self.dataset.table_state.base,
+                    &error,
+                ) =>
+            {
                 debug!(
                     manifest_version = location.version,
                     manifest_path = %location.path,
                     "Skipping detached manifest removed after it was listed"
                 );
-                return Ok(());
+                return Ok(None);
             }
             Err(error) if location.version < self.read_version && error.is_not_found() => {
                 // Another cleanup may remove an old manifest after this cleanup lists it.
@@ -1415,24 +1456,14 @@ impl<'a> CleanupTask<'a> {
                         .retired_records
                         .insert(location.version, identity);
                 }
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
-        // Don't delete the latest version, even if it is old. Don't delete tagged versions,
-        // regardless of age. Don't delete manifests if their version is newer than the dataset
-        // version.  These are either in-progress or newly added since we started. Detached
-        // versions never expire.
+        let manifest = Arc::new(manifest);
         let is_detached = is_detached_version(manifest.version);
-        let is_latest = self.read_version <= manifest.version;
-        let (hard_expired, thinning_candidate) = self.cleanup_candidates(&manifest);
-        let is_tagged = tagged_versions.contains(&manifest.version);
-        let in_working_set = is_detached
-            || retain_bucket_survivor
-            || is_latest
-            || !(hard_expired || thinning_candidate.is_some())
-            || is_tagged
-            || branch_versions.contains(&manifest.version);
+        let verdict = expiry.classify(manifest.version, manifest.timestamp());
+        let in_working_set = retain_bucket_survivor || verdict.is_retained();
         if manifest.has_managed_blobs() {
             let snapshot = self
                 .dataset
@@ -1441,31 +1472,23 @@ impl<'a> CleanupTask<'a> {
             self.inspect_managed_blobs(&snapshot, in_working_set, inspection)
                 .await?;
         }
+        let base_data = self.base_data_references(&manifest, in_working_set).await?;
         let mut inspection = inspection.lock().unwrap();
 
         // Track tagged old versions in case we want to return a `CleanupError` later.
-        // Only track tagged when it is old.
-        if is_tagged && !is_latest && (hard_expired || thinning_candidate.is_some()) {
+        if verdict == ExpiryVerdict::TaggedOld {
             inspection.tagged_old_versions.insert(manifest.version);
         }
 
-        self.process_manifest(&manifest, &indexes, in_working_set, &mut inspection)?;
+        self.process_manifest(
+            &manifest,
+            &indexes,
+            in_working_set,
+            base_data,
+            &mut inspection,
+        )?;
         let commit_ts = manifest.timestamp();
         if !in_working_set {
-            if let Some(tier) = thinning_candidate.filter(|_| !hard_expired) {
-                let bucket = (
-                    tier,
-                    manifest.timestamp_nanos / self.thinning_rules[tier].per_interval.as_nanos(),
-                );
-                let candidate = (manifest.timestamp_nanos, manifest.version);
-                let survivor = inspection
-                    .bucket_survivors
-                    .entry(bucket)
-                    .or_insert_with(|| (manifest.timestamp_nanos, location.clone()));
-                if candidate > (survivor.0, survivor.1.version) {
-                    *survivor = (manifest.timestamp_nanos, location.clone());
-                }
-            }
             inspection.old_manifests.insert(
                 location.path.clone(),
                 ExpiredManifest {
@@ -1498,7 +1521,10 @@ impl<'a> CleanupTask<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(match verdict {
+            ExpiryVerdict::Thinned(candidate) if !in_working_set => Some(candidate),
+            _ => None,
+        })
     }
 
     fn process_manifest(
@@ -1506,29 +1532,41 @@ impl<'a> CleanupTask<'a> {
         manifest: &Manifest,
         indexes: &Vec<IndexMetadata>,
         in_working_set: bool,
+        base_data: BaseDataReferences,
         inspection: &mut MutexGuard<CleanupInspection>,
     ) -> Result<()> {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
+        inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
+        inspection.retain_external_local_data(base_data.local_external_data);
         let referenced_files = if in_working_set {
             &mut inspection.referenced_files
         } else {
             &mut inspection.verified_files
         };
 
+        let primary_data_dir = Path::from("data");
         for fragment in manifest.fragments.iter() {
             for file in fragment.referenced_lance_files() {
-                let full_data_path = self.dataset.data_dir().clone().join(file.path.as_str());
-                let relative_data_path = remove_prefix(&full_data_path, &self.dataset.base);
-                referenced_files.data_paths.insert(relative_data_path);
+                let directory = match file.base_id {
+                    None => Some(&primary_data_dir),
+                    Some(id) => base_data.directories.get(&id),
+                };
+                if let Some(directory) = directory {
+                    referenced_files
+                        .data_paths
+                        .insert(directory.clone().join(file.path.as_str()));
+                }
             }
             let delpath = fragment
                 .deletion_file
                 .as_ref()
                 .filter(|delfile| !delfile.is_inline())
-                .map(|delfile| deletion_file_path(&self.dataset.base, fragment.id, delfile));
+                .map(|delfile| {
+                    deletion_file_path(&self.dataset.table_state.base, fragment.id, delfile)
+                });
             if let Some(delpath) = delpath {
-                let relative_path = remove_prefix(&delpath, &self.dataset.base);
+                let relative_path = remove_prefix(&delpath, &self.dataset.table_state.base);
                 referenced_files.delete_paths.insert(relative_path);
             }
         }
@@ -1561,6 +1599,129 @@ impl<'a> CleanupTask<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Locate data referenced through registered bases within the primary listing.
+    /// A foreign base must not verify an identically named primary-store object.
+    async fn base_data_references(
+        &self,
+        manifest: &Arc<Manifest>,
+        retained: bool,
+    ) -> Result<BaseDataReferences> {
+        let registry = self.dataset.session.store_registry();
+        let store = &self.dataset.table_state.object_store;
+        let primary_data_dir = self.dataset.data_dir();
+        let mut references = BaseDataReferences::default();
+        if manifest.base_paths.is_empty() {
+            return Ok(references);
+        }
+        let data_files = || {
+            manifest
+                .fragments
+                .iter()
+                .flat_map(Fragment::referenced_lance_files)
+        };
+        let local_owner = is_local_scheme(store.scheme());
+        let used_bases: RoaringBitmap = if local_owner {
+            data_files().filter_map(|file| file.base_id).collect()
+        } else {
+            RoaringBitmap::new()
+        };
+        let snapshot = self
+            .dataset
+            .table_view()
+            .try_with_manifest_view(Arc::clone(manifest))?;
+        let mut external_local_dirs = HashMap::new();
+        for (&id, base) in &manifest.base_paths {
+            if local_owner && !used_bases.contains(id) {
+                continue;
+            }
+            let Ok(url) = uri_to_url(&base.path) else {
+                references.skip_local_data_gc |= local_owner && retained;
+                continue;
+            };
+            let local = local_owner && is_local_scheme(url.scheme());
+            let Some(path) = registry
+                .get_provider(url.scheme())
+                .and_then(|provider| provider.extract_path(&url).ok())
+            else {
+                references.skip_local_data_gc |= local && retained;
+                continue;
+            };
+            let data_dir = if base.is_dataset_root {
+                path.join("data")
+            } else {
+                path
+            };
+            if local {
+                let Some(owner) = self
+                    .canonical_local_data_dir
+                    .get_or_try_init(|| store.canonicalize_local_path(&primary_data_dir))
+                    .await?
+                else {
+                    references.skip_local_data_gc |= retained;
+                    continue;
+                };
+                // An older or branch manifest can assign this ID to a different directory.
+                let base_store = snapshot.object_store(Some(id)).await?;
+                let Some(directory) = base_store.canonicalize_local_path(&data_dir).await? else {
+                    references.skip_local_data_gc |= retained;
+                    continue;
+                };
+                if let Some(relative) = relative_local_data_path(owner, &directory)? {
+                    references.directories.insert(id, relative);
+                } else if retained {
+                    external_local_dirs.insert(
+                        id,
+                        (
+                            (base.path.clone(), id),
+                            data_dir,
+                            LocalExternalData {
+                                store: base_store,
+                                paths: HashSet::new(),
+                            },
+                        ),
+                    );
+                }
+            } else {
+                let params = self.dataset.store_params_for_base(Some(base));
+                let prefix = registry
+                    .calculate_object_store_prefix(&base.path, params.storage_options())
+                    .ok();
+                let may_share_store = prefix.as_ref() == Some(&store.store_prefix)
+                    || (retained
+                        && prefix.as_ref().is_none_or(|prefix| {
+                            super::blob::may_be_same_store(&registry, store, url.scheme(), prefix)
+                        }));
+                if let Some(parts) = may_share_store
+                    .then(|| data_dir.prefix_match(&primary_data_dir))
+                    .flatten()
+                {
+                    let relative = Path::from_iter(std::iter::once("data".into()).chain(parts));
+                    references.directories.insert(id, relative);
+                }
+            }
+        }
+
+        if !external_local_dirs.is_empty() {
+            // Defer physical identity checks until local data becomes a
+            // deletion candidate. Deduplicate the paths across snapshots.
+            for file in data_files() {
+                if let Some((_, directory, files)) =
+                    file.base_id.and_then(|id| external_local_dirs.get_mut(&id))
+                {
+                    files
+                        .paths
+                        .insert(directory.clone().join(file.path.as_str()));
+                }
+            }
+            references.local_external_data.extend(
+                external_local_dirs
+                    .into_values()
+                    .map(|(binding, _, files)| (binding, files)),
+            );
+        }
+        Ok(references)
     }
 
     #[instrument(
@@ -1653,15 +1814,19 @@ impl<'a> CleanupTask<'a> {
     async fn delete_unreferenced_files(
         &self,
         mut inspection: CleanupInspection,
+        verification_threshold: DateTime<Utc>,
     ) -> Result<CleanupRunResult> {
         let collect_frag_reuse_maps = !inspection.skip_frag_reuse_gc
             && self.resolve_frag_reuse_map_ids(&mut inspection).await;
+        if inspection.skip_local_data_gc {
+            warn!("Skipping local data garbage collection because a retained base is unresolved");
+        }
         let inspection = inspection;
         let cleanup_result = Mutex::new(CleanupRunResult::default());
         let deletes_files = self.action.deletes_files();
         let removes_empty_dirs = matches!(
-            self.dataset.object_store.scheme(),
-            "file" | "file+uring" | "file-object-store"
+            self.dataset.table_state.object_store.scheme(),
+            "file" | "file+uring" | "file+direct" | "file-object-store"
         );
         let indices_dir = self.dataset.indices_dir();
         let data_dir = self.dataset.data_dir();
@@ -1679,7 +1844,7 @@ impl<'a> CleanupTask<'a> {
                 .data_paths
                 .iter()
                 .filter_map(|path| path.as_ref().strip_suffix(".lance"))
-                .map(|path| Path::parse(format!("{}/{path}", self.dataset.base)))
+                .map(|path| Path::parse(format!("{}/{path}", self.dataset.table_state.base)))
                 .collect::<std::result::Result<HashSet<_>, _>>()?
         } else {
             HashSet::new()
@@ -1690,31 +1855,43 @@ impl<'a> CleanupTask<'a> {
         // cleanup, but a manifest outliving its record is a lost version.
         let undeleted_manifest_versions = Mutex::new(HashSet::new());
         let candidate_file_limit = self.action.candidate_file_limit();
-        let verification_threshold = utc_now()
-            - TimeDelta::try_days(UNVERIFIED_THRESHOLD_DAYS).expect("TimeDelta::try_days");
+        let local_data_references = OnceCell::new();
 
         // Build stream for a managed subtree
         let build_listing_stream = |dir: Path, unmodified_since| {
             let inspection_ref = &inspection;
+            let local_data_references = &local_data_references;
             self.dataset
+                .table_state
                 .object_store
                 .read_dir_all(&dir, unmodified_since)
-                .map_ok(|obj| stream::once(future::ready(Ok(obj))).boxed())
-                .or_else(|e| {
-                    // If the directory doesn't exist then we can just return an empty stream.
-                    if e.is_not_found() {
-                        future::ready(Ok(stream::empty::<Result<ObjectMeta>>().boxed()))
-                    } else {
-                        future::ready(Err(e))
-                    }
+                // A directory that does not exist contributes no candidates.
+                // Collapse that into a `None` item instead of rebuilding the
+                // stream type, so the common path stays a plain `map` over the
+                // listing.
+                .map(|result| match result {
+                    Ok(obj_meta) => Ok(Some(obj_meta)),
+                    Err(error) if error.is_not_found() => Ok(None),
+                    Err(error) => Err(error),
                 })
-                .try_flatten()
-                .try_filter_map(move |obj_meta| {
+                // No per-object `stream::once(..).boxed()`: that boxes and
+                // heap-allocates once per listed object, which on a table with
+                // millions of files dominates the listing phase.
+                .try_filter_map(move |obj_meta| async move {
+                    let Some(obj_meta) = obj_meta else {
+                        return Ok(None);
+                    };
                     // If a file is new-ish then it might be part of an ongoing operation and so we only
                     // delete it if we can verify it is part of an old version.
                     let maybe_in_progress = !self.policy.delete_unverified
                         && obj_meta.last_modified >= verification_threshold;
-                    self.cleanup_file_if_not_referenced(obj_meta, maybe_in_progress, inspection_ref)
+                    self.cleanup_file_if_not_referenced(
+                        obj_meta,
+                        maybe_in_progress,
+                        inspection_ref,
+                        local_data_references,
+                    )
+                    .await
                 })
                 .boxed()
         };
@@ -1723,15 +1900,17 @@ impl<'a> CleanupTask<'a> {
         // Drop the retained-manifest cutoff when a sparse retain (e.g. a tag)
         // would hide files that belong to newer deleted versions. See
         // [`CleanupInspection::listing_unmodified_since`].
-        let unmodified_since = inspection.listing_unmodified_since();
-        // Data files owned by no manifest can be newer than the retained
-        // manifest floor. List through the moving verification threshold so
-        // they become candidates once old enough, or list all data files when
-        // the caller explicitly permits deleting unverified files.
-        let data_unmodified_since = if self.policy.delete_unverified {
+        // Files owned by no manifest, such as those of a failed commit, can be
+        // newer than the retained manifest floor. List through the run's
+        // verification threshold to include unverified files that were already
+        // old enough at the start, or list everything when the caller explicitly
+        // permits deleting unverified files.
+        let unmodified_since = if self.policy.delete_unverified {
             None
         } else {
-            unmodified_since.map(|cutoff| cutoff.max(verification_threshold))
+            inspection
+                .listing_unmodified_since()
+                .map(|cutoff| cutoff.max(verification_threshold))
         };
         let mut streams = vec![
             // Staging manifests can be newer than the latest retained manifest,
@@ -1739,10 +1918,10 @@ impl<'a> CleanupTask<'a> {
             // paths are revalidated against the commit handler instead.
             build_listing_stream(self.dataset.versions_dir(), None),
             build_listing_stream(self.dataset.transactions_dir(), unmodified_since),
-            build_listing_stream(self.dataset.data_dir(), data_unmodified_since),
+            build_listing_stream(self.dataset.data_dir(), unmodified_since),
             build_listing_stream(
-                self.dataset.base.clone().join("_blobs"),
-                data_unmodified_since,
+                self.dataset.table_state.base.clone().join("_blobs"),
+                unmodified_since,
             ),
             // Index UUIDs from manifests being removed are proof that their files are
             // safe to delete. Scan every index artifact while that proof is available;
@@ -1757,11 +1936,11 @@ impl<'a> CleanupTask<'a> {
             // from manifests removed by this pass are proof of deletability.
             // A dataset without a `_fri/` directory yields an empty stream.
             streams.push(build_listing_stream(
-                self.dataset.base.clone().join("_fri"),
+                self.dataset.table_state.base.clone().join("_fri"),
                 None,
             ));
         }
-        let unreferenced_files = stream::iter(streams).flatten().boxed();
+        let unreferenced_files = stream::select_all(streams).boxed();
 
         // LocalFileSystem hides its staging files from object listings. They can
         // never be referenced, even inside a retained index or blob directory.
@@ -1778,41 +1957,45 @@ impl<'a> CleanupTask<'a> {
             ),
             (self.dataset.data_dir(), CleanupFileKind::Data),
             (
-                self.dataset.base.clone().join("_blobs"),
+                self.dataset.table_state.base.clone().join("_blobs"),
                 CleanupFileKind::Data,
             ),
             (self.dataset.indices_dir(), CleanupFileKind::Index),
             (self.dataset.deletions_dir(), CleanupFileKind::Deletion),
             (
-                self.dataset.base.clone().join("_fri"),
+                self.dataset.table_state.base.clone().join("_fri"),
                 CleanupFileKind::Index,
             ),
             // Refs do not have a dedicated cleanup accounting kind.
             (
-                self.dataset.base.clone().join(REFS_DIR),
+                self.dataset.table_state.base.clone().join(REFS_DIR),
                 CleanupFileKind::Data,
             ),
         ];
         // Avoid listing every dataset root on remote stores that cannot expose
         // hidden local staging files.
-        if self.dataset.object_store.is_local()
-            || self.dataset.object_store.scheme() == "file-object-store"
+        if self.dataset.table_state.object_store.is_local()
+            || self.dataset.table_state.object_store.scheme() == "file-object-store"
         {
             for name in self
                 .dataset
+                .table_state
                 .object_store
-                .read_dir(self.dataset.base.clone())
+                .read_dir(self.dataset.table_state.base.clone())
                 .await?
             {
                 if is_mem_wal_dir_name(&name) {
-                    local_staging_roots
-                        .push((self.dataset.base.clone().join(name), CleanupFileKind::Index));
+                    local_staging_roots.push((
+                        self.dataset.table_state.base.clone().join(name),
+                        CleanupFileKind::Index,
+                    ));
                 }
             }
         }
         let local_staging_files = stream::iter(local_staging_roots)
             .flat_map(|(dir, kind)| {
                 self.dataset
+                    .table_state
                     .object_store
                     .read_local_staging_files(&dir)
                     .try_filter_map(move |meta| {
@@ -1831,9 +2014,12 @@ impl<'a> CleanupTask<'a> {
         let old_manifests = inspection.old_manifests.clone();
         let manifest_files = stream::iter(old_manifests)
             .map(|(path, expired)| async move {
-                let size_bytes =
-                    expired_manifest_size(&self.dataset.object_store, &path, expired.size_bytes)
-                        .await?;
+                let size_bytes = expired_manifest_size(
+                    &self.dataset.table_state.object_store,
+                    &path,
+                    expired.size_bytes,
+                )
+                .await?;
                 Ok::<CleanupFile, Error>(CleanupFile {
                     path,
                     kind: CleanupFileKind::Manifest,
@@ -1841,7 +2027,7 @@ impl<'a> CleanupTask<'a> {
                     size_bytes,
                 })
             })
-            .buffer_unordered(self.dataset.object_store.io_parallelism())
+            .buffer_unordered(self.dataset.table_state.object_store.io_parallelism())
             .boxed();
 
         let all_files = stream::iter(vec![
@@ -1902,69 +2088,45 @@ impl<'a> CleanupTask<'a> {
         if deletes_files {
             let execution = self
                 .delete_execution
-                .as_ref()
+                .clone()
                 .expect("execute requires a deletion context");
             // Deleting here rather than through `remove_stream` keeps each outcome
             // attached to its file, which is what lets the stats below count what was
-            // actually removed instead of what was merely attempted.
-            let store = &self.dataset.object_store;
-            all_files_to_remove
-                .map(|file| async move {
-                    let file = file?;
-                    // Acquire concurrency before QPS so queued deletes cannot spend
-                    // rate permits early and then start together when a slot opens.
-                    let _permit = execution.permits.acquire().await.map_err(|error| {
-                        Error::invalid_input(format!("cleanup delete semaphore closed: {error}"))
-                    })?;
-                    if let Some(limiter) = &execution.limiter {
-                        let mut ticker = limiter.lock().await;
-                        ticker.tick().await;
-                    }
-                    let outcome = match store.delete(&file.path).await {
-                        Ok(()) => Ok(()),
-                        // Cleanup lists first and deletes after, so a concurrent
-                        // writer or a second cleanup can remove a path in between.
-                        // Already gone is the outcome we wanted.
-                        Err(error) if error.is_not_found() => Ok(()),
-                        Err(error) => Err(error),
+            // actually removed instead of what was merely attempted. Candidates are
+            // processed in batches sized so each concurrent slot hands the store one
+            // bulk request's worth of paths.
+            let store = self.dataset.table_state.object_store.as_ref();
+            let concurrency = execution.concurrency.max(1);
+            let batch_size = concurrency.saturating_mul(BULK_DELETE_BATCH_FILES);
+            // Not `try_chunks`: it reserves `batch_size` slots up front, which overflows
+            // or aborts on allocation for a large but valid `delete_concurrency`.
+            let mut files = std::pin::pin!(all_files_to_remove);
+            let mut is_exhausted = false;
+            while !is_exhausted {
+                let mut chunk = Vec::new();
+                while chunk.len() < batch_size {
+                    let Some(file) = files.try_next().await? else {
+                        is_exhausted = true;
+                        break;
                     };
-                    Ok::<_, Error>((file, outcome))
-                })
-                .buffer_unordered(execution.concurrency)
-                .try_for_each(|(file, outcome)| {
-                    let mut result = cleanup_result.lock().unwrap();
-                    match outcome {
-                        Ok(()) => result.record_file(
-                            &file,
-                            candidate_file_limit,
-                            self.track_removed_manifests,
-                        ),
-                        // One transient failure must not discard a sweep over
-                        // millions of objects. The file stays, is not counted as
-                        // removed, and the next run finds it again by listing.
-                        Err(error) => {
-                            // Only the first is warned; a failing backend would
-                            // otherwise emit a line per object.
-                            if result.stats.failed_deletes == 0 {
-                                warn!(path = %file.path, error = %error,
-                                      "failed to delete file; continuing and counting it");
-                            } else {
-                                debug!(path = %file.path, error = %error, "failed to delete file");
-                            }
-                            result.stats.failed_deletes += 1;
-                            if matches!(file.kind, CleanupFileKind::Manifest)
-                                && let Some(expired) = inspection.old_manifests.get(&file.path)
-                            {
-                                undeleted_manifest_versions
-                                    .lock()
-                                    .unwrap()
-                                    .insert(expired.version);
-                            }
-                        }
-                    }
-                    future::ready(Ok(()))
-                })
+                    chunk.push(file);
+                }
+                if chunk.is_empty() {
+                    break;
+                }
+                Self::delete_chunk(
+                    chunk,
+                    store,
+                    Arc::clone(&execution),
+                    concurrency,
+                    &inspection.old_manifests,
+                    &cleanup_result,
+                    &undeleted_manifest_versions,
+                    candidate_file_limit,
+                    self.track_removed_manifests,
+                )
                 .await?;
+            }
 
             // Only after the objects are gone: a record that outlives its
             // manifest is retired by the next cleanup, the reverse is a lost
@@ -1975,8 +2137,9 @@ impl<'a> CleanupTask<'a> {
                     continue;
                 }
                 self.dataset
+                    .table_state
                     .commit_handler
-                    .forget_version(&self.dataset.base, *version, identity)
+                    .forget_version(&self.dataset.table_state.base, *version, identity)
                     .await?;
             }
 
@@ -1992,6 +2155,7 @@ impl<'a> CleanupTask<'a> {
                     })?;
                     if let Err(error) = self
                         .dataset
+                        .table_state
                         .object_store
                         .remove_empty_dirs(
                             root.clone(),
@@ -2047,385 +2211,443 @@ impl<'a> CleanupTask<'a> {
         Ok(cleanup_result)
     }
 
+    /// Deletes one batch of cleanup candidates.
+    ///
+    /// Manifests are deleted one at a time because a failed manifest delete must keep
+    /// its commit-handler record; every other kind goes through the store's bulk
+    /// delete, which providers may coalesce into a single request.
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_chunk(
+        chunk: Vec<CleanupFile>,
+        store: &ObjectStore,
+        execution: Arc<DeleteExecution>,
+        concurrency: usize,
+        old_manifests: &HashMap<Path, ExpiredManifest>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+        undeleted_manifest_versions: &Mutex<HashSet<u64>>,
+        candidate_file_limit: Option<usize>,
+        track_removed_manifests: bool,
+    ) -> Result<()> {
+        let (manifests, bulk): (Vec<_>, Vec<_>) = chunk
+            .into_iter()
+            .partition(|file| matches!(file.kind, CleanupFileKind::Manifest));
+
+        // Manifests always use a single-object delete so a failed delete keeps its
+        // commit-handler record. Small batches do the same: one request per path is no
+        // worse than a bulk request, and the per-path outcome is exact.
+        let mut singles = manifests;
+        let bulk = if bulk.len() < BULK_DELETE_MIN_FILES {
+            singles.extend(bulk);
+            Vec::new()
+        } else {
+            bulk
+        };
+
+        stream::iter(singles)
+            .map(|file| {
+                let execution = Arc::clone(&execution);
+                async move {
+                    Self::delete_single_file(
+                        file,
+                        store,
+                        &execution,
+                        old_manifests,
+                        cleanup_result,
+                        undeleted_manifest_versions,
+                        candidate_file_limit,
+                        track_removed_manifests,
+                    )
+                    .await
+                }
+            })
+            .buffer_unordered(concurrency)
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        if bulk.is_empty() {
+            return Ok(());
+        }
+
+        // Split the chunk into bulk-request-sized sub-batches. The chunk is sized at
+        // `concurrency * BULK_DELETE_BATCH_FILES`, so this yields at most `concurrency`
+        // sub-batches.
+        let mut sub_batches = Vec::with_capacity(bulk.len().div_ceil(BULK_DELETE_BATCH_FILES));
+        let mut current = Vec::with_capacity(BULK_DELETE_BATCH_FILES);
+        for file in bulk {
+            current.push(file);
+            if current.len() == BULK_DELETE_BATCH_FILES {
+                sub_batches.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            sub_batches.push(current);
+        }
+
+        stream::iter(sub_batches)
+            .map(|files| {
+                let execution = Arc::clone(&execution);
+                async move {
+                    Self::delete_bulk_batch(
+                        files,
+                        store,
+                        execution,
+                        cleanup_result,
+                        candidate_file_limit,
+                        track_removed_manifests,
+                    )
+                    .await
+                }
+            })
+            .buffer_unordered(concurrency)
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        Ok(())
+    }
+
+    /// Deletes one candidate with a single-object delete.
+    ///
+    /// A manifest's precise outcome decides whether its commit-handler record may be
+    /// retired, so manifests never go through the bulk path; small batches use this path
+    /// too because it reports each outcome exactly.
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_single_file(
+        file: CleanupFile,
+        store: &ObjectStore,
+        execution: &DeleteExecution,
+        old_manifests: &HashMap<Path, ExpiredManifest>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+        undeleted_manifest_versions: &Mutex<HashSet<u64>>,
+        candidate_file_limit: Option<usize>,
+        track_removed_manifests: bool,
+    ) -> Result<()> {
+        // Acquire concurrency before QPS so queued deletes cannot spend rate permits
+        // early and then start together when a slot opens.
+        let _permit = execution.permits.acquire().await.map_err(|error| {
+            Error::invalid_input(format!("cleanup delete semaphore closed: {error}"))
+        })?;
+        if let Some(limiter) = &execution.limiter {
+            let mut ticker = limiter.lock().await;
+            ticker.tick().await;
+        }
+        let outcome = match store.delete(&file.path).await {
+            Ok(()) => Ok(()),
+            // Cleanup lists first and deletes after, so a concurrent writer or a
+            // second cleanup can remove a path in between. Already gone is the
+            // outcome we wanted.
+            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) => Err(error),
+        };
+        let mut result = cleanup_result.lock().unwrap();
+        match outcome {
+            Ok(()) => result.record_file(&file, candidate_file_limit, track_removed_manifests),
+            // One transient failure must not discard a sweep over millions of objects.
+            // The file stays, is not counted as removed, and the next run finds it again
+            // by listing.
+            Err(error) => {
+                // Only the first is warned; a failing backend would otherwise emit a
+                // line per object.
+                if result.stats.failed_deletes == 0 {
+                    warn!(path = %file.path, error = %error,
+                          "failed to delete file; continuing and counting it");
+                } else {
+                    debug!(path = %file.path, error = %error, "failed to delete file");
+                }
+                result.stats.failed_deletes += 1;
+                if let Some(expired) = old_manifests.get(&file.path) {
+                    undeleted_manifest_versions
+                        .lock()
+                        .unwrap()
+                        .insert(expired.version);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes one sub-batch through the store's bulk delete and records each outcome.
+    async fn delete_bulk_batch(
+        files: Vec<CleanupFile>,
+        store: &ObjectStore,
+        execution: Arc<DeleteExecution>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+        candidate_file_limit: Option<usize>,
+        track_removed_manifests: bool,
+    ) -> Result<()> {
+        // One permit per bulk request keeps the shared delete concurrency bound across
+        // branches; the store coalesces the paths into one or more requests.
+        let _permit = execution.permits.acquire().await.map_err(|error| {
+            Error::invalid_input(format!("cleanup delete semaphore closed: {error}"))
+        })?;
+
+        let mut pending: HashMap<Path, CleanupFile> = files
+            .into_iter()
+            .map(|file| (file.path.clone(), file))
+            .collect();
+        let paths = pending.keys().cloned().collect::<Vec<_>>();
+
+        // The bulk API consumes a `'static` stream. Feed it owned paths and apply the
+        // path-rate limit as the store pulls them, so a batch cannot admit more paths
+        // than the configured rate.
+        let limiter_execution = Arc::clone(&execution);
+        let locations = stream::iter(paths)
+            .then(move |path| {
+                let execution = Arc::clone(&limiter_execution);
+                async move {
+                    if let Some(limiter) = &execution.limiter {
+                        let mut ticker = limiter.lock().await;
+                        ticker.tick().await;
+                    }
+                    Ok::<Path, object_store::Error>(path)
+                }
+            })
+            .boxed();
+
+        let mut results = store.delete_stream(locations);
+        let mut errors_without_path = 0u64;
+        let mut first_error: Option<object_store::Error> = None;
+        while let Some(outcome) = results.next().await {
+            match outcome {
+                Ok(path) => {
+                    if let Some(file) = pending.remove(&path) {
+                        cleanup_result.lock().unwrap().record_file(
+                            &file,
+                            candidate_file_limit,
+                            track_removed_manifests,
+                        );
+                    }
+                }
+                Err(error) => {
+                    // A path that is already gone is the outcome we wanted.
+                    if let object_store::Error::NotFound { path, .. } = &error {
+                        if let Ok(path) = Path::parse(path.as_str())
+                            && let Some(file) = pending.remove(&path)
+                        {
+                            cleanup_result.lock().unwrap().record_file(
+                                &file,
+                                candidate_file_limit,
+                                track_removed_manifests,
+                            );
+                        }
+                        continue;
+                    }
+                    errors_without_path += 1;
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+
+        // A whole-request failure comes back as one error and leaves every path of the
+        // request unresolved. Some stores also report per-path failures without the
+        // path. Counting the unresolved candidates is conservative and never
+        // under-counts failures.
+        let failed = (pending.len() as u64).max(errors_without_path);
+        if failed > 0 {
+            let mut result = cleanup_result.lock().unwrap();
+            if result.stats.failed_deletes == 0 {
+                match &first_error {
+                    Some(error) => warn!(
+                        count = failed,
+                        error = %error,
+                        "failed to delete files in a bulk delete; continuing and counting them"
+                    ),
+                    None => warn!(
+                        count = failed,
+                        "failed to delete files in a bulk delete; some paths were not reported by the store"
+                    ),
+                }
+            } else {
+                debug!(count = failed, "failed to delete files in a bulk delete");
+            }
+            result.stats.failed_deletes += failed;
+        }
+
+        Ok(())
+    }
+
+    async fn load_local_data_references(
+        &self,
+        inspection: &CleanupInspection,
+    ) -> Result<Option<LocalDataReferences>> {
+        let store = &self.dataset.table_state.object_store;
+        let data_dir = self.dataset.data_dir();
+        let Some(canonical_dir) = self
+            .canonical_local_data_dir
+            .get_or_try_init(|| store.canonicalize_local_path(&data_dir))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let base = &self.dataset.table_state.base;
+        let full_paths = inspection
+            .referenced_files
+            .data_paths
+            .iter()
+            .map(|path| {
+                (
+                    Arc::clone(store),
+                    Path::from_iter(base.parts().chain(path.parts())),
+                    false,
+                )
+            })
+            .chain(inspection.local_external_data.values().flat_map(|data| {
+                data.paths
+                    .iter()
+                    .map(|path| (Arc::clone(&data.store), path.clone(), true))
+            }))
+            .collect::<Vec<_>>();
+        let mut paths = stream::iter(full_paths)
+            .map(|(store, path, external)| async move {
+                let physical_path = store.canonicalize_local_path(&path).await?;
+                Ok::<_, Error>((physical_path, external))
+            })
+            .buffer_unordered(store.io_parallelism().max(1));
+        let mut retained = HashSet::new();
+        while let Some((physical_path, external)) = paths.try_next().await? {
+            if let Some(path) = physical_path {
+                if path.starts_with(canonical_dir) {
+                    retained.insert(path);
+                }
+            } else if external {
+                // Without this base's actual file location, it may alias a candidate.
+                warn!(
+                    "Skipping local data garbage collection because an external file is unresolved"
+                );
+                return Ok(None);
+            }
+        }
+        Ok(Some(LocalDataReferences {
+            canonical_dir: canonical_dir.clone(),
+            retained,
+        }))
+    }
+
     async fn cleanup_file_if_not_referenced(
         &self,
         obj_meta: ObjectMeta,
         maybe_in_progress: bool,
         inspection: &CleanupInspection,
+        local_data_references: &OnceCell<Option<LocalDataReferences>>,
     ) -> Result<Option<CleanupFile>> {
         let path = obj_meta.location;
-        let relative_path = remove_prefix(&path, &self.dataset.base);
-        let size_bytes = obj_meta.size;
-        if relative_path.as_ref().starts_with("_versions/.tmp") {
-            // This is a temporary manifest file.
-            //
-            // If the file is old (or the user has verified there are no writes in progress) then
-            // it must be leftover from a failed tx.
-            if maybe_in_progress {
-                return Ok(None);
-            } else {
-                return Ok(cleanup_file(
-                    path,
-                    CleanupFileKind::TemporaryManifest,
-                    true,
-                    size_bytes,
-                ));
-            }
-        }
-        if let Some(version) = staging_manifest_version(&relative_path) {
-            // Bulk manifest enumeration may fall back to object listing, which
-            // omits an external store's staging-shaped authoritative path.
-            if maybe_in_progress
-                || self
-                    .dataset
-                    .commit_handler
-                    .is_manifest_path_authoritative(
-                        &self.dataset.base,
-                        version,
-                        &path,
-                        self.dataset.object_store.inner.as_ref(),
-                    )
-                    .await?
-            {
-                return Ok(None);
-            }
-            return Ok(cleanup_file(
-                path,
-                CleanupFileKind::TemporaryManifest,
-                true,
-                size_bytes,
-            ));
-        }
-        if relative_path.as_ref().starts_with("_fri") {
-            // Row maps are referenced by map id (`_fri/<map_id>/...`) from
-            // tagged FRI entries, resolved in `resolve_frag_reuse_map_ids`.
-            // The same lifecycle as `_indices/`: kept while some retained
-            // manifest references the map; deletable immediately when only
-            // expiring manifests reference it; an unreferenced map (a failed
-            // commit's orphan, or one released by an already-expired history)
-            // ages past the unverified-retention threshold first, which also
-            // protects a just-written map whose commit has not landed yet.
-            if let Some(map_id) = relative_path.parts().nth(1) {
-                if inspection
-                    .referenced_files
-                    .frag_reuse_map_ids
-                    .contains(map_id.as_ref())
-                {
-                    return Ok(None);
-                } else if !maybe_in_progress {
-                    return Ok(cleanup_file(path, CleanupFileKind::Index, true, size_bytes));
-                } else if inspection
-                    .verified_files
-                    .frag_reuse_map_ids
-                    .contains(map_id.as_ref())
-                {
-                    return Ok(cleanup_file(
-                        path,
-                        CleanupFileKind::Index,
-                        false,
-                        size_bytes,
-                    ));
-                }
-            }
+        let relative_path = remove_prefix(&path, &self.dataset.table_state.base);
+        let Some(file) = ListedFile::classify(&relative_path) else {
+            return Ok(None);
+        };
+        if inspection.skip_local_data_gc
+            && matches!(
+                file.reference,
+                FileReference::DataFile(_) | FileReference::BlobSidecar { .. }
+            )
+        {
             return Ok(None);
         }
-        if relative_path.as_ref().starts_with("_indices") {
-            // Indices are referenced by UUID so we need to examine the UUID
-            // portion of the path.
-            if let Some(uuid) = relative_path.parts().nth(1) {
-                if inspection
-                    .referenced_files
-                    .index_uuids
-                    .contains(uuid.as_ref())
-                {
-                    return Ok(None);
-                } else if !maybe_in_progress {
-                    return Ok(cleanup_file(path, CleanupFileKind::Index, true, size_bytes));
-                } else if inspection
-                    .verified_files
-                    .index_uuids
-                    .contains(uuid.as_ref())
-                {
-                    return Ok(cleanup_file(
-                        path,
-                        CleanupFileKind::Index,
-                        false,
-                        size_bytes,
-                    ));
-                }
-            } else {
+        let is_referenced = match file.reference {
+            // Bulk manifest enumeration may fall back to object listing, which
+            // omits an external store's staging-shaped authoritative path.
+            FileReference::StagingManifest { version } if !maybe_in_progress => {
+                self.dataset
+                    .table_state
+                    .commit_handler
+                    .is_manifest_path_authoritative(
+                        &self.dataset.table_state.base,
+                        version,
+                        &path,
+                        self.dataset.table_state.object_store.inner.as_ref(),
+                    )
+                    .await?
+            }
+            _ => inspection.referenced_files.contains(&file.reference),
+        };
+        let is_verified = inspection.verified_files.contains(&file.reference);
+        let FileVerdict::Delete { unverified } =
+            FileVerdict::decide(is_referenced, is_verified, maybe_in_progress)
+        else {
+            return Ok(None);
+        };
+        let store = &self.dataset.table_state.object_store;
+        if matches!(file.reference, FileReference::DataFile(_)) && is_local_scheme(store.scheme()) {
+            let Some(canonical_path) = store.canonicalize_local_path(&path).await? else {
+                return Ok(None);
+            };
+            let Some(references) = local_data_references
+                .get_or_try_init(|| self.load_local_data_references(inspection).boxed())
+                .await?
+            else {
+                return Ok(None);
+            };
+            if references.retained.contains(&canonical_path) {
+                return Ok(None);
+            }
+            // The local listing follows symlinks. Only delete the entry at its real
+            // location within data/, so aliases cannot widen the cleanup scope or
+            // cause the same file to be deleted twice.
+            if relative_local_data_path(&references.canonical_dir, &canonical_path)?.as_ref()
+                != Some(&relative_path)
+            {
                 return Ok(None);
             }
         }
-        match path.extension() {
-            Some("lance") => {
-                if relative_path.as_ref().starts_with("data") {
-                    if inspection
-                        .referenced_files
-                        .data_paths
-                        .contains(&relative_path)
-                    {
-                        Ok(None)
-                    } else if !maybe_in_progress {
-                        Ok(cleanup_file(path, CleanupFileKind::Data, true, size_bytes))
-                    } else if inspection
-                        .verified_files
-                        .data_paths
-                        .contains(&relative_path)
-                    {
-                        Ok(cleanup_file(path, CleanupFileKind::Data, false, size_bytes))
-                    } else {
-                        Ok(None)
-                    }
-                } else {
-                    // If a .lance file isn't in the data directory we err on the side of leaving it alone
-                    Ok(None)
-                }
-            }
-            Some("blob") => {
-                if inspection
-                    .referenced_files
-                    .managed_blob_paths
-                    .contains(&relative_path)
-                {
-                    return Ok(None);
-                }
-                if !relative_path
-                    .parts()
-                    .next()
-                    .is_some_and(|part| is_managed_blob_directory(part.as_ref()))
-                {
-                    debug!(
-                        path = relative_path.as_ref(),
-                        "Will not garbage collect blob file because it does not follow convention"
-                    );
-                    return Ok(None);
-                }
-                if relative_path
-                    .parts()
-                    .next()
-                    .is_some_and(|part| part.as_ref() == "_blobs")
-                {
-                    let verified = inspection
-                        .verified_files
-                        .managed_blob_paths
-                        .contains(&relative_path);
-                    return if verified || !maybe_in_progress {
-                        Ok(cleanup_file(
-                            path,
-                            CleanupFileKind::Data,
-                            !verified,
-                            size_bytes,
-                        ))
-                    } else {
-                        Ok(None)
-                    };
-                }
-                // Blob v2 sidecar files are keyed by the data file stem:
-                //   data/{data_file_key}/{obfuscated_blob_id:032b}.blob
-                //
-                // These files are not referenced directly by the manifest.  Instead, treat them
-                // as referenced if their parent data file is referenced.
-                let mut parts = relative_path.parts();
-                let data_dir = parts.next();
-                let data_file_key = parts.next();
-                let blob_file = parts.next();
-                // Be conservative: only handle the expected 3-part layout.
-                if !matches!(data_dir, Some(dir) if dir.as_ref() == "data")
-                    || data_file_key.is_none()
-                    || blob_file.is_none()
-                {
-                    debug!(
-                        path = relative_path.as_ref(),
-                        "Will not garbage collect blob file because it does not follow convention"
-                    );
-                    return Ok(None);
-                }
-                if parts.next().is_some() {
-                    debug!(
-                        path = relative_path.as_ref(),
-                        "Will not garbage collect blob file because it does not follow convention"
-                    );
-                    return Ok(None);
-                }
-
-                let data_file_key = data_file_key.expect("checked is_some");
-                let Ok(parent_data_path) =
-                    Path::parse(format!("data/{}.lance", data_file_key.as_ref()))
-                else {
-                    debug!(
-                        path = relative_path.as_ref(),
-                        derived_parent = format!("data/{}.lance", data_file_key.as_ref()),
-                        "Will not garbage collect blob file because derived parent data file path is invalid"
-                    );
-                    return Ok(None);
-                };
-
-                if inspection
-                    .referenced_files
-                    .data_paths
-                    .contains(&parent_data_path)
-                {
-                    Ok(None)
-                } else if !maybe_in_progress {
-                    Ok(cleanup_file(path, CleanupFileKind::Data, true, size_bytes))
-                } else if inspection
-                    .verified_files
-                    .data_paths
-                    .contains(&parent_data_path)
-                    || inspection
-                        .verified_files
-                        .managed_blob_paths
-                        .contains(&relative_path)
-                {
-                    Ok(cleanup_file(path, CleanupFileKind::Data, false, size_bytes))
-                } else {
-                    Ok(None)
-                }
-            }
-            Some("manifest") => {
-                // We already scanned the manifest files
-                Ok(None)
-            }
-            Some("arrow") | Some("bin") => {
-                if relative_path.as_ref().starts_with("_deletions") {
-                    if inspection
-                        .referenced_files
-                        .delete_paths
-                        .contains(&relative_path)
-                    {
-                        Ok(None)
-                    } else if !maybe_in_progress {
-                        Ok(cleanup_file(
-                            path,
-                            CleanupFileKind::Deletion,
-                            true,
-                            size_bytes,
-                        ))
-                    } else if inspection
-                        .verified_files
-                        .delete_paths
-                        .contains(&relative_path)
-                    {
-                        Ok(cleanup_file(
-                            path,
-                            CleanupFileKind::Deletion,
-                            false,
-                            size_bytes,
-                        ))
-                    } else {
-                        Ok(None)
-                    }
-                } else {
-                    Ok(None)
-                }
-            }
-            Some("txn") => {
-                if relative_path.as_ref().starts_with(TRANSACTIONS_DIR) {
-                    if inspection
-                        .referenced_files
-                        .tx_paths
-                        .contains(&relative_path)
-                    {
-                        Ok(None)
-                    } else if !maybe_in_progress
-                        || inspection.verified_files.tx_paths.contains(&relative_path)
-                    {
-                        let unverified =
-                            !inspection.verified_files.tx_paths.contains(&relative_path);
-                        Ok(cleanup_file(
-                            path,
-                            CleanupFileKind::Transaction,
-                            unverified,
-                            size_bytes,
-                        ))
-                    } else {
-                        Ok(None)
-                    }
-                } else {
-                    Ok(None)
-                }
-            }
-            // Local writers stage files in their destination directory before renaming
-            // them. These temporary files are never referenced by a manifest, even
-            // when they are inside a referenced blob sidecar directory.
-            _ if relative_path.as_ref().starts_with("data/")
-                && path
-                    .filename()
-                    .is_some_and(|filename| filename.starts_with(".tmp"))
-                && !maybe_in_progress =>
-            {
-                Ok(cleanup_file(path, CleanupFileKind::Data, true, size_bytes))
-            }
-            _ => Ok(None),
-        }
+        Ok(Some(CleanupFile {
+            path,
+            kind: file.kind,
+            unverified,
+            size_bytes: obj_meta.size,
+        }))
     }
 
     async fn find_referenced_branches(&self) -> Result<Vec<(String, u64)>> {
         let current_branch_id = self.dataset.branch_identifier().await?;
         let all_branches = self.dataset.branches().list().await?;
-        let children = current_branch_id.collect_referenced_versions(&all_branches);
+        Ok(current_branch_id.collect_referenced_versions(&all_branches))
+    }
 
-        // Use a concurrent set to identify branches eligible for cleanup.
-        // The filter below preserves the original (branch_name, version) tuples.
-        let referenced_branches: DashSet<String> = DashSet::new();
-        let tasks: Vec<_> = children
-            .iter()
-            .map(|(branch_name, referenced_version)| {
-                let dataset = &self.dataset;
-                let referenced_branches = &referenced_branches;
-
-                async move {
-                    let manifest = async {
-                        let manifest_location = dataset
+    async fn expiring_branch_sources(
+        &self,
+        branches: &[(String, u64)],
+        expiry: &VersionExpiry,
+    ) -> Result<HashSet<u64>> {
+        let source_versions: HashSet<_> = branches.iter().map(|(_, version)| *version).collect();
+        let state = &self.dataset.table_state;
+        Ok(
+            try_join_all(source_versions.into_iter().map(|version| async move {
+                let manifest = if version == self.dataset.manifest.version {
+                    Ok(self.dataset.manifest.clone())
+                } else {
+                    async {
+                        let location = state
                             .commit_handler
                             .resolve_version_location(
-                                &dataset.base,
-                                *referenced_version,
-                                &dataset.object_store.inner,
+                                &state.base,
+                                version,
+                                &state.object_store.inner,
                             )
                             .await?;
-
-                        read_manifest(
-                            &dataset.object_store,
-                            &manifest_location.path,
-                            manifest_location.size,
-                        )
-                        .await
+                        read_manifest(&state.object_store, &location.path, location.size)
+                            .await
+                            .map(Arc::new)
                     }
-                    .await;
-                    match manifest {
-                        Ok(manifest) => {
-                            ensure_can_read_manifest(&manifest)?;
-                            ensure_can_write_manifest(&manifest)?;
-                            let (hard_expired, thinning_candidate) =
-                                self.cleanup_candidates(&manifest);
-                            if hard_expired || thinning_candidate.is_some() {
-                                referenced_branches.insert(branch_name.clone());
-                            }
-                        }
-                        Err(error) if error.is_not_found() => {
-                            // The source may be gone while descendants still use its files.
-                            // Scan their manifests before deleting any parent data.
-                            referenced_branches.insert(branch_name.clone());
-                        }
-                        Err(error) => return Err(error),
+                    .await
+                };
+                match manifest {
+                    Ok(manifest) => {
+                        ensure_can_read_manifest(&manifest)?;
+                        ensure_can_write_manifest(&manifest)?;
+                        Ok(expiry
+                            .is_old(manifest.version, manifest.timestamp())
+                            .then_some(version))
                     }
-                    Ok::<(), Error>(())
+                    Err(error) if error.is_not_found() => Ok(Some(version)),
+                    Err(error) => Err(error),
                 }
-            })
-            .collect();
-
-        try_join_all(tasks).await?;
-
-        // Filter children to only include branches that should be cleaned.
-        // The DashSet contains branch names found eligible during concurrent scan.
-        let referenced_branches = children
-            .iter()
-            .filter(|(branch_name, _)| referenced_branches.contains(branch_name))
-            .cloned()
-            .collect();
-        Ok(referenced_branches)
+            }))
+            .await?
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
     }
 
     async fn clean_referenced_branches(
@@ -2493,6 +2715,7 @@ impl<'a> CleanupTask<'a> {
         &self,
         inspection: CleanupInspection,
         referenced_branches: &[(String, u64)],
+        expiring_sources: &HashSet<u64>,
         removed_branch_manifests: &HashSet<Path>,
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
@@ -2505,14 +2728,18 @@ impl<'a> CleanupTask<'a> {
                 .try_filter(|location| {
                     future::ready(!removed_branch_manifests.contains(&location.path))
                 })
-                .try_for_each_concurrent(self.dataset.object_store.io_parallelism(), |location| {
-                    self.process_branch_referenced_manifests(
-                        &branch_location.path,
-                        location,
-                        *root_version_number,
-                        &inspection,
-                    )
-                })
+                .try_for_each_concurrent(
+                    self.dataset.table_state.object_store.io_parallelism(),
+                    |location| {
+                        self.process_branch_referenced_manifests(
+                            &branch_location.path,
+                            location,
+                            *root_version_number,
+                            expiring_sources.contains(root_version_number),
+                            &inspection,
+                        )
+                    },
+                )
                 .await?;
         }
         Ok(inspection.into_inner().unwrap())
@@ -2538,10 +2765,10 @@ impl<'a> CleanupTask<'a> {
             by_lineage
                 || may_be_same_location(
                     &registry,
-                    &self.dataset.object_store,
+                    &self.dataset.table_state.object_store,
                     base_params.storage_options(),
                     &base.path,
-                    &self.dataset.base,
+                    &self.dataset.table_state.base,
                 )
         };
         let own_root = (manifest.branch == own.branch).then_some(None);
@@ -2562,7 +2789,7 @@ impl<'a> CleanupTask<'a> {
     async fn branch_frag_reuse_parent_map_ids(
         &self,
         branch_root: &Path,
-        manifest: &Manifest,
+        snapshot: &Dataset,
         parent_base_ids: &BTreeSet<Option<u32>>,
         entry: &IndexMetadata,
     ) -> Result<Vec<String>> {
@@ -2575,56 +2802,22 @@ impl<'a> CleanupTask<'a> {
             .ok_or_else(|| Error::index("Index details is not for the fragment reuse index"))?;
         let content =
             crate::index::frag_reuse::extract_raw_frag_reuse_content(details, |file| async move {
-                let end = file
-                    .offset
-                    .checked_add(file.size)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| {
-                        Error::corrupt_file_named("FRI details", "external FRI range overflow")
-                    })?;
-                let (store, indices_dir) = match entry.base_id {
-                    None => (None, branch_root.clone().join(crate::dataset::INDICES_DIR)),
-                    Some(id) => {
-                        let base_path = manifest.base_paths.get(&id).ok_or_else(|| {
-                            Error::invalid_input(format!(
-                                "base_path id {} not found for index {}",
-                                id, entry.uuid
-                            ))
-                        })?;
-                        let path = base_path.extract_path(self.dataset.session.store_registry())?;
-                        let dir = if base_path.is_dataset_root {
-                            path.join(crate::dataset::INDICES_DIR)
-                        } else {
-                            path
-                        };
-                        let store = if parent_base_ids.contains(&Some(id)) {
-                            None
-                        } else {
-                            // Foreign bases are opened with default store
-                            // params; per-base credentials are not plumbed
-                            // through cleanup (see
-                            // <https://github.com/lance-format/lance/issues/6093>).
-                            Some(
-                                lance_io::object_store::ObjectStore::from_uri_and_params(
-                                    self.dataset.session.store_registry(),
-                                    &base_path.path,
-                                    &Default::default(),
-                                )
-                                .await?
-                                .0,
-                            )
-                        };
-                        (store, dir)
-                    }
+                let end = file.offset.checked_add(file.size).ok_or_else(|| {
+                    Error::corrupt_file_named("FRI details", "external FRI range overflow")
+                })?;
+                let directory = if entry.base_id.is_some() {
+                    snapshot.indice_files_dir(entry)?
+                } else {
+                    branch_root.clone().join(crate::dataset::INDICES_DIR)
                 };
-                let path = indices_dir
+                let store = snapshot.object_store(entry.base_id).await?;
+                let path = directory
                     .join(entry.uuid.to_string())
                     .join(file.path.as_str());
-                let store = store.as_deref().unwrap_or(&self.dataset.object_store);
                 store
                     .open(&path)
                     .await?
-                    .get_range(file.offset as usize..end)
+                    .get_range_u64(file.offset..end)
                     .await
                     .map_err(Error::from)
             })
@@ -2657,12 +2850,18 @@ impl<'a> CleanupTask<'a> {
         branch_root: &Path,
         location: ManifestLocation,
         referenced_version: u64,
+        inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<()> {
         // Read the index section before a checkout, which may finalize a detached
         // version and delete the staging copy this location names.
-        let (location, manifest_and_indexes) =
-            read_listed_manifest(&self.dataset.object_store, location, branch_root).await;
+        let (location, manifest_and_indexes) = read_listed_manifest(
+            &self.dataset.table_state.object_store,
+            location,
+            branch_root,
+            inspect_lineage,
+        )
+        .await;
         let (manifest, indexes) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             Err(error) if is_removed_detached_version(&location, branch_root, &error) => {
@@ -2675,7 +2874,8 @@ impl<'a> CleanupTask<'a> {
             }
             Err(error) => return Err(error),
         };
-        let managed_referenced = if manifest.has_managed_blobs() {
+        let manifest = Arc::new(manifest);
+        let managed_referenced = if inspect_lineage && manifest.has_managed_blobs() {
             let snapshot = self
                 .dataset
                 .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
@@ -2685,6 +2885,7 @@ impl<'a> CleanupTask<'a> {
         } else {
             false
         };
+        let snapshot = self.dataset.with_manifest_view(manifest.clone())?;
         let parent_base_ids = self.parent_base_ids(&manifest);
 
         // Resolve tagged FRI references into the parent before taking the
@@ -2700,7 +2901,7 @@ impl<'a> CleanupTask<'a> {
                 match self
                     .branch_frag_reuse_parent_map_ids(
                         branch_root,
-                        &manifest,
+                        &snapshot,
                         &parent_base_ids,
                         index,
                     )
@@ -2728,29 +2929,51 @@ impl<'a> CleanupTask<'a> {
             }
         }
 
+        let primary_data_dir = Path::from("data");
+        let base_data = self.base_data_references(&manifest, true).await?;
+        let external_local_bases: RoaringBitmap = base_data
+            .local_external_data
+            .iter()
+            .map(|((_, id), _)| *id)
+            .collect();
         let mut inspection = inspection.lock().unwrap();
-        let mut is_referenced = managed_referenced;
+        let mut is_referenced = managed_referenced || base_data.skip_local_data_gc;
+        inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
+        inspection.retain_external_local_data(base_data.local_external_data);
 
         for fragment in manifest.fragments.iter() {
             for file in fragment.referenced_lance_files() {
-                if parent_base_ids.contains(&file.base_id) {
-                    let full_data_path = self.dataset.data_dir().clone().join(file.path.as_str());
-                    let relative_data_path = remove_prefix(&full_data_path, &self.dataset.base);
+                let directory = file
+                    .base_id
+                    .and_then(|id| base_data.directories.get(&id))
+                    .or_else(|| {
+                        // A configured store has already resolved these directories
+                        // away from the parent. Only inspect possible file aliases.
+                        (parent_base_ids.contains(&file.base_id)
+                            && file
+                                .base_id
+                                .is_none_or(|id| !external_local_bases.contains(id)))
+                        .then_some(&primary_data_dir)
+                    });
+                if let Some(directory) = directory {
                     inspection
                         .referenced_files
                         .data_paths
-                        .insert(relative_data_path);
+                        .insert(directory.clone().join(file.path.as_str()));
                     is_referenced = true;
                 }
             }
-            if let Some(del_file) = fragment
-                .deletion_file
-                .as_ref()
-                .filter(|file| !file.is_inline())
+            if inspect_lineage
+                && let Some(del_file) = fragment
+                    .deletion_file
+                    .as_ref()
+                    .filter(|file| !file.is_inline())
                 && parent_base_ids.contains(&del_file.base_id)
             {
-                let deletion_path = deletion_file_path(&self.dataset.base, fragment.id, del_file);
-                let relative_del_path = remove_prefix(&deletion_path, &self.dataset.base);
+                let deletion_path =
+                    deletion_file_path(&self.dataset.table_state.base, fragment.id, del_file);
+                let relative_del_path =
+                    remove_prefix(&deletion_path, &self.dataset.table_state.base);
                 inspection
                     .referenced_files
                     .delete_paths
@@ -2778,7 +3001,7 @@ impl<'a> CleanupTask<'a> {
                 .insert(map_id);
             is_referenced = true;
         }
-        if is_referenced {
+        if inspect_lineage && is_referenced {
             inspection
                 .branch_referenced_versions
                 .insert(referenced_version);
@@ -2820,16 +3043,16 @@ fn create_delete_limiter(rate: Option<u64>) -> Option<tokio::sync::Mutex<tokio::
     })
 }
 
-/// The interval between delete permits for a `delete_rate_limit` of `rate` requests/s.
+/// The interval between delete permits for a `delete_rate_limit` of `rate` paths/s.
 ///
-/// One permit issues exactly one `delete`, so the interval is the reciprocal of the
-/// rate. Scaling it by a bulk-delete batch size would only be correct if a permit
-/// covered a whole batch; nothing coalesces paths into a single request, so doing so
-/// lets the limiter issue `batch_size` times the configured rate.
+/// One permit admits exactly one path, even when the store coalesces paths into a bulk
+/// request, so the interval is the reciprocal of the path rate. Scaling it by a
+/// bulk-delete batch size would let the limiter admit `batch_size` times the configured
+/// path rate.
 pub(crate) fn calculate_duration(rate: u64) -> Duration {
     let effective_rate = rate.max(1);
     info!(
-        "delete_rate_limit enabled: limit {} delete requests/sec",
+        "delete_rate_limit enabled: limit {} delete paths/sec",
         effective_rate
     );
     Duration::from_nanos(1_000_000_000u64.div_ceil(effective_rate).max(1))
@@ -2854,6 +3077,11 @@ fn validate_delete_rate_limit(rate: u64) -> Result<()> {
     Ok(())
 }
 
+/// Dataset-level cleanup filters and file-cleanup options.
+///
+/// This selects which manifests cleanup may consider and controls how files are
+/// removed. It is distinct from [`RetentionPolicy`], which describes ordered
+/// version expiry and thinning rules.
 #[derive(Clone, Debug)]
 pub struct CleanupPolicy {
     /// If not none, cleanup all versions before the specified timestamp.
@@ -2862,18 +3090,21 @@ pub struct CleanupPolicy {
     pub before_version: Option<u64>,
     /// If not none, cleanup only the specified versions.
     pub versions: Option<HashSet<u64>>,
-    /// If true, delete unverified data files even if they are recent
+    /// If true, delete files that no manifest references, such as the data,
+    /// transaction and deletion files of a failed commit, even if they are recent.
+    /// Only safe when no other operation is in progress on the dataset.
     pub delete_unverified: bool,
     /// If true, return an Error if a tagged version is old
     pub error_if_tagged_old_versions: bool,
     /// If clean the referenced branches
     pub clean_referenced_branches: bool,
-    /// Maximum number of delete requests per second. If None, no rate limiting is applied.
+    /// Maximum number of delete paths per second. If None, no rate limiting is applied.
     ///
     /// Use this to avoid hitting S3 (or other object store) request rate limits during
-    /// cleanup. Cleanup deletes one path per request, so this is also the number of
-    /// paths removed per second. For example, `Some(100)` limits deletions to 100
-    /// delete requests per second.
+    /// cleanup. Cleanup may coalesce paths into a bulk request (for example S3
+    /// `DeleteObjects`), so this bounds the paths removed per second; the HTTP request
+    /// rate can be lower. For example, `Some(100)` limits deletions to 100
+    /// delete paths per second.
     /// The budget is shared by this cleanup and all cascaded branches, ignoring
     /// their own rate settings. `None` leaves deletes unthrottled unless overridden.
     /// An explicit [`CleanupOperation::with_delete_rate_limit`] overrides this value.
@@ -2881,45 +3112,27 @@ pub struct CleanupPolicy {
 }
 
 impl CleanupPolicy {
-    /// True only when the listing alone proves this manifest is expired.
+    /// Whether this policy's manifest filters select `manifest`.
     ///
-    /// Timestamp policies require reading the logical commit time: storage clocks and
-    /// timestamp precision do not guarantee that object write time is an upper bound.
-    /// All version conditions must be satisfied, and at least one must be specified.
-    fn proven_expired(&self, version: u64) -> bool {
-        if self.before_timestamp.is_some()
-            || (self.before_version.is_none() && self.versions.is_none())
-        {
-            return false;
-        }
-        if let Some(before_version) = self.before_version
-            && version >= before_version
-        {
-            return false;
-        }
-        if let Some(versions) = self.versions.as_ref()
-            && !versions.contains(&version)
-        {
-            return false;
-        }
-        true
-    }
-
+    /// This checks only this policy's `before_timestamp`, `before_version` and
+    /// `versions` filters. It does not decide by itself whether cleanup may
+    /// remove a version: cleanup also protects the cleanup read version and later
+    /// versions, tagged versions and branch dependencies, and the optional
+    /// [`RetentionPolicy`] applies its own expiry and thinning rules.
+    ///
+    /// A policy with no filters matches every manifest.
     pub fn should_clean(&self, manifest: &Manifest) -> bool {
         self.before_timestamp
             .is_none_or(|timestamp| manifest.timestamp() < timestamp)
-            && self.matches_version_filters(manifest)
+            && self.matches_version_filters(manifest.version)
     }
 
-    fn matches_version_filters(&self, manifest: &Manifest) -> bool {
-        let mut should_clean = true;
-        if let Some(before_version) = self.before_version {
-            should_clean &= manifest.version < before_version;
-        }
-        if let Some(versions) = self.versions.as_ref() {
-            should_clean &= versions.contains(&manifest.version);
-        }
-        should_clean
+    fn matches_version_filters(&self, version: u64) -> bool {
+        self.before_version.is_none_or(|before| version < before)
+            && self
+                .versions
+                .as_ref()
+                .is_none_or(|versions| versions.contains(&version))
     }
 }
 
@@ -3018,11 +3231,11 @@ impl CleanupPolicyBuilder {
         self
     }
 
-    /// Limit the number of delete requests per second during cleanup.
+    /// Limit the number of delete paths per second during cleanup.
     ///
     /// By default (None), deletions run at full speed. Set this to a positive value to
     /// throttle deletions and avoid hitting object store request rate limits (e.g. S3 HTTP 503).
-    /// The request budget is shared with all cascaded branches, overriding their rate settings.
+    /// The path budget is shared with all cascaded branches, overriding their rate settings.
     ///
     /// # Errors
     ///
@@ -3102,7 +3315,7 @@ async fn cleanup_cascade_branch_run(
     operation.policy.clean_referenced_branches = false;
     operation.policy.error_if_tagged_old_versions = false;
     if action.deletes_files() {
-        info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&operation.dataset.uri);
+        info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&operation.dataset.table_state.uri);
     }
     CleanupTask::new_with_ignored_manifests(
         &operation,
@@ -3195,7 +3408,15 @@ async fn build_cleanup_operation<'a>(
                 });
             }
         };
-        let timestamp = utc_now() - TimeDelta::from_std(std_older_than).unwrap_or(TimeDelta::MAX);
+        let timestamp = TimeDelta::from_std(std_older_than)
+            .ok()
+            .and_then(|age| utc_now().checked_sub_signed(age))
+            .ok_or_else(|| Error::Cleanup {
+                message: format!(
+                    "lance.auto_cleanup.older_than={older_than:?} reaches past the earliest \
+                     representable timestamp"
+                ),
+            })?;
         builder = builder.before_timestamp(timestamp);
     }
     if let Some(retain_versions) = manifest.config.get("lance.auto_cleanup.retain_versions") {
@@ -3317,24 +3538,28 @@ mod tests {
         process::Command,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
     use super::*;
     use crate::blob::{BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, blob_field};
     use crate::dataset::blob::test_util::managed_blob_schema;
-    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::dataset::optimize::{
+        CompactionGroup, CompactionOptions, DefaultCompactionPlanner, compact_files,
+        execute_compaction_plan_with_output_bases,
+    };
     use crate::index::DatasetIndexExt;
     use crate::{
         dataset::transaction::{Operation, Transaction},
         dataset::{
-            AutoCleanupParams, CommitBuilder, DeleteBuilder, ReadParams, WriteMode, WriteParams,
-            builder::DatasetBuilder,
+            AutoCleanupParams, CommitBuilder, DeleteBuilder, InsertBuilder, ReadParams, WriteMode,
+            WriteParams, builder::DatasetBuilder,
         },
         index::vector::VectorIndexParams,
+        session::Session,
     };
-    use all_asserts::{assert_gt, assert_lt};
+    use all_asserts::assert_gt;
     use arrow::compute;
     use arrow_array::{
         Int32Array, RecordBatch, RecordBatchIterator, RecordBatchReader, UInt64Array,
@@ -3342,6 +3567,7 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use datafusion::common::assert_contains;
+    use futures::stream::BoxStream;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_index::IndexType;
@@ -3356,6 +3582,10 @@ mod tests {
     use mock_instant::thread_local::MockClock;
     use object_store::ObjectStoreExt;
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult,
+    };
     use rstest::rstest;
     use uuid::Uuid;
 
@@ -3372,6 +3602,9 @@ mod tests {
 
     mod branch_lineage;
 
+    #[cfg(unix)]
+    mod rooted_base_paths;
+
     #[rstest]
     #[case::zero(0)]
     #[case::above_limit(tokio::sync::Semaphore::MAX_PERMITS + 1)]
@@ -3380,6 +3613,43 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert_contains!(error.to_string(), "delete_concurrency");
         assert_contains!(error.to_string(), value.to_string());
+    }
+
+    #[rstest]
+    #[case::large(1_000_000)]
+    #[case::max(tokio::sync::Semaphore::MAX_PERMITS)]
+    #[tokio::test]
+    async fn test_cleanup_with_large_delete_concurrency(#[case] concurrency: usize) {
+        let test_dir = TempStrDir::default();
+        let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
+        let dataset = InsertBuilder::new(test_dir.as_str())
+            .execute(vec![rows.clone()])
+            .await
+            .unwrap();
+        let dataset = InsertBuilder::new(Arc::new(dataset))
+            .with_params(&WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            })
+            .execute(vec![rows])
+            .await
+            .unwrap();
+
+        let stats = dataset
+            .cleanup(
+                CleanupPolicyBuilder::default()
+                    .versions(vec![1])
+                    .unwrap()
+                    .build(),
+            )
+            .with_delete_concurrency(concurrency)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(stats.old_versions, 1);
+        assert_eq!(stats.failed_deletes, 0);
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
     }
 
     #[derive(Debug)]
@@ -3452,6 +3722,210 @@ mod tests {
                     Ok(meta)
                 }),
             );
+        }
+    }
+
+    /// Suffixes that select an outcome class in [`BulkDeleteStore`].
+    const BULK_ALREADY_GONE: &str = "-gone-";
+    const BULK_REJECTED: &str = "-rejected-";
+    const BULK_OMITTED: &str = "-omitted-";
+
+    #[derive(Debug)]
+    struct BulkDeleteObservations {
+        /// Paths carried by each delete request, in the order the requests are issued.
+        /// A single-object delete arrives as one request with one path.
+        batches: Mutex<Vec<usize>>,
+        /// Reject whole requests with one pathless error, as a provider outage does.
+        fail_whole_request: AtomicBool,
+        /// Inject the per-path rejection and omission classes, so a retry can finish.
+        inject_outcomes: AtomicBool,
+    }
+
+    impl BulkDeleteObservations {
+        fn new() -> Self {
+            Self {
+                batches: Mutex::new(Vec::new()),
+                fail_whole_request: AtomicBool::new(false),
+                inject_outcomes: AtomicBool::new(true),
+            }
+        }
+
+        fn batch_sizes(&self) -> Vec<usize> {
+            self.batches.lock().unwrap().clone()
+        }
+    }
+
+    /// A store whose bulk delete handles a whole batch as one request, like a
+    /// provider's `DeleteObjects`, including the outcome shapes cleanup must tolerate:
+    /// a key another writer removed, a rejected key, and a key the response omits even
+    /// though the request removed it.
+    #[derive(Debug)]
+    struct BulkDeleteStore {
+        inner: Arc<dyn object_store::ObjectStore>,
+        observations: Arc<BulkDeleteObservations>,
+        /// Cost of one delete operation: one path, or one whole batch.
+        latency: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for BulkDeleteStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            bytes: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, bytes, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        // `ObjectStoreExt::delete` routes a single delete through `delete_stream` with
+        // one path, so this override covers both shapes: one operation per call.
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            let inner = Arc::clone(&self.inner);
+            let observations = Arc::clone(&self.observations);
+            let latency = self.latency;
+            stream::once(async move {
+                let mut paths = Vec::new();
+                let mut outcomes = Vec::new();
+                let mut locations = locations;
+                while let Some(location) = locations.next().await {
+                    match location {
+                        Ok(path) => paths.push(path),
+                        // Keep an input error as that path's outcome rather than
+                        // dropping the rest of the batch.
+                        Err(error) => outcomes.push(Err(error)),
+                    }
+                }
+                observations.batches.lock().unwrap().push(paths.len());
+                tokio::time::sleep(latency).await;
+                if observations.fail_whole_request.load(Ordering::SeqCst) {
+                    return stream::once(async move {
+                        Err(object_store::Error::Generic {
+                            store: "BulkDeleteStore",
+                            source: "bulk delete request rejected".into(),
+                        })
+                    })
+                    .boxed();
+                }
+                let inject = observations.inject_outcomes.load(Ordering::SeqCst);
+                for path in paths {
+                    if inject && path.as_ref().contains(BULK_OMITTED) {
+                        // A provider may remove a key and still leave it out of the
+                        // response, so the caller sees no outcome for it.
+                        let _ = inner.delete(&path).await;
+                        continue;
+                    }
+                    if inject && path.as_ref().contains(BULK_REJECTED) {
+                        outcomes.push(Err(object_store::Error::Generic {
+                            store: "BulkDeleteStore",
+                            source: format!("bulk delete rejected {path}").into(),
+                        }));
+                        continue;
+                    }
+                    if inject && path.as_ref().contains(BULK_ALREADY_GONE) {
+                        // Another cleanup removed the key after the listing: the
+                        // removal is real and the report is not-found.
+                        let _ = inner.delete(&path).await;
+                        outcomes.push(Err(object_store::Error::NotFound {
+                            path: path.to_string(),
+                            source: "removed after the listing".into(),
+                        }));
+                        continue;
+                    }
+                    outcomes.push(match inner.delete(&path).await {
+                        Ok(()) => Ok(path),
+                        Err(error) => Err(error),
+                    });
+                }
+                stream::iter(outcomes).boxed()
+            })
+            .flatten()
+            .boxed()
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    impl std::fmt::Display for BulkDeleteStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "BulkDeleteStore({})", self.inner)
+        }
+    }
+
+    #[derive(Debug)]
+    struct BulkDeleteStoreWrapper {
+        observations: Arc<BulkDeleteObservations>,
+        latency: Duration,
+    }
+
+    impl WrappingObjectStore for BulkDeleteStoreWrapper {
+        fn wrap(
+            &self,
+            _storage_prefix: &str,
+            original: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(BulkDeleteStore {
+                inner: original,
+                observations: Arc::clone(&self.observations),
+                latency: self.latency,
+            })
+        }
+
+        fn wrap_paginated(
+            &self,
+            _store_prefix: &str,
+            _original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            None
         }
     }
 
@@ -3706,10 +4180,17 @@ mod tests {
             branch_name: &str,
             source_ref: V,
         ) -> Result<Dataset> {
-            let branch_ds = from_dataset
+            let branch = from_dataset
                 .create_branch(branch_name, source_ref, Some(self.os_params()))
                 .await?;
-            self.load_dataset(&branch_ds.uri).await
+            crate::utils::test::reopen_with_base_bindings(&branch)
+                .with_read_params(ReadParams {
+                    store_options: Some(self.os_params()),
+                    ..Default::default()
+                })
+                .with_branch(branch_name, Some(branch.version_id()))
+                .load()
+                .await
         }
 
         async fn count_files(&self) -> Result<FileCounts> {
@@ -3762,14 +4243,21 @@ mod tests {
         }
     }
 
+    /// Expiry for a task without retention rules, which needs no thinning anchor.
+    fn legacy_expiry(task: &CleanupTask<'_>) -> VersionExpiry {
+        VersionExpiry::new(&task.policy, None, utc_now(), None, task.read_version).unwrap()
+    }
+
     async fn write_dummy_index_artifact(dataset: &Dataset, uuid: Uuid) -> Result<()> {
         let index_dir = dataset.indices_dir().join(uuid.to_string());
         dataset
+            .table_state
             .object_store
             .as_ref()
             .put(&index_dir.clone().join("index.idx"), b"idx")
             .await?;
         dataset
+            .table_state
             .object_store
             .as_ref()
             .put(&index_dir.clone().join("auxiliary.idx"), b"aux")
@@ -3787,11 +4275,13 @@ mod tests {
             .join(staging_uuid.to_string())
             .join(format!("partial_{}", shard_uuid));
         dataset
+            .table_state
             .object_store
             .as_ref()
             .put(&shard_dir.clone().join("index.idx"), b"idx")
             .await?;
         dataset
+            .table_state
             .object_store
             .as_ref()
             .put(&shard_dir.clone().join("auxiliary.idx"), b"aux")
@@ -4083,9 +4573,9 @@ mod tests {
         assert_eq!(dataset.get_fragments().len(), 3);
         // Pause real descriptor reads so polling exposes exactly which scans own
         // permits, without timing assumptions or a production-only test hook.
-        dataset.object_store = Arc::new(ObjectStore::new(
+        dataset.table_state.object_store = Arc::new(ObjectStore::new(
             Arc::new(ThrottledStore::new(
-                dataset.object_store.inner.clone(),
+                dataset.table_state.object_store.inner.clone(),
                 ThrottleConfig {
                     wait_get_per_call: Duration::from_secs(3600),
                     ..Default::default()
@@ -4100,7 +4590,7 @@ mod tests {
             0,
             None,
         ));
-        old.object_store = dataset.object_store.clone();
+        old.table_state.object_store = dataset.table_state.object_store.clone();
         let operation = dataset.cleanup(CleanupPolicy::default());
         let task = CleanupTask::new(&operation, CleanupAction::Execute).unwrap();
         let independent = CleanupTask::new(&operation, CleanupAction::Execute).unwrap();
@@ -4239,6 +4729,13 @@ mod tests {
         let branches = task.find_referenced_branches().await.unwrap();
         assert_eq!(branches.len(), 2);
         assert_ne!(branches[0].1, branches[1].1);
+        assert_eq!(
+            task.expiring_branch_sources(&branches, &legacy_expiry(&task))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
         // A closed parent budget must stop the actual cascade before any child
         // can read descriptors. This avoids timing or scheduler assumptions.
         task.managed_scan_permits.close();
@@ -4253,7 +4750,7 @@ mod tests {
         assert!(reads.load(Ordering::SeqCst) > 0);
         assert_eq!(
             permits.available_permits(),
-            parent.object_store.io_parallelism()
+            parent.table_state.object_store.io_parallelism()
         );
         assert_eq!(parent.count_rows(None).await.unwrap(), 6);
         for name in ["first", "second"] {
@@ -4353,15 +4850,21 @@ mod tests {
             .data_dir()
             .join(dataset.manifest.fragments[0].files[0].path.as_str());
         let saved = dataset
+            .table_state
             .object_store
-            .inner
-            .get(&file)
+            .read_object(&file)
             .await
             .unwrap()
             .bytes()
             .await
             .unwrap();
-        dataset.object_store.inner.delete(&file).await.unwrap();
+        dataset
+            .table_state
+            .object_store
+            .inner
+            .delete(&file)
+            .await
+            .unwrap();
         let before = fixture.count_files().await.unwrap();
         let result = dataset
             .cleanup(CleanupPolicy {
@@ -4398,9 +4901,9 @@ mod tests {
         );
         assert_eq!(task.managed_scan_permits.available_permits(), 1);
         dataset
+            .table_state
             .object_store
-            .inner
-            .put(&file, saved.into())
+            .put_payload(&file, saved.into())
             .await
             .unwrap();
         assert!(
@@ -4420,47 +4923,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_unreferenced_data_files() {
-        // We should clean up data files that are only referenced
-        // by old versions.  This can happen, for example, due to
-        // an overwrite
-        let fixture = MockDatasetFixture::try_new().unwrap();
-        fixture.create_some_data().await.unwrap();
-        fixture.overwrite_some_data().await.unwrap();
-
-        MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
-
-        let before_count = fixture.count_files().await.unwrap();
-
-        let removed = fixture
-            .run_cleanup(utc_now() - TimeDelta::try_days(8).unwrap())
-            .await
-            .unwrap();
-
-        let after_count = fixture.count_files().await.unwrap();
-        assert_eq!(removed.old_versions, 1);
-        assert_eq!(removed.data_files_removed, 1);
-        assert_eq!(
-            removed.bytes_removed,
-            before_count.num_bytes - after_count.num_bytes
-        );
-
-        // There should be one less data file
-        assert_lt!(after_count.num_data_files, before_count.num_data_files);
-        // And one less manifest file
-        assert_lt!(
-            after_count.num_manifest_files,
-            before_count.num_manifest_files
-        );
-        assert_lt!(after_count.num_tx_files, before_count.num_tx_files);
-
-        assert_gt!(after_count.num_manifest_files, 0);
-        assert_gt!(after_count.num_data_files, 0);
-        // We should keep referenced tx files
-        assert_gt!(after_count.num_tx_files, 0);
-    }
-
-    #[tokio::test]
     async fn cleanup_ignores_old_manifest_removed_after_listing() {
         let fixture = MockDatasetFixture::try_new().unwrap();
         fixture.create_some_data().await.unwrap();
@@ -4468,14 +4930,20 @@ mod tests {
         let dataset = fixture.open().await.unwrap();
 
         let old_manifest = dataset
+            .table_state
             .commit_handler
-            .list_manifest_locations(&dataset.base, &dataset.object_store, false)
+            .list_manifest_locations(
+                &dataset.table_state.base,
+                &dataset.table_state.object_store,
+                false,
+            )
             .try_filter(|location| future::ready(location.version == 1))
             .try_next()
             .await
             .unwrap()
             .unwrap();
         dataset
+            .table_state
             .object_store
             .delete(&old_manifest.path)
             .await
@@ -4490,8 +4958,7 @@ mod tests {
             .process_manifest_file(
                 old_manifest,
                 &Mutex::new(CleanupInspection::default()),
-                &HashSet::new(),
-                &HashSet::new(),
+                &legacy_expiry(&cleanup),
                 false,
             )
             .await
@@ -4567,34 +5034,55 @@ mod tests {
         assert_eq!(removed.bytes_removed, explanation.stats.bytes_removed);
     }
 
+    /// The keep/delete rule is unit tested in `file_verdict`; this checks the listing
+    /// feeds it, and that manifests record each kind under the key its path maps to.
     #[tokio::test]
-    async fn every_removed_file_kind_contributes_its_bytes() {
-        // Each kind must contribute its size to `bytes_removed`, not merely increment its
-        // per-kind counter. Index files dominate some tables, so an undercount there makes
-        // cleanup look far less effective than it is; deletion and transaction files are
-        // individually small but numerous.
+    async fn cleanup_keeps_and_removes_every_file_kind() {
         let fixture = MockDatasetFixture::try_new().unwrap();
+        // The only data column is a vector, so deletes filter on the row id.
+        let delete_some_rows = async || {
+            let dataset = fixture.open().await.unwrap();
+            let fragment_id = dataset.manifest.fragments[0].id;
+            fixture
+                .delete_data(&format!("_rowid < {}", (fragment_id << 32) + 20))
+                .await
+                .unwrap();
+        };
         fixture.create_some_data().await.unwrap();
         fixture.create_some_index().await.unwrap();
-        // Produces a deletion file that the overwrite below then orphans. The only data
-        // column here is a vector, so delete on the row id instead.
-        fixture.delete_data("_rowid < 20").await.unwrap();
-        MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+        delete_some_rows().await;
         // Overwrite drops the index and the old fragments, leaving all of it unreferenced.
         fixture.overwrite_some_data().await.unwrap();
+        fixture.create_some_index().await.unwrap();
+        delete_some_rows().await;
+        let rows_before = fixture.count_rows().await.unwrap();
+        MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
 
         let before = fixture.count_files().await.unwrap();
         let removed = fixture.run_cleanup(utc_now()).await.unwrap();
         let after = fixture.count_files().await.unwrap();
 
-        assert_gt!(removed.index_files_removed, 0);
-        assert_gt!(removed.deletion_files_removed, 0);
-        assert_gt!(removed.transaction_files_removed, 0);
-        assert_gt!(removed.data_files_removed, 0);
-        assert_gt!(removed.old_versions, 0);
-        // The whole point: reported bytes match the storage delta exactly with every kind
-        // in the mix, so no kind is silently contributing zero.
+        assert_eq!(removed.old_versions, 5);
+        assert_eq!(removed.data_files_removed, 1);
+        // An IVF_PQ index stores two files: the index and its quantized storage.
+        assert_eq!(removed.index_files_removed, 2);
+        assert_eq!(removed.deletion_files_removed, 1);
+        assert_eq!(removed.transaction_files_removed, 5);
+        // Reported bytes match the storage delta exactly with every kind in the mix, so
+        // no kind is silently contributing zero.
         assert_eq!(removed.bytes_removed, before.num_bytes - after.num_bytes);
+        assert_eq!(
+            after,
+            FileCounts {
+                num_data_files: 1,
+                num_manifest_files: 1,
+                num_index_files: 2,
+                num_delete_files: 1,
+                num_tx_files: 1,
+                num_bytes: after.num_bytes,
+            }
+        );
+        assert_eq!(fixture.count_rows().await.unwrap(), rows_before);
     }
 
     #[rstest]
@@ -4761,41 +5249,6 @@ mod tests {
         assert!(data_dir.exists());
         assert!(retained_dir.exists());
         assert_eq!(in_progress_dir.exists(), should_preserve);
-    }
-
-    #[tokio::test]
-    async fn do_not_cleanup_newer_data() {
-        // Even though an old manifest is removed the data files should
-        // remain if they are still referenced by newer manifests
-        let fixture = MockDatasetFixture::try_new().unwrap();
-        fixture.create_some_data().await.unwrap();
-        MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
-        fixture.append_some_data().await.unwrap();
-        fixture.append_some_data().await.unwrap();
-
-        let before_count = fixture.count_files().await.unwrap();
-
-        // 3 versions
-        assert_eq!(before_count.num_data_files, 3);
-        assert_eq!(before_count.num_manifest_files, 3);
-
-        let before = utc_now() - TimeDelta::try_days(7).unwrap();
-        let removed = fixture.run_cleanup(before).await.unwrap();
-
-        let after_count = fixture.count_files().await.unwrap();
-
-        assert_eq!(removed.old_versions, 1);
-        assert_eq!(
-            removed.bytes_removed,
-            before_count.num_bytes - after_count.num_bytes
-        );
-
-        // The data files should all remain since they are referenced by
-        // the latest version
-        assert_eq!(after_count.num_data_files, 3);
-        // Only the oldest manifest file should be removed
-        assert_eq!(after_count.num_manifest_files, 2);
-        assert_eq!(after_count.num_tx_files, 2);
     }
 
     #[rstest]
@@ -4990,7 +5443,7 @@ mod tests {
         let fixture = MockDatasetFixture::try_new().unwrap();
         fixture.create_some_data().await.unwrap();
         let mut parent = fixture.open().await.unwrap();
-        let source_manifest = parent.manifest_location.path.clone();
+        let source_manifest = parent.table_state.manifest_location.path.clone();
         let child = fixture
             .create_branch_and_load(&mut parent, "child", (None, None))
             .await
@@ -5017,6 +5470,7 @@ mod tests {
             );
         } else {
             parent
+                .table_state
                 .object_store
                 .inner
                 .delete(&source_manifest)
@@ -5090,8 +5544,12 @@ mod tests {
 
     async fn clean_every_old_version(uri: &str) {
         let dataset = Dataset::open(uri).await.unwrap();
+        clean_every_old_version_in(&dataset).await;
+    }
+
+    async fn clean_every_old_version_in(dataset: &Dataset) {
         cleanup_old_versions(
-            &dataset,
+            dataset,
             CleanupPolicy {
                 before_version: Some(dataset.version_id()),
                 // The mocked clock puts every commit before the real file
@@ -5106,7 +5564,12 @@ mod tests {
 
     async fn assert_cleanup_keeps_branch_parent_objects(recorded: &str, cleaned: &str) {
         fork_branch_holding_parent_objects(recorded).await;
-        clean_every_old_version(cleaned).await;
+        let cleaner = DatasetBuilder::from_uri(cleaned)
+            .with_base_store_params(recorded, Default::default())
+            .load()
+            .await
+            .unwrap();
+        clean_every_old_version_in(&cleaner).await;
 
         let branch = Arc::new(
             Dataset::open(recorded)
@@ -5161,8 +5624,8 @@ mod tests {
         assert_cleanup_keeps_branch_parent_objects(uri.as_str(), &respelled).await;
     }
 
-    // Lance keeps a local path as spelled, but the filesystem follows the
-    // link, so both spellings commit to and list the branches of one dataset.
+    // Ordinary reads and cleanup resolve the caller's authorized path. A
+    // symlink spelling requires the caller to resolve it explicitly.
     #[cfg(unix)]
     #[rstest]
     #[case::branch_recorded_through_symlink("link", "dataset")]
@@ -5190,15 +5653,30 @@ mod tests {
         };
         std::fs::create_dir(spelling("dataset")).unwrap();
         std::os::unix::fs::symlink(spelling("dataset"), spelling("link")).unwrap();
-        assert_cleanup_keeps_branch_parent_objects(&spelling(recorded), &spelling(cleaned)).await;
+        if recorded == "link" || cleaned == "link" {
+            let parent = fork_branch_holding_parent_objects(&spelling("dataset")).await;
+            assert!(Dataset::open(&spelling("link")).await.is_err());
+            clean_every_old_version_in(&parent).await;
+            let branch = Arc::new(parent.checkout_branch("branch").await.unwrap());
+            assert_eq!(branch.scan().try_into_batch().await.unwrap().num_rows(), 1);
+            let values = branch.take_blobs_by_indices(&[0], "blob").await.unwrap();
+            assert_eq!(
+                values[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+                b"second"
+            );
+        } else {
+            assert_cleanup_keeps_branch_parent_objects(&spelling(recorded), &spelling(cleaned))
+                .await;
+        }
     }
 
     async fn data_objects(dataset: &Dataset) -> Vec<Path> {
-        let dirs =
-            ["data", "_deletions", "_indices", "_blobs"].map(|dir| dataset.base.clone().join(dir));
+        let dirs = ["data", "_deletions", "_indices", "_blobs"]
+            .map(|dir| dataset.table_state.base.clone().join(dir));
         dataset
+            .table_state
             .object_store
-            .read_dir_all(&dataset.base, None)
+            .read_dir_all(&dataset.table_state.base, None)
             .map_ok(|meta| meta.location)
             .try_filter(|path| future::ready(dirs.iter().any(|dir| path.prefix_matches(dir))))
             .try_collect()
@@ -5217,6 +5695,199 @@ mod tests {
         clean_every_old_version(uri.as_str()).await;
         let left = data_objects(&parent).await;
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[rstest]
+    #[case::direct_base(false, false)]
+    #[case::dataset_root(true, false)]
+    #[cfg_attr(unix, case::local_alias(false, true))]
+    #[tokio::test]
+    async fn cleanup_keeps_live_data_in_nested_base(
+        #[case] is_dataset_root: bool,
+        #[case] local_alias: bool,
+    ) {
+        let temp = TempStrDir::default();
+        let uri = format!("{}/table.lance", temp.as_str());
+        let nested = format!("{uri}/data/archive");
+        let data_dir = if is_dataset_root {
+            format!("{nested}/data")
+        } else {
+            nested.clone()
+        };
+        let base_uri = if local_alias {
+            format!("{}/archive-link", temp.as_str())
+        } else {
+            nested.clone()
+        };
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(
+                WriteParams::default()
+                    .with_initial_bases(vec![BasePath::new(
+                        7,
+                        base_uri.clone(),
+                        None,
+                        is_dataset_root,
+                    )])
+                    .with_target_bases(vec![7]),
+            ),
+        )
+        .await
+        .unwrap();
+
+        #[cfg(unix)]
+        if local_alias {
+            std::fs::create_dir_all(format!("{uri}/data")).unwrap();
+            std::fs::rename(&base_uri, &nested).unwrap();
+            std::os::unix::fs::symlink(&nested, &base_uri).unwrap();
+            assert!(dataset.scan().try_into_batch().await.is_err());
+        }
+        let file = &dataset.fragments()[0].files[0];
+        assert_eq!(file.base_id, Some(7));
+        let live_path = format!("{data_dir}/{}", file.path);
+        let orphan_path = format!("{data_dir}/orphan.lance");
+        assert!(std::path::Path::new(&live_path).is_file());
+        std::fs::write(&orphan_path, b"unreferenced").unwrap();
+
+        let stats = cleanup_old_versions(&dataset, expire_below(dataset.version_id(), true))
+            .await
+            .unwrap();
+        assert_eq!(stats.data_files_removed, 1);
+        assert!(!std::path::Path::new(&orphan_path).exists());
+        assert!(std::path::Path::new(&live_path).is_file());
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
+        if local_alias {
+            assert!(reopened.scan().try_into_batch().await.is_err());
+        } else {
+            assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
+        }
+
+        dataset
+            .create_branch("archive", dataset.version_id(), None)
+            .await
+            .unwrap();
+        let overwritten = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            Arc::new(dataset),
+            Some(WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        clean_every_old_version_in(&overwritten).await;
+        assert!(std::path::Path::new(&live_path).is_file());
+
+        #[cfg(unix)]
+        if local_alias {
+            std::fs::remove_file(&base_uri).unwrap();
+            std::fs::rename(&nested, &base_uri).unwrap();
+        }
+        let branch = crate::utils::test::reopen_with_base_bindings(&overwritten)
+            .with_branch("archive", None)
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(branch.scan().try_into_batch().await.unwrap(), batch);
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::base_registered_through_link(true, false)]
+    #[case::base_registered_through_real_path(false, false)]
+    #[case::link_outside_data(false, true)]
+    #[tokio::test]
+    async fn cleanup_keeps_compaction_output_listed_through_local_aliases(
+        #[case] use_link: bool,
+        #[case] outside_data: bool,
+    ) {
+        let temp = TempStrDir::default();
+        let uri = format!("{}/table.lance", temp.as_str());
+        let real = if outside_data {
+            format!("{}/archive", temp.as_str())
+        } else {
+            format!("{uri}/data/archive")
+        };
+        let link = format!("{uri}/data/archive-link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(format!("{uri}/data")).unwrap();
+        if use_link {
+            std::fs::create_dir(&link).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+        }
+
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                initial_bases: Some(vec![BasePath::new(
+                    7,
+                    if use_link { link.clone() } else { real.clone() },
+                    None,
+                    false,
+                )]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let group = CompactionGroup {
+            fragments: dataset.fragments().to_vec(),
+            output_clustering_id: None,
+            output_metadata: HashMap::new(),
+        };
+        let plan = DefaultCompactionPlanner::new(CompactionOptions {
+            target_rows_per_fragment: 4,
+            ..Default::default()
+        })
+        .unwrap()
+        .plan_groups_with_output_bases(&dataset, vec![(group, Some(7))])
+        .await
+        .unwrap()
+        .plan;
+        execute_compaction_plan_with_output_bases(&mut dataset, plan, None)
+            .await
+            .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        let file = &dataset.fragments()[0].files[0];
+        assert_eq!(file.base_id, Some(7));
+        let file_name = file.path.clone();
+        let live = std::path::Path::new(&real).join(&file_name);
+        if use_link {
+            std::fs::rename(std::path::Path::new(&link).join(&file_name), &live).unwrap();
+            std::fs::remove_dir(&link).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(dataset.scan().try_into_batch().await.is_err());
+        }
+        let orphan = format!("{uri}/data/orphan.lance");
+        assert!(live.is_file());
+        std::fs::write(&orphan, b"unreferenced").unwrap();
+
+        let stats = cleanup_old_versions(&dataset, expire_below(dataset.version_id(), true))
+            .await
+            .unwrap();
+        assert_eq!(stats.data_files_removed, 3);
+        assert!(!std::path::Path::new(&orphan).exists());
+        assert!(live.is_file());
+        if use_link {
+            std::fs::remove_file(&link).unwrap();
+            std::fs::create_dir(&link).unwrap();
+            std::fs::rename(&live, std::path::Path::new(&link).join(&file_name)).unwrap();
+        }
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
     }
 
     #[rstest]
@@ -5262,9 +5933,9 @@ mod tests {
             .unwrap();
 
         let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
-        Dataset::write(
+        let parent = Dataset::write(
             RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
-            uri.as_str(),
+            Arc::new(parent),
             Some(WriteParams {
                 mode: WriteMode::Overwrite,
                 ..Default::default()
@@ -5272,14 +5943,9 @@ mod tests {
         )
         .await
         .unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_in(&parent).await;
 
-        let branch = Dataset::open(uri.as_str())
-            .await
-            .unwrap()
-            .checkout_branch("branch")
-            .await
-            .unwrap();
+        let branch = parent.checkout_branch("branch").await.unwrap();
         let values = Arc::new(branch)
             .take_blobs_by_indices(&[0], "blob")
             .await
@@ -5289,27 +5955,56 @@ mod tests {
             payload
         );
 
-        let mut parent = Dataset::open(uri.as_str()).await.unwrap();
-        let receipt = parent.base.clone().join("_blobs").join("receipt.blob");
+        let mut parent = crate::utils::test::reopen_with_base_bindings(&parent)
+            .load()
+            .await
+            .unwrap();
+        let receipt = parent
+            .table_state
+            .base
+            .clone()
+            .join("_blobs")
+            .join("receipt.blob");
         parent.delete_branch("branch").await.unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_in(&parent).await;
         assert!(
-            !parent.object_store.exists(&receipt).await.unwrap(),
+            !parent
+                .table_state
+                .object_store
+                .exists(&receipt)
+                .await
+                .unwrap(),
             "cleanup retained {receipt}"
         );
     }
 
     #[rstest]
-    #[case::data_base(false)]
-    #[case::dataset_root(true)]
+    #[case::data_base(false, "file")]
+    #[case::dataset_root(true, "file")]
+    #[cfg_attr(target_os = "linux", case::data_base_direct(false, "file+direct"))]
+    #[cfg_attr(target_os = "linux", case::dataset_root_direct(true, "file+direct"))]
     #[tokio::test]
-    async fn cleanup_keeps_nested_root_added_on_child(#[case] is_dataset_root: bool) {
+    async fn cleanup_keeps_nested_root_added_on_child(
+        #[case] is_dataset_root: bool,
+        #[case] blob_scheme: &str,
+    ) {
+        // `file+direct` is opt-in, so the sessions must register it explicitly.
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        #[cfg(target_os = "linux")]
+        registry.insert(
+            "file+direct",
+            Arc::new(lance_io::object_store::providers::local::FileStoreProvider),
+        );
+        let session = Arc::new(Session::new(0, 0, registry));
         let uri = TempStrDir::default();
         let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
         let mut parent = Dataset::write(
             RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
             uri.as_str(),
-            None,
+            Some(WriteParams {
+                session: Some(session.clone()),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();
@@ -5326,7 +6021,7 @@ mod tests {
             .add_bases(
                 vec![BasePath::new(
                     7,
-                    blob_dir,
+                    format!("{blob_scheme}://{blob_dir}"),
                     Some("main".to_string()),
                     is_dataset_root,
                 )],
@@ -5349,10 +6044,11 @@ mod tests {
         let child = Arc::new(
             Dataset::write(
                 RecordBatchIterator::new([Ok(batch)], schema),
-                child.uri(),
+                Arc::new(child),
                 Some(WriteParams {
                     mode: WriteMode::Overwrite,
                     data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                    session: Some(session.clone()),
                     ..Default::default()
                 }),
             )
@@ -5366,31 +6062,44 @@ mod tests {
         );
         parent.update_config([("revision", "2")]).await.unwrap();
         parent.update_config([("revision", "3")]).await.unwrap();
-        clean_every_old_version(uri.as_str()).await;
-        let receipt = parent.base.clone().join("_blobs").join("receipt.blob");
+        let mut parent = DatasetBuilder::from_uri(uri.as_str())
+            .with_session(session.clone())
+            .with_base_store_params(format!("{blob_scheme}://{blob_dir}"), Default::default())
+            .load()
+            .await
+            .unwrap();
+        clean_every_old_version_in(&parent).await;
+        let receipt = parent
+            .table_state
+            .base
+            .clone()
+            .join("_blobs")
+            .join("receipt.blob");
         assert!(
-            parent.object_store.exists(&receipt).await.unwrap(),
-            "parent cleanup deleted a live blob registered only on its child"
-        );
-        let child = Arc::new(
-            Dataset::open(uri.as_str())
-                .await
-                .unwrap()
-                .checkout_branch("child")
+            parent
+                .table_state
+                .object_store
+                .exists(&receipt)
                 .await
                 .unwrap(),
+            "parent cleanup deleted a live blob registered only on its child"
         );
+        let child = Arc::new(parent.checkout_branch("child").await.unwrap());
         let blob = child.take_blobs_by_indices(&[0], "blob").await.unwrap();
         assert_eq!(
             blob[0].as_ref().unwrap().read().await.unwrap().as_ref(),
             b"receipt"
         );
 
-        let mut parent = Dataset::open(uri.as_str()).await.unwrap();
         parent.delete_branch("child").await.unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_in(&parent).await;
         assert!(
-            !parent.object_store.exists(&receipt).await.unwrap(),
+            !parent
+                .table_state
+                .object_store
+                .exists(&receipt)
+                .await
+                .unwrap(),
             "cleanup retained {receipt}"
         );
     }
@@ -5440,9 +6149,30 @@ mod tests {
         let (field, column) = values.finish().unwrap().into_parts();
         let schema = Arc::new(managed_blob_schema(vec![field]));
         let batch = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+        // The blob writer resolves existing bases through the open child handle,
+        // so bind the region there to avoid a live S3 region lookup.
+        let storage_options = HashMap::from([
+            ("region".to_string(), "us-east-1".to_string()),
+            ("aws_access_key_id".to_string(), "test".to_string()),
+            ("aws_secret_access_key".to_string(), "test".to_string()),
+        ]);
+        let child = DatasetBuilder::from_uri(uri.as_str())
+            .with_branch("child", Some(child.version_id()))
+            .with_base_store_params(
+                "s3://bucket-b/orders",
+                ObjectStoreParams {
+                    storage_options_accessor: Some(Arc::new(
+                        StorageOptionsAccessor::with_static_options(storage_options.clone()),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .load()
+            .await
+            .unwrap();
         Dataset::write(
             RecordBatchIterator::new([Ok(batch)], schema),
-            child.uri(),
+            Arc::new(child),
             Some(WriteParams {
                 mode: WriteMode::Overwrite,
                 data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
@@ -5455,11 +6185,15 @@ mod tests {
         parent.update_config([("revision", "3")]).await.unwrap();
 
         let parent = DatasetBuilder::from_uri(uri.as_str())
-            .with_storage_options(HashMap::from([
-                ("region".to_string(), "us-east-1".to_string()),
-                ("aws_access_key_id".to_string(), "test".to_string()),
-                ("aws_secret_access_key".to_string(), "test".to_string()),
-            ]))
+            .with_base_store_params(
+                "s3://bucket-b/orders",
+                ObjectStoreParams {
+                    storage_options_accessor: Some(Arc::new(
+                        StorageOptionsAccessor::with_static_options(storage_options),
+                    )),
+                    ..Default::default()
+                },
+            )
             .load()
             .await
             .unwrap();
@@ -5468,13 +6202,25 @@ mod tests {
         assert_eq!(foreign.store_prefix, "s3$bucket-b");
         assert!(!crate::dataset::blob::may_be_same_store(
             child.session.store_registry().as_ref(),
-            &parent.object_store,
+            &parent.table_state.object_store,
             foreign.scheme(),
             &foreign.store_prefix,
         ));
 
-        let receipt = parent.base.clone().join("_blobs").join("receipt.blob");
-        assert!(parent.object_store.exists(&receipt).await.unwrap());
+        let receipt = parent
+            .table_state
+            .base
+            .clone()
+            .join("_blobs")
+            .join("receipt.blob");
+        assert!(
+            parent
+                .table_state
+                .object_store
+                .exists(&receipt)
+                .await
+                .unwrap()
+        );
         cleanup_old_versions(
             &parent,
             CleanupPolicy {
@@ -5486,7 +6232,12 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            !parent.object_store.exists(&receipt).await.unwrap(),
+            !parent
+                .table_state
+                .object_store
+                .exists(&receipt)
+                .await
+                .unwrap(),
             "parent cleanup kept {receipt} for a root on {prefix}",
             prefix = foreign.store_prefix
         );
@@ -5743,21 +6494,32 @@ mod tests {
                 ..Default::default()
             };
             let registry = dataset.session.store_registry();
-            let (owner, owner_base) = ObjectStore::from_uri_and_params(
+            let owner_uri = "az://container@account-a.dfs.core.windows.net/orders";
+            let (owner, owner_base) = ObjectStore::from_uri_and_params_for_table(
                 registry,
-                "az://container/orders",
+                owner_uri,
                 &params.scoped_to_base(None),
             )
             .await
             .unwrap();
-            let mut dataset = dataset.with_object_store(owner, Some(params));
-            dataset.base = owner_base;
-            let base = BasePath::new(
-                7,
-                "az://container/orders".to_string(),
-                Some("other".to_string()),
-                false,
+            let mut dataset = dataset.with_object_store(owner.clone(), Some(params.clone()));
+            dataset.table_state.base = owner_base.clone();
+            dataset.table_state.uri = owner_uri.to_string();
+            dataset.refs = crate::dataset::refs::Refs::new(
+                owner,
+                dataset.commit_handler(),
+                crate::dataset::refs::BranchLocation {
+                    path: owner_base,
+                    uri: owner_uri.to_string(),
+                    branch: None,
+                },
             );
+            let base_uri = format!("az://container@{base_account}.dfs.core.windows.net/orders");
+            dataset.table_state.base_store_params = Some(Arc::new(HashMap::from([(
+                base_uri.clone(),
+                params.scoped_to_base(Some(7)).into_owned(),
+            )])));
+            let base = BasePath::new(7, base_uri, Some("other".to_string()), false);
             Arc::make_mut(&mut dataset.manifest)
                 .base_paths
                 .insert(7, base);
@@ -5795,10 +6557,10 @@ mod tests {
             let registry = parent.session.store_registry();
             assert!(!may_be_same_location(
                 registry.as_ref(),
-                &parent.object_store,
+                &parent.table_state.object_store,
                 parent.initial_storage_options(),
                 "../dataset",
-                &parent.base,
+                &parent.table_state.base,
             ));
             let task = CleanupTask::new(
                 &parent.cleanup(CleanupPolicy::default()),
@@ -5857,12 +6619,13 @@ mod tests {
             .versions_dir()
             .join(format!("d{detached_version}.manifest-{}", Uuid::new_v4()));
         dataset
+            .table_state
             .object_store
             .put(&staging_manifest, b"orphan")
             .await
             .unwrap();
         assert_eq!(
-            staging_manifest_version(&remove_prefix(&staging_manifest, &dataset.base)),
+            staging_manifest_version(&remove_prefix(&staging_manifest, &dataset.table_state.base)),
             Some(detached_version)
         );
 
@@ -5877,86 +6640,13 @@ mod tests {
 
         assert!(
             !dataset
+                .table_state
                 .object_store
                 .exists(&staging_manifest)
                 .await
                 .unwrap(),
             "cleanup retained a detached staging manifest"
         );
-    }
-
-    #[tokio::test]
-    async fn cleanup_old_index() {
-        let fixture = MockDatasetFixture::try_new().unwrap();
-        fixture.create_some_data().await.unwrap();
-        fixture.create_some_index().await.unwrap();
-        MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
-        fixture.overwrite_some_data().await.unwrap();
-
-        let before_count = fixture.count_files().await.unwrap();
-        // we store 2 files (index and quantized storage) for each index
-        assert_eq!(before_count.num_index_files, 2);
-        // Two user data files
-        assert_eq!(before_count.num_data_files, 2);
-        // Creating an index creates a new manifest so there are 3 total
-        assert_eq!(before_count.num_manifest_files, 3);
-
-        let before = utc_now() - TimeDelta::try_days(8).unwrap();
-        let removed = fixture.run_cleanup(before).await.unwrap();
-
-        let after_count = fixture.count_files().await.unwrap();
-        assert_eq!(removed.old_versions, 2);
-        assert_eq!(
-            removed.bytes_removed,
-            before_count.num_bytes - after_count.num_bytes
-        );
-
-        assert_eq!(after_count.num_index_files, 0);
-        assert_eq!(after_count.num_data_files, 1);
-        assert_eq!(after_count.num_manifest_files, 1);
-        assert_eq!(after_count.num_tx_files, 1);
-    }
-
-    #[tokio::test]
-    async fn clean_old_delete_files() {
-        let fixture = MockDatasetFixture::try_new().unwrap();
-        let mut data_gen = BatchGenerator::new().col(Box::new(
-            IncrementingInt32::new().named("filter_me".to_owned()),
-        ));
-
-        fixture.create_with_data(data_gen.batch(16)).await.unwrap();
-        fixture.append_data(data_gen.batch(16)).await.unwrap();
-        // This will keep some data from the appended file and should
-        // completely remove the first file
-        fixture.delete_data("filter_me < 20").await.unwrap();
-        MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
-        fixture.overwrite_data(data_gen.batch(16)).await.unwrap();
-        // This will delete half of the last fragment
-        fixture.delete_data("filter_me >= 40").await.unwrap();
-
-        let before_count = fixture.count_files().await.unwrap();
-        assert_eq!(before_count.num_data_files, 3);
-        assert_eq!(before_count.num_delete_files, 2);
-        assert_eq!(before_count.num_manifest_files, 5);
-
-        let before = utc_now() - TimeDelta::try_days(8).unwrap();
-        let removed = fixture.run_cleanup(before).await.unwrap();
-
-        let after_count = fixture.count_files().await.unwrap();
-        assert_eq!(removed.old_versions, 3);
-        assert_eq!(
-            removed.bytes_removed,
-            before_count.num_bytes - after_count.num_bytes
-        );
-
-        assert_eq!(after_count.num_data_files, 1);
-        assert_eq!(after_count.num_delete_files, 1);
-        assert_eq!(after_count.num_manifest_files, 2);
-        assert_eq!(after_count.num_tx_files, 2);
-
-        // Ensure we can still read the dataset
-        let row_count_after = fixture.count_rows().await.unwrap();
-        assert_eq!(row_count_after, 8);
     }
 
     #[tokio::test]
@@ -6055,7 +6745,7 @@ mod tests {
             .unwrap();
 
         let root_version = dataset.manifest.version;
-        let mut root_location = dataset.manifest_location.clone();
+        let mut root_location = dataset.table_state.manifest_location.clone();
         root_location.identity = Some("root-identity".to_string());
         let branch = fixture
             .create_branch_and_load(&mut dataset, "child", (None, None))
@@ -6082,10 +6772,15 @@ mod tests {
         )
         .unwrap();
         let referenced_branches = task.find_referenced_branches().await.unwrap();
+        let expiring_sources = task
+            .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task))
+            .await
+            .unwrap();
         let inspection = task
             .retain_branch_lineage_files(
                 CleanupInspection::default(),
                 &referenced_branches,
+                &expiring_sources,
                 &HashSet::new(),
             )
             .await
@@ -6100,8 +6795,7 @@ mod tests {
         task.process_manifest_file(
             root_location,
             &inspection,
-            &HashSet::new(),
-            &branch_versions,
+            &legacy_expiry(&task).with_branch_held(branch_versions),
             false,
         )
         .await
@@ -6124,6 +6818,122 @@ mod tests {
                 .data_paths
                 .contains(&overlay_path),
             "the inherited overlay must be promoted into the parent's keep set"
+        );
+    }
+
+    #[rstest]
+    #[case::child_inherits_base(false)]
+    #[case::grandchild_registers_base(true)]
+    #[tokio::test]
+    async fn cleanup_keeps_descendant_compaction_output_with_retained_source(
+        #[case] grandchild_registers_base: bool,
+    ) {
+        let directory = TempStrDir::default();
+        let uri = format!("{directory}/events.lance");
+        let rows = arrow_array::record_batch!(("id", Int32, [10, 20, 30, 40])).unwrap();
+        let mut main = Dataset::write(
+            RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut parent = if grandchild_registers_base {
+            main.create_branch("parent", main.version_id(), None)
+                .await
+                .unwrap()
+        } else {
+            main
+        };
+
+        let archive = object_store::local::LocalFileSystem::new()
+            .path_to_filesystem(&parent.data_dir().join("archive"))
+            .unwrap();
+        let archive_id = 7;
+        let base = BasePath::new(
+            archive_id,
+            archive.to_str().unwrap().to_owned(),
+            Some("archive_data".into()),
+            false,
+        );
+        if !grandchild_registers_base {
+            parent = Arc::new(parent)
+                .add_bases(vec![base.clone()], None)
+                .await
+                .unwrap();
+        }
+        let source_version = parent.version_id();
+        let mut child = parent
+            .create_branch("child", source_version, None)
+            .await
+            .unwrap();
+        let (mut writer, writer_name) = if grandchild_registers_base {
+            let grandchild = child
+                .create_branch("grandchild", child.version_id(), None)
+                .await
+                .unwrap();
+            (
+                Arc::new(grandchild)
+                    .add_bases(vec![base], None)
+                    .await
+                    .unwrap(),
+                "grandchild",
+            )
+        } else {
+            (child, "child")
+        };
+
+        let group = CompactionGroup {
+            fragments: writer.fragments().to_vec(),
+            output_clustering_id: None,
+            output_metadata: HashMap::new(),
+        };
+        let planner = DefaultCompactionPlanner::new(CompactionOptions {
+            target_rows_per_fragment: 4,
+            ..Default::default()
+        })
+        .unwrap();
+        let result = planner
+            .plan_groups_with_output_bases(&writer, vec![(group, Some(archive_id))])
+            .await
+            .unwrap();
+        execute_compaction_plan_with_output_bases(&mut writer, result.plan, None)
+            .await
+            .unwrap();
+        assert_eq!(writer.fragments().len(), 1);
+        let output = &writer.fragments()[0].files[0];
+        assert_eq!(output.base_id, Some(archive_id));
+        let live = archive.join(&output.path);
+        assert!(live.is_file());
+        let orphan = archive.join("unused.lance");
+        std::fs::write(&orphan, b"unreferenced").unwrap();
+
+        let operation = parent.cleanup(CleanupPolicy {
+            clean_referenced_branches: true,
+            ..expire_below(source_version, true)
+        });
+        let explanation = operation.explain().await.unwrap();
+        assert!(explanation.referenced_branches.is_empty());
+        assert_eq!(operation.execute().await.unwrap().data_files_removed, 1);
+        assert!(!orphan.exists());
+        assert!(live.is_file());
+
+        let reopened = parent.checkout_branch(writer_name).await.unwrap();
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), rows);
+        assert_eq!(
+            parent
+                .checkout_version(source_version)
+                .await
+                .unwrap()
+                .scan()
+                .try_into_batch()
+                .await
+                .unwrap(),
+            rows
         );
     }
 
@@ -6153,6 +6963,7 @@ mod tests {
             file_type: DeletionFileType::Bitmap,
             num_deleted_rows: Some(1),
             base_id: None,
+            path: None,
             inline: Some(encoded.into()),
         });
         let transaction = Transaction::new(
@@ -6195,10 +7006,15 @@ mod tests {
         let task = CleanupTask::new(&operation, CleanupAction::Execute).unwrap();
         let referenced_branches = task.find_referenced_branches().await.unwrap();
         assert!(referenced_branches.iter().any(|(name, _)| name == "child"));
+        let expiring_sources = task
+            .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task))
+            .await
+            .unwrap();
         let inspection = task
             .retain_branch_lineage_files(
                 CleanupInspection::default(),
                 &referenced_branches,
+                &expiring_sources,
                 &HashSet::new(),
             )
             .await
@@ -6265,7 +7081,7 @@ mod tests {
         )
         .unwrap();
         let inspection = task
-            .process_manifests(&HashSet::new(), CleanupInspection::default())
+            .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
             .await
             .unwrap();
         let kept: HashSet<&Path> = inspection
@@ -6280,27 +7096,6 @@ mod tests {
             kept.contains(&overlay_path),
             "the overlay's data file must be in the keep set, got {kept:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn dont_clean_index_data_files() {
-        // Indexes have .lance files in them that are not referenced
-        // by any fragment.  We need to make sure the cleanup routine
-        // doesn't over-zealously delete these
-        let fixture = MockDatasetFixture::try_new().unwrap();
-        MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
-        fixture.create_some_data().await.unwrap();
-        fixture.create_some_index().await.unwrap();
-
-        let before_count = fixture.count_files().await.unwrap();
-        let before = utc_now() - TimeDelta::try_days(8).unwrap();
-        let removed = fixture.run_cleanup(before).await.unwrap();
-        assert_eq!(removed.old_versions, 0);
-        assert_eq!(removed.bytes_removed, 0);
-
-        let after_count = fixture.count_files().await.unwrap();
-
-        assert_eq!(before_count, after_count);
     }
 
     #[tokio::test]
@@ -6488,18 +7283,25 @@ mod tests {
             .await
             .unwrap();
 
+        // Cleanup counts every object under the retired segment, including its
+        // staged coverage receipt, which is outside the manifest's file list.
+        let retired_files = dataset
+            .table_state
+            .object_store
+            .list(Some(dataset.indices_dir().join(seg_a.to_string())))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
         let removed = fixture
             .run_cleanup(utc_now() - TimeDelta::try_days(7).unwrap())
             .await
             .unwrap();
 
-        assert_eq!(
-            removed.index_files_removed,
-            index_a.files.as_ref().unwrap().len() as u64
-        );
+        assert_eq!(removed.index_files_removed, retired_files.len() as u64);
         assert!(!fixture.local_index_dir(seg_a).exists());
         assert!(
             !dataset
+                .table_state
                 .object_store
                 .as_ref()
                 .exists(
@@ -6514,6 +7316,7 @@ mod tests {
         );
         assert!(
             dataset
+                .table_state
                 .object_store
                 .as_ref()
                 .exists(
@@ -6528,6 +7331,7 @@ mod tests {
         );
         assert!(
             dataset
+                .table_state
                 .object_store
                 .as_ref()
                 .exists(
@@ -6616,6 +7420,7 @@ mod tests {
             .join("index.idx");
         assert!(
             !dataset
+                .table_state
                 .object_store
                 .as_ref()
                 .exists(&old_index_file)
@@ -6624,6 +7429,7 @@ mod tests {
         );
         assert!(
             dataset
+                .table_state
                 .object_store
                 .as_ref()
                 .exists(&current_index_file)
@@ -6662,6 +7468,7 @@ mod tests {
         assert!(!fixture.local_index_dir(built_segment_uuid).exists());
         assert!(
             !dataset
+                .table_state
                 .object_store
                 .as_ref()
                 .exists(
@@ -6677,6 +7484,7 @@ mod tests {
         );
         assert!(
             !dataset
+                .table_state
                 .object_store
                 .as_ref()
                 .exists(
@@ -6754,6 +7562,14 @@ mod tests {
         let mut fixture = MockDatasetFixture::try_new().unwrap();
         fixture.create_some_data().await.unwrap();
 
+        let expected = fixture
+            .open()
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap();
         // The failed write is newer than every manifest, so a retained-manifest
         // listing cutoff must not hide it from the age and policy checks.
         MockClock::set_system_time(TimeDelta::try_days(1).unwrap().to_std().unwrap());
@@ -6764,8 +7580,8 @@ mod tests {
         let before_count = fixture.count_files().await.unwrap();
         assert_eq!(before_count.num_data_files, 2);
         assert_eq!(before_count.num_manifest_files, 1);
-        // Only 1 txn file: the failed commit's txn file was already cleaned up.
-        assert_eq!(before_count.num_tx_files, 1);
+        // An absent manifest at write verification leaves its transaction for GC.
+        assert_eq!(before_count.num_tx_files, 2);
 
         let removed = fixture
             .run_cleanup_with_override(
@@ -6779,6 +7595,7 @@ mod tests {
         let after_count = fixture.count_files().await.unwrap();
         assert_eq!(removed.old_versions, 0);
         assert_eq!(removed.data_files_removed, 1);
+        assert_eq!(removed.transaction_files_removed, 1);
         assert_eq!(
             removed.bytes_removed,
             before_count.num_bytes - after_count.num_bytes
@@ -6787,35 +7604,22 @@ mod tests {
         assert_eq!(after_count.num_data_files, 1);
         assert_eq!(after_count.num_manifest_files, 1);
         assert_eq!(after_count.num_tx_files, 1);
-    }
-
-    #[tokio::test]
-    async fn dont_cleanup_in_progress_write() {
-        // We should not cleanup data files newer than our threshold as they might
-        // belong to in-progress writes
-
-        // For testing purposes we actually create these files with a failed write
-        // but the cleanup routine has no way of detecting this.  They should look
-        // just like an in-progress write.
-        let mut fixture = MockDatasetFixture::try_new().unwrap();
-        MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
-        fixture.create_some_data().await.unwrap();
-        fixture.block_commits();
-        assert!(fixture.append_some_data().await.is_err());
-
-        let before_count = fixture.count_files().await.unwrap();
-
-        let removed = fixture
-            .run_cleanup(utc_now() - TimeDelta::try_days(7).unwrap())
-            .await
-            .unwrap();
-
-        assert_eq!(removed.old_versions, 0);
-        assert_eq!(removed.bytes_removed, 0);
-        assert_eq!(removed.data_files_removed, 0);
-
-        let after_count = fixture.count_files().await.unwrap();
-        assert_eq!(before_count, after_count);
+        let surviving = fixture.open().await.unwrap();
+        assert_eq!(surviving.scan().try_into_batch().await.unwrap(), expected);
+        let live_transaction = surviving
+            .table_state
+            .base
+            .clone()
+            .join(TRANSACTIONS_DIR)
+            .join(surviving.manifest.transaction_file.as_deref().unwrap());
+        assert!(
+            surviving
+                .table_state
+                .object_store
+                .exists(&live_transaction)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -6950,6 +7754,163 @@ mod tests {
         );
     }
 
+    /// A coalesced bulk delete must report what it did: removed keys count as
+    /// removed, a key another writer removed still counts, and a rejected or
+    /// unreported key is a failure that a later sweep retries.
+    #[tokio::test]
+    async fn bulk_cleanup_counts_mixed_outcomes() {
+        let observations = Arc::new(BulkDeleteObservations::new());
+        let uri = format!("memory://{}", Uuid::new_v4());
+        let dataset = Dataset::write(
+            lance_datagen::gen_batch()
+                .col(
+                    "id",
+                    lance_datagen::array::step::<arrow_array::types::Int32Type>(),
+                )
+                .into_reader_rows(2.into(), 2.into()),
+            uri.as_str(),
+            Some(WriteParams {
+                store_params: Some(ObjectStoreParams {
+                    object_store_wrapper: Some(Arc::new(BulkDeleteStoreWrapper {
+                        observations: Arc::clone(&observations),
+                        latency: Duration::ZERO,
+                    })),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Every class is an unreferenced data file, and together they cross the bulk
+        // threshold, so one request carries the whole batch.
+        let data_dir = dataset.data_dir();
+        let mut removed_paths = Vec::new();
+        let mut unreported = Vec::new();
+        let mut rejected = Vec::new();
+        for (class, count) in [("ok", 110), ("gone", 5), ("rejected", 5), ("omitted", 5)] {
+            for index in 0..count {
+                let path = data_dir
+                    .clone()
+                    .join(format!("orphan-{class}-{index:03}.lance"));
+                dataset
+                    .table_state
+                    .object_store
+                    .put(&path, &[0u8; 64])
+                    .await
+                    .unwrap();
+                match class {
+                    "rejected" => rejected.push(path),
+                    "omitted" => unreported.push(path),
+                    _ => removed_paths.push(path),
+                }
+            }
+        }
+        let policy = || {
+            CleanupPolicyBuilder::default()
+                .before_timestamp(utc_now() + TimeDelta::try_days(1).unwrap())
+                .delete_unverified(true)
+                .build()
+        };
+
+        let removed = dataset
+            .cleanup(policy())
+            .with_delete_concurrency(2)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(removed.data_files_removed, removed_paths.len() as u64);
+        assert_eq!(removed.bytes_removed, 64 * removed_paths.len() as u64);
+        // A rejected key and a key the response never mentioned are both failures:
+        // an unknown outcome is not evidence of removal.
+        assert_eq!(
+            removed.failed_deletes,
+            (rejected.len() + unreported.len()) as u64
+        );
+        assert_eq!(observations.batch_sizes(), vec![125]);
+        for path in removed_paths.iter().chain(&unreported) {
+            assert!(
+                !dataset.table_state.object_store.exists(path).await.unwrap(),
+                "{path} survived"
+            );
+        }
+        for path in &rejected {
+            assert!(
+                dataset.table_state.object_store.exists(path).await.unwrap(),
+                "{path} was rejected but is gone"
+            );
+        }
+
+        // A retry with the rejections cleared finishes the sweep, so counting them as
+        // failures left the files discoverable.
+        observations.inject_outcomes.store(false, Ordering::SeqCst);
+        let retried = dataset
+            .cleanup(policy())
+            .with_delete_concurrency(2)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        // Only the rejected keys remain to delete; the unreported ones are already
+        // gone, so the retry converges instead of double counting them.
+        assert_eq!(retried.data_files_removed, rejected.len() as u64);
+        assert_eq!(retried.failed_deletes, 0);
+        assert_eq!(retried.bytes_removed, 64 * rejected.len() as u64);
+
+        // A request that fails as a whole reports no per-path outcome. Every path it
+        // carried is unresolved, so all of them are failures, not just the one error.
+        observations
+            .fail_whole_request
+            .store(true, Ordering::SeqCst);
+        let unreachable_paths = (0..120)
+            .map(|index| {
+                data_dir
+                    .clone()
+                    .join(format!("orphan-unreachable-{index:03}.lance"))
+            })
+            .collect::<Vec<_>>();
+        for path in &unreachable_paths {
+            dataset
+                .table_state
+                .object_store
+                .put(path, &[0u8; 64])
+                .await
+                .unwrap();
+        }
+        let unreachable = dataset
+            .cleanup(policy())
+            .with_delete_concurrency(2)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(unreachable.data_files_removed, 0);
+        assert_eq!(unreachable.bytes_removed, 0);
+        assert_eq!(unreachable.failed_deletes, 120);
+        for path in &unreachable_paths {
+            assert!(
+                dataset.table_state.object_store.exists(path).await.unwrap(),
+                "{path} was counted as failed but is gone"
+            );
+        }
+
+        observations
+            .fail_whole_request
+            .store(false, Ordering::SeqCst);
+        let recovered = dataset
+            .cleanup(policy())
+            .with_delete_concurrency(2)
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(recovered.data_files_removed, 120);
+        assert_eq!(recovered.failed_deletes, 0);
+    }
+
     #[tokio::test]
     async fn cleanup_rejects_retain_zero_versions() {
         let fixture = MockDatasetFixture::try_new().unwrap();
@@ -6978,13 +7939,21 @@ mod tests {
         fixture.overwrite_some_data().await.unwrap();
         let dataset = fixture.open().await.unwrap();
 
-        let _ = dataset.object_store.as_ref().io_stats_incremental();
+        let _ = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         let policy = CleanupPolicyBuilder::default()
             .retain_n_versions(&dataset, 2)
             .await
             .unwrap()
             .build();
-        let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+        let io_stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
 
         assert_eq!(policy.before_version, Some(2));
         assert_eq!(io_stats.read_bytes, 0);
@@ -7021,8 +7990,9 @@ mod tests {
             deleted
         } else {
             dataset
+                .table_state
                 .object_store
-                .remove_dir_all(dataset.base.clone())
+                .remove_dir_all(dataset.table_state.base.clone())
                 .await
                 .unwrap();
             dataset
@@ -7409,43 +8379,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proven_expired_refuses_to_guess() {
-        assert!(!CleanupPolicy::default().proven_expired(1));
-        let by_version = CleanupPolicy {
-            before_version: Some(10),
-            ..Default::default()
-        };
-        assert!(by_version.proven_expired(9));
-        assert!(!by_version.proven_expired(10));
-        assert!(!by_version.proven_expired(11));
-
-        let listed = CleanupPolicy {
-            versions: Some(HashSet::from([3, 4])),
-            ..Default::default()
-        };
-        assert!(listed.proven_expired(3));
-        assert!(!listed.proven_expired(5));
-        let combined = CleanupPolicy {
-            before_version: Some(4),
-            ..listed
-        };
-        assert!(combined.proven_expired(3));
-        assert!(!combined.proven_expired(4));
-        assert!(!combined.proven_expired(2));
-
-        let by_time = CleanupPolicy {
-            before_timestamp: Some(DateTime::from_timestamp(100, 0).unwrap()),
-            ..Default::default()
-        };
-        assert!(!by_time.proven_expired(1));
-        let combined = CleanupPolicy {
-            before_timestamp: by_time.before_timestamp,
-            ..combined
-        };
-        assert!(!combined.proven_expired(3));
-    }
-
     #[rstest]
     #[case::verifying_precision(false, 100)]
     #[case::skipping_precision(true, 100)]
@@ -7682,7 +8615,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(path, _)| path.prefix_matches(&child.base));
+                .any(|(path, _)| path.prefix_matches(&child.table_state.base));
             let enabled = child
                 .manifest
                 .config
@@ -7946,16 +8879,23 @@ mod tests {
         let current_manifest =
             Path::parse(format!("{}-{}", canonical_current_manifest, Uuid::new_v4())).unwrap();
         dataset
+            .table_state
             .object_store
             .copy(&canonical_current_manifest, &current_manifest)
             .await
             .unwrap();
         dataset
+            .table_state
             .object_store
             .delete(&canonical_current_manifest)
             .await
             .unwrap();
-        let current_manifest_size = dataset.object_store.size(&current_manifest).await.unwrap();
+        let current_manifest_size = dataset
+            .table_state
+            .object_store
+            .size(&current_manifest)
+            .await
+            .unwrap();
         store
             .put_if_exists(
                 "",
@@ -7967,12 +8907,14 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            staging_manifest_version(&remove_prefix(&current_manifest, &dataset.base)).is_some()
+            staging_manifest_version(&remove_prefix(&current_manifest, &dataset.table_state.base))
+                .is_some()
         );
         let orphan_manifest = dataset
             .versions_dir()
             .join(format!("999.manifest-{}", Uuid::new_v4()));
         dataset
+            .table_state
             .object_store
             .put(&orphan_manifest, b"orphan")
             .await
@@ -7981,7 +8923,7 @@ mod tests {
         // Version 1's object is already gone, as after a cleanup that stopped
         // before retiring records.
         let v1 = Path::parse(store.get("", 1).await.unwrap()).unwrap();
-        dataset.object_store.delete(&v1).await.unwrap();
+        dataset.table_state.object_store.delete(&v1).await.unwrap();
 
         cleanup_old_versions(
             &dataset,
@@ -7995,12 +8937,20 @@ mod tests {
 
         assert!(
             dataset
+                .table_state
                 .object_store
                 .exists(&current_manifest)
                 .await
                 .unwrap()
         );
-        assert!(!dataset.object_store.exists(&orphan_manifest).await.unwrap());
+        assert!(
+            !dataset
+                .table_state
+                .object_store
+                .exists(&orphan_manifest)
+                .await
+                .unwrap()
+        );
 
         let mut remaining: Vec<u64> = store.rows.lock().unwrap().keys().copied().collect();
         remaining.sort();
@@ -8393,42 +9343,145 @@ mod tests {
             assert!(fixture.list_fri_map_dirs().await.is_empty());
         }
 
-        /// D3 + D4: an unreferenced map (a failed commit's orphan) is kept
-        /// while young and collected once it ages past the unverified
-        /// retention threshold.
+        /// The action-based form of a stable-partition compaction: remove the
+        /// sources, add the destinations at their reserved ids, and record
+        /// `transition`'s mapping, with or without the source removals.
+        fn composite_compaction(
+            transition: &pb_fri::Transition,
+            destinations: &[Fragment],
+            remove_sources: bool,
+        ) -> Transaction {
+            use lance_table::transaction::action::{
+                Action, AddDataFile, AddFragment, AddFragmentParts, AppendFragReuseTransition,
+                CompositeOperation, FieldRef, Ref, RemoveFragment, UserStep,
+            };
+            let mut actions = Vec::new();
+            if remove_sources {
+                actions.extend(transition.sources.iter().map(|source| {
+                    Action::RemoveFragment(RemoveFragment::new_unchecked(
+                        Ref::Committed(source.id),
+                        false,
+                    ))
+                }));
+            }
+            for destination in destinations {
+                actions.push(Action::AddFragment(AddFragment::new_unchecked(
+                    AddFragmentParts {
+                        id: Ref::Committed(destination.id),
+                        physical_rows: destination.physical_rows.unwrap() as u64,
+                        row_id_meta: None,
+                        last_updated_at_version_meta: None,
+                        created_at_version_meta: None,
+                        data_change: false,
+                    },
+                )));
+                for file in &destination.files {
+                    actions.push(Action::AddDataFile(
+                        AddDataFile::try_new_unchecked(
+                            Ref::Committed(destination.id),
+                            lance_table::format::DataFile {
+                                fields: Arc::from([]),
+                                ..file.clone()
+                            },
+                            file.fields
+                                .iter()
+                                .copied()
+                                .map(FieldRef::Committed)
+                                .collect(),
+                            None,
+                            false,
+                        )
+                        .unwrap(),
+                    ));
+                }
+            }
+            actions.push(Action::AppendFragReuseTransition(
+                AppendFragReuseTransition::try_new_unchecked(
+                    transition
+                        .sources
+                        .iter()
+                        .map(|source| Ref::Committed(source.id))
+                        .collect(),
+                    destinations
+                        .iter()
+                        .map(|destination| Ref::Committed(destination.id))
+                        .collect(),
+                    transition.mapping.clone().unwrap(),
+                )
+                .unwrap(),
+            ));
+            Transaction::new(
+                0,
+                Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                    "compact", actions,
+                )])),
+                None,
+            )
+        }
+
+        /// A row map written for an action-based compaction whose commit
+        /// fails is collected like any other orphan once it ages out, while
+        /// the map a committed action-based history references stays.
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn orphan_map_ages_out() {
+        async fn orphan_map_of_a_failed_composite_commit_ages_out() {
             let fixture = MockDatasetFixture::try_new().unwrap();
-            let (dataset, committed_map_id) = make_tagged(&fixture).await;
+            let (dataset, _) = make_tagged(&fixture).await;
+            let mut dataset = dataset;
+            reserve_fragments(&mut dataset, 20).await;
 
-            // A row map written at day 10 whose commit never lands.
-            MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
-            let (orphan_transition, _) = reader_tests::prepare(&dataset).await;
-            let Some(pb_fri::transition::Mapping::StablePartition(mapping)) =
-                &orphan_transition.mapping
-            else {
-                unreachable!()
+            let (transition, destinations) =
+                reader_tests::prepare_partition(&dataset, &[10, 11], 30).await;
+            let committed_map_id = match &transition.mapping {
+                Some(pb_fri::transition::Mapping::StablePartition(mapping)) => {
+                    mapping.map_id.clone()
+                }
+                _ => unreachable!(),
             };
-            let orphan_map_id = mapping.map_id.clone();
-            let mut expected = vec![committed_map_id.clone(), orphan_map_id.clone()];
-            expected.sort();
-            assert_eq!(fixture.list_fri_map_dirs().await, expected);
+            let read_version = dataset.manifest.version;
+            let dataset = CommitBuilder::new(Arc::new(dataset))
+                .with_experimental_composite_operations(true)
+                .execute(Transaction {
+                    read_version,
+                    ..composite_compaction(&transition, &destinations, true)
+                })
+                .await
+                .unwrap();
 
-            // D3: unreferenced but young, kept.
+            MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+            let (orphan, orphan_destinations) =
+                reader_tests::prepare_partition(&dataset, &[30, 31], 50).await;
+            let orphan_map_id = match &orphan.mapping {
+                Some(pb_fri::transition::Mapping::StablePartition(mapping)) => {
+                    mapping.map_id.clone()
+                }
+                _ => unreachable!(),
+            };
+            let read_version = dataset.manifest.version;
+            CommitBuilder::new(Arc::new(dataset))
+                .with_experimental_composite_operations(true)
+                .execute(Transaction {
+                    read_version,
+                    ..composite_compaction(&orphan, &orphan_destinations, false)
+                })
+                .await
+                .unwrap_err();
+            assert!(fixture.list_fri_map_dirs().await.contains(&orphan_map_id));
+
+            // Young, so kept; old, so collected. The committed map stays.
             fixture
                 .run_cleanup(utc_now() + TimeDelta::try_seconds(1).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(fixture.list_fri_map_dirs().await, expected);
-
-            // D4: unreferenced and old, collected; the referenced map stays.
+            assert!(fixture.list_fri_map_dirs().await.contains(&orphan_map_id));
             MockClock::set_system_time(TimeDelta::try_days(20).unwrap().to_std().unwrap());
             fixture
                 .run_cleanup(utc_now() + TimeDelta::try_seconds(1).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(fixture.list_fri_map_dirs().await, vec![committed_map_id]);
+            let remaining = fixture.list_fri_map_dirs().await;
+            assert!(!remaining.contains(&orphan_map_id), "{remaining:?}");
+            assert!(remaining.contains(&committed_map_id), "{remaining:?}");
         }
 
         /// D5: reference resolution decodes external entry content too. The
@@ -8468,7 +9521,12 @@ mod tests {
                 .indices_dir()
                 .join(uuid.to_string())
                 .join("frag_reuse_details.binpb");
-            let mut writer = dataset.object_store.create(&details_path).await.unwrap();
+            let mut writer = dataset
+                .table_state
+                .object_store
+                .create(&details_path)
+                .await
+                .unwrap();
             use tokio::io::AsyncWriteExt;
             writer.write_all(&content).await.unwrap();
             writer.shutdown().await.unwrap();
@@ -8552,7 +9610,12 @@ mod tests {
             // An entry whose content an earlier release removed is skipped when
             // only detached versions carry it, and still disables `_fri`
             // collection when an attached version does.
-            dataset.object_store.delete(&details_path).await.unwrap();
+            dataset
+                .table_state
+                .object_store
+                .delete(&details_path)
+                .await
+                .unwrap();
             for attached in [false, true] {
                 let mut inspection = CleanupInspection::default();
                 inspection
@@ -8710,8 +9773,8 @@ mod tests {
 
         async fn stored_segments(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
             lance_table::io::manifest::read_manifest_indexes(
-                &dataset.object_store,
-                &dataset.manifest_location,
+                &dataset.table_state.object_store,
+                &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
             .await
@@ -8724,14 +9787,11 @@ mod tests {
         /// Draining through `optimize_indices` merge on a tagged table. A
         /// provenance-only segment still owning translated coverage is opened
         /// through the translating loader, so the merged file holds live
-        /// addresses. The merged segment commits the UNION of the selected
-        /// segments' stored bitmaps (provenance, retired sources included):
-        /// the tagged reader treats a segment's bitmap as provenance, stops
-        /// translating at a live fragment, and derives coverage of a
-        /// destination whenever every contributing source is present, so the
-        /// merged segment keeps the translated destination coverage instead
-        /// of degrading to scan fallback, and the transition it still names
-        /// stays retained.
+        /// addresses. The merged segment commits the live coverage its file
+        /// is written for (both destinations), so every holder of the
+        /// transition is merged into a segment that covers its destinations
+        /// directly, and the trim releases the transition while queries keep
+        /// answering through the index.
         ///
         /// A provenance-only segment whose translated coverage is fully taken
         /// over by siblings is excluded from the query listing by
@@ -8740,7 +9800,7 @@ mod tests {
         /// (`delta_drain_stages_partial_then_full`).
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn merge_keeps_translated_coverage_on_tagged_tables() {
+        async fn merge_commits_live_coverage_on_tagged_tables() {
             use lance_index::optimize::OptimizeOptions;
 
             let fixture = MockDatasetFixture::try_new().unwrap();
@@ -8757,40 +9817,40 @@ mod tests {
                 .await
                 .unwrap();
 
-            // One merged segment; its stored bitmap is provenance: the retired
-            // sources of the old segment plus the delta's direct coverage.
+            // One merged segment; its stored bitmap is the live coverage of
+            // the old segment (11) plus the delta's direct coverage (10).
             let merged = stored_segments(&dataset, "i_idx").await;
             assert_eq!(merged.len(), 1, "{merged:?}");
-            let stored = merged[0].fragment_bitmap.clone().unwrap();
-            assert!(
-                stored.contains(0) && stored.contains(1) && stored.contains(10),
-                "{stored:?}"
+            assert_eq!(
+                merged[0].fragment_bitmap.clone().unwrap(),
+                roaring::RoaringBitmap::from_iter([10u32, 11]),
             );
 
-            // The reader derives coverage of BOTH destinations from that
-            // provenance, so nothing falls back to scan.
+            // The reader derives coverage of BOTH destinations, so nothing
+            // falls back to scan.
             let derived = derived_coverage(&dataset, "i_idx").await;
             assert_eq!(
                 derived,
-                dataset.fragment_bitmap.as_ref().clone(),
+                dataset.table_state.fragment_bitmap.as_ref().clone(),
                 "the merged segment must answer for every live fragment"
             );
             assert_index_used(&dataset).await;
             assert_eq!(dataset.count_rows(None).await.unwrap(), all_rows);
             assert_eq!(counts_with_index(&dataset).await, scan_counts);
 
-            // Trim keeps the transition: the merged segment's provenance still
-            // names its sources and destination 11 has no direct coverage.
+            // Trim releases the transition: no segment names its sources and
+            // both destinations are covered directly.
             cleanup_frag_reuse_index(&mut dataset).await.unwrap();
             assert!(
                 dataset
                     .load_index_by_name(FRAG_REUSE_INDEX_NAME)
                     .await
                     .unwrap()
-                    .is_some(),
-                "the merged segment still depends on the transition"
+                    .is_none(),
+                "every holder of the transition was merged, so nothing needs it"
             );
             assert_eq!(stored_segments(&dataset, "i_idx").await.len(), 1);
+            assert_index_used(&dataset).await;
             assert_eq!(counts_with_index(&dataset).await, scan_counts);
         }
 
@@ -8798,13 +9858,13 @@ mod tests {
         /// destination must not strip the unselected sibling of its coverage.
         /// Two per-fragment segments S1 (fragment 0) and S2 (fragment 1) both
         /// contribute to destinations 10 and 11 after the recluster. Merging
-        /// S2 with newly appended data produces M whose provenance still names
-        /// fragment 1, so the reader keeps resolving 10 and 11 from {S1, M}.
-        /// With a `stored ∩ live` bitmap M would drop fragment 1 and S1 would
-        /// lose both destinations.
+        /// S2 alone would take its share of 10 and 11 from S1, so the merge
+        /// is declined: S1 and S2 stay as committed, the newly appended data
+        /// is indexed as its own segment, and the reader keeps resolving 10
+        /// and 11 from {S1, S2}.
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn merge_keeps_unselected_sibling_coverage_on_tagged_tables() {
+        async fn partial_merge_keeps_unselected_sibling_coverage_on_tagged_tables() {
             use lance_index::optimize::OptimizeOptions;
 
             let fixture = MockDatasetFixture::try_new().unwrap();
@@ -8816,6 +9876,10 @@ mod tests {
                 .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(0))
                 .unwrap()
                 .uuid;
+            let before: Vec<(uuid::Uuid, Option<roaring::RoaringBitmap>)> = segments
+                .iter()
+                .map(|s| (s.uuid, s.fragment_bitmap.clone()))
+                .collect();
 
             // New data so a one-segment merge has something to fold in.
             let appended = arrow_array::record_batch!(("i", Int32, [8, 9, 10, 11])).unwrap();
@@ -8839,12 +9903,38 @@ mod tests {
                 .unwrap();
 
             let after = stored_segments(&dataset, "i_idx").await;
-            assert_eq!(after.len(), 2, "{after:?}");
+            assert_eq!(after.len(), 3, "{after:?}");
             assert!(after.iter().any(|s| s.uuid == s1), "S1 was not selected");
-            // Both destinations are still derived for S1 and for the merged
-            // segment, and every live fragment is covered.
+            for (uuid, bitmap) in &before {
+                let kept = after.iter().find(|s| s.uuid == *uuid);
+                assert_eq!(
+                    kept.map(|s| &s.fragment_bitmap),
+                    Some(bitmap),
+                    "S1 and S2 stay as committed"
+                );
+            }
+            let added = after
+                .iter()
+                .find(|s| before.iter().all(|(uuid, _)| *uuid != s.uuid))
+                .unwrap();
+            let appended_fragments: roaring::RoaringBitmap = dataset
+                .fragments()
+                .iter()
+                .map(|f| f.id as u32)
+                .filter(|id| !(10..=11).contains(id))
+                .collect();
+            assert_eq!(
+                added.fragment_bitmap.as_ref(),
+                Some(&appended_fragments),
+                "the new segment covers the appended data alone"
+            );
+            // Both destinations are still derived for S1 and S2, and every
+            // live fragment is covered.
             let derived = dataset.load_indices().await.unwrap();
-            for segment in derived.iter().filter(|s| s.name == "i_idx") {
+            for segment in derived
+                .iter()
+                .filter(|s| s.name == "i_idx" && s.uuid != added.uuid)
+            {
                 let coverage = segment.fragment_bitmap.as_ref().unwrap();
                 assert!(
                     coverage.contains(10) && coverage.contains(11),
@@ -8854,7 +9944,7 @@ mod tests {
             }
             assert_eq!(
                 derived_coverage(&dataset, "i_idx").await,
-                dataset.fragment_bitmap.as_ref().clone()
+                dataset.table_state.fragment_bitmap.as_ref().clone()
             );
             assert_index_used(&dataset).await;
             assert_eq!(dataset.count_rows(None).await.unwrap(), all_rows);

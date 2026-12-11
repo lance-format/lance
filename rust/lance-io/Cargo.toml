@@ -26,6 +26,7 @@ arrow-schema.workspace = true
 async-trait.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
+aws-smithy-runtime-api = { version = "1", optional = true, features = ["client"] }
 byteorder.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -39,7 +40,7 @@ prost.workspace = true
 quick-xml = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, optional = true }
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -51,13 +52,18 @@ reqsign-file-read-tokio = { version = "3.0.3", optional = true }
 reqsign-google = { version = "3.0.3", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-io-uring = { workspace = true }
+libc.workspace = true
+io-uring.workspace = true
+
+# io-uring ships pre-generated Linux bindings only for 64-bit architectures.
+[target.'cfg(all(target_os = "linux", target_pointer_width = "32"))'.dependencies]
+io-uring = { workspace = true, features = ["bindgen"] }
 
 [target.'cfg(target_family = "unix")'.dependencies]
-nix = { version = "0.31.3", default-features = false, features = ["fs"] }
+nix = { version = "0.31.3", default-features = false, features = ["dir", "fs"] }
 
 [target.'cfg(target_family = "windows")'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
+windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [dev-dependencies]
 serde_json.workspace = true
@@ -93,7 +99,7 @@ gcp = [
     "dep:serde_json",
     "dep:quick-xml",
 ]
-aws = ["object_store/aws", "dep:aws-config", "dep:aws-credential-types", "dep:opendal", "opendal/services-s3", "dep:object_store_opendal", "dep:quick-xml"]
+aws = ["object_store/aws", "dep:aws-config", "dep:aws-credential-types", "dep:aws-smithy-runtime-api", "dep:opendal", "opendal/services-s3", "dep:object_store_opendal", "dep:quick-xml"]
 azure = ["object_store/azure", "dep:opendal", "opendal/services-azblob", "opendal/services-azdls", "dep:object_store_opendal", "dep:quick-xml"]
 oss = ["dep:opendal", "opendal/services-oss", "dep:object_store_opendal"]
 goosefs = [

@@ -128,6 +128,51 @@ Common analyzer options include:
 
 See [Tokenizers](tokenizer.md) for language models, code analysis, and token inspection with `lance.tokenize`.
 
+### Return identifiers from the index
+
+Use `covering_columns` when a row-level search regularly returns a few fields
+such as an external ID. The index stores those values alongside the postings.
+A search that needs only covered fields, the score, and optionally the row ID
+can skip fetching the winning rows from the data files.
+
+```python
+from lance.query import MatchQuery
+
+dataset.create_scalar_index("body", "FTS", covering_columns=["id", "category"])
+hits = dataset.to_table(
+    full_text_query=MatchQuery("format", "body"),
+    columns=["id", "_score"],
+    limit=10,
+)
+```
+
+Choose top-level scalar fields, including strings, integers, and binary IDs.
+Each field adds storage and build work. Queries load values for the fields they
+request. Small fields can stay in the session's index cache. A field that
+exceeds the available cache budget can still serve individual hits from the
+index when its pages support bounded point reads. Other page encodings,
+additional projected columns, postfilters, and rows outside index coverage
+can require reads from the table.
+
+With a finite DataFusion query memory pool, Lance can use a covered field
+only if the session's metadata cache already contains a verified binding for
+that field ID, the index's source snapshot, and the current table manifest.
+If a read-only session starts without that binding and always uses a finite
+pool, even a query projecting a single covered ID uses `Take` to fetch it
+from the table. Repeated queries still read the table, including after
+`prewarm_index` or with a larger index cache.
+
+Enabling `covering_columns` activates independent covering metadata for the
+dataset snapshot. Lance v14.0.3 and earlier releases that lack this feature
+cannot open that snapshot, even for an ordinary table scan. Before enabling
+it, upgrade every reader and writer that needs to open the new version.
+Earlier snapshots retain their original feature flags.
+
+On datasets with stable row IDs, a newly built FTS index stores physical row
+addresses (index version 4). Lance v15 can open a covered dataset version and
+answer searches by scanning the table. Current readers rank and fetch hits by
+physical row address and return stable row IDs when the query projects `_rowid`.
+
 ## Run Keyword Searches
 
 Results are ranked by BM25, with higher `_score` values indicating stronger matches. In Python and Rust, passing a query string searches all indexed text columns:
@@ -258,6 +303,82 @@ Combine metadata filtering in the same scan:
       }
     }
     ```
+
+## Select a Named Index
+
+A column can have several FTS indices with different analyzers or fragment coverage. Pin a logical index by name to choose which configuration the query uses. The name is a scan option shared by every query clause:
+
+=== "Python"
+
+    ```python
+    # The selected index supplies the field for a string query.
+    result = dataset.to_table(
+        full_text_query={"query": "train Boston", "index_name": "body_idx"}
+    )
+
+    # Typed queries use the same dictionary option.
+    result = dataset.to_table(
+        full_text_query={
+            "query": MatchQuery("train Boston", "body"),
+            "index_name": "body_idx",
+        }
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    let mut scanner = dataset.scan();
+    scanner.full_text_search(FullTextSearchQuery::new("train Boston".to_string()))?;
+    scanner.with_fts_index_name("body_idx")?;
+    let batches: Vec<RecordBatch> = scanner
+        .try_into_stream()
+        .await?
+        .try_collect()
+        .await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.FtsGlobalStatistics;
+    import org.lance.ipc.FtsQueryOptions;
+
+    FullTextQuery query = FullTextQuery.match("train Boston", "body");
+    FtsQueryOptions ftsOptions = FtsQueryOptions.builder().indexName("body_idx").build();
+    ScanOptions options = new ScanOptions.Builder().fullTextQuery(query, ftsOptions).build();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+
+    // Collect statistics for all committed segments of the same logical index.
+    FtsGlobalStatistics statistics = dataset.getFtsGlobalStatistics(query, ftsOptions);
+    ```
+
+    Calling `fullTextQuery(query)` clears a previous name on the builder. Copying `ScanOptions` preserves the name. The same options work with `AsyncScanner`.
+
+=== "SQL"
+
+    When `FtsQueryUDTF` is registered as `fts` and the dataset is registered with it as `articles`, pass the name in the options JSON:
+
+    ```sql
+    SELECT * FROM fts(
+        'articles',
+        '{"match": {"column": "body", "terms": "train Boston"}}',
+        '{"index_name": "body_idx"}'
+    );
+    ```
+
+    `HybridQueryUDTF` accepts the same `index_name` option for its FTS branch.
+
+All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.
+
+An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; `fast_search` skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage. Java's global statistics cover committed index segments and exclude unindexed rows.
+
+Without a name, Lance preserves its existing selection: the first compatible index in the dataset snapshot's metadata order, including indices with empty coverage. There is no preference for newer indices or greater coverage. Named selection applies to ordinary `Dataset` queries; MemWAL queries do not support this option.
 
 ## Phrase Queries
 
@@ -418,6 +539,12 @@ Use `BooleanQuery` and `Occur` when some clauses are required and others are for
 
 Set `fuzziness=None` for automatic fuzziness based on term length. Use `prefix_length` to require an exact prefix before edits are allowed.
 
+`max_expansions` bounds the total number of alternatives selected for one
+`MatchQuery`. A fuzzy `AND` with multiple required groups gives each group one
+alternative per round, starting with an exact term when one is present. For
+example, `get user name` needs at least three slots to match all three groups.
+Additional spellings of `get` can use slots left over by the other groups.
+
 ## Search Multiple Columns
 
 Use `MultiMatchQuery` when the best score from any column should win:
@@ -566,6 +693,8 @@ Appended rows remain searchable: Lance combines indexed search with unindexed sc
     ```
 
 After changing tokenizer or analyzer settings, rebuild the index with `create_scalar_index(..., replace=True)` so the entire dataset uses the new configuration. `optimize_indices()` adds new data to existing indexes; it does not change their analyzer settings.
+
+Upgrading Lance can also change the built-in stop words, such as the list that `icu` and `icu/split` use. If an index removes stop words with a built-in list (`remove_stop_words` is on and `custom_stop_words` is unset), rebuild it after such an upgrade even though its settings have not changed: call `create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)` with the same options the index was created with. `optimize_indices()` keeps the existing postings, and `retrain=True` applies only to vector indices. Until the index is rebuilt, rows indexed before the upgrade cannot be found through a word the new list no longer removes, while rows indexed after the upgrade and rows not yet indexed can. An AND or phrase query that contains such a word matches none of the older rows.
 
 For large builds, `num_workers` and `memory_limit` control build parallelism and memory. See [Performance Guide](performance.md#indexes) and the [FTS format specification](../format/index/scalar/fts.md) for resource and compatibility details.
 

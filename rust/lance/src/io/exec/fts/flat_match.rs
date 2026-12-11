@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
-use arrow::array::{AsArray, BooleanBuilder};
-use arrow_array::{Array, BooleanArray, OffsetSizeTrait};
-use arrow_schema::{DataType, SchemaRef};
+use arrow::array::BooleanBuilder;
+use arrow_array::{Array, BooleanArray};
+use arrow_schema::SchemaRef;
 use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -23,16 +23,21 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning
 use datafusion_physical_plan::metrics::BaselineMetrics;
 use futures::stream::{self};
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
+use lance_arrow::iter_str_array;
+use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::index::scalar::inverted::{
-    ResolvedFtsField, load_segment_details, load_segments, resolve_fts_field,
+    ResolvedFtsField, load_segment_details, load_segment_params, load_segments_with_index_name,
+    resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::row_addr_mask::apply_mask;
-use crate::io::exec::utils::{FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter};
+use crate::io::exec::utils::{
+    FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter, is_prefilter_union,
+    row_id_mask_to_row_addr_domain,
+};
 use lance_index::prefilter::FilterLoader;
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
@@ -41,17 +46,19 @@ use lance_index::scalar::inverted::query::{
     uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FlatBm25SearchOptions, MemBM25Scorer, build_global_bm25_scorer,
-    flat_bm25_search_stream_with_options_and_scorer, fts_schema,
+    DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, FtsIdentityDomain,
+    MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
+    flat_bm25_search_stream_with_fuzzy_and_scorer, fts_schema,
 };
 use tracing::instrument;
 
 use super::corpus::{SharedFtsScorer, SharedFtsScorerProducer};
 use super::query_tokens::{
     TokenizedQuery, default_text_tokenizer, fmt_tokenized_query, record_tokenized_query,
+    tokenizer_for_match_query_from_base,
 };
 use super::segments::{open_fts_segment, open_fts_segments};
-use super::selection::FtsIndexMetrics;
+use super::selection::{FtsIndexMetrics, validate_index_name};
 
 /// How a flat Match filter obtains each document from its input rows.
 ///
@@ -59,8 +66,8 @@ use super::selection::FtsIndexMetrics;
 /// pinned dataset schema by [`FlatMatchFilterExec::try_new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FtsFilterDocumentBinding {
-    /// A Utf8 or LargeUtf8 input column, possibly aliased from the logical query
-    /// field. Its name is literal and is not parsed as a source field path.
+    /// A Utf8, LargeUtf8, or Utf8View input column, possibly aliased from the
+    /// logical query field. Its name is literal and is not parsed as a source field path.
     Column(String),
     /// A source field path in the dataset schema. The input contains its complete
     /// root column; each row is retained if any derived document matches.
@@ -85,11 +92,15 @@ pub enum FtsFilterDocumentBinding {
 /// # use lance::{io::exec::fts::FlatMatchFilterExec, Result};
 /// # fn rebuild(exec: &FlatMatchFilterExec, decoded_input: Arc<dyn ExecutionPlan>)
 /// #     -> Result<FlatMatchFilterExec> {
-/// FlatMatchFilterExec::try_new(
+/// let mut rebuilt = FlatMatchFilterExec::try_new(
 ///     decoded_input, exec.dataset().clone(), exec.query().clone(),
 ///     exec.params().clone(), exec.document_binding(),
 ///     exec.preset_segments().map(|segments| segments.to_vec()),
-/// )
+/// )?;
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
+/// Ok(rebuilt)
 /// # }
 /// ```
 #[derive(Debug)]
@@ -105,6 +116,7 @@ pub struct FlatMatchFilterExec {
     /// uses the first segment's tokenizer, but the full list is preserved so
     /// the field round-trips through `with_new_children`.
     preset_segments: Option<Vec<IndexMetadata>>,
+    index_name: Option<String>,
     document_column: String,
     resolved_field: Option<ResolvedFtsField>,
 
@@ -117,6 +129,7 @@ struct FlatMatchFilterStreamOptions {
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     document_column: String,
     preset_segments: Option<Vec<IndexMetadata>>,
+    index_name: Option<String>,
     resolved_field: Option<ResolvedFtsField>,
     metrics_set: ExecutionPlanMetricsSet,
 }
@@ -178,6 +191,25 @@ impl DisplayAs for FlatMatchFilterExec {
 }
 
 impl FlatMatchFilterExec {
+    /// Select the tokenizer's logical index without widening the execution scope.
+    ///
+    /// An explicit segment list must agree with this name. Otherwise, the name
+    /// chooses the committed index that supplies the tokenizer. See [`Self`] for
+    /// a reconstruction example.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        let index_name = index_name.into();
+        validate_index_name(&index_name, self.preset_segments())?;
+        self.index_name = Some(index_name);
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for the existing selection rules.
+    /// Preserve it alongside [`Self::preset_segments`] during reconstruction.
+    pub fn index_name(&self) -> Option<&str> {
+        self.index_name.as_deref()
+    }
+
     /// Reconstruct a filter from portable document binding and decoded input.
     ///
     /// Resolved fields use the pinned dataset schema and require a complete root
@@ -201,9 +233,9 @@ impl FlatMatchFilterExec {
                 let field = input_schema.field_with_name(&column).map_err(|_| {
                     Error::invalid_input(format!("FTS filter input is missing column '{column}'"))
                 })?;
-                if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+                if !field.data_type().is_string() {
                     return Err(Error::invalid_input(format!(
-                        "FTS filter column '{column}' must be Utf8 or LargeUtf8, got {}",
+                        "FTS filter column '{column}' must be Utf8, LargeUtf8, or Utf8View, got {}",
                         field.data_type()
                     )));
                 }
@@ -261,9 +293,12 @@ impl FlatMatchFilterExec {
         dataset: &Dataset,
         column: &str,
         document_granularity: DocumentGranularity,
+        index_name: Option<&str>,
         metrics: &IndexMetrics,
     ) -> DataFusionResult<Box<dyn LanceTokenizer>> {
-        if let Some(segments) = load_segments(dataset, column, document_granularity).await? {
+        if let Some(segments) =
+            load_segments_with_index_name(dataset, column, document_granularity, index_name).await?
+        {
             let index_meta = segments.first().ok_or_else(|| {
                 DataFusionError::Execution(format!(
                     "FTS index for column {} has no segments",
@@ -315,6 +350,7 @@ impl FlatMatchFilterExec {
             tokenized_query: Arc::new(OnceLock::new()),
             params,
             preset_segments: None,
+            index_name: None,
             document_column,
             resolved_field: None,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -335,6 +371,7 @@ impl FlatMatchFilterExec {
             tokenized_query: Arc::new(OnceLock::new()),
             params,
             preset_segments: None,
+            index_name: None,
             document_column: resolved_field.root_column.clone(),
             resolved_field: Some(resolved_field),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -359,6 +396,7 @@ impl FlatMatchFilterExec {
             tokenized_query: Arc::new(OnceLock::new()),
             params,
             preset_segments: Some(segments),
+            index_name: None,
             document_column,
             resolved_field: None,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -381,23 +419,18 @@ impl FlatMatchFilterExec {
         self.preset_segments.as_deref()
     }
 
-    fn find_matches<O: OffsetSizeTrait>(
+    fn find_matches(
         text_col: &dyn Array,
         tokenizer: &mut Box<dyn LanceTokenizer>,
         query_tokens: &Tokens,
         operator: Operator,
     ) -> BooleanArray {
-        let text_col = text_col.as_string::<O>();
         let mut predicate = BooleanBuilder::with_capacity(text_col.len());
-        for idx in 0..text_col.len() {
+        for doc in iter_str_array(text_col) {
             predicate.append_value(
-                !text_col.is_null(idx)
-                    && document_matches_query(
-                        text_col.value(idx),
-                        tokenizer,
-                        query_tokens,
-                        operator,
-                    ),
+                doc.is_some_and(|doc| {
+                    document_matches_query(doc, tokenizer, query_tokens, operator)
+                }),
             );
         }
         predicate.finish()
@@ -415,6 +448,7 @@ impl FlatMatchFilterExec {
             tokenized_query,
             document_column,
             preset_segments,
+            index_name,
             resolved_field,
             metrics_set,
         } = options;
@@ -456,6 +490,7 @@ impl FlatMatchFilterExec {
                     &dataset,
                     &column,
                     document_granularity,
+                    index_name.as_deref(),
                     &metrics.index_metrics,
                 )
                 .await?
@@ -497,30 +532,18 @@ impl FlatMatchFilterExec {
                 let text_column = batch.column_by_name(&column).ok_or_else(|| {
                     DataFusionError::Execution(format!("Column {} not found in batch", column,))
                 })?;
-                let predicate = match text_column.data_type() {
-                    DataType::Utf8 => {
-                        Self::find_matches::<i32>(
-                            text_column,
-                            &mut tokenizer,
-                            &query_tokens,
-                            query_operator,
-                        )
-                    }
-                    DataType::LargeUtf8 => {
-                        Self::find_matches::<i64>(
-                            text_column,
-                            &mut tokenizer,
-                            &query_tokens,
-                            query_operator,
-                        )
-                    }
-                    _ => {
-                        return Err(DataFusionError::Execution(format!(
-                            "FTS document column {} is not a string; nested List inputs must be expanded before filtering",
-                            column,
-                        )));
-                    }
-                };
+                if !text_column.data_type().is_string() {
+                    return Err(DataFusionError::Execution(format!(
+                        "FTS document column {} is not a string; nested List inputs must be expanded before filtering",
+                        column,
+                    )));
+                }
+                let predicate = Self::find_matches(
+                    text_column.as_ref(),
+                    &mut tokenizer,
+                    &query_tokens,
+                    query_operator,
+                );
                 Ok(arrow::compute::filter_record_batch(&batch, &predicate)?)
             }
         });
@@ -571,6 +594,7 @@ impl ExecutionPlan for FlatMatchFilterExec {
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
             preset_segments: self.preset_segments.clone(),
+            index_name: self.index_name.clone(),
             document_column: self.document_column.clone(),
             resolved_field: self.resolved_field.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -595,6 +619,7 @@ impl ExecutionPlan for FlatMatchFilterExec {
                 tokenized_query: self.tokenized_query.clone(),
                 document_column: self.document_column.clone(),
                 preset_segments: self.preset_segments.clone(),
+                index_name: self.index_name.clone(),
                 resolved_field: self.resolved_field.clone(),
                 metrics_set: self.metrics.clone(),
             },
@@ -663,6 +688,9 @@ impl ExecutionPlan for FlatMatchFilterExec {
 ///             corpus, exec.document_granularity(), exec.document_column().to_owned(),
 ///         ),
 ///     }.with_candidate_filter(exec.candidate_filter().clone());
+///     if let Some(index_name) = exec.index_name() {
+///         rebuilt = rebuilt.with_index_name(index_name).ok()?;
+///     }
 ///     if let Some(scorer) = exec.base_scorer() {
 ///         rebuilt = rebuilt.with_base_scorer(scorer.clone());
 ///     }
@@ -681,11 +709,15 @@ pub struct FlatMatchQueryExec {
     /// Optional override for the BM25 scorer normally built locally inside
     /// `execute()`. See [`MatchQueryExec::with_base_scorer`].
     base_scorer: Option<Arc<MemBM25Scorer>>,
+    /// Optional canonical expanded vocabulary + corpus-wide BM25 scorer.
+    /// Mutually exclusive with `base_scorer`.
+    prepared_query: Option<Arc<PreparedBm25Query>>,
     /// Publishes the scorer extended with this flat branch's documents.
     shared_scorer: Option<Arc<SharedFtsScorer>>,
     /// Optional pre-resolved segment list. See
     /// [`MatchQueryExec::new_with_segments`].
     preset_segments: Option<Vec<IndexMetadata>>,
+    index_name: Option<String>,
     document_granularity: DocumentGranularity,
     document_column: String,
     schema: SchemaRef,
@@ -720,6 +752,25 @@ impl DisplayAs for FlatMatchQueryExec {
 }
 
 impl FlatMatchQueryExec {
+    /// Select the tokenizer's logical index without widening the execution scope.
+    ///
+    /// An explicit segment list must agree with this name. For a residual-only
+    /// scope, the name supplies tokenizer metadata without importing indexed
+    /// corpus statistics. See [`Self`] for a reconstruction example.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        let index_name = index_name.into();
+        validate_index_name(&index_name, self.preset_segments())?;
+        self.index_name = Some(index_name);
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for the existing selection rules.
+    /// Preserve it alongside [`Self::preset_segments`] during reconstruction.
+    pub fn index_name(&self) -> Option<&str> {
+        self.index_name.as_deref()
+    }
+
     pub fn new(
         dataset: Arc<Dataset>,
         query: MatchQuery,
@@ -748,7 +799,7 @@ impl FlatMatchQueryExec {
         document_granularity: DocumentGranularity,
         document_column: String,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -763,8 +814,10 @@ impl FlatMatchQueryExec {
             unindexed_input,
             candidate_filter: PreFilterSource::None,
             base_scorer: None,
+            prepared_query: None,
             shared_scorer: None,
             preset_segments: None,
+            index_name: None,
             document_granularity,
             document_column,
             schema,
@@ -773,7 +826,9 @@ impl FlatMatchQueryExec {
         }
     }
 
-    /// See [`super::MatchQueryExec::new_with_segments`].
+    /// See [`super::MatchQueryExec::new_with_segments`]. An empty selection adds
+    /// no indexed corpus statistics. It retains the snapshot's index tokenizer
+    /// configuration, or the default tokenizer when the column has no index.
     pub fn new_with_segments(
         dataset: Arc<Dataset>,
         query: MatchQuery,
@@ -805,7 +860,7 @@ impl FlatMatchQueryExec {
         document_granularity: DocumentGranularity,
         document_column: String,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -819,8 +874,10 @@ impl FlatMatchQueryExec {
             params,
             unindexed_input,
             base_scorer: None,
+            prepared_query: None,
             shared_scorer: None,
             preset_segments: Some(segments),
+            index_name: None,
             candidate_filter: PreFilterSource::None,
             document_granularity,
             document_column,
@@ -834,6 +891,15 @@ impl FlatMatchQueryExec {
     /// [`super::MatchQueryExec::with_base_scorer`].
     pub fn with_base_scorer(mut self, scorer: Arc<MemBM25Scorer>) -> Self {
         self.base_scorer = Some(scorer);
+        self.prepared_query = None;
+        self
+    }
+
+    /// Override flat fuzzy expansion and corpus scoring with a canonical
+    /// [`PreparedBm25Query`]; see [`super::MatchQueryExec::with_prepared_query`].
+    pub fn with_prepared_query(mut self, prepared: Arc<PreparedBm25Query>) -> Self {
+        self.prepared_query = Some(prepared);
+        self.base_scorer = None;
         self
     }
 
@@ -860,8 +926,10 @@ impl FlatMatchQueryExec {
             unindexed_input: self.unindexed_input.clone(),
             candidate_filter: self.candidate_filter.clone(),
             base_scorer: self.base_scorer.clone(),
+            prepared_query: self.prepared_query.clone(),
             shared_scorer: Some(scorer),
             preset_segments: self.preset_segments.clone(),
+            index_name: self.index_name.clone(),
             document_granularity: self.document_granularity,
             document_column: self.document_column.clone(),
             schema: self.schema.clone(),
@@ -925,8 +993,38 @@ impl FlatMatchQueryExec {
         self.base_scorer.as_ref()
     }
 
+    pub fn prepared_query(&self) -> Option<&Arc<PreparedBm25Query>> {
+        self.prepared_query.as_ref()
+    }
+
     pub fn preset_segments(&self) -> Option<&[IndexMetadata]> {
         self.preset_segments.as_deref()
+    }
+
+    /// Record `limit` in this node's params, keeping its input, candidate filter
+    /// and scorers. Flat matching still emits every match, since a later row may
+    /// score higher; the enclosing relevance `SortExec.fetch` makes the top-k cut.
+    pub fn with_limit(&self, limit: usize) -> Self {
+        let mut params = self.params.clone();
+        params.limit = Some(limit);
+        Self {
+            dataset: self.dataset.clone(),
+            query: self.query.clone(),
+            tokenized_query: self.tokenized_query.clone(),
+            params,
+            unindexed_input: self.unindexed_input.clone(),
+            candidate_filter: self.candidate_filter.clone(),
+            base_scorer: self.base_scorer.clone(),
+            prepared_query: self.prepared_query.clone(),
+            shared_scorer: self.shared_scorer.clone(),
+            preset_segments: self.preset_segments.clone(),
+            index_name: self.index_name.clone(),
+            document_granularity: self.document_granularity,
+            document_column: self.document_column.clone(),
+            schema: self.schema.clone(),
+            properties: self.properties.clone(),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
     }
 }
 
@@ -985,8 +1083,10 @@ impl ExecutionPlan for FlatMatchQueryExec {
             unindexed_input,
             candidate_filter,
             base_scorer: self.base_scorer.clone(),
+            prepared_query: self.prepared_query.clone(),
             shared_scorer: self.shared_scorer.clone(),
             preset_segments: self.preset_segments.clone(),
+            index_name: self.index_name.clone(),
             document_granularity: self.document_granularity,
             document_column: self.document_column.clone(),
             schema: self.schema.clone(),
@@ -1006,8 +1106,10 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let ds = self.dataset.clone();
         let candidate_filter = self.candidate_filter.clone();
         let preset_base_scorer = self.base_scorer.clone();
+        let preset_prepared_query = self.prepared_query.clone();
         let shared_scorer_producer = self.shared_scorer.clone().map(SharedFtsScorerProducer::new);
         let preset_segments = self.preset_segments.clone();
+        let index_name = self.index_name.clone();
         let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
         let metrics_clone = metrics.clone();
         let target_batch_size = context.session_config().batch_size();
@@ -1042,11 +1144,55 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let stream = stream::once(async move {
             let shared_scorer_producer = shared_scorer_producer;
             let result = async {
+                let is_fuzzy = uses_fuzzy_expansion(query.fuzziness);
                 let segments = match preset_segments {
                     Some(segments) => Some(segments),
-                    None => load_segments(&ds, &column, document_granularity).await?,
+                    None => {
+                        load_segments_with_index_name(
+                            &ds,
+                            &column,
+                            document_granularity,
+                            index_name.as_deref(),
+                        )
+                        .await?
+                    }
                 };
-                let (tokenizer, base_scorer) = match segments {
+                let (doc_tokenizer, query_tokenizer, opened_indices, base_scorer) = match segments {
+                    Some(segments) if segments.is_empty() => {
+                        // A residual-only distributed scope must not implicitly
+                        // open every committed segment. Read tokenizer metadata
+                        // from the pinned snapshot without constructing an index
+                        // or borrowing any of its document/term statistics.
+                        let doc_tokenizer = match load_segments_with_index_name(
+                            &ds,
+                            &column,
+                            document_granularity,
+                            index_name.as_deref(),
+                        )
+                        .await?
+                        {
+                            Some(metadata) => {
+                                let segment = metadata.first().ok_or_else(|| {
+                                    Error::internal("FTS tokenizer metadata has no segment")
+                                })?;
+                                load_segment_params(&ds, segment).await?.build()?
+                            }
+                            None => default_text_tokenizer(),
+                        };
+                        let mut query_tokenizer = tokenizer_for_match_query_from_base(
+                            doc_tokenizer.as_ref(),
+                            query.fuzziness,
+                        );
+                        let query_tokens =
+                            try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
+                        record_tokenized_query(&tokenized_query, &query_tokens);
+                        (
+                            doc_tokenizer,
+                            query_tokenizer,
+                            Vec::new(),
+                            preset_base_scorer.map(|scorer| (*scorer).clone()),
+                        )
+                    }
                     Some(segments) => {
                         let _details = load_segment_details(&ds, &column, &segments).await?;
                         let indices =
@@ -1058,11 +1204,17 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         let first_index = indices.first().ok_or(DataFusionError::Execution(
                             format!("FTS index for column {} has no segments", column),
                         ))?;
-                        let mut tokenizer = first_index.tokenizer();
-                        let query_tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
+                        let doc_tokenizer = first_index.tokenizer();
+                        let mut query_tokenizer = tokenizer_for_match_query_from_base(
+                            doc_tokenizer.as_ref(),
+                            query.fuzziness,
+                        );
+                        let query_tokens =
+                            try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
                         record_tokenized_query(&tokenized_query, &query_tokens);
                         let base_scorer = match preset_base_scorer {
-                            Some(scorer) => (*scorer).clone(),
+                            Some(scorer) => Some((*scorer).clone()),
+                            None if is_fuzzy || preset_prepared_query.is_some() => None,
                             None => {
                                 let scorer_start = std::time::Instant::now();
                                 let scorer = build_global_bm25_scorer(
@@ -1074,24 +1226,36 @@ impl ExecutionPlan for FlatMatchQueryExec {
                                 .boxed()
                                 .await?;
                                 metrics.record_scorer_build(scorer_start.elapsed());
-                                scorer
+                                Some(scorer)
                             }
                         };
-                        (tokenizer, Some(base_scorer))
+                        (doc_tokenizer, query_tokenizer, indices, base_scorer)
                     }
                     None => {
-                        let mut tokenizer = default_text_tokenizer();
-                        let query_tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
+                        let doc_tokenizer = default_text_tokenizer();
+                        let mut query_tokenizer = tokenizer_for_match_query_from_base(
+                            doc_tokenizer.as_ref(),
+                            query.fuzziness,
+                        );
+                        let query_tokens =
+                            try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
                         record_tokenized_query(&tokenized_query, &query_tokens);
-                        (tokenizer, preset_base_scorer.map(|s| (*s).clone()))
+                        (
+                            doc_tokenizer,
+                            query_tokenizer,
+                            Vec::new(),
+                            preset_base_scorer.map(|s| (*s).clone()),
+                        )
                     }
                 };
 
-                flat_bm25_search_stream_with_options_and_scorer(
+                flat_bm25_search_stream_with_fuzzy_and_scorer(
                     unindexed_input,
                     document_column,
                     query.terms,
-                    tokenizer,
+                    doc_tokenizer,
+                    query_tokenizer,
+                    &opened_indices,
                     base_scorer,
                     FlatBm25SearchOptions {
                         target_batch_size,
@@ -1101,15 +1265,21 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         document_granularity,
                         phrase_slop,
                     },
+                    FlatBm25FuzzyOptions {
+                        fuzziness: query.fuzziness,
+                        max_expansions: query.max_expansions,
+                        prefix_length: query.prefix_length,
+                        prepared_query: preset_prepared_query,
+                    },
                 )
                 .await
             }
             .await;
 
             match result {
-                Ok((stream, scorer)) => {
+                Ok((stream, scorer, prepared_query)) => {
                     if let Some(producer) = shared_scorer_producer {
-                        producer.publish(Arc::new(scorer));
+                        producer.publish_with_prepared(Arc::new(scorer), prepared_query);
                     }
                     // Candidate selection is deliberately inside this node: even
                     // an empty selection must not remove the corpus producer.
@@ -1122,18 +1292,31 @@ impl ExecutionPlan for FlatMatchQueryExec {
                             .await?
                         }
                         PreFilterSource::ScalarIndexQuery(input) => {
-                            Box::new(SelectionVectorToPrefilter(
-                                input.execute(partition, context)?,
-                            ))
+                            let already_row_id_domain = is_prefilter_union(&input);
+                            Box::new(
+                                SelectionVectorToPrefilter::new(
+                                    input.execute(partition, context)?,
+                                    ds.clone(),
+                                )
+                                .with_already_row_id_domain(already_row_id_domain),
+                            )
                             .load()
                             .await?
                         }
                         PreFilterSource::None => return Ok(stream),
                     };
+                    // Both sources finalize to the row-id domain every
+                    // `PreFilter` mask is expressed in, while this node emits
+                    // the row addresses the FTS path ranks on -- the same
+                    // translation `build_prefilter_in_domain` does for the
+                    // indexed sibling's masks.
+                    let mask = row_id_mask_to_row_addr_domain(&ds, mask).await?;
                     let schema = stream.schema();
                     let stream = stream.map(move |batch| {
                         let _timer = metrics.baseline_metrics.elapsed_compute().timer();
-                        apply_mask(&mask, batch?)
+                        // The mask was translated into the row-address space
+                        // above, which is what this node emits.
+                        apply_mask(&mask, batch?, ROW_ADDR)
                     });
                     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream))
                         as SendableRecordBatchStream)
@@ -1180,14 +1363,19 @@ impl ExecutionPlan for FlatMatchQueryExec {
 
 #[cfg(test)]
 mod tests {
+    mod empty_segments;
     mod filter_binding;
     use super::*;
     use crate::dataset::transaction::{Operation, TransactionBuilder};
     use crate::index::DatasetIndexExt;
     use crate::index::loading::DatasetIndexInternalExt;
+    use crate::index::scalar::inverted::load_segments;
     use crate::io::exec::fts::tests::StatsHolder;
     use crate::io::exec::utils::IndexMetrics;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+    use arrow_array::LargeStringArray;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use lance_datafusion::utils::PARTITIONS_SEARCHED_METRIC;
     use lance_index::metrics::NoOpMetricsCollector;
@@ -1233,15 +1421,13 @@ mod tests {
 
     #[test]
     fn test_flat_match_filter_find_matches_large_utf8() {
-        use arrow_array::LargeStringArray;
-
         let mut tokenizer = default_text_tokenizer();
         let query_tokens = try_collect_query_tokens("hello", &mut tokenizer).unwrap();
 
         let text_col =
             LargeStringArray::from(vec!["hello world", "no match here", "say hello there"]);
 
-        let result = FlatMatchFilterExec::find_matches::<i64>(
+        let result = FlatMatchFilterExec::find_matches(
             &text_col,
             &mut tokenizer,
             &query_tokens,
@@ -1302,6 +1488,7 @@ mod tests {
             &dataset,
             "text",
             DocumentGranularity::Row,
+            None,
             &metrics,
         )
         .await
@@ -1312,6 +1499,7 @@ mod tests {
             &dataset,
             "text",
             DocumentGranularity::Row,
+            None,
             &metrics,
         )
         .await
@@ -1384,5 +1572,382 @@ mod tests {
             .unwrap();
         let analysis = analyze_scanner.analyze_plan().await.unwrap();
         assert!(analysis.contains(PARTITIONS_SEARCHED_METRIC));
+    }
+
+    #[tokio::test]
+    async fn test_flat_match_query_exec_fuzzy_matches_indexed_scores() {
+        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, Operator};
+        use std::collections::BTreeMap;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])),
+                Arc::new(StringArray::from(vec![
+                    "aapa foo",
+                    "abpa bar",
+                    "acpa baz",
+                    "alpha beta",
+                    "alpa beta",
+                    "unrelated doc",
+                ])),
+            ],
+        )
+        .unwrap();
+        let unindexed_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
+            "memory://flat_fuzzy_unindexed",
+            None,
+        )
+        .await
+        .unwrap();
+        let mut indexed_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://flat_fuzzy_indexed",
+            None,
+        )
+        .await
+        .unwrap();
+        indexed_ds
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default().stem(false).lower_case(false),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let queries = [
+            MatchQuery::new("alpa".to_string())
+                .with_column(Some("text".to_string()))
+                .with_fuzziness(Some(1))
+                .with_max_expansions(2),
+            MatchQuery::new("alpa".to_string())
+                .with_column(Some("text".to_string()))
+                .with_fuzziness(Some(1))
+                .with_prefix_length(2),
+            MatchQuery::new("alpa betz".to_string())
+                .with_column(Some("text".to_string()))
+                .with_fuzziness(Some(1))
+                .with_operator(Operator::And),
+        ];
+
+        for query in queries {
+            let mut flat_scan = unindexed_ds.scan();
+            flat_scan
+                .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                    query.clone(),
+                )))
+                .unwrap();
+            let flat_batch = flat_scan.try_into_batch().await.unwrap();
+
+            let mut idx_scan = indexed_ds.scan();
+            idx_scan
+                .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)))
+                .unwrap();
+            let idx_batch = idx_scan.try_into_batch().await.unwrap();
+
+            let to_map = |b: &RecordBatch| -> BTreeMap<i32, f32> {
+                let ids = b["id"].as_primitive::<arrow_array::types::Int32Type>();
+                let scores = b["_score"].as_primitive::<arrow_array::types::Float32Type>();
+                ids.values()
+                    .iter()
+                    .copied()
+                    .zip(scores.values().iter().copied())
+                    .collect()
+            };
+            let flat_map = to_map(&flat_batch);
+            let idx_map = to_map(&idx_batch);
+            assert_eq!(flat_map.len(), idx_map.len());
+            assert!(!flat_map.is_empty());
+            for (id, idx_score) in idx_map {
+                let flat_score = flat_map[&id];
+                assert!(
+                    (flat_score - idx_score).abs() < 1e-4,
+                    "row {id}: flat={flat_score} indexed={idx_score}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_flat_fuzzy_partial_index_cap_matches_rebuilt_index() {
+        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let first = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0])),
+                Arc::new(StringArray::from(vec!["abpa"])),
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(first)], schema.clone()),
+            "memory://flat_fuzzy_partial_cap",
+            None,
+        )
+        .await
+        .unwrap();
+        let index_params = InvertedIndexParams::default().stem(false);
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &index_params, true)
+            .await
+            .unwrap();
+        let tail = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["aapa"])),
+            ],
+        )
+        .unwrap();
+        dataset
+            .append(RecordBatchIterator::new(vec![Ok(tail)], schema), None)
+            .await
+            .unwrap();
+
+        let query = MatchQuery::new("alpa".to_string())
+            .with_column(Some("text".to_string()))
+            .with_fuzziness(Some(1))
+            .with_max_expansions(1);
+
+        let mut partial_scan = dataset.scan();
+        partial_scan
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                query.clone(),
+            )))
+            .unwrap();
+        let partial_batch = partial_scan.try_into_batch().await.unwrap();
+        let partial_ids: Vec<i32> = partial_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+        let partial_scores: Vec<f32> = partial_batch["_score"]
+            .as_primitive::<arrow_array::types::Float32Type>()
+            .values()
+            .to_vec();
+
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &index_params, true)
+            .await
+            .unwrap();
+        let mut rebuilt_scan = dataset.scan();
+        rebuilt_scan
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)))
+            .unwrap();
+        let rebuilt_batch = rebuilt_scan.try_into_batch().await.unwrap();
+        let rebuilt_ids: Vec<i32> = rebuilt_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+        let rebuilt_scores: Vec<f32> = rebuilt_batch["_score"]
+            .as_primitive::<arrow_array::types::Float32Type>()
+            .values()
+            .to_vec();
+
+        assert_eq!(rebuilt_ids, vec![1]);
+        assert_eq!(
+            partial_ids, rebuilt_ids,
+            "partial index and rebuilt index must share one corpus-wide max_expansions budget"
+        );
+        assert!(
+            (partial_scores[0] - rebuilt_scores[0]).abs() < 1e-4,
+            "partial={} rebuilt={}",
+            partial_scores[0],
+            rebuilt_scores[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_flat_fuzzy_partial_list_element_index_shares_prepared_vocabulary() {
+        use arrow_array::builder::{ListBuilder, StringBuilder};
+        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
+
+        let make_batch = |id: i32, elem: &str| {
+            let mut list_builder = ListBuilder::new(StringBuilder::new());
+            list_builder.values().append_value(elem);
+            list_builder.append(true);
+            let list_arr = list_builder.finish();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("tags", list_arr.data_type().clone(), false),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int32Array::from(vec![id])), Arc::new(list_arr)],
+            )
+            .unwrap()
+        };
+
+        let first = make_batch(0, "abpa");
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(first.clone())], first.schema()),
+            "memory://flat_fuzzy_list_element_partial",
+            None,
+        )
+        .await
+        .unwrap();
+        let index_params = InvertedIndexParams::default()
+            .stem(false)
+            .document_granularity(DocumentGranularity::ListElement);
+        dataset
+            .create_index(&["tags"], IndexType::Inverted, None, &index_params, true)
+            .await
+            .unwrap();
+        let tail = make_batch(1, "aapa");
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(tail.clone())], tail.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let query = MatchQuery::new("alpa".to_string())
+            .with_column(Some("tags".to_string()))
+            .with_fuzziness(Some(1))
+            .with_max_expansions(1)
+            .with_document_granularity(DocumentGranularity::ListElement);
+
+        let mut partial_scan = dataset.scan();
+        partial_scan
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                query.clone(),
+            )))
+            .unwrap();
+        let partial_batch = partial_scan.try_into_batch().await.unwrap();
+        let partial_ids: Vec<i32> = partial_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+
+        dataset
+            .create_index(&["tags"], IndexType::Inverted, None, &index_params, true)
+            .await
+            .unwrap();
+        let mut rebuilt_scan = dataset.scan();
+        rebuilt_scan
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)))
+            .unwrap();
+        let rebuilt_batch = rebuilt_scan.try_into_batch().await.unwrap();
+        let rebuilt_ids: Vec<i32> = rebuilt_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+
+        assert_eq!(rebuilt_ids, vec![1]);
+        assert_eq!(partial_ids, rebuilt_ids);
+    }
+
+    #[tokio::test]
+    async fn test_flat_fuzzy_vocabulary_is_independent_of_prefilter_and_fragments() {
+        use crate::dataset::WriteParams;
+        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(StringArray::from(vec!["aapa", "abpa"])),
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://flat_fuzzy_prefilter_independence",
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let query = MatchQuery::new("alpa".to_string())
+            .with_column(Some("text".to_string()))
+            .with_fuzziness(Some(1))
+            .with_max_expansions(1);
+
+        let mut unfiltered = dataset.scan();
+        unfiltered
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                query.clone(),
+            )))
+            .unwrap();
+        let unfiltered_batch = unfiltered.try_into_batch().await.unwrap();
+        assert_eq!(
+            unfiltered_batch["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values(),
+            &[0]
+        );
+
+        let mut filtered = dataset.scan();
+        filtered.prefilter(true).filter("id = 1").unwrap();
+        filtered
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                query.clone(),
+            )))
+            .unwrap();
+        let unindexed_filtered = filtered.try_into_batch().await.unwrap();
+
+        // Restricting scanner fragments to fragment 1 ("abpa") must also not
+        // let "abpa" enter the corpus-wide capped vocabulary.
+        let frag1 = dataset.get_fragments()[1].metadata().clone();
+        let mut frag_restricted = dataset.scan();
+        frag_restricted.with_fragments(vec![frag1]);
+        frag_restricted
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                query.clone(),
+            )))
+            .unwrap();
+        let unindexed_frag = frag_restricted.try_into_batch().await.unwrap();
+
+        let params = InvertedIndexParams::default().stem(false);
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, true)
+            .await
+            .unwrap();
+        let mut idx_filtered = dataset.scan();
+        idx_filtered.prefilter(true).filter("id = 1").unwrap();
+        idx_filtered
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)))
+            .unwrap();
+        let indexed_filtered = idx_filtered.try_into_batch().await.unwrap();
+
+        assert_eq!(indexed_filtered.num_rows(), 0);
+        assert_eq!(
+            unindexed_filtered.num_rows(),
+            0,
+            "prefilter must not let abpa enter the capped vocabulary"
+        );
+        assert_eq!(
+            unindexed_frag.num_rows(),
+            0,
+            "fragment restriction must not let abpa enter the capped vocabulary"
+        );
     }
 }

@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, TypedDict
 
 import pyarrow as pa
 
 from ..lance import _MergeInsertBuilder
 from ..types import _coerce_source
+from .scanner import _check_non_negative
 
 if TYPE_CHECKING:
     from datetime import timedelta
@@ -51,13 +52,112 @@ def _is_native_dataset_source(data_obj: ReaderLike) -> bool:
     )
 
 
+class ExecutionMetric(TypedDict):
+    """An operator measurement; time values use nanoseconds, memory peaks use bytes."""
+
+    name: str
+    partition: Optional[int]
+    labels: List[Tuple[str, str]]
+    kind: Literal["count", "gauge", "peak_memory_bytes", "time_ns"]
+    value: int
+
+
+class OperatorMetrics(TypedDict):
+    """Measurements for one physical operator, identified by child indices from root."""
+
+    path: List[int]
+    name: str
+    metrics: List[ExecutionMetric]
+
+
+class MergeInsertJoin(TypedDict):
+    """Physical join choice after source/target side selection."""
+
+    path: List[int]
+    subplan_id: int
+    strategy: Literal["hash", "sort_merge"]
+    partition_mode: Optional[str]
+    join_type: str
+
+
+class MergeSpillUsage(TypedDict):
+    """Separate spill producers; unsupported readings are None, durations use ns."""
+
+    spill_count: Optional[int]
+    bytes_written: Optional[int]
+    bytes_read: Optional[int]
+    write_duration_ns: Optional[int]
+    read_duration_ns: Optional[int]
+    rows: Optional[int]
+    accepted_bytes: Optional[int]
+    charged_bytes: Optional[int]
+    peak_charged_bytes: Optional[int]
+    live_files: Optional[int]
+    files_created: Optional[int]
+    quota_failures: Optional[int]
+    cleanup_failures: Optional[int]
+
+
+class MergeSubplan(TypedDict):
+    """A separate plan whose operator paths are local to its operation-unique id."""
+
+    id: int
+    purpose: str
+    plan: str
+    outcome: Literal["complete", "failed", "cancelled"]
+    error: Optional[str]
+    elapsed_ns: int
+    pool_peak_reserved_bytes: Optional[int]
+    counts: Dict[str, int]
+    times_ns: Dict[str, int]
+    operators: List[OperatorMetrics]
+    joins: List[MergeInsertJoin]
+
+
+class MergeInsertAnalysis(TypedDict):
+    """Diagnostics from one uncommitted merge; unavailable statistics are None.
+
+    ``write_mode`` names the sink that ran. ``rewrite_rows`` covers whole-row
+    replacement and pure insertion, ``rewrite_columns`` covers column patches
+    (including mixed updates and insertions), and ``delete_only`` writes only
+    deletion files.
+    """
+
+    operation_id: str
+    plan: str
+    outcome: Literal["complete", "failed", "cancelled"]
+    error: Optional[str]
+    elapsed_ns: int
+    pool_peak_reserved_bytes: Optional[int]
+    write_mode: Literal["rewrite_rows", "rewrite_columns", "delete_only"]
+    fragments_touched: Optional[int]
+    stats: Optional[Dict[str, int]]
+    counts: Dict[str, int]
+    times_ns: Dict[str, int]
+    operators: List[OperatorMetrics]
+    joins: List[MergeInsertJoin]
+    subplans: List[MergeSubplan]
+    operator_spills: MergeSpillUsage
+    replay_spills: MergeSpillUsage
+    scratch_spills: Optional[MergeSpillUsage]
+    target_rows_read: Optional[int]
+    fragments_read: Optional[int]
+    index_used: Optional[bool]
+    join_index_segments: Optional[int]
+    join_duration_ns: Optional[int]
+    merge_write_duration_ns: Optional[int]
+    joined_rows: Optional[int]
+    mapped_target_rows: Optional[int]
+
+
 class MergeInsertBuilder(_MergeInsertBuilder):
     def execute(self, data_obj: ReaderLike, *, schema: Optional[pa.Schema] = None):
         """Executes the merge insert operation
 
         This function updates the original dataset and returns a dictionary with
         information about merge statistics - i.e. the number of inserted, updated,
-        and deleted rows.
+        and deleted rows. If another thread is using the dataset when the commit
+        finishes, the dataset stays at its previous version and a warning is logged.
 
         Parameters
         ----------
@@ -93,9 +193,10 @@ class MergeInsertBuilder(_MergeInsertBuilder):
     ) -> Tuple[Transaction, Dict[str, Any]]:
         """Executes the merge insert operation without committing
 
-        This function updates the original dataset and returns a dictionary with
-        information about merge statistics - i.e. the number of inserted, updated,
-        and deleted rows.
+        Returns a transaction and merge statistics. Pass the transaction to
+        :meth:`LanceDataset.commit` to publish it, including after pickling it
+        on a worker. A staged row rewrite carries its physical write set so
+        disjoint row changes in the same fragment can commit concurrently.
 
         Parameters
         ----------
@@ -138,6 +239,8 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         be updated.  The SQL filter should use the prefix `target.` to refer to
         columns in the target table and the prefix `source.` to refer to columns
         in the source table.  For example, `source.last_update < target.last_update`.
+        An unqualified column refers to the target table when the source table
+        does not have it, and is rejected as ambiguous when it does.
 
         If a condition is specified and rows do not satisfy the condition then these
         rows will not be updated.  Failure to satisfy the filter does not cause
@@ -200,6 +303,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
 
         Default is 10.
         """
+        _check_non_negative("max_retries", max_retries)
         return super(MergeInsertBuilder, self).conflict_retries(max_retries)
 
     def retry_timeout(self, timeout: timedelta) -> "MergeInsertBuilder":
@@ -259,25 +363,26 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         Selects how the merged rows are written to disk.
 
         For a partial-schema update (the source omits some dataset columns) the
-        two modes have different cost shapes. ``rewrite_columns`` never reads or
-        writes the columns the source omits, but its replacement column file
-        covers every row of each fragment it touches, so the bytes written barely
-        fall as fewer rows match. ``rewrite_rows`` instead scales with the number
-        of matched rows. Patching columns wins once the fraction of rows matched
-        exceeds roughly the fraction of each row's bytes the source columns
-        occupy: for a KB-scale update of a MB-per-row table that is nearly
-        always, and for a table whose columns are all narrow it may never be.
-
-        The per-fragment matched row count that decides this is only known once
-        the join has run, so the caller picks rather than the planner guessing.
+        two explicit modes have different cost shapes. ``rewrite_columns`` never
+        reads or writes the columns the source omits, but its replacement column
+        file covers every row of each fragment it touches, so the bytes written
+        barely fall as fewer rows match. ``rewrite_rows`` instead scales with the
+        number of matched rows, but writes every column of those rows. Which one
+        is cheaper depends on the matched row count, which is only known once the
+        join has run.
 
         Parameters
         ----------
         mode : {'auto', 'rewrite_rows', 'rewrite_columns'}
-            ``auto`` (default) lets the engine choose. It rewrites whole rows,
-            except on the one path that predates this parameter: a
-            partial-schema update whose join key carries a scalar index patches
-            columns. ``rewrite_rows`` deletes the matched rows and writes whole
+            ``auto`` (default) lets the engine choose. On a partial-schema merge
+            it prices both strategies from the stored column sizes of the matched
+            fragments and uses whichever writes fewer bytes in total across the
+            whole merge; a tie patches. Merges that cannot be priced or moved
+            patch columns instead: inserts, stable row ids, blob columns, V1
+            files, a source that names only part of a struct, or a source with no
+            column besides the join key. Moving gives up index coverage of the
+            new fragments, as ``rewrite_rows`` does. Other merges rewrite whole
+            rows. ``rewrite_rows`` deletes the matched rows and writes whole
             rows into new fragments; for a partial-schema update it gives up
             that index probe, since the indexed path only ever patches columns.
             ``rewrite_columns`` attaches new data files holding the source
@@ -522,6 +627,62 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             return super(MergeInsertBuilder, self).analyze_plan_batches(reader)
 
         return super(MergeInsertBuilder, self).analyze_plan(reader)
+
+    def analyze_plan_report(
+        self,
+        data_obj: ReaderLike,
+        *,
+        schema: Optional[pa.Schema] = None,
+    ) -> MergeInsertAnalysis:
+        """Execute an uncommitted merge and return structured diagnostics.
+
+        Input routing follows :meth:`execute`: materialized inputs retain their
+        statistics. The returned plan and metrics describe the same execution.
+        Execution failures return ``outcome="failed"`` with partial metrics and
+        absent logical statistics. Planning errors raise an exception.
+
+        Analysis writes data and deletion files, then removes them without
+        changing the dataset version. ``stats.bytes_written`` counts data files
+        only, excluding deletion files, blob payloads, and spills. Cleanup failures
+        are logged and left for orphan cleanup. ``write_mode`` reports the sink
+        that ran, so an insert-only merge is ``rewrite_rows`` even when the
+        source omits a column.
+
+        ``elapsed_ns`` measures execution, excluding cleanup. The scalar-index
+        route includes interleaved planning and replay staging. Join and inclusive
+        merge-write times overlap. ``subplans`` identifies separately executed
+        probes, joins and fragment sorts. Spill traffic is split into operator,
+        replay and optional scratch measurements, separately from data-file bytes.
+        Optional readings are ``None`` when unavailable; registered zero values
+        remain zero. Pool peaks measure DataFusion reservations, not process RSS;
+        operator peaks must not be summed into a query peak.
+
+        Current scalar-index joins are supported when every join column is indexed
+        and unmatched target rows are kept. Existing text-analysis eligibility is
+        unchanged. Failed snapshots may precede background I/O reclamation;
+        cancelling the analysis can interrupt temporary-file cleanup.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [1, 2]}), "memory://")
+        >>> builder = ds.merge_insert("id").when_not_matched_insert_all()
+        >>> report = builder.analyze_plan_report(pa.table({"id": [3]}))
+        >>> report["stats"]["num_inserted_rows"]
+        1
+        >>> ds.count_rows()
+        2
+        """
+        if _is_native_dataset_source(data_obj):
+            return super()._analyze_plan_report_dataset(data_obj._ds)
+        source = _coerce_source(data_obj, schema)
+        if source.mode == "replayable":
+            return super()._analyze_plan_report_replayable(
+                source.schema, source.open_reader
+            )
+        reader = source.open_reader()
+        return super()._analyze_plan_report(reader, source.mode == "materialized")
 
     def mark_sstables_as_compacted(
         self, sstables: "List[mem_wal.CompactedSsTable]", dir_id: str = ""

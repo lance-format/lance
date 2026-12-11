@@ -7,8 +7,8 @@ pub mod batch_store;
 pub mod flush;
 pub mod scanner;
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{ops::RangeInclusive, sync::Arc};
 
 use arrow_array::{Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema as ArrowSchema;
@@ -27,6 +27,7 @@ use super::wal::WalFlushResult;
 use super::write::DurabilityResult;
 use crate::Dataset;
 use crate::blob::{BlobIdAllocator, prepared_to_descriptor_blob_schema};
+use crate::dataset::write::dictionary_budget::{DictionaryReservation, DictionaryValueBudget};
 use batch_store::BatchStore;
 
 /// Default batch store capacity when not specified.
@@ -77,6 +78,9 @@ pub struct MemTable {
     /// Wrapped in Arc for sharing with scanners.
     batch_store: Arc<BatchStore>,
 
+    /// Encoded dictionary values admitted to this single-fragment generation.
+    dictionary_budget: Option<DictionaryValueBudget>,
+
     /// Unique URI for on-demand Dataset construction.
     dataset_uri: String,
 
@@ -90,6 +94,9 @@ pub struct MemTable {
 
     /// Reserved SSTable/data-file identity for this generation.
     target: Option<MemTableDataTarget>,
+
+    /// The original WAL for a reserved target, before schema reconciliation.
+    replayed_target: Option<ReplayedDataTarget>,
 
     /// Shared by the generation-scoped Blob preprocessor and replay recovery.
     blob_id_allocator: BlobIdAllocator,
@@ -126,6 +133,11 @@ pub struct MemTable {
     /// Created when the memtable is frozen and set with a value when the flush completes.
     /// Used by backpressure to wait for oldest memtable flush completion.
     memtable_flush_completion: std::sync::Mutex<Option<WatchableOnceCell<DurabilityResult>>>,
+}
+
+pub(super) struct ReplayedDataTarget {
+    pub(super) positions: RangeInclusive<u64>,
+    pub(super) schemas: Vec<Arc<ArrowSchema>>,
 }
 
 /// Cached Dataset with timestamp for eventual consistency.
@@ -268,6 +280,7 @@ impl MemTable {
             .unwrap_or(batch_capacity);
         let lance_schema = Schema::try_from(schema.as_ref())?;
         let scan_schema = Arc::new(prepared_to_descriptor_blob_schema(schema.as_ref())?);
+        let dictionary_budget = DictionaryValueBudget::try_new(&schema)?;
 
         // Initialize bloom filter for primary key staleness detection.
         let pk_bloom_filter =
@@ -301,11 +314,13 @@ impl MemTable {
             scan_schema,
             lance_schema,
             batch_store,
+            dictionary_budget,
             dataset_uri,
             cache_config,
             cached_dataset: RwLock::new(None),
             generation,
             target,
+            replayed_target: None,
             blob_id_allocator: BlobIdAllocator::new(1),
             pk_bloom_filter,
             pk_field_ids,
@@ -430,7 +445,9 @@ impl MemTable {
 
     /// Insert a record batch into the MemTable.
     ///
-    /// O(1) append.
+    /// Narrow-key dictionaries must fit in one fragment across all admitted batches.
+    /// An overflowing batch is rejected before changing rows or indexes. Freeze this
+    /// MemTable and retry in a new one, or split a write that exceeds capacity alone.
     ///
     /// # Returns
     ///
@@ -452,6 +469,7 @@ impl MemTable {
         if num_rows == 0 {
             return Err(Error::invalid_input("Cannot insert empty batch"));
         }
+        let reservation = self.reserve_dictionary_values(std::slice::from_ref(&batch))?;
 
         // Row offset is the current row count (before adding this batch)
         let row_offset = self.batch_store.total_rows() as u64;
@@ -472,6 +490,9 @@ impl MemTable {
             self.batch_store.append(batch).map_err(|_| {
                 Error::invalid_input("MemTable batch store is full - should have been flushed")
             })?;
+        if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
+            budget.commit(reservation);
+        }
 
         Ok(batch_position)
     }
@@ -479,6 +500,7 @@ impl MemTable {
     /// Insert a batch without updating indexes.
     ///
     /// Index updates are performed during WAL flush by `WalFlushHandler`.
+    /// Dictionary capacity is enforced as in [`Self::insert`].
     ///
     /// Returns `(batch_position, row_offset, estimated_size)` so the caller can queue the index update.
     ///
@@ -497,6 +519,7 @@ impl MemTable {
         if num_rows == 0 {
             return Err(Error::invalid_input("Cannot insert empty batch"));
         }
+        let reservation = self.reserve_dictionary_values(std::slice::from_ref(&batch))?;
 
         // Update bloom filter with primary keys
         self.update_bloom_filter(&batch)?;
@@ -508,6 +531,9 @@ impl MemTable {
             self.batch_store.append(batch).map_err(|_| {
                 Error::invalid_input("MemTable batch store is full - should have been flushed")
             })?;
+        if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
+            budget.commit(reservation);
+        }
 
         Ok((batch_position, row_offset, estimated_size))
     }
@@ -516,6 +542,7 @@ impl MemTable {
     ///
     /// All batches are inserted atomically - readers see either none or all.
     /// Index updates are performed during WAL flush by `WalFlushHandler`.
+    /// Dictionary capacity is checked for the entire write as in [`Self::insert`].
     ///
     /// Returns `Vec<(batch_position, row_offset, estimated_size)>` for each batch.
     ///
@@ -543,6 +570,7 @@ impl MemTable {
                 return Err(Error::invalid_input(format!("Batch {} is empty", i)));
             }
         }
+        let reservation = self.reserve_dictionary_values(&batches)?;
 
         // Update bloom filter for all batches
         for batch in &batches {
@@ -555,8 +583,23 @@ impl MemTable {
         let results = self.batch_store.append_batches(batches).map_err(|_| {
             Error::invalid_input("MemTable batch store is full - should have been flushed")
         })?;
+        if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
+            budget.commit(reservation);
+        }
 
         Ok(results)
+    }
+
+    /// Preflight dictionary capacity before preparing Blob sidecars or admitting rows.
+    /// The reservation must only be committed after the corresponding append succeeds.
+    pub(crate) fn reserve_dictionary_values(
+        &self,
+        batches: &[RecordBatch],
+    ) -> Result<Option<DictionaryReservation>> {
+        self.dictionary_budget
+            .as_ref()
+            .map(|budget| budget.reserve(batches))
+            .transpose()
     }
 
     /// Check if the MemTable should be flushed.
@@ -771,6 +814,24 @@ impl MemTable {
 
     pub(crate) fn target(&self) -> Option<&MemTableDataTarget> {
         self.target.as_ref()
+    }
+
+    pub(super) fn record_replayed_target(&mut self, position: u64, schema: Arc<ArrowSchema>) {
+        if let Some(replay) = self.replayed_target.as_mut() {
+            replay.positions = *replay.positions.start()..=position;
+            if !replay.schemas.contains(&schema) {
+                replay.schemas.push(schema);
+            }
+        } else {
+            self.replayed_target = Some(ReplayedDataTarget {
+                positions: position..=position,
+                schemas: vec![schema],
+            });
+        }
+    }
+
+    pub(super) fn replayed_target(&self) -> Option<&ReplayedDataTarget> {
+        self.replayed_target.as_ref()
     }
 
     pub(crate) fn blob_id_allocator(&self) -> BlobIdAllocator {

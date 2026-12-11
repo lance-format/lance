@@ -9,16 +9,11 @@ use std::sync::Arc;
 
 use arrow_array::{Array, FixedSizeListArray, Float32Array};
 use half::{bf16, f16};
-use lance_core::{deepsize::DeepSizeOf, utils::cpu::SIMD_SUPPORT};
+use lance_core::deepsize::DeepSizeOf;
 use num_traits::{AsPrimitive, Num, real::Real};
 
 use crate::Result;
-#[cfg(feature = "fp16kernels")]
-use crate::distance::HalfBackend;
-use crate::distance::{
-    BatchKernel, HALF_KERNELS_COMPILED, HalfType, PairKernel, assert_batch_output_layout,
-    assert_equal_lengths, half_backend, x86_half_features,
-};
+use crate::distance::{BatchKernel, PairKernel, assert_batch_output_layout, assert_equal_lengths};
 
 /// Default implementation of dot product.
 ///
@@ -195,7 +190,9 @@ pub trait Dot: Num {
     /// The default calls [`Dot::dot`] per vector. `f32` overrides it with one
     /// batch kernel call, so the SIMD tier is chosen once for the whole batch
     /// instead of once per vector. `f64` overrides it off x86_64 to specialize
-    /// the loop for the common PQ sub-vector lengths.
+    /// the loop for the common PQ sub-vector lengths. `f16` and `bf16` call the
+    /// portable scalar kernel directly when the build has no C half kernels, so
+    /// that it inlines; otherwise they keep selecting per vector.
     ///
     /// # Panics
     ///
@@ -208,25 +205,14 @@ pub trait Dot: Num {
             *product = Self::dot(x, y);
         }
     }
-}
 
-#[cfg(feature = "fp16kernels")]
-mod bf16_kernel {
-    use half::bf16;
-
-    // These are the `dot_bf16` function in bf16.c. Our build.rs script compiles
-    // a version of this file for each SIMD level with different suffixes.
-    unsafe extern "C" {
-        #[cfg(target_arch = "aarch64")]
-        pub fn dot_bf16_neon(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
-        pub fn dot_bf16_avx512(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-        #[cfg(target_arch = "x86_64")]
-        pub fn dot_bf16_avx2(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-        #[cfg(target_arch = "loongarch64")]
-        pub fn dot_bf16_lsx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-        #[cfg(target_arch = "loongarch64")]
-        pub fn dot_bf16_lasx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+    /// Score a batch with the rounding of the pair kernel, including on hosts
+    /// where the throughput-oriented batch kernel selects another SIMD tier.
+    fn dot_pair_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = Self::dot(x, y);
+        }
     }
 }
 
@@ -234,62 +220,26 @@ impl Dot for bf16 {
     #[inline]
     fn dot(x: &[Self], y: &[Self]) -> f32 {
         assert_equal_lengths(x.len(), y.len());
-        match half_backend(
-            *SIMD_SUPPORT,
-            HalfType::Bf16,
-            HALF_KERNELS_COMPILED,
-            cfg!(all(kernel_support = "avx512_bf16", target_arch = "x86_64")),
-            x86_half_features(),
-        ) {
-            #[cfg(all(feature = "fp16kernels", target_arch = "aarch64"))]
-            HalfBackend::Neon => unsafe {
-                bf16_kernel::dot_bf16_neon(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(
-                feature = "fp16kernels",
-                kernel_support = "avx512_bf16",
-                target_arch = "x86_64"
-            ))]
-            HalfBackend::Avx512 => unsafe {
-                bf16_kernel::dot_bf16_avx512(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(feature = "fp16kernels", target_arch = "x86_64"))]
-            HalfBackend::Avx2 => unsafe {
-                bf16_kernel::dot_bf16_avx2(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(feature = "fp16kernels", target_arch = "loongarch64"))]
-            HalfBackend::Lasx => unsafe {
-                bf16_kernel::dot_bf16_lasx(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(feature = "fp16kernels", target_arch = "loongarch64"))]
-            HalfBackend::Lsx => unsafe {
-                bf16_kernel::dot_bf16_lsx(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            // SimdSupport::AvxFma and SimdSupport::Avx fall through here:
-            // the bf16 C kernels are compiled with `-march=haswell` minimum
-            // (AVX2), so they cannot run on AVX-only or AVX+FMA hosts.
-            _ => dot_scalar::<Self, f32, 32>(x, y),
-        }
+        DOT_BF16.get().call(x, y)
     }
-}
 
-#[cfg(feature = "fp16kernels")]
-mod kernel {
-    use super::*;
-
-    // These are the `dot_f16` function in f16.c. Our build.rs script compiles
-    // a version of this file for each SIMD level with different suffixes.
-    unsafe extern "C" {
-        #[cfg(target_arch = "aarch64")]
-        pub fn dot_f16_neon(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
-        #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
-        pub fn dot_f16_avx512(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
-        #[cfg(target_arch = "x86_64")]
-        pub fn dot_f16_avx2(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
-        #[cfg(target_arch = "loongarch64")]
-        pub fn dot_f16_lsx(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
-        #[cfg(target_arch = "loongarch64")]
-        pub fn dot_f16_lasx(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+    #[inline]
+    fn dot_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        for (product, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            #[cfg(not(any(kernel_support = "half", kernel_support = "avx512_bf16")))]
+            {
+                // Without C half kernels `DOT_BF16` has a single portable
+                // candidate. Calling it through the dispatch function pointer
+                // keeps the scalar kernel out of line, adding a call per
+                // vector to the PQ table build loop.
+                *product = dot_scalar::<Self, f32, 32>(x, y);
+            }
+            #[cfg(any(kernel_support = "half", kernel_support = "avx512_bf16"))]
+            {
+                *product = Self::dot(x, y);
+            }
+        }
     }
 }
 
@@ -297,43 +247,176 @@ impl Dot for f16 {
     #[inline]
     fn dot(x: &[Self], y: &[Self]) -> f32 {
         assert_equal_lengths(x.len(), y.len());
-        match half_backend(
-            *SIMD_SUPPORT,
-            HalfType::F16,
-            HALF_KERNELS_COMPILED,
-            cfg!(all(kernel_support = "avx512_f16", target_arch = "x86_64")),
-            x86_half_features(),
-        ) {
-            #[cfg(all(feature = "fp16kernels", target_arch = "aarch64"))]
-            HalfBackend::Neon => unsafe {
-                kernel::dot_f16_neon(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(
-                feature = "fp16kernels",
-                kernel_support = "avx512_f16",
-                target_arch = "x86_64"
-            ))]
-            HalfBackend::Avx512 => unsafe {
-                kernel::dot_f16_avx512(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(feature = "fp16kernels", target_arch = "x86_64"))]
-            HalfBackend::Avx2 => unsafe {
-                kernel::dot_f16_avx2(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(feature = "fp16kernels", target_arch = "loongarch64"))]
-            HalfBackend::Lasx => unsafe {
-                kernel::dot_f16_lasx(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            #[cfg(all(feature = "fp16kernels", target_arch = "loongarch64"))]
-            HalfBackend::Lsx => unsafe {
-                kernel::dot_f16_lsx(x.as_ptr(), y.as_ptr(), x.len() as u32)
-            },
-            // SimdSupport::AvxFma and SimdSupport::Avx retain their scalar
-            // route; this fallback only extends the tiers the C kernel already
-            // served to Avx512FP16 after checking F16C and FMA.
-            _ => dot_scalar::<Self, f32, 32>(x, y),
+        DOT_F16.get().call(x, y)
+    }
+
+    #[inline]
+    fn dot_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        for (product, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            #[cfg(not(any(kernel_support = "half", kernel_support = "avx512_f16")))]
+            {
+                // See `dot_batch_into` for bf16: inline the only portable
+                // candidate instead of calling it through the dispatch.
+                *product = dot_scalar::<Self, f32, 32>(x, y);
+            }
+            #[cfg(any(kernel_support = "half", kernel_support = "avx512_f16"))]
+            {
+                *product = Self::dot(x, y);
+            }
         }
     }
+}
+
+lance_core::dispatch! {
+    static DOT_F16: Dispatch<PairKernel<f16>> = &[
+        #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
+        half_c::DOT_F16_AVX512,
+        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
+        half_c::DOT_F16_AVX2,
+        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
+        half_c::DOT_F16_NEON,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::DOT_F16_LASX,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::DOT_F16_LSX,
+        DOT_F16_SCALAR,
+    ];
+}
+
+lance_core::dispatch! {
+    static DOT_BF16: Dispatch<PairKernel<bf16>> = &[
+        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+        half_c::DOT_BF16_AVX512,
+        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
+        half_c::DOT_BF16_AVX2,
+        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
+        half_c::DOT_BF16_NEON,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::DOT_BF16_LASX,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::DOT_BF16_LSX,
+        DOT_BF16_SCALAR,
+    ];
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(DOT_F16_SCALAR: PairKernel<f16>)]
+    fn dot_f16_scalar(x: &[f16], y: &[f16]) -> f32 {
+        dot_scalar::<f16, f32, 32>(x, y)
+    }
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(DOT_BF16_SCALAR: PairKernel<bf16>)]
+    fn dot_bf16_scalar(x: &[bf16], y: &[bf16]) -> f32 {
+        dot_scalar::<bf16, f32, 32>(x, y)
+    }
+}
+
+/// The `dot_f16` and `dot_bf16` functions in f16.c and bf16.c. build.rs compiles
+/// each file once per SIMD level, suffixing the symbols with the level.
+#[cfg(kernel_support = "half")]
+mod half_c {
+    use half::{bf16, f16};
+
+    use crate::distance::PairKernel;
+
+    mod ffi {
+        use half::{bf16, f16};
+
+        unsafe extern "C" {
+            #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
+            pub fn dot_f16_avx512(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+            #[cfg(target_arch = "x86_64")]
+            pub fn dot_f16_avx2(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+            #[cfg(target_arch = "aarch64")]
+            pub fn dot_f16_neon(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+            #[cfg(target_arch = "loongarch64")]
+            pub fn dot_f16_lasx(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+            #[cfg(target_arch = "loongarch64")]
+            pub fn dot_f16_lsx(ptr1: *const f16, ptr2: *const f16, len: u32) -> f32;
+
+            #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+            pub fn dot_bf16_avx512(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+            #[cfg(target_arch = "x86_64")]
+            pub fn dot_bf16_avx2(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+            #[cfg(target_arch = "aarch64")]
+            pub fn dot_bf16_neon(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+            #[cfg(target_arch = "loongarch64")]
+            pub fn dot_bf16_lasx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+            #[cfg(target_arch = "loongarch64")]
+            pub fn dot_bf16_lsx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
+        }
+    }
+
+    half_c_kernels! {
+        fn (x: &[f16], y: &[f16]) -> f32 => (x.as_ptr(), y.as_ptr(), x.len().min(y.len()) as u32);
+        #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
+        DOT_F16_AVX512: PairKernel<f16> = dot_f16_avx512("avx512fp16");
+        #[cfg(target_arch = "x86_64")]
+        DOT_F16_AVX2: PairKernel<f16> = dot_f16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
+        #[cfg(target_arch = "aarch64")]
+        DOT_F16_NEON: PairKernel<f16> = dot_f16_neon("neon", "fp16");
+        #[cfg(target_arch = "loongarch64")]
+        DOT_F16_LASX: PairKernel<f16> = dot_f16_lasx("lasx");
+        #[cfg(target_arch = "loongarch64")]
+        DOT_F16_LSX: PairKernel<f16> = dot_f16_lsx("lsx");
+    }
+
+    half_c_kernels! {
+        fn (x: &[bf16], y: &[bf16]) -> f32 => (x.as_ptr(), y.as_ptr(), x.len().min(y.len()) as u32);
+        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+        DOT_BF16_AVX512: PairKernel<bf16> = dot_bf16_avx512("avx512fp16", "avx512bf16");
+        #[cfg(target_arch = "x86_64")]
+        DOT_BF16_AVX2: PairKernel<bf16> = dot_bf16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
+        #[cfg(target_arch = "aarch64")]
+        DOT_BF16_NEON: PairKernel<bf16> = dot_bf16_neon("neon", "fp16");
+        #[cfg(target_arch = "loongarch64")]
+        DOT_BF16_LASX: PairKernel<bf16> = dot_bf16_lasx("lasx");
+        #[cfg(target_arch = "loongarch64")]
+        DOT_BF16_LSX: PairKernel<bf16> = dot_bf16_lsx("lsx");
+    }
+
+    // Each candidate must require what build.rs compiled its object for.
+    #[cfg(target_arch = "x86_64")]
+    const _: () = {
+        use crate::distance::half_c_objects::{HASWELL, same_features};
+        assert!(same_features(DOT_F16_AVX2.features(), HASWELL));
+        assert!(same_features(DOT_BF16_AVX2.features(), HASWELL));
+    };
+    #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_f16"))]
+    const _: () = {
+        use crate::distance::half_c_objects::{SAPPHIRE_RAPIDS_F16, same_features};
+        assert!(same_features(
+            DOT_F16_AVX512.features(),
+            SAPPHIRE_RAPIDS_F16
+        ));
+    };
+    #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_bf16"))]
+    const _: () = {
+        use crate::distance::half_c_objects::{SAPPHIRE_RAPIDS_BF16, same_features};
+        assert!(same_features(
+            DOT_BF16_AVX512.features(),
+            SAPPHIRE_RAPIDS_BF16
+        ));
+    };
+    #[cfg(target_arch = "aarch64")]
+    const _: () = {
+        use crate::distance::half_c_objects::{ARMV8_2_FP16, same_features};
+        assert!(same_features(DOT_F16_NEON.features(), ARMV8_2_FP16));
+        assert!(same_features(DOT_BF16_NEON.features(), ARMV8_2_FP16));
+    };
+    #[cfg(target_arch = "loongarch64")]
+    const _: () = {
+        use crate::distance::half_c_objects::{LASX, LSX, same_features};
+        assert!(same_features(DOT_F16_LASX.features(), LASX));
+        assert!(same_features(DOT_BF16_LASX.features(), LASX));
+        assert!(same_features(DOT_F16_LSX.features(), LSX));
+        assert!(same_features(DOT_BF16_LSX.features(), LSX));
+    };
 }
 
 impl Dot for f32 {
@@ -345,7 +428,19 @@ impl Dot for f32 {
 
     fn dot_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
-        DOT_F32_BATCH.get().call(x, batch, dimension, output);
+        if dimension > 16 {
+            DOT_F32_BATCH_WIDE.get().call(x, batch, dimension, output);
+        } else {
+            DOT_F32_BATCH.get().call(x, batch, dimension, output);
+        }
+    }
+
+    fn dot_pair_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        let kernel = DOT_F32.get();
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = kernel.call(x, y);
+        }
     }
 }
 
@@ -374,6 +469,25 @@ lance_core::dispatch! {
         {
             &[
                 x86::DOT_F32_BATCH_AVX_FMA,
+                x86::DOT_F32_BATCH_AVX,
+                DOT_F32_BATCH_SCALAR,
+            ]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[DOT_F32_BATCH_SCALAR]
+        }
+    };
+}
+
+lance_core::dispatch! {
+    /// Wide batch dot-product dispatch for `dimension > 16`.
+    static DOT_F32_BATCH_WIDE: Dispatch<BatchKernel> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                x86::DOT_F32_BATCH_WIDE_AVX512,
+                x86::DOT_F32_BATCH_WIDE_AVX_FMA,
                 x86::DOT_F32_BATCH_AVX,
                 DOT_F32_BATCH_SCALAR,
             ]
@@ -560,6 +674,275 @@ mod x86 {
     use crate::simd::x86::hsum256_ps;
     use crate::simd::{FloatSimd, SIMD};
 
+    /// 4-way horizontal sum of four `__m512` accumulators into one `__m128`.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn hsum4_512_ps(a0: __m512, a1: __m512, a2: __m512, a3: __m512) -> __m128 {
+        let hi0 = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(a0)));
+        let hi1 = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(a1)));
+        let hi2 = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(a2)));
+        let hi3 = _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(a3)));
+        let b0 = _mm256_add_ps(_mm512_castps512_ps256(a0), hi0);
+        let b1 = _mm256_add_ps(_mm512_castps512_ps256(a1), hi1);
+        let b2 = _mm256_add_ps(_mm512_castps512_ps256(a2), hi2);
+        let b3 = _mm256_add_ps(_mm512_castps512_ps256(a3), hi3);
+        let c0 = _mm_add_ps(_mm256_castps256_ps128(b0), _mm256_extractf128_ps::<1>(b0));
+        let c1 = _mm_add_ps(_mm256_castps256_ps128(b1), _mm256_extractf128_ps::<1>(b1));
+        let c2 = _mm_add_ps(_mm256_castps256_ps128(b2), _mm256_extractf128_ps::<1>(b2));
+        let c3 = _mm_add_ps(_mm256_castps256_ps128(b3), _mm256_extractf128_ps::<1>(b3));
+        let t0 = _mm_unpacklo_ps(c0, c1);
+        let t1 = _mm_unpackhi_ps(c0, c1);
+        let t2 = _mm_unpacklo_ps(c2, c3);
+        let t3 = _mm_unpackhi_ps(c2, c3);
+        let r0 = _mm_movelh_ps(t0, t2);
+        let r1 = _mm_movehl_ps(t2, t0);
+        let r2 = _mm_movelh_ps(t1, t3);
+        let r3 = _mm_movehl_ps(t3, t1);
+        _mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3))
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) DOT_F32_BATCH_WIDE_AVX512: BatchKernel)]
+        /// 4-row tiled AVX-512 FMA dot-product batch kernel for `dimension > 16`.
+        pub(super) fn dot_batch_f32_wide_avx512(
+            x: &[f32],
+            batch: &[f32],
+            dimension: usize,
+            output: &mut [f32],
+        ) {
+            let num_rows = output.len();
+            let mut row = 0;
+
+            if dimension == 128 {
+                // SAFETY: `Dot::dot_batch_into` enforces `x.len() == dimension`;
+                // with `dimension == 128`, all eight 16-float loads fit in `x`.
+                let (q0, q1, q2, q3, q4, q5, q6, q7) = unsafe {
+                    let xp = x.as_ptr();
+                    (
+                        _mm512_loadu_ps(xp),
+                        _mm512_loadu_ps(xp.add(16)),
+                        _mm512_loadu_ps(xp.add(32)),
+                        _mm512_loadu_ps(xp.add(48)),
+                        _mm512_loadu_ps(xp.add(64)),
+                        _mm512_loadu_ps(xp.add(80)),
+                        _mm512_loadu_ps(xp.add(96)),
+                        _mm512_loadu_ps(xp.add(112)),
+                    )
+                };
+                let bp = batch.as_ptr();
+                while row + 4 <= num_rows {
+                    // SAFETY: The caller guarantees `batch.len() == num_rows * dimension`; `row + 4
+                    // <= num_rows` bounds all four row loads and the four-lane output store.
+                    unsafe {
+                        let p0 = bp.add(row * 128);
+                        let p1 = p0.add(128);
+                        let p2 = p0.add(256);
+                        let p3 = p0.add(384);
+                        let mut acc0 = _mm512_setzero_ps();
+                        let mut acc1 = _mm512_setzero_ps();
+                        let mut acc2 = _mm512_setzero_ps();
+                        let mut acc3 = _mm512_setzero_ps();
+                        for (off, q) in [
+                            (0, q0),
+                            (16, q1),
+                            (32, q2),
+                            (48, q3),
+                            (64, q4),
+                            (80, q5),
+                            (96, q6),
+                            (112, q7),
+                        ] {
+                            acc0 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p0.add(off)), acc0);
+                            acc1 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p1.add(off)), acc1);
+                            acc2 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p2.add(off)), acc2);
+                            acc3 = _mm512_fmadd_ps(q, _mm512_loadu_ps(p3.add(off)), acc3);
+                        }
+                        _mm_storeu_ps(
+                            output.as_mut_ptr().add(row),
+                            hsum4_512_ps(acc0, acc1, acc2, acc3),
+                        );
+                    }
+                    row += 4;
+                }
+            } else {
+                let unrolled_len = (dimension / 16) * 16;
+                let has_tail = unrolled_len < dimension;
+                while row + 4 <= num_rows {
+                    let mut acc0 = _mm512_setzero_ps();
+                    let mut acc1 = _mm512_setzero_ps();
+                    let mut acc2 = _mm512_setzero_ps();
+                    let mut acc3 = _mm512_setzero_ps();
+                    let y0 = &batch[row * dimension..(row + 1) * dimension];
+                    let y1 = &batch[(row + 1) * dimension..(row + 2) * dimension];
+                    let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
+                    let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
+                    for i in (0..unrolled_len).step_by(16) {
+                        // SAFETY: The caller guarantees `x.len() == dimension`; each batch row
+                        // also has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
+                        unsafe {
+                            let q = _mm512_loadu_ps(x.as_ptr().add(i));
+                            acc0 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y0.as_ptr().add(i)), acc0);
+                            acc1 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y1.as_ptr().add(i)), acc1);
+                            acc2 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y2.as_ptr().add(i)), acc2);
+                            acc3 = _mm512_fmadd_ps(q, _mm512_loadu_ps(y3.as_ptr().add(i)), acc3);
+                        }
+                    }
+                    if !has_tail {
+                        // SAFETY: `row + 4 <= num_rows`, so the four-lane unaligned store fits in
+                        // `output`; AVX-512 is enabled for this kernel.
+                        unsafe {
+                            _mm_storeu_ps(
+                                output.as_mut_ptr().add(row),
+                                hsum4_512_ps(acc0, acc1, acc2, acc3),
+                            );
+                        }
+                    } else {
+                        let mut sums = [0.0f32; 4];
+                        // SAFETY: `sums` has four elements, exactly matching the four-lane
+                        // unaligned store.
+                        unsafe {
+                            _mm_storeu_ps(
+                                sums.as_mut_ptr(),
+                                hsum4_512_ps(acc0, acc1, acc2, acc3),
+                            );
+                        }
+                        let (mut t0, mut t1, mut t2, mut t3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for i in unrolled_len..dimension {
+                            let q = x[i];
+                            t0 += q * y0[i];
+                            t1 += q * y1[i];
+                            t2 += q * y2[i];
+                            t3 += q * y3[i];
+                        }
+                        output[row] = sums[0] + t0;
+                        output[row + 1] = sums[1] + t1;
+                        output[row + 2] = sums[2] + t2;
+                        output[row + 3] = sums[3] + t3;
+                    }
+                    row += 4;
+                }
+            }
+            if row < num_rows {
+                let unrolled_len = (dimension / 16) * 16;
+                let zero = _mm512_setzero_ps();
+                for (distance, y) in output[row..]
+                    .iter_mut()
+                    .zip(batch[row * dimension..].chunks_exact(dimension))
+                {
+                    let mut acc = _mm512_setzero_ps();
+                    for i in (0..unrolled_len).step_by(16) {
+                        // SAFETY: The caller guarantees `x.len() == dimension`; each batch row
+                        // also has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
+                        unsafe {
+                            acc = _mm512_fmadd_ps(
+                                _mm512_loadu_ps(x.as_ptr().add(i)),
+                                _mm512_loadu_ps(y.as_ptr().add(i)),
+                                acc,
+                            );
+                        }
+                    }
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
+                    let sum = unsafe { _mm_cvtss_f32(hsum4_512_ps(acc, zero, zero, zero)) };
+                    if unrolled_len < dimension {
+                        let mut tail = 0.0f32;
+                        for i in unrolled_len..dimension {
+                            tail += x[i] * y[i];
+                        }
+                        *distance = sum + tail;
+                    } else {
+                        *distance = sum;
+                    }
+                }
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx", "fma")]
+        #[candidate(pub(super) DOT_F32_BATCH_WIDE_AVX_FMA: BatchKernel)]
+        /// 4-row tiled AVX+FMA dot-product batch kernel for `dimension > 16`.
+        pub(super) fn dot_batch_f32_wide_avx_fma(
+            x: &[f32],
+            batch: &[f32],
+            dimension: usize,
+            output: &mut [f32],
+        ) {
+            let unrolled_len = (dimension / 8) * 8;
+            let num_rows = output.len();
+            let mut row = 0;
+            while row + 4 <= num_rows {
+                let mut acc0 = _mm256_setzero_ps();
+                let mut acc1 = _mm256_setzero_ps();
+                let mut acc2 = _mm256_setzero_ps();
+                let mut acc3 = _mm256_setzero_ps();
+                let y0 = &batch[row * dimension..(row + 1) * dimension];
+                let y1 = &batch[(row + 1) * dimension..(row + 2) * dimension];
+                let y2 = &batch[(row + 2) * dimension..(row + 3) * dimension];
+                let y3 = &batch[(row + 3) * dimension..(row + 4) * dimension];
+                for i in (0..unrolled_len).step_by(8) {
+                    // SAFETY: The caller guarantees `x.len() == dimension`; each batch row also
+                    // has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
+                    unsafe {
+                        let q = _mm256_loadu_ps(x.as_ptr().add(i));
+                        acc0 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y0.as_ptr().add(i)), acc0);
+                        acc1 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y1.as_ptr().add(i)), acc1);
+                        acc2 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y2.as_ptr().add(i)), acc2);
+                        acc3 = _mm256_fmadd_ps(q, _mm256_loadu_ps(y3.as_ptr().add(i)), acc3);
+                    }
+                }
+                // SAFETY: AVX is enabled for this kernel, which is the only requirement of
+                // `hsum256_ps`.
+                let (s0, s1, s2, s3) = unsafe {
+                    (
+                        hsum256_ps(acc0),
+                        hsum256_ps(acc1),
+                        hsum256_ps(acc2),
+                        hsum256_ps(acc3),
+                    )
+                };
+                let (mut t0, mut t1, mut t2, mut t3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for i in unrolled_len..dimension {
+                    let q = x[i];
+                    t0 += q * y0[i];
+                    t1 += q * y1[i];
+                    t2 += q * y2[i];
+                    t3 += q * y3[i];
+                }
+                output[row] = s0 + t0;
+                output[row + 1] = s1 + t1;
+                output[row + 2] = s2 + t2;
+                output[row + 3] = s3 + t3;
+                row += 4;
+            }
+            for (distance, y) in output[row..]
+                .iter_mut()
+                .zip(batch[row * dimension..].chunks_exact(dimension))
+            {
+                let mut acc = _mm256_setzero_ps();
+                for i in (0..unrolled_len).step_by(8) {
+                    // SAFETY: The caller guarantees `x.len() == dimension`; each batch row also
+                    // has `dimension` elements, and the unrolled loop bound keeps every load in bounds.
+                    unsafe {
+                        acc = _mm256_fmadd_ps(
+                            _mm256_loadu_ps(x.as_ptr().add(i)),
+                            _mm256_loadu_ps(y.as_ptr().add(i)),
+                            acc,
+                        );
+                    }
+                }
+                let mut tail = 0.0f32;
+                for i in unrolled_len..dimension {
+                    tail += x[i] * y[i];
+                }
+                // SAFETY: The enclosing `target_kernel!` enables the target features required by
+                // this horizontal reduction.
+                *distance = unsafe { hsum256_ps(acc) } + tail;
+            }
+        }
+    }
+
     lance_core::target_kernel! {
         #[target_features("avx", "fma")]
         #[candidate(pub(super) DOT_F32_BATCH_AVX_FMA: BatchKernel)]
@@ -579,9 +962,15 @@ mod x86 {
             if dimension == 8
                 && let Ok(key) = <&[f32; 8]>::try_from(x)
             {
+                // SAFETY: `key` is an eight-element array, so this unaligned load reads exactly
+                // eight floats.
                 let key = unsafe { _mm256_loadu_ps(key.as_ptr()) };
                 for (distance, y) in output.iter_mut().zip(batch.as_chunks::<8>().0) {
+                    // SAFETY: `y` is a fixed-size array with exactly as many elements as this
+                    // unaligned load reads.
                     let product = _mm256_mul_ps(key, unsafe { _mm256_loadu_ps(y.as_ptr()) });
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
                     *distance = unsafe { hsum256_ps(product) };
                 }
             } else if dimension <= 16 {
@@ -608,9 +997,15 @@ mod x86 {
             if dimension == 8
                 && let Ok(key) = <&[f32; 8]>::try_from(x)
             {
+                // SAFETY: `key` is an eight-element array, so this unaligned load reads exactly
+                // eight floats.
                 let key = unsafe { _mm256_loadu_ps(key.as_ptr()) };
                 for (distance, y) in output.iter_mut().zip(batch.as_chunks::<8>().0) {
+                    // SAFETY: `y` is a fixed-size array with exactly as many elements as this
+                    // unaligned load reads.
                     let product = _mm256_mul_ps(key, unsafe { _mm256_loadu_ps(y.as_ptr()) });
+                    // SAFETY: The enclosing `target_kernel!` enables the target features required
+                    // by this horizontal reduction.
                     *distance = unsafe { hsum256_ps(product) };
                 }
             } else {
@@ -801,6 +1196,8 @@ mod x86 {
 
             let mut acc = _mm512_setzero_ps();
             for i in (0..unrolled_len).step_by(16) {
+                // SAFETY: The unrolled loop bound is derived from `min(x.len(), y.len())`, so both
+                // unaligned loads remain in bounds.
                 let (a, b) = unsafe {
                     (
                         _mm512_loadu_ps(x.as_ptr().add(i)),
@@ -832,6 +1229,8 @@ mod x86 {
 
             let mut acc = _mm256_setzero_ps();
             for i in (0..unrolled_len).step_by(8) {
+                // SAFETY: The unrolled loop bound is derived from `min(x.len(), y.len())`, so both
+                // unaligned loads remain in bounds.
                 let (a, b) = unsafe {
                     (
                         _mm256_loadu_ps(x.as_ptr().add(i)),
@@ -847,6 +1246,8 @@ mod x86 {
                 .map(|(&a, &b)| a * b)
                 .sum();
 
+            // SAFETY: The enclosing `target_kernel!` enables the target features required by this
+            // horizontal reduction.
             let sum = unsafe { hsum256_ps(acc) };
             sum + tail
         }
@@ -864,6 +1265,8 @@ mod x86 {
 
             let mut acc = _mm256_setzero_ps();
             for i in (0..unrolled_len).step_by(8) {
+                // SAFETY: The unrolled loop bound is derived from `min(x.len(), y.len())`, so both
+                // unaligned loads remain in bounds.
                 let (a, b) = unsafe {
                     (
                         _mm256_loadu_ps(x.as_ptr().add(i)),
@@ -879,6 +1282,8 @@ mod x86 {
                 .map(|(&a, &b)| a * b)
                 .sum();
 
+            // SAFETY: The enclosing `target_kernel!` enables the target features required by this
+            // horizontal reduction.
             let sum = unsafe { hsum256_ps(acc) };
             sum + tail
         }
@@ -934,6 +1339,7 @@ mod tests {
         arbitrary_bf16, arbitrary_f16, arbitrary_f32, arbitrary_f64, arbitrary_vector_pair,
         dimension_shard, run_vector_pair_proptest,
     };
+    use lance_core::utils::cpu::Dispatch;
     use num_traits::{Float, FromPrimitive};
     use proptest::prelude::*;
 
@@ -1301,6 +1707,76 @@ mod tests {
         }
     }
 
+    /// Every host-supported half-precision kernel must agree with an f64
+    /// reference.
+    fn check_half_dot_kernels<T: AsPrimitive<f64> + Float>(
+        dispatch: &Dispatch<PairKernel<T>>,
+        x: &[T],
+        y: &[T],
+    ) -> std::result::Result<(), TestCaseError> {
+        let x_f64 = x.iter().map(|&v| v.as_()).collect::<Vec<f64>>();
+        let y_f64 = y.iter().map(|&v| v.as_()).collect::<Vec<f64>>();
+        let want = dot_scalar_ref(&x_f64, &y_f64);
+        let max_error = max_error::<T>(&x_f64, &y_f64);
+        for candidate in dispatch.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let got = kernel.call(x, y);
+            prop_assert!(
+                approx::relative_eq!(got, want, epsilon = max_error),
+                "{} at dim {}: {got} != {want}",
+                candidate.name(),
+                x.len()
+            );
+            // The C candidates' safe wrappers clamp the length to the shorter
+            // slice, so extra elements on either side must not change the
+            // result. The scalar candidate is the one without features.
+            if candidate.features().is_empty() {
+                continue;
+            }
+            for (x, y) in [(x, &[y, x].concat()[..]), (&[x, y].concat()[..], y)] {
+                let clamped = kernel.call(x, y);
+                prop_assert!(
+                    clamped.to_bits() == got.to_bits(),
+                    "{} at lengths {} and {}: {clamped} != {got}",
+                    candidate.name(),
+                    x.len(),
+                    y.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_dot_half_kernels_short_lengths() {
+        run_vector_pair_proptest(arbitrary_f16, 0..4, |x, y| {
+            check_half_dot_kernels(&DOT_F16, &x, &y)
+        });
+        run_vector_pair_proptest(arbitrary_bf16, 0..4, |x, y| {
+            check_half_dot_kernels(&DOT_BF16, &x, &y)
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_dot_f16_kernels_match_reference(
+        #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] shard: usize,
+    ) {
+        run_vector_pair_proptest(arbitrary_f16, dimension_shard(shard), |x, y| {
+            check_half_dot_kernels(&DOT_F16, &x, &y)
+        });
+    }
+
+    #[rstest::rstest]
+    fn test_dot_bf16_kernels_match_reference(
+        #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)] shard: usize,
+    ) {
+        run_vector_pair_proptest(arbitrary_bf16, dimension_shard(shard), |x, y| {
+            check_half_dot_kernels(&DOT_BF16, &x, &y)
+        });
+    }
+
     proptest::proptest! {
         #[test]
         fn test_dot_f16((x, y) in arbitrary_vector_pair(arbitrary_f16, 4..4048)) {
@@ -1330,8 +1806,8 @@ mod tests {
     }
 
     /// `dot_batch_into` must agree with the per-vector `dot`. The f32 batch
-    /// kernel may differ in rounding; the f64 batch loops run the pair
-    /// kernel's arithmetic, so f64 must match bit for bit.
+    /// kernel may differ in rounding; the f64 and half batches run the pair
+    /// kernel's arithmetic, so they must match bit for bit.
     #[rstest::rstest]
     #[case::dim_8(8)]
     #[case::dim_12(12)]
@@ -1370,6 +1846,8 @@ mod tests {
                 }
             }
         }
+        check::<f16>(dimension, true);
+        check::<bf16>(dimension, true);
         check::<f32>(dimension, false);
         check::<f64>(dimension, true);
     }
@@ -1389,6 +1867,69 @@ mod tests {
                 1.0 - f32::dot(&x, chunk),
                 epsilon = 1e-5
             ));
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::dim_18(18)]
+    #[case::dim_19(19)]
+    #[case::dim_128(128)]
+    #[case::dim_131(131)]
+    fn test_dot_batch_wide_position_invariant(#[case] dim: usize) {
+        let query = vec![1.0f32; dim];
+        let mut row_vec = vec![0.0f32; dim];
+        row_vec[0] = 1e20;
+        if dim > 16 {
+            row_vec[16] = -1e20;
+            row_vec[17] = 1.0;
+        } else {
+            row_vec[dim - 1] = 1.0;
+        }
+        for (i, slot) in row_vec.iter_mut().enumerate().take(dim.min(16)).skip(1) {
+            *slot = (i as f32) * 0.13;
+        }
+        let rows = 5;
+        let mut batch = Vec::with_capacity(rows * dim);
+        for _ in 0..rows {
+            batch.extend_from_slice(&row_vec);
+        }
+        for candidate in DOT_F32_BATCH_WIDE.candidates() {
+            if let Some(kernel) = candidate.kernel() {
+                let mut out = vec![f32::NAN; rows];
+                kernel.call(&query, &batch, dim, &mut out);
+                for r in 1..rows {
+                    assert_eq!(
+                        out[r].to_bits(),
+                        out[0].to_bits(),
+                        "kernel {} dim={} row={} ({}) != row=0 ({})",
+                        candidate.name(),
+                        dim,
+                        r,
+                        out[r],
+                        out[0]
+                    );
+                }
+            }
+        }
+        // Also check signed-zero invariance on 128-dim (4-row vs remainder).
+        let neg_zero_batch = vec![-0.0f32; rows * dim];
+        for candidate in DOT_F32_BATCH_WIDE.candidates() {
+            if let Some(kernel) = candidate.kernel() {
+                let mut out = vec![f32::NAN; rows];
+                kernel.call(&query, &neg_zero_batch, dim, &mut out);
+                for r in 1..rows {
+                    assert_eq!(
+                        out[r].to_bits(),
+                        out[0].to_bits(),
+                        "signed-zero kernel {} dim={} row={} ({:#x}) != row=0 ({:#x})",
+                        candidate.name(),
+                        dim,
+                        r,
+                        out[r].to_bits(),
+                        out[0].to_bits()
+                    );
+                }
+            }
         }
     }
 }

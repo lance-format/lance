@@ -20,12 +20,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow::compute::take;
 use arrow::pyarrow::*;
-use arrow_array::{RecordBatchReader, make_array};
+use arrow_array::cast::AsArray;
+use arrow_array::{RecordBatch, RecordBatchReader, StructArray, UInt64Array, make_array};
 use arrow_data::ArrayData;
+use arrow_schema::ArrowError;
+use futures::{Stream, TryStreamExt};
 use lance::dataset::scanner::{
     ColumnOrdering, ExecutionSummaryCounts, QueryFilter, RowAddrTreeMap,
 };
+use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::query::Occur;
@@ -34,14 +39,15 @@ use lance_index::scalar::inverted::query::{
     PhraseQuery,
 };
 use lance_index::vector::{
-    ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query as VectorQuery,
+    ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query as VectorQuery, RqGraphScoring,
 };
 use lance_linalg::distance::MetricType;
 use pyo3::exceptions::{PyKeyError, PyValueError};
-use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pyclass;
 use pyo3::types::{PyBytes, PyDict};
+use pyo3::{import_exception, intern};
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 use ::lance::dataset::scanner::Scanner as LanceScanner;
 
@@ -50,6 +56,8 @@ use crate::reader::LanceReader;
 use crate::rt;
 use crate::schema::logical_arrow_schema;
 use crate::utils::PyLance;
+
+import_exception!(pyarrow, ArrowInvalid);
 
 /// This will be wrapped by a python class to provide
 /// additional functionality
@@ -181,18 +189,95 @@ impl Scanner {
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
+    /// Clone this scan without limit, offset, and ordering.
+    ///
+    /// The clone reads the dataset version this scanner captured.
+    fn without_pagination_and_ordering(&self) -> PyResult<Self> {
+        let mut scanner = self.scanner.as_ref().clone();
+        scanner.limit(None, None).infer_error()?;
+        scanner.order_by(None).infer_error()?;
+        Ok(Self::new(Arc::new(scanner)))
+    }
+
+    fn take_sorted_positions(
+        self_: PyRef<'_, Self>,
+        positions: Vec<u64>,
+    ) -> PyResult<(Vec<PyArrowType<RecordBatch>>, u64)> {
+        if !positions.is_sorted() {
+            return Err(PyValueError::new_err("positions must be sorted"));
+        }
+        let scanner = self_.scanner.clone();
+        let scan = async move {
+            let stream = scanner
+                .try_into_stream()
+                .await
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            take_sorted_positions(stream, &positions)
+                .await
+                .map_err(|err| ArrowInvalid::new_err(err.to_string()))
+        };
+        let py = Some(self_.py());
+        // Drive the scan from the caller thread when possible. A consumer task
+        // on the runtime competes with the workers producing the batches.
+        let (batches, matched) = match Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| rt().spawn(py, scan))
+            }
+            Ok(_) => rt().spawn(py, scan),
+            Err(_) => rt().block_on(py, scan),
+        }??;
+        Ok((batches.into_iter().map(PyArrowType).collect(), matched))
+    }
+
+    fn _with_fragment_id(&self) -> PyResult<(Self, String)> {
+        let mut scanner = self.clone();
+        let name = Arc::make_mut(&mut scanner.scanner)
+            .with_fragment_id()
+            .infer_error()?;
+        Ok((scanner, name))
+    }
+
+    #[pyo3(signature = (output_limit=None))]
     fn to_pyarrow(
         self_: PyRef<'_, Self>,
+        output_limit: Option<usize>,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
         let scanner = self_.scanner.clone();
         let reader = rt()
             .spawn(Some(self_.py()), async move {
-                LanceReader::try_new(scanner).await
+                scanner
+                    .try_into_stream_with_output_limit(output_limit)
+                    .await
+                    .map(LanceReader::from_stream)
             })?
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
         Ok(PyArrowType(Box::new(reader)))
     }
+}
+
+async fn take_sorted_positions(
+    mut stream: impl Stream<Item = ::lance::Result<RecordBatch>> + Unpin,
+    mut positions: &[u64],
+) -> Result<(Vec<RecordBatch>, u64), ArrowError> {
+    let mut selected = Vec::new();
+    let mut matched = 0;
+    while let Some(batch) = stream.try_next().await? {
+        let batch_end = matched + batch.num_rows() as u64;
+        let count = positions.partition_point(|position| *position < batch_end);
+        if count != 0 {
+            let offsets =
+                UInt64Array::from_iter_values(positions[..count].iter().map(|pos| pos - matched));
+            let rows = take(&StructArray::from(batch.clone()), &offsets, None)?;
+            selected.push(batch.try_new_from_struct_array(rows.as_struct().clone())?);
+            positions = &positions[count..];
+            if positions.is_empty() {
+                return Ok((selected, batch_end));
+            }
+        }
+        matched = batch_end;
+    }
+    Ok((selected, matched))
 }
 
 impl FromPyObject<'_, '_> for PyLance<ColumnOrdering> {
@@ -252,7 +337,7 @@ pub struct PyFullTextQuery {
 #[pymethods]
 impl PyFullTextQuery {
     #[staticmethod]
-    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None))]
+    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None, json_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn match_query(
         query: String,
@@ -263,6 +348,7 @@ impl PyFullTextQuery {
         operator: &str,
         prefix_length: u32,
         document_granularity: Option<&str>,
+        json_path: Option<&str>,
     ) -> PyResult<Self> {
         let mut query = MatchQuery::new(query)
             .with_column(Some(column))
@@ -279,6 +365,9 @@ impl PyFullTextQuery {
                 DocumentGranularity::try_from(document_granularity)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?,
             );
+        }
+        if let Some(json_path) = json_path {
+            query = query.with_json_path(json_path).infer_error()?;
         }
         Ok(Self {
             inner: query.into(),
@@ -395,6 +484,7 @@ pub(crate) type VectorQueryParams = (
     i32,
     ApproxMode,
     f64,
+    RqGraphScoring,
 );
 
 fn extract_query_parallelism(value: &Bound<'_, PyAny>) -> PyResult<i32> {
@@ -430,6 +520,22 @@ fn vector_query_approx_mode_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<Appr
         }
     } else {
         Ok(ApproxMode::Normal)
+    }
+}
+
+fn vector_query_rq_graph_scoring_from_dict(dict: &Bound<'_, PyDict>) -> PyResult<RqGraphScoring> {
+    if let Some(scoring) = dict.get_item("rq_graph_scoring")?
+        && !scoring.is_none()
+    {
+        match scoring.to_string().to_lowercase().as_str() {
+            "multi_bit" => Ok(RqGraphScoring::MultiBit),
+            "one_bit_rerank" => Ok(RqGraphScoring::OneBitRerank),
+            value => Err(PyValueError::new_err(format!(
+                "rq_graph_scoring must be one of 'multi_bit' or 'one_bit_rerank', got '{value}'"
+            ))),
+        }
+    } else {
+        Ok(RqGraphScoring::MultiBit)
     }
 }
 
@@ -564,6 +670,7 @@ pub(crate) fn vector_query_params_from_dict(
 
     let query_parallelism = vector_query_query_parallelism_from_dict(dict)?;
     let approx_mode = vector_query_approx_mode_from_dict(dict)?;
+    let rq_graph_scoring = vector_query_rq_graph_scoring_from_dict(dict)?;
 
     Ok((
         column,
@@ -579,6 +686,7 @@ pub(crate) fn vector_query_params_from_dict(
         query_parallelism,
         approx_mode,
         search_effort,
+        rq_graph_scoring,
     ))
 }
 
@@ -586,16 +694,18 @@ pub(crate) fn vector_query_params_from_dict(
 #[derive(Debug, Clone)]
 pub struct PySearchFilter {
     pub(crate) inner: QueryFilter,
+    pub(crate) index_name: Option<String>,
 }
 
 #[pymethods]
 impl PySearchFilter {
     /// Create a search filter from a full text query.
     #[staticmethod]
-    #[pyo3(signature = (query))]
-    fn from_full_text_query(query: PyFullTextQuery) -> PyResult<Self> {
+    #[pyo3(signature = (query, index_name=None))]
+    fn from_full_text_query(query: PyFullTextQuery, index_name: Option<String>) -> PyResult<Self> {
         Ok(Self {
             inner: QueryFilter::Fts(FullTextSearchQuery::new_query(query.inner.clone())),
+            index_name,
         })
     }
 
@@ -618,6 +728,7 @@ impl PySearchFilter {
             query_parallelism,
             approx_mode,
             search_effort,
+            rq_graph_scoring,
         ) = vector_query_params_from_dict(query, default_k)?;
 
         if quantized_refine_factor.is_some() {
@@ -645,7 +756,9 @@ impl PySearchFilter {
             query_parallelism,
             dist_q_c: 0.0,
             approx_mode,
+            rq_graph_scoring,
             search_effort,
+            segment_ef: Default::default(),
         };
         vector_query
             .validate_search_effort()
@@ -653,6 +766,40 @@ impl PySearchFilter {
 
         Ok(Self {
             inner: QueryFilter::Vector(vector_query),
+            index_name: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::task::Poll;
+
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+    use futures::stream;
+
+    use super::take_sorted_positions;
+
+    #[tokio::test]
+    async fn take_positions_skips_empty_batches_and_stops() {
+        let values = Arc::new(Int64Array::from(vec![0, 1, 2, 3])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", values)]).unwrap();
+        let batches = [
+            batch.slice(0, 0),
+            batch.slice(0, 2),
+            batch.slice(2, 0),
+            batch.slice(2, 2),
+        ];
+        let mut batches = batches.into_iter();
+        let stream = stream::poll_fn(|_| {
+            Poll::Ready(Some(Ok(batches
+                .next()
+                .expect("polled past the last requested row"))))
+        });
+
+        let (selected, matched) = take_sorted_positions(stream, &[0, 2]).await.unwrap();
+        assert_eq!(selected, vec![batch.slice(0, 1), batch.slice(2, 1)]);
+        assert_eq!(matched, 4);
     }
 }

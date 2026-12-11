@@ -109,6 +109,30 @@ impl<'a> std::future::IntoFuture for UpdateMetadataBuilder<'a> {
     }
 }
 
+/// `earlier` followed by an update() of `later` on the same map, as one update.
+fn chain_update(earlier: UpdateMap, later: Vec<UpdateMapEntry>) -> UpdateMap {
+    let mut update_entries = earlier.update_entries;
+    if !earlier.replace {
+        update_entries.extend(later);
+        return UpdateMap {
+            update_entries,
+            replace: false,
+        };
+    }
+    // A replace ignores entries without a value, so a later deletion has to
+    // drop the key from the replacement rather than be appended to it.
+    for entry in later {
+        update_entries.retain(|existing| existing.key != entry.key);
+        if entry.value.is_some() {
+            update_entries.push(entry);
+        }
+    }
+    UpdateMap {
+        update_entries,
+        replace: true,
+    }
+}
+
 #[derive(Debug)]
 pub struct UpdateFieldMetadataBuilder<'a> {
     dataset: &'a mut Dataset,
@@ -132,11 +156,17 @@ impl<'a> UpdateFieldMetadataBuilder<'a> {
         replace: bool,
     ) -> Result<Self> {
         let field_id = field.into().into_id(self.dataset.schema())?;
-        let values = UpdateMap {
-            update_entries: values.into_iter().map(Into::into).collect(),
-            replace,
+        let entries = values.into_iter().map(Into::into).collect();
+        // Calls for the same field combine in order into their net effect on
+        // the field's metadata. A replace() discards whatever came before it.
+        let update = match self.field_metadata_updates.remove(&field_id) {
+            Some(earlier) if !replace => chain_update(earlier, entries),
+            _ => UpdateMap {
+                update_entries: entries,
+                replace,
+            },
         };
-        self.field_metadata_updates.insert(field_id, values);
+        self.field_metadata_updates.insert(field_id, update);
         Ok(self)
     }
     pub fn update<'b>(
@@ -147,6 +177,18 @@ impl<'a> UpdateFieldMetadataBuilder<'a> {
         self.apply(field, values, false)
     }
 
+    /// Replace the whole metadata map of `field` with `values`: keys that are
+    /// not restated are removed.
+    ///
+    /// Restate every annotation needed to decode or interpret the values the
+    /// field already holds: the packed keys (`packed`,
+    /// `lance-encoding:packed`), the blob key (`lance-encoding:blob`), and
+    /// extension-type metadata (`ARROW:extension:name`,
+    /// `ARROW:extension:metadata`), with their values unchanged. The update is
+    /// refused if it changes, adds or drops a packed or blob key, or the
+    /// extension name of a Blob v2 field. Other extension-type metadata is
+    /// not checked, and dropping it makes readers return the values as their
+    /// storage type.
     pub fn replace<'b>(
         self,
         field: impl Into<FieldRef<'b>> + 'b,
@@ -225,12 +267,16 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::blob::{BlobArrayBuilder, blob_field};
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
+    use arrow_array::cast::AsArray;
     use arrow_array::{
         ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, UInt32Array, types::Int32Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+    use lance_arrow::RecordBatchExt;
+    use lance_file::version::LanceFileVersion;
 
     struct AppendBeforeCommit {
         inner: Arc<dyn CommitHandler>,
@@ -727,7 +773,7 @@ mod tests {
                     true,
                 ),
             ],
-            Default::default(),
+            std::collections::HashMap::new(),
         ));
 
         let batch = RecordBatch::try_new(
@@ -787,6 +833,71 @@ mod tests {
         assert_eq!(
             nested_field.metadata.get("nested_key"),
             Some(&"nested_value".to_string())
+        );
+    }
+
+    /// Chained calls for one field, by path or by id, apply in order.
+    #[rstest]
+    #[case::update_then_update(false, false, &[("k0", "base"), ("k1", "a"), ("k2", "b")])]
+    #[case::replace_then_update(true, false, &[("k1", "a"), ("k2", "b")])]
+    #[case::update_then_replace(false, true, &[("k2", "b")])]
+    #[case::replace_then_replace(true, true, &[("k2", "b")])]
+    #[tokio::test]
+    async fn test_update_field_metadata_chained_on_one_field(
+        #[case] first_replaces: bool,
+        #[case] second_replaces: bool,
+        #[case] expected: &[(&str, &str)],
+    ) {
+        let mut dataset = test_dataset_nested().await;
+        dataset
+            .update_field_metadata()
+            .update("name", [("k0", "base"), ("gone", "x")])
+            .unwrap()
+            .await
+            .unwrap();
+        let name_id = dataset.schema().field("name").unwrap().id;
+
+        let first = [("k1", Some("a")), ("gone", None)];
+        let second = [("k2", Some("b")), ("k1", None), ("k1", Some("a"))];
+        let builder = dataset.update_field_metadata();
+        let builder = if first_replaces {
+            builder.replace("name", first)
+        } else {
+            builder.update("name", first)
+        }
+        .unwrap();
+        let builder = if second_replaces {
+            builder.replace(name_id, [("k2", "b")])
+        } else {
+            builder.update(name_id, second)
+        }
+        .unwrap();
+        builder.await.unwrap();
+
+        let metadata = &dataset.schema().field("name").unwrap().metadata;
+        let expected: HashMap<String, String> = expected
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(metadata, &expected);
+    }
+
+    /// A deletion chained after a replace() removes the key it replaced in.
+    #[tokio::test]
+    async fn test_update_field_metadata_deletes_after_a_replace() {
+        let mut dataset = test_dataset_nested().await;
+        dataset
+            .update_field_metadata()
+            .replace("name", [("k1", "a"), ("k2", "b")])
+            .unwrap()
+            .update("name", [("k1", None::<&str>)])
+            .unwrap()
+            .await
+            .unwrap();
+        let metadata = &dataset.schema().field("name").unwrap().metadata;
+        assert_eq!(
+            metadata,
+            &HashMap::from([("k2".to_string(), "b".to_string())])
         );
     }
 
@@ -1285,5 +1396,433 @@ mod tests {
             .await
             .expect("the repairing delete must not be blocked");
         assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
+    }
+
+    /// A dataset of `num_rows` rows across fragments of two. `s` is a struct,
+    /// `l` a list, `n` a struct nesting a struct, and `bin` a binary column;
+    /// `packed` and `blob` choose whether `s` and `bin` are written with the
+    /// encoding that field metadata selects.
+    async fn dataset_with_encoded_columns(
+        version: LanceFileVersion,
+        packed: bool,
+        blob: bool,
+        num_rows: usize,
+    ) -> Dataset {
+        let struct_fields = Fields::from(vec![
+            ArrowField::new("a", DataType::Int32, true),
+            ArrowField::new("b", DataType::Int32, true),
+        ]);
+        let mut s = ArrowField::new("s", DataType::Struct(struct_fields.clone()), true);
+        if packed {
+            s = s.with_metadata(HashMap::from([("packed".to_string(), "true".to_string())]));
+        }
+        let inner_fields = Fields::from(vec![ArrowField::new("x", DataType::Int32, true)]);
+        let inner = ArrowField::new("inner", DataType::Struct(inner_fields.clone()), true);
+        let mut bin = ArrowField::new("bin", DataType::LargeBinary, true);
+        if blob {
+            bin = bin.with_metadata(HashMap::from([(
+                lance_arrow::BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )]));
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            s,
+            ArrowField::new_list("l", ArrowField::new_list_field(DataType::Int32, true), true),
+            ArrowField::new("n", DataType::Struct(vec![inner.clone()].into()), true),
+            bin,
+        ]));
+        let ids = (0..num_rows as i32).collect::<Vec<_>>();
+        let inner_array = arrow_array::StructArray::new(
+            inner_fields,
+            vec![Arc::new(Int32Array::from(ids.clone())) as ArrayRef],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids.clone())),
+                Arc::new(arrow_array::StructArray::new(
+                    struct_fields,
+                    vec![
+                        Arc::new(Int32Array::from(ids.clone())) as ArrayRef,
+                        Arc::new(Int32Array::from_iter_values(ids.iter().map(|i| i * 10))),
+                    ],
+                    None,
+                )),
+                Arc::new(
+                    arrow_array::ListArray::from_iter_primitive::<Int32Type, _, _>(
+                        ids.iter().map(|i| Some(vec![Some(*i), Some(i + 1)])),
+                    ),
+                ),
+                Arc::new(arrow_array::StructArray::new(
+                    vec![inner].into(),
+                    vec![Arc::new(inner_array) as ArrayRef],
+                    None,
+                )),
+                Arc::new(arrow_array::LargeBinaryArray::from_iter_values(
+                    ids.iter().map(|i| format!("payload-{i}").into_bytes()),
+                )),
+            ],
+        )
+        .unwrap();
+        let params = WriteParams {
+            data_storage_version: Some(version),
+            max_rows_per_file: 2,
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(params),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The values of every column but `bin`, and the `bin` payloads, read the
+    /// way a user reads them.
+    async fn read_encoded_columns(dataset: &Dataset) -> (Vec<ArrayRef>, Vec<Vec<u8>>) {
+        let batch = dataset
+            .scan()
+            .project(&["id", "s", "l", "n"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let num_rows = batch.num_rows() as u64;
+        let payloads = if dataset.schema().field("bin").unwrap().is_blob() {
+            let blobs = Arc::new(dataset.clone())
+                .take_blobs_by_indices(&(0..num_rows).collect::<Vec<_>>(), "bin")
+                .await
+                .unwrap();
+            let mut payloads = Vec::with_capacity(blobs.len());
+            for blob in blobs {
+                payloads.push(blob.unwrap().read().await.unwrap().to_vec());
+            }
+            payloads
+        } else {
+            let bins = dataset
+                .scan()
+                .project(&["bin"])
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let bin = bins["bin"].as_binary::<i64>();
+            bin.iter().map(|v| v.unwrap().to_vec()).collect()
+        };
+        (batch.columns().to_vec(), payloads)
+    }
+
+    /// A field metadata update must not change how a field's data decodes:
+    /// data files keep the layout they were written with, so such an update
+    /// makes reads of the column fail or silently return it as nulls. Which
+    /// values count as a change is covered by the unit tests of the check.
+    #[rstest]
+    #[case::mark_struct_packed(false, false, "s", Some(("packed", "true")))]
+    #[case::mark_list_packed(false, false, "l", Some(("packed", "true")))]
+    #[case::replace_drops_packed(true, false, "s", None)]
+    #[case::mark_binary_blob(false, false, "bin", Some((lance_arrow::BLOB_META_KEY, "true")))]
+    #[tokio::test]
+    async fn test_update_field_metadata_rejects_decoding_change(
+        #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+        version: LanceFileVersion,
+        #[case] packed: bool,
+        #[case] blob: bool,
+        #[case] column: &str,
+        #[case] update: Option<(&str, &str)>,
+    ) {
+        let mut dataset = dataset_with_encoded_columns(version, packed, blob, 5).await;
+        let expected = read_encoded_columns(&dataset).await;
+        let version_before = dataset.version_id();
+
+        let builder = dataset.update_field_metadata();
+        let builder = match update {
+            Some(entry) => builder.update(column, [entry]),
+            None => builder.replace(column, [("description", "a column")]),
+        }
+        .unwrap();
+        let err = builder.await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains(&format!("field '{column}'")), "{message}");
+        assert!(message.contains("read back wrong"), "{message}");
+
+        assert_eq!(dataset.version_id(), version_before);
+        assert_eq!(dataset.latest_version_id().await.unwrap(), version_before);
+        assert_eq!(read_encoded_columns(&dataset).await, expected);
+    }
+
+    /// The change is refused before any data is written too: a concurrent
+    /// writer that read the old schema can still commit a file in the old
+    /// layout, so whether data exists when the update lands proves nothing.
+    #[tokio::test]
+    async fn test_update_field_metadata_rejects_decoding_change_without_data() {
+        let mut dataset =
+            dataset_with_encoded_columns(LanceFileVersion::V2_1, false, false, 0).await;
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 0);
+
+        let err = dataset
+            .update_field_metadata()
+            .update("n.inner", [("packed", "true")])
+            .unwrap()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("field 'n.inner'"), "{err}");
+    }
+
+    /// Updates that leave a field's decoding keys alone still apply to packed
+    /// and blob columns: other keys, and a replace that restates them.
+    #[rstest]
+    #[tokio::test]
+    async fn test_update_field_metadata_keeps_decoding_when_allowed(
+        #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+        version: LanceFileVersion,
+    ) {
+        let mut dataset = dataset_with_encoded_columns(version, true, true, 5).await;
+        let expected = read_encoded_columns(&dataset).await;
+        dataset
+            .update_field_metadata()
+            .update("s", [("description", "a struct")])
+            .unwrap()
+            .update("bin", [("description", "a blob")])
+            .unwrap()
+            .await
+            .unwrap();
+        dataset
+            .update_field_metadata()
+            .replace("s", [("packed", "true"), ("description", "replaced")])
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(dataset.schema().field("s").unwrap().is_packed_struct());
+        assert!(dataset.schema().field("bin").unwrap().is_blob());
+        assert_eq!(read_encoded_columns(&dataset).await, expected);
+    }
+
+    /// Replacing a Blob v2 column's metadata cannot drop its extension name.
+    #[tokio::test]
+    async fn test_update_field_metadata_rejects_dropping_blob_v2() {
+        let schema = Arc::new(ArrowSchema::new(vec![blob_field("blob", true)]));
+        let mut blobs = BlobArrayBuilder::new(2);
+        blobs.push_bytes(b"first").unwrap();
+        blobs.push_bytes(b"second").unwrap();
+        let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(params),
+        )
+        .await
+        .unwrap();
+        let version_before = dataset.version_id();
+
+        let err = dataset
+            .update_field_metadata()
+            .replace("blob", [("description", "a blob")])
+            .unwrap()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains(lance_arrow::ARROW_EXT_NAME_KEY),
+            "{err}"
+        );
+        assert_eq!(dataset.latest_version_id().await.unwrap(), version_before);
+        assert!(dataset.schema().field("blob").unwrap().is_blob_v2());
+    }
+
+    /// `rows` of an `id` column and a struct `s`, `s` carrying `metadata`.
+    fn struct_batch(metadata: &[(&str, &str)], rows: std::ops::Range<i32>) -> RecordBatch {
+        let s_fields = Fields::from(vec![
+            ArrowField::new("a", DataType::Int32, true),
+            ArrowField::new("b", DataType::Int32, true),
+        ]);
+        let s = ArrowField::new("s", DataType::Struct(s_fields.clone()), true).with_metadata(
+            metadata
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<std::collections::HashMap<_, _>>(),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            s,
+        ]));
+        let ids = rows.collect::<Vec<_>>();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(ids.clone())),
+                Arc::new(arrow_array::StructArray::new(
+                    s_fields,
+                    vec![
+                        Arc::new(Int32Array::from(ids.clone())) as ArrayRef,
+                        Arc::new(Int32Array::from_iter_values(ids.iter().map(|i| i * 10))),
+                    ],
+                    None,
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Edits that keep a packed struct's packed key keep how appends lay it
+    /// out, so rows appended after them read back with the rows written before
+    /// them, from a reopened dataset. Changes to the raw encoding metadata
+    /// are still refused, even when the parsed configuration is equivalent.
+    #[rstest]
+    #[tokio::test]
+    async fn test_packed_struct_edits_keep_appends_readable(
+        #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+        version: LanceFileVersion,
+        #[values("packed", "lance-encoding:packed")] key: &str,
+    ) {
+        let tmp_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let uri = tmp_dir.as_str();
+        let first = struct_batch(&[(key, "true")], 0..4);
+        let schema = first.schema();
+        let params = WriteParams {
+            data_storage_version: Some(version),
+            max_rows_per_file: 2,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(first)], schema),
+            uri,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .update_field_metadata()
+            .update("s", [("description", "a packed struct")])
+            .unwrap()
+            .await
+            .unwrap();
+        dataset
+            .update_field_metadata()
+            .replace("s", [(key, "true")])
+            .unwrap()
+            .await
+            .unwrap();
+        let version_after_edits = dataset.version_id();
+        let other_key = if key == "packed" {
+            "lance-encoding:packed"
+        } else {
+            "packed"
+        };
+        for refused in [(other_key, "true"), ("packed", "false")] {
+            let err = dataset
+                .update_field_metadata()
+                .update("s", [refused])
+                .unwrap()
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            assert!(err.to_string().contains("field 's'"), "{err}");
+        }
+        assert_eq!(
+            dataset.latest_version_id().await.unwrap(),
+            version_after_edits
+        );
+
+        let second = struct_batch(&[(key, "true")], 4..8);
+        let schema = second.schema();
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(second)], schema),
+            uri,
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let dataset = DatasetBuilder::from_uri(uri).load().await.unwrap();
+        assert!(dataset.schema().field("s").unwrap().is_packed_struct());
+        let batch = dataset
+            .scan()
+            .project(&["s"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected = struct_batch(&[], 0..8);
+        assert_eq!(batch["s"].as_ref(), expected["s"].as_ref());
+    }
+
+    #[rstest]
+    #[case::unpacked(&[], false)]
+    #[case::legacy_one(&[("packed", "1")], true)]
+    #[case::legacy_yes(&[("packed", "yes")], true)]
+    #[case::namespaced_one(&[("lance-encoding:packed", "1")], true)]
+    #[case::namespaced_yes(&[("lance-encoding:packed", "YES")], true)]
+    #[case::legacy_false(&[("packed", "false")], false)]
+    #[case::namespaced_false(&[("lance-encoding:packed", "false")], false)]
+    #[case::namespaced_unknown(&[("lance-encoding:packed", "unknown")], false)]
+    #[case::legacy_truthy(&[("packed", "yes"), ("lance-encoding:packed", "false")], true)]
+    #[case::namespaced_truthy(&[("packed", "false"), ("lance-encoding:packed", "true")], true)]
+    #[case::both_false(&[("packed", "false"), ("lance-encoding:packed", "false")], false)]
+    #[tokio::test]
+    async fn test_struct_encoding_metadata_round_trip(
+        #[case] metadata: &[(&str, &str)],
+        #[case] is_packed: bool,
+        #[values(
+            LanceFileVersion::V2_0,
+            LanceFileVersion::V2_1,
+            LanceFileVersion::V2_2,
+            LanceFileVersion::V2_3
+        )]
+        version: LanceFileVersion,
+    ) {
+        let tmp_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let uri = tmp_dir.as_str();
+        let input = struct_batch(metadata, 0..4);
+        let schema = input.schema();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(input.clone())], schema),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let dataset = DatasetBuilder::from_uri(uri).load().await.unwrap();
+        assert_eq!(
+            dataset.schema().field("s").unwrap().is_packed_struct(),
+            is_packed
+        );
+        let actual = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(actual["id"].as_ref(), input["id"].as_ref());
+        assert_eq!(actual["s"].as_ref(), input["s"].as_ref());
+
+        let projection = Arc::new(dataset.schema().project(&["s.b"]).unwrap());
+        let expected = input
+            .project_by_schema(&ArrowSchema::from(projection.as_ref()))
+            .unwrap();
+        let actual = dataset
+            .scan()
+            .project_with_schema(&projection)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        let actual = dataset.take(&[3, 0, 1], projection).await.unwrap();
+        let expected = expected.take(&UInt32Array::from(vec![3, 0, 1])).unwrap();
+        assert_eq!(actual, expected);
     }
 }

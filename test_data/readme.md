@@ -8,6 +8,34 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
 
 ## List of datasets
 
+* `v15.0.0/json_text/json_text.lance`: A table written by Lance 15.0.0 whose
+  `lance.json` column holds the JSON documents themselves instead of the JSONB
+  encoding. `@lancedb/lancedb` 0.42.1, which embeds Lance 15.0.0, writes this
+  shape. A reader must return the documents and still reject bytes that are not
+  JSON. `datagen.py` regenerates it with pylance 15.0.0.
+
+* `v14.0.3/blobs/promoted_lists.lance`: A 2.2 table created by promoting
+  legacy Blob items inside `List` and `LargeList`. Its manifest retains the
+  original list tags alongside the promoted Blob v2 items.
+
+* `v14.0.2/stable_row_id_*.lance`: Seven datasets written by Lance 14.0.2 with
+  stable row IDs enabled. They cover a contiguous `Range`, sparse
+  `RangeWithHoles`, dense `RangeWithBitmap`, `SortedArray` with both 16-bit and
+  32-bit offsets, an unsorted `Array` from a reverse-order merge, and inline
+  row version sequences with multiple update versions. `expected.json` records
+  the exact `_rowid`, `_row_created_at_version`, and
+  `_row_last_updated_at_version` values plus the `next_row_id` high-water mark
+  of the writer. `datagen.py` regenerates the datasets and expected values with
+  pylance 14.0.2.
+
+* `v14.0.2/blob_v2_raw_reader/blob_v2_raw.lance`: A raw v2.2 file written by
+  the Lance 14.0.2 `LanceFileWriter` with two top-level Blob v2 columns and one
+  nested Blob v2 column. It contains an ordinary `id` column, inline payloads,
+  nulls, and empty values. The writer stores each Blob's descriptor children as
+  anonymous root fields, so the fixture reproduces the released raw-reader
+  failure. `datagen.py` regenerates it with pylance 14.0.2 and asserts that the
+  released reader still rejects the footer.
+
 * `v6.0.1/wrapped_bitpacked_levels.lance`: Synthetic nullable half-float lists
   with a dense prefix and a long null run. The legacy writer wraps a mini-block
   structural count at 65,536; its out-of-line bitpacked buffers retain all levels.
@@ -36,6 +64,32 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
   64-dimensional vectors were divided into 14 sub-vectors. Writers at this
   version silently omitted the final eight dimensions from the PQ codebook.
   Readers should preserve that prefix-only search behavior.
+* `v0.16.1/legacy_ivf_hnsw_pq`, `v0.18.2/ivf_hnsw_pq` and
+  `v0.24.1/ivf_hnsw_pq`: IVF_HNSW_PQ indices from releases before 0.25, whose
+  PQ storage metadata names the bit width `num_bits` instead of `nbits` and has
+  no `transposed` key before 0.19.2. 0.16.1 wrote the legacy v1 file (0, 2),
+  with an L2 and a Dot index; readers refuse it and ask for a rebuild. 0.18.2
+  and 0.24.1 wrote the v3 index layout in a Lance 2.0 file (0, 3), in two
+  fragments. 0.24.1 also recorded empty index details, which readers fill in
+  from that metadata.
+* `v0.19.2/legacy_ivf_pq_4bit_unpacked` and `v0.24.1/legacy_ivf_pq_4bit`:
+  Legacy (v1) IVF-PQ indices built with `num_bits=4` over the same 512 rows,
+  split over four fragments so compaction has to remap the index. Before
+  0.25.0, `create_index("IVF_PQ")` wrote this file version by default. 0.24.1
+  packs two 4-bit codes per byte, as every writer since 0.20.0 does; 0.19.2
+  wrote one code per byte. Readers should search the packed layout, and refuse
+  the other with a request to rebuild while compaction keeps its bytes.
+* `v0.24.1/legacy_ivf_pq_4bit_unpacked_appended`: The
+  `v0.19.2/legacy_ivf_pq_4bit_unpacked` dataset after Lance 0.24.1 appended 64
+  rows and an append-only optimize, which added a packed delta segment next to
+  the unpacked one. Readers should refuse search, and an optimize that indexes
+  new rows next to the unpacked segment or merges it, as they do on the 0.19.2
+  layout.
+* `v14.0.3/legacy_ivf_pq_4bit_misremapped`: The `v0.24.1/legacy_ivf_pq_4bit`
+  dataset after a delete and a compaction on Lance 14.0.3. Releases from
+  0.20.0 through 14.0.3 read packed 4-bit pages at one byte per code, so the
+  compaction wrote misread codes and row ids into the remapped index, at one
+  byte per code. Readers should treat it like the 0.19.2 layout.
 * `v0.27.1/pq_in_schema`: This dataset uses the old method of storing the PQ
   metadata in the schema metadata in the index file. We switched to storing them
   in a global buffer in https://github.com/lancedb/lance/pull/3829, but still
@@ -55,3 +109,10 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
   dictionary columns whose pages store 32-bit indices. Lance 10.0.0 widened
   them for the null slot it appended past the last Int8 key, and for two
   chunks whose dictionaries did not fit Int8 together.
+* `v4.0.1/merge_insert_padded_control_words.lance` and
+  `v11.0.0/fullzip_padded_control_words.lance`: full-zip pages whose layout
+  records no control-word bits but which hold a zero byte before each value.
+  Lance 4.0.1 wrote them for a binary column updated by a merge_insert of some
+  columns (#6338); Lance 11.0.0 still wrote them for `FixedSizeList<Struct>`
+  columns, binary and fixed-width, in a file whose slice of the list validity
+  bitmap had no nulls.

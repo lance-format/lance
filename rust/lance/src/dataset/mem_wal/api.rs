@@ -61,8 +61,10 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 
 use super::index::{
-    MemIndexRegistry, MemIndexSpec, ResolveContext, unsupported_index_type, validate_index_specs,
+    BTreeMemIndexPlugin, MemIndexRegistry, MemIndexSpec, ResolveContext, ResolvedIndex,
+    unsupported_index_type, validate_index_specs,
 };
+use super::nested_btree::NestedBTree;
 use super::scanner::exec::validate_pk_types;
 use super::scanner::sstable_cache::open_sstable;
 use super::scanner::{DatasetCache, ShardSnapshot};
@@ -349,8 +351,7 @@ async fn mint_mem_wal_dir_id(dataset: &Dataset) -> Result<String> {
         let dir_id = generate_mem_wal_dir_id(dataset.uri());
         let prefix = mem_wal_path(&base_path, &dir_id);
         let first = store
-            .inner
-            .list(Some(&prefix))
+            .list_objects(Some(&prefix))
             .next()
             .await
             .transpose()
@@ -601,6 +602,11 @@ pub trait DatasetMemWalExt {
     /// A named set is validated against the table before the commit. It takes
     /// effect for MemTables built after it; a writer already open picks it up
     /// through [`Self::refresh_mem_wal_index_configs`].
+    ///
+    /// An existing MemWAL on data file versions 2.1 through 2.3 can name one
+    /// plain BTree on a primitive Struct leaf. The base-inclusive LSM scan uses
+    /// the leaf's logical NULLs, including NULL parents. Writers that may open
+    /// the same shard must support this selector before it is installed.
     async fn update_mem_wal_maintained_indexes(
         &mut self,
         indexes: Option<Vec<String>>,
@@ -655,6 +661,9 @@ pub trait DatasetMemWalExt {
     /// The default `config.shard_spec_id` is resolved to the index's sole
     /// automatic sharding spec; an explicit id must match it. A manually
     /// sharded index accepts only id `0`.
+    ///
+    /// A writer with a memtable is refused with an invalid-input error while
+    /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean.
     ///
     /// # Arguments
     ///
@@ -746,7 +755,7 @@ impl DatasetMemWalExt for Dataset {
         }
 
         if !maintain_all_indexes {
-            validate_maintained_indexes_with(self, &indexes, registry).await?;
+            validate_named_indexes(self, &indexes, registry, true).await?;
         }
 
         let details = MemWalIndexDetails {
@@ -850,32 +859,10 @@ impl DatasetMemWalExt for Dataset {
         config.shard_spec_id = resolve_writer_shard_spec_id(&details, config.shard_spec_id)?;
         let index_specs = maintained_index_specs(self, &details, &config).await?;
 
-        // Set shard_id in config
         config.shard_id = shard_id;
         config.dir_id = details.dir_id.clone();
 
-        // Inject the dataset's store params + session so the flusher opens the
-        // base + generations with the same store the base was resolved with.
-        config.store_params = self.store_params().cloned();
-        config.session = Some(self.session());
-
-        // Reuse the dataset's own object store + base path; `ObjectStore::from_uri`
-        // would discard the store params the dataset was opened with, signing WAL
-        // writes with the ambient identity. Mirrors `list_mem_wal_latest_shard_ids`.
-        let base_uri = self.uri();
-        let store = self.object_store(None).await?;
-        let base_path = self.branch_location().path;
-
-        // Create ShardWriter
-        ShardWriter::open(
-            store,
-            base_path,
-            base_uri,
-            config,
-            Arc::new(super::arrow_schema_with_field_ids(self.schema())),
-            index_specs,
-        )
-        .await
+        ShardWriter::open_with_dataset(self, config, index_specs).await
     }
 
     async fn refresh_mem_wal_index_configs(
@@ -968,6 +955,7 @@ async fn maintained_index_specs(
         &config.mem_index_registry,
         OnMissingIndex::Skip,
         on_unsupported,
+        !details.maintain_all_indexes,
     )
     .await
 }
@@ -1030,6 +1018,7 @@ async fn build_index_specs(
     registry: &MemIndexRegistry,
     on_missing: OnMissingIndex,
     on_unsupported: OnUnsupportedIndex,
+    allow_nested_btree: bool,
 ) -> Result<Vec<MemIndexSpec>> {
     // The shard schema is the base schema plus `_tombstone`, as
     // `ShardWriter::open` extends it.
@@ -1044,6 +1033,7 @@ async fn build_index_specs(
 
     let mut index_specs = Vec::with_capacity(index_names.len());
     let mut listed = std::collections::HashSet::new();
+    let mut has_nested_btree = false;
     for index_name in index_names {
         // A name listed twice is one index.
         if !listed.insert(index_name.as_str()) {
@@ -1101,7 +1091,7 @@ async fn build_index_specs(
         };
 
         let columns = match index_meta
-            .fields
+            .keyed_fields()
             .iter()
             .map(|field_id| column_path(dataset.schema(), index_name, *field_id))
             .collect::<Result<Vec<_>>>()
@@ -1123,7 +1113,31 @@ async fn build_index_specs(
             &columns,
             overrides.get(index_name).map(|o| o.as_ref()),
         );
-        let resolved = plugin.resolve(&ctx).await?;
+        let nested =
+            if allow_nested_btree && (plugin.as_ref() as &dyn Any).is::<BTreeMemIndexPlugin>() {
+                NestedBTree::index_field(&index_meta)
+                    .and_then(|id| NestedBTree::resolve(index_name, dataset.schema(), id))
+            } else {
+                None
+            };
+        let resolved = if let Some(nested) = nested {
+            if has_nested_btree {
+                return Err(Error::invalid_input(
+                    "MemWAL can explicitly maintain only one nested BTree",
+                ));
+            }
+            let version = dataset.manifest().data_storage_format.lance_file_format();
+            if !NestedBTree::supports_file_version(version) {
+                return Err(Error::invalid_input(format!(
+                    "MemWAL index '{index_name}' requires data file version 2.1 or later for a nested BTree; found {version:?}",
+                )));
+            }
+            has_nested_btree = true;
+            ResolvedIndex::with_params(vec![nested.path().to_string()], nested)
+                .with_field_ids(index_meta.keyed_fields().to_vec())
+        } else {
+            plugin.resolve(&ctx).await?
+        };
         if ctx.overrides_ignored() {
             warn!(
                 index = index_name,
@@ -1135,7 +1149,7 @@ async fn build_index_specs(
         let field_ids =
             match resolved.field_ids {
                 // The index's own columns keep its own field ids.
-                None if resolved.columns == columns => Ok(index_meta.fields.clone()),
+                None if resolved.columns == columns => Ok(index_meta.keyed_fields().to_vec()),
                 None => resolved
                     .columns
                     .iter()
@@ -1237,6 +1251,15 @@ pub async fn validate_maintained_indexes_with(
     index_names: &[String],
     registry: &MemIndexRegistry,
 ) -> Result<()> {
+    validate_named_indexes(dataset, index_names, registry, false).await
+}
+
+async fn validate_named_indexes(
+    dataset: &Dataset,
+    index_names: &[String],
+    registry: &MemIndexRegistry,
+    allow_nested_btree: bool,
+) -> Result<()> {
     // Validation does not depend on a writer's settings.
     let index_specs = build_index_specs(
         dataset,
@@ -1245,6 +1268,7 @@ pub async fn validate_maintained_indexes_with(
         registry,
         OnMissingIndex::Reject,
         OnUnsupportedIndex::Reject,
+        allow_nested_btree,
     )
     .await?;
 
@@ -1265,21 +1289,31 @@ pub async fn validate_maintained_indexes_with(
 #[cfg(test)]
 mod tests {
     use super::super::index::HnswParams;
-    use super::super::scanner::SsTableCache;
+    use super::super::scanner::{LsmScanner, ShardSnapshot, SsTableCache};
     use super::*;
 
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
     use arrow_array::{
         Array, Int32Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
     };
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use futures::TryStreamExt;
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
     use lance_index::IndexType;
     use lance_index::scalar::inverted::DocumentGranularity;
     use lance_index::scalar::{InvertedIndexParams, ScalarIndexParams};
     use lance_index::vector::hnsw::builder::HnswBuildParams;
+    use lance_table::feature_flags::{
+        FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS,
+    };
+    use lance_table::format::IndexMetadata;
     use rstest::rstest;
 
     use crate::dataset::WriteParams;
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::session::Session;
 
     fn id_v_schema() -> Arc<ArrowSchema> {
         Arc::new(ArrowSchema::new(vec![
@@ -2605,6 +2639,7 @@ mod tests {
                     &registry,
                     OnMissingIndex::Reject,
                     on_unsupported,
+                    false,
                 )
                 .await
             }
@@ -2711,6 +2746,7 @@ mod tests {
             &MemIndexRegistry::default(),
             OnMissingIndex::Reject,
             OnUnsupportedIndex::Reject,
+            false,
         )
         .await
         .unwrap();
@@ -2751,5 +2787,291 @@ mod tests {
             vec!["id_idx".to_string()]
         );
         writer.close().await.unwrap();
+    }
+
+    /// `id` as the unenforced primary key, which the fresh-tier scan
+    /// deduplicates on.
+    fn primary_key_id() -> Field {
+        Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+            LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
+            "true".to_string(),
+        )]))
+    }
+
+    fn id_v_schema_with_primary_key() -> Arc<ArrowSchema> {
+        Arc::new(ArrowSchema::new(vec![
+            primary_key_id(),
+            Field::new("v", DataType::Int32, true),
+        ]))
+    }
+
+    async fn id_v_dataset_with_primary_key(uri: &str, ids: &[i32]) -> Dataset {
+        let schema = id_v_schema_with_primary_key();
+        let batch = id_v_batch(&schema, ids);
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            uri,
+            Some(WriteParams::default()),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Redeclares the index `name` as carrying `carried`, in the suffix layout
+    /// or keys-only.
+    async fn declare_carried_column(
+        dataset: &mut Dataset,
+        name: &str,
+        carried: &str,
+        keys_only: bool,
+    ) {
+        let plain = dataset.load_indices_by_name(name).await.unwrap().remove(0);
+        let carried = dataset.schema().field_id(carried).unwrap();
+        let fields = if keys_only {
+            plain.fields.clone()
+        } else {
+            [plain.fields.as_slice(), &[carried]].concat()
+        };
+        let covered = IndexMetadata {
+            fields,
+            covering_fields: vec![carried],
+            ..plain.clone()
+        };
+        let transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::CreateIndex {
+                new_indices: vec![covered],
+                removed_indices: vec![plain],
+            },
+            None,
+        );
+        dataset
+            .apply_commit(transaction, &Default::default(), &Default::default())
+            .await
+            .unwrap();
+    }
+
+    /// Writes `batch` through `writer` and flushes it, checks that the flushed
+    /// generation carries `index_name`, and returns the ids that `filter`
+    /// finds across the base table and the fresh tier.
+    async fn flush_and_filter(
+        uri: &str,
+        dataset: &Dataset,
+        writer: ShardWriter,
+        batch: RecordBatch,
+        index_name: &str,
+        filter: &str,
+    ) -> Vec<i32> {
+        writer.put(vec![batch]).await.unwrap();
+        writer.force_freeze_active().await.unwrap();
+        writer.wait_for_flush_drain().await.unwrap();
+        let manifest = writer.manifest().await.unwrap().unwrap();
+        let dir_id = writer.config().dir_id.clone();
+        writer.close().await.unwrap();
+        let [sstable] = manifest.sstables.as_slice() else {
+            panic!(
+                "expected one flushed generation, got {:?}",
+                manifest.sstables
+            );
+        };
+        let generation = Dataset::open(&sstable_uri(
+            uri,
+            &dir_id,
+            &manifest.shard_id,
+            &sstable.path,
+        ))
+        .await
+        .unwrap();
+        assert!(
+            generation
+                .load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .any(|index| index.name == index_name),
+            "the flushed generation must carry '{index_name}'"
+        );
+        let snapshot = ShardSnapshot::new(manifest.shard_id)
+            .with_current_generation(manifest.current_generation)
+            .with_sstable(sstable.generation, sstable.path.clone());
+        let batches: Vec<RecordBatch> = LsmScanner::new(
+            Arc::new(dataset.clone()),
+            vec![snapshot],
+            vec!["id".to_string()],
+        )
+        .with_mem_wal_dir_id(dir_id)
+        .filter(filter)
+        .unwrap()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| batch["id"].as_primitive::<Int32Type>().values().to_vec())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[rstest]
+    #[case::suffix(false)]
+    #[case::keys_only(true)]
+    #[tokio::test]
+    async fn test_a_covered_btree_is_maintained_in_either_layout(#[case] keys_only: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", tmp.path().display());
+        let mut dataset = id_v_dataset_with_primary_key(&uri, &[1, 2, 3]).await;
+        dataset
+            .create_index(
+                &["v"],
+                IndexType::BTree,
+                Some("v_btree".to_string()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        declare_carried_column(&mut dataset, "v_btree", "id", keys_only).await;
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .execute()
+            .await
+            .unwrap();
+
+        let shard_id = Uuid::new_v4();
+        let writer = dataset
+            .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            writer.maintained_index_names().await,
+            vec!["v_btree".to_string()]
+        );
+        let batch = id_v_batch(&id_v_schema_with_primary_key(), &[10, 11, 12]);
+        let ids = flush_and_filter(&uri, &dataset, writer, batch, "v_btree", "v >= 100").await;
+
+        assert_eq!(ids, vec![10, 11, 12]);
+    }
+
+    #[rstest]
+    #[case::suffix(false)]
+    #[case::keys_only(true)]
+    #[tokio::test]
+    async fn test_a_covered_full_text_index_is_maintained_in_either_layout(
+        #[case] keys_only: bool,
+    ) {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            primary_key_id(),
+            Field::new("text", DataType::Utf8, true),
+        ]));
+        let rows = |ids: &[i32], words: &[&str]| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids.to_vec())),
+                    Arc::new(StringArray::from(words.to_vec())),
+                ],
+            )
+            .unwrap()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", tmp.path().display());
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(rows(&[1, 2], &["alpha", "beta"]))], schema.clone()),
+            &uri,
+            Some(WriteParams::default()),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("text_fts".to_string()),
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        declare_carried_column(&mut dataset, "text_fts", "id", keys_only).await;
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .execute()
+            .await
+            .unwrap();
+
+        let shard_id = Uuid::new_v4();
+        let writer = dataset
+            .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            writer.maintained_index_names().await,
+            vec!["text_fts".to_string()]
+        );
+        let batch = rows(&[10, 11], &["alpha gamma", "delta"]);
+        let ids = flush_and_filter(&uri, &dataset, writer, batch, "text_fts", "id >= 10").await;
+
+        assert_eq!(ids, vec![10, 11]);
+    }
+
+    /// The writer opens while `v_btree` is in the suffix layout. Another
+    /// session then commits a keys-only index, which sets the independent bit
+    /// and stores `v_btree` keys-only.
+    #[tokio::test]
+    async fn test_a_writer_flushes_after_another_session_stores_its_index_keys_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", tmp.path().display());
+        let mut dataset = id_v_dataset_with_primary_key(&uri, &[1, 2, 3]).await;
+        for (column, name) in [("v", "v_btree"), ("id", "id_btree")] {
+            dataset
+                .create_index(
+                    &[column],
+                    IndexType::BTree,
+                    Some(name.to_string()),
+                    &ScalarIndexParams::default(),
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+        declare_carried_column(&mut dataset, "v_btree", "id", false).await;
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .maintained_indexes(["v_btree"])
+            .execute()
+            .await
+            .unwrap();
+        let shard_id = Uuid::new_v4();
+        let writer = dataset
+            .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+            .await
+            .unwrap();
+
+        let mut other_session = DatasetBuilder::from_uri(&uri)
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        declare_carried_column(&mut other_session, "id_btree", "v", true).await;
+        let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
+        assert_eq!(
+            other_session.manifest.reader_feature_flags & covering,
+            covering
+        );
+        let v = other_session.schema().field_id("v").unwrap();
+        let stored = other_session.load_indices_by_name("v_btree").await.unwrap();
+        assert_eq!(stored[0].fields, vec![v]);
+
+        let batch = id_v_batch(&id_v_schema_with_primary_key(), &[10, 11, 12]);
+        let ids = flush_and_filter(&uri, &dataset, writer, batch, "v_btree", "v >= 100").await;
+
+        assert_eq!(ids, vec![10, 11, 12]);
     }
 }

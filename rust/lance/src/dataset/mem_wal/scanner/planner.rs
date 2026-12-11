@@ -5,15 +5,23 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, limit::GlobalLimitExec};
 use datafusion::prelude::{Expr, col};
 use futures::{StreamExt, TryStreamExt};
-use lance_core::Result;
+use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::{Error, Result};
+use lance_datafusion::planner::Planner;
 use tracing::instrument;
 
 use crate::dataset::mem_wal::TOMBSTONE;
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
+use crate::dataset::scanner::ColumnOrdering;
+use crate::index::DatasetIndexExt;
 
 use super::collector::LsmDataSourceCollector;
 use super::data_source::LsmDataSource;
@@ -21,7 +29,7 @@ use super::exec::{
     MEMTABLE_GEN_COLUMN, MemtableGenTagExec, OrderedConcatExec, PkBlockFilterExec,
     ROW_ADDRESS_COLUMN,
 };
-use super::generation_read::{GenerationRead, memtable_matches_table};
+use super::generation_read::{GenerationRead, filter_above, memtable_matches_table};
 use super::projection::{
     build_scanner_projection, canonical_output_schema, null_columns, project_to_canonical,
     validate_projection_names,
@@ -29,6 +37,55 @@ use super::projection::{
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
 use crate::session::Session;
 use lance_io::object_store::ObjectStoreParams;
+
+/// Sort `plan` by `ordering`, keeping the top `offset + limit` rows.
+///
+/// Each key must be a top-level column `plan` emits with its full table type:
+/// a struct whose projection pruned or reordered its children would compare
+/// as a different key. A `LIMIT 0` validates the keys but skips the sort.
+pub(super) fn sort_top_k(
+    plan: Arc<dyn ExecutionPlan>,
+    ordering: &[ColumnOrdering],
+    table_schema: &Schema,
+    limit: Option<usize>,
+    offset: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = plan.schema();
+    let exprs = ordering
+        .iter()
+        .map(|c| {
+            let (index, field) = schema.column_with_name(&c.column_name).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "order_by column '{}' is not in the scan projection; \
+                     project it to sort by it",
+                    c.column_name
+                ))
+            })?;
+            let table_field = table_schema.field_with_name(&c.column_name)?;
+            if field.data_type() != table_field.data_type() {
+                return Err(Error::invalid_input(format!(
+                    "order_by column '{}' must be projected whole to sort by it",
+                    c.column_name
+                )));
+            }
+            Ok(PhysicalSortExpr {
+                expr: Arc::new(Column::new(&c.column_name, index)),
+                options: SortOptions {
+                    descending: !c.ascending,
+                    nulls_first: c.nulls_first,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ordering = LexOrdering::new(exprs)
+        .ok_or_else(|| Error::invalid_input("order_by requires at least one column".to_string()))?;
+    // DataFusion's top-k asserts `k > 0`; the limit above returns the empty result.
+    if limit == Some(0) {
+        return Ok(plan);
+    }
+    let fetch = limit.map(|l| l.saturating_add(offset));
+    Ok(Arc::new(SortExec::new(ordering, plan).with_fetch(fetch)))
+}
 
 /// Combine the user filter (if any) with `NOT _tombstone` so tombstone rows are
 /// dropped from a WAL-arm scan. Used only for sources whose schema carries the
@@ -63,6 +120,7 @@ pub struct LsmScanPlanner {
     warmer: Option<Arc<dyn SsTableWarmer>>,
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
     memtable_filter_indexes: bool,
+    nested_btree: Option<NestedBTree>,
 }
 
 /// Source scans (one per base table, flushed generation and memtable) built
@@ -89,12 +147,18 @@ impl LsmScanPlanner {
             sstable_cache: None,
             warmer: None,
             memtable_filter_indexes: false,
+            nested_btree: None,
         }
     }
 
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
     pub fn with_memtable_filter_indexes(mut self, enabled: bool) -> Self {
         self.memtable_filter_indexes = enabled;
+        self
+    }
+
+    pub(super) fn with_nested_btree(mut self, nested_btree: Option<NestedBTree>) -> Self {
+        self.nested_btree = nested_btree;
         self
     }
 
@@ -131,6 +195,7 @@ impl LsmScanPlanner {
     /// * `filter` - Filter expression to apply
     /// * `limit` - Maximum rows to return
     /// * `offset` - Number of rows to skip
+    /// * `ordering` - Sort keys applied above the union; `None` scans unordered
     /// * `with_memtable_gen` - Whether to include _memtable_gen in output
     /// * `keep_row_address` - Whether to include _rowaddr in output
     ///
@@ -146,6 +211,7 @@ impl LsmScanPlanner {
     /// the output order, and with it any limit / offset, is the same on every
     /// run. `_memtable_gen` / `_rowaddr` are output-only and only produced
     /// when the caller opts in.
+    #[allow(clippy::too_many_arguments)]
     #[instrument(name = "lsm_plan_scan", level = "debug", skip_all, fields(has_filter = filter.is_some(), limit, offset))]
     pub async fn plan_scan(
         &self,
@@ -153,6 +219,7 @@ impl LsmScanPlanner {
         filter: Option<&Expr>,
         limit: Option<usize>,
         offset: Option<usize>,
+        ordering: Option<&[ColumnOrdering]>,
         with_memtable_gen: bool,
         keep_row_address: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -198,7 +265,14 @@ impl LsmScanPlanner {
         // the LocalLimitExec below pull until it sees `n_needed` live rows or
         // reaches EOF. Sources without a block filter can still push the limit
         // down safely. The active memtable is in-memory and is never capped.
-        let n_needed = limit.map(|l| l.saturating_add(offset.unwrap_or(0)));
+        // An ordered scan takes the sort's top-k instead, so the any-N
+        // pushdown below must not run: it would hand the sort the first N rows
+        // in scan order rather than the N that rank highest.
+        let ordering = ordering.filter(|o| !o.is_empty());
+        let n_needed = match ordering {
+            Some(_) => None,
+            None => limit.map(|l| l.saturating_add(offset.unwrap_or(0))),
+        };
 
         // Building a source's scan opens its dataset: for a flushed
         // generation that is a manifest read and a schema read against
@@ -315,8 +389,16 @@ impl LsmScanPlanner {
         // (UnionExec emits one per arm; downstream consumers only read
         // partition 0). Arrival order would differ between runs, so an
         // offset above would page through a different row order each time.
+        // A lone source can still have several partitions: a base table with
+        // overlays plans its indexed rows and its overlay-corrected rows as
+        // two, and reading partition 0 alone would drop the corrected rows.
         let plan: Arc<dyn ExecutionPlan> = if source_plans.len() == 1 {
-            source_plans.remove(0)
+            let plan = source_plans.remove(0);
+            if plan.properties().output_partitioning().partition_count() > 1 {
+                Arc::new(OrderedConcatExec::new(plan))
+            } else {
+                plan
+            }
         } else {
             let union = UnionExec::try_new(source_plans)?;
             Arc::new(OrderedConcatExec::new(union))
@@ -329,7 +411,19 @@ impl LsmScanPlanner {
             &self.canonical_scan_schema(projection, with_memtable_gen, keep_row_address)?,
         )?;
 
-        // 6. Add limit / offset if specified
+        // 6. Sort, then limit / offset if specified. The sort sits above the
+        // union and the cross-generation block-list, so its `fetch` keeps the
+        // top `offset + limit` *live* rows — capping a source before the block
+        // list is what leaves the ranked arms under-filled.
+        if let Some(ordering) = ordering {
+            plan = sort_top_k(
+                plan,
+                ordering,
+                &self.base_schema,
+                limit,
+                offset.unwrap_or(0),
+            )?;
+        }
         if limit.is_some() || offset.unwrap_or(0) > 0 {
             plan = Arc::new(GlobalLimitExec::new(plan, offset.unwrap_or(0), limit));
         }
@@ -395,7 +489,15 @@ impl LsmScanPlanner {
                 // for every row via `project_to_canonical`.
 
                 if let Some(expr) = filter {
-                    scanner.filter_expr(expr.clone());
+                    if let Some(nested) = &self.nested_btree {
+                        // Legacy base BTree postings may have read a namesake
+                        // top-level column. Rechecking candidates cannot
+                        // recover rows that were omitted from those postings.
+                        scanner.use_scalar_index(false);
+                        scanner.filter_expr(nested.refine(expr.clone())?);
+                    } else {
+                        scanner.filter_expr(expr.clone());
+                    }
                 }
                 // Per-source limit pushdown (post-filter rows): bounds the
                 // physical scan instead of trimming above the union.
@@ -405,7 +507,11 @@ impl LsmScanPlanner {
 
                 scanner.create_plan().await
             }
-            LsmDataSource::SsTable { path, .. } => {
+            LsmDataSource::SsTable {
+                path,
+                shard_id,
+                generation: generation_id,
+            } => {
                 let dataset = open_sstable(
                     path,
                     self.session.as_ref(),
@@ -456,7 +562,54 @@ impl LsmScanPlanner {
                     stored_filter.as_ref()
                 };
                 if let Some(expr) = effective {
-                    scanner.filter_expr(expr.clone());
+                    if let Some(nested) = self
+                        .nested_btree
+                        .as_ref()
+                        .and_then(|nested| nested.in_schema(dataset.schema()))
+                        .filter(|nested| nested.references(expr))
+                    {
+                        let refine = nested.refine(expr.clone())?;
+                        let finalized_blob = dataset.manifest().version > 1;
+                        let candidate = nested.equality_candidate(expr).and_then(|candidate| {
+                            // A path cache may still hold a version warmed before
+                            // publish. Only the direct open saw the published head.
+                            let opened_after_publication =
+                                finalized_blob && self.sstable_cache.is_none() && {
+                                    let mut snapshots = self
+                                        .collector
+                                        .shard_snapshots()
+                                        .iter()
+                                        .filter(|snapshot| snapshot.shard_id == *shard_id);
+                                    snapshots.next().is_some_and(|snapshot| {
+                                        generation_id.as_u64() < snapshot.current_generation
+                                    }) && snapshots.next().is_none()
+                                };
+                            nested
+                                .generation_build_version(&dataset, opened_after_publication)
+                                .map(|version| (candidate, version))
+                        });
+                        if let Some((candidate, build_version)) = candidate {
+                            let indices = dataset.load_indices().await?;
+                            if nested.has_generation_index(&indices, build_version, finalized_blob)
+                            {
+                                scanner.with_ignored_scalar_indices(
+                                    indices
+                                        .iter()
+                                        .filter(|index| index.name != nested.name)
+                                        .map(|index| index.name.as_str()),
+                                );
+                                scanner.filter_expr(candidate.clone().and(refine));
+                            } else {
+                                scanner.use_scalar_index(false);
+                                scanner.filter_expr(refine);
+                            }
+                        } else {
+                            scanner.use_scalar_index(false);
+                            scanner.filter_expr(refine);
+                        }
+                    } else {
+                        scanner.filter_expr(expr.clone());
+                    }
                 }
                 // A limit under a filter that has not run would cut rows the
                 // filter never saw.
@@ -468,7 +621,7 @@ impl LsmScanPlanner {
                 // generation's own planning nests deeply enough that leaving
                 // this future inlined pushes the `Send` proof past rustc's
                 // recursion limit for callers stacked above it.
-                generation.reconcile_above(Box::pin(scanner.create_plan()).await?, &above)
+                self.reconcile_above(&generation, Box::pin(scanner.create_plan()).await?, &above)
             }
             LsmDataSource::ActiveMemTable {
                 batch_store,
@@ -536,13 +689,36 @@ impl LsmScanPlanner {
                     Some(generation) => generation.stored_pk_columns()?,
                     None => self.pk_columns.clone(),
                 };
-                let deduped = Box::pin(scanner.create_dedup_plan(&pk_columns)).await?;
+                let nested = if let Some(nested) = &self.nested_btree {
+                    nested.in_schema(&LanceSchema::try_from(schema.as_ref())?)
+                } else {
+                    None
+                };
+                let deduped =
+                    Box::pin(scanner.create_scoped_dedup_plan(&pk_columns, nested.as_ref()))
+                        .await?;
                 match generation {
-                    Some(generation) => generation.reconcile_above(deduped, &above),
+                    Some(generation) => self.reconcile_above(&generation, deduped, &above),
                     None => Ok(deduped),
                 }
             }
         }
+    }
+
+    fn reconcile_above(
+        &self,
+        generation: &GenerationRead,
+        plan: Arc<dyn ExecutionPlan>,
+        filter: &Option<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (Some(nested), Some(expr)) = (&self.nested_btree, filter) else {
+            return generation.reconcile_above(plan, filter);
+        };
+        let plan = generation.reconcile(plan)?;
+        // A deferred predicate still has its SQL literal types. Coerce against
+        // the reconciled schema, which can also widen nullability for old rows.
+        let expr = Planner::new(plan.schema()).optimize_expr(nested.refine(expr.clone())?)?;
+        filter_above(plan, &expr)
     }
 
     /// Create an empty execution plan with the canonical scan output schema.
@@ -631,6 +807,7 @@ mod integration_tests {
     use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
     use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
     use crate::dataset::mem_wal::scanner::sstable_cache::RunOnOpen;
+    use crate::dataset::scanner::ColumnOrdering;
     use crate::dataset::{Dataset, WriteParams};
     use crate::utils::test::assert_plan_node_equals;
     use lance_core::datatypes::Schema as LanceSchema;
@@ -1197,6 +1374,215 @@ mod integration_tests {
         // Count total rows
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 3, "Should have 3 rows due to limit");
+    }
+
+    /// Helper: collect the `id` column of a scan result.
+    async fn scan_ids(scanner: LsmScanner) -> Vec<i32> {
+        let batch = scanner.try_into_batch().await.unwrap();
+        batch
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .iter()
+            .map(|v| v.unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_lsm_scan_order_by_ranks_across_sources() {
+        let (base_dataset, shard_snapshots, active_memtable, pk_columns, _temp_path) =
+            setup_multi_level_lsm().await;
+
+        let mut scanner = LsmScanner::new(base_dataset, shard_snapshots, pk_columns)
+            .order_by(Some(vec![ColumnOrdering::desc_nulls_last(
+                "id".to_string(),
+            )]))
+            .unwrap()
+            .limit(Some(3), None)
+            .unwrap();
+        if let Some((shard_id, memtable)) = active_memtable {
+            scanner = scanner.with_in_memory_memtables(shard_id, memtable);
+        }
+
+        assert_eq!(
+            scan_ids(scanner).await,
+            vec![7, 6, 5],
+            "top-k must rank over every source, not the first source to yield"
+        );
+    }
+
+    /// The any-N limit pushdown is unsound under a sort: it hands the sort the
+    /// first `n` rows in *scan* order. With ids written ascending and a
+    /// descending sort, a source-level fetch would return the k lowest ids.
+    #[tokio::test]
+    async fn test_lsm_scan_order_by_suppresses_any_n_pushdown() {
+        let schema = create_pk_schema();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let ids: Vec<i32> = (1..=10).collect();
+        let base = Arc::new(
+            create_dataset(&base_uri, vec![create_test_batch(&schema, &ids, "base")]).await,
+        );
+
+        let scanner = LsmScanner::new(base, vec![], vec!["id".to_string()])
+            .order_by(Some(vec![ColumnOrdering::desc_nulls_last(
+                "id".to_string(),
+            )]))
+            .unwrap()
+            .limit(Some(3), None)
+            .unwrap();
+
+        assert_eq!(scan_ids(scanner).await, vec![10, 9, 8]);
+    }
+
+    /// The sort sits above the cross-generation block-list, so a stale base row
+    /// that would have out-ranked the live ones neither appears in the top-k
+    /// nor consumes one of its slots.
+    #[tokio::test]
+    async fn test_lsm_scan_order_by_ranks_live_rows_only() {
+        let schema = create_pk_schema();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let base = Arc::new(
+            create_dataset(
+                &base_uri,
+                vec![create_test_batch(&schema, &[1, 2, 3], "zzz")],
+            )
+            .await,
+        );
+
+        // id=3's live name sorts last, so descending by name the live top-2 is
+        // zzz_2, zzz_1 -- the superseded zzz_3 must not take the first slot.
+        let (batch_store, index_store) = pk_indexed(&[create_test_batch(&schema, &[3], "aaa")]);
+        let scanner = LsmScanner::new(base, vec![], vec!["id".to_string()])
+            .with_in_memory_memtables(
+                Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store,
+                        schema,
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            )
+            .order_by(Some(vec![ColumnOrdering::desc_nulls_last(
+                "name".to_string(),
+            )]))
+            .unwrap()
+            .limit(Some(2), None)
+            .unwrap();
+
+        assert_eq!(scan_ids(scanner).await, vec![2, 1]);
+    }
+
+    /// Base rows `id=1, meta={a:1, b:9}` and `id=2, meta={a:2, b:0}`.
+    async fn struct_key_base(uri: &str) -> Arc<Dataset> {
+        use arrow_array::StructArray;
+        let mut id_metadata = HashMap::new();
+        id_metadata.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        let meta_fields = vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ];
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(id_metadata),
+            Field::new("meta", DataType::Struct(meta_fields.clone().into()), false),
+        ]));
+        let meta = StructArray::new(
+            meta_fields.into(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![9, 0])),
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(meta)],
+        )
+        .unwrap();
+        Arc::new(create_dataset(uri, vec![batch]).await)
+    }
+
+    /// Sorting a struct key whose projection prunes its children would compare
+    /// the pruned struct, ranking by `meta.b` instead of `meta`. Both the scan
+    /// and the point-lookup entry points must reject it.
+    #[tokio::test]
+    async fn test_lsm_scan_order_by_rejects_pruned_struct_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = struct_key_base(&format!("{}/base", temp.path().to_str().unwrap())).await;
+        let ordered = |filter: Option<&str>, projection: &[&str]| {
+            let mut scanner = LsmScanner::new(base.clone(), vec![], vec!["id".to_string()])
+                .project(projection)
+                .unwrap()
+                .order_by(Some(vec![ColumnOrdering::asc_nulls_last(
+                    "meta".to_string(),
+                )]))
+                .unwrap()
+                .limit(Some(1), None)
+                .unwrap();
+            if let Some(filter) = filter {
+                scanner = scanner.filter(filter).unwrap();
+            }
+            scanner
+        };
+
+        for filter in [None, Some("id IN (1, 2)")] {
+            assert_eq!(
+                scan_ids(ordered(filter, &["id", "meta"])).await,
+                vec![1],
+                "full struct key ranks by meta.a first ({filter:?})"
+            );
+            let err = ordered(filter, &["id", "meta.b"])
+                .try_into_batch()
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("meta"),
+                "pruned struct key must be rejected ({filter:?}): {err}"
+            );
+        }
+    }
+
+    /// An ordered `LIMIT 0` returns no rows with the projected schema, on both
+    /// the scan and the point-lookup entry points.
+    #[tokio::test]
+    async fn test_lsm_scan_order_by_limit_zero() {
+        let schema = create_pk_schema();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let base = Arc::new(
+            create_dataset(&base_uri, vec![create_test_batch(&schema, &[1, 2, 3], "b")]).await,
+        );
+
+        for filter in [None, Some("id IN (1, 2)")] {
+            let ordered = |limit| {
+                let mut scanner = LsmScanner::new(base.clone(), vec![], vec!["id".to_string()])
+                    .project(&["name"])
+                    .unwrap()
+                    .order_by(Some(vec![ColumnOrdering::desc_nulls_last(
+                        "name".to_string(),
+                    )]))
+                    .unwrap()
+                    .limit(Some(limit), None)
+                    .unwrap();
+                if let Some(filter) = filter {
+                    scanner = scanner.filter(filter).unwrap();
+                }
+                scanner
+            };
+            let expected = ordered(1).try_into_batch().await.unwrap().schema();
+            let batch = ordered(0).try_into_batch().await.unwrap();
+            assert_eq!(batch.num_rows(), 0, "{filter:?}");
+            assert_eq!(batch.schema(), expected, "{filter:?}");
+        }
     }
 
     #[tokio::test]
@@ -2766,6 +3152,110 @@ mod integration_tests {
             vec![1, 3],
             "id=2 deleted via an SSTable tombstone"
         );
+    }
+
+    /// `count_rows` plans its own scan, without the caller's projection; it
+    /// must count what the scan returns across base, an SSTable and the
+    /// active memtable: an overwritten key once, a deleted key not at all,
+    /// and a filter on a column the projection leaves out.
+    #[tokio::test]
+    async fn test_lsm_count_rows_matches_scan_across_sources() {
+        let base_schema = create_pk_schema();
+        let mem_schema = ts_pk_schema();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let base = Arc::new(
+            create_dataset(
+                &base_uri,
+                vec![create_test_batch(&base_schema, &[1, 2, 3, 4, 5], "base")],
+            )
+            .await,
+        );
+        // SSTable gen 1 overwrites id=3 and deletes id=4.
+        let shard_id = Uuid::new_v4();
+        let gen1_uri = format!("{}/_mem_wal/{}/gen_1", base_uri, shard_id);
+        create_dataset(
+            &gen1_uri,
+            vec![ts_batch(
+                &mem_schema,
+                &[(3, Some("gen1_3"), false), (4, None, true)],
+            )],
+        )
+        .await;
+        let shard_snapshot = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        // The active memtable overwrites id=1, deletes id=5 and adds id=6.
+        let active_batch = ts_batch(
+            &mem_schema,
+            &[
+                (1, Some("active_1"), false),
+                (5, None, true),
+                (6, Some("active_6"), false),
+            ],
+        );
+        let (bs, ix) = pk_indexed(&[active_batch]);
+        let scanner = |filter: &str, offset: Option<i64>| {
+            LsmScanner::new(
+                base.clone(),
+                vec![shard_snapshot.clone()],
+                vec!["id".to_string()],
+            )
+            .with_in_memory_memtables(
+                shard_id,
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store: bs.clone(),
+                        index_store: ix.clone(),
+                        schema: mem_schema.clone(),
+                        generation: 2,
+                    },
+                    frozen: vec![],
+                },
+            )
+            .project(&["name"])
+            .unwrap()
+            .filter(filter)
+            .unwrap()
+            .limit(None, offset)
+            .unwrap()
+        };
+
+        // Live keys: 1 (active), 2 (base), 3 (gen 1), 6 (active). The
+        // projection leaves out the key.
+        for (filter, offset, expected) in [
+            ("id > 0", None, 4),
+            ("name != 'base_2'", None, 3),
+            ("name LIKE 'base%'", None, 1),
+            ("id = 3", None, 1),
+            ("id IN (1, 4, 5, 6)", None, 2),
+            ("id > 0", Some(1), 3),
+        ] {
+            if filter.starts_with("id =") || filter.starts_with("id IN") {
+                let plan = scanner(filter, offset).create_plan().await.unwrap();
+                let plan = datafusion::physical_plan::displayable(plan.as_ref())
+                    .indent(true)
+                    .to_string();
+                assert!(
+                    plan.contains("OneShotStream"),
+                    "{filter} must take the point-lookup route:\n{plan}"
+                );
+            }
+            let batches: Vec<RecordBatch> = scanner(filter, offset)
+                .try_into_stream()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, expected, "scan, {filter}, offset {offset:?}");
+            assert_eq!(
+                scanner(filter, offset).count_rows().await.unwrap(),
+                expected as u64,
+                "count_rows, {filter}, offset {offset:?}"
+            );
+        }
     }
 
     #[tokio::test]

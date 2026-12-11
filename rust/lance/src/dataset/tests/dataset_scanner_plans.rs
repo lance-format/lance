@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -26,7 +25,7 @@ use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::SCORE_COL;
 use lance_index::scalar::inverted::query::{
-    BooleanQuery, CombinedFieldsQuery, FtsQuery, MatchQuery, Occur, PhraseQuery,
+    BooleanQuery, CombinedFieldsQuery, FtsQuery, MatchQuery, MultiMatchQuery, Occur, PhraseQuery,
 };
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
@@ -162,7 +161,7 @@ async fn test_null_filter_on_wide_nested_column_reads_narrow_leaf() {
 
     // Baseline: materializing the column costs at least its payload.
     let dataset = Dataset::open(&test_dir).await.unwrap();
-    dataset.object_store.io_stats_incremental();
+    dataset.table_state.object_store.io_stats_incremental();
     let full = dataset
         .scan()
         .project(&["cells"])
@@ -171,7 +170,11 @@ async fn test_null_filter_on_wide_nested_column_reads_narrow_leaf() {
         .await
         .unwrap();
     assert_eq!(full.num_rows(), num_rows);
-    let full_bytes = dataset.object_store.io_stats_incremental().read_bytes;
+    let full_bytes = dataset
+        .table_state
+        .object_store
+        .io_stats_incremental()
+        .read_bytes;
     assert!(full_bytes >= data_bytes, "{full_bytes} < {data_bytes}");
 
     for (filter, wants_null) in [("cells IS NULL", true), ("cells IS NOT NULL", false)] {
@@ -180,9 +183,13 @@ async fn test_null_filter_on_wide_nested_column_reads_narrow_leaf() {
         scan.project(&["id"]).unwrap().filter(filter).unwrap();
         let plan = scan.explain_plan(true).await.unwrap();
         assert!(plan.contains("projection=[id, cells.item.idx]"), "{plan}");
-        dataset.object_store.io_stats_incremental();
+        dataset.table_state.object_store.io_stats_incremental();
         let batch = scan.try_into_batch().await.unwrap();
-        let read_bytes = dataset.object_store.io_stats_incremental().read_bytes;
+        let read_bytes = dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_bytes;
         assert_eq!(batch.schema().fields().len(), 1, "{:?}", batch.schema());
         let mut ids = batch
             .column(0)
@@ -611,7 +618,7 @@ async fn test_null_check_with_late_materialized_column() {
         let plan = scan.explain_plan(true).await.unwrap();
         assert!(
             plan.contains("projection=[id, los.item.idx]")
-                && plan.contains("projection=[los], source=stream(_rowid)"),
+                && plan.contains("projection=[los.item.data], source=stream(_rowid)"),
             "{filter}:\n{plan}"
         );
         let batch = scan.try_into_batch().await.unwrap();
@@ -675,9 +682,17 @@ async fn test_late_materialization(
         .unwrap();
 
     // First run a full scan to get a baseline
-    let _ = dataset.object_store.as_ref().io_stats_incremental(); // reset
+    let _ = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental(); // reset
     dataset.scan().try_into_batch().await.unwrap();
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     let full_scan_bytes = io_stats.read_bytes;
 
     // Next do a scan without pushdown, we should still see a benefit from late materialization
@@ -689,7 +704,11 @@ async fn test_late_materialization(
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
     let filtered_scan_bytes = io_stats.read_bytes;
 
@@ -703,7 +722,11 @@ async fn test_late_materialization(
             .try_into_batch()
             .await
             .unwrap();
-        let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+        let io_stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert_io_lt!(io_stats, read_bytes, filtered_scan_bytes);
     }
 
@@ -717,7 +740,11 @@ async fn test_late_materialization(
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
     let index_scan_bytes = io_stats.read_bytes;
 
@@ -730,7 +757,11 @@ async fn test_late_materialization(
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, index_scan_bytes);
 }
 
@@ -766,7 +797,11 @@ async fn test_blob_all_binary_late_materialization() {
     .unwrap();
 
     // Baseline: read the blob column as binary for the whole table.
-    let _ = dataset.object_store.as_ref().io_stats_incremental(); // reset
+    let _ = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental(); // reset
     dataset
         .scan()
         .project(&["blobs"])
@@ -776,6 +811,7 @@ async fn test_blob_all_binary_late_materialization() {
         .await
         .unwrap();
     let full_scan_bytes = dataset
+        .table_state
         .object_store
         .as_ref()
         .io_stats_incremental()
@@ -793,7 +829,11 @@ async fn test_blob_all_binary_late_materialization() {
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
 }
 
@@ -852,7 +892,11 @@ async fn test_nested_blob_all_binary_late_materialization() {
     .await
     .unwrap();
 
-    let _ = dataset.object_store.as_ref().io_stats_incremental(); // reset
+    let _ = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental(); // reset
     dataset
         .scan()
         .project(&["s"])
@@ -862,6 +906,7 @@ async fn test_nested_blob_all_binary_late_materialization() {
         .await
         .unwrap();
     let full_scan_bytes = dataset
+        .table_state
         .object_store
         .as_ref()
         .io_stats_incremental()
@@ -877,7 +922,11 @@ async fn test_nested_blob_all_binary_late_materialization() {
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
 }
 
@@ -1163,6 +1212,32 @@ GlobalLimitExec: skip=0, fetch=1
     assert_plan_equals(
         &dataset.dataset,
         |scan| scan.nearest("vec", &q, 5)?.limit(Some(1), None),
+        expected,
+    )
+    .await?;
+
+    log::info!("Test case: KNN with prefilter");
+    let expected = if data_storage_version == LanceFileVersion::Legacy {
+        "ProjectionExec: expr=[i@0 as i, s@4 as s, vec@1 as vec, _distance@3 as _distance]
+  Take: columns=\"i, vec, _rowid, _distance, (s)\"
+CoalesceBatchesExec: target_batch_size=8192
+  FilterExec: _distance@3 IS NOT NULL
+    SortExec: TopK(fetch=5), expr=...
+      KNNVectorDistance: metric=l2
+        FilterExec: i@0 > 10
+          LanceScan: uri=..., projection=[i, vec], row_id=true, row_addr=false, ordered=false, range=None"
+    } else {
+        "ProjectionExec: expr=[i@0 as i, s@4 as s, vec@1 as vec, _distance@3 as _distance]
+  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+FilterExec: _distance@3 IS NOT NULL
+  SortExec: TopK(fetch=5), expr=...
+    KNNVectorDistance: metric=l2
+      LanceRead: uri=..., projection=[i, vec], num_fragments=2, range_before=None, range_after=None, \
+      row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)"
+    };
+    assert_plan_equals(
+        &dataset.dataset,
+        |scan| scan.nearest("vec", &q, 5)?.prefilter(true).filter("i > 10"),
         expected,
     )
     .await?;
@@ -1606,12 +1681,13 @@ CoalesceBatchesExec: target_batch_size=8192
       KNNVectorDistance: metric=l2
         CoalescePartitionsExec
           UnionExec
-            ProjectionExec: expr=[_distance@3 as _distance, _rowid@2 as _rowid, vec@0 as vec]
+            ProjectionExec: expr=[_distance@2 as _distance, _rowid@0 as _rowid, vec@1 as vec]
               FilterExec: _distance@... IS NOT NULL
                 SortExec: TopK(fetch=11), expr=...
                   KNNVectorDistance: metric=l2
-                    FilterExec: i@1 > 10
-                      LanceScan: uri=..., projection=[vec, i], row_id=true, row_addr=false, ordered=false, range=None
+                    Take: columns=\"_rowid, (vec)\"
+                      CoalesceBatchesExec: target_batch_size=8192
+                        MaterializeIndex: query=[i > 10]@i_idx(BTree)
             Take: columns=\"_distance, _rowid, (vec)\"
               CoalesceBatchesExec: target_batch_size=8192
                 SortExec: TopK(fetch=11), expr=...
@@ -1626,12 +1702,12 @@ FilterExec: _distance@... IS NOT NULL
     KNNVectorDistance: metric=l2
       CoalescePartitionsExec
         UnionExec
-          ProjectionExec: expr=[_distance@3 as _distance, _rowid@2 as _rowid, vec@0 as vec]
+          ProjectionExec: expr=[_distance@2 as _distance, _rowid@1 as _rowid, vec@0 as vec]
             FilterExec: _distance@... IS NOT NULL
               SortExec: TopK(fetch=11), expr=...
                 KNNVectorDistance: metric=l2
-                  FilterExec: i@1 > 10
-                    LanceScan: uri=..., projection=[vec, i], row_id=true, row_addr=false, ordered=false, range=None
+                  LanceRead: uri=..., projection=[vec], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=--
+                    ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
           LanceRead: uri=..., projection=[vec], source=stream(_rowid)
             SortExec: TopK(fetch=11), expr=...
               ANNSubIndex: name=..., k=11, deltas=1, metric=L2
@@ -1793,13 +1869,15 @@ ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
     dataset.make_fts_index().await?;
     log::info!("Test case: Full text search (match query)");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchQuery: column=s, query=[hello]"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchQuery: column=s, query=[hello]"#
     };
     assert_plan_equals(
@@ -1815,13 +1893,15 @@ MatchQuery: column=s, query=[hello]"#
 
     log::info!("Test case: Full text search (phrase query)");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   PhraseQuery: column=s, query=hello world"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 PhraseQuery: column=s, query=hello world"#
     };
     assert_plan_equals(
@@ -1838,13 +1918,15 @@ PhraseQuery: column=s, query=hello world"#
 
     log::info!("Test case: Full text search (boost query)");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   CompoundFtsScorer: query=Boosting(positive=Match(MatchQuery { column: Some("s"), terms: "hello", ... }), negative=Match(MatchQuery { column: Some("s"), terms: "world", ... }), negative_boost=1)"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 CompoundFtsScorer: query=Boosting(positive=Match(MatchQuery { column: Some("s"), terms: "hello", ... }), negative=Match(MatchQuery { column: Some("s"), terms: "world", ... }), negative_boost=1)"#
     };
     assert_plan_equals(
@@ -1863,8 +1945,9 @@ CompoundFtsScorer: query=Boosting(positive=Match(MatchQuery { column: Some("s"),
 
     log::info!("Test case: Full text search with prefilter");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchQuery: column=s, query=[hello]
     CoalescePartitionsExec
@@ -1874,8 +1957,9 @@ CoalesceBatchesExec: target_batch_size=8192
           FilterExec: i@0 > 10
             LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchQuery: column=s, query=[hello]
   PrefilterUnion: scalar_fragments=4, evaluated_fragments=5
     ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
@@ -1899,26 +1983,28 @@ MatchQuery: column=s, query=[hello]
     // candidates. The flat input reads through FilteredReadExec: legacy emits
     // a LanceScan, v2 emits a LanceRead with empty filters.
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchCorpus
-    SortExec: expr=[_score@1 DESC NULLS LAST], preserve_partitioning=[false]
+    SortExec: expr=[_score@1 DESC NULLS LAST, _rowaddr@0 ASC NULLS LAST], preserve_partitioning=[false]
       CoalescePartitionsExec
         UnionExec
           MatchQuery: column=s, query=[hello]
           FlatMatchQuery: column=s, query=hello
-            LanceScan: uri=..., projection=[s], row_id=true, row_addr=false, ordered=true, range=None"#
+            LanceScan: uri=..., projection=[s], row_id=false, row_addr=true, ordered=true, range=None"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchCorpus
-  SortExec: expr=[_score@1 DESC NULLS LAST], preserve_partitioning=[false]
+  SortExec: expr=[_score@1 DESC NULLS LAST, _rowaddr@0 ASC NULLS LAST], preserve_partitioning=[false]
     CoalescePartitionsExec
       UnionExec
         MatchQuery: column=s, query=[hello]
         FlatMatchQuery: column=s, query=hello
-          LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=--, refine_filter=--"#
+          LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=--, refine_filter=--"#
     };
     dataset.append_new_data().await?;
     assert_plan_equals(
@@ -1934,13 +2020,15 @@ MatchCorpus
 
     log::info!("Test case: Full text search with unindexed rows and fast_search");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchQuery: column=s, query=[hello]"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchQuery: column=s, query=[hello]"#
     };
     assert_plan_equals(
@@ -1962,11 +2050,12 @@ MatchQuery: column=s, query=[hello]"#
     // Keep the BTree prefilter in separate candidate inputs so it restricts
     // emitted matches without changing corpus statistics.
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchCorpus
-    SortExec: expr=[_score@1 DESC NULLS LAST], preserve_partitioning=[false]
+    SortExec: expr=[_score@1 DESC NULLS LAST, _rowaddr@0 ASC NULLS LAST], preserve_partitioning=[false]
       CoalescePartitionsExec
         UnionExec
           MatchQuery: column=s, query=[hello]
@@ -1977,7 +2066,7 @@ CoalesceBatchesExec: target_batch_size=8192
                   FilterExec: i@0 > 10
                     LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None
           FlatMatchQuery: column=s, query=hello
-            LanceScan: uri=..., projection=[s], row_id=true, row_addr=false, ordered=true, range=None
+            LanceScan: uri=..., projection=[s], row_id=false, row_addr=true, ordered=true, range=None
             CoalescePartitionsExec
               UnionExec
                 MaterializeIndex: query=[i > 10]@i_idx(BTree)
@@ -1985,10 +2074,11 @@ CoalesceBatchesExec: target_batch_size=8192
                   FilterExec: i@0 > 10
                     LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchCorpus
-  SortExec: expr=[_score@1 DESC NULLS LAST], preserve_partitioning=[false]
+  SortExec: expr=[_score@1 DESC NULLS LAST, _rowaddr@0 ASC NULLS LAST], preserve_partitioning=[false]
     CoalescePartitionsExec
       UnionExec
         MatchQuery: column=s, query=[hello]
@@ -1996,7 +2086,7 @@ MatchCorpus
             ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
             LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)
         FlatMatchQuery: column=s, query=hello
-          LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=--, refine_filter=--
+          LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=--, refine_filter=--
           LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
     };
     assert_plan_equals(
@@ -2348,12 +2438,23 @@ async fn test_fts_tail_decode_byte_target(
         .await
         .unwrap();
 
-    dataset.file_reader_options = dataset_bytes.map(|batch_size_bytes| {
+    dataset.table_state.file_reader_options = dataset_bytes.map(|batch_size_bytes| {
         Arc::new(FileReaderOptions {
             batch_size_bytes: Some(batch_size_bytes),
             ..Default::default()
         })
     });
+    let cold_ordinary = dataset.scan().create_plan().await.unwrap();
+    assert_eq!(
+        find_filtered_read(cold_ordinary.as_ref())
+            .unwrap()
+            .options()
+            .file_reader_options
+            .as_ref()
+            .and_then(|opts| opts.batch_size_bytes),
+        dataset_bytes.or(Some(16 * 1024 * 1024))
+    );
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap().num_rows(), 6);
     let ordinary = dataset.scan().create_plan().await.unwrap();
     assert_eq!(
         find_filtered_read(ordinary.as_ref())
@@ -2663,7 +2764,11 @@ pub async fn test_scan_planning_io(
         .unwrap();
 
     // First pass will need to perform some IOPs to determine what scalar indices are available
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_gt!(io_stats, read_iops, 0);
 
     // Second planning cycle should not perform any I/O
@@ -2676,7 +2781,11 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 
     dataset
@@ -2688,7 +2797,11 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 
     dataset
@@ -2701,7 +2814,11 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 
     dataset
@@ -2714,7 +2831,11 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset
+        .table_state
+        .object_store
+        .as_ref()
+        .io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 }
 
@@ -2891,6 +3012,162 @@ async fn test_fts_ordered_limit_offset(
             .all(|scores| scores[0] < scores[1])
     );
     limit_offset_equivalency_test(&scanner).await;
+}
+
+/// A zero candidate budget must stop at the leaf sort boundary without building
+/// a zero-fetch `SortExec`, which DataFusion turns into a `TopK` heap that
+/// asserts `k > 0`. A non-default WAND factor keeps the root Match off the
+/// corpus planner, whose own zero branch would short-circuit before index
+/// coverage is known, so the indexed, flat, and mixed leaf plans actually reach
+/// that boundary.
+#[rstest]
+#[case::flat(false, false)]
+#[case::indexed(true, false)]
+#[case::mixed(true, true)]
+#[tokio::test]
+async fn test_fts_zero_candidate_limit_at_leaf_sort(
+    #[case] has_index: bool,
+    #[case] has_append: bool,
+) {
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2]),
+        ("text", Utf8, ["needle", "needle filler", "other"])
+    )
+    .unwrap();
+    let initial_rows = if has_append { 2 } else { 3 };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.slice(0, initial_rows))], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if has_index {
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+    }
+    if has_append {
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch.slice(2, 1))], batch.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id", SCORE_COL])
+        .unwrap()
+        .full_text_search(
+            FullTextSearchQuery::new("needle".into())
+                .with_column("text".into())
+                .unwrap()
+                .wand_factor(Some(2.0))
+                .limit(Some(0)),
+        )
+        .unwrap();
+    let expected_schema = scanner.schema().await.unwrap();
+    let plan_text = scanner.explain_plan(false).await.unwrap();
+    assert!(
+        !plan_text.contains("EmptyExec"),
+        "the zero-candidate query must reach the leaf boundary, not the corpus short circuit:\n{plan_text}"
+    );
+    if !has_index || has_append {
+        assert!(
+            plan_text.contains("SortExec"),
+            "flat and mixed leaf plans must reach the revised sort boundary:\n{plan_text}"
+        );
+    }
+    // No outer pagination: the optimized plan itself must stay single-partition,
+    // especially when the leaf fallback unions indexed and flat children.
+    let plan = scanner.create_plan().await.unwrap();
+    assert_eq!(plan.schema(), expected_schema);
+    assert_eq!(
+        plan.properties().output_partitioning().partition_count(),
+        1,
+        "the optimized zero-candidate leaf plan must expose one partition"
+    );
+    let batches: Vec<RecordBatch> = plan
+        .execute(0, datafusion::prelude::SessionContext::new().task_ctx())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        0
+    );
+    for batch in &batches {
+        assert_eq!(batch.schema(), expected_schema);
+    }
+}
+
+/// The MultiMatch fallback aggregates per-field hits and sorts them. A partial
+/// index keeps it on that fallback, so the zero budget has to be handled at the
+/// aggregate's sort boundary rather than delegated to a single index search.
+#[tokio::test]
+async fn test_fts_zero_candidate_limit_multimatch_fallback() {
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1]),
+        ("title", Utf8, ["needle", "other"]),
+        ("body", Utf8, ["other", "needle"])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    // Only one field is indexed, so the whole MultiMatch keeps the fallback.
+    dataset
+        .create_index(
+            &["title"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let query = FtsQuery::MultiMatch(
+        MultiMatchQuery::try_new(
+            "needle".to_string(),
+            vec!["title".to_string(), "body".to_string()],
+        )
+        .unwrap(),
+    );
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id", SCORE_COL])
+        .unwrap()
+        .full_text_search(FullTextSearchQuery::new_query(query).limit(Some(0)))
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+    let expected_schema = scanner.schema().await.unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 0);
+    assert_eq!(batch.schema(), expected_schema);
 }
 
 #[tokio::test]

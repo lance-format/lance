@@ -2,9 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    io::{BufReader, BufWriter, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use arrow::ipc::{reader::StreamReader, writer::StreamWriter};
@@ -27,6 +31,100 @@ use datafusion_common::DataFusionError;
 use futures::StreamExt;
 use lance_arrow::memory::MemoryAccumulator;
 use lance_core::error::LanceOptionExt;
+use tracing::Instrument;
+
+/// Traffic from a single Arrow replay spill, excluding in-memory batch replay.
+///
+/// Bytes include IPC headers, body, and footer. Reads count each consumption,
+/// including buffered read-ahead. Physical file/quota lifetime remains managed
+/// by the job's DataFusion disk manager and is not counted again here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplaySpillUsage {
+    /// Files opened for writing; zero when the source remained in memory.
+    pub spill_count: u64,
+    /// Bytes accepted by successful underlying write calls.
+    pub bytes_written: u64,
+    /// Bytes returned by underlying file reads, including repeated replay.
+    pub bytes_read: u64,
+    /// Cumulative underlying write time, excluding blocking-pool queue wait.
+    pub write_duration: Duration,
+    /// Cumulative underlying read time, excluding blocking-pool queue wait.
+    pub read_duration: Duration,
+}
+
+/// Explicit replay traffic scope, independent of any session-wide disk manager.
+#[derive(Debug, Default)]
+pub struct ReplaySpillMetrics {
+    spill_count: AtomicU64,
+    bytes_written: AtomicU64,
+    bytes_read: AtomicU64,
+    write_time_ns: AtomicU64,
+    read_time_ns: AtomicU64,
+}
+
+impl ReplaySpillMetrics {
+    /// Snapshot observed traffic. Fields can advance concurrently and are not atomic as a group.
+    pub fn snapshot(&self) -> ReplaySpillUsage {
+        ReplaySpillUsage {
+            spill_count: self.spill_count.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+            write_duration: Duration::from_nanos(self.write_time_ns.load(Ordering::Relaxed)),
+            read_duration: Duration::from_nanos(self.read_time_ns.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+struct ReplayWriter {
+    inner: Box<dyn Write + Send>,
+    metrics: Arc<ReplaySpillMetrics>,
+    // A blocking write can outlive the cancelled drain and its provider.
+    // Keep the managed file and its quota charge alive until the writer drops.
+    _spill_file: Option<Arc<dyn SpillFile>>,
+}
+
+impl Write for ReplayWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let start = Instant::now();
+        let result = self.inner.write(bytes);
+        self.metrics
+            .write_time_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Ok(count) = result {
+            self.metrics
+                .bytes_written
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct ReplayReader {
+    inner: std::fs::File,
+    metrics: Arc<ReplaySpillMetrics>,
+    // Keep the disk charge while a cancelled stream still has a read in flight.
+    _spill_file: Option<Arc<dyn SpillFile>>,
+}
+
+impl Read for ReplayReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let start = Instant::now();
+        let result = self.inner.read(bytes);
+        self.metrics
+            .read_time_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if let Ok(count) = result {
+            self.metrics
+                .bytes_read
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        result
+    }
+}
 
 /// Start a spill of Arrow data to a file that can be read later multiple times.
 ///
@@ -52,6 +150,7 @@ pub fn create_replay_spill(
     schema: Arc<Schema>,
     memory_limit: usize,
 ) -> (SpillSender, SpillReceiver) {
+    let metrics = Arc::new(ReplaySpillMetrics::default());
     let initial_status = WriteStatus::default();
     let (status_sender, status_receiver) = tokio::sync::watch::channel(initial_status);
     let sender = SpillSender {
@@ -61,12 +160,15 @@ pub fn create_replay_spill(
         schema: schema.clone(),
         state: SpillState::default(),
         status_sender,
+        metrics: metrics.clone(),
     };
 
     let receiver = SpillReceiver {
+        managed_spill: None,
         status_receiver,
         path,
         schema,
+        metrics,
     };
 
     (sender, receiver)
@@ -218,9 +320,8 @@ pub async fn materialize_stream(
 /// across replay and operator spill files. Dropping the provider aborts an
 /// unfinished background drain of the source.
 ///
-/// The manager must belong to one operation and must be discarded if any spill
-/// reports an error. Operation-scoped ownership prevents failed accounting from
-/// affecting a later job.
+/// The disk manager must provide local file paths for replay readers. A spill
+/// error is returned to the readers without switching to another directory.
 ///
 /// # Examples
 ///
@@ -258,9 +359,30 @@ pub async fn materialize_stream(
 /// # }
 /// ```
 pub async fn spilling_table_provider_with_job_disk_manager(
+    source: SendableRecordBatchStream,
+    memory_limit: usize,
+    disk_manager: Arc<DiskManager>,
+) -> Result<Arc<dyn TableProvider>, DataFusionError> {
+    spilling_table_provider_with_metrics(
+        source,
+        memory_limit,
+        disk_manager,
+        Arc::new(ReplaySpillMetrics::default()),
+    )
+    .await
+}
+
+/// Build a replay provider with explicit operation-owned traffic accounting.
+///
+/// Shares the quota and lifecycle semantics of
+/// [`spilling_table_provider_with_job_disk_manager`]. Retain `metrics` to observe
+/// repeated scans and I/O completing after cancellation. Use a fresh handle per
+/// operation; no process-global snapshot subtraction is involved.
+pub async fn spilling_table_provider_with_metrics(
     mut source: SendableRecordBatchStream,
     memory_limit: usize,
     disk_manager: Arc<DiskManager>,
+    metrics: Arc<ReplaySpillMetrics>,
 ) -> Result<Arc<dyn TableProvider>, DataFusionError> {
     let schema = source.schema();
     let spill_file = disk_manager.create_tmp_file("writing replay spill")?;
@@ -272,56 +394,61 @@ pub async fn spilling_table_provider_with_job_disk_manager(
             )
         })?
         .to_owned();
-    let (mut sender, receiver) = create_replay_spill(spill_path, schema.clone(), memory_limit);
+    let (mut sender, mut receiver) = create_replay_spill(spill_path, schema.clone(), memory_limit);
+    sender.metrics = metrics.clone();
+    receiver.metrics = metrics;
     sender.managed_spill = Some(spill_file.clone());
+    receiver.managed_spill = Some(spill_file);
 
     // Drain the one-shot source into the spill once, in the background. The spill
     // tees to memory/disk so the first reader can consume batches as they arrive
     // while later readers replay the complete source.
-    let drain_handle = tokio::task::spawn(async move {
-        let mut errored = false;
-        while let Some(res) = source.next().await {
-            match res {
-                Ok(batch) => {
-                    if let Err(e) = sender.write(batch).await {
+    let drain_handle = lance_core::utils::tokio::spawn(
+        async move {
+            let mut errored = false;
+            while let Some(res) = source.next().await {
+                match res {
+                    Ok(batch) => {
+                        if let Err(e) = sender.write(batch).await {
+                            sender.send_error(e);
+                            errored = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
                         sender.send_error(e);
                         errored = true;
                         break;
                     }
                 }
-                Err(e) => {
-                    sender.send_error(e);
-                    errored = true;
-                    break;
-                }
             }
+            // Release upstream execution state before readers can observe completion.
+            drop(source);
+            // Only finish on a clean drain. Calling finish() after an error would
+            // overwrite the original (replayable) error with a generic one, losing
+            // the source error's type (e.g. an external error from user code).
+            if !errored && let Err(err) = sender.finish().await {
+                sender.send_error(err);
+            }
+            sender
         }
-        // Release upstream execution state before readers can observe completion.
-        drop(source);
-        // Only finish on a clean drain. Calling finish() after an error would
-        // overwrite the original (replayable) error with a generic one, losing
-        // the source error's type (e.g. an external error from user code).
-        if !errored && let Err(err) = sender.finish().await {
-            sender.send_error(err);
-        }
-        sender
-    });
+        .in_current_span(),
+    );
 
     let partition = Arc::new(SpillPartition {
         schema: schema.clone(),
+        drain_handle: Arc::new(AbortOnDropHandle::new(drain_handle)),
         receiver,
-        _drain_handle: Arc::new(AbortOnDropHandle::new(drain_handle)),
-        _spill_file: spill_file,
     });
     Ok(Arc::new(StreamingTable::try_new(schema, vec![partition])?))
 }
 
 struct AbortOnDropHandle<T> {
-    handle: tokio::task::JoinHandle<T>,
+    handle: lance_core::utils::tokio::JoinHandle<T>,
 }
 
 impl<T> AbortOnDropHandle<T> {
-    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+    fn new(handle: lance_core::utils::tokio::JoinHandle<T>) -> Self {
         Self { handle }
     }
 }
@@ -339,14 +466,10 @@ impl<T> Drop for AbortOnDropHandle<T> {
 /// task draining the source are kept alive for as long as this partition exists.
 struct SpillPartition {
     schema: SchemaRef,
+    // The sender must outlive its readers. Holding the handle also cancels an
+    // incomplete drain once the provider and stream readers are dropped.
+    drain_handle: Arc<AbortOnDropHandle<SpillSender>>,
     receiver: SpillReceiver,
-    // Keeps the background drain task (which owns the `SpillSender`) alive. The
-    // `SpillSender` must outlive the readers or they error out, so we hold the
-    // handle rather than detaching it. It is declared before the spill file so
-    // cancellation is requested before spill cleanup begins.
-    _drain_handle: Arc<AbortOnDropHandle<SpillSender>>,
-    // Keeps the DiskManager-owned spill file alive and accounts its disk usage.
-    _spill_file: Arc<dyn SpillFile>,
 }
 
 impl std::fmt::Debug for SpillPartition {
@@ -364,13 +487,10 @@ impl PartitionStream for SpillPartition {
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let stream = self.receiver.read();
-        let drain_handle = self._drain_handle.clone();
-        let spill_file = self._spill_file.clone();
+        let drain_handle = self.drain_handle.clone();
         let stream = stream.map(move |batch| {
-            // The reader may outlive the provider and physical plan that
-            // created it. Keep the drain and spill file alive until this
-            // stream itself is dropped.
-            let _keep_alive = (&drain_handle, &spill_file);
+            // The reader may outlive the provider and physical plan.
+            let _keep_alive = &drain_handle;
             batch
         });
         Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream))
@@ -379,12 +499,18 @@ impl PartitionStream for SpillPartition {
 
 #[derive(Clone)]
 pub struct SpillReceiver {
+    managed_spill: Option<Arc<dyn SpillFile>>,
     status_receiver: tokio::sync::watch::Receiver<WriteStatus>,
     path: PathBuf,
     schema: Arc<Schema>,
+    metrics: Arc<ReplaySpillMetrics>,
 }
 
 impl SpillReceiver {
+    /// Retain replay traffic accounting independently of sender/reader lifetimes.
+    pub fn metrics(&self) -> Arc<ReplaySpillMetrics> {
+        self.metrics.clone()
+    }
     /// Returns a stream of batches from the spill. The stream will emit
     /// batches as they are written to the spill. If the spill has already
     /// been finished, the stream will emit all batches in the spill.
@@ -394,7 +520,12 @@ impl SpillReceiver {
     /// If the spill has been dropped, an error will be returned.
     pub fn read(&self) -> SendableRecordBatchStream {
         let rx = self.status_receiver.clone();
-        let reader = SpillReader::new(rx, self.path.clone());
+        let reader = SpillReader::new(
+            rx,
+            self.path.clone(),
+            self.managed_spill.clone(),
+            self.metrics.clone(),
+        );
 
         let stream = futures::stream::try_unfold(reader, move |mut reader| async move {
             match reader.read().await {
@@ -412,6 +543,8 @@ struct SpillReader {
     pub batches_read: usize,
     receiver: tokio::sync::watch::Receiver<WriteStatus>,
     state: SpillReaderState,
+    managed_spill: Option<Arc<dyn SpillFile>>,
+    metrics: Arc<ReplaySpillMetrics>,
 }
 
 enum SpillReaderState {
@@ -420,11 +553,18 @@ enum SpillReaderState {
 }
 
 impl SpillReader {
-    fn new(receiver: tokio::sync::watch::Receiver<WriteStatus>, spill_path: PathBuf) -> Self {
+    fn new(
+        receiver: tokio::sync::watch::Receiver<WriteStatus>,
+        spill_path: PathBuf,
+        managed_spill: Option<Arc<dyn SpillFile>>,
+        metrics: Arc<ReplaySpillMetrics>,
+    ) -> Self {
         Self {
             batches_read: 0,
             receiver,
             state: SpillReaderState::Buffered { spill_path },
+            managed_spill,
+            metrics,
         }
     }
 
@@ -457,7 +597,12 @@ impl SpillReader {
 
     async fn get_reader(&mut self) -> Result<&AsyncStreamReader, ArrowError> {
         if let SpillReaderState::Buffered { spill_path } = &self.state {
-            let reader = AsyncStreamReader::open(spill_path.clone()).await?;
+            let reader = AsyncStreamReader::open(
+                spill_path.clone(),
+                self.managed_spill.take(),
+                self.metrics.clone(),
+            )
+            .await?;
             // Skip batches we've already read before the writer started spilling.
             // The read batches were spilled to the file for the benefit of
             // future readers, as the spill is replay-able.
@@ -507,6 +652,7 @@ pub struct SpillSender {
     path: PathBuf,
     state: SpillState,
     status_sender: tokio::sync::watch::Sender<WriteStatus>,
+    metrics: Arc<ReplaySpillMetrics>,
 }
 
 enum SpillState {
@@ -681,6 +827,7 @@ impl SpillSender {
                         self.path.clone(),
                         self.schema.clone(),
                         self.managed_spill.clone(),
+                        self.metrics.clone(),
                     )
                     .await?;
                     let batches_written = batches.len();
@@ -790,9 +937,10 @@ impl AsyncStreamWriter {
         path: PathBuf,
         schema: Arc<Schema>,
         managed_spill: Option<Arc<dyn SpillFile>>,
+        metrics: Arc<ReplaySpillMetrics>,
     ) -> Result<Self, ArrowError> {
         let writer = tokio::task::spawn_blocking(move || {
-            let writer: Box<dyn Write + Send> = if let Some(spill) = managed_spill {
+            let writer: Box<dyn Write + Send> = if let Some(spill) = &managed_spill {
                 Box::new(
                     spill
                         .open_writer()
@@ -801,7 +949,15 @@ impl AsyncStreamWriter {
             } else {
                 Box::new(std::fs::File::create(&path).map_err(ArrowError::from)?)
             };
-            TrackedStreamWriter::try_new(writer, &schema)
+            metrics.spill_count.fetch_add(1, Ordering::Relaxed);
+            TrackedStreamWriter::try_new(
+                Box::new(ReplayWriter {
+                    inner: writer,
+                    metrics,
+                    _spill_file: managed_spill,
+                }),
+                &schema,
+            )
         })
         .await
         .unwrap()?;
@@ -859,14 +1015,22 @@ impl TrackedStreamWriter {
 }
 
 struct AsyncStreamReader {
-    reader: Arc<Mutex<StreamReader<BufReader<std::fs::File>>>>,
+    reader: Arc<Mutex<StreamReader<BufReader<ReplayReader>>>>,
 }
 
 impl AsyncStreamReader {
-    pub async fn open(path: PathBuf) -> Result<Self, ArrowError> {
+    pub async fn open(
+        path: PathBuf,
+        managed_spill: Option<Arc<dyn SpillFile>>,
+        metrics: Arc<ReplaySpillMetrics>,
+    ) -> Result<Self, ArrowError> {
         let reader = tokio::task::spawn_blocking(move || {
             let file = std::fs::File::open(&path).map_err(ArrowError::from)?;
-            let reader = BufReader::new(file);
+            let reader = BufReader::new(ReplayReader {
+                inner: file,
+                metrics,
+                _spill_file: managed_spill,
+            });
             StreamReader::try_new(reader, None)
         })
         .await
@@ -1069,6 +1233,8 @@ mod tests {
         // Create a stream
         let path = TempStdFile::default();
         let (mut spill, receiver) = create_replay_spill(path.to_owned(), schema.clone(), 0);
+        let metrics = receiver.metrics();
+        assert_eq!(metrics.snapshot(), ReplaySpillUsage::default());
 
         // We can open a reader prior to writing any data. No batches will be ready.
         let mut stream_before = receiver.read();
@@ -1124,6 +1290,14 @@ mod tests {
         let stream_after_batches = stream_after.try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(&stream_after_batches, &batches);
 
+        let usage = metrics.snapshot();
+        assert_eq!(usage.spill_count, 1);
+        assert_eq!(usage.bytes_written, std::fs::metadata(&path).unwrap().len());
+        assert!(
+            usage.bytes_read > usage.bytes_written,
+            "each replay must count its own reads: {usage:?}"
+        );
+
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1134,6 +1308,7 @@ mod tests {
         let path = TempStdFile::default();
         let (mut spill, receiver) =
             create_replay_spill(path.as_ref().to_owned(), schema.clone(), 0);
+        let metrics = receiver.metrics();
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
@@ -1187,6 +1362,13 @@ mod tests {
             DataFusionError::Execution(message) if message.contains("🥱")
         ));
 
+        let usage = metrics.snapshot();
+        assert_eq!(usage.spill_count, 1);
+        assert!(usage.bytes_written > 0);
+        assert!(usage.bytes_read > 0);
+        assert!(usage.write_duration > Duration::ZERO);
+        assert!(usage.read_duration > Duration::ZERO);
+
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1196,6 +1378,7 @@ mod tests {
         let path = TempStdPath::default();
         let memory_limit = 1024 * 1024; // 1 MiB
         let (mut spill, receiver) = create_replay_spill(path.clone(), schema.clone(), memory_limit);
+        let metrics = receiver.metrics();
 
         // 0.5 MB batch
         let batch = RecordBatch::try_new(
@@ -1216,6 +1399,7 @@ mod tests {
             .expect("Expected a batch")
             .expect("Expected no error");
         assert_eq!(&stream_batch, &batch);
+        assert_eq!(metrics.snapshot(), ReplaySpillUsage::default());
 
         assert!(!std::fs::exists(&path).unwrap());
     }
@@ -1521,6 +1705,34 @@ mod tests {
             "unexpected shared replay quota error: {error}"
         );
         drop(first);
+    }
+
+    #[tokio::test]
+    async fn test_replay_writer_keeps_managed_spill_alive() {
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let disk_manager = Arc::new(DiskManager::builder().build().unwrap());
+        let spill_file = disk_manager
+            .create_tmp_file("testing replay writer")
+            .unwrap();
+        let path = spill_file.path().unwrap().to_owned();
+        let writer = AsyncStreamWriter::open(
+            path.clone(),
+            batch.schema(),
+            Some(spill_file),
+            Arc::new(ReplaySpillMetrics::default()),
+        )
+        .await
+        .unwrap();
+
+        // When the drain is cancelled, an in-flight blocking write may be
+        // the only owner left. Writes still need a live file and quota charge.
+        writer.write(batch).await.unwrap();
+        let actual_bytes = path.metadata().unwrap().len();
+        assert!(actual_bytes > 0);
+        assert_eq!(disk_manager.used_disk_space(), actual_bytes);
+        drop(writer);
+        assert!(!path.exists());
+        assert_eq!(disk_manager.used_disk_space(), 0);
     }
 
     #[tokio::test]

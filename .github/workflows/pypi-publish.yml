@@ -31,8 +31,8 @@ permissions:
 
 jobs:
   linux:
-    timeout-minutes: 60
-    name: Python Linux 3.${{ matrix.python-minor-version }} ${{ matrix.config.platform }} manylinux${{ matrix.config.manylinux }}
+    timeout-minutes: 120
+    name: Python Linux 3.${{ matrix.config.free_threaded && '15t' || matrix.python-minor-version }} ${{ matrix.config.platform }} manylinux${{ matrix.config.manylinux }}
     strategy:
       matrix:
         python-minor-version: ["10"]
@@ -53,6 +53,18 @@ jobs:
             manylinux: "2_28"
             extra_args: "--features fp16kernels"
             runner: ubuntu-24.04-arm64-4x
+          # Free-threaded CPython cannot load the abi3 wheel, so it gets its own
+          # build against the 3.15t interpreter in the manylinux image.
+          - platform: x86_64
+            manylinux: "2_28"
+            extra_args: "--interpreter python3.15t --no-default-features --features free-threaded,fp16kernels"
+            runner: ubuntu-22.04
+            free_threaded: true
+          - platform: aarch64
+            manylinux: "2_28"
+            extra_args: "--interpreter python3.15t --no-default-features --features free-threaded,fp16kernels"
+            runner: ubuntu-24.04-arm64-4x
+            free_threaded: true
     runs-on: ${{ matrix.config.runner }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -83,11 +95,14 @@ jobs:
           args: "--release ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.debug)) && '--strip' || '' }} ${{ matrix.config.extra_args }}"
           arm-build: ${{ matrix.config.platform == 'aarch64' }}
           manylinux: ${{ matrix.config.manylinux }}
+      - name: Check free-threaded wheel tag
+        if: matrix.config.free_threaded
+        run: ls python/target/wheels/pylance-*-cp315-cp315t-*.whl
       - name: Upload wheels as artifacts
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: pylance-debug-manylinux_${{ matrix.config.manylinux }}_${{ matrix.config.platform }}
+          name: pylance-debug-${{ matrix.config.free_threaded && 'cp315t-' || '' }}manylinux_${{ matrix.config.manylinux }}_${{ matrix.config.platform }}
           path: python/target/wheels/*.whl
           retention-days: 90
       - uses: ./.github/workflows/upload_wheel
@@ -105,6 +120,11 @@ jobs:
         config:
           - target: aarch64-apple-darwin
             runner: warp-macos-14-arm64-6x
+            extra_args: "--features fp16kernels"
+          - target: aarch64-apple-darwin
+            runner: warp-macos-14-arm64-6x
+            extra_args: "--interpreter python3.15t --no-default-features --features free-threaded,fp16kernels"
+            free_threaded: true
     env:
       MACOSX_DEPLOYMENT_TARGET: 10.15
     steps:
@@ -113,6 +133,11 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
           lfs: true
+      - name: Set up free-threaded Python
+        if: matrix.config.free_threaded
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: 3.15t
       - name: Set up Python
         uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
         with:
@@ -133,16 +158,22 @@ jobs:
       - uses: ./.github/workflows/build_mac_wheel
         with:
           python-minor-version: ${{ matrix.python-minor-version }}
-          args: "--release ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.debug)) && '--strip' || '' }} --target ${{ matrix.config.target }} --features fp16kernels"
+          args: "--release ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.debug)) && '--strip' || '' }} --target ${{ matrix.config.target }} ${{ matrix.config.extra_args }}"
+      - name: Check free-threaded wheel tag
+        if: matrix.config.free_threaded
+        shell: bash
+        run: ls python/target/wheels/pylance-*-cp315-cp315t-*.whl
       - name: Upload wheels as artifacts
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: pylance-debug-macosx_arm64
+          name: pylance-debug-${{ matrix.config.free_threaded && 'cp315t-' || '' }}macosx_arm64
           path: python/target/wheels/*.whl
           retention-days: 90
       - name: Verify macOS arm64 release wheel
         if: github.event_name == 'workflow_dispatch' && inputs.debug == false
+        env:
+          PYTHON: ${{ matrix.config.free_threaded && 'python3.15t' || 'python3' }}
         run: |
           WHEEL=$(find python/target/wheels -maxdepth 1 -name 'pylance-*.whl' -print -quit)
           if [[ -z "$WHEEL" ]]; then
@@ -154,8 +185,8 @@ jobs:
             echo "Unexpected wheel platform: $WHEEL_NAME" >&2
             exit 1
           fi
-          python3 -m pip install "$WHEEL"
-          WHEEL_NAME="$WHEEL_NAME" python3 - <<'PY'
+          "$PYTHON" -m pip install "$WHEEL"
+          WHEEL_NAME="$WHEEL_NAME" "$PYTHON" - <<'PY'
           import os
           import re
           import subprocess
@@ -188,7 +219,7 @@ jobs:
           fury_token: ${{ secrets.FURY_TOKEN }}
           repo: ${{ steps.handle_tag.outputs.repo }}
   windows:
-    timeout-minutes: 60
+    timeout-minutes: 120
     runs-on: ${{ matrix.config.runner }}
     strategy:
       matrix:
@@ -198,12 +229,21 @@ jobs:
             runner: windows-latest-4x
           - platform: arm64
             runner: windows-11-arm
+          - platform: amd64
+            runner: windows-latest-4x
+            extra_args: "--interpreter python3.15t --no-default-features --features free-threaded"
+            free_threaded: true
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
           lfs: true
+      - name: Set up free-threaded Python
+        if: matrix.config.free_threaded
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: 3.15t
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -225,12 +265,16 @@ jobs:
       - uses: ./.github/workflows/build_windows_wheel
         with:
           python-minor-version: ${{ matrix.python-minor-version }}
-          args: "--release ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.debug)) && '--strip' || '' }}"
+          args: "--release ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.debug)) && '--strip' || '' }} ${{ matrix.config.extra_args }}"
+      - name: Check free-threaded wheel tag
+        if: matrix.config.free_threaded
+        shell: bash
+        run: ls python/target/wheels/pylance-*-cp315-cp315t-*.whl
       - name: Upload wheels as artifacts
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: pylance-debug-win_${{ matrix.config.platform }}
+          name: pylance-debug-${{ matrix.config.free_threaded && 'cp315t-' || '' }}win_${{ matrix.config.platform }}
           path: python/target/wheels/*.whl
           retention-days: 90
       - uses: ./.github/workflows/upload_wheel

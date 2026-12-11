@@ -6,14 +6,16 @@
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::DataType;
-use lance_core::{Error, Result, datatypes::Field};
+use futures::{FutureExt, future::BoxFuture};
+use lance_core::{Error, Result, datatypes::Field, utils::tokio::spawn_cpu};
 
 use super::{
-    block::{CompressionConfig, CompressionScheme, GeneralBufferCompressor},
+    block::{CompressionConfig, CompressionScheme, GeneralBufferCompressor, PARALLEL_MIN_BYTES},
     cost::{BlockCost, wire_bytes},
     general::FixedWidthGeneralPerValueCompressor,
     value::{ValueDecompressor, ValueEncoder},
@@ -22,6 +24,7 @@ use crate::{
     buffer::LanceBuffer,
     compression::{FixedPerValueDecompressor, try_raw_per_value},
     compression_config::{AxisDeltaMode, CompressionFieldParams},
+    constants::AXIS_DELTA_META_KEY,
     data::{DataBlock, FixedWidthDataBlock},
     encodings::logical::primitive::fullzip::{PerValueCompressor, PerValueDataBlock},
     format::{
@@ -30,7 +33,6 @@ use crate::{
     },
 };
 
-const META_KEY: &str = "lance-encoding:axis-delta";
 // Whole frames preserve predictor resets and the downstream codec's dictionary scope.
 const MAX_SAMPLE_ROWS: usize = 4;
 const MAX_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
@@ -187,19 +189,65 @@ impl AxisLayout {
                 "AxisDelta buffer does not match its tensor shape",
             ));
         }
-        let mut output = data.data.as_ref().to_vec();
-        if decode {
-            self.transform_values::<true>(&mut output);
-        } else {
-            self.transform_values::<false>(&mut output);
+
+        let apply = |bytes: &mut [u8]| {
+            if decode {
+                self.transform_values::<true>(bytes);
+            } else {
+                self.transform_values::<false>(bytes);
+            }
+        };
+
+        let buf = std::mem::replace(&mut data.data, LanceBuffer::empty()).into_buffer();
+        let buf = match buf.into_mutable() {
+            Ok(mut mutable) => {
+                apply(mutable.as_slice_mut());
+                data.data = LanceBuffer::from(arrow_buffer::Buffer::from(mutable));
+                return Ok(());
+            }
+            Err(buf) => buf,
+        };
+
+        macro_rules! try_in_place_vec {
+            ($buf:expr, $ty:ty) => {
+                match $buf.into_vec::<$ty>() {
+                    Ok(mut vec) => {
+                        apply(bytemuck::cast_slice_mut::<$ty, u8>(&mut vec));
+                        data.data = LanceBuffer::reinterpret_vec(vec);
+                        return Ok(());
+                    }
+                    Err(buf) => buf,
+                }
+            };
         }
+
+        let buf = try_in_place_vec!(buf, u8);
+        let buf = match self.element_bytes {
+            1 => try_in_place_vec!(buf, i8),
+            2 => {
+                let buf = try_in_place_vec!(buf, u16);
+                try_in_place_vec!(buf, i16)
+            }
+            4 => {
+                let buf = try_in_place_vec!(buf, u32);
+                try_in_place_vec!(buf, i32)
+            }
+            8 => {
+                let buf = try_in_place_vec!(buf, u64);
+                try_in_place_vec!(buf, i64)
+            }
+            _ => unreachable!("validated element width"),
+        };
+
+        let mut output = buf.as_slice().to_vec();
+        apply(&mut output);
         data.data = LanceBuffer::from(output);
         Ok(())
     }
 }
 
 fn request(field: &Field, params: &CompressionFieldParams) -> Result<AxisDeltaMode> {
-    let Some(raw) = field.metadata.get(META_KEY) else {
+    let Some(raw) = field.metadata.get(AXIS_DELTA_META_KEY) else {
         return Ok(params
             .axis_delta
             .unwrap_or(AxisDeltaMode::Auto { axis: None }));
@@ -220,7 +268,7 @@ fn request(field: &Field, params: &CompressionFieldParams) -> Result<AxisDeltaMo
         }
     }
     Err(Error::invalid_input(format!(
-        "Invalid {META_KEY} {raw:?}; expected off, auto, auto:<axis>, or on:<axis>"
+        "Invalid {AXIS_DELTA_META_KEY} {raw:?}; expected off, auto, auto:<axis>, or on:<axis>"
     )))
 }
 
@@ -330,7 +378,7 @@ pub fn try_tensor_per_value(
     data: &DataBlock,
     params: &CompressionFieldParams,
 ) -> Result<Option<Box<dyn PerValueCompressor>>> {
-    let implicit = params.axis_delta.is_none() && !field.metadata.contains_key(META_KEY);
+    let implicit = params.axis_delta.is_none() && !field.metadata.contains_key(AXIS_DELTA_META_KEY);
     let mode = request(field, params)?;
     let compression = match params.compression.as_deref() {
         Some("lz4") => Some(CompressionConfig::new(
@@ -528,18 +576,21 @@ impl AxisDeltaCompressor {
     }
 }
 
-impl PerValueCompressor for AxisDeltaCompressor {
-    fn needs_row_validity(&self) -> bool {
-        self.auto
-    }
-    fn compress(&self, data: DataBlock) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
-        self.compress_with_validity(data, None)
-    }
-    fn compress_with_validity(
+enum PreparedAxisDelta {
+    Done((PerValueDataBlock, CompressiveEncoding)),
+    Compress {
+        data: FixedWidthDataBlock,
+        description: CompressiveEncoding,
+        compression: CompressionConfig,
+    },
+}
+
+impl AxisDeltaCompressor {
+    fn prepare(
         &self,
         data: DataBlock,
         validity: Option<&BooleanBuffer>,
-    ) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
+    ) -> Result<PreparedAxisDelta> {
         let (data, original) = PerValueCompressor::compress(&ValueEncoder::default(), data)?;
         let PerValueDataBlock::Fixed(mut data) = data else {
             return Err(Error::invalid_input(
@@ -561,7 +612,12 @@ impl PerValueCompressor for AxisDeltaCompressor {
             Selection::Delta
         };
         let description = match selected {
-            Selection::Raw => return Ok((PerValueDataBlock::Fixed(data), original)),
+            Selection::Raw => {
+                return Ok(PreparedAxisDelta::Done((
+                    PerValueDataBlock::Fixed(data),
+                    original,
+                )));
+            }
             Selection::Compressed => original,
             Selection::Delta => {
                 layout.transform(&mut data, false)?;
@@ -569,10 +625,86 @@ impl PerValueCompressor for AxisDeltaCompressor {
             }
         };
         if let Some(compression) = self.compression {
-            FixedWidthGeneralPerValueCompressor::compress_encoded(data, description, compression)
+            Ok(PreparedAxisDelta::Compress {
+                data,
+                description,
+                compression,
+            })
         } else {
-            Ok((PerValueDataBlock::Fixed(data), description))
+            Ok(PreparedAxisDelta::Done((
+                PerValueDataBlock::Fixed(data),
+                description,
+            )))
         }
+    }
+}
+
+impl PerValueCompressor for AxisDeltaCompressor {
+    fn needs_row_validity(&self) -> bool {
+        self.auto
+    }
+    fn compress(&self, data: DataBlock) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
+        self.compress_with_validity(data, None)
+    }
+    fn compress_with_validity(
+        &self,
+        data: DataBlock,
+        validity: Option<&BooleanBuffer>,
+    ) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
+        match self.prepare(data, validity)? {
+            PreparedAxisDelta::Done(result) => Ok(result),
+            PreparedAxisDelta::Compress {
+                data,
+                description,
+                compression,
+            } => FixedWidthGeneralPerValueCompressor::compress_encoded(
+                data,
+                description,
+                compression,
+            ),
+        }
+    }
+    fn compress_with_validity_async(
+        self: Arc<Self>,
+        data: DataBlock,
+        validity: Option<BooleanBuffer>,
+    ) -> BoxFuture<'static, Result<(PerValueDataBlock, CompressiveEncoding)>> {
+        async move {
+            let prepared = spawn_cpu(move || -> Result<_> {
+                match self.prepare(data, validity.as_ref())? {
+                    PreparedAxisDelta::Done(result) => Ok(PreparedAxisDelta::Done(result)),
+                    PreparedAxisDelta::Compress {
+                        data,
+                        description,
+                        compression,
+                    } if data.data.len() < PARALLEL_MIN_BYTES => Ok(PreparedAxisDelta::Done(
+                        FixedWidthGeneralPerValueCompressor::compress_encoded(
+                            data,
+                            description,
+                            compression,
+                        )?,
+                    )),
+                    pending => Ok(pending),
+                }
+            })
+            .await?;
+            match prepared {
+                PreparedAxisDelta::Done(result) => Ok(result),
+                PreparedAxisDelta::Compress {
+                    data,
+                    description,
+                    compression,
+                } => {
+                    FixedWidthGeneralPerValueCompressor::compress_encoded_async(
+                        data,
+                        description,
+                        compression,
+                    )
+                    .await
+                }
+            }
+        }
+        .boxed()
     }
 }
 
@@ -610,7 +742,7 @@ mod tests {
         compression::{DecompressionStrategy, DefaultDecompressionStrategy},
         data::BlockInfo,
     };
-    use arrow_array::{Array, ArrayRef, FixedSizeListArray, UInt16Array};
+    use arrow_array::{Array, ArrayRef, FixedSizeListArray, UInt16Array, UInt32Array};
     use rand::{Rng, SeedableRng, rngs::StdRng};
     use std::{collections::HashMap, sync::Arc};
 
@@ -947,19 +1079,28 @@ mod tests {
             axis_delta: Some(AxisDeltaMode::On { axis: 0 }),
             ..Default::default()
         };
-        field.metadata.insert(META_KEY.into(), "off".into());
+        field
+            .metadata
+            .insert(AXIS_DELTA_META_KEY.into(), "off".into());
         assert!(
             try_tensor_per_value(&field, &data, &params)
                 .unwrap()
                 .is_none()
         );
         for value in ["invalid", "auto:-1", "on:99", "auto:99"] {
-            field.metadata.insert(META_KEY.into(), value.into());
+            field
+                .metadata
+                .insert(AXIS_DELTA_META_KEY.into(), value.into());
             let error = try_tensor_per_value(&field, &data, &params).unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
-            assert!(error.to_string().contains("Axis") || error.to_string().contains(META_KEY));
+            assert!(
+                error.to_string().contains("Axis")
+                    || error.to_string().contains(AXIS_DELTA_META_KEY)
+            );
         }
-        field.metadata.insert(META_KEY.into(), "auto:0".into());
+        field
+            .metadata
+            .insert(AXIS_DELTA_META_KEY.into(), "auto:0".into());
         field.metadata.insert(
             "ARROW:extension:metadata".into(),
             r#"{"shape":[2,3,6]}"#.into(),
@@ -1109,5 +1250,140 @@ mod tests {
         let error = AxisDeltaDecompressor::try_new(&d).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("validity"));
+    }
+
+    #[test]
+    fn transforms_unique_buffers_in_place_and_clones_shared() {
+        let layout = AxisLayout {
+            axis_length: 8,
+            inner_stride: 1,
+            elements: 8,
+            element_bytes: 4,
+        };
+        let orig_vals: Vec<i32> = (0..16).map(|i| i * 7 + 3).collect();
+        let orig_bytes: Vec<u8> = bytemuck::cast_slice(&orig_vals).to_vec();
+
+        // Uniquely owned Vec<u8>-backed buffer should transform in place without reallocating.
+        let mut unique_block = FixedWidthDataBlock {
+            data: LanceBuffer::from(orig_bytes.clone()),
+            bits_per_value: 32 * 8,
+            num_values: 2,
+            block_info: crate::data::BlockInfo::new(),
+        };
+        let ptr_before = unique_block.data.as_ptr();
+        layout.transform(&mut unique_block, false).unwrap();
+        assert_eq!(unique_block.data.as_ptr(), ptr_before);
+        layout.transform(&mut unique_block, true).unwrap();
+        assert_eq!(unique_block.data.as_ptr(), ptr_before);
+        assert_eq!(unique_block.data.as_ref(), orig_bytes.as_slice());
+
+        // Shared buffer must copy-on-write without mutating the shared view.
+        let shared = LanceBuffer::reinterpret_vec(orig_vals);
+        let mut shared_block = FixedWidthDataBlock {
+            data: shared.clone(),
+            bits_per_value: 32 * 8,
+            num_values: 2,
+            block_info: crate::data::BlockInfo::new(),
+        };
+        layout.transform(&mut shared_block, false).unwrap();
+        assert_ne!(shared_block.data.as_ptr(), shared.as_ptr());
+        assert_eq!(shared.as_ref(), orig_bytes.as_slice());
+        layout.transform(&mut shared_block, true).unwrap();
+        assert_eq!(shared_block.data.as_ref(), orig_bytes.as_slice());
+    }
+
+    #[rstest::rstest]
+    #[case::zstd_explicit(CompressionScheme::Zstd, false)]
+    #[case::zstd_auto(CompressionScheme::Zstd, true)]
+    #[case::lz4_explicit(CompressionScheme::Lz4, false)]
+    #[case::lz4_auto(CompressionScheme::Lz4, true)]
+    #[test_log::test(tokio::test)]
+    async fn test_axis_delta_parallel_matches_sequential(
+        #[case] scheme: CompressionScheme,
+        #[case] auto: bool,
+    ) {
+        // 1152 rows * 32 * 64 * 4 bytes = 9 MiB (> PARALLEL_MIN_BYTES).
+        let rows = 1152usize;
+        let outer_dim = 32usize;
+        let inner_dim = 64usize;
+        let mut values = Vec::with_capacity(rows * outer_dim * inner_dim);
+        for row in 0..rows {
+            for a in 0..outer_dim {
+                for b in 0..inner_dim {
+                    values.push(((row as u32) * 17).wrapping_add((a as u32) * 3 + b as u32));
+                }
+            }
+        }
+        let inner = Arc::new(FixedSizeListArray::new(
+            Arc::new(arrow_schema::Field::new("item", DataType::UInt32, false)),
+            inner_dim as i32,
+            Arc::new(UInt32Array::from(values)),
+            None,
+        ));
+        let array: ArrayRef = Arc::new(FixedSizeListArray::new(
+            Arc::new(arrow_schema::Field::new(
+                "item",
+                inner.data_type().clone(),
+                false,
+            )),
+            outer_dim as i32,
+            inner,
+            None,
+        ));
+        let field = Field::try_from(&arrow_schema::Field::new(
+            "tensor",
+            array.data_type().clone(),
+            auto,
+        ))
+        .unwrap();
+        let data = DataBlock::from_array(array.clone());
+        let params = CompressionFieldParams {
+            axis_delta: Some(if auto {
+                AxisDeltaMode::Auto { axis: Some(0) }
+            } else {
+                AxisDeltaMode::On { axis: 0 }
+            }),
+            compression: Some(scheme.to_string()),
+            ..Default::default()
+        };
+        let compressor: Arc<dyn PerValueCompressor> = Arc::from(
+            try_tensor_per_value(&field, &data, &params)
+                .unwrap()
+                .unwrap(),
+        );
+        let validity = auto.then(|| BooleanBuffer::from_iter((0..rows).map(|r| r % 5 != 0)));
+
+        let (seq_block, seq_desc) = compressor
+            .compress_with_validity(data.clone(), validity.as_ref())
+            .unwrap();
+        let (async_block, async_desc) = compressor
+            .compress_with_validity_async(data, validity)
+            .await
+            .unwrap();
+
+        assert_eq!(seq_desc, async_desc);
+        assert!(matches!(
+            async_desc.compression,
+            Some(Compression::General(_))
+        ));
+        let (PerValueDataBlock::Variable(seq_var), PerValueDataBlock::Variable(async_var)) =
+            (seq_block, async_block)
+        else {
+            panic!("expected variable-width compressed AxisDelta rows");
+        };
+        assert_eq!(seq_var.bits_per_offset, async_var.bits_per_offset);
+        assert_eq!(seq_var.num_values, async_var.num_values);
+        assert_eq!(seq_var.data.as_ref(), async_var.data.as_ref());
+        assert_eq!(seq_var.offsets.as_ref(), async_var.offsets.as_ref());
+
+        let decoded = DefaultDecompressionStrategy::default()
+            .create_variable_per_value_decompressor(&async_desc)
+            .unwrap()
+            .decompress(async_var)
+            .unwrap();
+        assert_eq!(
+            decoded.into_arrow(array.data_type().clone(), true).unwrap(),
+            array.to_data()
+        );
     }
 }

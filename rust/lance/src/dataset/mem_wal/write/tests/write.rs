@@ -6,11 +6,60 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow_array::{RecordBatch, record_batch};
+use lance_core::Error;
+use rstest::rstest;
 use uuid::Uuid;
 
 use super::super::test_support::*;
-use super::super::{ShardWriter, ShardWriterConfig};
+use super::super::{ShardWriter, ShardWriterConfig, WriteBatchBuffer};
 use crate::dataset::mem_wal::index::MemIndexSpec;
+
+#[test]
+fn test_write_buffer_byte_limit() {
+    let config = ShardWriterConfig::default();
+    let batch = record_batch!(("id", Int64, [1, 2])).unwrap();
+    let batch_bytes = batch.get_array_memory_size() + std::mem::size_of::<RecordBatch>();
+    let mut buffer = WriteBatchBuffer::new(&config, 2 * batch_bytes).unwrap();
+    buffer.push(batch.clone()).unwrap();
+    buffer.push(batch.clone()).unwrap();
+    let error = buffer.push(batch.clone()).unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("exceeds max_bytes="));
+    assert_eq!(buffer.into_batches(), vec![batch.clone(), batch]);
+
+    let error = WriteBatchBuffer::new(&config, 0).unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("max_bytes must be positive"));
+}
+
+#[rstest]
+#[case::memtable(true)]
+#[case::wal_only(false)]
+fn test_write_buffer_row_limit(#[case] enable_memtable: bool) {
+    let config = ShardWriterConfig {
+        enable_memtable,
+        max_memtable_rows: 2,
+        ..Default::default()
+    };
+    let batch = record_batch!(("id", Int64, [1, 2])).unwrap();
+    let mut buffer = WriteBatchBuffer::new(&config, 1024 * 1024).unwrap();
+    buffer.push(batch.clone()).unwrap();
+    let result = buffer.push(batch);
+    if enable_memtable {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("4 rows exceeds max_memtable_rows=2")
+        );
+        assert_eq!(buffer.into_batches().len(), 1);
+    } else {
+        result.unwrap();
+        assert_eq!(buffer.into_batches().len(), 2);
+    }
+}
 
 #[tokio::test]
 async fn test_shard_writer_basic_write() {
@@ -323,6 +372,8 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
         manifest_scan_batch_size: 2,
+        // Keep the outgoing generation visible after its flush commits.
+        frozen_memtable_grace: Duration::from_secs(3600),
         ..Default::default()
     };
     let id_idx = MemIndexSpec::btree("id_idx", 0, "id");
@@ -366,8 +417,9 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
         .await
         .unwrap()
         .expect("the set changed, so a fence is returned");
-    assert!(
-        fence.frozen_generation().is_some(),
+    assert_eq!(
+        fence.frozen_generation(),
+        Some(generation),
         "a memtable holding rows is frozen so the next one carries the new set"
     );
 
@@ -376,15 +428,21 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
         .put(vec![create_test_batch(&schema, 10, 10)])
         .await
         .unwrap();
+
+    // Exercise the ordering where the background flush finishes before the read.
+    fence.wait().await.unwrap();
     let refs = writer.in_memory_memtable_refs().await.unwrap();
     assert!(
         refs.active.index_store.get_btree("id_idx").is_none(),
         "the memtable opened after the replacement must not carry the dropped index"
     );
+    let frozen = refs
+        .frozen
+        .iter()
+        .find(|memtable| memtable.generation == generation)
+        .expect("the outgoing generation remains in memory after flush");
     assert!(
-        refs.frozen
-            .iter()
-            .any(|f| f.index_store.get_btree("id_idx").is_some()),
+        frozen.index_store.get_btree("id_idx").is_some(),
         "the frozen memtable keeps the index it was written with"
     );
 

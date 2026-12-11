@@ -25,6 +25,9 @@ pub const MAX_CACHE_TYPE_SERIES: usize = 64;
 pub struct CacheOperationContext {
     type_name: Option<&'static str>,
     origin: CacheLoadOrigin,
+    pub(super) expected_size_bytes: Option<usize>,
+    pub(super) owner: Option<super::CacheEntryOwner>,
+    pub(super) index_file: Option<super::InternalCacheKey>,
 }
 
 impl CacheOperationContext {
@@ -32,6 +35,9 @@ impl CacheOperationContext {
         Self {
             type_name: Some(type_name),
             origin,
+            expected_size_bytes: None,
+            owner: None,
+            index_file: None,
         }
     }
 
@@ -43,6 +49,13 @@ impl CacheOperationContext {
     /// Return whether the operation came from demand or explicit warming.
     pub fn origin(self) -> CacheLoadOrigin {
         self.origin
+    }
+
+    /// Advisory byte estimate supplied before loading the value. `None` means
+    /// unknown, while `Some(0)` is an explicit zero estimate. The loader can
+    /// use more or fewer bytes than estimated.
+    pub fn expected_size_bytes(self) -> Option<usize> {
+        self.expected_size_bytes
     }
 }
 
@@ -244,6 +257,12 @@ pub struct CacheBackendDiagnostics {
     pub disabled_bypasses: Option<u64>,
     /// Loader submissions whose Quick placeholder was superseded.
     pub lost_placeholder_rejections: Option<u64>,
+    /// Submissions rejected for exceeding a Quick shard's hard capacity,
+    /// the full capacity of a shared cache, or the priority tier's capacity.
+    /// Quick hot-weight rejections within the hard capacity contribute to
+    /// [`Self::size_removals`].
+    /// A successful source load still returns its value to demand readers.
+    pub oversized_write_rejections: Option<u64>,
     /// Submitted sizes exceeding the backend's weight representation.
     pub weight_saturations: Option<u64>,
     /// Whether every rejected submission has a positively identified reason.

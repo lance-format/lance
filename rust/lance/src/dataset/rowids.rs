@@ -1,55 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+pub(crate) mod bitmap_builder;
+pub(crate) mod cache;
+pub(crate) mod group;
+pub(crate) mod resolve;
 mod spill;
+#[cfg(test)]
 mod validate;
 
 use super::Dataset;
-use crate::io::deletion::read_dataset_deletion_file;
-use crate::session::caches::{RowIdSequenceKey, RowVersionSequenceKey};
-use crate::session::index_caches::RowIdIndexKey;
 use crate::{Error, Result};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
-use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
-use lance_select::{RowAddrSelection, RowAddrTreeMap};
+use lance_core::utils::address::RowAddress;
+use lance_core::utils::deletion::DeletionVector;
+use lance_core::utils::tokio::spawn_cpu;
+use lance_select::{
+    NullableRowAddrMask, NullableRowAddrSet, RowAddrMask, RowAddrSelection, RowAddrTreeMap,
+};
 use lance_table::{
-    format::{
-        Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
-        ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta, RowDatasetVersionSequence,
-        RowIdMeta,
-    },
+    format::{Fragment, RowDatasetVersionSequence, RowIdMeta},
     rowids::{
-        FragmentRowIdIndex, RowIdIndex, RowIdSequence, read_row_ids,
-        version::{LoadedRowLineage, SpilledRowLineage},
+        RowIdIndex, RowIdSequence, read_row_ids, segment::U64Segment, version::SpilledRowLineage,
     },
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+pub use lance_table_runtime::rowids::RowVersionKind;
 pub(crate) use spill::place_carried_row_lineage;
 pub use spill::{
     DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES, INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY,
     PlacedRowLineage, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY, inline_row_lineage_max_bytes,
-    place_row_lineage, read_spilled_row_ids, read_spilled_versions,
+    place_row_lineage,
 };
+#[cfg(test)]
 pub(crate) use spill::{RowLineagePlan, RowLineageSpill, plan_row_lineage_spill};
-pub(super) use validate::validate_stable_row_ids;
 
 /// Load a row id sequence from the given dataset and fragment.
 pub async fn load_row_id_sequence(
     dataset: &Dataset,
     fragment: &Fragment,
 ) -> Result<Arc<RowIdSequence>> {
-    let Some(row_id_meta) = &fragment.row_id_meta else {
-        return Err(Error::internal("Missing row id meta"));
-    };
-    let key = RowIdSequenceKey {
-        fragment_id: fragment.id,
-        row_id_meta,
-        lineage_file: fragment.row_lineage_file(ROW_ID_FIELD_ID)?,
-    };
-    dataset
-        .metadata_cache
-        .get_or_insert_with_key(key, || read_row_id_sequence(dataset, fragment))
+    lance_table_runtime::rowids::load_row_id_sequence(&dataset.table_view().to_table(), fragment)
         .await
 }
 
@@ -58,162 +50,88 @@ async fn read_row_id_sequence(dataset: &Dataset, fragment: &Fragment) -> Result<
     match &fragment.row_id_meta {
         None => Err(Error::internal("Missing row id meta")),
         Some(RowIdMeta::Inline(data)) => read_row_ids(data),
-        Some(RowIdMeta::Column) => spill::read_spilled_row_ids(dataset, fragment).await,
+        Some(RowIdMeta::Column) => read_spilled_row_ids(dataset, fragment).await,
     }
 }
 
-/// Which of a fragment's two per-row version sequences is meant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowVersionKind {
-    /// The dataset version each row first appeared at.
-    CreatedAt,
-    /// The dataset version each row was last written at.
-    LastUpdatedAt,
-}
-
-impl RowVersionKind {
-    fn meta(self, fragment: &Fragment) -> Option<&RowDatasetVersionMeta> {
-        match self {
-            Self::CreatedAt => fragment.created_at_version_meta.as_ref(),
-            Self::LastUpdatedAt => fragment.last_updated_at_version_meta.as_ref(),
-        }
-    }
-
-    /// The reserved field id of the hidden column a spilled sequence lives in.
-    pub fn field_id(self) -> i32 {
-        match self {
-            Self::CreatedAt => ROW_CREATED_AT_VERSION_FIELD_ID,
-            Self::LastUpdatedAt => ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
-        }
-    }
-}
-
-/// Load one of `fragment`'s per-row version sequences, wherever it is stored.
+/// Load one of the fragment's per-row version sequences, wherever it is stored.
 ///
-/// Requires stable row ids on the dataset.
-///
-/// `None` when the fragment carries no such metadata, which readers treat as
-/// every row being at version 1. A sequence spilled to a data file is cached
-/// per fragment and file; an inline one is decoded from the manifest bytes.
+/// Requires stable row ids. When version metadata is absent, readers use version 1.
 pub async fn load_row_version_sequence(
     dataset: &Dataset,
     fragment: &Fragment,
     kind: RowVersionKind,
 ) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
-    if !dataset.manifest.uses_stable_row_ids() {
-        return Err(Error::invalid_input(format!(
-            "row version tracking requires stable row ids, version {} does not use them",
-            dataset.manifest.version
-        )));
-    }
-    let Some(meta) = kind.meta(fragment) else {
-        return Ok(None);
-    };
-    match meta {
-        RowDatasetVersionMeta::Column => {
-            let data_file = fragment.row_lineage_file(kind.field_id())?.ok_or_else(|| {
-                Error::corrupt_file(
-                    dataset.base.clone(),
-                    format!(
-                        "fragment {} marks its {kind:?} versions as spilled but none of its \
-                         data files carries field {}",
-                        fragment.id,
-                        kind.field_id()
-                    ),
-                )
-            })?;
-            let key = RowVersionSequenceKey {
-                fragment_id: fragment.id,
-                field_id: kind.field_id(),
-                data_file,
-            };
-            dataset
-                .metadata_cache
-                .get_or_insert_with_key(key, || {
-                    spill::read_spilled_versions(dataset, fragment, kind.field_id())
-                })
-                .await
-                .map(Some)
-        }
-        RowDatasetVersionMeta::Inline(_) => meta
-            .load_sequence()
-            .map(|sequence| Some(Arc::new(sequence))),
-    }
+    lance_table_runtime::rowids::load_row_version_sequence(
+        &dataset.table_view().to_table(),
+        fragment,
+        kind,
+    )
+    .await
 }
 
-/// Read ahead every lineage sequence of `fragments` that lives outside the
-/// manifest, for a commit that will need to consult them.
-///
-/// Building a manifest is synchronous and cannot read a data file, so the
-/// commit path calls this first, over the whole manifest, and hands the result
-/// over in `ManifestBuildConfig::spilled_row_lineage`. Only spilled sequences
-/// are loaded; when none is, this returns an empty map without IO.
+/// Read spilled row lineage before building a manifest that needs it.
 pub async fn load_spilled_row_lineage<'a>(
     dataset: &Dataset,
     fragments: impl IntoIterator<Item = &'a Fragment>,
 ) -> Result<Arc<SpilledRowLineage>> {
-    // A `for` loop rather than `map`: a closure returning a future that borrows
-    // its argument trips the higher-ranked lifetime check on the outer future.
-    let mut loads = Vec::new();
-    for fragment in fragments {
-        if fragment.has_spilled_row_lineage() {
-            loads.push(load_fragment_spilled_lineage(dataset, fragment));
-        }
-    }
-    let loaded: SpilledRowLineage = futures::stream::iter(loads)
-        .buffer_unordered(dataset.object_store.io_parallelism())
-        .try_collect()
-        .await?;
-    Ok(Arc::new(loaded))
+    lance_table_runtime::rowids::load_spilled_row_lineage(
+        &dataset.table_view().to_table(),
+        fragments,
+    )
+    .await
 }
 
-/// The spilled sequences of one fragment, for [`load_spilled_row_lineage`].
-async fn load_fragment_spilled_lineage(
+/// Read the fragment's row ID sequence from its carrier data file.
+pub async fn read_spilled_row_ids(dataset: &Dataset, fragment: &Fragment) -> Result<RowIdSequence> {
+    lance_table_runtime::rowids::read_spilled_row_ids(&dataset.table_view().to_table(), fragment)
+        .await
+}
+
+/// Read the version sequence stored under the given reserved field id.
+pub async fn read_spilled_versions(
     dataset: &Dataset,
     fragment: &Fragment,
-) -> Result<(u64, LoadedRowLineage)> {
-    let row_ids = match &fragment.row_id_meta {
-        Some(RowIdMeta::Column) => Some(load_row_id_sequence(dataset, fragment).await?),
-        _ => None,
-    };
-    let mut versions = [None, None];
-    for (slot, kind) in versions
-        .iter_mut()
-        .zip([RowVersionKind::CreatedAt, RowVersionKind::LastUpdatedAt])
-    {
-        if let Some(RowDatasetVersionMeta::Column) = kind.meta(fragment) {
-            *slot = load_row_version_sequence(dataset, fragment, kind).await?;
-        }
-    }
-    let [created_at, last_updated_at] = versions;
-    Ok((
-        fragment.id,
-        LoadedRowLineage {
-            row_ids,
-            created_at,
-            last_updated_at,
-        },
-    ))
+    field_id: i32,
+) -> Result<RowDatasetVersionSequence> {
+    lance_table_runtime::rowids::read_spilled_versions(
+        &dataset.table_view().to_table(),
+        fragment,
+        field_id,
+    )
+    .await
+}
+
+pub(super) async fn validate_stable_row_ids(dataset: &Dataset) -> Result<()> {
+    lance_table_runtime::rowids::validate_stable_row_ids(&dataset.table_view().to_table()).await
 }
 
 /// Load row id sequences from the given dataset and fragments.
 ///
-/// Returned as a vector of (fragment_id, sequence) pairs. These are not
+/// Returned as a stream of (fragment_id, sequence) pairs. These are not
 /// guaranteed to be in the same order as the input fragments.
 pub fn load_row_id_sequences<'a>(
     dataset: &'a Dataset,
     fragments: &'a [Fragment],
 ) -> impl Stream<Item = Result<(u32, Arc<RowIdSequence>)>> + 'a {
+    let table = Arc::new(dataset.table_view().to_table());
     futures::stream::iter(fragments)
-        .map(|fragment| {
-            load_row_id_sequence(dataset, fragment).map_ok(move |seq| (fragment.id as u32, seq))
+        .map(move |fragment| {
+            let table = table.clone();
+            async move {
+                lance_table_runtime::rowids::load_row_id_sequence(&table, fragment)
+                    .map_ok(move |seq| (fragment.id as u32, seq))
+                    .await
+            }
         })
-        .buffer_unordered(dataset.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
 }
 
 pub async fn get_row_id_index(dataset: &Dataset) -> Result<Option<Arc<RowIdIndex>>> {
     get_row_id_index_with(dataset, true).await
 }
+
+pub(crate) use resolve::resolve_row_ids;
 
 /// The row id index, built with or without the deletion vectors.
 ///
@@ -225,28 +143,47 @@ pub(crate) async fn get_row_id_index_with(
     dataset: &Dataset,
     with_deletions: bool,
 ) -> Result<Option<Arc<RowIdIndex>>> {
+    lance_table_runtime::rowids::get_row_id_index_with_cache(
+        &dataset.table_view().to_table(),
+        with_deletions,
+        &dataset.index_cache,
+    )
+    .await
+}
+
+pub(super) async fn resolve_take_row_ids(
+    dataset: &Dataset,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<Option<Vec<Option<RowAddress>>>> {
     if !dataset.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
-    // The cache is shared by every dataset opened at this URI, and one dropped
-    // and recreated there restarts at version 1. Without a token for this
-    // manifest generation a cached index could be the old generation's, so
-    // build a private one instead of sharing.
-    let Some(e_tag) = dataset.manifest_location.e_tag.as_deref() else {
-        return Ok(Some(Arc::new(
-            load_row_id_index(dataset, with_deletions).await?,
-        )));
-    };
-    let key = RowIdIndexKey {
-        version: dataset.manifest.version,
-        with_deletions,
-        e_tag: Some(e_tag),
-    };
-    let index = dataset
-        .index_cache
-        .get_or_insert_with_key(key, || load_row_id_index(dataset, with_deletions))
-        .await?;
-    Ok(Some(index))
+    if let Some(addresses) =
+        resolve::try_resolve_inline_take_row_ids(dataset, row_ids, with_deletions).await?
+    {
+        return Ok(Some(addresses));
+    }
+    resolve_row_ids(dataset, row_ids, with_deletions).await
+}
+/// The [`RowIdIndex`] a row-id -> row-address translation needs, or `None` when
+/// the dataset has no stable row ids and an id already *is* an address, so there
+/// is nothing to translate.
+///
+/// [`get_row_id_index`] returns `None` for exactly that one case, so a stable-row-id
+/// dataset without an index is a broken invariant rather than a case for the caller
+/// to guess at — guessing is how a block-list mask ends up inverted into "allow
+/// nothing". Use this for callers that require a complete synchronous lookup;
+/// mask translations use [`resolve_row_ids`] to avoid eagerly building one.
+pub(crate) async fn row_id_index_for_translation(
+    dataset: &Dataset,
+) -> Result<Option<Arc<RowIdIndex>>> {
+    if !dataset.manifest.uses_stable_row_ids() {
+        return Ok(None);
+    }
+    get_row_id_index(dataset).await?.map(Some).ok_or_else(|| {
+        Error::internal("dataset uses stable row ids but has no row id index to translate with")
+    })
 }
 
 /// Map a set of physical row addresses to their stable row ids
@@ -262,52 +199,517 @@ pub(crate) async fn get_row_id_index_with(
 /// filter index supports remap), so its results outlive the fragments they address.
 /// The replacement fragments are absent from the index's fragment bitmap, so the
 /// scanner routes them to a full scan and no match is lost.
+/// Work threshold (selected offsets or full-fragment rows) above which
+/// [`translate_addr_treemap_to_row_ids`] offloads CPU work via [`spawn_cpu`].
+const TRANSLATE_SPAWN_CPU_MIN_ROWS: u64 = 4096;
+
+/// Maximum number of fragments whose decoded [`RowIdSequence`] and
+/// [`DeletionVector`] are held in memory simultaneously during
+/// [`translate_addr_treemap_to_row_ids`].
+const MAX_TRANSLATE_BATCH_FRAGMENTS: usize = 32;
+
+struct LoadedFragmentTranslation {
+    fragment_id: u32,
+    selection: RowAddrSelection,
+    sequence: Arc<RowIdSequence>,
+    deletion_vector: Option<Arc<DeletionVector>>,
+}
+
+fn translate_single_zero_based_range(
+    fragment_id: u32,
+    offsets: &roaring::RoaringBitmap,
+    sequence: &RowIdSequence,
+    dv: Option<&DeletionVector>,
+) -> Result<RowAddrTreeMap> {
+    let live = bitmap_builder::remove_deletions_from_offsets(offsets, dv);
+    if live.is_empty() {
+        return Ok(RowAddrTreeMap::new());
+    }
+    let seq_len = sequence.len();
+    if let Some(max_off) = live.max()
+        && u64::from(max_off) >= seq_len
+    {
+        let first_oob = live.range((seq_len as u32)..).next().unwrap_or(max_off);
+        return Err(Error::internal(format!(
+            "fragment_id={fragment_id} row-id sequence has no entry at \
+             physical_offset={first_oob} (sequence len={seq_len})"
+        )));
+    }
+    let mut out = RowAddrTreeMap::new();
+    out.insert_bitmap(0, live.into_owned());
+    Ok(out)
+}
+
+fn translate_loaded_fragment_into(
+    builder: &mut bitmap_builder::RowIdMapBuilder,
+    scratch: &mut Vec<u8>,
+    fragment_id: u32,
+    selection: &RowAddrSelection,
+    sequence: &RowIdSequence,
+    deletion_vector: Option<&DeletionVector>,
+) -> Result<()> {
+    match selection {
+        RowAddrSelection::Full => {
+            builder.add_full_sequence_excluding_deletions(sequence, deletion_vector, scratch);
+        }
+        RowAddrSelection::Partial(offsets) => {
+            let live = bitmap_builder::remove_deletions_from_offsets(offsets, deletion_vector);
+            if live.is_empty() {
+                return Ok(());
+            }
+            let min_off = u64::from(live.min().expect("live is non-empty"));
+            let max_off = u64::from(live.max().expect("live is non-empty"));
+            let segments = sequence.segments();
+
+            // Sparse selection fast path: avoid serializing `live` into
+            // `PortableRoaring` or iterating non-overlapping segments when only
+            // a few offsets are selected (or far fewer offsets than segments).
+            // OOB validation is folded into this single pass so trailing
+            // segments (and their `RangeWithBitmap::len()` popcounts) are never
+            // scanned when all selected offsets fall in earlier segments.
+            if live.len() <= 256 || live.len().saturating_mul(4) < segments.len() as u64 {
+                let mut seg_idx = 0usize;
+                let mut seg_start = 0u64;
+                // Cache `seg_end` per segment so `U64Segment::len()` (which runs
+                // `bitmap.count_zeros()` on `RangeWithBitmap`) is called at most
+                // once per visited segment rather than once per selected offset.
+                let mut seg_end = segments.first().map_or(0, |s| s.len() as u64);
+                let mut cursor: Option<(usize, lance_table::rowids::segment::SegmentCursor<'_>)> =
+                    None;
+                for phys_off in live.iter() {
+                    let off_u64 = u64::from(phys_off);
+                    while seg_idx < segments.len() && off_u64 >= seg_end {
+                        seg_start = seg_end;
+                        seg_idx += 1;
+                        if let Some(next_seg) = segments.get(seg_idx) {
+                            seg_end += next_seg.len() as u64;
+                        }
+                    }
+                    let segment = segments.get(seg_idx).ok_or_else(|| {
+                        Error::internal(format!(
+                            "fragment_id={fragment_id} row-id sequence has no entry at \
+                             physical_offset={phys_off} (sequence len={seg_end})"
+                        ))
+                    })?;
+                    let local_idx = (off_u64 - seg_start) as usize;
+                    let id = match segment {
+                        U64Segment::Range(range) => range.start + (off_u64 - seg_start),
+                        U64Segment::Ranges { range, runs } => {
+                            let rel = u32::try_from(local_idx)
+                                .ok()
+                                .and_then(|pos| runs.offset_at(pos))
+                                .ok_or_else(|| {
+                                    Error::internal(format!(
+                                        "fragment_id={fragment_id} row-id sequence has no entry at \
+                                         physical_offset={phys_off} (sequence len={})",
+                                        sequence.len()
+                                    ))
+                                })?;
+                            range.start + u64::from(rel)
+                        }
+                        other => {
+                            let seg_cursor = match &mut cursor {
+                                Some((cached_idx, c)) if *cached_idx == seg_idx => c,
+                                slot => &mut slot.insert((seg_idx, other.cursor())).1,
+                            };
+                            seg_cursor.get(local_idx).ok_or_else(|| {
+                                Error::internal(format!(
+                                    "fragment_id={fragment_id} row-id sequence has no entry at \
+                                     physical_offset={phys_off} (sequence len={})",
+                                    sequence.len()
+                                ))
+                            })?
+                        }
+                    };
+                    builder.push_id(id);
+                }
+                return Ok(());
+            }
+
+            // Serialize `live` at most once per fragment before the segment pass,
+            // only when at least one segment can use `add_shifted_portable_from`
+            // (`Range` or `Ranges`). Checking the enum discriminant alone avoids
+            // scanning `RangeWithBitmap::len()` more than once per segment.
+            let needs_portable = segments
+                .iter()
+                .any(|s| matches!(s, U64Segment::Range(_) | U64Segment::Ranges { .. }));
+            let portable = needs_portable
+                .then(|| bitmap_builder::PortableRoaring::parse(live.as_ref(), scratch));
+            let mut seg_start: u64 = 0;
+            let mut container_cursor: usize = 0;
+
+            for segment in segments {
+                if seg_start > max_off {
+                    break;
+                }
+                let seg_len = segment.len() as u64;
+                if seg_len == 0 {
+                    continue;
+                }
+                let seg_end = seg_start + seg_len;
+                if seg_end <= min_off {
+                    seg_start = seg_end;
+                    continue;
+                }
+                match segment {
+                    U64Segment::Range(range) => {
+                        if let Some(portable_ref) = portable.as_ref() {
+                            builder.add_shifted_portable_from(
+                                portable_ref,
+                                live.as_ref(),
+                                seg_start,
+                                seg_end,
+                                range.start,
+                                &mut container_cursor,
+                            );
+                        }
+                    }
+                    U64Segment::Ranges { range, runs } => {
+                        let lo_u32 = seg_start as u32;
+                        let hi_u32 = (seg_end - 1).min(max_off) as u32;
+                        let live_in_seg = live.range_cardinality(lo_u32..=hi_u32);
+                        if live_in_seg == 0 {
+                            // No selected offsets fall in this segment.
+                        } else if live_in_seg <= runs.num_runs() as u64 || portable.is_none() {
+                            for phys_off in live.range(lo_u32..=hi_u32) {
+                                let local_pos = (u64::from(phys_off) - seg_start) as u32;
+                                let rel = runs.offset_at(local_pos).ok_or_else(|| {
+                                    Error::internal(format!(
+                                        "fragment_id={fragment_id} row-id sequence has no entry at \
+                                         physical_offset={phys_off} (sequence len={})",
+                                        sequence.len()
+                                    ))
+                                })?;
+                                builder.push_id(range.start + u64::from(rel));
+                            }
+                        } else if let Some(portable_ref) = portable.as_ref() {
+                            let mut run_pos = seg_start;
+                            for present in runs.present_ranges() {
+                                let run_len = u64::from(present.end - present.start);
+                                let run_end = run_pos + run_len;
+                                if run_end <= min_off {
+                                    run_pos = run_end;
+                                    continue;
+                                }
+                                if run_pos > max_off {
+                                    break;
+                                }
+                                builder.add_shifted_portable_from(
+                                    portable_ref,
+                                    live.as_ref(),
+                                    run_pos,
+                                    run_end,
+                                    range.start + u64::from(present.start),
+                                    &mut container_cursor,
+                                );
+                                run_pos = run_end;
+                            }
+                        }
+                    }
+                    other => {
+                        let lo_u32 = seg_start as u32;
+                        let hi_u32 = (seg_end - 1).min(max_off) as u32;
+                        let mut cursor = other.cursor();
+                        for phys_off in live.range(lo_u32..=hi_u32) {
+                            let local_idx = (u64::from(phys_off) - seg_start) as usize;
+                            let id = cursor.get(local_idx).ok_or_else(|| {
+                                Error::internal(format!(
+                                    "fragment_id={fragment_id} row-id sequence has no entry at \
+                                     physical_offset={phys_off} (sequence len={})",
+                                    sequence.len()
+                                ))
+                            })?;
+                            builder.push_id(id);
+                        }
+                    }
+                }
+                seg_start = seg_end;
+            }
+            // If the loop completed without breaking on `seg_start > max_off`,
+            // `seg_start` is the exact total sequence length. Report the first
+            // out-of-bounds live offset with the exact sequence length.
+            if max_off >= seg_start {
+                let first_oob = live
+                    .range((seg_start as u32)..)
+                    .next()
+                    .unwrap_or(max_off as u32);
+                return Err(Error::internal(format!(
+                    "fragment_id={fragment_id} row-id sequence has no entry at \
+                     physical_offset={first_oob} (sequence len={seg_start})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+type LoadedFragmentFutureResult = Result<(Arc<RowIdSequence>, Option<Arc<DeletionVector>>)>;
+
+async fn translate_addr_treemap_with_loader<F, Fut>(
+    addrs: &RowAddrTreeMap,
+    max_batch_fragments: usize,
+    load_fragment: F,
+) -> Result<RowAddrTreeMap>
+where
+    F: Fn(u32) -> Option<Fut>,
+    Fut: std::future::Future<Output = LoadedFragmentFutureResult>,
+{
+    let batch_limit = max_batch_fragments.max(1);
+    let mut iter = addrs.iter().peekable();
+    let mut builder = bitmap_builder::RowIdMapBuilder::new();
+    let mut scratch = Vec::new();
+    let mut is_first_batch = true;
+    let mut offloaded_any = false;
+
+    loop {
+        // Bound in-flight fragment futures and avoid upfront cloning of all
+        // `RowAddrSelection`s across the entire map. Keep borrowed selections
+        // outside the `Stream` combinator so the returned future stays `Send`.
+        let mut wave_meta: Vec<(u32, &RowAddrSelection)> = Vec::with_capacity(batch_limit);
+        let mut wave_futs: Vec<(usize, Fut)> = Vec::with_capacity(batch_limit);
+        while wave_meta.len() < batch_limit {
+            let Some((&fragment_id, selection)) = iter.next() else {
+                break;
+            };
+            if let Some(fut) = load_fragment(fragment_id) {
+                let idx = wave_meta.len();
+                wave_meta.push((fragment_id, selection));
+                wave_futs.push((idx, fut));
+            }
+        }
+        if wave_meta.is_empty() {
+            break;
+        }
+        let is_last_batch = iter.peek().is_none();
+        let is_only_fragment = is_first_batch && wave_meta.len() == 1 && is_last_batch;
+        is_first_batch = false;
+
+        let mut loaded: Vec<(usize, Arc<RowIdSequence>, Option<Arc<DeletionVector>>)> =
+            futures::stream::iter(wave_futs)
+                .map(|(idx, fut)| async move {
+                    let (sequence, deletion_vector) = fut.await?;
+                    Result::Ok((idx, sequence, deletion_vector))
+                })
+                .buffer_unordered(batch_limit)
+                .try_collect()
+                .await?;
+
+        // Preserve deterministic fragment order within each bounded batch (for
+        // error reporting and ascending sparse container pushes).
+        loaded.sort_unstable_by_key(|(idx, _, _)| *idx);
+
+        // Fast path: single-fragment, single contiguous `Range(0..len)` partial
+        // selection needs zero bit-shifting once deletions are removed and bounds
+        // verified.
+        if is_only_fragment
+            && let [(idx, sequence, dv)] = loaded.as_slice()
+            && let (fragment_id, RowAddrSelection::Partial(offsets)) = wave_meta[*idx]
+            && let [U64Segment::Range(range)] = sequence.segments()
+            && range.start == 0
+        {
+            if offsets.len() > TRANSLATE_SPAWN_CPU_MIN_ROWS {
+                let offsets = offsets.clone();
+                let sequence = sequence.clone();
+                let dv = dv.clone();
+                return spawn_cpu(move || {
+                    translate_single_zero_based_range(
+                        fragment_id,
+                        &offsets,
+                        sequence.as_ref(),
+                        dv.as_deref(),
+                    )
+                })
+                .await;
+            }
+            return translate_single_zero_based_range(
+                fragment_id,
+                offsets,
+                sequence.as_ref(),
+                dv.as_deref(),
+            );
+        }
+
+        let estimated_work: u64 = loaded
+            .iter()
+            .map(|(idx, sequence, _)| match wave_meta[*idx].1 {
+                RowAddrSelection::Full => sequence.len(),
+                RowAddrSelection::Partial(offsets) => offsets.len(),
+            })
+            .fold(0u64, u64::saturating_add);
+
+        if estimated_work > TRANSLATE_SPAWN_CPU_MIN_ROWS {
+            offloaded_any = true;
+            // Clone ONLY this bounded wave's selections when moving to `spawn_cpu`.
+            let owned_batch: Vec<LoadedFragmentTranslation> = loaded
+                .into_iter()
+                .map(|(idx, sequence, deletion_vector)| {
+                    let (fragment_id, selection) = wave_meta[idx];
+                    LoadedFragmentTranslation {
+                        fragment_id,
+                        selection: selection.clone(),
+                        sequence,
+                        deletion_vector,
+                    }
+                })
+                .collect();
+            if is_last_batch {
+                return spawn_cpu(move || {
+                    for item in owned_batch {
+                        translate_loaded_fragment_into(
+                            &mut builder,
+                            &mut scratch,
+                            item.fragment_id,
+                            &item.selection,
+                            item.sequence.as_ref(),
+                            item.deletion_vector.as_deref(),
+                        )?;
+                    }
+                    Result::Ok(builder.finish(&mut scratch))
+                })
+                .await;
+            }
+            let (returned_builder, returned_scratch) = spawn_cpu(move || {
+                for item in owned_batch {
+                    translate_loaded_fragment_into(
+                        &mut builder,
+                        &mut scratch,
+                        item.fragment_id,
+                        &item.selection,
+                        item.sequence.as_ref(),
+                        item.deletion_vector.as_deref(),
+                    )?;
+                }
+                Result::Ok((builder, scratch))
+            })
+            .await?;
+            builder = returned_builder;
+            scratch = returned_scratch;
+        } else {
+            // Inline path: zero selection clones; each fragment's `Arc<RowIdSequence>`
+            // and `DeletionVector` are dropped immediately after translation.
+            for (idx, sequence, deletion_vector) in loaded {
+                let (fragment_id, selection) = wave_meta[idx];
+                translate_loaded_fragment_into(
+                    &mut builder,
+                    &mut scratch,
+                    fragment_id,
+                    selection,
+                    sequence.as_ref(),
+                    deletion_vector.as_deref(),
+                )?;
+            }
+        }
+    }
+
+    if offloaded_any {
+        spawn_cpu(move || Result::Ok(builder.finish(&mut scratch))).await
+    } else {
+        Ok(builder.finish(&mut scratch))
+    }
+}
+
 pub(crate) async fn translate_addr_treemap_to_row_ids(
     dataset: &Dataset,
     addrs: &RowAddrTreeMap,
 ) -> Result<RowAddrTreeMap> {
-    let mut row_ids = RowAddrTreeMap::new();
-    for (fragment_id, selection) in addrs.iter() {
-        let Some(file_fragment) = dataset.get_fragment(*fragment_id as usize) else {
-            continue;
-        };
-        let sequence = load_row_id_sequence(dataset, file_fragment.metadata()).await?;
+    let max_batch_fragments = dataset
+        .table_state
+        .object_store
+        .io_parallelism()
+        .clamp(1, MAX_TRANSLATE_BATCH_FRAGMENTS);
+    translate_addr_treemap_with_loader(addrs, max_batch_fragments, |fragment_id| {
+        dataset
+            .get_fragment(fragment_id as usize)
+            .map(|file_fragment| async move {
+                let sequence_fut = load_row_id_sequence(dataset, file_fragment.metadata());
+                let deletion_fut = file_fragment.get_deletion_vector();
+                let (sequence, deletion_vector) = tokio::join!(sequence_fut, deletion_fut);
+                Ok((sequence?, deletion_vector?))
+            })
+    })
+    .await
+}
 
-        match selection {
-            RowAddrSelection::Full => {
-                // The whole fragment is selected: every live row's id qualifies.
-                row_ids |= RowAddrTreeMap::from(sequence.as_ref());
-            }
-            RowAddrSelection::Partial(offsets) => {
-                let deletion_vector = file_fragment.get_deletion_vector().await?;
-                for physical_offset in offsets.iter() {
-                    // A deletion does not compact the row id sequence; the deleted row keeps
-                    // its slot (the deletion vector tracks it separately). So a physical offset
-                    // is a direct index into the sequence, regardless of any deletions below it.
-                    // A stale offset that points at a deleted row has no live counterpart and is
-                    // not part of any answer, so it contributes no id to the block/take set.
-                    let deleted = deletion_vector
-                        .as_ref()
-                        .is_some_and(|dv| dv.contains(physical_offset));
-                    if deleted {
-                        continue;
-                    }
-                    // A selected offset with no sequence entry points past the fragment's rows.
-                    // Silently dropping it would let a stale index result escape masking, so
-                    // treat the mismatch as corruption.
-                    let id = sequence.get(physical_offset as usize).ok_or_else(|| {
-                        Error::internal(format!(
-                            "fragment_id={fragment_id} row-id sequence has no entry at \
-                             physical_offset={physical_offset} (sequence len={})",
-                            sequence.len()
-                        ))
-                    })?;
-                    row_ids.insert(id);
-                }
-            }
-        }
+/// Translate stable row ids into their current physical row addresses using
+/// cache-owned fragment lookups instead of a whole-dataset [`RowIdIndex`].
+/// This reverses [`translate_addr_treemap_to_row_ids`] to bring a
+/// row-id-domain scalar-index result into row-address domain (see
+/// `ScalarIndexLoader::row_id_result_to_row_addrs`).
+///
+/// An id with no live address (deleted, or superseded by compaction) is
+/// silently dropped, mirroring the "no live counterpart -> not part of the
+/// answer" contract of [`translate_addr_treemap_to_row_ids`]. `ids` must not
+/// contain a `RowAddrSelection::Full` marker — that is an address-domain-only
+/// shortcut ("this whole physical fragment matches") that no row-id-domain
+/// index ever produces, since a row-id-domain index has no notion of
+/// physical fragment layout to begin with.
+pub(crate) async fn translate_row_id_treemap_to_row_addrs(
+    dataset: &Dataset,
+    ids: &RowAddrTreeMap,
+) -> Result<RowAddrTreeMap> {
+    if !dataset.manifest.uses_stable_row_ids() {
+        return Ok(ids.clone());
     }
-    Ok(row_ids)
+    let Some(id_iter) = ids.row_addrs() else {
+        return Err(Error::internal(
+            "a row-id-domain mask used a 'whole fragment' marker; no row-id-domain index \
+             produces one",
+        ));
+    };
+    let ids: Vec<u64> = id_iter.map(u64::from).collect();
+    let addrs = resolve_row_ids(dataset, &ids, true).await?.ok_or_else(|| {
+        Error::internal("dataset uses stable row ids but resolver returned no mapping")
+    })?;
+    Ok(RowAddrTreeMap::from_iter(
+        addrs.into_iter().flatten().map(u64::from),
+    ))
+}
+
+async fn translate_row_id_set_to_row_addrs(
+    dataset: &Dataset,
+    set: NullableRowAddrSet,
+) -> Result<NullableRowAddrSet> {
+    let (selected, nulls) = set.into_parts();
+    Ok(NullableRowAddrSet::new(
+        translate_row_id_treemap_to_row_addrs(dataset, &selected).await?,
+        translate_row_id_treemap_to_row_addrs(dataset, &nulls).await?,
+    ))
+}
+
+/// Translate a row-id-domain [`NullableRowAddrMask`] into the row-address
+/// domain. Unlike the address -> row-id direction, both `AllowList` and
+/// `BlockList` are supported here: either way, only the ids actually listed
+/// in the mask need a lookup, never the full id universe (see
+/// [`translate_row_id_treemap_to_row_addrs`]).
+pub(crate) async fn translate_row_id_mask_to_row_addrs(
+    dataset: &Dataset,
+    mask: NullableRowAddrMask,
+) -> Result<NullableRowAddrMask> {
+    match mask {
+        NullableRowAddrMask::AllowList(set) => Ok(NullableRowAddrMask::AllowList(
+            translate_row_id_set_to_row_addrs(dataset, set).await?,
+        )),
+        NullableRowAddrMask::BlockList(set) => Ok(NullableRowAddrMask::BlockList(
+            translate_row_id_set_to_row_addrs(dataset, set).await?,
+        )),
+    }
+}
+
+/// Plain-[`RowAddrMask`] (post-`drop_nulls`) sibling of
+/// [`translate_row_id_mask_to_row_addrs`], for finalizing an
+/// [`lance_select::IndexExprResult`] to row-address domain.
+pub(crate) async fn translate_row_id_plain_mask_to_row_addrs(
+    dataset: &Dataset,
+    mask: RowAddrMask,
+) -> Result<RowAddrMask> {
+    match mask {
+        RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
+            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
+        )),
+        RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
+            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
+        )),
+    }
 }
 
 /// Resolve row addresses to row ids, positionally: `addr = (fragment << 32) | offset`
@@ -322,7 +724,75 @@ pub async fn row_addrs_to_row_ids(
     dataset: &Dataset,
     addrs: impl IntoIterator<Item = Option<u64>>,
 ) -> Result<Vec<Option<u64>>> {
-    row_addrs_to_row_ids_impl(dataset, addrs, DeletedRowBehavior::Include).await
+    let addrs: Vec<Option<u64>> = addrs.into_iter().collect();
+    if !dataset.manifest.uses_stable_row_ids() {
+        return Ok(addrs);
+    }
+
+    let mut entries_by_fragment: std::collections::HashMap<u32, Vec<(u32, usize)>> =
+        std::collections::HashMap::new();
+    for (position, addr) in addrs.iter().enumerate() {
+        if let Some(addr) = addr {
+            let row_addr = RowAddress::from(*addr);
+            entries_by_fragment
+                .entry(row_addr.fragment_id())
+                .or_default()
+                .push((row_addr.row_offset(), position));
+        }
+    }
+
+    let mut ids: Vec<Option<u64>> = vec![None; addrs.len()];
+    for (fragment_id, mut entries) in entries_by_fragment {
+        let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
+            continue;
+        };
+        let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+        entries.sort_unstable_by_key(|&(offset, _)| offset);
+        let segments = sequence.segments();
+        let mut seg_idx = 0usize;
+        let mut seg_start = 0u64;
+        // Cache `seg_end` per segment so `U64Segment::len()` (which runs
+        // `bitmap.count_zeros()` on `RangeWithBitmap`) is called at most once
+        // per segment across the entire sorted pass.
+        let mut seg_end = segments.first().map_or(0, |s| s.len() as u64);
+        let mut cursor: Option<(usize, lance_table::rowids::segment::SegmentCursor<'_>)> = None;
+        let mut last_resolved: Option<(u32, Option<u64>)> = None;
+        for (offset, position) in entries {
+            if let Some((last_off, last_id)) = last_resolved
+                && last_off == offset
+            {
+                ids[position] = last_id;
+                continue;
+            }
+            let off_u64 = u64::from(offset);
+            while seg_idx < segments.len() && off_u64 >= seg_end {
+                seg_start = seg_end;
+                seg_idx += 1;
+                if let Some(next_seg) = segments.get(seg_idx) {
+                    seg_end += next_seg.len() as u64;
+                }
+            }
+            let resolved = match segments.get(seg_idx) {
+                None => None,
+                Some(U64Segment::Range(range)) => Some(range.start + (off_u64 - seg_start)),
+                Some(U64Segment::Ranges { range, runs }) => u32::try_from(off_u64 - seg_start)
+                    .ok()
+                    .and_then(|pos| runs.offset_at(pos))
+                    .map(|rel| range.start + u64::from(rel)),
+                Some(other) => {
+                    let local_idx = (off_u64 - seg_start) as usize;
+                    let seg_cursor = match &mut cursor {
+                        Some((cached_idx, c)) if *cached_idx == seg_idx => c,
+                        slot => &mut slot.insert((seg_idx, other.cursor())).1,
+                    };
+                    seg_cursor.get(local_idx)
+                }
+            };
+            ids[position] = resolved;
+            last_resolved = Some((offset, resolved));
+        }
+    }
+    Ok(ids)
 }
 
 /// Resolve row ids to their current row addresses, in input order.
@@ -330,6 +800,9 @@ pub async fn row_addrs_to_row_ids(
 /// A row address is `(fragment_id << 32) | offset`. With stable row ids, ids
 /// that are unknown or deleted yield `None`. Without stable row ids, row ids
 /// are row addresses, so each id is returned unchanged.
+///
+/// With stable row ids, this may read row-id metadata and deletion vectors from
+/// the dataset and returns an error if either read fails.
 ///
 /// ```
 /// # use lance::{Dataset, Result};
@@ -354,195 +827,98 @@ pub async fn row_ids_to_row_addrs(dataset: &Dataset, row_ids: &[u64]) -> Result<
         .collect())
 }
 
-/// Resolve physical row addresses to stable row ids only for live physical slots.
+/// Builds a synchronous lookup, for the rows of `fragment_ids`, that a caller
+/// can use one address at a time (e.g. inside a scoring loop) instead of as a
+/// batch. This function itself is still async: it awaits loading every
+/// fragment's row id sequence and deletion vector up front, so the returned
+/// closure never has to.
 ///
-/// When stable row ids are enabled, missing fragments, out-of-range offsets,
-/// deleted physical slots, and `None` inputs yield `None`. This prevents a
-/// deleted slot's stable id from selecting a replacement row written by an
-/// update. Without stable row ids, the input is returned unchanged.
-pub(crate) async fn live_row_addrs_to_row_ids(
+/// The returned lookup yields `None` for an address in a fragment outside
+/// `fragment_ids` or no longer in the dataset, past the end of its fragment,
+/// or at a deleted physical slot. Requires stable row ids.
+pub(crate) async fn live_row_addr_to_row_id_lookup(
     dataset: &Dataset,
-    addrs: impl IntoIterator<Item = Option<u64>>,
-) -> Result<Vec<Option<u64>>> {
-    row_addrs_to_row_ids_impl(dataset, addrs, DeletedRowBehavior::Exclude).await
-}
-
-#[derive(Clone, Copy)]
-enum DeletedRowBehavior {
-    Include,
-    Exclude,
-}
-
-async fn row_addrs_to_row_ids_impl(
-    dataset: &Dataset,
-    addrs: impl IntoIterator<Item = Option<u64>>,
-    deleted_row_behavior: DeletedRowBehavior,
-) -> Result<Vec<Option<u64>>> {
-    let addrs: Vec<Option<u64>> = addrs.into_iter().collect();
-    if !dataset.manifest.uses_stable_row_ids() {
-        return Ok(addrs);
-    }
-
-    let mut positions_by_fragment: std::collections::HashMap<u32, Vec<usize>> =
-        std::collections::HashMap::new();
-    for (position, addr) in addrs.iter().enumerate() {
-        if let Some(addr) = addr {
-            positions_by_fragment
-                .entry(RowAddress::from(*addr).fragment_id())
-                .or_default()
-                .push(position);
-        }
-    }
-
-    let mut ids: Vec<Option<u64>> = vec![None; addrs.len()];
-    for (fragment_id, positions) in positions_by_fragment {
-        let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
-            continue;
-        };
-        let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
-        let deletion_vector = match deleted_row_behavior {
-            DeletedRowBehavior::Include => None,
-            DeletedRowBehavior::Exclude => fragment.get_deletion_vector().await?,
-        };
-        for position in positions {
-            let offset = RowAddress::from(addrs[position].expect("grouped from Some")).row_offset();
-            if deletion_vector
-                .as_ref()
-                .is_some_and(|deletions| deletions.contains(offset))
-            {
-                continue;
-            }
-            ids[position] = sequence.get(offset as usize);
-        }
-    }
-    Ok(ids)
-}
-
-/// Build the index from freshly decoded sequences. The index then owns their
-/// memory alone, so its cache charge is exact and it stays cached whenever it
-/// fits; reading them through the sequence cache instead would charge each
-/// sequence twice and leave a large table's index too heavy to keep. A scan
-/// that needs a sequence still caches its own copy under `RowIdSequenceKey`,
-/// keyed by the fragment's content; the index is keyed by manifest generation
-/// and cannot stand in for it.
-async fn load_row_id_index(dataset: &Dataset, with_deletions: bool) -> Result<RowIdIndex> {
-    load_row_id_index_for_fragments(dataset, &dataset.manifest.fragments, with_deletions).await
-}
-
-/// Build a row id index covering only `fragments`, not the whole dataset.
-///
-/// A caller that already knows the row ids it will look up were all read from
-/// a known, small set of fragments -- compaction rewriting a handful of
-/// fragments out of a much larger table, for instance -- gets no benefit from
-/// [`get_row_id_index`]'s whole-dataset index and pays for reading every other
-/// fragment's row id sequence and deletion vector for nothing. This builds an
-/// index scoped to just those fragments instead.
-pub(crate) async fn load_row_id_index_for_fragments(
-    dataset: &Dataset,
-    fragments: &[Fragment],
-    with_deletions: bool,
-) -> Result<RowIdIndex> {
-    // A `for` loop rather than `map`: a closure returning a future that borrows
-    // its argument trips the higher-ranked lifetime check on the outer future.
-    let mut loads = Vec::with_capacity(fragments.len());
-    for fragment in fragments.iter() {
-        loads.push(read_row_id_sequence(dataset, fragment).map_ok(Arc::new));
-    }
-    let sequences: Vec<Arc<RowIdSequence>> = futures::stream::iter(loads)
-        .buffered(dataset.object_store.io_parallelism())
-        .try_collect()
-        .await?;
-
-    // Without deletions the index must still tell the copies of a row apart:
-    // an update keeps the old copy under a deletion vector and writes the id
-    // again elsewhere. Only fragments whose id spans overlap can hold such
-    // copies, so only they need their deletion vector.
-    let needs_deletions = if with_deletions {
-        vec![true; fragments.len()]
-    } else {
-        overlapping_id_spans(&sequences)
-    };
-
-    let mut loads = Vec::with_capacity(fragments.len());
-    for ((fragment, row_id_sequence), needs_deletions) in
-        fragments.iter().zip(sequences).zip(needs_deletions)
-    {
-        loads.push(async move {
-            let deletion_vector = match &fragment.deletion_file {
-                Some(deletion_file) if needs_deletions => {
-                    read_dataset_deletion_file(dataset, fragment.id, deletion_file).await?
-                }
-                _ => Arc::new(DeletionVector::default()),
-            };
-            Ok::<_, Error>(FragmentRowIdIndex {
-                fragment_id: fragment.id as u32,
-                row_id_sequence,
-                deletion_vector,
-            })
-        });
-    }
-    let fragment_indices: Vec<FragmentRowIdIndex> = futures::stream::iter(loads)
-        .buffer_unordered(dataset.object_store.io_parallelism())
-        .try_collect()
-        .await?;
-    RowIdIndex::new(&fragment_indices)
-}
-
-/// For each sequence, whether its span of ids (lowest to highest) intersects
-/// another sequence's span. An empty sequence overlaps nothing.
-fn overlapping_id_spans(sequences: &[Arc<RowIdSequence>]) -> Vec<bool> {
-    let mut spans: Vec<(u64, u64, usize)> = sequences
-        .iter()
-        .enumerate()
-        .filter_map(|(index, sequence)| {
-            let span = sequence.row_id_range()?;
-            Some((*span.start(), *span.end(), index))
+    fragment_ids: impl IntoIterator<Item = u32>,
+) -> Result<impl Fn(u64) -> Option<u64> + Send + Sync + 'static> {
+    // Loaded concurrently (bounded by io_parallelism): on a dataset with many
+    // fragments, loading each one's row id sequence and deletion vector in
+    // turn serializes IO that has no reason to wait on the last one.
+    let to_load: Vec<_> = fragment_ids
+        .into_iter()
+        .filter_map(|fragment_id| {
+            dataset
+                .get_fragment(fragment_id as usize)
+                .map(|fragment| (fragment_id, fragment))
         })
         .collect();
-    spans.sort_unstable();
-    let mut overlapping = vec![false; sequences.len()];
-    let mut reach: Option<(u64, usize)> = None;
-    for &(start, end, index) in &spans {
-        if let Some((reach_end, reach_index)) = reach
-            && start <= reach_end
-        {
-            overlapping[index] = true;
-            overlapping[reach_index] = true;
-        }
-        if reach.is_none_or(|(reach_end, _)| end > reach_end) {
-            reach = Some((end, index));
-        }
+    let loaded: Vec<_> = futures::stream::iter(to_load)
+        .map(|(fragment_id, fragment)| async move {
+            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
+            let deletion_vector = fragment.get_deletion_vector().await?;
+            Result::Ok((fragment_id, sequence, deletion_vector))
+        })
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .try_collect()
+        .await?;
+    const LINEAR_SEGMENT_LIMIT: usize = 8;
+    struct FragmentLookup {
+        sequence: Arc<RowIdSequence>,
+        deletion_vector: Option<Arc<DeletionVector>>,
+        segment_ends: OnceLock<Vec<u64>>,
     }
-    overlapping
+    let fragments: std::collections::HashMap<_, _> = loaded
+        .into_iter()
+        .map(|(fragment_id, sequence, deletion_vector)| {
+            (
+                fragment_id,
+                FragmentLookup {
+                    sequence,
+                    deletion_vector,
+                    segment_ends: OnceLock::new(),
+                },
+            )
+        })
+        .collect();
+    Ok(move |row_addr: u64| {
+        let row_addr = RowAddress::from(row_addr);
+        let entry = fragments.get(&row_addr.fragment_id())?;
+        let offset = row_addr.row_offset();
+        if entry
+            .deletion_vector
+            .as_ref()
+            .is_some_and(|deletions| deletions.contains(offset))
+        {
+            return None;
+        }
+        let segments = entry.sequence.segments();
+        if segments.len() <= LINEAR_SEGMENT_LIMIT {
+            return entry.sequence.get(offset as usize);
+        }
+        let ends = entry.segment_ends.get_or_init(|| {
+            let mut ends = Vec::with_capacity(segments.len());
+            let mut acc = 0u64;
+            for seg in segments {
+                acc += seg.len() as u64;
+                ends.push(acc);
+            }
+            ends
+        });
+        let offset_u64 = u64::from(offset);
+        let seg_idx = ends.partition_point(|&end| end <= offset_u64);
+        let seg = segments.get(seg_idx)?;
+        let seg_start = if seg_idx == 0 { 0 } else { ends[seg_idx - 1] };
+        seg.get((offset_u64 - seg_start) as usize)
+    })
 }
 
 #[cfg(test)]
 mod test {
-    use std::ops::Range;
+    use crate::session::index_caches::RowIdIndexKey;
+    use lance_table::format::RowIdMeta;
+    use lance_table::rowids::{read_row_ids, segment::U64Segment};
 
-    /// Containment, a chain of pairwise overlaps, a disjoint span and an empty
-    /// sequence; the sweep must mark exactly the spans that touch another.
-    #[test]
-    fn test_overlapping_id_spans() {
-        let seq = |ids: Vec<u64>| Arc::new(RowIdSequence::try_from_iter(ids).unwrap());
-        let contained = vec![
-            seq((0..=100).collect()),
-            seq(vec![1, 2]),
-            seq(vec![50, 60]),
-            seq(vec![200, 201]),
-            seq(vec![]),
-        ];
-        assert_eq!(
-            overlapping_id_spans(&contained),
-            vec![true, true, true, false, false]
-        );
-        // The last span overlaps only the middle one, not the one that set the
-        // reach first.
-        let chain = vec![seq(vec![0, 10]), seq(vec![20, 30]), seq(vec![5, 25])];
-        assert_eq!(overlapping_id_spans(&chain), vec![true, true, true]);
-        let disjoint = vec![seq(vec![0, 10]), seq(vec![11, 20]), seq(vec![21])];
-        assert_eq!(overlapping_id_spans(&disjoint), vec![false, false, false]);
-    }
+    use rstest::rstest;
+    use std::ops::Range;
 
     use crate::dataset::{
         ProjectionRequest, ReadParams, UpdateBuilder, WriteMode, WriteParams,
@@ -566,7 +942,6 @@ mod test {
     use lance_datagen::Dimension;
     use lance_index::{IndexType, scalar::ScalarIndexParams};
     use lance_io::object_store::ObjectStoreParams;
-    use lance_table::rowids::segment::U64Segment;
     use std::collections::HashMap;
     use std::collections::HashSet;
 
@@ -788,7 +1163,14 @@ mod test {
 
         // QuickCache resists scans of small cold entries. Compete with other
         // loaded indices of the same size, without touching this one's recency.
+        let table = dataset.table_view().to_table();
+        let no_cache = lance_core::cache::LanceCache::no_cache();
         for version in 100..132 {
+            let competing_index =
+                lance_table_runtime::rowids::get_row_id_index_with_cache(&table, true, &no_cache)
+                    .await
+                    .unwrap()
+                    .unwrap();
             let key = RowIdIndexKey {
                 version,
                 with_deletions: true,
@@ -796,10 +1178,7 @@ mod test {
             };
             dataset
                 .index_cache
-                .insert_with_key(
-                    &key,
-                    Arc::new(load_row_id_index(&dataset, true).await.unwrap()),
-                )
+                .insert_with_key(&key, competing_index)
                 .await;
             assert!(dataset.index_cache.get_with_key(&key).await.is_some());
         }
@@ -818,7 +1197,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_row_id_index_is_not_shared_without_a_generation_token() {
+    async fn test_row_id_index_without_e_tag_is_cached() {
         let batch = sequence_batch(0..10);
         let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
         let write_params = WriteParams {
@@ -828,18 +1207,10 @@ mod test {
         let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
             .await
             .unwrap();
-        // Without an e-tag the version-only key could alias a dataset recreated
-        // at the same URI, so the index must be built privately, never cached.
-        dataset.manifest_location.e_tag = None;
-        let session = dataset.session();
-        let entries_before = session.index_cache_stats().await.num_entries;
+        dataset.table_state.manifest_location.e_tag = None;
         let first = get_row_id_index(&dataset).await.unwrap().unwrap();
         let second = get_row_id_index(&dataset).await.unwrap().unwrap();
-        assert!(!Arc::ptr_eq(&first, &second));
-        assert_eq!(
-            session.index_cache_stats().await.num_entries,
-            entries_before
-        );
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(
             second.get(9).unwrap(),
             Some(RowAddress::new_from_parts(0, 9))
@@ -1134,8 +1505,9 @@ mod test {
     /// dropped and recreated at the same URI restarts them at 0 while sharing the
     /// cache namespace of its predecessor (see #7645). The two generations must
     /// still be told apart.
+    #[rstest]
     #[tokio::test]
-    async fn test_row_ids_recreate_at_same_uri() {
+    async fn test_row_ids_recreate_at_same_uri(#[values(false, true)] has_e_tag: bool) {
         let temp_dir = lance_core::utils::tempfile::TempStrDir::default();
         let tmp_path = &temp_dir;
         // Shared so the cache stays warm across the drop, as it would for a host
@@ -1156,7 +1528,10 @@ mod test {
             }
         };
 
-        let dataset = write(0..100).await;
+        let mut dataset = write(0..100).await;
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         let sequence = load_row_id_sequence(&dataset, &dataset.manifest.fragments[0])
             .await
             .unwrap();
@@ -1178,7 +1553,10 @@ mod test {
 
         // Shorter than the dataset it replaces, so a stale hit is observable: an
         // equal-length sequence would be byte-identical and harmless.
-        let dataset = write(0..60).await;
+        let mut dataset = write(0..60).await;
+        if !has_e_tag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
         assert_eq!(dataset.manifest.fragments[0].id, 0);
 
         let sequence = load_row_id_sequence(&dataset, &dataset.manifest.fragments[0])
@@ -1197,6 +1575,46 @@ mod test {
             index.get(59).unwrap(),
             Some(RowAddress::new_from_parts(0, 59))
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_row_id_index_after_manifest_replacement(#[values(false, true)] has_e_tag: bool) {
+        let batch = sequence_batch(0..4);
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let params = WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(reader, "memory://", Some(params))
+            .await
+            .unwrap();
+        dataset.delete("id = 1").await.unwrap();
+        // Pin an ETag in that arm even if the test store omits one.
+        dataset.table_state.manifest_location.e_tag = has_e_tag.then(|| "published".to_string());
+        let original = get_row_id_index(&dataset).await.unwrap().unwrap();
+        assert!(original.get(1).unwrap().is_none());
+
+        let mut physical_view = dataset.clone();
+        let manifest = Arc::make_mut(&mut physical_view.manifest);
+        assert!(
+            Arc::make_mut(&mut manifest.fragments)[0]
+                .deletion_file
+                .take()
+                .is_some()
+        );
+        assert_eq!(physical_view.manifest.version, dataset.manifest.version);
+
+        let physical = get_row_id_index(&physical_view).await.unwrap().unwrap();
+        assert_eq!(
+            physical.get(1).unwrap(),
+            Some(RowAddress::new_from_parts(0, 1))
+        );
+        let physical_again = get_row_id_index(&physical_view).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&physical, &physical_again));
+        let original_again = get_row_id_index(&dataset).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&original, &original_again));
+        assert!(original_again.get(1).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1815,5 +2233,533 @@ mod test {
                 assert_eq!(category.value(idx), 999);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_translate_addr_treemap_empty_oob_bitmap_and_update_semantics() {
+        use lance_select::RowSetOps;
+        use roaring::RoaringBitmap;
+
+        // Create a stable-row-id dataset large enough to trigger both DeletionVector::Set
+        // and DeletionVector::Bitmap (> 5,000 deletions) and spawn_cpu (> 4,096 rows).
+        let num_rows = 12_000i32;
+        let batch = sequence_batch(0..num_rows);
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let write_params = WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 12_000,
+            ..Default::default()
+        };
+        let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
+            .await
+            .unwrap();
+        // Delete 6,000 even rows -> promotes DeletionVector to Bitmap (> 5,000 threshold).
+        dataset.delete("id % 2 = 0").await.unwrap();
+
+        // 1. Fast path `r.start == 0`: selecting ONLY deleted rows must return an
+        //    empty RowAddrTreeMap (`is_empty() == true`), never an empty Partial bitmap.
+        let mut only_deleted = RowAddrTreeMap::new();
+        only_deleted.insert_bitmap(0, RoaringBitmap::from_iter((0..100u32).step_by(2)));
+        let translated_empty = translate_addr_treemap_to_row_ids(&dataset, &only_deleted)
+            .await
+            .unwrap();
+        assert!(translated_empty.is_empty());
+        assert_eq!(translated_empty.len(), Some(0));
+
+        // 2. Fast path `r.start == 0`: undeleted OOB offset must report Error::internal
+        //    naming the first out-of-bounds offset.
+        let mut oob = RowAddrTreeMap::new();
+        oob.insert_bitmap(0, RoaringBitmap::from_iter([1u32, 12_000, 12_005]));
+        let err = translate_addr_treemap_to_row_ids(&dataset, &oob)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("physical_offset=12000"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Large Bitmap deletion vector + spawn_cpu (> 4096 offsets).
+        let mut all_partial = RowAddrTreeMap::new();
+        all_partial.insert_bitmap(0, RoaringBitmap::from_iter(0..12_000u32));
+        let translated_partial = translate_addr_treemap_to_row_ids(&dataset, &all_partial)
+            .await
+            .unwrap();
+        let expected_odd: RowAddrTreeMap = (0..12_000u64).filter(|x| x % 2 == 1).collect();
+        assert_eq!(translated_partial, expected_odd);
+
+        // 4. Full fragment marker with Bitmap deletions.
+        let mut full = RowAddrTreeMap::new();
+        full.insert_fragment(0);
+        let translated_full = translate_addr_treemap_to_row_ids(&dataset, &full)
+            .await
+            .unwrap();
+        assert_eq!(translated_full, expected_odd);
+
+        // 5. Update rows -> same stable row IDs exist as deleted in frag 0 and live in frag 1.
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id IN (1, 3, 5, 7, 9)")
+            .unwrap()
+            .set("id", "id + 100000")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let mut both_frags = RowAddrTreeMap::new();
+        for frag in updated.get_fragments() {
+            both_frags.insert_fragment(frag.id() as u32);
+        }
+        let translated_updated = translate_addr_treemap_to_row_ids(&updated, &both_frags)
+            .await
+            .unwrap();
+        assert_eq!(translated_updated, expected_odd);
+    }
+
+    #[tokio::test]
+    async fn test_translate_addr_treemap_bounds_concurrent_live_sequences() {
+        use roaring::RoaringBitmap;
+        use std::sync::{Mutex, Weak};
+
+        // 24 fragments with sparse 1-row hits each, batch cap = 4.
+        // Verifies prior batches drop their `Arc<RowIdSequence>` before later
+        // batches load, for both inline sparse hits and `spawn_cpu` batches.
+        let num_fragments = 24u32;
+        let max_batch_fragments = 4usize;
+
+        for (case_name, hits_per_fragment) in
+            [("sparse_inline", 1u32), ("spawn_cpu_batch", 1500u32)]
+        {
+            let mut addrs = RowAddrTreeMap::new();
+            let mut expected = RowAddrTreeMap::new();
+            for frag_id in 0..num_fragments {
+                let base_id = u64::from(frag_id) * 10_000;
+                let mut bm = RoaringBitmap::new();
+                for off in 0..hits_per_fragment {
+                    let phys_off = off * 2 + 1;
+                    bm.insert(phys_off);
+                    expected.insert(base_id + u64::from(phys_off));
+                }
+                addrs.insert_bitmap(frag_id, bm);
+            }
+
+            let tracked: Arc<Mutex<Vec<Weak<RowIdSequence>>>> = Arc::new(Mutex::new(Vec::new()));
+            let peak_live: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+            let actual = translate_addr_treemap_with_loader(&addrs, max_batch_fragments, |fid| {
+                let tracked = tracked.clone();
+                let peak_live = peak_live.clone();
+                Some(async move {
+                    let base_id = u64::from(fid) * 10_000;
+                    let seq = Arc::new(RowIdSequence::from(base_id..base_id + 10_000));
+                    {
+                        let mut guard = tracked.lock().unwrap();
+                        guard.push(Arc::downgrade(&seq));
+                        let live_now = guard.iter().filter(|w| w.strong_count() > 0).count();
+                        let mut peak = peak_live.lock().unwrap();
+                        if live_now > *peak {
+                            *peak = live_now;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                    Ok((seq, None))
+                })
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(actual, expected, "case={case_name}");
+            let observed_peak = *peak_live.lock().unwrap();
+            assert!(
+                observed_peak <= max_batch_fragments,
+                "case={case_name}: peak simultaneously live sequences {observed_peak} exceeded batch cap {max_batch_fragments}"
+            );
+            let remaining_live = tracked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|w| w.strong_count() > 0)
+                .count();
+            assert_eq!(
+                remaining_live, 0,
+                "case={case_name}: sequences still alive after translation finished"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_translate_fragmented_ranges_and_all_segments() {
+        use lance_table::rowids::{segment::U64Segment, write_row_ids};
+
+        // Build a single sequence containing all 6 `U64Segment` variants,
+        // including a `Ranges` segment (folded on wire decode) with multiple
+        // runs and multiple small `Range` segments packed inside the same
+        // 65,536-row Roaring container and crossing the 65,536 boundary.
+        let mut raw_seq = RowIdSequence::from(10_000..10_100);
+        raw_seq.extend(RowIdSequence::from(20_000..20_100));
+        // Consecutive ascending disjoint Range segments fold into `U64Segment::Ranges`
+        // when round-tripped through `write_row_ids` / `read_row_ids`.
+        for (start, end) in [
+            (30_000u64, 30_010u64),
+            (30_020, 30_050),
+            (30_080, 30_200),
+            (30_250, 30_600),
+            (30_700, 30_900),
+            (30_950, 31_000),
+        ] {
+            raw_seq.extend(RowIdSequence::from(start..end));
+        }
+        // Round-trip the prefix through wire decode to materialize a real `U64Segment::Ranges`.
+        let mut seq = read_row_ids(&write_row_ids(&raw_seq)).unwrap();
+        assert!(
+            seq.segments()
+                .iter()
+                .any(|s| matches!(s, U64Segment::Ranges { .. })),
+            "wire decode should fold ascending disjoint Range runs into U64Segment::Ranges"
+        );
+        // Append RangeWithHoles, RangeWithBitmap, SortedArray, Array, plus 20
+        // non-ascending Range segments spanning past the 65,536 container boundary.
+        let holes_vals: Vec<u64> = (40_000..40_200).filter(|x| x % 50 != 7).collect();
+        assert!(matches!(
+            U64Segment::from_slice(&holes_vals),
+            U64Segment::RangeWithHoles { .. }
+        ));
+        seq.extend(RowIdSequence::try_from_iter(holes_vals).unwrap());
+
+        let bmp_vals: Vec<u64> = (50_000..50_500).filter(|x| x % 3 != 1).collect();
+        assert!(matches!(
+            U64Segment::from_slice(&bmp_vals),
+            U64Segment::RangeWithBitmap { .. }
+        ));
+        seq.extend(RowIdSequence::try_from_iter(bmp_vals).unwrap());
+
+        let sorted_arr_vals = vec![60_001u64, 100_000, 150_000, 190_000];
+        assert!(matches!(
+            U64Segment::from_slice(&sorted_arr_vals),
+            U64Segment::SortedArray(_)
+        ));
+        seq.extend(RowIdSequence::try_from_iter(sorted_arr_vals).unwrap());
+
+        let unsorted_vals = vec![270_050u64, 270_010, 270_099, 270_005];
+        assert!(matches!(
+            U64Segment::from_slice(&unsorted_vals),
+            U64Segment::Array(_)
+        ));
+        seq.extend(RowIdSequence::try_from_iter(unsorted_vals).unwrap());
+
+        for i in 0..20u64 {
+            let base = 500_000 - i * 5_000;
+            seq.extend(RowIdSequence::from(base..(base + 4_000)));
+        }
+        let seq = Arc::new(seq);
+        let total = seq.len() as u32;
+
+        // Scattered deletions across variants.
+        let mut dv_bm = roaring::RoaringBitmap::new();
+        for off in (0..total).step_by(17) {
+            dv_bm.insert(off);
+        }
+        let dv = Arc::new(DeletionVector::Bitmap(dv_bm.clone()));
+
+        let naive_expected = |sel: &RowAddrSelection| -> RowAddrTreeMap {
+            let mut expected = RowAddrTreeMap::new();
+            match sel {
+                RowAddrSelection::Full => {
+                    for off in 0..total {
+                        if !dv_bm.contains(off) {
+                            expected.insert(seq.get(off as usize).unwrap());
+                        }
+                    }
+                }
+                RowAddrSelection::Partial(bm) => {
+                    for off in bm.iter() {
+                        if !dv_bm.contains(off) {
+                            expected.insert(seq.get(off as usize).unwrap());
+                        }
+                    }
+                }
+            }
+            expected
+        };
+
+        // 1. Full selection (tests `add_full_sequence_excluding_deletions` on `Ranges`).
+        let mut full_addrs = RowAddrTreeMap::new();
+        full_addrs.insert_fragment(0);
+        let full_got = translate_addr_treemap_with_loader(&full_addrs, 1, |_| {
+            let seq = seq.clone();
+            let dv = Some(dv.clone());
+            Some(async move { Ok((seq, dv)) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(full_got, naive_expected(&RowAddrSelection::Full));
+
+        // 2. Sparse selection (<= 256 rows across all 6 variants).
+        let mut sparse_bm = roaring::RoaringBitmap::new();
+        let mut seg_off = 0u32;
+        for seg in seq.segments() {
+            let len = seg.len() as u32;
+            if len > 0 {
+                sparse_bm.insert(seg_off);
+                sparse_bm.insert(seg_off + len / 2);
+                sparse_bm.insert(seg_off + len - 1);
+            }
+            seg_off += len;
+        }
+        for boundary in [65_535u32, 65_536, total - 1] {
+            if boundary < total {
+                sparse_bm.insert(boundary);
+            }
+        }
+        assert!(sparse_bm.len() <= 256);
+        let mut sparse_addrs = RowAddrTreeMap::new();
+        sparse_addrs.insert_bitmap(0, sparse_bm.clone());
+        let sparse_got = translate_addr_treemap_with_loader(&sparse_addrs, 1, |_| {
+            let seq = seq.clone();
+            let dv = Some(dv.clone());
+            Some(async move { Ok((seq, dv)) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sparse_got,
+            naive_expected(&RowAddrSelection::Partial(sparse_bm))
+        );
+
+        // 3. Dense selection (> 256 rows, hitting both `Ranges` dense path and
+        // multi-container `Range` segments with shared `container_cursor`).
+        let dense_bm: roaring::RoaringBitmap = (0..total).step_by(2).collect();
+        let mut dense_addrs = RowAddrTreeMap::new();
+        dense_addrs.insert_bitmap(0, dense_bm.clone());
+        let dense_got = translate_addr_treemap_with_loader(&dense_addrs, 1, |_| {
+            let seq = seq.clone();
+            let dv = Some(dv.clone());
+            Some(async move { Ok((seq, dv)) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            dense_got,
+            naive_expected(&RowAddrSelection::Partial(dense_bm))
+        );
+
+        // 4. Out-of-bounds live offset still reports exact `first_oob`.
+        let mut oob_bm = roaring::RoaringBitmap::new();
+        oob_bm.insert(5);
+        oob_bm.insert(total + 3);
+        let mut oob_addrs = RowAddrTreeMap::new();
+        oob_addrs.insert_bitmap(0, oob_bm);
+        let err = translate_addr_treemap_with_loader(&oob_addrs, 1, |_| {
+            let seq = seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("physical_offset={}", total + 3)),
+            "unexpected OOB error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_row_addrs_to_row_ids_vs_live_lookup_deleted_and_fragmented() {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = lance_datagen::gen_batch()
+            .col("i", lance_datagen::array::step::<Int32Type>())
+            .into_dataset_with_params(
+                dir.as_str(),
+                FragmentCount::from(12),
+                FragmentRowCount::from(20),
+                Some(WriteParams {
+                    max_rows_per_file: 20,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        // Fragment the row-id sequence by deleting rows from every fragment and compacting.
+        dataset.delete("i % 5 = 0").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 500,
+                materialize_deletions_threshold: 0.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        // Delete one live row in the compacted fragment without compacting again
+        // so the physical slot stays in the fragment's RowIdSequence + DeletionVector.
+        let frag = dataset.fragments()[0].clone();
+        let frag_id = frag.id as u32;
+        let seq = load_row_id_sequence(&dataset, &frag).await.unwrap();
+        let seq_len = seq.len() as u32;
+        dataset.delete("i = 2").await.unwrap();
+
+        let deleted_offset = {
+            let dv = dataset
+                .get_fragment(frag_id as usize)
+                .unwrap()
+                .get_deletion_vector()
+                .await
+                .unwrap()
+                .unwrap();
+            (*dv).clone().into_iter().next().unwrap()
+        };
+        let live_offset = if deleted_offset == 0 { 1 } else { 0 };
+        let mid_offset = seq_len / 2;
+        let tail_offset = seq_len - 1;
+        let deleted_addr = u64::from(RowAddress::new_from_parts(frag_id, deleted_offset));
+        let live_addr = u64::from(RowAddress::new_from_parts(frag_id, live_offset));
+        let mid_addr = u64::from(RowAddress::new_from_parts(frag_id, mid_offset));
+        let tail_addr = u64::from(RowAddress::new_from_parts(frag_id, tail_offset));
+        let oob_addr = u64::from(RowAddress::new_from_parts(frag_id, seq_len + 10));
+        let oob_addr_exact = u64::from(RowAddress::new_from_parts(frag_id, seq_len));
+        let missing_frag_addr = u64::from(RowAddress::new_from_parts(9999, 0));
+
+        // 1. Positional `row_addrs_to_row_ids`: returns `Some(id)` for deleted
+        // slots, preserves out-of-order positions and duplicates across segments,
+        // and yields `None` for None/OOB/missing.
+        let queried = vec![
+            Some(tail_addr),
+            Some(deleted_addr),
+            None,
+            Some(mid_addr),
+            Some(live_addr),
+            Some(oob_addr),
+            Some(tail_addr),
+            Some(oob_addr_exact),
+            Some(live_addr),
+            Some(mid_addr),
+            Some(missing_frag_addr),
+        ];
+        let got_positional = row_addrs_to_row_ids(&dataset, queried).await.unwrap();
+        assert_eq!(
+            got_positional,
+            vec![
+                seq.get(tail_offset as usize),
+                seq.get(deleted_offset as usize),
+                None,
+                seq.get(mid_offset as usize),
+                seq.get(live_offset as usize),
+                None,
+                seq.get(tail_offset as usize),
+                None,
+                seq.get(live_offset as usize),
+                seq.get(mid_offset as usize),
+                None,
+            ]
+        );
+        assert!(
+            got_positional[1].is_some(),
+            "row_addrs_to_row_ids must remain positional for deleted slots"
+        );
+
+        // 2. Live-only `live_row_addr_to_row_id_lookup`: returns `None` for
+        // deleted slots, `Some(id)` for live slots, `None` for OOB/unscoped.
+        let live_lookup = live_row_addr_to_row_id_lookup(&dataset, [frag_id])
+            .await
+            .unwrap();
+        assert_eq!(live_lookup(deleted_addr), None);
+        assert_eq!(live_lookup(live_addr), seq.get(live_offset as usize));
+        assert_eq!(live_lookup(mid_addr), seq.get(mid_offset as usize));
+        assert_eq!(live_lookup(tail_addr), seq.get(tail_offset as usize));
+        assert_eq!(live_lookup(oob_addr), None);
+        assert_eq!(live_lookup(oob_addr_exact), None);
+        assert_eq!(live_lookup(missing_frag_addr), None);
+    }
+
+    #[tokio::test]
+    async fn test_translate_sparse_256_in_single_large_bitmap_segment() {
+        use lance_table::rowids::segment::U64Segment;
+
+        // Build a single large RangeWithBitmap segment (~66K live rows).
+        let vals: Vec<u64> = (10_000..110_000u64).filter(|x| x % 3 != 1).collect();
+        let seg = U64Segment::from_slice(&vals);
+        assert!(matches!(seg, U64Segment::RangeWithBitmap { .. }));
+        let seq = Arc::new(RowIdSequence::try_from_iter(vals).unwrap());
+        assert_eq!(seq.segments().len(), 1);
+        let total = seq.len() as u32;
+
+        // Select exactly 256 offsets spread across the single RangeWithBitmap
+        // segment (hits the `live.len() <= 256` sparse path with cached `seg_end`).
+        let stride = (total / 256).max(1);
+        let sparse_bm: roaring::RoaringBitmap = (0..256u32).map(|i| i * stride).collect();
+        assert_eq!(sparse_bm.len(), 256);
+
+        let mut addrs = RowAddrTreeMap::new();
+        addrs.insert_bitmap(0, sparse_bm.clone());
+        let got = translate_addr_treemap_with_loader(&addrs, 1, |_| {
+            let seq = seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap();
+
+        let mut expected = RowAddrTreeMap::new();
+        for off in sparse_bm.iter() {
+            expected.insert(seq.get(off as usize).unwrap());
+        }
+        assert_eq!(got, expected);
+
+        // Verify folded single-pass OOB reporting preserves the exact first OOB
+        // offset and sequence length in both sparse (<= 256) and dense (> 256)
+        // paths, as well as empty sequences.
+        let mut sparse_oob_bm: roaring::RoaringBitmap = (0..254u32).map(|i| i * stride).collect();
+        sparse_oob_bm.insert(total + 5);
+        sparse_oob_bm.insert(total + 99);
+        assert_eq!(sparse_oob_bm.len(), 256);
+        let mut sparse_oob = RowAddrTreeMap::new();
+        sparse_oob.insert_bitmap(7, sparse_oob_bm);
+        let err = translate_addr_treemap_with_loader(&sparse_oob, 1, |_| {
+            let seq = seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(&format!("physical_offset={}", total + 5))
+                && err.contains(&format!("sequence len={total}")),
+            "unexpected sparse OOB error: {err}"
+        );
+
+        let mut dense_oob_bm: roaring::RoaringBitmap = (0..300u32).collect();
+        dense_oob_bm.insert(total);
+        dense_oob_bm.insert(total + 42);
+        let mut dense_oob = RowAddrTreeMap::new();
+        dense_oob.insert_bitmap(7, dense_oob_bm);
+        let err = translate_addr_treemap_with_loader(&dense_oob, 1, |_| {
+            let seq = seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(&format!("physical_offset={total}"))
+                && err.contains(&format!("sequence len={total}")),
+            "unexpected dense OOB error: {err}"
+        );
+
+        let empty_seq = Arc::new(RowIdSequence::new());
+        let mut empty_oob = RowAddrTreeMap::new();
+        empty_oob.insert_bitmap(7, [3u32, 9].into_iter().collect());
+        let err = translate_addr_treemap_with_loader(&empty_oob, 1, |_| {
+            let seq = empty_seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("physical_offset=3") && err.contains("sequence len=0"),
+            "unexpected empty-sequence OOB error: {err}"
+        );
     }
 }

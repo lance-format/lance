@@ -30,7 +30,9 @@ use lance_datafusion::substrait::{
 };
 use lance_encoding::decoder::ListReadMode;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::format::Fragment;
+use lance_table::format::pb::Manifest as ManifestProto;
+use lance_table::format::{Fragment, Manifest};
+use prost::Message;
 
 use crate::Dataset;
 use crate::dataset::fragment_slice::validate_physical_rows;
@@ -196,8 +198,11 @@ fn encode_filtered_read(
 
 /// Reconstruct a [`FilteredReadExec`] from proto.
 ///
-/// A supplied dataset must be the snapshot used to plan the scan. V1 has no
-/// overlay exclusion or index-only coverage fields; use
+/// A supplied dataset must be the snapshot used to plan the scan: decoding
+/// rejects a different URI or version, or a manifest other than the one the
+/// table identifier embeds. For a shallow clone or another snapshot with
+/// external registered bases, open it with the executor's `base_store_params`
+/// and pass the authorized handle as `dataset`. Use
 /// [`filtered_read_exec_from_proto_v2`] for visibility-aware messages.
 pub async fn filtered_read_exec_from_proto(
     proto: pb::FilteredReadExecProto,
@@ -210,8 +215,9 @@ pub async fn filtered_read_exec_from_proto(
 
 /// Reconstruct a V2 read, preserving visibility before validating its index child.
 ///
-/// The supplied dataset must match the encoded snapshot. The caller's codec
-/// must select V2 explicitly and supply the decoded child, if any.
+/// The supplied dataset must match the encoded snapshot, as in
+/// [`filtered_read_exec_from_proto`]. The caller's codec must select V2
+/// explicitly and supply the decoded child, if any.
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -256,18 +262,20 @@ async fn decode_filtered_read(
     only_indexed_fragments: bool,
     overlay_block: Option<RowAddrMask>,
 ) -> Result<FilteredReadExec> {
-    if let (Some(dataset), Some(table)) = (&dataset, &proto.table)
-        && (dataset.uri() != table.uri || dataset.manifest.version != table.version)
+    let has_supplied_dataset = dataset.is_some();
+    let dataset = resolve_dataset(dataset, proto.table.as_ref()).await?;
+    // A table recreated at the same URI can reuse the version number.
+    if has_supplied_dataset
+        && let Some(table) = &proto.table
+        && let Some(manifest) = &table.serialized_manifest
+        && !holds_manifest(&dataset, manifest)?
     {
         return Err(Error::invalid_input(format!(
-            "FilteredReadExec requires dataset '{}' version {}, supplied '{}' version {}",
-            table.uri,
-            table.version,
-            dataset.uri(),
-            dataset.manifest.version
+            "FilteredReadExec requires the manifest embedded for dataset '{}' version {}, \
+             supplied a dataset with a different manifest",
+            table.uri, table.version
         )));
     }
-    let dataset = resolve_dataset(dataset, proto.table.as_ref()).await?;
 
     let options_proto = proto.options.ok_or_else(|| {
         Error::invalid_input_source("Missing options in FilteredReadExecProto".into())
@@ -285,6 +293,30 @@ async fn decode_filtered_read(
     } else {
         Ok(exec)
     }
+}
+
+/// Whether `dataset` holds the manifest that `serialized` encodes.
+fn holds_manifest(dataset: &Dataset, serialized: &[u8]) -> Result<bool> {
+    // Decoding into a `Manifest` first gives both sides the same encoding.
+    let expected = Manifest::try_from(ManifestProto::decode(serialized)?)?;
+    Ok(comparable_manifest(&expected) == comparable_manifest(&dataset.manifest))
+}
+
+fn comparable_manifest(manifest: &Manifest) -> ManifestProto {
+    let mut proto = ManifestProto::from(manifest);
+    // Reads cache learned file sizes in the loaded manifest.
+    for fragment in &mut proto.fragments {
+        let overlay_files = fragment
+            .overlays
+            .iter_mut()
+            .filter_map(|overlay| overlay.data_file.as_mut());
+        for file in fragment.files.iter_mut().chain(overlay_files) {
+            file.file_size_bytes = 0;
+        }
+    }
+    // Encoded from a hash map, so the order differs between loads.
+    proto.base_paths.sort_unstable_by_key(|base| base.id);
+    proto
 }
 
 // =============================================================================
@@ -439,17 +471,12 @@ async fn fr_options_from_proto(
     if proto.batch_size_bytes.is_some()
         || !proto.list_structure.is_empty()
         || dataset
-            .file_reader_options
-            .as_ref()
+            .file_reader_options()
             .is_some_and(|options| !options.decoder_config.list_structure.is_empty())
     {
         // Preserve executor-side validation and I/O settings, but replace the
         // structural demand: placeholder values are safe only for this plan.
-        let mut file_reader_options = dataset
-            .file_reader_options
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
+        let mut file_reader_options = dataset.file_reader_options().cloned().unwrap_or_default();
         if let Some(batch_size_bytes) = proto.batch_size_bytes {
             file_reader_options.batch_size_bytes = Some(batch_size_bytes);
         }
@@ -738,7 +765,7 @@ fn range_from_proto(proto: &pb::U64Range) -> Range<u64> {
 fn fragments_from_proto(fragment_ids: &[u64], dataset: &Dataset) -> Result<Vec<Fragment>> {
     let fragments = dataset.manifest.fragments.as_slice();
     // Duplicate IDs in legacy manifests must resolve to their first stored fragment.
-    let ids_are_unique = dataset.fragment_bitmap.len() == fragments.len() as u64;
+    let ids_are_unique = dataset.fragment_bitmap().len() == fragments.len() as u64;
     fragment_ids
         .iter()
         .map(|id| {
@@ -778,7 +805,7 @@ fn schema_from_bytes(bytes: &[u8]) -> Result<Arc<ArrowSchema>> {
 mod tests {
     use super::*;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float32Type, UInt32Type};
+    use arrow_array::types::{Float32Type, Int32Type, UInt32Type};
     use arrow_array::{
         Array, ArrayRef, Int32Array, LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator,
     };
@@ -797,9 +824,14 @@ mod tests {
     use std::collections::HashMap;
     use std::collections::HashSet;
 
+    use crate::dataset::transaction::Operation;
+    use crate::dataset::{CommitBuilder, InsertBuilder};
+    use crate::io::exec::table_identifier::table_identifier_from_dataset_with_manifest;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+    use lance_core::utils::tempfile::TempStdDir;
     use lance_encoding::decoder::DecoderConfig;
     use lance_file::reader::FileReaderOptions;
+    use lance_io::utils::CachedFileSize;
 
     #[rstest]
     #[case::length(false)]
@@ -869,7 +901,12 @@ mod tests {
                     .data_file_dir(file)
                     .unwrap()
                     .join(file.path.as_str());
-                let bytes = written.object_store.read_one_all(&path).await.unwrap();
+                let bytes = written
+                    .table_state
+                    .object_store
+                    .read_one_all(&path)
+                    .await
+                    .unwrap();
                 let spans: Vec<_> = payloads
                     .iter()
                     .filter_map(|payload| {
@@ -887,7 +924,7 @@ mod tests {
         }
         assert_eq!(found, payloads.len());
         let dataset = Arc::new(Dataset::open(&dir).await.unwrap());
-        dataset.object_store.io_stats_incremental();
+        dataset.table_state.object_store.io_stats_incremental();
         let mut scanner = dataset.scan();
         if nonempty {
             scanner
@@ -951,7 +988,7 @@ mod tests {
                 vec![None, Some(0), Some(2), Some(2)]
             );
         }
-        let stats = dataset.object_store.io_stats_incremental();
+        let stats = dataset.table_state.object_store.io_stats_incremental();
         assert!(stats.read_iops > 0);
         for request in &stats.requests {
             if let Some(payloads) = forbidden.get(&request.path) {
@@ -1208,7 +1245,7 @@ mod tests {
     async fn make_test_dataset_with_file_reader_options() -> Arc<Dataset> {
         let mut dataset = make_test_dataset().await;
         if let Some(ds) = Arc::get_mut(&mut dataset) {
-            ds.file_reader_options = Some(Arc::new(FileReaderOptions {
+            ds.table_state.file_reader_options = Some(Arc::new(FileReaderOptions {
                 read_chunk_size: 1234,
                 decoder_config: DecoderConfig {
                     validate_on_decode: true,
@@ -1385,8 +1422,198 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("FilteredReadExec requires dataset")
+                .contains("TableIdentifier requires dataset")
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_decode_shallow_clone_requires_executor_binding(
+        #[values(false, true)] use_v2: bool,
+    ) {
+        let dir = TempStdDir::default();
+        let source_path = dir.join("source");
+        let clone_path = dir.join("clone");
+        let source_uri = source_path.to_str().unwrap();
+        let clone_uri = clone_path.to_str().unwrap();
+        let batch = arrow_array::record_batch!(("id", Int32, [11, 22])).unwrap();
+        let schema = batch.schema();
+        let mut source = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            source_uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let clone = Arc::new(
+            source
+                .shallow_clone(clone_uri, source.version_id(), None)
+                .await
+                .unwrap(),
+        );
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let exec = FilteredReadExec::try_new(
+            clone.clone(),
+            FilteredReadOptions::basic_full_read(&clone),
+            None,
+        )
+        .unwrap();
+        let table = table_identifier_from_dataset_with_manifest(&clone)
+            .await
+            .unwrap();
+        let executor = Arc::new(
+            crate::dataset::builder::DatasetBuilder::from_uri(clone_uri)
+                .with_version(clone.version_id())
+                .with_base_store_params(source_uri, Default::default())
+                .load()
+                .await
+                .unwrap(),
+        );
+        let (error, decoded) = if use_v2 {
+            let proto = filtered_read_exec_to_proto_with_table_v2(&exec, &state, table).unwrap();
+            (
+                filtered_read_exec_from_proto_v2(proto.clone(), None, None, &state)
+                    .await
+                    .unwrap_err(),
+                filtered_read_exec_from_proto_v2(proto, Some(executor), None, &state).await,
+            )
+        } else {
+            let proto = filtered_read_exec_to_proto_with_table(&exec, &state, table).unwrap();
+            (
+                filtered_read_exec_from_proto(proto.clone(), None, None, &state)
+                    .await
+                    .unwrap_err(),
+                filtered_read_exec_from_proto(proto, Some(executor), None, &state).await,
+            )
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("base_store_params"), "{error}");
+        let batches = collect(Arc::new(decoded.unwrap()), ctx.task_ctx())
+            .await
+            .unwrap();
+        let ids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["id"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [11, 22]);
+    }
+
+    /// A table recreated at the same URI can reuse the version, so a supplied
+    /// dataset must also hold the embedded manifest. Cached file sizes do not
+    /// make a handle of the same snapshot differ.
+    #[tokio::test]
+    async fn test_exec_rejects_different_embedded_manifest() {
+        // Omits file sizes, as older writers did, so that reads cache them.
+        async fn write_ids(uri: &str, ids: Vec<i32>) -> Arc<Dataset> {
+            let batch =
+                RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(ids)) as ArrayRef)])
+                    .unwrap();
+            let mut transaction = InsertBuilder::new(uri)
+                .execute_uncommitted(vec![batch])
+                .await
+                .unwrap();
+            let Operation::Overwrite { fragments, .. } = &mut transaction.operation else {
+                panic!("expected an overwrite, got {:?}", transaction.operation);
+            };
+            for file in fragments
+                .iter_mut()
+                .flat_map(|fragment| &mut fragment.files)
+            {
+                file.file_size_bytes = CachedFileSize::unknown();
+            }
+            Arc::new(CommitBuilder::new(uri).execute(transaction).await.unwrap())
+        }
+
+        let dir = TempStdDir::default();
+        let table = dir.join("table");
+        let uri = table.to_str().unwrap();
+        let original = write_ids(uri, vec![1, 2]).await;
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let exec = FilteredReadExec::try_new(
+            original.clone(),
+            FilteredReadOptions::basic_full_read(&original),
+            None,
+        )
+        .unwrap();
+        let identifier = table_identifier_from_dataset_with_manifest(&original)
+            .await
+            .unwrap();
+        let message = filtered_read_exec_to_proto_with_table_v2(&exec, &state, identifier).unwrap();
+
+        let reopened = Arc::new(Dataset::open(uri).await.unwrap());
+        // Stands in for a read that caches the size it probes in the manifest.
+        let data_file = &reopened.manifest.fragments[0].files[0];
+        assert_eq!(data_file.file_size_bytes.get(), None);
+        let size = std::fs::metadata(table.join("data").join(&data_file.path))
+            .unwrap()
+            .len();
+        data_file.file_size_bytes.set(size.try_into().unwrap());
+
+        // The replacement takes the path; the original files stay readable.
+        std::fs::rename(&table, dir.join("original")).unwrap();
+        let replacement = write_ids(uri, vec![91, 92]).await;
+        assert_eq!(
+            (replacement.uri(), replacement.version_id()),
+            (original.uri(), original.version_id())
+        );
+        for folder in ["data", "_transactions"] {
+            for entry in std::fs::read_dir(dir.join("original").join(folder)).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), table.join(folder).join(entry.file_name())).unwrap();
+            }
+        }
+
+        for (name, dataset) in [
+            ("embedded", None),
+            ("original", Some(original)),
+            ("reopened", Some(reopened)),
+        ] {
+            let exec = filtered_read_exec_from_proto_v2(message.clone(), dataset, None, &state)
+                .await
+                .unwrap();
+            let batches = collect(Arc::new(exec), ctx.task_ctx()).await.unwrap();
+            let ids = batches
+                .iter()
+                .flat_map(|batch| batch["id"].as_primitive::<Int32Type>().values().to_vec())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [1, 2], "{name}");
+        }
+        for use_v2 in [false, true] {
+            let error = if use_v2 {
+                filtered_read_exec_from_proto_v2(
+                    message.clone(),
+                    Some(replacement.clone()),
+                    None,
+                    &state,
+                )
+                .await
+                .unwrap_err()
+            } else {
+                filtered_read_exec_from_proto(
+                    message.read.clone().unwrap(),
+                    Some(replacement.clone()),
+                    None,
+                    &state,
+                )
+                .await
+                .unwrap_err()
+            };
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("supplied a dataset with a different manifest"),
+                "{error}"
+            );
+        }
     }
 
     #[rstest]
@@ -1403,6 +1630,7 @@ mod tests {
         let defaults = Arc::make_mut(
             Arc::get_mut(&mut dataset)
                 .unwrap()
+                .table_state
                 .file_reader_options
                 .as_mut()
                 .unwrap(),
@@ -1439,8 +1667,7 @@ mod tests {
         assert!(effective.decoder_config.validate_on_decode);
         assert_eq!(
             dataset
-                .file_reader_options
-                .as_ref()
+                .file_reader_options()
                 .unwrap()
                 .decoder_config
                 .list_structure
@@ -1583,7 +1810,7 @@ mod tests {
             })
             .collect();
         let mut dataset = (*make_test_dataset().await).clone();
-        dataset.fragment_bitmap = Arc::new(
+        dataset.table_state.fragment_bitmap = Arc::new(
             fragments
                 .iter()
                 .map(|fragment| fragment.id as u32)
@@ -1737,9 +1964,9 @@ mod tests {
         let table = pb::TableIdentifier {
             uri: dataset.uri().to_string(),
             version: dataset.manifest.version,
-            manifest_etag: dataset.manifest_location.e_tag.clone(),
-            serialized_manifest: None,
+            manifest_etag: dataset.manifest_location().e_tag.clone(),
             storage_options: [("region".to_string(), "test".to_string())].into(),
+            ..Default::default()
         };
         let from_sync =
             filtered_read_exec_to_proto_with_table(&exec, &state, table.clone()).unwrap();
@@ -1756,6 +1983,71 @@ mod tests {
             back.options().scan_range_after_filter
         );
         assert_eq!(exec.options().full_filter, back.options().full_filter);
+    }
+
+    #[tokio::test]
+    async fn test_preplanned_vector_read_coalesces_after_roundtrip() {
+        let dataset = Arc::new(
+            gen_batch()
+                .col("i", array::step::<UInt32Type>())
+                .col(
+                    "vec",
+                    array::cycle_vec(array::step::<Float32Type>(), Dimension::from(4)),
+                )
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(16))
+                .await
+                .unwrap(),
+        );
+        let projection = dataset
+            .empty_projection()
+            .union_column("vec", OnMissing::Error)
+            .unwrap()
+            .with_row_id();
+        let i = datafusion_expr::col("i");
+        let predicate = i
+            .clone()
+            .eq(datafusion_expr::lit(2_u32))
+            .or(i.eq(datafusion_expr::lit(7_u32)));
+        let options = FilteredReadOptions::new(projection)
+            .with_filter(None, Some(predicate))
+            .unwrap()
+            .with_fragments(dataset.fragments().clone());
+        let read = FilteredReadExec::try_new(dataset.clone(), options, None)
+            .unwrap()
+            .with_plan(FilteredReadPlan {
+                rows: RowAddrTreeMap::from_iter([2, 7]),
+                filters: HashMap::new(),
+                scan_range_after_filter: None,
+            })
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        let proto = filtered_read_exec_to_proto(&read, &ctx.state())
+            .await
+            .unwrap();
+        let decoded = Arc::new(
+            filtered_read_exec_from_proto(
+                pb::FilteredReadExecProto::decode(proto.encode_to_vec().as_slice()).unwrap(),
+                Some(dataset),
+                None,
+                &ctx.state(),
+            )
+            .await
+            .unwrap(),
+        );
+        let batches = collect(decoded.clone(), ctx.task_ctx()).await.unwrap();
+        let batch = arrow_select::concat::concat_batches(&decoded.schema(), &batches).unwrap();
+        assert_eq!(
+            batch[lance_core::ROW_ID]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .as_ref(),
+            &[2, 7]
+        );
+        assert!(batch.column_by_name(lance_core::ROW_ADDR).is_none());
+        let metrics = decoded.metrics().unwrap();
+        assert_eq!(metrics.sum_by_name("ranges_scanned").unwrap().as_usize(), 1);
+        assert_eq!(metrics.sum_by_name("rows_scanned").unwrap().as_usize(), 6);
     }
 
     #[tokio::test]

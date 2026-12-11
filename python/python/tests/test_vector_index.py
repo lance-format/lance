@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import inspect
 import json
 import logging
 import os
@@ -8,22 +9,30 @@ import platform
 import random
 import shutil
 import string
+import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import Mock
 
 import lance
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from conftest import ProgressRecorder, progress_event_tags, stage_progress_values
+from conftest import (
+    ProgressRecorder,
+    assert_progress_memory,
+    progress_event_tags,
+    stage_progress_values,
+)
 from lance import LanceDataset, LanceFragment
 from lance._dataset.index import VectorIndexReader
 from lance._dataset.scanner import ScannerBuilder, VectorSearchQuery
-from lance.indices import IndexFileVersion, IndicesBuilder
+from lance.indices import IndexFileVersion, IndexScanStatistics, IndicesBuilder
 from lance.query import MatchQuery, PhraseQuery
 from lance.util import (  # noqa: E402
     _target_partition_size_to_num_partitions,
@@ -399,13 +408,14 @@ def dataset(tmp_path):
 def indexed_dataset(tmp_path):
     tbl = create_table()
     dataset = lance.write_dataset(tbl, tmp_path)
+    # Train on all rows to avoid the tiny partitions caused by undersampling.
     yield dataset.create_index(
         "vector",
         index_type="IVF_PQ",
         num_partitions=4,
         num_sub_vectors=16,
         max_iters=2,
-        sample_rate=2,
+        sample_rate=tbl.num_rows // 4,
     )
 
 
@@ -934,11 +944,27 @@ def test_batch_fast_search_without_index_returns_empty_with_query_index(dataset)
 
 
 def test_ann(indexed_dataset):
-    run(indexed_dataset)
+    # run() searches a single partition, so query the largest one. Every row
+    # lands in one partition, so its size is at least num_rows / num_partitions
+    # regardless of how k-means balances the data.
+    index_name = indexed_dataset.describe_indices()[0].name
+    reader = VectorIndexReader(indexed_dataset, index_name)
+    partition_sizes = [
+        reader.read_partition(part).num_rows for part in range(reader.num_partitions())
+    ]
+    largest_partition = max(
+        range(len(partition_sizes)), key=partition_sizes.__getitem__
+    )
+    assert partition_sizes[largest_partition] >= 15
+    centroids = indexed_dataset.centroids(index_name=index_name)
+    query = np.asarray(centroids[largest_partition].as_py(), dtype=np.float32)
+    run(indexed_dataset, q=query)
 
 
 def test_create_index_progress_callback_vector(tmp_path):
-    ds = _make_sample_dataset_base(tmp_path, "vector_progress", 1500, 128)
+    ds = _make_sample_dataset_base(
+        tmp_path, "vector_progress", 1024, 16, max_rows_per_file=512
+    )
     recorder = ProgressRecorder()
 
     ds.create_index(
@@ -970,6 +996,22 @@ def test_create_index_progress_callback_vector(tmp_path):
     merge_progress = stage_progress_values(recorder.events, "merge_partitions")
     assert merge_progress
     assert merge_progress[-1] == 4
+    assert_progress_memory(recorder.events)
+
+    vectors = np.asarray(ds.to_table(columns=["vector"])["vector"].to_pylist())
+    query = vectors[0]
+    expected = set(np.argsort(np.linalg.norm(vectors - query, axis=1))[:10])
+    actual = ds.to_table(
+        columns=["id"],
+        nearest={
+            "column": "vector",
+            "q": query,
+            "k": 10,
+            "nprobes": 4,
+            "refine_factor": 4,
+        },
+    )["id"].to_pylist()
+    assert len(expected.intersection(actual)) / 10 >= 0.5
 
 
 def test_create_index_progress_callback_error_before_completion_propagates(tmp_path):
@@ -989,8 +1031,10 @@ def test_create_index_progress_callback_error_before_completion_propagates(tmp_p
 
     tags = progress_event_tags(recorder.events)
     assert tags == ["start:train_ivf"]
+    assert_progress_memory(recorder.events)
     assert not ds.has_index
     assert ds.describe_indices() == []
+    assert lance.dataset(ds.uri).describe_indices() == []
 
 
 def test_distributed_ivf_pq_partition_window_env_override(tmp_path, monkeypatch):
@@ -1097,6 +1141,36 @@ def test_invalid_subvectors(tmp_path):
     ):
         dataset.create_index(
             "vector", index_type="IVF_PQ", num_partitions=4, num_sub_vectors=15
+        )
+
+
+@pytest.mark.parametrize(
+    "param",
+    ["num_partitions", "num_sub_vectors", "num_bits", "sample_rate", "max_iters"],
+)
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_create_index_rejects_out_of_range_params(tmp_path, param, value):
+    dataset = lance.write_dataset(create_table(nvec=100, ndim=16), tmp_path)
+    params = dict(num_partitions=2, num_sub_vectors=2)
+    params[param] = value
+    # Python checks num_sub_vectors against the dimension before Rust reads it,
+    # so match only the option name and the value.
+    with pytest.raises(ValueError, match=f"{param}.*{value}"):
+        dataset.create_index("vector", index_type="IVF_PQ", **params)
+
+
+@pytest.mark.parametrize("value,error", [(256, ValueError), ("invalid", TypeError)])
+def test_create_index_num_bits_validation(tmp_path, value, error):
+    # 256 is one past the u8 limit; a wrong type still raises TypeError.
+    dataset = lance.write_dataset(create_table(nvec=100, ndim=16), tmp_path)
+    message = f"^num_bits is out of range: {value}$" if error is ValueError else None
+    with pytest.raises(error, match=message):
+        dataset.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=2,
+            num_sub_vectors=2,
+            num_bits=value,
         )
 
 
@@ -1272,6 +1346,52 @@ def test_torch_cosine_ivf_pq_recall(tmp_path):
         hits = 0
         for q in queries:
             gt = np.argsort(-(unit @ q))[:k]
+            res = ds.to_table(
+                columns=["id"],
+                nearest={"column": "vector", "q": q, "k": k, "nprobes": 4},
+            )
+            hits += len(set(gt.tolist()) & set(res["id"].to_pylist()))
+        return hits / (len(queries) * k)
+
+    cpu_recall = recall(None, tmp_path / "cpu")
+    torch_recall = recall(torch.device("cpu"), tmp_path / "torch")
+    assert torch_recall >= cpu_recall - 0.1, (
+        f"torch recall {torch_recall} vs cpu recall {cpu_recall}"
+    )
+
+
+def test_torch_dot_ivf_pq_recall(tmp_path):
+    """Accelerated dot IVF_PQ must be as accurate as the CPU build.
+
+    The index only uses residuals for l2 and cosine and trains the PQ codebook
+    with l2, but the torch path used to encode residuals of the IVF centroids
+    with a dot-trained codebook.
+    """
+    torch = pytest.importorskip("torch")
+
+    rng = np.random.default_rng(42)
+    num_rows, dim = 4096, 32
+    centers = rng.standard_normal((32, dim), dtype=np.float32)
+    mat = centers[rng.integers(0, 32, num_rows)]
+    mat += 0.5 * rng.standard_normal((num_rows, dim), dtype=np.float32)
+    tbl = vec_to_table(data=mat).append_column("id", pa.array(np.arange(num_rows)))
+
+    queries = mat[rng.choice(num_rows, 100, replace=False)]
+    k = 10
+
+    def recall(accelerator, uri):
+        ds = lance.write_dataset(tbl, uri)
+        ds = ds.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            metric="dot",
+            num_partitions=4,
+            num_sub_vectors=16,
+            accelerator=accelerator,
+        )
+        hits = 0
+        for q in queries:
+            gt = np.argsort(-(mat @ q))[:k]
             res = ds.to_table(
                 columns=["id"],
                 nearest={"column": "vector", "q": q, "k": k, "nprobes": 4},
@@ -1478,8 +1598,19 @@ def test_create_index_unsupported_accelerator(tmp_path):
             accelerator="cuda:abc",
         )
 
+    with pytest.raises(ValueError):
+        dataset.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=4,
+            num_sub_vectors=16,
+            accelerator="cuvs:0",
+        )
 
-def test_create_index_accelerator_fallback(tmp_path, caplog):
+
+@pytest.mark.parametrize("accelerator", ["cuda", "cuvs"])
+def test_create_index_accelerator_fallback(tmp_path, caplog, monkeypatch, accelerator):
+    monkeypatch.setitem(sys.modules, "lance_cuvs", None)
     tbl = create_table(nvec=64, ndim=32)
     dataset = lance.write_dataset(tbl, tmp_path)
 
@@ -1492,7 +1623,7 @@ def test_create_index_accelerator_fallback(tmp_path, caplog):
             max_level=2,
             m=4,
             ef_construction=16,
-            accelerator="cuda",
+            accelerator=accelerator,
         )
 
     stats = dataset.stats.index_stats("vector_idx")
@@ -1501,6 +1632,349 @@ def test_create_index_accelerator_fallback(tmp_path, caplog):
         "does not support GPU acceleration; falling back to CPU" in record.message
         for record in caplog.records
     )
+
+
+@pytest.fixture
+def cuvs_branch_snapshot(tmp_path):
+    table = create_table(nvec=16, ndim=16)
+    main = lance.write_dataset(table, tmp_path / "vectors", max_rows_per_file=8)
+    branch = main.create_branch(
+        "cuvs-training", storage_options={"scheduler_error_mode": "best_effort"}
+    )
+    lance.write_dataset(table.slice(0, 1), branch, mode="append")
+    assert branch.uri != main.uri
+    assert branch.version < branch.latest_version
+    return branch
+
+
+def _fake_cuvs_training(num_bits, *, num_partitions=2, num_sub_vectors=4):
+    centroids = pa.FixedSizeListArray.from_arrays(
+        np.arange(num_partitions * 16, dtype=np.float32), 16
+    )
+    codebook = pa.FixedSizeListArray.from_arrays(
+        np.arange(16 * 2**num_bits, dtype=np.float32), 16 // num_sub_vectors
+    )
+    return SimpleNamespace(
+        ivf_centroids=Mock(return_value=centroids),
+        pq_codebook=Mock(return_value=codebook),
+    )
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "batch_options", "batch_size"),
+    [("cuvs", {}, 131072), ("CUVS", {"cuvs_batch_size": 4096}, 4096)],
+)
+def test_create_index_cuvs_hands_artifact_to_native(
+    cuvs_branch_snapshot, monkeypatch, accelerator, batch_options, batch_size
+):
+    dataset = cuvs_branch_snapshot
+    version = dataset.version
+    training = _fake_cuvs_training(num_bits=4)
+    storage_options = {"scheduler_error_mode": "best_effort", "region": "test"}
+    train = Mock(return_value=training)
+
+    def write_invalid_artifact(dataset_uri, column, *, artifact_uri, **kwargs):
+        output = Path(artifact_uri) / "encoded"
+        output.mkdir()
+        (output / "manifest.json").write_text("invalid", encoding="utf-8")
+        return SimpleNamespace(artifact_uri=str(output))
+
+    build = Mock(side_effect=write_invalid_artifact)
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(train_ivf_pq=train, build_ivf_pq_artifact=build),
+    )
+    # The real binding must reach the artifact reader with both trained arrays.
+    with pytest.raises(
+        RuntimeError, match="invalid partition artifact manifest"
+    ) as exc:
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            metric="cosine",
+            target_partition_size=8,
+            num_sub_vectors=4,
+            accelerator=accelerator,
+            storage_options=storage_options,
+            filter_nan=False,
+            sample_rate=7,
+            max_iters=20,
+            num_bits=4,
+            **batch_options,
+        )
+
+    assert "encoded/manifest.json" in str(exc.value)
+    train.assert_called_once_with(
+        dataset.uri,
+        "vector",
+        dataset_version=version,
+        metric_type="cosine",
+        num_partitions=2,
+        num_sub_vectors=4,
+        sample_rate=7,
+        max_iters=20,
+        num_bits=4,
+        filter_nan=False,
+        storage_options=storage_options,
+    )
+    artifact_dir = build.call_args.kwargs["artifact_uri"]
+    build.assert_called_once_with(
+        dataset.uri,
+        "vector",
+        dataset_version=version,
+        training=training,
+        artifact_uri=artifact_dir,
+        batch_size=batch_size,
+        filter_nan=False,
+        storage_options=storage_options,
+    )
+    assert not Path(artifact_dir).exists()
+    assert dataset.version == version
+
+
+@pytest.mark.parametrize("mutation", ["checkout_latest", "insert"])
+def test_create_index_cuvs_rejects_changed_snapshot(
+    cuvs_branch_snapshot, monkeypatch, mutation
+):
+    dataset = cuvs_branch_snapshot
+    if mutation == "insert":
+        dataset.checkout_latest()
+    version = dataset.version
+    num_rows = dataset.count_rows()
+
+    def change_snapshot(dataset_uri, column, *, artifact_uri, **kwargs):
+        assert kwargs["dataset_version"] == version
+        if mutation == "insert":
+            dataset.insert(dataset.to_table().slice(0, 1))
+        else:
+            dataset.checkout_latest()
+        return SimpleNamespace(artifact_uri=artifact_uri)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(
+            train_ivf_pq=Mock(return_value=_fake_cuvs_training(num_bits=8)),
+            build_ivf_pq_artifact=change_snapshot,
+        ),
+    )
+    message = (
+        r"cuVS index preparation\. Retry create_index"
+        if mutation == "insert"
+        else f"cuVS index preparation from version {version} to {version + 1}"
+    )
+    with pytest.raises(RuntimeError, match=message):
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+    assert dataset.version == version + 1
+    assert dataset.count_rows() == num_rows + 1
+    assert not dataset.has_index
+
+
+@pytest.mark.parametrize(
+    ("model_method", "invalid_array", "error", "message"),
+    [
+        pytest.param(
+            "pq_codebook",
+            pa.array(np.zeros(4096, dtype=np.float32)),
+            TypeError,
+            r"pq_codebook\(\).*FixedSizeListArray",
+            id="flat-pq-codebook",
+        ),
+        pytest.param(
+            "pq_codebook",
+            pa.FixedSizeListArray.from_arrays(np.zeros(4096, dtype=np.float32), 8),
+            ValueError,
+            "1024 rows of width 4, got 512 rows of width 8",
+            id="pq-codeword-width",
+        ),
+        pytest.param(
+            "ivf_centroids",
+            pa.FixedSizeListArray.from_arrays(np.zeros(32, dtype=np.int32), 16),
+            TypeError,
+            r"ivf_centroids\(\).*floating values",
+            id="integer-centroids",
+        ),
+        pytest.param(
+            "ivf_centroids",
+            pa.FixedSizeListArray.from_arrays(
+                pa.array([None] + [0.0] * 31, type=pa.float32()), 16
+            ),
+            ValueError,
+            r"ivf_centroids\(\).*nulls",
+            id="null-centroid-component",
+        ),
+    ],
+)
+def test_create_index_cuvs_rejects_invalid_model(
+    tmp_path, monkeypatch, model_method, invalid_array, error, message
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    training = _fake_cuvs_training(num_bits=8)
+    getattr(training, model_method).return_value = invalid_array
+    build = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(
+            train_ivf_pq=Mock(return_value=training), build_ivf_pq_artifact=build
+        ),
+    )
+    with pytest.raises(error, match=message):
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+    build.assert_not_called()
+
+
+def test_prepare_global_ivf_pq_delegates_to_cuvs(cuvs_branch_snapshot, monkeypatch):
+    dataset = cuvs_branch_snapshot
+    training = _fake_cuvs_training(num_bits=4, num_partitions=4, num_sub_vectors=1)
+    train = Mock(return_value=training)
+    build = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(train_ivf_pq=train, build_ivf_pq_artifact=build),
+    )
+    builder = IndicesBuilder(dataset, "vector")
+    prepared = builder.prepare_global_ivf_pq(
+        num_partitions=None,
+        num_subvectors=None,
+        distance_type="L2",
+        accelerator="cuvs",
+        sample_rate=7,
+        max_iters=20,
+        num_bits=4,
+    )
+    train.assert_called_once_with(
+        dataset.uri,
+        "vector",
+        dataset_version=dataset.version,
+        metric_type="l2",
+        num_partitions=4,
+        num_sub_vectors=1,
+        sample_rate=7,
+        max_iters=20,
+        num_bits=4,
+        filter_nan=True,
+        storage_options={"scheduler_error_mode": "best_effort"},
+    )
+    build.assert_not_called()
+    assert prepared["ivf_centroids"] is training.ivf_centroids.return_value
+    assert prepared["pq_codebook"] is training.pq_codebook.return_value
+
+
+def test_create_index_requires_pylance_cuvs(tmp_path, monkeypatch):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    monkeypatch.setitem(sys.modules, "lance_cuvs", None)
+    with pytest.raises(
+        ModuleNotFoundError, match="Install 'pylance-cuvs' and a matching backend"
+    ) as exc:
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+    assert exc.value.name == "lance_cuvs"
+
+
+@pytest.mark.parametrize("legacy_api", ["train_ivf_pq", "build_ivf_pq_artifact"])
+def test_create_index_cuvs_requires_version_aware_backend(
+    tmp_path, monkeypatch, legacy_api
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+
+    def train_ivf_pq(dataset_uri, column):
+        pytest.fail("Legacy backend must never be called without dataset_version")
+
+    def build_ivf_pq_artifact(dataset_uri, column):
+        pytest.fail("Legacy backend must never be called without dataset_version")
+
+    legacy_functions = {
+        "train_ivf_pq": train_ivf_pq,
+        "build_ivf_pq_artifact": build_ivf_pq_artifact,
+    }
+    backend = SimpleNamespace(
+        train_ivf_pq=Mock(return_value=_fake_cuvs_training(num_bits=8)),
+        build_ivf_pq_artifact=Mock(),
+    )
+    setattr(backend, legacy_api, legacy_functions[legacy_api])
+    monkeypatch.setitem(sys.modules, "lance_cuvs", backend)
+    with pytest.raises(ImportError, match="Upgrade 'pylance-cuvs'.*'dataset_version'"):
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+
+
+def test_create_index_cuvs_propagates_backend_type_error(tmp_path, monkeypatch):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    backend_error = TypeError("backend failed while processing training options")
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(
+            train_ivf_pq=Mock(side_effect=backend_error), build_ivf_pq_artifact=Mock()
+        ),
+    )
+    with pytest.raises(TypeError) as exc:
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+    assert exc.value is backend_error
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"fragment_ids": [0]}, "requires a whole-dataset build"),
+        ({"train": False}, "requires train=True"),
+        ({"index_file_version": "legacy"}, "requires index_file_version='V3'"),
+        ({"retrain": True}, "requires retrain=False"),
+        ({"precomputed_partition_dataset": "supplied"}, "precomputed inputs"),
+        ({"precomputed_partition_artifact_uri": "supplied"}, "precomputed inputs"),
+        ({"precomputed_shuffle_buffers": ["supplied"]}, "precomputed inputs"),
+    ],
+)
+def test_create_index_cuvs_rejects_incompatible_inputs(
+    tmp_path, monkeypatch, options, message
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    monkeypatch.setitem(sys.modules, "lance_cuvs", None)
+    with pytest.raises(ValueError, match=message):
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            accelerator="cuvs",
+            num_partitions=2,
+            num_sub_vectors=4,
+            **options,
+        )
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"retrain": True}, "cannot be used with retrain=true"),
+        ({"precomputed_partitions_file": "partitions.lance"}, "are mutually exclusive"),
+    ],
+)
+def test_create_index_rejects_incompatible_partition_artifact(
+    tmp_path, options, message
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path / "vectors")
+    training = _fake_cuvs_training(num_bits=8)
+    with pytest.raises(ValueError, match=message):
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            num_partitions=2,
+            num_sub_vectors=4,
+            ivf_centroids=training.ivf_centroids(),
+            pq_codebook=training.pq_codebook(),
+            precomputed_partition_artifact_uri=str(tmp_path / "artifact"),
+            **options,
+        )
 
 
 def test_use_index(dataset, tmp_path):
@@ -1898,6 +2372,145 @@ def test_create_ivf_sq_index(dataset, tmp_path):
     assert ann_ds.describe_indices()[0].field_names == ["vector"]
 
 
+@pytest.mark.parametrize("index_type", ["IVF_SQ", "IVF_HNSW_SQ"])
+@pytest.mark.parametrize("metric", ["L2", "cosine", "dot"])
+@pytest.mark.parametrize("factor", [1, 3])
+@pytest.mark.parametrize("exact_refine", [False, True])
+def test_sq_quantized_refinement(index_type, metric, factor, exact_refine):
+    rng = np.random.default_rng(42)
+    mat = rng.standard_normal((64, 8)).astype(np.float32)
+    table = vec_to_table(data=mat).append_column("id", pa.array(range(64)))
+    ds = lance.write_dataset(table, "memory://", max_rows_per_file=32)
+    ds.create_index(
+        "vector",
+        index_type=index_type,
+        metric=metric,
+        num_partitions=2,
+        max_iters=2,
+        m=4,
+        ef_construction=16,
+    )
+    nearest = {
+        "column": "vector",
+        "q": mat[5],
+        "k": 5,
+        "metric": metric,
+        "nprobes": 2,
+        "ef": 64,
+    }
+    truth = ds.to_table(nearest={**nearest, "use_index": False}, columns=["id"])
+    native = ds.to_table(nearest=nearest, columns=["id"])
+    options = {**nearest, "quantized_refine_factor": factor}
+    if exact_refine:
+        options["refine_factor"] = 2
+    result = ds.to_table(nearest=options, columns=["id"])
+    expected = truth if exact_refine else native
+    assert result["id"].to_pylist() == expected["id"].to_pylist()
+    np.testing.assert_allclose(result["_distance"], expected["_distance"], atol=1e-6)
+    assert len(set(result["id"].to_pylist()) & set(truth["id"].to_pylist())) / 5 >= 0.5
+
+    # SQ bounds and selective filters keep native search semantics.
+    lower = result["_distance"][1].as_py()
+    bounded = ds.to_table(
+        nearest={**options, "distance_range": (lower, None)},
+        filter="id % 3 = 0",
+        prefilter=True,
+        columns=["id"],
+    )
+    assert all(value >= lower for value in bounded["_distance"].to_pylist())
+    assert all(value % 3 == 0 for value in bounded["id"].to_pylist())
+
+
+@pytest.mark.parametrize("index_type", ["IVF_SQ", "IVF_HNSW_SQ"])
+def test_sq_quantized_refinement_invalid_rows_and_fallback(index_type):
+    rng = np.random.default_rng(7)
+    mat = rng.standard_normal((32, 8)).astype(np.float32)
+    vectors = mat.tolist() + [None, [float("nan")] * 8, [float("inf")] * 8]
+    table = pa.table(
+        {
+            "vector": pa.array(vectors, type=pa.list_(pa.float32(), 8)),
+            "id": range(len(vectors)),
+        }
+    )
+    ds = lance.write_dataset(table, "memory://", max_rows_per_file=16)
+    ds.create_index(
+        "vector",
+        index_type=index_type,
+        num_partitions=2,
+        max_iters=2,
+        m=4,
+        ef_construction=16,
+    )
+    nearest = {
+        "column": "vector",
+        "q": mat[0],
+        "k": 5,
+        "nprobes": 2,
+        "quantized_refine_factor": 2,
+    }
+    result = ds.to_table(nearest=nearest, columns=["id"])
+    assert result.num_rows == 5
+    assert set(result["id"].to_pylist()).issubset(set(range(32)))
+    assert np.isfinite(result["_distance"].to_numpy()).all()
+    ds.delete("id = 0")
+    assert 0 not in ds.to_table(nearest=nearest, columns=["id"])["id"].to_pylist()
+
+    append = pa.table(
+        {
+            "vector": pa.array([mat[0].tolist()], type=pa.list_(pa.float32(), 8)),
+            "id": [35],
+        }
+    )
+    ds = lance.write_dataset(append, ds, mode="append")
+    result = ds.to_table(nearest=nearest, columns=["id"])
+    assert result["id"][0].as_py() == 35
+    exact = ds.to_table(nearest={**nearest, "refine_factor": 2}, columns=["id"])
+    assert exact["id"][0].as_py() == 35
+    assert exact["_distance"][0].as_py() == 0.0
+
+
+@pytest.mark.parametrize("index_type", ["IVF_SQ", "IVF_HNSW_SQ"])
+@pytest.mark.parametrize("rows", [[], [None] * 4])
+def test_sq_quantized_refinement_empty(index_type, rows):
+    ds = lance.write_dataset(
+        pa.table({"vector": pa.array(rows, type=pa.list_(pa.float32(), 8))}),
+        "memory://",
+    )
+    ds.create_index("vector", index_type=index_type, num_partitions=1)
+    nearest = {
+        "column": "vector",
+        "q": [0.5] * 8,
+        "k": 5,
+        "quantized_refine_factor": 2,
+    }
+    result = ds.to_table(nearest=nearest)
+    assert result.num_rows == 0
+    segment = ds.describe_indices()[0].segments[0].uuid
+    selected = ds.scanner(index_segments=[segment], nearest=nearest).to_table()
+    assert selected.num_rows == 0
+
+
+def test_sq_quantized_refinement_validates_ef():
+    mat = np.random.default_rng(42).standard_normal((32, 8)).astype(np.float32)
+    ds = lance.write_dataset(vec_to_table(data=mat), "memory://")
+    ds.create_index(
+        "vector", index_type="IVF_HNSW_SQ", num_partitions=1, m=4, ef_construction=16
+    )
+    nearest = {
+        "column": "vector",
+        "q": mat[0],
+        "k": 5,
+        "quantized_refine_factor": 3,
+        "ef": 14,
+    }
+    with pytest.raises((ValueError, OSError), match="ef=14, candidate_count=15"):
+        ds.to_table(nearest=nearest)
+    nearest["ef"] = 15
+    assert ds.to_table(nearest=nearest).num_rows == 5
+    with pytest.raises((ValueError, OSError), match="candidate_count=30"):
+        ds.to_table(nearest={**nearest, "refine_factor": 2})
+
+
 def test_create_ivf_rq_index():
     ds = lance.write_dataset(create_table(), "memory://")
     ds = ds.create_index(
@@ -2077,7 +2690,7 @@ def test_create_ivf_rq_mostly_null():
     assert result.num_rows == 10
 
 
-def test_multivec_ann(indexed_multivec_dataset: lance.LanceDataset, monkeypatch):
+def test_multivec_ann(indexed_multivec_dataset: lance.LanceDataset):
     rng = np.random.default_rng(42)
     query = rng.random((5, 128))
     results = indexed_multivec_dataset.scanner(
@@ -2121,20 +2734,6 @@ def test_multivec_ann(indexed_multivec_dataset: lance.LanceDataset, monkeypatch)
             == doubled_results["_distance"][i].as_py()
         )
 
-    # Multivector routing uses Auto's configuration, including with refinement.
-    with monkeypatch.context() as overrides:
-        overrides.setenv("LANCE_AUTO_PROBE_MARGIN", "invalid")
-        for refine_factor in (None, 2):
-            with pytest.raises(pa.ArrowInvalid, match="LANCE_AUTO_PROBE_MARGIN"):
-                indexed_multivec_dataset.to_table(
-                    nearest={
-                        "column": "vector",
-                        "q": query,
-                        "k": 100,
-                        "refine_factor": refine_factor,
-                    }
-                )
-
     # query with a vector that dim not match
     query = rng.random(256)
     with pytest.raises(ValueError, match="does not match index column size"):
@@ -2148,6 +2747,49 @@ def test_multivec_ann(indexed_multivec_dataset: lance.LanceDataset, monkeypatch)
         indexed_multivec_dataset.to_table(
             nearest={"column": "vector", "q": query, "k": 100}
         )
+
+
+def test_multivec_warp(indexed_multivec_dataset: lance.LanceDataset):
+    rng = np.random.default_rng(42)
+    query = rng.random((5, 128))
+    nearest = {"column": "vector", "q": query, "k": 100, "nprobes": 1}
+    plan = indexed_multivec_dataset.scanner(nearest=nearest).explain_plan()
+    assert "Warp: k=100, nprobes=1, imputation_rank=default" in plan
+
+    nearest["warp_imputation_rank"] = 500
+    plan = indexed_multivec_dataset.scanner(nearest=nearest).explain_plan()
+    assert "Warp: k=100, nprobes=1, imputation_rank=500" in plan
+
+    results = indexed_multivec_dataset.to_table(columns=["id"], nearest=nearest)
+    assert results.num_rows == 100
+    ground_truth = indexed_multivec_dataset.to_table(
+        columns=["id"],
+        nearest={"column": "vector", "q": query, "k": 100, "use_index": False},
+    )
+    actual_ids = set(results["id"].to_pylist())
+    expected_ids = set(ground_truth["id"].to_pylist())
+    assert len(actual_ids & expected_ids) / len(expected_ids) >= 0.5
+
+
+def test_multivec_falls_back_to_xtr(tmp_path: Path, monkeypatch):
+    rng = np.random.default_rng(42)
+    vector_type = pa.list_(pa.list_(pa.float32(), 8))
+    vectors = [rng.random((3, 8)).tolist() for _ in range(300)]
+    table = pa.table({"id": range(300), "vector": pa.array(vectors, type=vector_type)})
+    dataset = lance.write_dataset(table, tmp_path / "hnsw_multivec.lance")
+    dataset.create_index(
+        "vector", index_type="IVF_HNSW_SQ", metric="cosine", num_partitions=2
+    )
+    nearest = {"column": "vector", "q": rng.random((2, 8)), "k": 10}
+    assert "Warp:" not in dataset.scanner(nearest=nearest).explain_plan()
+    assert dataset.to_table(nearest=nearest).num_rows == 10
+
+    # XTR's per-token routing uses Auto's configuration, including with
+    # refinement.
+    monkeypatch.setenv("LANCE_AUTO_PROBE_MARGIN", "invalid")
+    for refine_factor in (None, 2):
+        with pytest.raises(pa.ArrowInvalid, match="LANCE_AUTO_PROBE_MARGIN"):
+            dataset.to_table(nearest={**nearest, "refine_factor": refine_factor})
 
 
 def test_multivec_search_paths(tmp_path: Path):
@@ -3012,6 +3654,47 @@ def test_optimize_indices(indexed_dataset):
     assert stats["num_indices"] == 2
 
 
+@pytest.mark.parametrize(
+    "num_indices_to_merge, enable_partition_rebalancing, expect_split, num_indices",
+    [
+        (1, None, False, 1),
+        (1, True, True, 1),
+        # An append keeps its delta segment unless a partition needs a split.
+        (0, None, False, 2),
+        (0, True, True, 1),
+    ],
+)
+def test_optimize_indices_partition_rebalancing_with_merge_count(
+    tmp_path,
+    num_indices_to_merge,
+    enable_partition_rebalancing,
+    expect_split,
+    num_indices,
+):
+    rng = np.random.default_rng(42)
+    dataset = lance.write_dataset(
+        vec_to_table(rng.standard_normal((400, 8), dtype=np.float32)), tmp_path
+    )
+    # 400 rows at 200 per partition: two partitions, split above 800 rows.
+    dataset = dataset.create_index(
+        "vector", index_type="IVF_FLAT", target_partition_size=200
+    )
+    dataset = lance.write_dataset(
+        vec_to_table(rng.standard_normal((2000, 8), dtype=np.float32)),
+        dataset.uri,
+        mode="append",
+    )
+
+    dataset.optimize.optimize_indices(
+        num_indices_to_merge=num_indices_to_merge,
+        enable_partition_rebalancing=enable_partition_rebalancing,
+    )
+    stats = dataset.stats.index_stats("vector_idx")
+    assert stats["num_indices"] == num_indices
+    num_partitions = stats["indices"][0]["num_partitions"]
+    assert (num_partitions > 2) == expect_split, num_partitions
+
+
 @pytest.mark.parametrize("enable_stable_row_ids", [False, True])
 def test_segment_ownership_filter_precedes_partition_topk(
     tmp_path, enable_stable_row_ids
@@ -3271,6 +3954,7 @@ def test_drop_indices(indexed_dataset):
 def test_read_partition(indexed_dataset):
     idx_name = indexed_dataset.describe_indices()[0].name
     reader = VectorIndexReader(indexed_dataset, idx_name)
+    assert reader.num_partitions() == 4
 
     num_rows = indexed_dataset.count_rows()
     row_sum = 0
@@ -3420,7 +4104,7 @@ def test_vector_search_effort(
         )
     if effort == 1:
         assert actual == ds.to_table(columns=["id"], nearest={**nearest, "nprobes": 16})
-    # Batch queries use the same effort on every per-query search.
+    # Batch queries use the same effort for every query.
     batch_stats = []
     batch = ds.scanner(
         columns=["id"],
@@ -3433,7 +4117,11 @@ def test_vector_search_effort(
         scan_stats_callback=batch_stats.append,
     ).to_table()
     assert batch["id"].to_pylist() == actual["id"].to_pylist() * 2
-    assert batch_stats[0].all_counts["partitions_searched"] == probes * 2
+    # IVF_FLAT shares one scan across the batch, so the two identical queries
+    # load each partition once. Adaptive IVF_RQ searches each query separately.
+    shared_scan = index_type == "IVF_FLAT"
+    batch_probes = probes if shared_scan else probes * 2
+    assert batch_stats[0].all_counts["partitions_searched"] == batch_probes
     if metric == "l2" and index_type == "IVF_FLAT":
         captured.clear()
         ds.create_scalar_index("text", "INVERTED")
@@ -3647,6 +4335,51 @@ def test_vector_index_invalid_approx_mode(indexed_dataset):
         )
 
 
+@pytest.mark.parametrize("rq_graph_scoring", ["multi_bit", "one_bit_rerank"])
+def test_ivf_hnsw_rq_graph_scoring(tmp_path, rq_graph_scoring):
+    rng = np.random.default_rng(7)
+    vectors = rng.standard_normal((256, 32), dtype=np.float32)
+    ds = lance.write_dataset(vec_to_table(data=vectors), tmp_path)
+    ds = ds.create_index(
+        "vector",
+        index_type="IVF_HNSW_RQ",
+        num_partitions=2,
+        num_bits=5,
+        max_iters=2,
+        sample_rate=2,
+    )
+    k = 10
+    recalls = []
+    for q in vectors[:8]:
+        expected = np.argsort(np.linalg.norm(vectors - q, axis=1))[:k]
+        result = ds.to_table(
+            nearest={
+                "column": "vector",
+                "q": q,
+                "k": k,
+                "nprobes": 2,
+                "rq_graph_scoring": rq_graph_scoring,
+            },
+            with_row_id=True,
+        )
+        assert len(result) == k
+        found = set(result["_rowid"].to_pylist())
+        recalls.append(len(found & set(expected.tolist())) / k)
+    assert np.mean(recalls) >= 0.5
+
+
+def test_vector_index_invalid_rq_graph_scoring(indexed_dataset):
+    with pytest.raises(ValueError, match="rq_graph_scoring"):
+        indexed_dataset.scanner(
+            nearest={
+                "column": "vector",
+                "q": np.random.randn(128),
+                "k": 10,
+                "rq_graph_scoring": "two_bit",
+            }
+        )
+
+
 def test_vector_index_invalid_quantized_refine_factor(indexed_dataset):
     with pytest.raises(ValueError, match="Quantized refine factor"):
         indexed_dataset.scanner(
@@ -3655,6 +4388,16 @@ def test_vector_index_invalid_quantized_refine_factor(indexed_dataset):
                 "q": np.random.randn(128),
                 "k": 10,
                 "quantized_refine_factor": 0,
+            }
+        )
+
+    with pytest.raises(ValueError, match="IVF_SQ, or IVF_HNSW_SQ"):
+        indexed_dataset.to_table(
+            nearest={
+                "column": "vector",
+                "q": np.zeros(128),
+                "k": 5,
+                "quantized_refine_factor": 2,
             }
         )
 
@@ -3695,6 +4438,17 @@ def test_nearest_preserves_existing_positional_arguments(dataset):
         .to_table()
     )
     assert actual == expected
+
+    # New options are appended, so positional refinement arguments keep binding.
+    parameters = list(inspect.signature(ScannerBuilder.nearest).parameters)
+    assert parameters[parameters.index("quantized_refine_factor") :] == [
+        "quantized_refine_factor",
+        "refine_column",
+        "refine_q",
+        "refine_metric",
+        "warp_imputation_rank",
+        "rq_graph_scoring",
+    ]
 
 
 def test_knn_deleted_rows(tmp_path):
@@ -4529,10 +5283,35 @@ def test_distributed_ivf_rq_shared_rotation(tmp_path):
     )
 
     merged = ds.merge_existing_index_segments([first, second])
+    merged_files = {f.path: f for f in (merged.files or [])}
+    for name in ("index.idx", "auxiliary.idx"):
+        assert name in merged_files
+        assert merged_files[name].file_metadata_size_bytes is not None
+        assert (
+            0
+            < merged_files[name].file_metadata_size_bytes
+            <= merged_files[name].size_bytes
+        )
+
     ds = ds.commit_existing_index_segments("vector_idx", "vector", [merged])
 
+    reopened = lance.dataset(ds.uri)
+    committed_txn = reopened.get_transactions(1)[0]
+    assert committed_txn is not None and committed_txn.operation is not None
+    committed_indices = [
+        idx for idx in committed_txn.operation.new_indices if idx.name == "vector_idx"
+    ]
+    assert len(committed_indices) == 1
+    committed_files = {f.path: f for f in (committed_indices[0].files or [])}
+    for name in ("index.idx", "auxiliary.idx"):
+        assert name in committed_files
+        assert (
+            committed_files[name].file_metadata_size_bytes
+            == merged_files[name].file_metadata_size_bytes
+        )
+
     q = np.random.rand(dim).astype(np.float32)
-    results = ds.to_table(nearest={"column": "vector", "q": q, "k": 5})
+    results = reopened.to_table(nearest={"column": "vector", "q": q, "k": 5})
     assert 0 < len(results) <= 5
 
 
@@ -4667,6 +5446,45 @@ def test_distributed_ivf_pq_order_invariance(tmp_path: Path):
     assert ids_12 == ids_21
     for a, b in zip(dists_12, dists_21):
         assert np.allclose(a, b, atol=1e-6)
+
+
+def test_distributed_ivf_pq_dot_with_prepared_codebook(tmp_path):
+    # Dot IVF_PQ encodes raw vectors with their nearest (L2) codewords, so a
+    # prepared codebook must be trained without IVF residuals and applied with L2.
+    # Data away from the origin makes either mistake drop recall far below the
+    # single-node build.
+    rng = np.random.default_rng(0)
+    data = rng.uniform(0.5, 1.5, (4000, 8)).astype(np.float32)
+    queries = rng.uniform(-0.5, 0.5, (20, 8)).astype(np.float32)
+    table = pa.table(
+        {
+            "id": np.arange(len(data)),
+            "vector": pa.FixedSizeListArray.from_arrays(pa.array(data.ravel()), 8),
+        }
+    )
+    params = {"metric": "dot", "num_partitions": 4, "num_sub_vectors": 4}
+
+    single = lance.write_dataset(table, tmp_path / "single", max_rows_per_file=1000)
+    single.create_index("vector", "IVF_PQ", **params)
+
+    dist = lance.write_dataset(table, tmp_path / "dist", max_rows_per_file=1000)
+    pre = IndicesBuilder(dist, "vector").prepare_global_ivf_pq(
+        4, 4, distance_type="dot", sample_rate=15
+    )
+    dist = build_distributed_vector_index(dist, "vector", **pre, **params)
+
+    def recall(ds):
+        hits = 0
+        for q in queries:
+            nearest = {"column": "vector", "q": q, "k": 10, "nprobes": 4}
+            ids = ds.to_table(columns=["id"], nearest=nearest)["id"].to_numpy()
+            hits += np.isin(ids, np.argsort(-(data @ q))[:10]).sum()
+        return hits / (10 * len(queries))
+
+    single_recall, dist_recall = recall(single), recall(dist)
+    assert dist_recall >= max(0.5, single_recall - 0.1), (
+        f"distributed recall {dist_recall:.3f} vs single-node {single_recall:.3f}"
+    )
 
 
 @pytest.mark.parametrize("prefilter", [True, False])
@@ -4873,3 +5691,240 @@ def test_fts_filter_vector_search(tmp_path):
 
     with pytest.raises(ValueError):
         scanner.to_table()
+
+
+def test_scanner_hnsw_uses_loaded_partition_beam(tmp_path):
+    import re
+    import subprocess
+    import sys
+
+    path = tmp_path / "hnsw.lance"
+    values = np.random.default_rng(42).standard_normal((128, 8)).astype("float32")
+    vectors = pa.FixedSizeListArray.from_arrays(values.ravel(), 8)
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(values)), "vector": vectors}), path
+    )
+    ds.create_index("vector", "IVF_HNSW_SQ", num_partitions=1)
+    ds.create_scalar_index("id", "BTREE")
+
+    # Trace the resolved native beam. Results alone can be identical at both beams.
+    trace = tmp_path / "trace.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import lance
+from lance.tracing import trace_to_chrome
+
+ds = lance.dataset(sys.argv[1])
+trace_to_chrome(file=sys.argv[2])
+nearest = {"column": "vector", "q": [0.0] * 8, "k": 10, "nprobes": 1}
+for options in ({}, {"ef": 32, "search_effort": 1.0}):
+    scan = ds.scanner(nearest={**nearest, **options}, filter="id < 64", prefilter=True)
+    assert scan.to_table().num_rows == 10
+""",
+            str(path),
+            str(trace),
+        ],
+        check=True,
+        env={**os.environ, "LANCE_TRACING": "debug"},
+    )
+    searches = [
+        event["args"]["params"]
+        for event in json.loads(trace.read_text())
+        if event.get("cat") == "lance_index::vector::hnsw::builder"
+        and event.get("name") == "search"
+        and event.get("ph") == "b"
+    ]
+    # The default beam can hold all 128 graph nodes. Explicit ef wins at any effort.
+    beams = [int(re.search(r"\bef: (\d+)", params)[1]) for params in searches]
+    assert beams == [128, 32]
+
+
+def test_hnsw_sparse_filter_bounds_distance_work(tmp_path):
+    ids = np.arange(4096)
+    values = np.repeat(ids.astype("float32"), 8)
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": ids,
+                "keep": ids % 32 == 0,
+                "vector": pa.FixedSizeListArray.from_arrays(values, 8),
+            }
+        ),
+        tmp_path / "sparse-hnsw.lance",
+    )
+    ds.create_index("vector", "IVF_HNSW_SQ", num_partitions=1, m=4)
+    ds.delete("id = 0")
+    passing = np.count_nonzero((ids % 32 == 0) & (ids != 0))
+
+    for mode in ("normal", "fast"):
+        stats = []
+        scan = ds.scanner(
+            columns=["id"],
+            nearest={
+                "column": "vector",
+                "q": [0.0] * 8,
+                "k": 4,
+                "ef": 8,
+                "nprobes": 1,
+                "approx_mode": mode,
+            },
+            filter="keep",
+            prefilter=True,
+            scan_stats_callback=stats.append,
+        )
+        assert scan.to_table()["id"].to_pylist() == [32, 64, 96, 128]
+        assert stats[0].all_counts["partitions_searched"] == 1
+        # The index scores the passing SQ codes and can also score its centroid.
+        assert passing <= stats[0].index_comparisons <= passing + 1
+
+
+def test_index_scan_statistics_candidates_and_snapshot(tmp_path):
+    centroids = np.eye(2, dtype=np.float32)
+    vectors = np.repeat(centroids, [5, 3], axis=0)
+    values = pa.array(vectors.ravel())
+    vectors = pa.FixedSizeListArray.from_arrays(
+        values, 2, mask=pa.array([False, True, False, False, False, True, False, False])
+    )
+    table = pa.table({"vector": vectors, "id": np.arange(8)})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=4)
+    for metric in ("l2", "cosine"):
+        dataset.create_index(
+            "vector",
+            "IVF_FLAT",
+            name=f"vector_{metric}",
+            metric=metric,
+            num_partitions=2,
+            ivf_centroids=centroids,
+        )
+    prior = lance.dataset(tmp_path, version=dataset.version)
+    dataset.delete("id = 0")
+    dataset = lance.write_dataset(table.slice(6), dataset.uri, mode="append")
+
+    l2 = dataset.index_scan_statistics("vector_l2")
+    cosine = dataset.index_scan_statistics("vector_cosine", include_segment_stats=True)
+    assert isinstance(l2, IndexScanStatistics)
+    assert l2.dataset_version == cosine.dataset_version == dataset.version
+    assert l2.fragment_count == cosine.fragment_count == 3
+    assert l2.live_rows == cosine.live_rows == 9
+    assert l2.deleted_rows == cosine.deleted_rows == 1
+    assert l2.total_data_bytes == cosine.total_data_bytes > 0
+    assert l2.coverage.covered_fragment_count == 2
+    assert list(l2.coverage.uncovered_fragment_ids) == [2]
+    assert l2.coverage.uncovered_fragment_live_rows == 2
+    assert cosine.coverage.covered_fragment_live_rows == 7
+    assert l2.metric_type == "l2"
+    assert cosine.metric_type == "cosine"
+    assert l2.segments[0].uuid != cosine.segments[0].uuid
+    assert isinstance(uuid.UUID(cosine.segments[0].uuid), uuid.UUID)
+    assert l2.segments[0].ivf is None
+    assert cosine.segments[0].base_id is None
+    assert cosine.segments[0].ivf.num_partitions == 2
+    assert cosine.segments[0].ivf.partition_entry_counts == [4, 2]
+    assert cosine.segments[0].ivf.indexed_vector_entries == 6
+    assert cosine.coverage.missing_live_rows is None
+
+    gaps = dataset.index_scan_statistics("vector_l2", include_coverage_gaps=True)
+    assert gaps.coverage.missing_live_rows == 0
+    assert gaps.segments[0].ivf is None
+    batch = dataset.index_scan_statistics_many(
+        ["vector_cosine", "vector_l2", "vector_cosine"],
+        include_segment_stats=True,
+        include_partition_bytes=True,
+        include_coverage_gaps=True,
+    )
+    assert [stats.index_name for stats in batch] == [
+        "vector_cosine",
+        "vector_l2",
+        "vector_cosine",
+    ]
+    assert [stats.coverage.missing_live_rows for stats in batch] == [0, 0, 0]
+
+    prior_stats = prior.index_scan_statistics("vector_cosine")
+    assert prior_stats.dataset_version == prior.version
+    assert prior_stats.live_rows == 8
+    assert prior_stats.deleted_rows == 0
+    assert len(prior_stats.coverage.uncovered_fragment_ids) == 0
+    assert prior_stats.coverage.uncovered_data_bytes == 0
+    assert prior_stats.segments[0].uuid == cosine.segments[0].uuid
+    assert prior_stats.details == cosine.details
+    with pytest.raises(AttributeError):
+        setattr(l2, "live_rows", 100)
+    with pytest.raises(KeyError, match="missing_index"):
+        dataset.index_scan_statistics("missing_index")
+
+
+def test_index_scan_statistics_hnsw_partitions(tmp_path):
+    centroids = np.array([[1, 0], [0, 1], [-1, 0]], dtype=np.float32)
+    vectors = np.repeat(centroids, [32, 1, 0], axis=0)
+    ds = lance.write_dataset(vec_to_table(data=vectors), tmp_path, max_rows_per_file=16)
+    ds.create_index(
+        "vector",
+        "IVF_HNSW_FLAT",
+        num_partitions=3,
+        ivf_centroids=centroids,
+        m=4,
+        ef_construction=16,
+    )
+    assert ds.index_scan_statistics("vector_idx").segments[0].hnsw is None
+
+    segment = ds.index_scan_statistics("vector_idx", include_hnsw_stats=True).segments[
+        0
+    ]
+    assert segment.ivf is None
+    graphs = segment.hnsw.partitions
+    assert list(graphs) == [0, 1, 2]
+    assert [graph.num_nodes for graph in graphs.values()] == [32, 1, 0]
+    assert graphs[0].num_levels > 1
+    assert graphs[0].max_level == graphs[0].num_levels - 1
+    assert graphs[2].num_levels == 0
+    assert graphs[2].max_level is None
+
+    batch = ds.index_scan_statistics_many(
+        ["vector_idx", "vector_idx"], include_hnsw_stats=True
+    )
+    assert len(batch) == 2
+    for stats in batch:
+        assert [
+            graph.num_nodes for graph in stats.segments[0].hnsw.partitions.values()
+        ] == [
+            32,
+            1,
+            0,
+        ]
+
+
+@pytest.mark.parametrize("entry_counts", [(8, 0), (5, 3)], ids=["owned", "shared"])
+def test_index_scan_statistics_ivf_partition_bytes(tmp_path, entry_counts):
+    centroids = np.eye(2, dtype=np.float32)
+    vectors = np.repeat(centroids, entry_counts, axis=0)
+    dataset = lance.write_dataset(
+        vec_to_table(data=vectors), tmp_path, data_storage_version="2.2"
+    )
+    dataset.create_index(
+        "vector", "IVF_FLAT", num_partitions=2, ivf_centroids=centroids
+    )
+    with pytest.raises(ValueError, match="requires include_segment_stats"):
+        dataset.index_scan_statistics("vector_idx", include_partition_bytes=True)
+    with pytest.raises(ValueError, match="requires include_segment_stats"):
+        dataset.index_scan_statistics_many([], include_partition_bytes=True)
+
+    baseline = dataset.index_scan_statistics("vector_idx", include_segment_stats=True)
+    assert baseline.segments[0].ivf.partition_bytes is None
+    results = dataset.index_scan_statistics_many(
+        ["vector_idx", "vector_idx"],
+        include_segment_stats=True,
+        include_partition_bytes=True,
+    )
+    assert len(results) == 2
+    for stats in results:
+        ivf = stats.segments[0].ivf
+        assert ivf.partition_entry_counts == list(entry_counts)
+        if entry_counts[1] == 0:
+            assert ivf.partition_bytes[0] > 0
+            assert ivf.partition_bytes[1] == 0
+        else:
+            assert ivf.partition_bytes is None

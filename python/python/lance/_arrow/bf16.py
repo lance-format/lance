@@ -7,6 +7,7 @@ from typing import Any, Optional, Union
 
 import pyarrow as pa
 
+from lance.dependencies import _PANDAS_AVAILABLE
 from lance.dependencies import numpy as np
 
 from ..lance import BFloat16
@@ -44,8 +45,11 @@ class BFloat16Array(pa.ExtensionArray):
 
         from ml_dtypes import bfloat16
 
-        buffer = self.storage.buffers()[1]
-        array = np.frombuffer(buffer, dtype=bfloat16)
+        storage = self.storage
+        buffer = storage.buffers()[1]
+        array = np.frombuffer(
+            buffer, dtype=bfloat16, count=len(storage), offset=storage.offset * 2
+        )
 
         return array
 
@@ -120,18 +124,21 @@ class BFloat16Type(pa.ExtensionType):
         return BFloat16Scalar
 
     def to_pandas_dtype(self):
+        if not _PANDAS_AVAILABLE:
+            raise ModuleNotFoundError(
+                "BFloat16Type.to_pandas_dtype requires the 'pandas' module to be "
+                "installed"
+            )
         return PandasBFloat16Type()
 
 
-try:
+if _PANDAS_AVAILABLE:
     from pandas.api.extensions import (
         ExtensionArray,
         ExtensionDtype,
         register_extension_dtype,
     )
-except ImportError:
-    pass
-else:
+
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
     class PandasBFloat16Type(ExtensionDtype):

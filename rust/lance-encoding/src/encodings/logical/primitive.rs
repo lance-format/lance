@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{any::Any, collections::VecDeque, fmt::Debug, ops::Range, sync::Arc, vec};
+use std::{
+    any::Any,
+    collections::VecDeque,
+    fmt::Debug,
+    ops::Range,
+    sync::{Arc, atomic::AtomicU64},
+    vec,
+};
 
 use crate::format::metadata::{self, CompressiveEncoding};
 use arrow_array::ArrayRef;
@@ -42,8 +49,10 @@ mod all_null;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
+mod repetition_index;
 mod structural_encoder;
 mod structure;
+mod wide_value_split;
 
 pub(crate) use all_null::LevelCodec;
 pub use all_null::{
@@ -51,11 +60,12 @@ pub use all_null::{
     SimpleAllNullPageDecoder, SimpleAllNullScheduler,
 };
 pub use field::{
-    StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
+    PageSchedulerPool, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
     StructuralPrimitiveFieldScheduler,
 };
+pub(crate) use field::{fixed_width_decoded_bytes, has_dictionary};
 pub use fullzip_decode::FullZipScheduler;
-pub use miniblock_decode::MiniBlockScheduler;
+pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
 pub use structural_encoder::{PrimitivePageEncoding, PrimitiveStructuralEncoder};
 
 const FILL_BYTE: u8 = 0xFE;
@@ -168,10 +178,18 @@ impl PageInitializationBuffers {
 
 /// A trait for figuring out how to schedule the data within
 /// a single page.
-trait StructuralPageScheduler: std::fmt::Debug + Send {
+trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
     /// Attach the reader's file-scoped cache for independently cached value data.
-    /// Legacy schedulers keep their existing initialization-only cache behavior.
-    fn set_cache(&mut self, _cache: Arc<LanceCache>) {}
+    /// Implementations that retain a handle must store a [`lance_core::cache::WeakLanceCache`]
+    /// so caching the page scheduler inside that same `LanceCache` cannot form a
+    /// strong reference cycle.
+    fn set_cache(&mut self, _cache: &Arc<LanceCache>) {}
+
+    /// Estimated heap + inline byte footprint of this page scheduler itself,
+    /// excluding [`CachedPageData`] (which is accounted separately).
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
 
     /// Whether this page requires initialized metadata before scheduling.
     fn needs_initialization(&self) -> bool {
@@ -219,6 +237,18 @@ trait StructuralPageScheduler: std::fmt::Debug + Send {
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>>;
+
+    /// Schedule ranges with an optional shared tile-fill budget across pages of
+    /// a single column read job. Schedulers that do not expand ranges into
+    /// cached value tiles delegate directly to [`Self::schedule_ranges`].
+    fn schedule_ranges_with_tile_budget(
+        &self,
+        ranges: &[Range<u64>],
+        io: &Arc<dyn EncodingsIo>,
+        _tile_fill_budget: Option<&Arc<AtomicU64>>,
+    ) -> Result<Vec<PageLoadTask>> {
+        self.schedule_ranges(ranges, io)
+    }
 
     /// Returns the values stored in the page, as an array of `data_type`.
     fn known_values(&self, _data_type: &DataType) -> Result<PageValues> {
@@ -419,7 +449,7 @@ impl CacheKey for PageDataCacheKey {
 //
 // Note: by "aligned to 8 bytes" we mean BOTH "aligned to 8 bytes from the start of
 // the page" and "aligned to 8 bytes from the start of the file."
-const MINIBLOCK_ALIGNMENT: usize = 8;
+pub(crate) const MINIBLOCK_ALIGNMENT: usize = 8;
 
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]

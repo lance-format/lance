@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{env, path::PathBuf};
@@ -31,8 +32,75 @@ pub use lance_tokenizer::Language;
 use lance_tokenizer::{
     AsciiFoldingFilter, CodeLexTokenizer, IcuTokenizer, LowerCaser, NgramTokenizer, RawTokenizer,
     RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter, TextAnalyzer, TextAnalyzerBuilder,
-    WhitespaceTokenizer, WordDelimiterFilter,
+    Token, TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer, WordDelimiterFilter,
 };
+
+/// Static optional token filter combinator that avoids per-layer `BoxTokenStream`
+/// allocations and virtual dispatch between filters in the tokenizer pipeline.
+#[derive(Clone)]
+struct OptionalFilter<F>(Option<F>);
+
+#[derive(Clone)]
+enum EitherTokenizer<T, U> {
+    Passthrough(T),
+    Filtered(U),
+}
+
+enum EitherTokenStream<A, B> {
+    Passthrough(A),
+    Filtered(B),
+}
+
+impl<A: TokenStream, B: TokenStream> TokenStream for EitherTokenStream<A, B> {
+    #[inline]
+    fn advance(&mut self) -> bool {
+        match self {
+            Self::Passthrough(stream) => stream.advance(),
+            Self::Filtered(stream) => stream.advance(),
+        }
+    }
+
+    #[inline]
+    fn token(&self) -> &Token {
+        match self {
+            Self::Passthrough(stream) => stream.token(),
+            Self::Filtered(stream) => stream.token(),
+        }
+    }
+
+    #[inline]
+    fn token_mut(&mut self) -> &mut Token {
+        match self {
+            Self::Passthrough(stream) => stream.token_mut(),
+            Self::Filtered(stream) => stream.token_mut(),
+        }
+    }
+}
+
+impl<T: Tokenizer, U: Tokenizer> Tokenizer for EitherTokenizer<T, U> {
+    type TokenStream<'a> = EitherTokenStream<T::TokenStream<'a>, U::TokenStream<'a>>;
+
+    #[inline]
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        match self {
+            Self::Passthrough(tokenizer) => {
+                EitherTokenStream::Passthrough(tokenizer.token_stream(text))
+            }
+            Self::Filtered(tokenizer) => EitherTokenStream::Filtered(tokenizer.token_stream(text)),
+        }
+    }
+}
+
+impl<F: TokenFilter> TokenFilter for OptionalFilter<F> {
+    type Tokenizer<T: Tokenizer> = EitherTokenizer<T, F::Tokenizer<T>>;
+
+    fn transform<T: Tokenizer>(self, tokenizer: T) -> Self::Tokenizer<T> {
+        match self.0 {
+            Some(filter) => EitherTokenizer::Filtered(filter.transform(tokenizer)),
+            None => EitherTokenizer::Passthrough(tokenizer),
+        }
+    }
+}
 
 /// Posting block size for indexes whose metadata predates configurable block sizes.
 ///
@@ -103,6 +171,9 @@ impl From<DocumentGranularity> for PbDocumentGranularity {
 /// Tokenizer configs
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct InvertedIndexParams {
+    /// Ordered top-level columns to carry as payload alongside the FTS postings.
+    #[serde(skip_serializing)]
+    pub covering_columns: Vec<String>,
     /// The logical document boundary used while creating an index.
     ///
     /// This is persisted in `InvertedIndexDetails`, not in the tokenizer
@@ -215,7 +286,8 @@ pub struct InvertedIndexParams {
     ///
     /// This is a build-time only parameter and is not persisted with the index.
     /// By default Lance uses roughly `num_cpus / 2` workers.
-    /// The effective worker count is clamped to `[1, num_cpus - 2]`.
+    /// The effective worker count is clamped to between 1 and the number of
+    /// compute threads (`num_cpus - 2` on 8 or more CPUs).
     #[serde(rename = "num_workers", skip_serializing, default)]
     pub(crate) num_workers: Option<usize>,
 
@@ -235,9 +307,21 @@ pub struct InvertedIndexParams {
     pub(crate) format_version: Option<InvertedListFormatVersion>,
 }
 
+impl DeepSizeOf for InvertedIndexParams {
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        // All remaining fields are inline scalars or enums.
+        self.lance_tokenizer.deep_size_of_children(context)
+            + self.covering_columns.deep_size_of_children(context)
+            + self.base_tokenizer.deep_size_of_children(context)
+            + self.custom_stop_words.deep_size_of_children(context)
+    }
+}
+
 // Unknown fields must remain ignored because these params are persisted across Lance versions.
 #[derive(Debug, Deserialize)]
 struct RawInvertedIndexParams {
+    #[serde(default)]
+    covering_columns: Vec<String>,
     // Input-only preset expanded before constructing normalized params.
     analyzer: Option<String>,
     document_granularity: Option<DocumentGranularity>,
@@ -310,25 +394,11 @@ impl RawInvertedIndexParams {
                 base_tokenizer
             )));
         }
-        if analyzer == "text"
-            && matches!(
-                (
-                    self.split_identifiers,
-                    self.split_on_numerics,
-                    self.preserve_original,
-                    self.index_operators,
-                ),
-                (Some(true), _, _, _)
-                    | (_, Some(true), _, _)
-                    | (_, _, Some(true), _)
-                    | (_, _, _, Some(true))
-            )
-        {
-            return Err(Error::invalid_input(
-                "code analyzer flags require analyzer='code'".to_string(),
-            ));
-        }
 
+        // Selecting the profile only chooses defaults here. The four
+        // code-only options are applied below and validated together after
+        // `analyzer` has been resolved into the persisted `base_tokenizer`;
+        // the input profile is kept only to make its diagnostic actionable.
         let mut params = match analyzer {
             "code" => InvertedIndexParams::code(),
             "text" => InvertedIndexParams::default(),
@@ -392,10 +462,11 @@ impl RawInvertedIndexParams {
         if let Some(index_operators) = self.index_operators {
             params.index_operators = index_operators;
         }
+        params.covering_columns = self.covering_columns;
         params.memory_limit_mb = self.memory_limit_mb;
         params.num_workers = self.num_workers;
         params.format_version = self.format_version;
-        params.validate()?;
+        params.validate(self.analyzer.as_deref())?;
         Ok(params)
     }
 }
@@ -498,7 +569,7 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
             .posting_format_version
             .map(|version| resolve_fts_format_version(Some(&version.to_string())))
             .transpose()?;
-        params.validate()?;
+        params.validate(None)?;
         Ok(params)
     }
 }
@@ -580,18 +651,21 @@ where
 fn resolve_creation_format_version(
     explicit: Option<InvertedListFormatVersion>,
     default: InvertedListFormatVersion,
-) -> Result<InvertedListFormatVersion> {
+) -> Result<(InvertedListFormatVersion, Option<String>)> {
     if let Some(format_version) = explicit {
-        return Ok(format_version);
+        return Ok((format_version, None));
     }
 
     match env::var(LANCE_FTS_FORMAT_VERSION_ENV_KEY) {
-        Ok(value) => resolve_fts_format_version(Some(&value)).map_err(|err| {
-            Error::invalid_input(format!(
-                "invalid {LANCE_FTS_FORMAT_VERSION_ENV_KEY} value {value:?}: {err}"
-            ))
-        }),
-        Err(env::VarError::NotPresent) => Ok(default),
+        Ok(value) => {
+            let format_version = resolve_fts_format_version(Some(&value)).map_err(|err| {
+                Error::invalid_input(format!(
+                    "invalid {LANCE_FTS_FORMAT_VERSION_ENV_KEY} value {value:?}: {err}"
+                ))
+            })?;
+            Ok((format_version, Some(value)))
+        }
+        Err(env::VarError::NotPresent) => Ok((default, None)),
         Err(env::VarError::NotUnicode(value)) => Err(Error::invalid_input(format!(
             "invalid {LANCE_FTS_FORMAT_VERSION_ENV_KEY} value {value:?}: expected UTF-8 value 1, 2, or 3"
         ))),
@@ -655,6 +729,7 @@ impl InvertedIndexParams {
             memory_limit_mb: None,
             num_workers: None,
             format_version: None,
+            covering_columns: Vec::new(),
         };
         match params.base_tokenizer.as_str() {
             "code" => params.apply_code_defaults(),
@@ -741,7 +816,13 @@ impl InvertedIndexParams {
     /// (`with_position`, `block_size`, worker/memory/format settings) are ignored:
     /// two columns can differ there yet still be safe to combine in a
     /// `combined_fields` (BM25F) query. Used by cross-field FTS validation.
-    pub(crate) fn same_tokenization(&self, other: &Self) -> bool {
+    ///
+    /// ```
+    /// use lance_index::scalar::InvertedIndexParams;
+    /// let params = InvertedIndexParams::default();
+    /// assert!(params.same_tokenization(&params.clone().with_position(false)));
+    /// ```
+    pub fn same_tokenization(&self, other: &Self) -> bool {
         // Destructure exhaustively so that adding a new field forces an explicit
         // decision here about whether it affects tokenization.
         let Self {
@@ -768,6 +849,7 @@ impl InvertedIndexParams {
             memory_limit_mb: _,
             num_workers: _,
             format_version: _,
+            covering_columns: _,
             // Decides what a document is, not how its text is tokenized. Cross-field
             // FTS checks it separately because it needs a different answer: the
             // blend is per row, so a list-element index is rejected outright rather
@@ -806,6 +888,12 @@ impl InvertedIndexParams {
     /// Return the logical FTS document boundary.
     pub fn get_document_granularity(&self) -> DocumentGranularity {
         self.document_granularity
+    }
+
+    /// Store the values of these top-level dataset columns alongside the inverted index.
+    pub fn with_covering_columns(mut self, columns: Vec<String>) -> Self {
+        self.covering_columns = columns;
+        self
     }
 
     /// Set the lexical tokenizer implementation.
@@ -974,7 +1062,8 @@ impl InvertedIndexParams {
     /// Set the number of workers to use for this build.
     ///
     /// By default Lance uses roughly `num_cpus / 2` workers.
-    /// The effective worker count is clamped to `[1, num_cpus - 2]`.
+    /// The effective worker count is clamped to between 1 and the number of
+    /// compute threads (`num_cpus - 2` on 8 or more CPUs).
     pub fn num_workers(mut self, num_workers: usize) -> Self {
         self.num_workers = Some(num_workers);
         self
@@ -1038,6 +1127,12 @@ impl InvertedIndexParams {
         let object = value
             .as_object_mut()
             .expect("inverted index params should serialize to a JSON object");
+        if !self.covering_columns.is_empty() {
+            object.insert(
+                "covering_columns".into(),
+                serde_json::to_value(&self.covering_columns)?,
+            );
+        }
         if let Some(memory_limit_mb) = self.memory_limit_mb {
             object.insert(
                 "memory_limit".to_string(),
@@ -1069,11 +1164,21 @@ impl InvertedIndexParams {
 
         let mut params: Self = serde_json::from_value(supplied)?;
         let default_format_version = params.resolved_format_version();
-        params.format_version = Some(resolve_creation_format_version(
-            params.format_version,
-            default_format_version,
-        )?);
-        params.validate_format_version()?;
+        let (format_version, env_value) =
+            resolve_creation_format_version(params.format_version, default_format_version)?;
+        params.format_version = Some(format_version);
+        params.validate_format_version().map_err(|mut err| {
+            if let Some(value) = env_value
+                && let Error::InvalidInput { source, .. } = &mut err
+            {
+                *source = format!(
+                    "{source}; {LANCE_FTS_FORMAT_VERSION_ENV_KEY}={value} selected this version; \
+                     pass format_version=3 or unset {LANCE_FTS_FORMAT_VERSION_ENV_KEY}"
+                )
+                .into();
+            }
+            err
+        })?;
         Ok(params)
     }
 
@@ -1093,6 +1198,11 @@ impl InvertedIndexParams {
     /// assert!(error.to_string().contains("set with_position=false"));
     /// ```
     pub fn validate_for_creation(&self) -> Result<()> {
+        if !self.covering_columns.is_empty() && self.document_granularity.is_list_element() {
+            return Err(Error::invalid_input(
+                "covering_columns requires row document granularity",
+            ));
+        }
         // The ngram tokenizer puts every token at position 0, so its positions
         // carry nothing a phrase query could use.
         if self.with_position && self.base_tokenizer == "ngram" {
@@ -1105,24 +1215,8 @@ impl InvertedIndexParams {
     }
 
     pub fn build(&self) -> Result<Box<dyn LanceTokenizer>> {
-        self.validate()?;
-        let mut builder = self.build_base_tokenizer()?;
-        if let Some(max_token_length) = self.max_token_length {
-            builder = builder.filter_dynamic(RemoveLongFilter::limit(max_token_length));
-        }
-        if self.lower_case {
-            builder = builder.filter_dynamic(LowerCaser);
-        }
-        if self.stem {
-            builder = builder.filter_dynamic(Stemmer::new(self.language));
-        }
-        if self.remove_stop_words {
-            builder = builder.filter_dynamic(self.stop_word_filter()?);
-        }
-        if self.ascii_folding {
-            builder = builder.filter_dynamic(AsciiFoldingFilter);
-        }
-        let tokenizer = builder.build();
+        self.validate(None)?;
+        let tokenizer = self.build_text_analyzer()?;
 
         match self.lance_tokenizer.as_deref() {
             Some("text") | None => {
@@ -1137,6 +1231,95 @@ impl InvertedIndexParams {
                 "unknown lance tokenizer {}",
                 self.lance_tokenizer.as_ref().unwrap()
             ))),
+        }
+    }
+
+    fn apply_standard_filters<T: lance_tokenizer::Tokenizer>(
+        &self,
+        base: T,
+    ) -> Result<TextAnalyzer> {
+        let stop_words = if self.remove_stop_words {
+            Some(self.stop_word_filter()?)
+        } else {
+            None
+        };
+        Ok(TextAnalyzer::builder(base)
+            .filter(OptionalFilter(
+                self.max_token_length.map(RemoveLongFilter::limit),
+            ))
+            .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
+            .filter(OptionalFilter(
+                self.stem.then(|| Stemmer::new(self.language)),
+            ))
+            .filter(OptionalFilter(stop_words))
+            .filter(OptionalFilter(
+                self.ascii_folding.then_some(AsciiFoldingFilter),
+            ))
+            .build())
+    }
+
+    fn build_text_analyzer(&self) -> Result<TextAnalyzer> {
+        match self.base_tokenizer.as_str() {
+            "simple" => self.apply_standard_filters(SimpleTokenizer::default()),
+            "whitespace" => self.apply_standard_filters(WhitespaceTokenizer::default()),
+            "raw" => self.apply_standard_filters(RawTokenizer::default()),
+            "code" => {
+                let base = CodeLexTokenizer::new(self.index_operators);
+                let delimiter = self.split_identifiers.then(|| {
+                    WordDelimiterFilter::new(self.preserve_original, self.split_on_numerics)
+                });
+                let stop_words = if self.remove_stop_words {
+                    Some(self.stop_word_filter()?)
+                } else {
+                    None
+                };
+                Ok(TextAnalyzer::builder(base)
+                    .filter(OptionalFilter(delimiter))
+                    .filter(OptionalFilter(
+                        self.max_token_length.map(RemoveLongFilter::limit),
+                    ))
+                    .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
+                    .filter(OptionalFilter(
+                        self.stem.then(|| Stemmer::new(self.language)),
+                    ))
+                    .filter(OptionalFilter(stop_words))
+                    .filter(OptionalFilter(
+                        self.ascii_folding.then_some(AsciiFoldingFilter),
+                    ))
+                    .build())
+            }
+            "icu" => self.apply_standard_filters(IcuTokenizer::default().into_streaming()),
+            "icu/split" => self.apply_standard_filters(
+                IcuTokenizer::default().with_simple_split().into_streaming(),
+            ),
+            "ngram" => {
+                let tokenizer = NgramTokenizer::new(
+                    self.min_ngram_length as usize,
+                    self.max_ngram_length as usize,
+                    self.prefix_only,
+                )
+                .map_err(|e| Error::invalid_input(e.to_string()))?;
+                self.apply_standard_filters(tokenizer)
+            }
+            _ => {
+                let mut builder = self.build_base_tokenizer()?;
+                if let Some(max_token_length) = self.max_token_length {
+                    builder = builder.filter_dynamic(RemoveLongFilter::limit(max_token_length));
+                }
+                if self.lower_case {
+                    builder = builder.filter_dynamic(LowerCaser);
+                }
+                if self.stem {
+                    builder = builder.filter_dynamic(Stemmer::new(self.language));
+                }
+                if self.remove_stop_words {
+                    builder = builder.filter_dynamic(self.stop_word_filter()?);
+                }
+                if self.ascii_folding {
+                    builder = builder.filter_dynamic(AsciiFoldingFilter);
+                }
+                Ok(builder.build())
+            }
         }
     }
 
@@ -1155,17 +1338,30 @@ impl InvertedIndexParams {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    fn has_code_analyzer_options(&self) -> bool {
+        self.split_identifiers
+            || self.split_on_numerics
+            || self.preserve_original
+            || self.index_operators
+    }
+
+    /// Validate normalized params. `explicit_analyzer` is the input-only JSON
+    /// profile when one was supplied, so the code-option diagnostic can name a
+    /// field the caller can actually change without creating a profile conflict.
+    fn validate(&self, explicit_analyzer: Option<&str>) -> Result<()> {
         validate_block_size(self.block_size)?;
-        if self.base_tokenizer != "code"
-            && (self.split_identifiers
-                || self.split_on_numerics
-                || self.preserve_original
-                || self.index_operators)
-        {
-            return Err(Error::invalid_input(
-                "code analyzer flags require base_tokenizer='code'".to_string(),
-            ));
+        // These four options change the code tokenizer's emitted stream, so no
+        // other analyzer can consume them. This is the one validation rule for
+        // JSON and builder callers, applied after `analyzer` has been resolved
+        // into the persisted `base_tokenizer`.
+        if self.base_tokenizer != "code" && self.has_code_analyzer_options() {
+            let required = match explicit_analyzer {
+                Some("text") => "analyzer='code'",
+                _ => "base_tokenizer='code'",
+            };
+            return Err(Error::invalid_input(format!(
+                "code analyzer flags require {required}"
+            )));
         }
         Ok(())
     }
@@ -1472,6 +1668,40 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("requires base_tokenizer='code'"));
+    }
+
+    #[rstest]
+    #[case::split_identifiers("split_identifiers")]
+    #[case::split_on_numerics("split_on_numerics")]
+    #[case::preserve_original("preserve_original")]
+    #[case::index_operators("index_operators")]
+    fn test_code_analyzer_options_require_code_base_tokenizer(#[case] option: &str) {
+        let mut value = serde_json::to_value(InvertedIndexParams::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert(option.to_string(), true.into());
+
+        let err = serde_json::from_value::<InvertedIndexParams>(value).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("code analyzer flags require base_tokenizer='code'"),
+            "unexpected error for {option}: {err}"
+        );
+    }
+
+    #[test]
+    fn test_explicit_text_analyzer_reports_the_analyzer_option() {
+        let err = serde_json::from_value::<InvertedIndexParams>(json!({
+            "analyzer": "text",
+            "split_identifiers": true
+        }))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("code analyzer flags require analyzer='code'"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

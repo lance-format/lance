@@ -957,6 +957,48 @@ impl ComplexAllNullPageDecoder {
 }
 
 impl StructuralPageDecoder for ComplexAllNullPageDecoder {
+    fn all_null_size(&self, num_rows: u64) -> Result<Option<crate::decoder::RepeatedSizeEstimate>> {
+        if num_rows == 0 {
+            return Ok(Some(crate::decoder::RepeatedSizeEstimate::default()));
+        }
+        let mut remaining = num_rows;
+        let mut cursor = self.rep_cursor;
+        let mut items = 0_u64;
+        for range in &self.ranges {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(range.end - range.start);
+            let levels = if let Some(rep) = &self.rep {
+                let start = rep.seek_row_start(&mut cursor, range.start, self.max_rep)?;
+                let end = rep.seek_row_start(&mut cursor, range.start + take, self.max_rep)?;
+                (end - start) as u64
+            } else {
+                take
+            };
+            // Empty/null lists also have a level, so this bounds every layer,
+            // not just the visible leaf slots counted during decoding.
+            items = items.checked_add(levels).ok_or_else(|| {
+                Error::not_supported("All-null repetition item count overflowed u64")
+            })?;
+            remaining -= take;
+        }
+        if remaining != 0 {
+            return Err(Error::invalid_input(format!(
+                "All-null byte planning requested {num_rows} rows but only {} are scheduled",
+                num_rows - remaining
+            )));
+        }
+        Ok(Some(crate::decoder::RepeatedSizeEstimate {
+            bytes: (self.def_meaning.len() as u64)
+                .checked_mul(64)
+                .ok_or_else(|| {
+                    Error::not_supported("All-null structural padding overflowed u64")
+                })?,
+            max_items: items.max(num_rows),
+        }))
+    }
+
     fn decoded_bytes(&self, _num_rows: u64) -> Result<u64> {
         Ok(0)
     }
@@ -1158,6 +1200,19 @@ pub struct SimpleAllNullPageDecoder {
 }
 
 impl StructuralPageDecoder for SimpleAllNullPageDecoder {
+    fn all_null_size(&self, num_rows: u64) -> Result<Option<crate::decoder::RepeatedSizeEstimate>> {
+        if num_rows > self.num_rows {
+            return Err(Error::invalid_input(format!(
+                "All-null byte planning requested {num_rows} rows but only {} are scheduled",
+                self.num_rows
+            )));
+        }
+        Ok(Some(crate::decoder::RepeatedSizeEstimate {
+            bytes: 0,
+            max_items: num_rows,
+        }))
+    }
+
     fn decoded_bytes(&self, _num_rows: u64) -> Result<u64> {
         Ok(0)
     }
@@ -1177,6 +1232,7 @@ impl StructuralPageDecoder for SimpleAllNullPageDecoder {
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use std::collections::HashMap;
+    use std::collections::VecDeque;
     use std::sync::Arc;
 
     use arrow_buffer::ScalarBuffer;
@@ -1184,15 +1240,17 @@ mod tests {
     use crate::buffer::LanceBuffer;
     use crate::compression::DefaultDecompressionStrategy;
     use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
+    use crate::decoder::StructuralPageDecoder;
     use crate::encodings::logical::primitive::tests::encoded_u16_frame;
     use crate::encodings::physical::rle::{RleDecompressor, RleRuns, RunLengthWidth};
     use crate::format::metadata::compressive_encoding::Compression;
     use crate::format::{EncodingUtils, metadata};
+    use crate::repdef::DefinitionInterpretation;
     use crate::testing::{TestCases, check_round_trip_encoding_of_data};
 
     use super::{
-        LazyLevels, LevelCodec, LevelCursor, LevelPlan, RunEndsBuilder, RunPosition, RunStorage,
-        dense_levels_from_block, validate_complex_all_null_levels,
+        ComplexAllNullPageDecoder, LazyLevels, LevelCodec, LevelCursor, LevelPlan, RunEndsBuilder,
+        RunPosition, RunStorage, dense_levels_from_block, validate_complex_all_null_levels,
     };
 
     fn encoded_u16_runs(levels: &[u16], run_length_width: RunLengthWidth) -> RleRuns {
@@ -1223,6 +1281,60 @@ mod tests {
             values: values.into_boxed_slice(),
             ends: ends.finish(),
         }))
+    }
+
+    #[rstest::rstest]
+    fn all_null_dictionary_planning_preserves_level_cursors(
+        #[values(LevelPlan::Dense, LevelPlan::Physical, LevelPlan::Coalesced)]
+        representation: LevelPlan,
+    ) {
+        let levels = |values: &[u16]| match representation {
+            LevelPlan::Dense => LazyLevels::Dense(ScalarBuffer::from(values.to_vec())),
+            LevelPlan::Physical => physical_levels(values),
+            LevelPlan::Coalesced => coalesced_levels(values),
+        };
+        // Rows contain three null keys, an empty list, two null keys, a null
+        // list, and one null key. Select the empty list and two nonempty lists.
+        let mut decoder = ComplexAllNullPageDecoder {
+            ranges: VecDeque::from([1..3, 4..5]),
+            rep: Some(levels(&[1, 0, 0, 1, 1, 0, 1, 1])),
+            def: Some(levels(&[1, 1, 1, 2, 1, 1, 3, 1])),
+            num_rows: 3,
+            def_meaning: Arc::from([
+                DefinitionInterpretation::NullableItem,
+                DefinitionInterpretation::NullableAndEmptyableList,
+            ]),
+            max_rep: 1,
+            max_visible_level: 1,
+            rep_cursor: LevelCursor::default(),
+            def_run_cursor: RunPosition::default(),
+        };
+        assert_eq!(
+            decoder.all_null_size(0).unwrap().unwrap(),
+            Default::default()
+        );
+        let bound = decoder.all_null_size(3).unwrap().unwrap();
+        assert_eq!(bound.max_items, 4);
+        assert_eq!(decoder.all_null_size(3).unwrap(), Some(bound));
+        assert_eq!(decoder.rep_cursor.row, 0);
+        assert_eq!(decoder.rep_cursor.level, 0);
+        assert_eq!(decoder.def_run_cursor.run, 0);
+        assert_eq!(decoder.ranges, VecDeque::from([1..3, 4..5]));
+        let error = decoder.all_null_size(4).unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("only 3 are scheduled"));
+        let first = decoder.drain(1).unwrap().decode().unwrap();
+        assert_eq!(first.data.num_values(), 0);
+        let cursor = decoder.rep_cursor;
+        let bound = decoder.all_null_size(2).unwrap().unwrap();
+        assert_eq!(bound.max_items, 3);
+        assert_eq!(decoder.all_null_size(2).unwrap(), Some(bound));
+        assert_eq!(decoder.rep_cursor.row, cursor.row);
+        assert_eq!(decoder.rep_cursor.level, cursor.level);
+        assert_eq!(decoder.rep_cursor.run.run, cursor.run.run);
+        let remaining = decoder.drain(2).unwrap().decode().unwrap();
+        assert_eq!(remaining.data.num_values(), 3);
+        assert!(decoder.ranges.is_empty());
     }
 
     #[test]

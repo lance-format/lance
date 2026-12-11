@@ -6,7 +6,8 @@
 use super::*;
 use std::collections::BTreeSet;
 
-use crate::dataset::optimize::planning::{
+use lance_table::format::BasePath;
+use lance_table_runtime::optimize::planning::{
     CandidateBin, CompactionCandidacy, FragmentMetrics, HELD_BACK_SAMPLE_LIMIT, describe_held,
     fragment_file_bytes, limit_tasks_to_source_budget,
 };
@@ -66,7 +67,7 @@ fn merge_candidate_byte_threshold(
     #[case] min_bytes: Option<usize>,
     #[case] expected: bool,
 ) {
-    let planner = DefaultCompactionPlanner::new(CompactionOptions {
+    let planner = runtime::DefaultCompactionPlanner::new(CompactionOptions {
         target_rows_per_fragment: 1000,
         max_bytes_per_file: cap,
         min_bytes_per_file: min_bytes,
@@ -361,6 +362,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
     let fragments = dataset.manifest.fragments.as_ref().clone();
     let task = TaskData {
         fragments: fragments.clone(),
+        kind: CompactionTaskKind::RewriteFragments,
         output_clustering_id: Some(1),
         output_metadata: [("k".to_string(), "v".to_string())].into(),
     };
@@ -371,6 +373,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
     assert_eq!(back, task);
     let plain = TaskData {
         fragments,
+        kind: CompactionTaskKind::RewriteFragments,
         output_clustering_id: None,
         output_metadata: HashMap::new(),
     };
@@ -417,6 +420,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
         Cow::Borrowed(&reopened),
         TaskData {
             fragments: reopened.manifest.fragments.as_ref().clone(),
+            kind: CompactionTaskKind::RewriteFragments,
             output_clustering_id: Some(1),
             output_metadata: HashMap::new(),
         },
@@ -441,6 +445,254 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
     assert_outputs(&reopened, None, &[]);
     assert_eq!(reopened.count_rows(None).await.unwrap(), 300);
 }
+
+#[rstest]
+#[case::local(false, Some(2))]
+#[case::distributed(true, Some(2))]
+#[case::mixed_targets(false, None)]
+#[tokio::test]
+async fn grouped_compaction_writes_to_registered_bases(
+    #[case] distributed: bool,
+    #[case] second_base_id: Option<u32>,
+) {
+    let dir = TempStrDir::default();
+    let primary_uri = format!("{dir}/primary.lance");
+    let eu = format!("{dir}/eu");
+    let us = format!("{dir}/us");
+    let batch = arrow_array::record_batch!(("value", Int64, [0, 1, 2, 3, 4, 5, 6, 7])).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        primary_uri.as_str(),
+        Some(WriteParams {
+            initial_bases: Some(vec![
+                BasePath::new(1, eu.clone(), None, false),
+                BasePath::new(2, us.clone(), None, true),
+            ]),
+            max_rows_per_file: 2,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let initial = dataset.clone();
+    let make_group = |first: usize, second: usize| CompactionGroup {
+        fragments: vec![
+            initial.fragments()[first].clone(),
+            initial.fragments()[second].clone(),
+        ],
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let options = CompactionOptions {
+        target_rows_per_fragment: 8,
+        compaction_mode: Some(CompactionMode::TryBinaryCopy),
+        ..Default::default()
+    };
+    let planner = DefaultCompactionPlanner::new(options.clone()).unwrap();
+    let error = planner
+        .plan_groups_with_output_bases(&dataset, vec![(make_group(0, 2), Some(42))])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("output base ID 42"), "{error}");
+    let error = DefaultCompactionPlanner::new(CompactionOptions {
+        compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+        ..options
+    })
+    .unwrap()
+    .plan_groups_with_output_bases(&dataset, vec![(make_group(0, 2), Some(1))])
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(error.to_string().contains("ForceBinaryCopy"), "{error}");
+
+    let plan = planner
+        .plan_groups_with_output_bases(
+            &dataset,
+            vec![
+                (make_group(0, 2), Some(1)),
+                (make_group(1, 3), second_base_id),
+            ],
+        )
+        .await
+        .unwrap()
+        .plan;
+    let serialized = serde_json::to_vec(&plan).unwrap();
+    assert!(serde_json::from_slice::<CompactionPlan>(&serialized).is_err());
+    let plan: CompactionPlanWithOutputBases = serde_json::from_slice(&serialized).unwrap();
+    assert_eq!(plan.num_tasks(), 2);
+    assert_eq!(plan.read_version(), initial.version_id());
+    assert_eq!(
+        plan.compaction_tasks()
+            .map(|task| task.output_base_id())
+            .collect::<Vec<_>>(),
+        [Some(1), second_base_id]
+    );
+
+    let repack_kind = serde_json::to_value(CompactionTaskKind::RepackColumns {
+        files: vec![vec![0]],
+    })
+    .unwrap();
+    let metrics = if distributed {
+        let worker = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
+        let task = plan.compaction_tasks().next().unwrap();
+        let mut invalid_task = serde_json::to_value(task).unwrap();
+        invalid_task["compaction_task"]["task"]["kind"] = repack_kind;
+        invalid_task["output_base_id"] = serde_json::Value::Null;
+        let invalid_task: CompactionTaskWithOutputBase =
+            serde_json::from_value(invalid_task).unwrap();
+        let error = invalid_task.execute(&worker).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("must rewrite fragments"));
+
+        let mut results = Vec::new();
+        for task in plan.compaction_tasks() {
+            let serialized = serde_json::to_vec(&task).unwrap();
+            assert!(serde_json::from_slice::<CompactionTask>(&serialized).is_err());
+            let task: CompactionTaskWithOutputBase = serde_json::from_slice(&serialized).unwrap();
+            let result = task.execute(&worker).await.unwrap();
+            assert_eq!(result.read_version, initial.version_id());
+            for fragment in &result.new_fragments {
+                assert_eq!(fragment.files[0].base_id, task.output_base_id());
+            }
+            results.push(result);
+        }
+        commit_compaction(
+            &mut dataset,
+            results,
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            plan.options(),
+        )
+        .await
+        .unwrap()
+    } else {
+        let mut invalid_plan = serde_json::to_value(&plan).unwrap();
+        invalid_plan["tasks_with_output_bases"][0][0]["kind"] = repack_kind;
+        invalid_plan["tasks_with_output_bases"][0][1] = serde_json::Value::Null;
+        let invalid_plan: CompactionPlanWithOutputBases =
+            serde_json::from_value(invalid_plan).unwrap();
+        let error = execute_compaction_plan_with_output_bases(&mut dataset, invalid_plan, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("must rewrite fragments"));
+        assert_eq!(dataset.version_id(), initial.version_id());
+
+        execute_compaction_plan_with_output_bases(&mut dataset, plan, None)
+            .await
+            .unwrap()
+    };
+    assert_eq!(metrics.fragments_removed, 4);
+    assert_eq!(metrics.fragments_added, 2);
+    assert_eq!(initial.count_rows(None).await.unwrap(), 8);
+    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+        .load()
+        .await
+        .unwrap();
+    let second_dir = if second_base_id.is_some() {
+        format!("{us}/data")
+    } else {
+        format!("{primary_uri}/data")
+    };
+    for (base_id, directory, expected) in [
+        (Some(1), eu, [0, 1, 4, 5]),
+        (second_base_id, second_dir, [2, 3, 6, 7]),
+    ] {
+        let fragment = reopened
+            .fragments()
+            .iter()
+            .find(|fragment| fragment.files[0].base_id == base_id)
+            .unwrap();
+        assert_eq!(fragment.files.len(), 1);
+        assert!(
+            std::path::Path::new(&directory)
+                .join(&fragment.files[0].path)
+                .is_file()
+        );
+        let batch = reopened
+            .scan()
+            .with_fragments(vec![fragment.clone()])
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["value"].as_primitive::<Int64Type>().values(),
+            expected.as_slice()
+        );
+    }
+}
+
+#[test]
+fn grouped_compaction_accepts_legacy_plan_and_task_payloads() {
+    fn is_rewrite(kind: &CompactionTaskKind) -> bool {
+        match kind {
+            CompactionTaskKind::RewriteFragments => true,
+            CompactionTaskKind::RepackColumns { .. } => false,
+        }
+    }
+
+    let options = CompactionOptions::default();
+    let plan = serde_json::json!({
+        "tasks": [{"fragments": []}],
+        "read_version": 1,
+        "options": options,
+    });
+    assert!(serde_json::from_value::<CompactionPlanWithOutputBases>(plan.clone()).is_err());
+    let plan: CompactionPlan = serde_json::from_value(plan).unwrap();
+    assert_eq!(plan.num_tasks(), 1);
+    let task = serde_json::json!({
+        "task": {"fragments": []},
+        "read_version": 1,
+        "options": options,
+    });
+    assert!(serde_json::from_value::<CompactionTaskWithOutputBase>(task.clone()).is_err());
+    let task: CompactionTask = serde_json::from_value(task).unwrap();
+    assert_eq!(plan.compaction_tasks().next().unwrap(), task);
+    assert!(is_rewrite(&task.task.kind));
+}
+
+#[tokio::test]
+async fn grouped_compaction_rejects_blob_v2_for_a_target_base() {
+    let dir = TempStrDir::default();
+    let base = format!("{dir}/output");
+    let schema = Arc::new(Schema::new(vec![crate::blob_field("payload", false)]));
+    let mut blobs = crate::BlobArrayBuilder::new(1);
+    blobs.push_bytes(vec![1, 2, 3]).unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        format!("{dir}/primary.lance").as_str(),
+        Some(WriteParams {
+            initial_bases: Some(vec![BasePath::new(1, base, None, false)]),
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let group = CompactionGroup {
+        fragments: dataset.fragments().as_ref().clone(),
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let error = DefaultCompactionPlanner::new(CompactionOptions::default())
+        .unwrap()
+        .plan_groups_with_output_bases(&dataset, vec![(group, Some(1))])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("does not support Blob v2 columns")
+    );
+}
+
 /// Compacting explicitly chosen, non-adjacent fragments replaces exactly
 /// those sources through the public plan -> execute -> commit path: the
 /// untouched fragments keep their ids, files and metadata, the output takes
@@ -839,12 +1091,125 @@ async fn plant_unreadable_index(dataset: &mut Dataset, column: &str, covered: &[
         .unwrap();
 }
 
+#[rstest]
+#[case::btree("BTreeIndexDetails")]
+#[case::label_list("LabelListIndexDetails")]
+#[tokio::test]
+async fn stable_row_id_compaction_preserves_unsupported_index_coverage(
+    #[case] details_type: &str,
+    #[values(false, true)] has_uncovered_fragments: bool,
+) {
+    let dir = TempStrDir::default();
+    let reader = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(16), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        reader,
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = dataset.manifest.fragments.as_ref().clone();
+    let options = CompactionOptions {
+        target_rows_per_fragment: 16,
+        ..Default::default()
+    };
+    // A distributed caller can supply tasks without going through the planner
+    // that knows about the unreadable index. Keep such a plan for the commit check.
+    let mut unchecked_plan = plan_compaction(&dataset, &options).await.unwrap();
+    let covered = if has_uncovered_fragments { 2 } else { 4 };
+    let index = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: "future_idx".to_string(),
+        fields: vec![dataset.schema().field("i").unwrap().id],
+        covering_fields: Vec::new(),
+        dataset_version: dataset.manifest.version,
+        fragment_bitmap: Some((0..covered).collect()),
+        index_details: Some(Arc::new(prost_types::Any {
+            type_url: format!("type.googleapis.com/lance.index.pb.{details_type}"),
+            value: Vec::new(),
+        })),
+        index_version: i32::MAX,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: HashMap::new(),
+    };
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.manifest.version,
+                Operation::CreateIndex {
+                    new_indices: vec![index.clone()],
+                    removed_indices: Vec::new(),
+                },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(dataset.load_indices().await.unwrap().is_empty());
+    let version = dataset.manifest.version;
+    unchecked_plan.read_version = version;
+    let mut completed = Vec::with_capacity(unchecked_plan.num_tasks());
+    for task in unchecked_plan.compaction_tasks() {
+        completed.push(task.execute(&dataset).await.unwrap());
+    }
+    let error = commit_compaction(
+        &mut dataset,
+        completed,
+        Arc::new(DatasetIndexRemapperOptions::default()),
+        &options,
+    )
+    .await
+    .expect_err("a distributed plan must not rewrite an unreadable index's coverage");
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("future_idx"), "{error}");
+    assert_eq!(Dataset::open(&dir).await.unwrap().manifest.version, version);
+
+    let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(
+        metrics.fragments_removed,
+        if has_uncovered_fragments { 2 } else { 0 }
+    );
+    let reopened = Dataset::open(&dir).await.unwrap();
+    assert_eq!(
+        load_all_indices(&reopened).await.unwrap().as_ref(),
+        &[index]
+    );
+    for fragment in &fragments[..covered as usize] {
+        assert_eq!(
+            reopened
+                .get_fragment(fragment.id as usize)
+                .unwrap()
+                .metadata(),
+            fragment
+        );
+    }
+    let batch = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["i"].as_primitive::<Int32Type>().values().as_ref(),
+        &(0..16).collect::<Vec<_>>()
+    );
+    if !has_uncovered_fragments {
+        assert_eq!(reopened.manifest.version, version);
+    }
+}
+
 /// A source covered by an index this build cannot read is held out of every
 /// task instead of refusing the plan: a covered member candidacy leaves alone
 /// never mattered, a covered member that would have been rewritten is simply
 /// left uncompacted, and the members on either side of the gap are not planned
-/// together. Stable row ids and deferred remapping hold nothing back: there an
-/// index's coverage is fixed up from manifest metadata alone.
+/// together. Stable row IDs need the same protection: an unreadable index may
+/// store physical row addresses. Deferred remapping records moves separately.
 #[tokio::test]
 async fn grouped_compaction_holds_unreadable_coverage_back_from_its_group() {
     let planner = DefaultCompactionPlanner::new(CompactionOptions {
@@ -984,8 +1349,8 @@ async fn grouped_compaction_holds_unreadable_coverage_back_from_its_group() {
         .unwrap();
     assert!(plan.tasks.is_empty(), "{:?}", plan.tasks);
 
-    // Stable row ids hold nothing back: coverage is fixed up from manifest
-    // metadata alone, so the same coverage plans both small members.
+    // Stable row IDs do not prove that an unreadable index stores them.
+    // Its covered fragments must also stay in place.
     let mut dataset = stable_row_id_dataset("memory://", 3).await;
     let before = dataset.manifest.fragments.as_ref().clone();
     plant_unreadable_index(&mut dataset, "i", &[0, 1]).await;
@@ -1000,17 +1365,9 @@ async fn grouped_compaction_holds_unreadable_coverage_back_from_its_group() {
         )
         .await
         .unwrap();
-    assert_eq!(plan.tasks.len(), 1, "{:?}", plan.tasks);
-    assert_eq!(
-        plan.tasks[0]
-            .fragments
-            .iter()
-            .map(|f| f.id)
-            .collect::<Vec<_>>(),
-        vec![0, 1]
-    );
+    assert!(plan.tasks.is_empty(), "{:?}", plan.tasks);
 
-    // Deferred remapping holds nothing back either: it remaps no index here.
+    // Deferred remapping holds nothing back: it remaps no index here.
     let dir = TempStrDir::default();
     let mut dataset = three_sizes(&dir).await;
     let before = dataset.manifest.fragments.as_ref().clone();
@@ -2091,6 +2448,7 @@ async fn test_compaction_planning_skips_ineligible_index_io(
         segment.fragment_bitmap = Some(RoaringBitmap::from_iter([fragment]));
         for file in template.files.as_ref().unwrap() {
             dataset
+                .table_state
                 .object_store
                 .copy(
                     &dataset
@@ -2126,7 +2484,7 @@ async fn test_compaction_planning_skips_ineligible_index_io(
     // Keep metadata-loading I/O separate from grouping (legacy inference can
     // read index files; these fixtures have explicit modern manifest details).
     load_all_indices(&dataset).await.unwrap();
-    dataset.object_store.io_stats_incremental();
+    dataset.table_state.object_store.io_stats_incremental();
     let plan = DefaultCompactionPlanner::new(CompactionOptions {
         target_rows_per_fragment,
         ..Default::default()
@@ -2137,13 +2495,25 @@ async fn test_compaction_planning_skips_ineligible_index_io(
     .await
     .unwrap();
     assert_eq!(plan.num_tasks(), 0);
-    assert_eq!(dataset.object_store.io_stats_incremental().read_iops, 0);
+    assert_eq!(
+        dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_iops,
+        0
+    );
     dataset
         .open_logical_vector_index("vec", "vec_idx")
         .await
         .unwrap();
     assert!(
-        dataset.object_store.io_stats_incremental().read_iops > 0,
+        dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .read_iops
+            > 0,
         "opening the cold, readable segments must register index-file I/O"
     );
 }
@@ -2266,7 +2636,7 @@ fn test_from_dataset_config() {
         ),
         (
             "lance.compaction.index_remap_mode".to_string(),
-            "compact".to_string(),
+            "direct".to_string(),
         ),
         (
             "lance.compaction.max_source_fragments".to_string(),
@@ -2299,7 +2669,7 @@ fn test_from_dataset_config() {
     assert_eq!(opts.compaction_mode, Some(CompactionMode::TryBinaryCopy));
     assert_eq!(opts.binary_copy_read_batch_bytes, Some(8_388_608));
     // A non-default value proves the config string was actually parsed.
-    assert_eq!(opts.index_remap_mode, IndexRemapMode::Compact);
+    assert_eq!(opts.index_remap_mode, IndexRemapMode::Direct);
     assert_eq!(opts.max_source_fragments, Some(20));
     assert_eq!(opts.max_source_rows, Some(1_000_000));
     assert_eq!(opts.max_source_bytes, Some(1_073_741_824));
@@ -2319,9 +2689,14 @@ fn test_from_dataset_config() {
         .as_object_mut()
         .unwrap()
         .remove("source_budget_mode");
+    serialized
+        .as_object_mut()
+        .unwrap()
+        .remove("index_remap_mode");
     let decoded = serde_json::from_value::<CompactionOptions>(serialized).unwrap();
     assert_eq!(decoded.min_bytes_per_file, None);
     assert_eq!(decoded.source_budget_mode, SourceBudgetMode::Hard);
+    assert_eq!(decoded.index_remap_mode, IndexRemapMode::Compact);
 }
 #[test]
 fn test_from_dataset_config_empty() {
@@ -2342,7 +2717,7 @@ fn test_from_dataset_config_empty() {
     );
     assert_eq!(opts.defer_index_remap, defaults.defer_index_remap);
     assert_eq!(opts.index_remap_mode, defaults.index_remap_mode);
-    assert_eq!(opts.index_remap_mode, IndexRemapMode::Direct);
+    assert_eq!(opts.index_remap_mode, IndexRemapMode::Compact);
     assert_eq!(opts.batch_size, defaults.batch_size);
     assert_eq!(opts.compaction_mode, defaults.compaction_mode);
     assert_eq!(
@@ -2882,7 +3257,7 @@ async fn test_max_source_bytes() {
 
     let first_task_base_bytes: u64 = dataset.get_fragments()[..3]
         .iter()
-        .flat_map(|f| f.metadata.files.iter())
+        .flat_map(|f| f.metadata().files.iter())
         .map(|df| df.file_size_bytes.get().unwrap().get())
         .sum();
     let overlay_bytes = dataset.get_fragment(0).unwrap().metadata().overlays[0]

@@ -11,7 +11,6 @@ use lance_file::{
         encoding::write_schema_dictionaries, writer::ManifestProvider as V1ManifestProvider,
     },
 };
-use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use prost::Message;
 use rayon::prelude::*;
@@ -24,9 +23,10 @@ use lance_core::{Error, Result, datatypes::Schema};
 use lance_io::{
     object_store::ObjectStore,
     traits::{WriteExt, Writer},
-    utils::{ChunkedBuf, METADATA_READ_CHUNK_SIZE, read_message, read_range_in_chunks},
+    utils::{ChunkedBuf, METADATA_READ_CHUNK_SIZE, read_message, read_range_in_chunks_u64},
 };
 
+use crate::feature_flags::CoveringContract;
 use crate::format::{
     DataStorageFormat, Fragment, IndexMetadata, MAGIC, Manifest, Transaction, pb,
     pb_manifest_without_fragments,
@@ -61,57 +61,86 @@ pub async fn read_manifest_proto(
     path: &Path,
     known_size: Option<u64>,
 ) -> Result<pb::Manifest> {
-    let (proto, _) = read_manifest_proto_with_length(object_store, path, known_size).await?;
+    let (proto, _, _) = read_manifest_proto_with_length(object_store, path, known_size).await?;
     Ok(proto)
+}
+
+async fn read_manifest_tail(
+    object_store: &ObjectStore,
+    path: &Path,
+    known_size: Option<u64>,
+) -> Result<(Bytes, u64, u64)> {
+    const PREFETCH_SIZE: u64 = 64 * 1024;
+    let size_hint = known_size.filter(|&size| size >= 16);
+    let mut can_refresh_size = size_hint.is_some();
+    let mut file_size = match size_hint {
+        Some(size) => size,
+        None => object_store.stat(path).await?.size,
+    };
+
+    loop {
+        if file_size < 16 {
+            return Err(Error::corrupt_file(
+                path.clone(),
+                format!("Invalid format: manifest is only {file_size} bytes (minimum 16)"),
+            ));
+        }
+        let tail_start = file_size.saturating_sub(PREFETCH_SIZE);
+        file_size = match object_store.read_range(path, tail_start..file_size).await {
+            Ok(buf) => {
+                // A bounded read can be clipped at EOF while still ending in a valid footer.
+                let expected_tail_len = file_size - tail_start;
+                let has_expected_tail_len = buf.len() as u64 == expected_tail_len;
+                if has_expected_tail_len && buf.ends_with(MAGIC) {
+                    return Ok((buf, tail_start, file_size));
+                }
+                if !can_refresh_size {
+                    let message = if !has_expected_tail_len {
+                        format!(
+                            "Invalid format: manifest tail read returned {} bytes, expected {expected_tail_len}",
+                            buf.len()
+                        )
+                    } else {
+                        "Invalid format: magic number does not match".to_string()
+                    };
+                    return Err(Error::corrupt_file(path.clone(), message));
+                }
+                object_store.stat(path).await?.size
+            }
+            Err(error @ object_store::Error::Generic { .. })
+                if can_refresh_size && tail_start > 0 =>
+            {
+                // Some stores report a range starting past EOF as a generic error.
+                // Retry only if metadata confirms that the start was out of bounds.
+                match object_store.stat(path).await {
+                    Ok(meta) if meta.size <= tail_start => meta.size,
+                    _ => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        can_refresh_size = false;
+    }
 }
 
 async fn read_manifest_proto_with_length(
     object_store: &ObjectStore,
     path: &Path,
     known_size: Option<u64>,
-) -> Result<(pb::Manifest, usize)> {
-    let file_size = if let Some(known_size) = known_size {
-        known_size
-    } else {
-        object_store.inner.head(path).await?.size
-    };
-    if file_size < 16 {
-        if known_size.is_some() {
-            return Box::pin(read_manifest_proto_with_length(object_store, path, None)).await;
-        }
-        return Err(Error::corrupt_file(
-            path.clone(),
-            format!("Invalid format: manifest is only {file_size} bytes (minimum 16)"),
-        ));
-    }
-    const PREFETCH_SIZE: u64 = 64 * 1024;
-    let initial_start = file_size.saturating_sub(PREFETCH_SIZE);
-    let range = Range {
-        start: initial_start,
-        end: file_size,
-    };
-    let buf = object_store.inner.get_range(path, range).await?;
-
-    // In case of corruption, the known_size might be wrong. We can retry without
-    // the size to be more robust.
-    if (buf.len() < 16 || !buf.ends_with(MAGIC)) && known_size.is_some() {
-        return Box::pin(read_manifest_proto_with_length(object_store, path, None)).await;
-    }
-
-    if buf.len() < 16 {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            "Invalid format: file size is smaller than 16 bytes".to_string(),
-        ));
-    }
-    if !buf.ends_with(MAGIC) {
-        return Err(Error::corrupt_file(
-            path.clone(),
-            "Invalid format: magic number does not match".to_string(),
-        ));
-    }
-    let manifest_pos = LittleEndian::read_i64(&buf[buf.len() - 16..buf.len() - 8]) as usize;
-    let manifest_len = file_size as usize - manifest_pos;
+) -> Result<(pb::Manifest, usize, u64)> {
+    let (buf, initial_start, file_size) =
+        read_manifest_tail(object_store, path, known_size).await?;
+    let manifest_pos = LittleEndian::read_u64(&buf[buf.len() - 16..buf.len() - 8]);
+    let manifest_len = file_size
+        .checked_sub(manifest_pos)
+        .and_then(|len| usize::try_from(len).ok())
+        .filter(|len| *len >= 20)
+        .ok_or_else(|| {
+            Error::corrupt_file(
+                path.clone(),
+                format!("invalid manifest offset {manifest_pos} for file size {file_size}"),
+            )
+        })?;
 
     let buf: Bytes = if manifest_len <= buf.len() {
         // The prefetch captured the entire manifest. We just need to trim the buffer.
@@ -121,12 +150,10 @@ async fn read_manifest_proto_with_length(
         // as concurrent chunked range requests: a single GET is limited to one
         // connection's throughput, which dominates load time for manifests of
         // datasets with many fragments.
-        let reader = object_store
-            .open_with_size(path, file_size as usize)
-            .await?;
-        let mut chunks = read_range_in_chunks(
+        let reader = object_store.open_with_size_u64(path, file_size).await?;
+        let mut chunks = read_range_in_chunks_u64(
             reader.as_ref(),
-            manifest_pos..(file_size - PREFETCH_SIZE) as usize,
+            manifest_pos..initial_start,
             METADATA_READ_CHUNK_SIZE,
         );
         // Decode straight from the chunks rather than re-copying ~all of the
@@ -145,16 +172,24 @@ async fn read_manifest_proto_with_length(
         }
         let recorded_length = chunked.get_u32_le() as usize;
         chunked.truncate(chunked.remaining() - 16);
-        return decode_manifest(chunked, recorded_length);
+        return Ok((
+            decode_manifest(chunked, recorded_length)?,
+            recorded_length,
+            file_size,
+        ));
     };
 
     let recorded_length = LittleEndian::read_u32(&buf[0..4]) as usize;
     // Need to trim the magic number at end and message length at beginning
     let buf = buf.slice(4..buf.len() - 16);
-    decode_manifest(buf, recorded_length)
+    Ok((
+        decode_manifest(buf, recorded_length)?,
+        recorded_length,
+        file_size,
+    ))
 }
 
-fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<(pb::Manifest, usize)> {
+fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<pb::Manifest> {
     if buf.remaining() != recorded_length {
         return Err(Error::invalid_input(format!(
             "Invalid format: manifest length does not match. Expected {}, got {}",
@@ -162,8 +197,7 @@ fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<(pb::Manifes
             buf.remaining()
         )));
     }
-    let proto = pb::Manifest::decode(buf)?;
-    Ok((proto, recorded_length))
+    Ok(pb::Manifest::decode(buf)?)
 }
 
 /// Read the semantic [`Manifest`] from a URI.
@@ -194,11 +228,41 @@ pub async fn read_manifest(
     path: &Path,
     known_size: Option<u64>,
 ) -> Result<Manifest> {
-    let (proto, recorded_length) =
+    Ok(read_manifest_with_size(object_store, path, known_size)
+        .await?
+        .0)
+}
+
+/// Read a manifest and return the object size used to decode its footer.
+///
+/// The caller can reuse the size for subsequent reads of the same object. If
+/// the tail read invalidates the size hint, this retries with a fresh size.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example() -> lance_core::Result<()> {
+/// use lance_io::object_store::ObjectStore;
+/// use lance_table::io::manifest::read_manifest_with_size;
+/// use object_store::path::Path;
+///
+/// let store = ObjectStore::local();
+/// let path = Path::from_absolute_path("/data/table/_versions/1.manifest")?;
+/// let (manifest, size) = read_manifest_with_size(&store, &path, None).await?;
+/// let reader = store.open_with_size_u64(&path, size).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn read_manifest_with_size(
+    object_store: &ObjectStore,
+    path: &Path,
+    known_size: Option<u64>,
+) -> Result<(Manifest, u64)> {
+    let (proto, recorded_length, file_size) =
         read_manifest_proto_with_length(object_store, path, known_size).await?;
     let mut manifest = Manifest::try_from(proto)?;
     manifest.detach_sparse_inline_row_ids(recorded_length);
-    Ok(manifest)
+    Ok((manifest, file_size))
 }
 
 #[instrument(level = "debug", skip(object_store, manifest))]
@@ -221,10 +285,11 @@ pub async fn read_manifest_indexes(
             other => other?,
         };
 
+        let contract = CoveringContract::of(manifest);
         let indices = section
             .indices
             .into_iter()
-            .map(IndexMetadata::try_from)
+            .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
             .collect::<Result<Vec<_>>>()?;
         Ok(indices)
     } else {
@@ -241,7 +306,7 @@ async fn read_index_section(
     pos: usize,
 ) -> Result<pb::IndexSection> {
     let reader = if let Some(size) = size {
-        object_store.open_with_size(path, size as usize).await?
+        object_store.open_with_size_u64(path, size).await?
     } else {
         object_store.open(path).await?
     };
@@ -254,10 +319,36 @@ async fn do_write_manifest(
     indices: Option<Vec<IndexMetadata>>,
     mut transaction: Option<Transaction>,
 ) -> Result<usize> {
+    for fragment in manifest.fragments.iter() {
+        if let Some(deletion_file) = &fragment.deletion_file {
+            deletion_file.validate_location()?;
+        }
+    }
+    // A reader without the bit would derive a path from the fragment id.
+    let has_deletion_file_paths = manifest.fragments.iter().any(|fragment| {
+        fragment
+            .deletion_file
+            .as_ref()
+            .is_some_and(|deletion_file| deletion_file.path.is_some())
+    });
+    if has_deletion_file_paths {
+        let paths_flag = crate::feature_flags::FLAG_DELETION_FILE_PATHS;
+        if manifest.reader_feature_flags & manifest.writer_feature_flags & paths_flag == 0 {
+            return Err(Error::internal(format!(
+                "Refusing to write manifest version {}: a deletion file has a path, \
+                 but feature flag {paths_flag} is not set in both feature words",
+                manifest.version
+            )));
+        }
+    }
     // Write indices if presented.
     if let Some(indices) = indices.as_ref() {
+        let contract = CoveringContract::of(manifest);
         let section = pb::IndexSection {
-            indices: indices.iter().map(|i| i.into()).collect(),
+            indices: indices
+                .iter()
+                .map(|index| index.to_manifest_proto(contract))
+                .collect::<Result<_>>()?,
         };
         let pos = writer.write_protobuf(&section).await?;
         manifest.index_section = Some(pos);
@@ -517,12 +608,21 @@ impl V1ManifestProvider for ManifestDescribing {
 mod test {
     use arrow_array::{Int32Array, RecordBatch};
     use std::collections::HashMap;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
-    use crate::feature_flags::{FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS};
-    use crate::format::ClusteringDefinition;
+    use crate::feature_flags::{
+        FLAG_DELETION_FILE_PATHS, FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS,
+    };
     use crate::format::SelfDescribingFileReader;
+    use crate::format::{ClusteringDefinition, DeletionFile, DeletionFileType};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::deepsize::DeepSizeOf;
+    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
     use lance_file::versions::v1::{
         reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
@@ -540,7 +640,7 @@ mod test {
     async fn test_read_empty_manifest_reports_path(#[case] known_size: Option<u64>) {
         let store = ObjectStore::memory();
         let path = Path::from("dataset/_versions/1.manifest");
-        store.inner.put(&path, Bytes::new().into()).await.unwrap();
+        store.put_payload(&path, Bytes::new().into()).await.unwrap();
 
         let error = read_manifest(&store, &path, known_size).await.unwrap_err();
         assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
@@ -598,7 +698,7 @@ mod test {
 
         assert_eq!(manifest, roundtripped_manifest);
 
-        store.inner.delete(&path).await.unwrap();
+        store.delete(&path).await.unwrap();
     }
 
     #[tokio::test]
@@ -606,6 +706,26 @@ mod test {
         test_roundtrip_manifest(0, 100_000).await;
         test_roundtrip_manifest(1000, 100_000).await;
         test_roundtrip_manifest(1000, 1000).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_chunked_manifest_above_4gib() {
+        let (store, path, manifest) = write_test_manifest(0, 100_000).await;
+        let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
+        let offset = 1u64 << 32;
+        let footer = bytes.len() - 16;
+        bytes[footer..footer + 8].copy_from_slice(&offset.to_le_bytes());
+
+        let temp = lance_core::utils::tempfile::TempDir::default();
+        let path = temp.std_path().join("large.manifest");
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all_at(&bytes, offset)
+            .unwrap();
+        let (store, path) = ObjectStore::from_uri(path.to_str().unwrap()).await.unwrap();
+        let decoded = read_manifest_proto(&store, &path, None).await.unwrap();
+        assert_eq!(decoded, pb::Manifest::from(&manifest));
     }
 
     #[tokio::test]
@@ -616,22 +736,66 @@ mod test {
         let roundtripped_manifest = read_manifest_proto(&store, &path, None).await.unwrap();
 
         assert_eq!(expected, roundtripped_manifest);
-        store.inner.delete(&path).await.unwrap();
+        store.delete(&path).await.unwrap();
+    }
+
+    #[rstest]
+    #[case::undersized(-1)]
+    #[case::oversized(1)]
+    #[case::tail_starts_at_eof(64 * 1024)]
+    #[tokio::test]
+    async fn test_read_manifest_retries_stale_known_size(#[case] size_delta: i64) {
+        // With a chunked manifest, an oversized range can stop at EOF and still
+        // yield a decodable manifest.
+        let (store, path, manifest) = write_test_manifest(1000, 100_000).await;
+        let actual_size = store.stat(&path).await.unwrap().size;
+        let stale_known_size = actual_size.checked_add_signed(size_delta).unwrap();
+
+        let (roundtripped_manifest, observed_size) =
+            read_manifest_with_size(&store, &path, Some(stale_known_size))
+                .await
+                .unwrap();
+
+        assert_eq!(roundtripped_manifest, manifest);
+        assert_eq!(observed_size, actual_size);
     }
 
     #[tokio::test]
-    async fn test_read_manifest_proto_retries_stale_known_size() {
-        let (store, path, manifest) = write_test_manifest(1000, 1000).await;
-        let expected = pb::Manifest::from(&manifest);
-        let actual_size = store.inner.head(&path).await.unwrap().size;
-        let stale_known_size = actual_size - 1;
+    async fn test_read_manifest_propagates_tail_read_error_with_current_size() {
+        let (mut store, path, manifest) = write_test_manifest(1000, 100_000).await;
+        let file_size = store.stat(&path).await.unwrap().size;
+        let manifest_path = path.clone();
+        let fail_next_read = AtomicBool::new(true);
+        let mut policy = ProxyObjectStorePolicy::new();
+        // The size hint makes the first request on this path the tail range read.
+        policy.set_before_policy(
+            "fail_manifest_tail",
+            Arc::new(move |method, path| {
+                if method == "get_opts"
+                    && path == &manifest_path
+                    && fail_next_read.swap(false, Ordering::Relaxed)
+                {
+                    return Err(Error::internal("transient manifest tail read"));
+                }
+                Ok(())
+            }),
+        );
+        store.inner = Arc::new(ProxyObjectStore::new(
+            store.inner.clone(),
+            Arc::new(Mutex::new(policy)),
+        ));
 
-        let roundtripped_manifest = read_manifest_proto(&store, &path, Some(stale_known_size))
+        let error = read_manifest_with_size(&store, &path, Some(file_size))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(error.to_string().contains("transient manifest tail read"));
+
+        let (decoded, size) = read_manifest_with_size(&store, &path, Some(file_size))
             .await
             .unwrap();
-
-        assert_eq!(expected, roundtripped_manifest);
-        store.inner.delete(&path).await.unwrap();
+        assert_eq!(decoded, manifest);
+        assert_eq!(size, file_size);
     }
 
     #[tokio::test]
@@ -666,6 +830,170 @@ mod test {
         assert!(manifest.index_section.is_none());
         let roundtripped_manifest = read_manifest(&store, &path, None).await.unwrap();
         assert!(roundtripped_manifest.index_section.is_none());
+    }
+
+    async fn write_index_section(
+        store: &ObjectStore,
+        flags: u64,
+        indices: Vec<IndexMetadata>,
+    ) -> Result<(ManifestLocation, Manifest)> {
+        let mut manifest = crate::transaction::test_support::sample_manifest();
+        manifest.reader_feature_flags = flags;
+        manifest.writer_feature_flags = flags;
+        let path = Path::from(format!("_versions/{flags}.manifest"));
+        let written = crate::io::commit::write_manifest_file_to_path(
+            store,
+            &mut manifest,
+            Some(indices),
+            &path,
+            None,
+        )
+        .await?;
+        let location = ManifestLocation {
+            version: 1,
+            path,
+            size: Some(written.size as u64),
+            naming_scheme: crate::io::commit::ManifestNamingScheme::V1,
+            e_tag: written.e_tag,
+            identity: None,
+            last_modified: None,
+        };
+        Ok((location, manifest))
+    }
+
+    /// The manifest writer stores each entry in the layout the manifest's flags
+    /// select, and the reader gives back the same keys and carried fields.
+    #[tokio::test]
+    async fn test_index_section_follows_the_covering_contract() {
+        use crate::feature_flags::{FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS};
+
+        let store = ObjectStore::memory();
+        let index = |name: &str, fields: Vec<i32>, covering_fields: Vec<i32>| IndexMetadata {
+            fields,
+            covering_fields,
+            ..crate::transaction::test_support::sample_index_metadata(name)
+        };
+        let suffix = index("suffix", vec![0, 1], vec![1]);
+        let composite = index("composite", vec![0, 1, 1], vec![1]);
+        let independent = index("independent", vec![0], vec![0, 1]);
+        let entries = vec![suffix.clone(), composite.clone(), independent.clone()];
+
+        let (location, manifest) = write_index_section(
+            &store,
+            FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS,
+            entries.clone(),
+        )
+        .await
+        .unwrap();
+        let stored = read_index_section(
+            &store,
+            &location.path,
+            None,
+            manifest.index_section.unwrap(),
+        )
+        .await
+        .unwrap();
+        let stored_fields = stored
+            .indices
+            .iter()
+            .map(|entry| entry.fields.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(stored_fields, vec![vec![0], vec![0, 1], vec![0]]);
+        let read = read_manifest_indexes(&store, &location, &manifest)
+            .await
+            .unwrap();
+        for (read, written) in read.iter().zip(&entries) {
+            assert_eq!(read.keyed_fields(), written.keyed_fields(), "{}", read.name);
+            assert_eq!(read.covering_fields, written.covering_fields);
+        }
+
+        let suffix_entries = vec![suffix, composite];
+        let (location, manifest) =
+            write_index_section(&store, FLAG_COVERED_INDEX_METADATA, suffix_entries.clone())
+                .await
+                .unwrap();
+        let declarations = |indices: &[IndexMetadata]| {
+            indices
+                .iter()
+                .map(|index| (index.fields.clone(), index.covering_fields.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            declarations(
+                &read_manifest_indexes(&store, &location, &manifest)
+                    .await
+                    .unwrap()
+            ),
+            declarations(&suffix_entries),
+            "without the flag, suffix entries are stored and read unchanged"
+        );
+
+        let error = write_index_section(&store, FLAG_COVERED_INDEX_METADATA, vec![independent])
+            .await
+            .expect_err("a keys-only entry must not be written without the flag");
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn test_write_manifest_requires_flag_for_deletion_file_path() {
+        let mut fragment = Fragment::new(0).with_physical_rows(10);
+        fragment.deletion_file = Some(DeletionFile {
+            read_version: 1,
+            id: 2,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: Some("_deletions/ab/file.bin".to_string()),
+            inline: None,
+        });
+        let mut manifest = Manifest::new(
+            Schema::default(),
+            Arc::new(vec![fragment]),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        let store = ObjectStore::memory();
+        let path = Path::from("/deletion_file_path");
+        let mut writer = store.create(&path).await.unwrap();
+        let err = write_manifest(writer.as_mut(), &mut manifest, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }), "{err:?}");
+
+        manifest.reader_feature_flags = FLAG_DELETION_FILE_PATHS;
+        manifest.writer_feature_flags = FLAG_DELETION_FILE_PATHS;
+        let mut writer = store.create(&path).await.unwrap();
+        write_manifest(writer.as_mut(), &mut manifest, None, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_write_manifest_rejects_path_and_inline() {
+        let mut fragment = Fragment::new(0).with_physical_rows(10);
+        fragment.deletion_file = Some(DeletionFile {
+            read_version: 1,
+            id: 2,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: Some("_deletions/file.bin".to_string()),
+            inline: Some(Bytes::from_static(&[1, 2, 3])),
+        });
+        let mut manifest = Manifest::new(
+            Schema::default(),
+            Arc::new(vec![fragment]),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        let store = ObjectStore::memory();
+        let path = Path::from("/path_and_inline");
+        let mut writer = store.create(&path).await.unwrap();
+        let err = write_manifest(writer.as_mut(), &mut manifest, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("both path and inline"), "{err}");
     }
 
     #[tokio::test]
@@ -733,6 +1061,7 @@ mod test {
                         file_type: DeletionFileType::Bitmap,
                         num_deleted_rows: Some(7),
                         base_id: None,
+                        path: None,
                         inline: Some(Bytes::from_static(b"deleted-rows")),
                     });
                 }
@@ -927,11 +1256,13 @@ mod test {
             manifest_message_len_prefix(u32::MAX as usize).unwrap(),
             u32::MAX
         );
-        let err = manifest_message_len_prefix(u32::MAX as usize + 1).unwrap_err();
-        assert!(
-            err.to_string().contains("exceeds"),
-            "unexpected error: {err}"
-        );
+        if let Some(oversized) = (u32::MAX as usize).checked_add(1) {
+            let err = manifest_message_len_prefix(oversized).unwrap_err();
+            assert!(
+                err.to_string().contains("exceeds"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     async fn write_manifest_file(store: &ObjectStore, path: &Path, manifest: &mut Manifest) {

@@ -23,7 +23,7 @@ use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{BasePath, DataFile, Fragment, IndexFile, IndexMetadata};
 use lance_table::system_index::mem_wal::CompactedSsTable;
 use pyo3::exceptions::PyValueError;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 use pyo3::{Bound, FromPyObject, PyAny, PyResult, Python};
 use pyo3::{intern, prelude::*};
 use roaring::RoaringBitmap;
@@ -37,10 +37,22 @@ impl FromPyObject<'_, '_> for PyLance<IndexFile> {
     fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
         let path = ob.getattr("path")?.extract()?;
         let size_bytes = ob.getattr("size_bytes")?.extract()?;
+        let file_metadata_size_bytes = match ob.getattr("file_metadata_size_bytes") {
+            Ok(val) => match val.extract::<Option<u64>>()? {
+                Some(0) => {
+                    return Err(PyValueError::new_err(
+                        "file_metadata_size_bytes must be positive",
+                    ));
+                }
+                Some(v) => std::num::NonZeroU64::new(v),
+                None => None,
+            },
+            Err(_) => None,
+        };
         Ok(Self(IndexFile {
             path,
             size_bytes,
-            file_metadata_size_bytes: None,
+            file_metadata_size_bytes,
         }))
     }
 }
@@ -58,7 +70,15 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexFile> {
         let cls = namespace
             .getattr("IndexFile")
             .expect("Failed to get IndexFile class");
-        cls.call1((self.0.path.clone(), self.0.size_bytes))
+        let file_metadata_size_bytes = self
+            .0
+            .file_metadata_size_bytes
+            .map(std::num::NonZeroU64::get);
+        cls.call1((
+            self.0.path.clone(),
+            self.0.size_bytes,
+            file_metadata_size_bytes,
+        ))
     }
 }
 
@@ -554,7 +574,9 @@ impl PyInsertedRowsFilter {
     ///
     /// `values` is a pyarrow Array (one key column), RecordBatch, or Table
     /// whose columns are in `field_ids` order. A null in any key column is
-    /// reported as absent.
+    /// reported as absent. Each column must have its key field's type: a
+    /// float, time or decimal key of another width, unit or scale is reported
+    /// as absent.
     fn might_contain(&self, values: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
         let columns = key_columns_from_pyarrow(values)?;
         self.inner.might_contain_columns(&columns).infer_error()
@@ -678,23 +700,6 @@ fn extract_inserted_rows_filter(ob: &Bound<'_, PyAny>) -> PyResult<KeyExistenceF
     )
 }
 
-pub struct PyUpdateMode(pub UpdateMode);
-
-impl FromPyObject<'_, '_> for PyUpdateMode {
-    type Error = PyErr;
-    fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
-        let mode_str: String = ob.extract()?;
-        match mode_str.as_str() {
-            "rewrite_rows" => Ok(Self(UpdateMode::RewriteRows)),
-            "rewrite_columns" => Ok(Self(UpdateMode::RewriteColumns)),
-            _ => Err(PyValueError::new_err(format!(
-                "Invalid UpdateMode: {}. Valid options are: rewrite_rows, rewrite_columns",
-                mode_str
-            ))),
-        }
-    }
-}
-
 fn import_compacted_sstables(values: &Bound<'_, PyAny>) -> PyResult<Vec<CompactedSsTable>> {
     if values.is_none() {
         return Ok(Vec::new());
@@ -781,16 +786,19 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
 
                 let fields_modified = ob.getattr("fields_modified")?.extract()?;
 
-                let fields_for_preserving_frag_bitmap = ob
-                    .getattr("fields_for_preserving_frag_bitmap")?
-                    .extract()
-                    .unwrap_or_default();
-
-                let update_mode = ob
-                    .getattr("update_mode")?
-                    .extract::<PyUpdateMode>()
-                    .ok()
-                    .map(|py_mode| py_mode.0);
+                let fields_for_preserving_frag_bitmap =
+                    ob.getattr("fields_for_preserving_frag_bitmap")?.extract()?;
+                let mode: String = ob.getattr("update_mode")?.extract()?;
+                let update_mode = match mode.as_str() {
+                    "" => None,
+                    "rewrite_rows" => Some(UpdateMode::RewriteRows),
+                    "rewrite_columns" => Some(UpdateMode::RewriteColumns),
+                    _ => {
+                        return Err(PyValueError::new_err(format!(
+                            "Invalid update_mode {mode:?}, expected \"\", \"rewrite_rows\" or \"rewrite_columns\""
+                        )));
+                    }
+                };
 
                 // Absent on objects predating the field.
                 let updated_fragment_offsets = ob
@@ -918,8 +926,12 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
             }
             "DataReplacement" => {
                 let replacements = extract_vec(&ob.getattr("replacements")?)?;
+                let data_change = ob.getattr("data_change")?.extract::<bool>()?;
 
-                let op = Operation::DataReplacement { replacements };
+                let op = Operation::DataReplacement {
+                    replacements,
+                    data_change,
+                };
 
                 Ok(Self(op))
             }
@@ -1115,12 +1127,15 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     inserted_rows_filter,
                 ))
             }
-            Operation::DataReplacement { replacements } => {
+            Operation::DataReplacement {
+                replacements,
+                data_change,
+            } => {
                 let replacements = export_vec(py, replacements.as_slice())?;
                 let cls = namespace
                     .getattr("DataReplacement")
                     .expect("Failed to get DataReplacement class");
-                cls.call1((replacements,))
+                cls.call1((replacements, *data_change))
             }
             Operation::DataOverlay { groups } => {
                 let groups = export_vec(py, groups.as_slice())?;
@@ -1396,6 +1411,7 @@ impl FromPyObject<'_, '_> for PyLance<RewrittenIndex> {
             },
             new_index_version,
             new_index_files: None,
+            new_minor_version: None,
         }))
     }
 }
@@ -1414,7 +1430,16 @@ impl<'py> IntoPyObject<'py> for PyLance<&RewrittenIndex> {
 
         let old_id = self.0.old_id.to_string();
         let new_id = self.0.new_id.to_string();
-        cls.call1((old_id, new_id))
+        let new_details_type_url = self.0.new_index_details.type_url.clone();
+        let new_details_value = PyBytes::new(py, &self.0.new_index_details.value);
+        let new_index_version = self.0.new_index_version;
+        cls.call1((
+            old_id,
+            new_id,
+            new_details_type_url,
+            new_details_value,
+            new_index_version,
+        ))
     }
 }
 

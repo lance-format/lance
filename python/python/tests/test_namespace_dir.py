@@ -14,6 +14,7 @@ and a CustomNamespace wrapper to verify Python-Rust binding works correctly for
 custom namespace implementations.
 """
 
+import pickle
 import posixpath
 import shutil
 import subprocess
@@ -1590,7 +1591,7 @@ class TestTableVersions:
     def test_create_and_batch_delete_table_versions(
         self, tmp_path, request, namespace_impl, request_kind
     ):
-        """Version methods preserve dict responses and support request models."""
+        """Every supported request form returns the response model."""
         use_request_model = request_kind == "model"
         mapping_type = UserDict if request_kind == "mapping" else dict
         if namespace_impl == "rest":
@@ -1615,14 +1616,10 @@ class TestTableVersions:
             if use_request_model
             else mapping_type(describe_req.model_dump())
         )
-        if use_request_model:
-            assert isinstance(described, DescribeTableVersionResponse)
-            assert described.version.version == 1
-            manifest_path = described.version.manifest_path
-        else:
-            assert isinstance(described, dict)
-            assert described.get("version")["version"] == 1
-            manifest_path = described["version"]["manifest_path"]
+        assert isinstance(described, DescribeTableVersionResponse)
+        assert described.version.version == 1
+        manifest_path = described.version.manifest_path
+        assert described.model_dump()["version"]["manifest_path"] == manifest_path
 
         # Stage a copy of the v1 manifest, as a writer would, and publish it as v2.
         manifest_name = posixpath.basename(manifest_path)
@@ -1641,12 +1638,9 @@ class TestTableVersions:
         created = ns_client.create_table_version(
             create_req if use_request_model else mapping_type(create_req.model_dump())
         )
-        if use_request_model:
-            assert isinstance(created, CreateTableVersionResponse)
-            assert created.version.version == 2
-        else:
-            assert isinstance(created, dict)
-            assert created.get("version")["version"] == 2
+        assert isinstance(created, CreateTableVersionResponse)
+        assert created.version.version == 2
+        assert created.model_dump()["version"]["version"] == 2
 
         delete_req = BatchDeleteTableVersionsRequest(
             id=table_id, ranges=[VersionRange(start_version=1, end_version=2)]
@@ -1654,12 +1648,9 @@ class TestTableVersions:
         deleted = ns_client.batch_delete_table_versions(
             delete_req if use_request_model else mapping_type(delete_req.model_dump())
         )
-        if use_request_model:
-            assert isinstance(deleted, BatchDeleteTableVersionsResponse)
-            assert deleted.deleted_count == 1
-        else:
-            assert isinstance(deleted, dict)
-            assert deleted["deleted_count"] == 1
+        assert isinstance(deleted, BatchDeleteTableVersionsResponse)
+        assert deleted.deleted_count == 1
+        assert deleted.model_dump()["deleted_count"] == 1
 
         listed = ns_client.list_table_versions(ListTableVersionsRequest(id=table_id))
         assert [v.version for v in listed.versions] == [2]
@@ -1814,3 +1805,115 @@ def test_import_lance_does_not_load_namespace_client():
         "assert 'lance_namespace' in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+class _PicklableProvider(lance.namespace.DynamicContextProvider):
+    def provide_context(self, info):
+        return {}
+
+
+def _open_managed_dataset(tmp_path):
+    ns_client = lance.namespace.DirectoryNamespace(
+        root=str(tmp_path),
+        table_version_tracking_enabled="true",
+        manifest_enabled="true",
+        ops_metrics_enabled="true",
+    )
+    ns_client.create_namespace(CreateNamespaceRequest(id=["workspace"]))
+    table_id = ["workspace", "test_table"]
+    lance.write_dataset(
+        pa.table({"a": [1, 2]}),
+        namespace_client=ns_client,
+        table_id=table_id,
+        mode="create",
+    )
+    ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    return ns_client, table_id, ds
+
+
+def test_pickled_dataset_keeps_namespace_managed_versioning(tmp_path):
+    ns_client, table_id, ds = _open_managed_dataset(tmp_path)
+
+    restored = pickle.loads(pickle.dumps(ds))
+
+    assert restored._table_id == table_id
+    assert restored._namespace_client_managed_versioning is True
+    # The restored dataset must commit through the namespace, not straight to
+    # storage.
+    restored.insert(pa.table({"a": [3]}))
+    assert _get_ops_metric(restored._namespace_client, "create_table_version") == 1
+    latest = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert latest.version == 2
+    assert latest.count_rows() == 3
+
+
+def test_pickled_namespace_branch_keeps_main_unchanged(tmp_path):
+    ns_client, table_id, main = _open_managed_dataset(tmp_path)
+    ns_client.create_table_branch(CreateTableBranchRequest(id=table_id, name="dev"))
+    branch = main.checkout_version(("dev", None))
+
+    restored = pickle.loads(pickle.dumps(branch))
+    # The commit handler must stay rooted at the table, not at the branch uri.
+    restored.insert(pa.table({"a": [3]}))
+
+    main_versions = ns_client.list_table_versions(ListTableVersionsRequest(id=table_id))
+    assert max(v.version for v in main_versions.versions) == 1
+    latest_main = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert latest_main.to_table().column("a").to_pylist() == [1, 2]
+    latest_branch = main.checkout_version(("dev", None))
+    assert latest_branch.to_table().column("a").to_pylist() == [1, 2, 3]
+
+
+def test_pickled_fragment_keeps_namespace(tmp_path):
+    _, table_id, ds = _open_managed_dataset(tmp_path)
+
+    fragment = pickle.loads(pickle.dumps(ds.get_fragments()[0]))
+
+    assert fragment._ds._table_id == table_id
+    assert fragment._ds._namespace_client_managed_versioning is True
+
+
+def test_pickle_state_without_namespace_is_unchanged(tmp_path):
+    ds = lance.write_dataset(pa.table({"a": [1, 2]}), str(tmp_path / "plain"))
+
+    # Older readers unpack exactly seven fields.
+    assert len(ds.__getstate__()) == 7
+
+    restored = pickle.loads(pickle.dumps(ds))
+    assert restored._namespace_client is None
+    assert restored.count_rows() == 2
+
+
+@pytest.mark.parametrize("with_provider", [False, True], ids=["plain", "provider"])
+def test_directory_namespace_pickle_roundtrip(tmp_path, with_provider):
+    kwargs = {"context_provider": _PicklableProvider()} if with_provider else {}
+    ns_client = lance.namespace.DirectoryNamespace(root=str(tmp_path), **kwargs)
+    ns_client.create_namespace(CreateNamespaceRequest(id=["workspace"]))
+
+    restored = pickle.loads(pickle.dumps(ns_client))
+
+    assert restored.namespace_id() == ns_client.namespace_id()
+    response = restored.list_namespaces(ListNamespacesRequest(id=[]))
+    assert "workspace" in response.namespaces
+
+
+class _UnpicklableNamespace(CustomNamespace):
+    def __init__(self, inner):
+        super().__init__(inner)
+        self.lock = Lock()
+
+
+def test_pickling_dataset_with_unpicklable_namespace_fails(tmp_path):
+    inner = lance.namespace.DirectoryNamespace(root=str(tmp_path))
+    ns_client = _UnpicklableNamespace(inner)
+    table_id = ["test_table"]
+    lance.write_dataset(
+        pa.table({"a": [1]}),
+        namespace_client=ns_client,
+        table_id=table_id,
+        mode="create",
+    )
+    ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
+
+    with pytest.raises(TypeError, match="pickle"):
+        pickle.dumps(ds)

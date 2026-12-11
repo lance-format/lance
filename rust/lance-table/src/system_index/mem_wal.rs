@@ -25,6 +25,42 @@ use crate::format::{IndexMetadata, pb};
 
 pub const MEM_WAL_INDEX_NAME: &str = "__lance_mem_wal";
 
+/// Name of the legacy MemWAL directory, used when the index carries no `dir_id`.
+const LEGACY_MEM_WAL_DIR: &str = "_mem_wal";
+
+/// Check whether a directory name is reserved for a MemWAL index.
+///
+/// Both legacy and directory-ID names are recognized case-insensitively.
+///
+/// ```
+/// # use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
+/// assert!(is_mem_wal_dir_name("_mem_wal"));
+/// assert!(is_mem_wal_dir_name("_a1b2c3d4_MEM_WAL"));
+/// ```
+pub fn is_mem_wal_dir_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == LEGACY_MEM_WAL_DIR
+        || name
+            .strip_prefix('_')
+            .and_then(|name| name.strip_suffix(LEGACY_MEM_WAL_DIR))
+            .is_some_and(|dir_id| !dir_id.is_empty())
+}
+
+/// Name of the MemWAL directory for `dir_id`: `_{dir_id}_mem_wal`, or the
+/// legacy `_mem_wal` when `dir_id` is empty.
+///
+/// ```
+/// # use lance_table::system_index::mem_wal::mem_wal_dir_name;
+/// assert_eq!(mem_wal_dir_name("a1b2c3d4"), "_a1b2c3d4_mem_wal");
+/// ```
+pub fn mem_wal_dir_name(dir_id: &str) -> String {
+    if dir_id.is_empty() {
+        LEGACY_MEM_WAL_DIR.to_string()
+    } else {
+        format!("_{dir_id}{LEGACY_MEM_WAL_DIR}")
+    }
+}
+
 /// Type alias for shard identifier (UUID v4).
 pub type ShardId = Uuid;
 
@@ -433,6 +469,13 @@ pub struct MemWalIndexDetails {
     pub dir_id: String,
 }
 
+impl MemWalIndexDetails {
+    /// Whether anything has been compacted; until then no index can be behind.
+    pub fn tracks_coverage(&self) -> bool {
+        !self.compacted_sstables.is_empty() || !self.index_catchup.is_empty()
+    }
+}
+
 impl From<&MemWalIndexDetails> for pb::MemWalIndexDetails {
     fn from(details: &MemWalIndexDetails) -> Self {
         Self {
@@ -580,9 +623,21 @@ pub fn update_mem_wal_index_compacted_sstables(
     if new_compacted_sstables.is_empty() {
         return Ok(());
     }
+    check_distinct_compacted_shards(&new_compacted_sstables)?;
+    let pos = mem_wal_index_position_for_progress(indices)?;
+    // Validated against a copy so a rejected update leaves `indices` exactly as
+    // the caller passed it.
+    let mut details = load_mem_wal_index_details(indices[pos].clone())?;
+    advance_compacted_sstables(&mut details, new_compacted_sstables)?;
+    // Replaced in place so the index list keeps its order.
+    indices[pos] = new_mem_wal_index_meta(dataset_version, details)?;
+    Ok(())
+}
 
+/// Refuse an SSTable compaction update that advances one shard twice.
+pub fn check_distinct_compacted_shards(new_compacted_sstables: &[CompactedSsTable]) -> Result<()> {
     let mut seen_shards = HashSet::with_capacity(new_compacted_sstables.len());
-    for sstable in &new_compacted_sstables {
+    for sstable in new_compacted_sstables {
         if !seen_shards.insert(sstable.shard_id) {
             return Err(Error::invalid_input(format!(
                 "Duplicate shard {} in one SSTable compaction update; each shard \
@@ -591,11 +646,16 @@ pub fn update_mem_wal_index_compacted_sstables(
             )));
         }
     }
+    Ok(())
+}
 
+/// Where the MemWAL index sits in `indices`, which recording compaction
+/// progress requires.
+pub fn mem_wal_index_position_for_progress(indices: &[IndexMetadata]) -> Result<usize> {
     // Default details would describe a table with no MemWAL shards at all, so
     // the recorded generation would name a shard nothing can corroborate.
     // Refuse instead of inventing metadata.
-    let pos = indices
+    indices
         .iter()
         .position(|idx| idx.name == MEM_WAL_INDEX_NAME)
         .ok_or_else(|| {
@@ -604,12 +664,16 @@ pub fn update_mem_wal_index_compacted_sstables(
                  does not exist on this table",
                 MEM_WAL_INDEX_NAME
             ))
-        })?;
+        })
+}
 
-    // Validated against a copy so a rejected update leaves `indices` exactly as
-    // the caller passed it.
-    let mut details = load_mem_wal_index_details(indices[pos].clone())?;
-
+/// Record `new_compacted_sstables` in `details`, one generation per shard.
+/// The shards must already be distinct; see
+/// [`check_distinct_compacted_shards`].
+pub fn advance_compacted_sstables(
+    details: &mut MemWalIndexDetails,
+    new_compacted_sstables: Vec<CompactedSsTable>,
+) -> Result<()> {
     for new_sstable in new_compacted_sstables {
         match details
             .compacted_sstables
@@ -627,9 +691,6 @@ pub fn update_mem_wal_index_compacted_sstables(
             None => details.compacted_sstables.push(new_sstable),
         }
     }
-
-    // Replaced in place so the index list keeps its order.
-    indices[pos] = new_mem_wal_index_meta(dataset_version, details)?;
     Ok(())
 }
 

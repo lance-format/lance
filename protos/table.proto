@@ -165,6 +165,16 @@ message Manifest {
    *   derived snapshots, including clone and restore, because data files may
    *   retain version 1 seeds. Legacy seeds may coexist and must be decoded
    *   with their original semantics.
+   * * 1 << 23: the schema contains, or a snapshot this one derives from
+   *   contained, a "decimal:32" or "decimal:64" field, or a fixed_size_list,
+   *   possibly nested, of them. Such a field requires data storage version
+   *   2.3 or later. Both feature words carry the bit, set in every commit
+   *   whose schema has such a field and kept in derived snapshots, including
+   *   clone and restore. Readers and writers that do not implement these
+   *   logical types must refuse the dataset. Reserved until readers and
+   *   writers implement these logical types.
+   * * 1 << 24: some index segment retained by this manifest sets
+   *   IndexMetadata.index_feature_flags to a nonzero value.
    */
   uint64 reader_feature_flags = 9;
 
@@ -182,6 +192,12 @@ message Manifest {
    * * 1 << 16: paired with the reader bit for version 1 zone-level statistics
    *   seeds. Writers must preserve the seed contract and the required bits
    *   during data writes, index maintenance, cleanup, clone, and restore.
+   * * 1 << 23: paired with the reader bit for "decimal:32" and "decimal:64"
+   *   fields.
+   * * 1 << 24: paired with the reader bit for IndexMetadata.index_feature_flags.
+   *   A writer must preserve the word on every segment it carries forward, and
+   *   must leave alone every segment whose declared flags it does not
+   *   recognize.
    */
   uint64 writer_feature_flags = 10;
 
@@ -363,13 +379,17 @@ message IndexMetadata {
    */
   repeated int32 fields = 2;
 
-  // Index name. Must be unique within one dataset version.
+  // Logical index name shared by all segments of the index.
   string name = 3;
 
   // The version of the dataset this index was built from.
   uint64 dataset_version = 4;
 
   /* A bitmap of the included fragment ids.
+   *
+   * Stores committed dataset fragment IDs, not local IDs stored inside index
+   * files. When `local_fragment_aliases` is used, a commit or rebase updates
+   * this bitmap and the aliases together without rewriting the index files.
    *
    * This may by used to determine how much of the dataset is covered by the
    * index. This information can be retrieved from the dataset by looking at
@@ -397,7 +417,7 @@ message IndexMetadata {
    */
   google.protobuf.Any index_details = 6;
 
-  // The minimum lance version that this index is compatible with.
+  // Index format version for this segment. If unset, use version 0.
   optional int32 index_version = 7;
 
   /* Timestamp when the index was created (UTC timestamp in milliseconds since epoch)
@@ -407,9 +427,7 @@ message IndexMetadata {
    */
   optional uint64 created_at = 8;
 
-  /* The base path index of the data file. Used when the file is imported or referred from another dataset.
-   * Lance use it as key of the base_paths field in Manifest to determine the actual base path of the data file.
-   */
+  // Base path ID for the index files. If unset, use the dataset base path.
   optional uint32 base_id = 9;
 
   /* List of files and their sizes for this index segment.
@@ -459,6 +477,46 @@ message IndexMetadata {
    * inherit entries automatically. Requires writer flag 1 << 17 while nonempty.
    */
   map<string, string> metadata = 13;
+
+  /* Sparse map from fragment IDs stored in this segment's files to committed
+   * fragment IDs. An empty map means no mapping. Unmapped IDs keep their
+   * value. Each stored ID is translated once.
+   *
+   * Applies to every fragment ID referenced by the segment's files, such as the
+   * fragment half of a physical row address or a zone's fragment ID. A row
+   * address keeps its row offset. Stable logical row IDs and user column values
+   * are not translated.
+   *
+   * Keys and values must be less than 2^32 - 1. u32::MAX (2^32 - 1) is
+   * reserved for RowAddress::TOMBSTONE_FRAG. Two referenced fragment IDs must
+   * not resolve to the same final fragment ID.
+   *
+   * Requires flag 1 << 20 (FLAG_LOCAL_FRAGMENT_ALIASES) in both reader and
+   * writer feature flags while nonempty. Both bits are cleared when no
+   * retained segment has a nonempty map. Reserved until readers and index
+   * maintenance support aliases.
+   */
+  map<uint32, uint32> local_fragment_aliases = 14;
+
+  /* Capabilities a client must implement to use this index segment, as a
+   * bitmap. This is the segment-level counterpart of the manifest's feature
+   * words, and it is checked in addition to index_version, not instead of it.
+   *
+   * A client that does not recognize every set bit must not answer queries
+   * from the segment, must not rewrite, merge, or remap it, and must not
+   * extend its fragment_bitmap. It may carry the segment forward unchanged, or
+   * drop it. A reader that skips a segment falls back to scanning the
+   * fragments the segment covers, exactly as for an unsupported index_version.
+   */
+  uint64 index_feature_flags = 15;
+
+  /* Minor version of this segment's layout within its index_version: a
+   * staleness signal for maintenance that readers ignore. Absent reads as 0.
+   * Recorded only in a manifest that sets writer flag 1 << 25
+   * (FLAG_INDEX_MINOR_VERSIONS), and absent otherwise. See "Minor version" in
+   * the index format specification.
+   */
+  optional uint32 minor_version = 16;
 }
 
 // Metadata about a single file within an index segment.

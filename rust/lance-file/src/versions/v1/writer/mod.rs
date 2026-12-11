@@ -16,7 +16,10 @@ use arrow_schema::DataType;
 use async_recursion::async_recursion;
 use async_trait::async_trait;
 use lance_arrow::*;
-use lance_core::datatypes::{Encoding, Field, NullabilityComparison, Schema, SchemaCompareOptions};
+use lance_core::datatypes::{
+    Encoding, Field, NullabilityComparison, Schema, SchemaCompareOptions,
+    first_decimal32_or_decimal64_field,
+};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_io::traits::{WriteExt, Writer};
@@ -111,6 +114,14 @@ impl<M: ManifestProvider + Send + Sync> FileWriter<M> {
         schema: Schema,
         options: &FileWriterOptions,
     ) -> Result<Self> {
+        if let Some(field) = first_decimal32_or_decimal64_field(&schema) {
+            return Err(Error::invalid_input(format!(
+                "field '{}' has data type {}, which the legacy file format cannot store; \
+                 write Decimal32 and Decimal64 columns with file version 2.3 or later",
+                field.name,
+                field.data_type()
+            )));
+        }
         let collect_stats_for_fields = if let Some(stats_fields) = &options.collect_stats_for_fields
         {
             stats_fields.clone()
@@ -700,9 +711,9 @@ mod tests {
     use arrow_array::{
         BooleanArray, Decimal128Array, Decimal256Array, DictionaryArray, DurationMicrosecondArray,
         DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray,
-        FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array, ListArray,
-        NullArray, StringArray, TimestampMicrosecondArray, TimestampSecondArray, UInt8Array,
-        types::UInt32Type,
+        FixedSizeBinaryArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
+        LargeBinaryArray, ListArray, NullArray, StringArray, TimestampMicrosecondArray,
+        TimestampSecondArray, UInt8Array, types::UInt32Type,
     };
     use arrow_buffer::i256;
     use arrow_schema::{
@@ -1149,6 +1160,83 @@ mod tests {
         assert_eq!(read_stats, expected_stats);
     }
 
+    #[tokio::test]
+    async fn test_collect_stats_bounds() {
+        let long_binary = [u8::MAX; 65];
+        let batch = RecordBatch::try_from_iter([
+            (
+                "float",
+                Arc::new(Float32Array::from(vec![Some(0.0), None, None])) as ArrayRef,
+            ),
+            (
+                "decimal",
+                Arc::new(
+                    Decimal128Array::from(vec![Some(-987), None, None])
+                        .with_precision_and_scale(7, 3)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "binary",
+                Arc::new(LargeBinaryArray::from(vec![
+                    Some(long_binary.as_slice()),
+                    None,
+                    None,
+                ])),
+            ),
+        ])
+        .unwrap();
+
+        let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
+        let store = ObjectStore::memory();
+        let path = Path::from("stats.lance");
+        let mut writer = FileWriter::<NotSelfDescribing>::try_new(
+            &store,
+            &path,
+            schema.clone(),
+            &FileWriterOptions::default(),
+        )
+        .await
+        .unwrap();
+        for page in [batch.slice(0, 2), batch.slice(2, 1)] {
+            writer.write(&[page]).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+
+        let reader = FileReader::try_new(&store, &path, schema).await.unwrap();
+        let actual = reader.read_page_stats(&[0, 1, 2]).await.unwrap().unwrap();
+
+        let expected = stats_batch(&[
+            Stats {
+                field_id: 0,
+                null_counts: vec![1, 1],
+                min_values: Arc::new(Float32Array::from(vec![-0.0, f32::NEG_INFINITY])),
+                max_values: Arc::new(Float32Array::from(vec![0.0, f32::INFINITY])),
+            },
+            Stats {
+                field_id: 1,
+                null_counts: vec![1, 1],
+                min_values: Arc::new(
+                    Decimal128Array::from(vec![-987, i128::MIN])
+                        .with_precision_and_scale(7, 3)
+                        .unwrap(),
+                ),
+                max_values: Arc::new(
+                    Decimal128Array::from(vec![-987, i128::MAX])
+                        .with_precision_and_scale(7, 3)
+                        .unwrap(),
+                ),
+            },
+            Stats {
+                field_id: 2,
+                null_counts: vec![1, 1],
+                min_values: Arc::new(LargeBinaryArray::from(vec![Some(&long_binary[..64]), None])),
+                max_values: Arc::new(LargeBinaryArray::from(vec![None, None])),
+            },
+        ]);
+        assert_eq!(actual, expected);
+    }
+
     fn stats_schema(data_fields: impl IntoIterator<Item = (i32, DataType)>) -> ArrowSchema {
         let fields = data_fields
             .into_iter()
@@ -1307,5 +1395,37 @@ mod tests {
         let page_table = file_writer.page_table;
         assert!(page_table.get(0, 0).is_some());
         assert!(page_table.get(2, 0).is_some());
+    }
+
+    /// The legacy writer takes any fixed-stride type, so it must reject the two
+    /// decimal widths that only file version 2.3 may record.
+    #[rstest::rstest]
+    #[case::decimal32(DataType::Decimal32(9, 2))]
+    #[case::decimal64(DataType::Decimal64(18, 2))]
+    #[case::fixed_size_list(DataType::FixedSizeList(
+        Arc::new(ArrowField::new("item", DataType::Decimal32(9, 2), true)),
+        2
+    ))]
+    #[tokio::test]
+    async fn test_rejects_decimal32_and_decimal64(#[case] data_type: DataType) {
+        let schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "d", data_type, true,
+        )]))
+        .unwrap();
+        let store = ObjectStore::memory();
+        let error = FileWriter::<NotSelfDescribing>::try_new(
+            &store,
+            &Path::from("/decimal"),
+            schema,
+            &Default::default(),
+        )
+        .await
+        .err()
+        .expect("the legacy format cannot store Decimal32 or Decimal64");
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("file version 2.3 or later"),
+            "{error}"
+        );
     }
 }

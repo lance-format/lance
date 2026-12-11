@@ -20,14 +20,14 @@ use datafusion_common::{
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_field_reference, from_substrait_agg_func,
-    from_substrait_named_struct, from_substrait_rex, from_substrait_sorts,
+    DefaultSubstraitConsumer, SubstraitConsumer, from_field_reference, from_singular_or_list,
+    from_substrait_agg_func, from_substrait_named_struct, from_substrait_rex, from_substrait_sorts,
 };
 use datafusion_substrait::substrait::proto::{
     AggregateRel, Expression, ExpressionReference, ExtendedExpression, ExtensionLeafRel,
     ExtensionMultiRel, ExtensionSingleRel, NamedStruct, Plan, Type,
     expression::{
-        FieldReference, Literal, ReferenceSegment, RexType,
+        FieldReference, Literal, ReferenceSegment, RexType, SingularOrList,
         field_reference::{ReferenceType, RootType},
         literal::{LiteralType, PrecisionTimestamp},
         nested::NestedType,
@@ -237,11 +237,10 @@ fn append_nested_field_names(
                     .into(),
                 ));
             };
-            let substrait_element = substrait_list.r#type.as_ref().ok_or_else(|| {
-                Error::invalid_input_source(
-                    "the provided substrait schema contained a list without an element type".into(),
-                )
-            })?;
+            let substrait_element = substrait_list
+                .r#type
+                .as_ref()
+                .ok_or_else(missing_list_element_type)?;
             append_nested_field_names(substrait_element, arrow_field.data_type(), names)?;
         }
         _ => {}
@@ -361,6 +360,39 @@ fn missing_field(what: &str) -> Error {
     Error::invalid_input(format!(
         "filter expression was missing a required {what} field"
     ))
+}
+
+fn missing_list_element_type() -> Error {
+    Error::invalid_input_source(
+        "the provided substrait schema contained a list without an element type".into(),
+    )
+}
+
+/// `Type.kind` is a oneof and `List.element_type` is optional, but the schema
+/// walkers behind `remove_extension_types` unwrap both. Reject a malformed
+/// schema before walking it.
+fn validate_schema_types(substrait_type: &Type) -> Result<()> {
+    let kind = substrait_type.kind.as_ref().ok_or_else(|| {
+        Error::invalid_input_source(
+            "the provided substrait schema contained a type without a kind".into(),
+        )
+    })?;
+    match kind {
+        Kind::Struct(struct_type) => {
+            for child in &struct_type.types {
+                validate_schema_types(child)?;
+            }
+        }
+        Kind::List(list_type) => {
+            let element = list_type
+                .r#type
+                .as_ref()
+                .ok_or_else(missing_list_element_type)?;
+            validate_schema_types(element)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Substrait's deprecated `timestamp`/`timestamp_tz` literals are always microseconds, but
@@ -606,6 +638,7 @@ fn reject_list_and_map_segments(mut segment: Option<&ReferenceSegment>) -> Resul
 /// DuckDB pushes `WHERE s.x = 1` down as that expression.
 struct FilterConsumer<'a> {
     inner: DefaultSubstraitConsumer<'a>,
+    is_acero: bool,
 }
 
 #[async_trait]
@@ -677,6 +710,33 @@ impl SubstraitConsumer for FilterConsumer<'_> {
         field_idx: usize,
     ) -> datafusion_common::Result<Expr> {
         self.inner.lambda_variable(steps_out, field_idx)
+    }
+
+    async fn consume_singular_or_list(
+        &self,
+        expr: &SingularOrList,
+        input_schema: &DFSchema,
+    ) -> datafusion_common::Result<Expr> {
+        // Acero drops Arrow's skip_nulls option when serializing is_in as SQL IN.
+        // Both null matching modes have the same encoding, so neither is safe to infer.
+        if self.is_acero
+            && expr.options.iter().any(|option| {
+                matches!(
+                    &option.rex_type,
+                    Some(RexType::Literal(Literal {
+                        literal_type: Some(LiteralType::Null(_)),
+                        ..
+                    }))
+                )
+            })
+        {
+            return not_impl_err!(
+                "PyArrow is_in filters with nulls in the value set are not supported: \
+                 PyArrow's Substrait serializer discards skip_nulls. Use a null-free \
+                 value set with an explicit is_null() expression, or a SQL filter"
+            );
+        }
+        from_singular_or_list(self, expr, input_schema).await
     }
 
     async fn consume_field_reference(
@@ -759,6 +819,10 @@ async fn decode_filter(
     }
     let consumer = FilterConsumer {
         inner: DefaultSubstraitConsumer::new(&extensions, state),
+        is_acero: extended_expr
+            .version
+            .as_ref()
+            .is_some_and(|version| version.producer.starts_with("Acero ")),
     };
     let Some(base_schema) = &extended_expr.base_schema else {
         return plan_err!(
@@ -817,9 +881,19 @@ pub async fn parse_substrait(
     // The Substrait may have come from a producer that uses extension types that DF doesn't support (e.g.
     // from pyarrow) so we need to remove them and remap expr references (since they are indexes into the
     // schema and we may have removed some fields)
-    let substrait_schema = if envelope.base_schema.as_ref().unwrap().r#struct.is_some() {
+    // `base_schema` is optional in the Substrait proto, and a filter without
+    // one used to panic here instead of reporting the malformed input.
+    let Some(base_schema) = envelope.base_schema.as_ref() else {
+        return Err(Error::invalid_input_source(
+            "the provided substrait expression was missing its base schema".into(),
+        ));
+    };
+    let substrait_schema = if let Some(struct_type) = &base_schema.r#struct {
+        for field in &struct_type.types {
+            validate_schema_types(field)?;
+        }
         let (substrait_schema, _, index_mapping) =
-            remove_extension_types(envelope.base_schema.as_ref().unwrap(), input_schema.clone())?;
+            remove_extension_types(base_schema, input_schema.clone())?;
 
         // Always walk the expression: this also rejects operators we cannot push down and
         // normalizes literals. When no fields were removed the mapping is the identity, so the
@@ -828,7 +902,7 @@ pub async fn parse_substrait(
 
         substrait_schema
     } else {
-        envelope.base_schema.as_ref().unwrap().clone()
+        base_schema.clone()
     };
 
     let extended_expr = ExtendedExpression {
@@ -1566,6 +1640,121 @@ mod tests {
         assert_eq!(decoded, expr);
     }
 
+    #[rstest]
+    #[case::mixed(vec![Some(1), None])]
+    #[case::all_null(vec![None])]
+    #[case::non_null(vec![Some(1)])]
+    #[case::empty(vec![])]
+    #[tokio::test]
+    async fn test_arrow_in_list_null_semantics(#[case] values: Vec<Option<i32>>) {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let expr = col("x").in_list(
+            values
+                .iter()
+                .map(|value| lit(ScalarValue::Int32(*value)))
+                .collect(),
+            false,
+        );
+        let state = session_state();
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+
+        // SQL IN retains its null semantics when Lance transports its own expressions.
+        let decoded = parse_substrait(&bytes, schema.clone(), &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, expr);
+
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
+        let result = parse_substrait(&envelope.encode_to_vec(), schema, &state).await;
+        if values.contains(&None) {
+            let error = result.unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(error.to_string().contains("skip_nulls"), "{error}");
+        } else {
+            assert_eq!(result.unwrap(), expr);
+        }
+    }
+
+    /// `base_schema` is optional in the Substrait proto. A filter that omits it
+    /// must be rejected, not unwrapped.
+    #[tokio::test]
+    async fn test_missing_base_schema_is_an_error() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let state = session_state();
+        let bytes = encode_substrait(col("id").eq(lit(1i32)), schema.clone(), &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.base_schema = None;
+
+        let error = parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("base schema"), "{error}");
+    }
+
+    /// `Type.kind` and `List.element_type` are optional in the proto, and the
+    /// schema walkers used to unwrap them.
+    #[tokio::test]
+    async fn test_schema_types_without_kind_are_errors() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let state = session_state();
+        let bytes = encode_substrait(col("id").eq(lit(1i32)), schema.clone(), &state).unwrap();
+
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope
+            .base_schema
+            .as_mut()
+            .unwrap()
+            .r#struct
+            .as_mut()
+            .unwrap()
+            .types[0] = Type { kind: None };
+        let error = parse_substrait(&envelope.encode_to_vec(), schema.clone(), &state)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("without a kind"), "{error}");
+
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        let list = datafusion_substrait::substrait::proto::r#type::List {
+            r#type: None,
+            ..Default::default()
+        };
+        envelope
+            .base_schema
+            .as_mut()
+            .unwrap()
+            .r#struct
+            .as_mut()
+            .unwrap()
+            .types[0] = substrait_type(Kind::List(list.into()));
+        let error = parse_substrait(&envelope.encode_to_vec(), schema.clone(), &state)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("without an element type"),
+            "{error}"
+        );
+
+        // Nested types are validated recursively, not only at the top level.
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope
+            .base_schema
+            .as_mut()
+            .unwrap()
+            .r#struct
+            .as_mut()
+            .unwrap()
+            .types[0] = struct_type(vec![Type { kind: None }]);
+        let error = parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("without a kind"), "{error}");
+    }
+
     /// Helper to create a simple equality filter on the "id" field
     fn id_filter(value: &str) -> Expr {
         Expr::BinaryExpr(BinaryExpr {
@@ -1616,6 +1805,35 @@ mod tests {
         ]);
 
         assert_substrait_roundtrip(schema, id_filter("test-id")).await;
+    }
+
+    #[tokio::test]
+    async fn test_substrait_roundtrip_any_element() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            list_of_struct(
+                "detections",
+                vec![
+                    Field::new("label", DataType::Utf8, true),
+                    Field::new("confidence", DataType::Float32, true),
+                ],
+            ),
+        ]));
+        // The decoder resolves the function by name in the caller's session.
+        let ctx = SessionContext::new();
+        crate::udf::register_functions(&ctx);
+        let state = ctx.state();
+        let any_element = state.scalar_functions()["any_element"].clone();
+        let expr = any_element.call(vec![
+            col("detections"),
+            lit("label = 'car' AND confidence > 0.9"),
+        ]);
+
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+        let decoded = parse_substrait(bytes.as_slice(), schema, &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, expr);
     }
 
     #[tokio::test]
@@ -2239,6 +2457,28 @@ mod tests {
             .unwrap();
         let reoptimized = planner.optimize_expr(decoded).unwrap();
         assert_eq!(answers(&reoptimized), answers(&expr), "{reoptimized}");
+    }
+
+    #[tokio::test]
+    async fn test_substrait_round_trip_registered_filter_function() {
+        let udf = Arc::new(datafusion::logical_expr::create_udf(
+            "test_substrait_registered_udf",
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        ));
+        crate::udf::register_filter_function(udf).unwrap();
+
+        let ctx = crate::exec::get_session_context(&crate::exec::LanceExecutionOptions::default());
+        let state = ctx.state();
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let expr = crate::planner::Planner::new(schema.clone())
+            .parse_expr("test_substrait_registered_udf(s)")
+            .unwrap();
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+        let decoded = parse_substrait(&bytes, schema, &state).await.unwrap();
+        assert_eq!(decoded, expr);
     }
 
     /// Aggregate decoding resolves functions through its own consumer, so it has

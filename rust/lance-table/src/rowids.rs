@@ -18,10 +18,13 @@ use std::ops::{Range, RangeInclusive};
 mod bitmap;
 mod encoded_array;
 mod index;
+mod offsets;
 mod runs;
 pub mod segment;
 mod serde;
 pub mod version;
+mod wire_index;
+mod wire_lookup;
 
 use lance_core::deepsize::DeepSizeOf;
 // These are the public API.
@@ -30,9 +33,17 @@ pub use index::RowIdIndex;
 use lance_core::{Error, Result};
 use lance_io::ReadBatchParams;
 use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
-pub use serde::{read_row_ids, write_row_ids};
+pub use offsets::{FragmentRowOffset, compute_row_offset_array};
+pub use serde::{is_range_only_inline, parse_single_inline_range, read_row_ids, write_row_ids};
+pub use wire_index::InlineRangeWireIndex;
+#[doc(hidden)]
+pub use wire_lookup::{
+    INLINE_WIRE_LOOKUP_MAX_BYTES, INLINE_WIRE_LOOKUP_MAX_SEGMENTS, InlineRowIdSpan,
+    inspect_inline_row_id_span, is_first_segment_wire_range, lookup_inline_row_ids,
+};
 
 use crate::utils::LanceIteratorExtension;
+use roaring::RoaringTreemap;
 use segment::{SegmentCursorState, U64Segment};
 use tracing::instrument;
 
@@ -274,6 +285,22 @@ impl RowIdSequence {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The row ids as a set, for comparing sequences by membership rather
+    /// than by their bounding ranges. A contiguous segment is inserted as one
+    /// range.
+    pub fn to_treemap(&self) -> RoaringTreemap {
+        let mut set = RoaringTreemap::new();
+        for segment in &self.0 {
+            match segment {
+                U64Segment::Range(range) => {
+                    set.insert_range(range.clone());
+                }
+                other => set.extend(other.iter()),
+            }
+        }
+        set
     }
 
     /// Returns the bounding range `[min, max]` across all row IDs in this sequence,
@@ -677,7 +704,7 @@ impl RowIdSequence {
                     for (fragment, run) in ids.iter_runs() {
                         let frag = u64::from(fragment);
                         let run_start = (frag << 32) | u64::from(*run.start());
-                        let run_end_excl = (frag << 32) | (u64::from(*run.end()) + 1);
+                        let run_end_excl = (frag << 32) + u64::from(*run.end()) + 1;
                         let start = run_start - range.start + offset;
                         let end = run_end_excl - range.start + offset;
                         match cur.as_mut() {
@@ -2235,6 +2262,27 @@ mod test {
         RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(ids.as_slice()))
     }
 
+    /// A run that ends on the last id of an odd 2^32 block must not wrap into
+    /// the block's own start: row id `2 * 2^32 - 1` is followed by `2 * 2^32`.
+    #[test]
+    fn test_mask_to_offset_ranges_run_ending_on_block_boundary() {
+        let boundary = 2_u64 << 32;
+        let sequence = RowIdSequence(vec![U64Segment::Range(boundary - 4..boundary + 4)]);
+
+        let mask = RowAddrMask::from_block(RowAddrTreeMap::new());
+        assert_eq!(sequence.mask_to_offset_ranges(&mask), vec![0..8]);
+
+        let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(&[
+            boundary - 2,
+            boundary - 1,
+            boundary + 1,
+        ]));
+        assert_eq!(sequence.mask_to_offset_ranges(&mask), vec![2..4, 5..6]);
+
+        let mask = RowAddrMask::from_block(RowAddrTreeMap::from_iter(&[boundary]));
+        assert_eq!(sequence.mask_to_offset_ranges(&mask), vec![0..4, 5..8]);
+    }
+
     #[test]
     fn test_mask_to_offset_ranges_matches_brute_force() {
         for seed in 0..50u64 {
@@ -2677,5 +2725,18 @@ mod test {
             read_row_ids(write_row_ids(&runs_sequence).as_slice()).unwrap(),
             runs_sequence
         );
+    }
+
+    #[test]
+    fn encoded_u64_array_roundtrips_full_width_values() {
+        use crate::rowids::encoded_array::EncodedU64Array;
+
+        let values = vec![0, u32::MAX as u64, u32::MAX as u64 + 1];
+        let array = EncodedU64Array::from(values.clone());
+        assert!(matches!(array, EncodedU64Array::U64(_)));
+
+        let sequence = RowIdSequence(vec![U64Segment::SortedArray(array)]);
+        let decoded = read_row_ids(write_row_ids(&sequence).as_slice()).unwrap();
+        assert_eq!(decoded.iter().collect::<Vec<_>>(), values);
     }
 }
