@@ -15,32 +15,10 @@ impl TableView<'_> {
         fragment_id: u64,
         deletion_file: &DeletionFile,
     ) -> lance_core::Result<Arc<DeletionVector>> {
-        let key = DeletionFileKey {
-            fragment_id,
-            deletion_file,
-        };
+        let key = DeletionFileKey::try_new(fragment_id, deletion_file, &self.manifest.base_paths)?;
 
-        // Scope external `base_id` deletion files by their resolved base path so
-        // distinct manifest views sharing a session cache stay isolated.
-        let scoped_cache;
-        let cache = if deletion_file.inline.is_none()
-            && let Some(base_id) = deletion_file.base_id
-        {
-            let Some(base_path) = self.manifest.base_paths.get(&base_id) else {
-                // Preserve dataset_dir_for_deletion's unknown-base error.
-                let _ = self.dataset_dir_for_deletion(deletion_file)?;
-                unreachable!("dataset_dir_for_deletion must reject unknown base_id");
-            };
-            scoped_cache = self.state.metadata_cache.with_key_prefix(&format!(
-                "base_path/{base_id}/{}/{}",
-                base_path.is_dataset_root as u8, base_path.path
-            ));
-            &scoped_cache
-        } else {
-            self.state.metadata_cache.as_ref()
-        };
-
-        cache
+        self.state
+            .metadata_cache
             .get_or_insert_with_key(key, || async {
                 // Resolve the store inside the loader so cache hits skip it.
                 let dataset_dir = self.dataset_dir_for_deletion(deletion_file)?;
@@ -136,4 +114,69 @@ pub fn inline_deletions_max_bytes(
             "table config {INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY} must be a number of bytes, got `{value}`: {err}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_io::object_store::ObjectStore;
+    use lance_table::format::{BasePath, DeletionFileType};
+    use lance_table::io::deletion::deletion_file_path;
+    use roaring::RoaringBitmap;
+
+    #[tokio::test]
+    async fn read_table_deletion_file_separates_rebound_base_ids() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let dir_a = root_dir.path().join("base_a");
+        let dir_b = root_dir.path().join("base_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let base_table =
+            crate::test_util::test_commit_table_at_uri(root_dir.path().to_str().unwrap(), 4, 1)
+                .await;
+        let uri_a = dir_a.to_str().unwrap().to_string();
+        let uri_b = dir_b.to_str().unwrap().to_string();
+
+        let file = DeletionFile {
+            read_version: 1,
+            id: 1,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: Some(7),
+            path: Some("_deletions/shared.bin".to_string()),
+            inline: None,
+        };
+
+        for (uri, row) in [(&uri_a, 1_u32), (&uri_b, 2_u32)] {
+            let (store, root) = ObjectStore::from_uri(uri).await.unwrap();
+            let mut encoded = Vec::new();
+            RoaringBitmap::from_iter([row])
+                .serialize_into(&mut encoded)
+                .unwrap();
+            let path = deletion_file_path(&root, 0, &file);
+            store.put(&path, &encoded).await.unwrap();
+        }
+
+        let mut table_a = base_table.clone();
+        let mut manifest_a = (*table_a.manifest).clone();
+        manifest_a.base_paths.insert(
+            7,
+            BasePath::new(7, uri_a.clone(), Some("base_a".to_string()), true),
+        );
+        table_a.manifest = Arc::new(manifest_a);
+
+        let mut table_b = base_table;
+        let mut manifest_b = (*table_b.manifest).clone();
+        manifest_b.base_paths.insert(
+            7,
+            BasePath::new(7, uri_b.clone(), Some("base_b".to_string()), true),
+        );
+        table_b.manifest = Arc::new(manifest_b);
+
+        let dv_a = read_table_deletion_file(&table_a, 0, &file).await.unwrap();
+        let dv_b = read_table_deletion_file(&table_b, 0, &file).await.unwrap();
+
+        assert_eq!(dv_a.to_sorted_iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(dv_b.to_sorted_iter().collect::<Vec<_>>(), vec![2]);
+    }
 }

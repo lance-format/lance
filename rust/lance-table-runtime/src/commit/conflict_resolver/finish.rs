@@ -189,10 +189,11 @@ impl<'a> TransactionRebase<'a> {
 
                     // Make sure this is available in the cache for future conflict resolution.
                     if let Some(deletion_file) = &new_deletion_file {
-                        let key = crate::caches::DeletionFileKey {
-                            fragment_id: *fragment_id,
+                        let key = crate::caches::DeletionFileKey::try_new(
+                            *fragment_id,
                             deletion_file,
-                        };
+                            &dataset.manifest.base_paths,
+                        )?;
                         dataset
                             .state
                             .metadata_cache
