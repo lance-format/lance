@@ -22,9 +22,11 @@ use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::Fragment;
 use lance_table_runtime::{BaseSchedulers, FragReadConfig, TakeOptions, TakeSelection};
 
+use crate::dataset::rowids::RowAddrToRowId;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
+use crate::index::vector::vector_segments_row_addr_to_row_id;
 use crate::{Dataset, Error, Result};
 
 use super::materialize::row_id_array;
@@ -63,6 +65,32 @@ impl VectorCandidates {
             query_indices: is_batch.then(Vec::new),
             coordinate_domain: MaskDomain::RowId,
             score_domain,
+        }
+    }
+
+    /// Replace stored row addresses with the row ids this type documents.
+    ///
+    /// A candidate whose address no longer resolves -- deleted, or moved by a
+    /// rewrite the segment has not caught up with -- is dropped along with its
+    /// distance and query index, rather than reported under whatever row now
+    /// occupies its slot.
+    pub(super) fn translate_row_addrs_to_row_ids(&mut self, lookup: &RowAddrToRowId) {
+        let mut kept = 0;
+        for index in 0..self.row_ids.len() {
+            let Some(row_id) = lookup(self.row_ids[index]) else {
+                continue;
+            };
+            self.row_ids[kept] = row_id;
+            self.distances[kept] = self.distances[index];
+            if let Some(indices) = &mut self.query_indices {
+                indices[kept] = indices[index];
+            }
+            kept += 1;
+        }
+        self.row_ids.truncate(kept);
+        self.distances.truncate(kept);
+        if let Some(indices) = &mut self.query_indices {
+            indices.truncate(kept);
         }
     }
 
@@ -645,7 +673,22 @@ pub async fn search_vector_segment(
         }
     }
 
-    Ok(top.finish(is_batch, score_domain))
+    let mut candidates = top.finish(is_batch, score_domain);
+    // An address-domain segment ranks and reports the identifier its
+    // partitions store, exactly as `ANNIvfSubIndexExec` does, so the surviving
+    // top-k is translated here rather than the whole search being kept in the
+    // row-id domain. Everything this kernel hands back -- the take in
+    // `refine_vector_candidates`, the merge with flat results, the caller's
+    // own row ids -- is keyed by row id.
+    if let Some(lookup) = vector_segments_row_addr_to_row_id(
+        &segment.dataset,
+        std::slice::from_ref(&segment.metadata),
+    )
+    .await?
+    {
+        candidates.translate_row_addrs_to_row_ids(lookup.as_ref());
+    }
+    Ok(candidates)
 }
 
 /// Re-score vector candidates against current stored vectors on `dataset`.
