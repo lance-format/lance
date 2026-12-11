@@ -1198,6 +1198,7 @@ async fn test_a_retry_repairs_coverage_as_one_attempt_would() {
     retry.check_txns(&since, &latest, &[(3, &removed)]).unwrap();
     retry.repair_index_coverage();
 
+    assert_eq!(coverage(&once), RoaringBitmap::from_iter([1u32]));
     assert_eq!(coverage(&retry), coverage(&once));
 }
 
