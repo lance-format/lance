@@ -8,7 +8,11 @@ use lance_core::utils::{address::RowAddress, row_addr_remap::RowAddrRemap};
 use lance_index::scalar::RowAddrTranslator;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
-use std::{any::Any, collections::HashMap, fmt::Display};
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet},
+    fmt::Display,
+};
 
 mod bounded_partition_stream;
 pub mod builder;
@@ -26,6 +30,7 @@ pub mod utils;
 mod fixture_test;
 
 use self::{ivf::*, pq::PQIndex};
+use crate::dataset::rowids::{RowAddrToRowId, live_row_addr_to_row_id_lookup};
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_schema::{DataType, Schema};
@@ -210,15 +215,116 @@ pub(crate) fn vector_segments_are_address_domain<'a>(
     )))
 }
 
-/// The `index_version` a vector segment of `index_type` is stamped with when
-/// it is built now.
+/// The translation from `segments`' stored row addresses to the row ids every
+/// caller outside the index expects, or `None` when the two coincide.
+///
+/// A segment built in the row-address domain identifies each vector by where
+/// it physically sits, so everything it reports names addresses. Every
+/// consumer -- the refine step, the take, the user's `_rowid` column, the row
+/// ids `find_duplicate_pairs` and the Hamming clustering document -- is keyed
+/// by row id, so results are translated here, on the few rows that actually
+/// come back, rather than by keeping the whole search in the row-id domain.
+///
+/// Every segment of one index agrees on its domain
+/// (`vector_segments_are_address_domain`), so the first one answers for all.
+pub(crate) async fn vector_segments_row_addr_to_row_id(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+) -> Result<Option<Arc<RowAddrToRowId>>> {
+    if !dataset.manifest.uses_stable_row_ids()
+        || !segments
+            .first()
+            .is_some_and(IndexMetadata::results_are_row_addrs)
+    {
+        return Ok(None);
+    }
+    // A hit can only come from a fragment one of these segments covers. A
+    // segment without a bitmap makes no claim, so every live fragment is
+    // loaded instead.
+    let fragment_ids = match segments
+        .iter()
+        .map(|segment| segment.fragment_bitmap.as_ref())
+        .collect::<Option<Vec<_>>>()
+    {
+        Some(bitmaps) => bitmaps
+            .into_iter()
+            .flat_map(roaring::RoaringBitmap::iter)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        None => dataset
+            .manifest
+            .fragments
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect(),
+    };
+    Ok(Some(Arc::new(
+        live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?,
+    )))
+}
+
+/// Whether a build of `params` over `dataset` stores each vector's row address
+/// rather than its row id.
+///
+/// A build stores addresses only when every identity reaching it is one. Three
+/// kinds of input are not:
+///
+/// - The legacy IVF_PQ writer selected by [`IndexFileVersion::Legacy`] scans
+///   `_rowid` and is not part of the row-address migration.
+/// - A precomputed partition map or shuffle buffer
+///   ([`IvfBuildParams::precomputed_partitions_file`],
+///   [`IvfBuildParams::precomputed_shuffle_buffers`]) is produced by a separate
+///   process -- today `lance.indices.compute_partitions` and `compute_pq_codes`
+///   -- which keys each row by its logical row id.
+/// - A precomputed partition artifact
+///   ([`IvfBuildParams::precomputed_partition_artifact_uri`]) carries the
+///   `_rowid` values its producer was told to encode.
+///
+/// Each of those keeps the whole build in the row-id domain, so that what a
+/// segment stores and the `index_version` it announces always agree. Changing
+/// any of those producers to emit addresses is a separate change to its own
+/// contract; until then, relabelling their output would be the silent
+/// corruption this returning `false` prevents.
 ///
 /// Without stable row ids a row id and a row address are the same number, so
-/// the segment keeps the version its subtype carried before the row-address
-/// migration and stays readable by releases that predate it. With stable row
-/// ids the two differ and the segment must announce which one it stores.
-pub(crate) fn vector_index_version_for(dataset: &Dataset, index_type: IndexType) -> u32 {
-    if dataset.manifest.uses_stable_row_ids() {
+/// no build stores anything an older reader cannot read.
+pub(crate) fn vector_build_stores_row_addrs(dataset: &Dataset, params: &VectorIndexParams) -> bool {
+    dataset.manifest.uses_stable_row_ids()
+        && !matches!(params.version, IndexFileVersion::Legacy)
+        && !vector_params_name_rows_by_row_id(params)
+}
+
+/// Whether `params` feeds the build identities a separate producer chose, which
+/// are row ids. See [`vector_build_stores_row_addrs`].
+pub(crate) fn vector_params_name_rows_by_row_id(params: &VectorIndexParams) -> bool {
+    matches!(
+        params.stages.first(),
+        Some(StageParams::Ivf(ivf)) if ivf_params_name_rows_by_row_id(ivf)
+    )
+}
+
+/// The [`IvfBuildParams`] half of [`vector_params_name_rows_by_row_id`], for
+/// the builder, which holds the IVF stage on its own.
+pub(crate) fn ivf_params_name_rows_by_row_id(ivf: &IvfBuildParams) -> bool {
+    ivf.precomputed_partitions_file.is_some()
+        || ivf.precomputed_shuffle_buffers.is_some()
+        || ivf.precomputed_partition_artifact_uri.is_some()
+}
+
+/// The `index_version` a vector segment built now with `params` is stamped
+/// with.
+///
+/// A segment that stores row addresses announces the version shared by every
+/// migrated subtype; one that stores row ids keeps the version its subtype
+/// carried before the migration and stays readable by releases that predate
+/// it. [`vector_build_stores_row_addrs`] decides which this build is.
+pub(crate) fn vector_index_version_for(
+    dataset: &Dataset,
+    index_type: IndexType,
+    params: &VectorIndexParams,
+) -> u32 {
+    if vector_build_stores_row_addrs(dataset, params) {
         index_type.version() as u32
     } else {
         index_type.row_id_domain_version() as u32
@@ -2991,7 +3097,13 @@ pub async fn initialize_vector_index(
         dataset_version: target_dataset.manifest.version,
         fragment_bitmap,
         index_details: source_index.index_details.clone(),
-        index_version: source_index.index_version,
+        // The build above wrote the target dataset's rows, so the segment
+        // stores the identities that build chose. Copying the source's
+        // version instead would label them by a dataset they never came from
+        // -- a source without stable row ids initializing a target with them
+        // would announce row ids over stored addresses.
+        index_version: vector_index_version_for(target_dataset, params.index_type(), &params)
+            as i32,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: Some(summary.files),

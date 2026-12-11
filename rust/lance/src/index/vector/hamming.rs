@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
-use arrow_array::{Array, FixedSizeListArray, RecordBatchReader};
+use arrow_array::{Array, BooleanArray, FixedSizeListArray, RecordBatchReader};
 use arrow_schema::DataType;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
@@ -38,6 +38,7 @@ use rand::seq::index::sample;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
+use crate::index::vector::vector_segments_row_addr_to_row_id;
 use crate::index::{
     DatasetIndexExt, loading::DatasetIndexInternalExt, prewarm::filter_index_segments_by_ids,
 };
@@ -257,7 +258,17 @@ async fn hamming_clustering_for_ivf_partition_impl(
             .ivf_flat_bin()
             .load_partition_storage(partition_id, None)
             .await?;
-        all_row_ids.extend(storage.row_ids().copied());
+        // `representative` and `duplicates` are documented as row ids, so an
+        // address-domain segment's stored identities are translated here
+        // rather than handed back as if they were ids. A row that no longer
+        // resolves -- deleted, or moved by a rewrite this segment has not
+        // caught up with -- drops out with its hash, so it is neither
+        // clustered nor reported under whatever row now occupies its slot.
+        let to_row_ids =
+            vector_segments_row_addr_to_row_id(dataset, std::slice::from_ref(&segment.metadata))
+                .await?;
+        let stored_ids = storage.row_ids().copied().collect::<Vec<_>>();
+        let mut stored_consumed = 0;
         for batch in storage.to_batches()? {
             let vectors = batch
                 .column_by_name(FLAT_COLUMN)
@@ -265,17 +276,54 @@ async fn hamming_clustering_for_ivf_partition_impl(
                     Error::invalid_input(format!("Column '{}' not found in storage", FLAT_COLUMN))
                 })?
                 .as_fixed_size_list();
-            let hashes = extract_binary_hashes_from_fixed_list(vectors)?;
+            let window = stored_ids
+                .get(stored_consumed..stored_consumed + vectors.len())
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "Index '{}' segment {} partition {}: row id count {} does not match hash count {}",
+                        index_name,
+                        segment.metadata.uuid,
+                        partition_id,
+                        stored_ids.len(),
+                        stored_consumed + vectors.len()
+                    ))
+                })?;
+            stored_consumed += vectors.len();
+            let vectors = match &to_row_ids {
+                None => {
+                    all_row_ids.extend_from_slice(window);
+                    vectors.clone()
+                }
+                Some(lookup) => {
+                    let keep = window
+                        .iter()
+                        .map(|addr| match lookup(*addr) {
+                            Some(row_id) => {
+                                all_row_ids.push(row_id);
+                                true
+                            }
+                            None => false,
+                        })
+                        .collect::<BooleanArray>();
+                    arrow::compute::filter(vectors, &keep)?
+                        .as_fixed_size_list()
+                        .clone()
+                }
+            };
+            if vectors.is_empty() {
+                continue;
+            }
+            let hashes = extract_binary_hashes_from_fixed_list(&vectors)?;
             num_hashes += hashes.len();
             hash_chunks.push(hashes);
         }
-        if all_row_ids.len() != num_hashes {
+        if stored_consumed != stored_ids.len() || all_row_ids.len() != num_hashes {
             return Err(Error::internal(format!(
                 "Index '{}' segment {} partition {}: row id count {} does not match hash count {}",
                 index_name,
                 segment.metadata.uuid,
                 partition_id,
-                all_row_ids.len(),
+                stored_ids.len(),
                 num_hashes
             )));
         }

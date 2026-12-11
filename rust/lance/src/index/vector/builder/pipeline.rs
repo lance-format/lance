@@ -66,6 +66,12 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
         sub_index_params: S::BuildParams,
         frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     ) -> Self {
+        // A build started from parameters alone extends nothing, so it is in
+        // the row-address domain like every fresh build -- unless its rows
+        // are named by something else, which names them by row id.
+        let address_domain = !ivf_params
+            .as_ref()
+            .is_some_and(ivf_params_name_rows_by_row_id);
         Self {
             store: dataset.table_state.object_store.as_ref().clone(),
             format_version: dataset_format_version(&dataset),
@@ -84,9 +90,7 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
             merge_write_pipeline_depth: 0,
             optimize_options: None,
             target_partition_size: None,
-            // A build started from parameters alone extends nothing, so it is
-            // in the row-address domain like every fresh build.
-            address_domain: true,
+            address_domain,
         }
     }
 }

@@ -575,7 +575,7 @@ impl<'a> IndexSegmentBuilder<'a> {
                             )
                         })?;
                     let index_version =
-                        vector_index_version_for(self.dataset, vec_params.index_type());
+                        vector_index_version_for(self.dataset, vec_params.index_type(), vec_params);
                     let vector_label = self.name_hint.as_deref().unwrap_or(column);
 
                     let effective_fragments =
