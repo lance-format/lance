@@ -103,7 +103,7 @@ class MatchQuery(FullTextQuery):
         column: str,
         *,
         boost: float = 1.0,
-        fuzziness: int = 0,
+        fuzziness: Optional[int] = 0,
         max_expansions: int = 50,
         operator: FullTextOperator = FullTextOperator.OR,
         prefix_length: int = 0,
@@ -124,11 +124,10 @@ class MatchQuery(FullTextQuery):
             The score of each matching document is multiplied by this value.
         fuzziness : int, optional
             The maximum edit distance for each term in the match query.
-            Defaults to 0 (exact match).
-            If None, fuzziness is applied automatically by the rules:
-                - 0 for terms with length <= 2
-                - 1 for terms with length <= 5
-                - 2 for terms with length > 5
+            Omit this argument or pass ``0`` for exact term matching.
+            With ``None``, an analyzed term of up to two characters allows zero
+            edits. Terms of three to five characters allow one edit, and longer
+            terms allow two.
         max_expansions : int, optional
             The maximum number of terms to consider for fuzzy matching.
             Defaults to 50.

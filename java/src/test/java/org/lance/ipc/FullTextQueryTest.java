@@ -37,7 +37,7 @@ public class FullTextQueryTest {
     assertEquals("hello world", q.getQueryText());
     assertEquals("body", q.getColumn());
     assertEquals(1.0f, q.getBoost());
-    assertFalse(q.getFuzziness().isPresent());
+    assertEquals(Optional.of(0), q.getFuzziness());
     assertEquals(50, q.getMaxExpansions());
     assertEquals(FullTextQuery.Operator.OR, q.getOperator());
     assertEquals(0, q.getPrefixLength());
