@@ -629,7 +629,26 @@ async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, br
     use lance_namespace::models::CreateTableVersionRequest;
 
     create_scalar_table(namespace, "users").await;
-    let branch_ds = create_branch_with_commits(namespace, "users", branch, 1).await;
+    let table_uri = namespace
+        .describe_table(DescribeTableRequest {
+            id: Some(vec!["users".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+    let mut main = namespace
+        .configured_builder(&table_uri)
+        .load()
+        .await
+        .unwrap();
+    let fork_version = main.version_id();
+    let mut branch_ds = main
+        .create_branch(branch, fork_version, None)
+        .await
+        .unwrap();
+    append_scalar_version(&mut branch_ds, 100).await;
 
     // Stage a manifest by copying one of the branch's existing manifests.
     let versions_dir = branch_ds.versions_dir();
