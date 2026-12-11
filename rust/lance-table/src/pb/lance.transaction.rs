@@ -871,6 +871,10 @@ pub struct AddIndexSegment {
     /// Fragments covered by this segment (resolved to a fragment_bitmap at apply,
     /// and remapped under fragment relocation).
     ///
+    /// Ref::Local entries are keyed by their local id inside the segment files and
+    /// translated via local_fragment_aliases if apply assigns a different id. A
+    /// local id must not equal any Ref::Committed id in the same segment.
+    ///
     /// Absent means the coverage is unknown, which is what the MemWAL system
     /// index carries and what pre-bitmap segments read back as.
     /// That is a different statement from a present-but-empty list, which says the

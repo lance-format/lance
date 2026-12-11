@@ -484,6 +484,11 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_expected_absent_indices(mut self, index_names: Vec<String>) -> Self {
+        self.inner = self.inner.with_expected_absent_indices(index_names);
+        self
+    }
+
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
         self.execute_with_initial_history_lock(transaction, None)
             .await

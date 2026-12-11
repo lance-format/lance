@@ -5179,16 +5179,17 @@ mod composite {
 
     async fn index_coverage(dataset: &Dataset, name: &str) -> Vec<u32> {
         let indices = load_all_indices(dataset).await.unwrap();
-        let segment = indices
-            .iter()
-            .find(|index| index.name == name)
-            .expect("index segment should be committed");
-        segment
-            .fragment_bitmap
-            .as_ref()
-            .expect("coverage should be recorded")
-            .iter()
-            .collect()
+        let mut coverage = RoaringBitmap::new();
+        let mut found = false;
+        for segment in indices.iter().filter(|index| index.name == name) {
+            found = true;
+            coverage |= segment
+                .fragment_bitmap
+                .as_ref()
+                .expect("coverage should be recorded");
+        }
+        assert!(found, "index segment should be committed");
+        coverage.iter().collect()
     }
 
     #[tokio::test]
@@ -5197,6 +5198,9 @@ mod composite {
         let existing = dataset.fragments()[0].id;
         let file = existing_data_file(&dataset, 0);
 
+        let btree_details = Some(Arc::new(
+            prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default()).unwrap(),
+        ));
         let dataset = commit(
             dataset,
             vec![
@@ -5218,12 +5222,20 @@ mod composite {
                     )
                     .unwrap(),
                 ),
-                // The index covers the fragment this same commit minted, which
-                // has no id until the commit lands.
-                Action::AddIndexSegment(index_segment(
-                    "by_a",
-                    vec![Ref::Committed(existing), Ref::Local(0)],
-                )),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        index_details: btree_details.clone(),
+                        ..index_segment("by_a", vec![Ref::Committed(existing)]).into_parts()
+                    })
+                    .unwrap(),
+                ),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        index_details: btree_details,
+                        ..index_segment("by_a", vec![Ref::Local(0)]).into_parts()
+                    })
+                    .unwrap(),
+                ),
             ],
         )
         .await;

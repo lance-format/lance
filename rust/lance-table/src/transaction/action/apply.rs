@@ -1419,6 +1419,12 @@ impl WorkingManifest {
         }
     }
 
+    #[doc(hidden)]
+    pub fn resolve_local_fragment(&self, local_id: u32) -> Result<u64> {
+        self.resolve_fragment(Ref::Local(local_id))
+            .map_err(Error::from)
+    }
+
     /// The id of a base path: a committed one the version being committed on
     /// top of has, or one an earlier action in this operation minted.
     pub(super) fn resolve_base(&self, reference: Ref) -> ApplyResult<u32> {
@@ -2086,6 +2092,13 @@ fn validate_index_segment_sets(
                     type_url(segment),
                     first.uuid,
                     type_url(first)
+                )));
+            }
+            if segment.results_are_row_addrs() != first.results_are_row_addrs() {
+                return Err(ApplyError::rejected(format!(
+                    "Index '{name}' mixes row-ID and row-address segments {} (version {}) \
+                     and {} (version {}); rebuild every segment in one commit",
+                    first.uuid, first.index_version, segment.uuid, segment.index_version,
                 )));
             }
             let Some(bitmap) = &segment.fragment_bitmap else {

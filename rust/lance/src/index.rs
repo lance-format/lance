@@ -14,7 +14,7 @@ use lance_index::{IndexType, scalar::registry::ScalarIndexPlugin};
 
 mod api;
 pub(crate) mod append;
-mod create;
+pub(crate) mod create;
 pub(crate) mod field_dependencies;
 pub mod frag_reuse;
 pub mod frag_reuse_reader;

@@ -84,8 +84,8 @@ use lance_index::scalar::{
     ScalarIndex, ScalarIndexParams, bitmap::BITMAP_LOOKUP_NAME, inverted::INVERT_LIST_FILE,
     lance_format::LanceIndexStore,
 };
-use lance_index::{Index, IndexCriteria, IndexType};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_index::{Index, IndexCriteria, IndexParams, IndexType};
+use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata, Manifest};
 use log::info;
 use prost::Message;
 use tracing::instrument;
@@ -476,6 +476,120 @@ pub(super) fn index_details_type_matches(left: &str, right: &str) -> bool {
             .is_some_and(|name| {
                 SCALAR_INDEX_PLUGIN_REGISTRY.canonical_details_type_name(right) == Some(name)
             })
+}
+
+/// Reject an index before training if its row addresses cannot be rebased
+/// with `local_fragment_aliases`.
+pub(crate) fn ensure_index_can_rebase_local_fragments(
+    index_type: IndexType,
+    params: &dyn IndexParams,
+) -> Result<()> {
+    match index_type {
+        IndexType::FragmentReuse | IndexType::MemWal => Err(Error::not_supported(format!(
+            "Staged create_index cannot build system index type {index_type}"
+        ))),
+        IndexType::Vector
+        | IndexType::IvfFlat
+        | IndexType::IvfSq
+        | IndexType::IvfPq
+        | IndexType::IvfHnswSq
+        | IndexType::IvfHnswPq
+        | IndexType::IvfHnswFlat
+        | IndexType::IvfRq
+        | IndexType::IvfHnswRq => Err(Error::not_supported(
+            "Staged create_index cannot build a vector index over uncommitted fragments because vector indices store logical row ids that a commit retry can reassign",
+        )),
+        IndexType::Inverted => Err(Error::not_supported(
+            "Staged create_index over uncommitted fragments does not support inverted indices yet",
+        )),
+        IndexType::Scalar => {
+            let scalar_params = params
+                .as_any()
+                .downcast_ref::<ScalarIndexParams>()
+                .ok_or_else(|| {
+                    Error::invalid_input("Scalar index type must take a ScalarIndexParams")
+                })?;
+            ensure_scalar_plugin_can_rebase_local_fragments(&scalar_params.index_type)
+        }
+        IndexType::BTree
+        | IndexType::Bitmap
+        | IndexType::LabelList
+        | IndexType::NGram
+        | IndexType::ZoneMap
+        | IndexType::BloomFilter
+        | IndexType::RTree
+        | IndexType::Fm
+        | IndexType::MinHashLsh => {
+            let builtin = BuiltinIndexType::try_from(index_type)?;
+            ensure_scalar_plugin_can_rebase_local_fragments(builtin.as_str())
+        }
+    }
+}
+
+fn scalar_plugin_details_type(canonical_name: &str) -> Option<IndexDetailsType> {
+    match canonical_name {
+        "BTree" => Some(IndexDetailsType::BTree),
+        "Bitmap" => Some(IndexDetailsType::Bitmap),
+        "LabelList" => Some(IndexDetailsType::LabelList),
+        "NGram" => Some(IndexDetailsType::NGram),
+        "ZoneMap" => Some(IndexDetailsType::ZoneMap),
+        "BloomFilter" => Some(IndexDetailsType::BloomFilter),
+        "RTree" => Some(IndexDetailsType::RTree),
+        "Inverted" => Some(IndexDetailsType::Inverted),
+        "ListElement" => Some(IndexDetailsType::ListElement),
+        "MinHashLsh" => Some(IndexDetailsType::MinHashLsh),
+        "Json" => Some(IndexDetailsType::Json),
+        "Fm" => Some(IndexDetailsType::Fm),
+        _ => None,
+    }
+}
+
+fn ensure_scalar_plugin_can_rebase_local_fragments(plugin_name: &str) -> Result<()> {
+    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_name(plugin_name)?;
+    let supported = scalar_plugin_details_type(plugin.name())
+        .is_some_and(IndexDetailsType::supports_local_fragment_aliases)
+        && plugin.supports_batch_row_id_remapping();
+    if !supported {
+        return Err(Error::not_supported(format!(
+            "Staged create_index over uncommitted fragments requires local_fragment_aliases support, which {} indices do not implement yet",
+            plugin.name()
+        )));
+    }
+    Ok(())
+}
+
+/// Check that a trained segment can be rebased with `local_fragment_aliases`.
+pub(crate) fn ensure_segment_can_rebase_local_fragments(
+    base_manifest: &Manifest,
+    segment: &IndexMetadata,
+) -> Result<()> {
+    if !segment.supports_local_fragment_aliases() {
+        return Err(Error::not_supported(format!(
+            "Staged index {} does not support local_fragment_aliases",
+            segment.name
+        )));
+    }
+    let details = segment.index_details.as_ref().ok_or_else(|| {
+        Error::not_supported(format!(
+            "Staged index {} has no index details",
+            segment.name
+        ))
+    })?;
+    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(details.as_ref())?;
+    if !plugin.supports_batch_row_id_remapping() {
+        return Err(Error::not_supported(format!(
+            "Staged index {} uses {}, which does not implement local_fragment_aliases support yet",
+            segment.name,
+            plugin.name()
+        )));
+    }
+    if base_manifest.uses_stable_row_ids() && !segment.results_are_row_addrs() {
+        return Err(Error::not_supported(format!(
+            "Staged index {} stores logical row ids, and a retry can reassign those",
+            segment.name
+        )));
+    }
+    Ok(())
 }
 
 pub struct IndexDetails(pub Arc<prost_types::Any>);
