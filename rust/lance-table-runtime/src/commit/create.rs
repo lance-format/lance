@@ -14,6 +14,7 @@ use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
 };
 use lance_table::transaction::{Operation, Transaction, validate_operation};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use prost::Message;
 
