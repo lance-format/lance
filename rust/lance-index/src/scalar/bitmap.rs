@@ -54,7 +54,7 @@ use super::{
     BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchResult, btree::OrderableScalarValue,
 };
 use crate::cache_pb::BitmapIndexHeader;
-use crate::metrics::{Held, MetricsCollector, NoOpMetricsCollector, get_or_load, get_or_load_held};
+use crate::metrics::{Held, MetricsCollector, NoOpMetricsCollector, get_or_load};
 use crate::pbold;
 use crate::{Index, IndexType};
 use crate::{
@@ -334,6 +334,7 @@ impl CacheKey for BitmapKey {
     }
 }
 
+#[derive(Clone)]
 struct BitmapRangeKey {
     first: BitmapKey,
     last: BitmapKey,
@@ -824,17 +825,6 @@ impl BitmapIndex {
         key: &OrderableScalarValue,
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<Held<RowAddrTreeMap>> {
-        self.load_bitmap_reserving(key, metrics, true).await
-    }
-
-    /// [`Self::load_bitmap`]; `reserve` is false inside a cache loader, whose
-    /// caller reserved already.
-    async fn load_bitmap_reserving(
-        &self,
-        key: &OrderableScalarValue,
-        metrics: Option<&dyn MetricsCollector>,
-        reserve: bool,
-    ) -> Result<Held<RowAddrTreeMap>> {
         if key.0.is_null() {
             return Ok(Held::unheld(self.null_map.clone()));
         }
@@ -848,9 +838,11 @@ impl BitmapIndex {
             Some(loc) => *loc,
             None => return Ok(Held::unheld(Arc::new(RowAddrTreeMap::default()))),
         };
-        self.load_bitmap_at(row_offset, metrics, reserve).await
+        self.load_bitmap_at(row_offset, metrics, true).await
     }
 
+    /// The row set at `row_offset`; `reserve` is false inside a cache loader,
+    /// whose caller reserved already.
     async fn load_bitmap_at(
         &self,
         row_offset: usize,
@@ -860,7 +852,7 @@ impl BitmapIndex {
         let budget = metrics.filter(|_| reserve).unwrap_or(&NoOpMetricsCollector);
         // Concurrent misses on one value share a single load, and the caller
         // gets the cached bitmap rather than a second copy of it.
-        let (bitmap, hit) = get_or_load_held(
+        let (bitmap, hit) = get_or_load(
             &self.index_cache,
             BitmapKey::try_new(row_offset)?,
             budget,
@@ -923,7 +915,8 @@ impl BitmapIndex {
             estimate,
             || async move {
                 let bitmaps: Vec<_> = stream::iter(keys.into_iter().map(|key| async move {
-                    self.load_bitmap_reserving(&key, Some(metrics), false).await
+                    self.load_bitmap_at(self.index_map[&key], Some(metrics), false)
+                        .await
                 }))
                 .buffer_unordered(get_num_compute_intensive_cpus())
                 .try_collect()
@@ -938,7 +931,7 @@ impl BitmapIndex {
         } else {
             metrics.record_index_cache_miss();
         }
-        Ok(Arc::unwrap_or_clone(bitmap))
+        Ok(bitmap.into_owned())
     }
 
     /// Read one row set straight from the lookup file, remapped through the

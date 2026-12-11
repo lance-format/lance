@@ -937,7 +937,7 @@ impl IndexReader for CurrentIndexReader {
             .0
             .estimate_read(&ranges, Some(self.resolve_projection(projection)?))
             .await?;
-        Ok(estimate.bytes + estimate.decoded_bytes)
+        Ok(estimate.total_bytes())
     }
 
     async fn read_ranges(

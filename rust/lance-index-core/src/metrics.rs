@@ -293,32 +293,8 @@ where
     }
 }
 
-/// Reads `key` through `cache`, loading it with `load` on a miss after
-/// reserving `estimate` ([`reserve_index_load`]). Under a budget an entry in
-/// RAM is taken first, which also keeps it from being evicted. Returns the
-/// entry and whether the cache served it.
-pub async fn get_or_load<K, E, EFut, L, LFut>(
-    cache: &WeakLanceCache,
-    key: K,
-    metrics: &dyn MetricsCollector,
-    estimate: E,
-    load: L,
-) -> Result<(Arc<K::ValueType>, bool)>
-where
-    K: CacheKey,
-    K::ValueType: DeepSizeOf + Send + Sync + 'static,
-    E: FnOnce() -> EFut,
-    EFut: Future<Output = Result<u64>>,
-    L: FnOnce() -> LFut + Send,
-    LFut: Future<Output = Result<K::ValueType>> + Send,
-{
-    let (entry, hit, _) = get_or_load_with_reservation(cache, key, metrics, estimate, load).await?;
-    Ok((entry, hit))
-}
-
-/// [`get_or_load`], also returning the load's reservation, for a caller that
-/// holds the entry's bytes while the cache does not.
-pub async fn get_or_load_with_reservation<K, E, EFut, L, LFut>(
+/// [`get_or_load`] with the load's reservation before the residency rule.
+async fn get_or_load_with_reservation<K, E, EFut, L, LFut>(
     cache: &WeakLanceCache,
     key: K,
     metrics: &dyn MetricsCollector,
@@ -413,9 +389,12 @@ impl<V> std::ops::Deref for Held<V> {
     }
 }
 
-/// [`get_or_load`] for a caller that uses the entry after the load returns:
-/// the entry keeps the load's charge unless the cache keeps it in RAM.
-pub async fn get_or_load_held<K, E, EFut, L, LFut>(
+/// Reads `key` through `cache`, loading it with `load` on a miss after
+/// reserving `estimate` ([`reserve_index_load`]). Under a budget an entry in
+/// RAM is taken first, which also keeps it from being evicted. Returns the
+/// entry, which keeps the load's charge unless the cache keeps it in RAM, and
+/// whether the cache served it.
+pub async fn get_or_load<K, E, EFut, L, LFut>(
     cache: &WeakLanceCache,
     key: K,
     metrics: &dyn MetricsCollector,
@@ -679,7 +658,7 @@ mod tests {
             let metrics = Budgeted(budget.reader(QueryId::unique()));
             let cache = WeakLanceCache::from(&cache);
             let load = || {
-                get_or_load_held(
+                get_or_load(
                     &cache,
                     BytesKey,
                     &metrics,

@@ -51,8 +51,8 @@ use lance_file::LanceEncodingsIo;
 use lance_file::reader::{CachedFileMetadata, FileReader, FileReaderOptions, ReaderProjection};
 use lance_index::cache_pb::IvfStateHeader;
 use lance_index::metrics::{
-    IndexTimer, IndexTiming, LocalMetricsCollector, MetricsCollector, get_cached,
-    get_or_load_with_reservation, get_reserved, is_resident, reserve_index_load, unless_resident,
+    IndexTimer, IndexTiming, LocalMetricsCollector, MetricsCollector, get_cached, get_or_load,
+    get_reserved, is_resident, reserve_index_load, unless_resident,
 };
 use lance_index::prefilter::NoFilter;
 use lance_index::vector::VectorIndexCacheEntry;
@@ -1721,10 +1721,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndexCacheEntry
 }
 
 // Cache key for IVF partitions
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct IVFPartitionKey<S: IvfSubIndex, Q: Quantization> {
     pub partition_id: usize,
     _marker: PhantomData<(S, Q)>,
+}
+
+// Not derived: a derive would require the sub-index and quantizer to be Clone.
+impl<S: IvfSubIndex, Q: Quantization> Clone for IVFPartitionKey<S, Q> {
+    fn clone(&self) -> Self {
+        Self::new(self.partition_id)
+    }
 }
 
 impl<S: IvfSubIndex, Q: Quantization> IVFPartitionKey<S, Q> {
@@ -2956,7 +2963,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let cache_key = IVFPartitionKey::<S, Q>::new(partition_id);
         let estimate = || self.estimate_partition_load(partition_id);
         if write_cache {
-            let result = get_or_load_with_reservation(&self.index_cache, cache_key, metrics, estimate, || async {
+            let result = get_or_load(&self.index_cache, cache_key, metrics, estimate, || async {
                     info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_VECTOR_PART, index_type="ivf", part_id=partition_id);
                     metrics.record_part_load();
                     let entry = self
@@ -2970,12 +2977,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             })
             .await;
             match &result {
-                Ok((_, true, _)) => metrics.record_index_cache_hit(),
+                Ok((_, true)) => metrics.record_index_cache_hit(),
                 _ => metrics.record_index_cache_miss(),
             }
-            let (entry, _, reservation) = result?;
-            let key = IVFPartitionKey::<S, Q>::new(partition_id);
-            hold_for_scoring(unless_resident(&self.index_cache, &key, reservation).await);
+            let (entry, charge) = result?.0.into_parts();
+            hold_for_scoring(charge);
             Ok(entry)
         } else {
             if let Some(entry) = get_cached(&self.index_cache, &cache_key, metrics).await {
@@ -3036,7 +3042,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     /// The code-only entry of partition `partition_id`, whether the cache
     /// served it, and, if no cache keeps it, its read reservation for the
     /// caller to hold while it uses the codes; loaded under the query's read
-    /// memory budget as [`get_or_load`] does.
+    /// memory budget as [`get_or_load`] does, which it cannot use: the storage
+    /// loads codes through its own cache.
     pub(super) async fn load_partition_codes(
         &self,
         partition_id: usize,
@@ -3084,13 +3091,24 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         reservation: Option<Reservation>,
     ) -> Option<Reservation> {
         let reservation = reservation?;
+        (!self
+            .planes_not_resident(partition_id, planes)
+            .await
+            .is_empty())
+        .then_some(reservation)
+    }
+
+    /// The planes of `planes` of partition `partition_id` the cache does not
+    /// keep in RAM.
+    async fn planes_not_resident(&self, partition_id: usize, planes: &[u8]) -> Vec<u8> {
+        let mut missing = Vec::with_capacity(planes.len());
         for &plane in planes {
             let key = self.storage.plane_key(partition_id, plane);
             if !is_resident(&self.raw_cache, &key).await {
-                return Some(reservation);
+                missing.push(plane);
             }
         }
-        None
+        missing
     }
 
     /// Reserves the query's read memory budget for loading `planes` of
@@ -3103,13 +3121,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
     ) -> Option<Reservation> {
         metrics.read_budget()?;
-        let mut missing = Vec::with_capacity(planes.len());
-        for &plane in planes {
-            let key = self.storage.plane_key(partition_id, plane);
-            if !is_resident(&self.raw_cache, &key).await {
-                missing.push(plane);
-            }
-        }
+        let missing = self.planes_not_resident(partition_id, planes).await;
         if missing.is_empty() {
             return None;
         }
@@ -3206,7 +3218,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 .reader
                 .estimate_read(&rows(sub_index_rows), self.read_projection.clone())
                 .await?;
-            bytes += estimate.bytes + estimate.decoded_bytes;
+            bytes += estimate.total_bytes();
         }
         let storage_rows = self.storage.ivf().row_range(partition_id);
         if !storage_rows.is_empty() {
@@ -3215,7 +3227,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 .reader()
                 .estimate_read(&rows(storage_rows), None)
                 .await?;
-            bytes += estimate.bytes + estimate.decoded_bytes;
+            bytes += estimate.total_bytes();
         }
         Ok(bytes)
     }

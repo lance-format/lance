@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::metrics::{Held, get_or_load_held};
+use crate::metrics::{Held, get_or_load};
 use lance_core::cache::CacheLoadOrigin;
 
 /// Extract per-token shared position streams directly from a raw chunk batch
@@ -1274,7 +1274,7 @@ impl PostingListReader {
                 )
                 .await
         };
-        let result = get_or_load_held(&self.index_cache, PositionKey { token_id }, metrics, estimate, || async move {
+        let result = get_or_load(&self.index_cache, PositionKey { token_id }, metrics, estimate, || async move {
             let positions = match self.positions_layout {
                 PositionsLayout::None => {
                     return Err(Error::invalid_input(

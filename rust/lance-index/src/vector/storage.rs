@@ -2574,7 +2574,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             .reader
             .estimate_read(&[range.start as u64..range.end as u64], Some(projection))
             .await?;
-        Ok(estimate.bytes + estimate.decoded_bytes)
+        Ok(estimate.total_bytes())
     }
 
     /// Read the code-only entry of native partition `part_id` from the file,

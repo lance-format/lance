@@ -10584,7 +10584,7 @@ async fn test_shared_partition_load_keeps_each_query_to_its_own_reservation() {
         )
     };
     let (release, wait) = tokio::sync::oneshot::channel::<()>();
-    let a = lance_index::metrics::get_or_load_with_reservation(
+    let a = lance_index::metrics::get_or_load(
         &weak,
         key.clone(),
         &a_metrics,
@@ -10596,7 +10596,7 @@ async fn test_shared_partition_load_keeps_each_query_to_its_own_reservation() {
     );
     tokio::pin!(a);
     assert!(futures::poll!(&mut a).is_pending());
-    let b = lance_index::metrics::get_or_load_with_reservation(
+    let b = lance_index::metrics::get_or_load(
         &weak,
         key.clone(),
         &b_metrics,
@@ -10606,27 +10606,25 @@ async fn test_shared_partition_load_keeps_each_query_to_its_own_reservation() {
     tokio::pin!(b);
     assert!(futures::poll!(&mut b).is_pending());
     release.send(()).unwrap();
-    let (a_entry, _, a_reservation) = a.await.unwrap();
-    let (b_entry, hit, b_reservation) = b.await.unwrap();
+    let (a_entry, _) = a.await.unwrap();
+    let (b_entry, hit) = b.await.unwrap();
+    let (a_entry, a_charge) = a_entry.into_parts();
+    let (b_entry, b_charge) = b_entry.into_parts();
     assert!(hit && Arc::ptr_eq(&a_entry, &b_entry));
     assert_eq!(
         cache.peek_tier_with_key(&key).await,
         lance_core::cache::CacheTier::Absent
     );
-    let hold = |reservation| {
+    let hold = |charge| async move {
         let holder = PartitionReservation::unpooled();
-        let weak = &weak;
-        let key = &key;
-        async move {
-            with_partition_memory(Some(holder.clone()), async {
-                super::hold_for_scoring(super::unless_resident(weak, key, reservation).await)
-            })
-            .await;
-            holder
-        }
+        with_partition_memory(Some(holder.clone()), async {
+            super::hold_for_scoring(charge)
+        })
+        .await;
+        holder
     };
-    let b_holder = hold(b_reservation).await;
-    let a_holder = hold(a_reservation).await;
+    let b_holder = hold(b_charge).await;
+    let a_holder = hold(a_charge).await;
     drop((b_entry, b_holder));
     assert_eq!(budget.reserved_bytes(), 2);
     tokio::time::timeout(

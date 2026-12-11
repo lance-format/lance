@@ -20,7 +20,7 @@ use super::{
     MetricsCollector, OldIndexDataFilter, SargableQuery, ScalarIndex, ScalarIndexParams,
     SearchOptions, SearchResult, compute_next_prefix, lookup_batch,
 };
-use crate::metrics::{Held, get_cached, get_or_load_held, get_reserved, reserve_index_load};
+use crate::metrics::{Held, get_cached, get_or_load, get_reserved, reserve_index_load};
 use crate::scalar::registry::TrainingCriteria;
 use crate::{Index, IndexType};
 use crate::{
@@ -1749,7 +1749,7 @@ impl BTreeIndex {
         metrics: &dyn MetricsCollector,
     ) -> Result<Held<FlatIndex>> {
         let estimate_reader = index_reader.clone();
-        let result = get_or_load_held(
+        let result = get_or_load(
             &self.index_cache,
             BTreePageKey { page_number },
             metrics,

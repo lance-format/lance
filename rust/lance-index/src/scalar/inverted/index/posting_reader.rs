@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::metrics::{get_cached, get_or_load_held};
+use crate::metrics::{get_cached, get_or_load};
 
 pub(super) fn stored_posting_lengths(batch: &RecordBatch) -> Result<&UInt32Array> {
     batch
@@ -824,7 +824,7 @@ impl PostingListReader {
             // Fallback for layouts that cannot use row-based groups: one cache
             // entry per token.
             None => {
-                let result = get_or_load_held(
+                let result = get_or_load(
                     &self.index_cache,
                     posting_list_cache_key(token_id, self.has_impacts),
                     metrics,
@@ -945,7 +945,7 @@ impl PostingListReader {
         end: u32,
         metrics: &dyn MetricsCollector,
     ) -> Result<PostingList> {
-        let result = get_or_load_held(
+        let result = get_or_load(
             &self.index_cache,
             posting_list_group_cache_key(start, end, self.has_impacts),
             metrics,
