@@ -526,9 +526,9 @@ impl NGramIndex {
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
     ) -> Result<Self> {
-        let tokens = store.open_index_file(POSTINGS_FILENAME).await?;
-        let tokens = tokens
-            .read_range(0..tokens.num_rows(), Some(&[TOKENS_COL]))
+        let reader = store.open_index_file(POSTINGS_FILENAME).await?;
+        let tokens = reader
+            .read_range(0..reader.num_rows(), Some(&[TOKENS_COL]))
             .await?;
 
         let tokens_map = HashMap::from_iter(
@@ -543,7 +543,7 @@ impl NGramIndex {
         );
 
         let posting_reader = Arc::new(NGramPostingListReader {
-            reader: store.open_index_file(POSTINGS_FILENAME).await?,
+            reader,
             frag_reuse_index,
             batch_remapper: None,
             index_cache: WeakLanceCache::from(index_cache),
@@ -857,6 +857,8 @@ impl ScalarIndex for NGramIndex {
                 if row_offsets.is_empty() {
                     return Ok(SearchResult::at_least(RowAddrTreeMap::new()));
                 }
+                row_offsets.sort_unstable();
+                row_offsets.dedup();
                 let posting_lists = futures::stream::iter(
                     row_offsets
                         .into_iter()
@@ -1509,8 +1511,7 @@ impl NGramIndexBuilder {
             .column_by_name(ROW_ADDR)
             .expect_ok()?
             .as_primitive::<UInt64Type>();
-        // Guessing 1000 tokens per row to at least avoid some of the earlier allocations
-        let mut partitions = vec![Vec::with_capacity(batch.num_rows() * 1000); num_workers];
+        let mut partitions = vec![Vec::new(); num_workers];
         let divisor = (MAX_TOKEN - MIN_TOKEN) / num_workers;
         for (text, row_id) in text_iter.zip(row_id_col.values()) {
             if let Some(text) = text {
@@ -2681,16 +2682,15 @@ mod tests {
 
         assert_eq!(expected, res);
 
-        // Whitespace in query
+        // The same trigram on both sides of the space needs only one cold load.
+        let loads = PartLoads::default();
         let res = index
-            .search(
-                &TextQuery::StringContains("nos nos".to_string()),
-                &NoOpMetricsCollector,
-            )
+            .search(&TextQuery::StringContains("nos nos".to_string()), &loads)
             .await
             .unwrap();
         let expected = SearchResult::at_most(RowAddrTreeMap::from_iter([8]));
         assert_eq!(expected, res);
+        assert_eq!(loads.0.load(Ordering::Relaxed), 1);
 
         // No matches
         let res = index
