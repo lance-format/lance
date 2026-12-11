@@ -581,6 +581,27 @@ with TemporaryDirectory() as directory:
     # {'quality_score': [90, None, 70]}
 ```
 
+#### Slice array values
+
+SQL projections and filters accept `items[start:stop]` and
+`items[start:stop:stride]`, including slices of nested fields such as
+`metadata.items[1:3]`. Bounds are **1-based and inclusive**; negative bounds
+count from the end (`-1` is the last element). Both bounds are required.
+The stride defaults to `1`; a negative stride traverses in reverse order.
+These expressions use the same semantics as DataFusion's `array_slice`.
+
+```python
+dataset.to_table(columns={"prefix": "items[1:3]"})
+dataset.to_table(columns={"reversed": "items[-1:1:-1]"})
+dataset.to_table(filter="array_length(items[2:4]) >= 2")
+```
+
+Bounds and strides can also be column expressions, for example
+`items[start_pos:end_pos:step]`. NULL inputs or bounds produce NULL; empty
+arrays remain empty. List, large-list and fixed-size-list inputs are supported.
+Slices return list values, so a slice of a fixed-size list is variable-length.
+Out-of-range bounds follow `array_slice` rules, and zero strides are invalid.
+
 ### Read fragment slices
 
 To split a large fragment across workers, give each scan a range of physical

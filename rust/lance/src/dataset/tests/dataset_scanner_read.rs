@@ -759,6 +759,70 @@ async fn test_list_structure_omits_image_payload(
     );
 }
 
+#[tokio::test]
+async fn test_array_slice_projection_and_filter() {
+    let values = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+        Some(vec![Some(10), Some(20), Some(30), Some(40)]),
+        Some(vec![]),
+        None,
+        Some(vec![Some(50)]),
+        Some(vec![Some(60), Some(70), Some(80)]),
+        Some(vec![None, Some(90), Some(100)]),
+    ]);
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])) as ArrayRef,
+        ),
+        ("items", Arc::new(values) as ArrayRef),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("id", "id"), ("slice", "items[2:4]")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+        Some(vec![Some(20), Some(30), Some(40)]),
+        Some(vec![]),
+        None,
+        Some(vec![]),
+        Some(vec![Some(70), Some(80)]),
+        Some(vec![Some(90), Some(100)]),
+    ]);
+    assert_eq!(result["id"].as_ref(), batch["id"].as_ref());
+    assert_eq!(result["slice"].as_ref(), &expected);
+
+    let result = dataset
+        .scan()
+        .filter("array_length(items[2:4]) >= 2")
+        .unwrap()
+        .project_with_transform(&[("id", "id"), ("last", "items[-1:-1][1]")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result["id"].as_ref(), &Int32Array::from(vec![0, 4, 5]));
+    assert_eq!(
+        result["last"].as_ref(),
+        &Int64Array::from(vec![40, 80, 100])
+    );
+}
+
 #[rstest]
 #[case::primitive("int")]
 #[case::nested_structure("nested")]
