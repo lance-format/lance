@@ -1593,7 +1593,7 @@ impl InvertedIndex {
                                         })?;
                                     let doc_index = coordinates
                                         .iter()
-                                        .map(|column| column.value(doc_id.as_usize()))
+                                        .map(|column| column.value(doc_id.get() as usize))
                                         .collect();
                                     stable_rows.push(ExactCandidate {
                                         rank: RankedScoredDoc(ScoredDoc::with_doc_index(
@@ -1888,26 +1888,26 @@ impl InvertedIndex {
 
         let mut ranked = BinaryHeap::new();
         let mut stable_candidates = FtsRankedDocumentHeap::new(limit, memory);
-        let mut parts = stream::iter(parts)
-            .buffer_unordered(get_num_compute_intensive_cpus().min(32))
-            .map_ok(|results| stream::iter(results.into_iter().map(Result::Ok)))
-            .try_flatten();
-        while let Some((partition, rank)) = parts.try_next().await? {
-            for (row_id, score) in rescore_partition_candidates(partition, scorer) {
-                if let Some((lookup, boost)) = &rank {
-                    let normalized = normalize_fts_score(score * boost);
-                    if !normalized.is_nan()
-                        && let Some(rank_id) = lookup(row_id)?
-                    {
-                        let candidate = ExactCandidate {
-                            rank: RankedScoredDoc(ScoredDoc::new(rank_id, normalized)),
-                            output_id: row_id,
-                            coordinate_charge: None,
-                        };
-                        stable_candidates.push_candidate(candidate, None)?;
+        let mut parts =
+            stream::iter(parts).buffer_unordered(get_num_compute_intensive_cpus().min(32));
+        while let Some(results) = parts.try_next().await? {
+            for (partition, rank) in results {
+                for (row_id, score) in rescore_partition_candidates(partition, scorer) {
+                    if let Some((lookup, boost)) = &rank {
+                        let normalized = normalize_fts_score(score * boost);
+                        if !normalized.is_nan()
+                            && let Some(rank_id) = lookup(row_id)?
+                        {
+                            let candidate = ExactCandidate {
+                                rank: RankedScoredDoc(ScoredDoc::new(rank_id, normalized)),
+                                output_id: row_id,
+                                coordinate_charge: None,
+                            };
+                            stable_candidates.push_candidate(candidate, None)?;
+                        }
+                    } else {
+                        push_scored_key(&mut ranked, limit, row_id, score, None)?;
                     }
-                } else {
-                    push_scored_key(&mut ranked, limit, row_id, score, None)?;
                 }
             }
         }
