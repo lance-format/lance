@@ -650,15 +650,15 @@ underlying object-store location directly. Unsupported predicates remain in
 DuckDB, and an <code>OFFSET</code> without a <code>LIMIT</code> is also evaluated by DuckDB.</p>
 <p>Results are matched by column name and decoded using the Arrow types in the
 response, including dictionary and large-offset encodings. Missing or duplicate
-columns and incompatible SQL types produce an error. Namespace searches also
+columns and incompatible SQL types produce an error. Delegated searches also
 preserve catalog types such as UUID. REST descriptions represent timestamps in
 microseconds without a timezone; response timestamps preserve their epoch value
 when converted to that type, and sub-microsecond values that cannot be represented
 exactly produce an error.</p>
 <p>If the namespace server does not implement <code>query_table</code>, disable the
-<code>lance_namespace_query_table</code> setting to scan by opening the underlying
-dataset directly (table locations are still resolved through the namespace,
-and reads then require direct storage access):</p>
+<code>lance_namespace_query_table</code> setting. Scans and unversioned
+<code>lance_vector_search</code> and <code>lance_fts</code> calls then open the dataset through the
+namespace and use its Arrow schema. This requires direct storage access.</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="k">SET</span><span class="w"> </span><span class="n">lance_namespace_query_table</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">false</span><span class="p">;</span>
 </span></code></pre></div>
 <p>Direct storage access prefers non-empty <code>storage_options</code> returned by the

@@ -800,7 +800,7 @@ nested blob columns.</p>
 <p>Filter semantics:
 - If <code>prefilter=false</code>, filter pushdown is best-effort. If pushdown fails, the query is retried without pushed filters and DuckDB applies filters for correctness.
 - If <code>prefilter=true</code>, prefilterable filters must be pushed down, otherwise the query fails with an error.
-- <code>WHERE</code> predicates push down for both dataset paths and attached namespace tables. An unversioned namespace search sends pushed predicates to the namespace <code>query_table</code> endpoint. A versioned directory search applies them to the selected Lance snapshot.</p>
+- <code>WHERE</code> predicates push down for both dataset paths and attached namespace tables. Delegated searches send pushed predicates to <code>query_table</code>. Direct searches apply them to the selected Lance dataset.</p>
 <h4 id="stable-row-ids-after-compaction">Stable row IDs after compaction<a class="headerlink" href="#stable-row-ids-after-compaction" title="Permanent link">&para;</a></h4>
 <p>With Lance 14.0.3, a search on a dataset path, URI or versioned directory table can return fewer than <code>k</code> live
 rows when the dataset uses stable row IDs and retains an <code>IVF_FLAT</code> index
@@ -943,9 +943,11 @@ Rename one dataset outside DuckDB to resolve that ambiguity.</p>
 Projection, supported filters, and <code>LIMIT</code>/<code>OFFSET</code> pairs are pushed into the
 request; unsupported filters and standalone <code>OFFSET</code> operations remain in
 DuckDB. Directory namespace scans continue to read the Lance dataset directly.
-Set <code>lance_namespace_query_table = false</code> to have REST namespace scans open
-the underlying dataset directly as well, e.g. when the namespace server does
-not implement <code>query_table</code>.</p>
+Set <code>lance_namespace_query_table = false</code> to read the underlying dataset
+directly for REST namespace scans and unversioned <code>lance_vector_search</code> and
+<code>lance_fts</code> calls. This supports namespace servers that only serve metadata.
+The namespace still resolves the table. Direct reads use namespace-vended
+storage options or a matching DuckDB secret when available.</p>
 <h3 id="time-travel">Time travel<a class="headerlink" href="#time-travel" title="Permanent link">&para;</a></h3>
 <p>Attached tables accept DuckDB's <code>AT</code> clause to read an earlier version of the
 dataset. <code>AT (VERSION =&gt; n)</code> reads Lance version <code>n</code>. <code>AT (TIMESTAMP =&gt; ts)</code>
