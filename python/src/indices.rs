@@ -12,6 +12,7 @@ use arrow_data::ArrayData;
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use lance::dataset::Dataset as LanceDataset;
+use lance::dataset::fragment::FileFragment;
 use lance::dataset::rowids::load_row_id_sequence;
 use lance::index::vector::ivf::builder::write_vector_storage;
 use lance::index::vector::pq::build_pq_model_in_fragments;
@@ -23,9 +24,11 @@ use lance::index::{
 };
 use lance::io::ObjectStore;
 use lance_core::ROW_ID;
+use lance_core::datatypes::Schema;
 use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::vector::ivf::shuffler::{IvfShuffler, shuffle_vectors};
+use lance_index::vector::utils::is_finite;
 use lance_index::vector::{
     ivf::{IvfBuildParams, storage::IvfModel},
     pq::{PQBuildParams, ProductQuantizer},
@@ -567,41 +570,65 @@ pub fn shuffle_transformed_vectors(
     }
 }
 
-/// The fragments of `dataset` whose every live row is in `row_ids`.
+/// The fragments of `dataset` whose every live row is in `row_ids` or has a
+/// vector the index build leaves out.
 ///
 /// Rows written after the vectors were transformed, or in fragments that were
 /// not transformed, are missing from the shuffled files. Marking their
 /// fragments as indexed would hide those rows from every vector search. With
 /// stable row IDs, compaction can merge shuffled and unshuffled rows into one
 /// fragment, so one shuffled row does not show that the whole fragment is.
+/// The transform drops null and non-finite vectors, which no search returns,
+/// so those rows do not leave their fragment unindexed.
 async fn fragments_of_row_ids(
     dataset: &LanceDataset,
+    column: &str,
     row_ids: &RoaringTreemap,
 ) -> lance::Result<RoaringBitmap> {
+    let projection = dataset.schema().project(&[column])?;
     let mut fragments = RoaringBitmap::new();
     for fragment in dataset.get_fragments() {
         let deletions = fragment.get_deletion_vector().await?;
-        let is_live = |offset: usize| {
-            deletions
-                .as_ref()
-                .is_none_or(|deleted| !deleted.contains(offset as u32))
-        };
-        let is_covered = if dataset.manifest.uses_stable_row_ids() {
-            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
-            sequence
+        let physical_row_ids: Vec<u64> = if dataset.manifest.uses_stable_row_ids() {
+            load_row_id_sequence(dataset, fragment.metadata())
+                .await?
                 .iter()
-                .enumerate()
-                .all(|(offset, row_id)| !is_live(offset) || row_ids.contains(row_id))
+                .collect()
         } else {
             let base = (fragment.id() as u64) << 32;
-            (0..fragment.physical_rows().await?)
-                .all(|offset| !is_live(offset) || row_ids.contains(base + offset as u64))
+            (0..fragment.physical_rows().await? as u64)
+                .map(|offset| base + offset)
+                .collect()
         };
-        if is_covered {
+        let missing: Vec<u32> = physical_row_ids
+            .into_iter()
+            .enumerate()
+            .filter(|(offset, _)| {
+                deletions
+                    .as_ref()
+                    .is_none_or(|deleted| !deleted.contains(*offset as u32))
+            })
+            .enumerate()
+            .filter(|(_, (_, row_id))| !row_ids.contains(*row_id))
+            .map(|(position, _)| position as u32)
+            .collect();
+        if missing.is_empty() || !has_indexable_vector(&fragment, &missing, &projection).await? {
             fragments.insert(fragment.id() as u32);
         }
     }
     Ok(fragments)
+}
+
+async fn has_indexable_vector(
+    fragment: &FileFragment,
+    positions: &[u32],
+    projection: &Schema,
+) -> lance::Result<bool> {
+    let batch = fragment.take(positions, projection).await?;
+    let Some(vectors) = batch.column(0).as_fixed_size_list_opt() else {
+        return Ok(true);
+    };
+    Ok(is_finite(vectors).true_count() > 0)
 }
 
 async fn do_load_shuffled_vectors(
@@ -654,7 +681,9 @@ async fn do_load_shuffled_vectors(
         .await
         .infer_error()?;
     let row_ids = std::mem::take(&mut *row_ids.lock().unwrap());
-    let fragment_bitmap = fragments_of_row_ids(&ds, &row_ids).await.infer_error()?;
+    let fragment_bitmap = fragments_of_row_ids(&ds, column, &row_ids)
+        .await
+        .infer_error()?;
     let metadata = IndexMetadata {
         uuid: index_id,
         name: index_name.to_string(),
