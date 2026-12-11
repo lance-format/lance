@@ -2401,6 +2401,7 @@ impl Dataset {
         self.table_state.versions_dir()
     }
 
+    #[cfg(test)]
     pub(crate) fn data_file_dir(&self, data_file: &DataFile) -> Result<Path> {
         self.data_file_dir_for_base(data_file.base_id)
     }
@@ -2428,9 +2429,9 @@ impl Dataset {
         &self,
         data_file: &DataFile,
     ) -> Result<(Arc<ObjectStore>, Path)> {
-        let path = self.data_file_dir(data_file)?.join(data_file.path.as_str());
-        let store = self.object_store_for_data_file(data_file).await?;
-        Ok((store, path))
+        self.table_view()
+            .resolve_data_file_location(data_file)
+            .await
     }
 
     /// Create a [`DataFile`] by reading metadata from an existing lance file.
@@ -2442,13 +2443,14 @@ impl Dataset {
     ///
     /// # Arguments
     ///
-    /// * `path` - The path to the data file, relative to the dataset's data directory.
+    /// * `path` - The path relative to the data directory selected by `base_id`.
+    ///   OpenDAL-backed stores interpret `/` as a directory separator. Native
+    ///   stores percent-encode it within the object name for compatibility.
     /// * `base_id` - The base path ID if the file is outside the dataset directory.
     pub async fn create_data_file(&self, path: &str, base_id: Option<u32>) -> Result<DataFile> {
         let data_dir = self.data_file_dir_for_base(base_id)?;
-        let filepath = data_dir.clone().join(path);
-
         let object_store = self.object_store(base_id).await?;
+        let filepath = DataFile::resolve_path(data_dir, path, &object_store);
 
         // Get file size
         let file_size = object_store.size(&filepath).await?;
@@ -2700,13 +2702,6 @@ impl Dataset {
         let mut cloned = self.clone();
         cloned.table_state.file_reader_options = file_reader_options.map(Arc::new);
         cloned
-    }
-
-    pub(crate) async fn object_store_for_data_file(
-        &self,
-        data_file: &DataFile,
-    ) -> Result<Arc<ObjectStore>> {
-        self.object_store(data_file.base_id).await
     }
 
     pub(crate) async fn object_store_for_index(
@@ -3611,10 +3606,6 @@ impl Dataset {
         // Before any file is copied into the target.
         refs::ensure_clone_source_attached(src_ds.manifest.version)?;
         ensure_can_write_manifest(&src_ds.manifest)?;
-        // Rejects a tagged FRI history this writer cannot fully interpret
-        // before anything is copied or written to the target.
-        let src_paths = src_ds.collect_paths().await?;
-
         // Prepare target object store and base path
         let (target_store, target_base) = ObjectStore::from_uri_and_params_for_table(
             self.session.store_registry(),
@@ -3622,6 +3613,9 @@ impl Dataset {
             &store_params.clone().unwrap_or_default(),
         )
         .await?;
+        // Resolve file keys for both backends and validate the tagged FRI
+        // history before copying anything into the target.
+        let src_paths = src_ds.collect_paths(&target_store).await?;
 
         ensure_clone_target_absent(
             self.table_state.commit_handler.as_ref(),
@@ -3642,16 +3636,6 @@ impl Dataset {
             target_path,
         )
         .await?;
-
-        let build_absolute_path = |relative_path: &str, base: &Path| -> Path {
-            let mut path = base.clone();
-            for seg in relative_path.split('/') {
-                if !seg.is_empty() {
-                    path = path.clone().join(seg);
-                }
-            }
-            path
-        };
 
         let configured_io_parallelism = src_ds.table_state.object_store.io_parallelism();
         // Provider-native copy can fall back to streaming for large objects, so every
@@ -3680,7 +3664,8 @@ impl Dataset {
             .map(|(relative_path, source_path, base_id)| {
                 let source = &src_ds;
                 let target_store = Arc::clone(&target_store);
-                let target_path = build_absolute_path(relative_path, &target_base);
+                let mut target_path = target_base.clone();
+                target_path.extend(relative_path.parts());
                 let lock = initial_history_lock.as_ref();
                 async move {
                     let source_store = source.object_store(*base_id).await?;
@@ -3733,17 +3718,22 @@ impl Dataset {
         self.table_view().resolve_reference(reference).await
     }
 
-    /// Collect the destination-relative path, physical source path and source base ID.
-    async fn collect_paths(&self) -> Result<Vec<(String, Path, Option<u32>)>> {
+    /// Collect the destination-relative key, source key and source base ID.
+    async fn collect_paths(
+        &self,
+        target_store: &ObjectStore,
+    ) -> Result<Vec<(Path, Path, Option<u32>)>> {
         let view = self.table_view();
+        let target_data_dir = Path::from(DATA_DIR);
         let mut file_paths = Vec::new();
         let mut blob_dirs = HashSet::new();
         for fragment in self.manifest.fragments.iter() {
             for data_file in fragment.referenced_lance_files() {
                 let data_dir = view.data_file_dir_for_base(data_file.base_id)?;
+                let store = view.object_store(data_file.base_id).await?;
                 file_paths.push((
-                    format!("{DATA_DIR}/{}", data_file.path),
-                    data_dir.clone().join(data_file.path.as_str()),
+                    data_file.path_in(target_data_dir.clone(), target_store),
+                    data_file.path_in(data_dir.clone(), &store),
                     data_file.base_id,
                 ));
                 if !data_file
@@ -3759,12 +3749,11 @@ impl Dataset {
                 let relative_blob_dir = format!("{DATA_DIR}/{data_file_key}");
                 let blob_dir = data_dir.join(data_file_key);
                 if blob_dirs.insert((data_file.base_id, blob_dir.clone())) {
-                    let store = view.object_store(data_file.base_id).await?;
                     let mut stream = store.read_dir_all(&blob_dir, None);
                     while let Some(meta) = stream.next().await.transpose()? {
                         if let Some(filename) = meta.location.filename() {
                             file_paths.push((
-                                format!("{relative_blob_dir}/{filename}"),
+                                Path::from(format!("{relative_blob_dir}/{filename}")),
                                 meta.location,
                                 data_file.base_id,
                             ));
@@ -3779,7 +3768,7 @@ impl Dataset {
             {
                 let base_root = view.dataset_dir_for_deletion(file)?;
                 file_paths.push((
-                    relative_deletion_file_path(fragment.id, file),
+                    Path::from(relative_deletion_file_path(fragment.id, file)),
                     deletion_file_path(&base_root, fragment.id, file),
                     file.base_id,
                 ));
@@ -3798,7 +3787,7 @@ impl Dataset {
                     .await?
                 {
                     let path = Path::from_iter(root.parts().chain(Path::parse(&relative)?.parts()));
-                    file_paths.push((relative, path, base_id));
+                    file_paths.push((Path::from(relative), path, base_id));
                 }
                 continue;
             }
@@ -3808,7 +3797,7 @@ impl Dataset {
             while let Some(meta) = stream.next().await.transpose()? {
                 if let Some(filename) = meta.location.filename() {
                     file_paths.push((
-                        format!("{INDICES_DIR}/{}/{filename}", index.uuid),
+                        Path::from(format!("{INDICES_DIR}/{}/{filename}", index.uuid)),
                         meta.location,
                         index.base_id,
                     ));

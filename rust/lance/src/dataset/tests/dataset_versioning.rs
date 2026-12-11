@@ -4587,7 +4587,7 @@ async fn test_create_branch_name_storage_limits(
 }
 
 #[derive(Debug)]
-struct FixedMemoryStoreProvider(Arc<ObjectStore>);
+pub(super) struct FixedMemoryStoreProvider(pub(super) Arc<ObjectStore>);
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for FixedMemoryStoreProvider {

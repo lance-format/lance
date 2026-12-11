@@ -72,7 +72,7 @@ use lance_table::{
     feature_flags::{
         ensure_can_read_manifest, ensure_can_write_manifest, validate_auto_cleanup_config,
     },
-    format::{BasePath, Fragment, IndexMetadata, Manifest, is_detached_version},
+    format::{BasePath, DataFile, Fragment, IndexMetadata, Manifest, is_detached_version},
     io::{
         commit::{ManifestLocation, ManifestNamingScheme, read_version_hint},
         deletion::deletion_file_path,
@@ -102,6 +102,7 @@ use tracing::{Span, debug, info, instrument, warn};
 #[derive(Clone, Debug, Default)]
 struct ReferencedFiles {
     data_paths: HashSet<Path>,
+    sidecar_owners: HashSet<Path>,
     managed_blob_paths: HashSet<Path>,
     delete_paths: HashSet<Path>,
     tx_paths: HashSet<Path>,
@@ -115,8 +116,53 @@ struct ReferencedFiles {
 #[derive(Default)]
 struct BaseDataReferences {
     directories: HashMap<u32, Path>,
+    bases_with_different_path_encoding: HashMap<u32, Arc<ObjectStore>>,
     local_external_data: Vec<((String, u32), LocalExternalData)>,
     skip_local_data_gc: bool,
+}
+
+impl BaseDataReferences {
+    fn record_data_file(
+        &self,
+        referenced: &mut ReferencedFiles,
+        file: &DataFile,
+        directory: &Path,
+        listing_store: &ObjectStore,
+    ) -> Result<()> {
+        let file_store = file
+            .base_id
+            .and_then(|id| self.bases_with_different_path_encoding.get(&id));
+        let path_in_listing = |name: &str| {
+            let Some(file_store) = file_store else {
+                return Ok(DataFile::resolve_path(
+                    directory.clone(),
+                    name,
+                    listing_store,
+                ));
+            };
+            // Two storage configurations can address the same bucket through
+            // different adapters. Match the listing's spelling of the file's key.
+            let relative = DataFile::resolve_path(Path::ROOT, name, file_store);
+            let relative = if listing_store.uses_opendal_path_encoding() {
+                Path::from(relative.as_ref())
+            } else {
+                Path::from_url_path(relative)?
+            };
+            let mut path = directory.clone();
+            path.extend(relative.parts());
+            Ok::<_, Error>(path)
+        };
+        referenced.data_paths.insert(path_in_listing(&file.path)?);
+        if file.path.contains('/') {
+            // Sidecars use the data file's basename under the base data
+            // directory, including when the Lance file is in a subdirectory.
+            let stem = super::blob::data_file_key_from_path(&file.path);
+            referenced
+                .sidecar_owners
+                .insert(path_in_listing(&format!("{stem}.lance"))?);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -648,7 +694,7 @@ impl BlobDescriptorFiles {
             .map(|file| {
                 file.base_id
                     .is_none()
-                    .then(|| dataset.data_dir().join(file.path.as_str()))
+                    .then(|| file.path_in(dataset.data_dir(), &dataset.table_state.object_store))
             })
             .collect();
         Self { data }
@@ -1531,13 +1577,13 @@ impl<'a> CleanupTask<'a> {
         manifest: &Manifest,
         indexes: &Vec<IndexMetadata>,
         in_working_set: bool,
-        base_data: BaseDataReferences,
+        mut base_data: BaseDataReferences,
         inspection: &mut MutexGuard<CleanupInspection>,
     ) -> Result<()> {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
-        inspection.retain_external_local_data(base_data.local_external_data);
+        inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
         let referenced_files = if in_working_set {
             &mut inspection.referenced_files
         } else {
@@ -1552,9 +1598,12 @@ impl<'a> CleanupTask<'a> {
                     Some(id) => base_data.directories.get(&id),
                 };
                 if let Some(directory) = directory {
-                    referenced_files
-                        .data_paths
-                        .insert(directory.clone().join(file.path.as_str()));
+                    base_data.record_data_file(
+                        referenced_files,
+                        file,
+                        directory,
+                        &self.dataset.table_state.object_store,
+                    )?;
                 }
             }
             let delpath = fragment
@@ -1626,6 +1675,10 @@ impl<'a> CleanupTask<'a> {
         } else {
             RoaringBitmap::new()
         };
+        let bases_with_nested_paths: RoaringBitmap = data_files()
+            .filter(|file| file.path.contains('/'))
+            .filter_map(|file| file.base_id)
+            .collect();
         let snapshot = self
             .dataset
             .table_view()
@@ -1698,6 +1751,16 @@ impl<'a> CleanupTask<'a> {
                 {
                     let relative = Path::from_iter(std::iter::once("data".into()).chain(parts));
                     references.directories.insert(id, relative);
+                    if bases_with_nested_paths.contains(id) {
+                        let base_store = snapshot.object_store(Some(id)).await?;
+                        if base_store.uses_opendal_path_encoding()
+                            != store.uses_opendal_path_encoding()
+                        {
+                            references
+                                .bases_with_different_path_encoding
+                                .insert(id, base_store);
+                        }
+                    }
                 }
             }
         }
@@ -1711,7 +1774,7 @@ impl<'a> CleanupTask<'a> {
                 {
                     files
                         .paths
-                        .insert(directory.clone().join(file.path.as_str()));
+                        .insert(file.path_in(directory.clone(), &files.store));
                 }
             }
             references.local_external_data.extend(
@@ -1842,6 +1905,7 @@ impl<'a> CleanupTask<'a> {
                 .referenced_files
                 .data_paths
                 .iter()
+                .chain(&inspection.referenced_files.sidecar_owners)
                 .filter_map(|path| path.as_ref().strip_suffix(".lance"))
                 .map(|path| Path::parse(format!("{}/{path}", self.dataset.table_state.base)))
                 .collect::<std::result::Result<HashSet<_>, _>>()?
@@ -2929,7 +2993,7 @@ impl<'a> CleanupTask<'a> {
         }
 
         let primary_data_dir = Path::from("data");
-        let base_data = self.base_data_references(&manifest, true).await?;
+        let mut base_data = self.base_data_references(&manifest, true).await?;
         let external_local_bases: RoaringBitmap = base_data
             .local_external_data
             .iter()
@@ -2938,7 +3002,7 @@ impl<'a> CleanupTask<'a> {
         let mut inspection = inspection.lock().unwrap();
         let mut is_referenced = managed_referenced || base_data.skip_local_data_gc;
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
-        inspection.retain_external_local_data(base_data.local_external_data);
+        inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
 
         for fragment in manifest.fragments.iter() {
             for file in fragment.referenced_lance_files() {
@@ -2955,10 +3019,12 @@ impl<'a> CleanupTask<'a> {
                         .then_some(&primary_data_dir)
                     });
                 if let Some(directory) = directory {
-                    inspection
-                        .referenced_files
-                        .data_paths
-                        .insert(directory.clone().join(file.path.as_str()));
+                    base_data.record_data_file(
+                        &mut inspection.referenced_files,
+                        file,
+                        directory,
+                        &self.dataset.table_state.object_store,
+                    )?;
                     is_referenced = true;
                 }
             }
