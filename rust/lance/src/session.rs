@@ -414,7 +414,7 @@ impl Session {
             .and_then(|session| session.downcast_ref())
     }
 
-    /// Bounds the memory that data reads of this session's datasets hold to
+    /// Bounds the memory that reads of this session's datasets hold to
     /// `limit_bytes`. The index and metadata caches are bounded by their own
     /// capacities and are not counted.
     ///
@@ -428,9 +428,13 @@ impl Session {
     /// with, and the readers of one query share its permission to go over the
     /// limit, so give each execution its own task context.
     ///
+    /// Supported query-time index loads reserve their estimated size when they
+    /// miss the cache, and keep it while the query uses data the cache does
+    /// not keep in RAM. Entries already in RAM need no reservation.
+    ///
     /// It limits what reads admit, not the process's memory. It does not
-    /// count index loads, operators after the scan such as sorts and joins,
-    /// or output a read has handed on. Datasets share one limit when they are
+    /// count operators after the scan such as sorts and joins, or output a
+    /// read has handed on. Datasets share one limit when they are
     /// opened with the same session:
     ///
     /// ```
