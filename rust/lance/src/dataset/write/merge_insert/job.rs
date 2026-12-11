@@ -17,6 +17,7 @@ use super::{
     source_in_table_representation, target_blob_handling, uncommitted_transaction,
 };
 use super::{analysis, row_ids};
+use crate::dataset::scanner::{BATCH_SIZE_FALLBACK, DEFAULT_IO_BUFFER_SIZE};
 use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
@@ -51,10 +52,10 @@ use datafusion::{
     catalog::{TableProvider, streaming::StreamingTable},
     datasource::{MemTable, provider_as_source, source_as_provider},
     execution::{
-        TaskContext,
         context::{SessionConfig, SessionContext},
         memory_pool::PeakRecordingPool,
         runtime_env::RuntimeEnv,
+        session_state::SessionStateBuilder,
     },
     logical_expr::{self, Expr, Extension, JoinType, LogicalPlan},
     physical_plan::{
@@ -83,8 +84,9 @@ use lance_core::{
 use lance_datafusion::{
     exec::{
         ExecutionAnalysis, ExecutionOutcome, HardCapBatchSizeExec, LanceExecutionOptions,
-        OneShotExec, analyze_plan_report_with_context, analyze_plan_with_context,
-        new_session_context, new_session_context_with_memory_tracking, provider_to_stream,
+        OneShotExec, analyze_plan_report_with_context, analyze_plan_report_with_error,
+        analyze_plan_with_context, new_session_context, new_session_context_with_memory_tracking,
+        provider_to_stream,
     },
     spill::materialize_stream,
     utils::{StreamingWriteSource, from_datafusion_stream},
@@ -489,11 +491,20 @@ impl MergeInsertJob {
         //      lives in a fragment covered by *every* chosen index, so the
         //      "unindexed" set is the union of fragments missing from any
         //      one of them.
+        //      This scan is the whole table when the index covers nothing,
+        //      so it gets the same I/O and batch budget as the plan path's scan.
         let unindexed_fragments = self.unindexed_fragments_for_keys(&indexed_keys).await?;
         if !unindexed_fragments.is_empty() || !overlay_stale_rows.is_empty() {
+            let scan_budget = MergeBudget::new(self, None, false);
             let mut builder = self.dataset.scan();
             if add_row_addr {
                 builder.with_row_address();
+            }
+            if let Some(io_buffer_size) = scan_budget.scan_io_bytes {
+                builder.io_buffer_size(io_buffer_size);
+            }
+            if let Some(batch_rows) = scan_budget.batch_rows {
+                builder.batch_size(batch_rows);
             }
             if overlay_stale_rows.is_empty() {
                 builder.with_fragments(unindexed_fragments);
@@ -667,16 +678,7 @@ impl MergeInsertJob {
         source: SendableRecordBatchStream,
         condition_columns: &[String],
     ) -> Result<SendableRecordBatchStream> {
-        let session_ctx = if self.uses_caller_runtime {
-            let config = self
-                .spill_session_context
-                .copied_config()
-                .with_target_partitions(1);
-            SessionContext::new_with_config_rt(config, self.spill_session_context.runtime_env())
-        } else {
-            let config = SessionConfig::default().with_target_partitions(1);
-            SessionContext::new_with_config(config)
-        };
+        let session_ctx = MergeBudget::new(self, Some(1), false).session_ctx;
         let schema = source.schema();
         let new_data = session_ctx.read_one_shot(source)?;
         let join_cols = self
@@ -1108,6 +1110,7 @@ impl MergeInsertJob {
         Ok(uncommitted)
     }
 
+    /// Join type for `source JOIN target` in [`Self::merge_logical_plan`].
     fn create_plan_join_type(&self) -> JoinType {
         let keep_unmatched_source_rows = self.params.insert_not_matched;
         let keep_unmatched_target_rows = !matches!(
@@ -1115,10 +1118,10 @@ impl MergeInsertJob {
             WhenNotMatchedBySource::Keep
         );
 
-        match (keep_unmatched_target_rows, keep_unmatched_source_rows) {
+        match (keep_unmatched_source_rows, keep_unmatched_target_rows) {
             (false, false) => JoinType::Inner,
-            (false, true) => JoinType::Right,
             (true, false) => JoinType::Left,
+            (false, true) => JoinType::Right,
             (true, true) => JoinType::Full,
         }
     }
@@ -1213,27 +1216,40 @@ impl MergeInsertJob {
     }
 
     async fn create_plan(self, provider: Arc<dyn TableProvider>) -> Result<Arc<dyn ExecutionPlan>> {
-        self.create_plan_with_source(provider, SourceProviderMode::Rescannable, None)
-            .await
+        Ok(self
+            .create_plan_with_source(
+                provider,
+                SourceProviderMode::Rescannable,
+                None,
+                BuildSideChoice::Auto,
+            )
+            .await?
+            .plan)
     }
 
+    /// Plans the merge; execute the plan with the returned budget's task context.
+    ///
+    /// The join collects one side into a hash table and streams the other
+    /// through it. [`choose_build_side`] picks that side from size estimates, so
+    /// memory scales with the smaller input rather than always with the table.
     async fn create_plan_with_source(
         self,
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+        build_side: BuildSideChoice,
+    ) -> Result<PlannedMerge> {
         // Goal: we shouldn't manually have to specify which columns to scan.
         //       DataFusion's optimizer should be able to automatically perform
         //       projection pushdown for us.
         // Goal: we shouldn't have to add new branches in this code to handle
         //       indexed vs non-indexed cases. That should be handled by optimizer rules.
         let write_sink = self.select_write_sink(provider.schema().as_ref())?;
-        let session_ctx = if self.uses_caller_runtime {
-            self.spill_session_context.clone()
-        } else {
-            SessionContext::new()
-        };
+        let dataset_schema: Schema = self.dataset.schema().into();
+        // Parse conditions before probing a reader that can only be consumed once.
+        let update_condition = parse_update_condition(&self.params, &dataset_schema)?;
+        let delete_condition = parse_delete_condition(&self.params)?;
+        let source_budget = MergeBudget::new(&self, None, true);
         let mut target_provider =
             crate::datafusion::dataframe::LanceTableProvider::new_with_ordering(
                 self.dataset.clone(),
@@ -1242,6 +1258,12 @@ impl MergeInsertJob {
                 false,
             )
             .with_blob_handling(target_blob_handling(&self.dataset));
+        if let Some(io_buffer_size) = source_budget.scan_io_bytes {
+            target_provider = target_provider.with_io_buffer_size(io_buffer_size);
+        }
+        if let Some(batch_rows) = source_budget.batch_rows {
+            target_provider = target_provider.with_batch_size(batch_rows);
+        }
         if write_sink == WriteSink::RewriteRows
             && self
                 .params
@@ -1251,11 +1273,113 @@ impl MergeInsertJob {
             target_provider = target_provider.with_row_created_at_version()?;
         }
         let target_provider: Arc<dyn TableProvider> = Arc::new(target_provider);
-        let scan = session_ctx.read_table(target_provider.clone())?;
+        // FirstSeen must observe the caller's source order even though the join can
+        // reorder batches. Deduplicating source partitions sequentially before
+        // the join fixes the winner at that contract boundary.
+        let source_skipped_duplicates = Arc::new(AtomicU64::new(0));
+        let deduplicated_source: Option<Arc<dyn TableProvider>> =
+            if self.params.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen {
+                let source_plan = provider
+                    .scan(&source_budget.session_ctx.state(), None, &[], None)
+                    .await?;
+                let deduplicated_partition = Arc::new(DeduplicatingSourcePartitionStream::new(
+                    source_plan,
+                    self.params.on.clone(),
+                    source_skipped_duplicates.clone(),
+                ));
+                Some(Arc::new(StreamingTable::try_new(
+                    deduplicated_partition.schema().clone(),
+                    vec![deduplicated_partition],
+                )?))
+            } else {
+                None
+            };
+        let mut inputs = MergePlanInputs {
+            source: provider,
+            deduplicated_source,
+            source_skipped_duplicates,
+            target: target_provider,
+            write_sink,
+            update_condition,
+            delete_condition,
+        };
+
+        let (budget, logical_plan, can_retry_target_build) = match build_side {
+            BuildSideChoice::Target => {
+                let budget = MergeBudget::new(&self, None, false);
+                let logical_plan = self.merge_logical_plan(&inputs, &budget).await?;
+                let logical_plan = self
+                    .prepare_streaming_source(
+                        logical_plan,
+                        &mut inputs.source,
+                        &inputs.target,
+                        source_mode,
+                        prepared_source,
+                    )
+                    .await?;
+                (budget, logical_plan, false)
+            }
+            BuildSideChoice::Auto => {
+                let source_plan = self.merge_logical_plan(&inputs, &source_budget).await?;
+                // Probe the source once, before sizing it. A target-build plan
+                // below reuses the probed source, since a stream reads only once.
+                let source_plan = self
+                    .prepare_streaming_source(
+                        source_plan,
+                        &mut inputs.source,
+                        &inputs.target,
+                        source_mode,
+                        prepared_source,
+                    )
+                    .await?;
+                let target_bytes = self.target_build_bytes(&source_plan, &inputs.target);
+                let source_bytes = in_memory_build_bytes(&inputs.source).await;
+                let (side, can_retry) = choose_build_side(
+                    target_bytes,
+                    source_bytes,
+                    source_budget.build_bytes,
+                    source_mode.supports_retries(),
+                );
+                match side {
+                    BuildSide::Source => (source_budget, source_plan, can_retry),
+                    BuildSide::Target => {
+                        let budget = MergeBudget::new(&self, None, false);
+                        let logical_plan = self.merge_logical_plan(&inputs, &budget).await?;
+                        (budget, logical_plan, can_retry)
+                    }
+                }
+            }
+        };
+
+        let planner =
+            DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(MergeInsertPlanner {
+                write_params: self.write_params.clone(),
+            })]);
+        // This method already does the optimization for us.
+        let plan = planner
+            .create_physical_plan(&logical_plan, &budget.session_ctx.state())
+            .await?;
+
+        Ok(PlannedMerge {
+            plan,
+            budget,
+            can_retry_target_build,
+        })
+    }
+
+    /// Builds and optimizes the merge's logical plan under `budget`, joining
+    /// `source JOIN target` when the budget builds on the source and
+    /// `target JOIN source` otherwise.
+    async fn merge_logical_plan(
+        &self,
+        inputs: &MergePlanInputs,
+        budget: &MergeBudget,
+    ) -> Result<LogicalPlan> {
+        let session_ctx = &budget.session_ctx;
+        let write_sink = inputs.write_sink;
+        let scan = session_ctx.read_table(inputs.target.clone())?;
         let dataset_schema: Schema = self.dataset.schema().into();
-        // Parse conditions before probing a reader that can only be consumed once.
-        let update_condition = parse_update_condition(&self.params, &dataset_schema)?;
-        let delete_condition = parse_delete_condition(&self.params)?;
+        let provider = inputs.source.clone();
         // Wrap column names in double quotes to preserve case (DataFusion lowercases unquoted identifiers)
         let on_cols = self
             .params
@@ -1264,27 +1388,10 @@ impl MergeInsertJob {
             .map(|name| format!("\"{}\"", name))
             .collect::<Vec<_>>();
         let on_cols_refs = on_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
-        // FirstSeen must observe the caller's source order even though the join can
-        // reorder batches. Deduplicating source partitions sequentially before
-        // the join fixes the winner at that contract boundary. Other modes plan
-        // directly against the provider so its statistics reach the optimizer.
-        let deduplicate_source =
-            self.params.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen;
-        let source_skipped_duplicates = Arc::new(AtomicU64::new(0));
-        let source_df = if deduplicate_source {
-            let source_plan = provider.scan(&session_ctx.state(), None, &[], None).await?;
-            let deduplicated_partition = Arc::new(DeduplicatingSourcePartitionStream::new(
-                source_plan,
-                self.params.on.clone(),
-                source_skipped_duplicates.clone(),
-            ));
-            let deduplicated_provider = Arc::new(StreamingTable::try_new(
-                deduplicated_partition.schema().clone(),
-                vec![deduplicated_partition],
-            )?);
-            session_ctx.read_table(deduplicated_provider)?
-        } else {
-            session_ctx.read_table(provider.clone())?
+        let source_skipped_duplicates = inputs.source_skipped_duplicates.clone();
+        let source_df = match &inputs.deduplicated_source {
+            Some(deduplicated) => session_ctx.read_table(deduplicated.clone())?,
+            None => session_ctx.read_table(provider.clone())?,
         };
         // Capture the source field names *before* aliasing / joining so we
         // can tell which dataset columns are missing from the source and
@@ -1315,7 +1422,6 @@ impl MergeInsertJob {
             .map_err(crate::Error::from)?;
         let source_df_aliased = source_df.alias("source")?;
         let scan_aliased = scan.alias("target")?;
-        let join_type = self.create_plan_join_type();
         // A condition that reads target columns is evaluated after the join
         // on the rows it gates (`MergeConditionExec`), which takes only the
         // columns its input lacks; folded into `__action` it would pull them
@@ -1326,20 +1432,25 @@ impl MergeInsertJob {
             }
             condition => (condition, None),
         };
-        let (update_condition, deferred_update_if) = split(update_condition);
-        let (delete_condition, deferred_delete_if) = split(delete_condition);
+        let (update_condition, deferred_update_if) = split(inputs.update_condition.clone());
+        let (delete_condition, deferred_delete_if) = split(inputs.delete_condition.clone());
         let delete_unmatched = self.params.deletes_only_unmatched_targets();
-        let mut df = scan_aliased.join(
-            source_df_aliased,
-            if delete_unmatched {
-                JoinType::LeftAnti
-            } else {
-                join_type
-            },
-            &on_cols_refs,
-            &on_cols_refs,
-            None,
-        )?;
+        let join_type = if delete_unmatched {
+            JoinType::RightAnti
+        } else {
+            self.create_plan_join_type()
+        };
+        let mut df = if budget.build_source {
+            source_df_aliased.join(scan_aliased, join_type, &on_cols_refs, &on_cols_refs, None)?
+        } else {
+            scan_aliased.join(
+                source_df_aliased,
+                join_type.swap(),
+                &on_cols_refs,
+                &on_cols_refs,
+                None,
+            )?
+        };
         df = if delete_unmatched {
             // An anti join emits each orphan once, regardless of duplicate source keys.
             // The deletion writer needs only its physical address, even with stable row IDs.
@@ -1403,29 +1514,38 @@ impl MergeInsertJob {
             node: Arc::new(write_node),
         });
 
-        let logical_plan = session_state.optimize(&logical_plan)?;
-        let logical_plan = self
-            .prepare_streaming_source(
-                logical_plan,
-                provider,
-                &target_provider,
-                source_mode,
-                prepared_source,
-            )
-            .await?;
-
-        let planner =
-            DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(MergeInsertPlanner {
-                write_params: self.write_params.clone(),
-            })]);
-        // This method already does the optimization for us.
-        let physical_plan = planner
-            .create_physical_plan(&logical_plan, &session_state)
-            .await?;
-
-        Ok(physical_plan)
+        Ok(session_state.optimize(&logical_plan)?)
     }
 
+    /// Estimated peak bytes of a hash-join build over the target, or `None`
+    /// when the optimized `plan` projects a variable-width target column (or a
+    /// fragment lacks a row count), whose size cannot be known before reading.
+    fn target_build_bytes(
+        &self,
+        plan: &LogicalPlan,
+        target: &Arc<dyn TableProvider>,
+    ) -> Option<u64> {
+        let projected = projected_scan_schema(plan, target)?;
+        let row_bytes = projected
+            .fields()
+            .iter()
+            .map(|field| fixed_width_bytes(field.data_type()))
+            .sum::<Option<u64>>()?;
+        let rows = self
+            .dataset
+            .fragments()
+            .iter()
+            .map(|fragment| fragment.num_rows().map(|rows| rows as u64))
+            .sum::<Option<u64>>()?;
+        Some(hash_join_build_bytes(rows, rows.saturating_mul(row_bytes)))
+    }
+
+    /// Plans and runs one v2 attempt, retrying once with the target as the
+    /// build side when the plan chose a replayable source of unknown size and
+    /// that build exhausted the memory pool. The retry discards the
+    /// first attempt before it produced a transaction; stable snapshots replay
+    /// the same rows and rescannable providers are scanned again from the
+    /// beginning.
     async fn execute_uncommitted_v2(
         self,
         provider: Arc<dyn TableProvider>,
@@ -1437,14 +1557,44 @@ impl MergeInsertJob {
         Option<RowAddrTreeMap>,
         Option<KeyExistenceFilter>,
     )> {
-        let task_context = if self.uses_caller_runtime {
-            self.spill_session_context.task_ctx()
-        } else {
-            Arc::new(TaskContext::default())
-        };
-        let plan = self
-            .create_plan_with_source(provider, source_mode, prepared_source)
+        let planned = self
+            .clone_for_retry()
+            .create_plan_with_source(
+                provider.clone(),
+                source_mode,
+                prepared_source,
+                BuildSideChoice::Auto,
+            )
             .await?;
+        let can_retry = planned.can_retry_target_build;
+        match Self::execute_planned(planned).await {
+            Err(error) if can_retry && is_hash_join_resource_exhausted(&error) => {
+                info!(
+                    "merge_insert source hash table exhausted the memory pool; retrying with the target as the build side"
+                );
+                let planned = self
+                    .create_plan_with_source(
+                        provider,
+                        source_mode,
+                        prepared_source,
+                        BuildSideChoice::Target,
+                    )
+                    .await?;
+                Self::execute_planned(planned).await
+            }
+            result => result,
+        }
+    }
+
+    async fn execute_planned(
+        planned: PlannedMerge,
+    ) -> Result<(
+        Transaction,
+        MergeStats,
+        Option<RowAddrTreeMap>,
+        Option<KeyExistenceFilter>,
+    )> {
+        let PlannedMerge { plan, budget, .. } = planned;
 
         // Execute the plan
         // Assert that we have exactly one partition since we're designed for single-partition execution
@@ -1458,7 +1608,7 @@ impl MergeInsertJob {
         }
 
         // Execute partition 0 (the only partition)
-        let mut stream = plan.execute(0, task_context)?;
+        let mut stream = plan.execute(0, budget.session_ctx.task_ctx())?;
 
         // Assert that the execution produces no output (this is a write operation)
         if let Some(batch) = stream.next().await {
@@ -1710,10 +1860,13 @@ impl MergeInsertJob {
 
     /// Inspect only merge-owned streams on the full-table path. EOF lets the
     /// optimizer compare actual source statistics with those of the target.
+    ///
+    /// When the source is replaced in `plan`, `provider` is replaced too, so a
+    /// later plan of the same attempt reads the probed source.
     async fn prepare_streaming_source(
         &self,
         plan: LogicalPlan,
-        provider: Arc<dyn TableProvider>,
+        provider: &mut Arc<dyn TableProvider>,
         target_provider: &Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
@@ -1744,7 +1897,7 @@ impl MergeInsertJob {
             if let LogicalPlan::TableScan(scan) = node
                 && let Ok(scan_provider) = source_as_provider(&scan.source)
             {
-                if Arc::ptr_eq(&scan_provider, &provider) {
+                if Arc::ptr_eq(&scan_provider, provider) {
                     source_scan = Some(scan.source.clone());
                 } else if Arc::ptr_eq(&scan_provider, target_provider) {
                     target_projection = Some(scan.projected_schema.clone());
@@ -1779,11 +1932,12 @@ impl MergeInsertJob {
             }
         }
 
+        let source = provider.clone();
         let replacement: Arc<dyn TableProvider> =
             match prepared_source.and_then(PreparedSource::get) {
                 Some(Some(table)) => table.clone(),
                 Some(None) => return Ok(plan),
-                None => match source_stats::probe(self.scan_source(provider).await?).await? {
+                None => match source_stats::probe(self.scan_source(source).await?).await? {
                     source_stats::ProbedSource::Complete(table) => {
                         let table = Arc::new(table);
                         if let Some(prepared_source) = prepared_source {
@@ -1799,6 +1953,7 @@ impl MergeInsertJob {
                     }
                 },
             };
+        *provider = replacement.clone();
         // The replacement preserves the original schema and supplies statistics
         // (on EOF) before physical join selection. Keep the optimized projection.
         let replacement = provider_as_source(replacement);
@@ -2465,10 +2620,45 @@ impl MergeInsertJob {
             if source_mode == SourceProviderMode::OneShot {
                 job.validate_source(provider.schema().as_ref())?;
             }
-            let plan = job
-                .create_plan_with_source(provider, source_mode, None)
+            let mut planned = job
+                .clone_for_retry()
+                .create_plan_with_source(provider.clone(), source_mode, None, BuildSideChoice::Auto)
                 .instrument(span.clone())
                 .await?;
+            let (mut execution, error) = analyze_plan_report_with_error(
+                planned.plan.clone(),
+                options.clone(),
+                planned.budget.session_ctx.task_ctx(),
+            )
+            .instrument(span.clone())
+            .await?;
+            // Report the plan that completes the merge: like execution, a
+            // source build that exhausts the pool retries once with the target.
+            // The report describes only that retry, so the failed attempt's
+            // target reads and pool peak are left out.
+            if planned.can_retry_target_build
+                && error.as_ref().is_some_and(is_hash_join_resource_exhausted)
+            {
+                self.discard_analyzed_attempt(planned.plan.as_ref())
+                    .instrument(span.clone())
+                    .await;
+                if let Some(pool) = PeakRecordingPool::from_pool(memory_pool.as_ref()) {
+                    pool.reset_peak();
+                }
+                planned = job
+                    .clone_for_retry()
+                    .create_plan_with_source(provider, source_mode, None, BuildSideChoice::Target)
+                    .instrument(span.clone())
+                    .await?;
+                execution = analyze_plan_report_with_context(
+                    planned.plan.clone(),
+                    options,
+                    planned.budget.session_ctx.task_ctx(),
+                )
+                .instrument(span.clone())
+                .await?;
+            }
+            let plan = planned.plan;
             let mode = if plan.is::<exec::DeleteOnlyMergeInsertExec>() {
                 MergeInsertWriteStrategy::DeleteOnly
             } else if plan.is::<exec::InPlaceMergeInsertExec>() {
@@ -2477,9 +2667,6 @@ impl MergeInsertJob {
                 MergeInsertWriteStrategy::RewriteRows
             };
             let joins = collect_merge_joins(plan.as_ref());
-            let execution = analyze_plan_report_with_context(plan.clone(), options, context)
-                .instrument(span.clone())
-                .await?;
             scope.record_target_reads(plan.as_ref());
             let stats = if let Some(node) = plan.downcast_ref::<exec::FullSchemaMergeInsertExec>() {
                 node.merge_stats()
@@ -2613,8 +2800,7 @@ impl MergeInsertJob {
                 .await;
         }
         execution.pool_peak_reserved_bytes =
-            datafusion::execution::memory_pool::PeakRecordingPool::from_pool(memory_pool.as_ref())
-                .map(|pool| pool.max_reserved());
+            PeakRecordingPool::from_pool(memory_pool.as_ref()).map(|pool| pool.peak_reserved());
         let subplans = scope.plans();
         if indexed {
             execution.summary.all_times.insert(
@@ -2744,33 +2930,23 @@ impl MergeInsertJob {
         if source_mode == SourceProviderMode::OneShot {
             self.validate_source(provider.schema().as_ref())?;
         }
-        let plan = self
+        // Report the plan that completes the merge: like execution, a source
+        // build that exhausts the pool retries once with the target.
+        let planned = self
             .clone()
-            .create_plan_with_source(provider, source_mode, None)
+            .create_plan_with_source(provider.clone(), source_mode, None, BuildSideChoice::Auto)
             .await?;
-
-        // Use the analyze_plan function from lance_datafusion, but strip out the wrapper lines
-        let context = self
-            .uses_caller_runtime
-            .then(|| self.spill_session_context.task_ctx());
-        let analysis_result =
-            analyze_plan_with_context(plan.clone(), LanceExecutionOptions::default(), context)
-                .await;
-
-        // Executing the plan wrote files for a transaction that is never
-        // committed, so nothing will ever reference them. Remove them now
-        // rather than leaving them to orphan cleanup, whether or not the
-        // analysis itself succeeded.
-        if let Some(transaction) = uncommitted_transaction(plan.as_ref()) {
-            self.cleanup_uncommitted_files(&transaction).await;
-        }
-        // Managed blob payloads are separate objects no fragment lists. The
-        // write node records each one as it creates it, including in a run
-        // that failed before building a transaction.
-        if let Some(created_blob_payloads) = created_blob_payloads(plan.as_ref()) {
-            created_blob_payloads.delete_all().await;
-        }
-        let full_analysis = analysis_result?;
+        let can_retry = planned.can_retry_target_build;
+        let full_analysis = match self.analyze_and_clean_up(planned).await {
+            Err(error) if can_retry && is_hash_join_resource_exhausted(&error) => {
+                let planned = self
+                    .clone()
+                    .create_plan_with_source(provider, source_mode, None, BuildSideChoice::Target)
+                    .await?;
+                self.analyze_and_clean_up(planned).await
+            }
+            result => result,
+        }?;
 
         // Remove the AnalyzeExec and TracedExec lines from the output
         let lines: Vec<&str> = full_analysis.lines().collect();
@@ -2783,6 +2959,36 @@ impl MergeInsertJob {
             .collect();
 
         Ok(filtered_lines.join("\n"))
+    }
+
+    /// Runs `planned` under analysis, in the session its merge would execute
+    /// in, and removes what it wrote, whether or not the analysis succeeded.
+    async fn analyze_and_clean_up(&self, planned: PlannedMerge) -> Result<String> {
+        // The join and the write draw on one pool and one disk quota, as they
+        // do when the merge executes.
+        let analysis_result = analyze_plan_with_context(
+            planned.plan.clone(),
+            self.spill_execution_options.clone(),
+            Some(planned.budget.session_ctx.task_ctx()),
+        )
+        .await;
+        self.discard_analyzed_attempt(planned.plan.as_ref()).await;
+        analysis_result
+    }
+
+    /// Removes what an analyzed, never-committed plan wrote.
+    async fn discard_analyzed_attempt(&self, plan: &dyn ExecutionPlan) {
+        // Nothing will ever reference these files, so remove them now rather
+        // than leaving them to orphan cleanup.
+        if let Some(transaction) = uncommitted_transaction(plan) {
+            self.cleanup_uncommitted_files(&transaction).await;
+        }
+        // Managed blob payloads are separate objects no fragment lists. The
+        // write node records each one as it creates it, including in a run
+        // that failed before building a transaction.
+        if let Some(created_blob_payloads) = created_blob_payloads(plan) {
+            created_blob_payloads.delete_all().await;
+        }
     }
 
     /// [`Self::analyze_plan_provider`] for a native Lance dataset.
@@ -2973,6 +3179,299 @@ impl Clone for MergeInsertJob {
         }
         job
     }
+}
+
+/// The side of the merge's hash join that is collected into memory; the other
+/// side streams through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildSide {
+    Source,
+    Target,
+}
+
+/// How [`MergeInsertJob::create_plan_with_source`] picks the build side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildSideChoice {
+    /// [`choose_build_side`] from size estimates.
+    Auto,
+    /// Always the target: the retry after a source build exhausted the pool.
+    Target,
+}
+
+/// What [`MergeInsertJob::merge_logical_plan`] plans in either orientation.
+struct MergePlanInputs {
+    source: Arc<dyn TableProvider>,
+    /// Under FirstSeen, the source deduplicated in its scan order. It wraps
+    /// one scan of `source`, made once per attempt, so every plan of the
+    /// attempt reads the same snapshot.
+    deduplicated_source: Option<Arc<dyn TableProvider>>,
+    source_skipped_duplicates: Arc<AtomicU64>,
+    target: Arc<dyn TableProvider>,
+    write_sink: WriteSink,
+    update_condition: Option<Expr>,
+    delete_condition: Option<Expr>,
+}
+
+/// A merge plan and the budget whose session must execute it.
+struct PlannedMerge {
+    plan: Arc<dyn ExecutionPlan>,
+    budget: MergeBudget,
+    /// A replayable source of unknown size was chosen as the build side, so a
+    /// `HashJoinInput` pool failure may retry with the target.
+    can_retry_target_build: bool,
+}
+
+/// One merge's memory budget: the session it plans and executes under, the
+/// target scan's share of the pool, and the share left for the hash-join build.
+///
+/// The session shares the job's runtime (`spill_session_context`), so the join,
+/// the source replay and the write all draw on one pool of
+/// `LANCE_MEM_POOL_SIZE` and one temporary-directory quota. An oversized
+/// hash-join build fails with `ResourcesExhausted` instead of growing.
+///
+/// When the source is the build side, join reordering and join repartitioning
+/// are disabled: DataFusion must not move a target with fewer (but wider) rows
+/// back onto the build side, and the source is collected once into one hash
+/// table that every probe partition shares. Round-robin repartitioning stays
+/// on, so the target probe runs on several partitions; `RepartitionExec`
+/// charges the batches it buffers to the pool.
+///
+/// The target scan is not pool-tracked, so it gets a quarter of the pool for
+/// its I/O buffer and a quarter for decoded batches, one per decode task;
+/// `batch_rows` sizes a batch to that from the fragments' on-disk row width.
+/// `build_bytes`, the other half, is the threshold for choosing the build
+/// side; the hash join itself may reserve more of the pool.
+struct MergeBudget {
+    session_ctx: SessionContext,
+    /// The I/O buffer cap for the target scan, or `None` when the dataset's
+    /// session has a read memory limit, which already bounds the scan's reads.
+    scan_io_bytes: Option<u64>,
+    batch_rows: Option<usize>,
+    build_bytes: u64,
+    build_source: bool,
+}
+
+impl MergeBudget {
+    /// A `target_partitions` of `None` keeps the job's default.
+    fn new(job: &MergeInsertJob, target_partitions: Option<usize>, build_source: bool) -> Self {
+        let mut config = job
+            .spill_session_context
+            .copied_config()
+            // The job's config carries the indexed join's small batches;
+            // the plan path keeps DataFusion's default.
+            .with_batch_size(SessionConfig::default().batch_size());
+        if let Some(target_partitions) = target_partitions {
+            config = config.with_target_partitions(target_partitions);
+        }
+        let decode_fan_out = get_num_compute_intensive_cpus()
+            .min(config.target_partitions())
+            .max(1) as u64;
+        let pool_bytes = job.spill_execution_options.mem_pool_size();
+        let scan_bytes = scan_io_bytes(pool_bytes, *DEFAULT_IO_BUFFER_SIZE);
+        let batch_rows = target_scan_batch_rows(&job.dataset, scan_bytes / decode_fan_out);
+        // A second cap under a read limit would only throttle the scan again;
+        // batches that leave the scan are outside that limit, so keep `batch_rows`.
+        let scan_io_bytes = job
+            .dataset
+            .session
+            .read_budget()
+            .is_none()
+            .then_some(scan_bytes);
+        if build_source {
+            let optimizer = &mut config.options_mut().optimizer;
+            optimizer.join_reordering = false;
+            optimizer.repartition_joins = false;
+        }
+        // Derive from the job's session rather than its config and runtime
+        // alone, so the functions registered on it, such as Lance's UDFs,
+        // stay available to providers that plan their scans in this session.
+        let state = SessionStateBuilder::new_from_existing(job.spill_session_context.state())
+            .with_config(config)
+            .build();
+        Self {
+            session_ctx: SessionContext::new_with_state(state),
+            scan_io_bytes,
+            batch_rows,
+            build_bytes: pool_bytes / 2,
+            build_source,
+        }
+    }
+}
+
+/// A quarter of the pool, at least 16 MiB, and never above the configured
+/// I/O buffer, which may itself be below 16 MiB.
+fn scan_io_bytes(pool_bytes: u64, configured_io_bytes: u64) -> u64 {
+    const MIN_SCAN_IO_BYTES: u64 = 16 * 1024 * 1024;
+    (pool_bytes / 4)
+        .max(MIN_SCAN_IO_BYTES)
+        .min(configured_io_bytes)
+}
+
+/// Picks the hash join's build side and whether a pool failure on the source
+/// build may retry with the target.
+///
+/// `target_bytes` is known only when every projected target column is
+/// fixed-width, and `source_bytes` only when the source is held in memory.
+/// `build_bytes` is a selection threshold, not a cap on what the build reserves.
+///
+/// With a known target, two known sides build the smaller one. Against an
+/// unknown source, the target builds if it fits `build_bytes`. Otherwise a
+/// replayable source builds and falls back to the target if its build exhausts
+/// the pool; a one-shot source cannot be replayed, so the target builds.
+///
+/// Without a known target the size of the target build cannot be bounded: a
+/// known source that fits `build_bytes` builds, final; otherwise a replayable
+/// source builds first and may fall back to the target, and a one-shot source
+/// cannot be replayed and builds the target.
+fn choose_build_side(
+    target_bytes: Option<u64>,
+    source_bytes: Option<u64>,
+    build_bytes: u64,
+    source_replayable: bool,
+) -> (BuildSide, bool) {
+    match (target_bytes, source_bytes) {
+        (Some(target), Some(source)) if source <= target => (BuildSide::Source, false),
+        (Some(_), Some(_)) => (BuildSide::Target, false),
+        (Some(target), None) if target <= build_bytes => (BuildSide::Target, false),
+        (Some(_), None) if source_replayable => (BuildSide::Source, true),
+        (Some(_), None) => (BuildSide::Target, false),
+        (None, Some(source)) if source <= build_bytes => (BuildSide::Source, false),
+        (None, _) if source_replayable => (BuildSide::Source, true),
+        (None, _) => (BuildSide::Target, false),
+    }
+}
+
+/// Estimated peak bytes of a hash-join build over `rows` rows holding
+/// `data_bytes` of Arrow data: the collected batches and their concatenated
+/// copy, plus the hash table's entry and chain slots.
+fn hash_join_build_bytes(rows: u64, data_bytes: u64) -> u64 {
+    const BUILD_BATCH_COPIES: u64 = 2;
+    const HASH_TABLE_BYTES_PER_ROW: u64 = 32;
+    data_bytes
+        .saturating_mul(BUILD_BATCH_COPIES)
+        .saturating_add(rows.saturating_mul(HASH_TABLE_BYTES_PER_ROW))
+}
+
+/// Bytes per row of a fixed-width Arrow type, or `None` for a type whose
+/// values vary in size. Booleans and validity bitmaps round up to a byte.
+fn fixed_width_bytes(data_type: &DataType) -> Option<u64> {
+    match data_type {
+        DataType::Boolean => Some(1),
+        DataType::FixedSizeBinary(width) => u64::try_from(*width).ok(),
+        DataType::FixedSizeList(field, len) => {
+            fixed_width_bytes(field.data_type())?.checked_mul(u64::try_from(*len).ok()?)
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| fixed_width_bytes(field.data_type()))
+            .sum(),
+        other => other.primitive_width().map(|width| width as u64),
+    }
+}
+
+/// The projection the optimized `plan` reads from `target`.
+fn projected_scan_schema(
+    plan: &LogicalPlan,
+    target: &Arc<dyn TableProvider>,
+) -> Option<datafusion::common::DFSchemaRef> {
+    let mut projected = None;
+    plan.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && source_as_provider(&scan.source).is_ok_and(|provider| {
+                std::ptr::addr_eq(Arc::as_ptr(&provider), Arc::as_ptr(target))
+            })
+        {
+            projected = Some(scan.projected_schema.clone());
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .ok()?;
+    projected
+}
+
+/// Estimated hash-join build bytes for a source already held in memory: the
+/// batches given to `execute_batches`, or a stream the source probe read to
+/// its end. Any other provider counts as unknown, because sizing it would scan
+/// it, and a provider need not return the same rows to a second scan.
+async fn in_memory_build_bytes(source: &Arc<dyn TableProvider>) -> Option<u64> {
+    let table = source.downcast_ref::<MemTable>()?;
+    let (mut rows, mut data_bytes) = (0u64, 0u64);
+    for partition in &table.batches {
+        for batch in partition.read().await.iter() {
+            rows += batch.num_rows() as u64;
+            data_bytes += batch
+                .columns()
+                .iter()
+                .map(|column| column.get_array_memory_size() as u64)
+                .sum::<u64>();
+        }
+    }
+    Some(hash_join_build_bytes(rows, data_bytes))
+}
+
+fn is_hash_join_resource_exhausted(error: &Error) -> bool {
+    fn is_hash_join(error: &DataFusionError) -> bool {
+        match error {
+            // DataFusion does not expose the allocation consumer structurally.
+            DataFusionError::ResourcesExhausted(message) => message
+                .strip_prefix("Additional allocation failed for ")
+                .is_some_and(|consumer| consumer.starts_with("HashJoinInput")),
+            DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
+                is_hash_join(inner)
+            }
+            DataFusionError::Shared(error) => is_hash_join(error),
+            DataFusionError::Collection(errors) => errors.iter().any(is_hash_join),
+            DataFusionError::External(error) => error
+                .downcast_ref::<DataFusionError>()
+                .is_some_and(is_hash_join),
+            _ => false,
+        }
+    }
+
+    fn find_datafusion_error<'a>(
+        mut error: &'a (dyn std::error::Error + 'static),
+    ) -> Option<&'a DataFusionError> {
+        loop {
+            if let Some(error) = error.downcast_ref::<DataFusionError>() {
+                return Some(error);
+            }
+            error = error.source()?;
+        }
+    }
+
+    find_datafusion_error(error).is_some_and(is_hash_join)
+}
+
+/// Total rows and on-disk bytes of the target's data files, if every fragment
+/// records both.
+fn target_scan_size(dataset: &Dataset) -> Option<(u64, u64)> {
+    dataset
+        .fragments()
+        .iter()
+        .try_fold((0u64, 0u64), |(rows, bytes), fragment| {
+            let file_bytes = fragment
+                .files
+                .iter()
+                .map(|file| file.file_size_bytes.get().map(|size| size.get()))
+                .sum::<Option<u64>>()?;
+            Some((
+                rows.checked_add(fragment.physical_rows? as u64)?,
+                bytes.checked_add(file_bytes)?,
+            ))
+        })
+}
+
+/// Rows per target batch so a decoded batch is about `batch_bytes`, from the
+/// fragments' on-disk bytes per row. `None` keeps the scanner's default: rows
+/// are narrow enough for it, or a fragment lacks row counts or file sizes.
+fn target_scan_batch_rows(dataset: &Dataset, batch_bytes: u64) -> Option<usize> {
+    let (rows, bytes) = target_scan_size(dataset)?;
+    if rows == 0 {
+        return None;
+    }
+    let batch_rows = batch_bytes / bytes.div_ceil(rows).max(1);
+    (batch_rows < BATCH_SIZE_FALLBACK as u64).then(|| batch_rows.max(1) as usize)
 }
 
 pub(super) fn merge_insert_execution_options() -> LanceExecutionOptions {

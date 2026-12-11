@@ -403,7 +403,7 @@ async fn test_merge_insert_subcols_v2_explain_plan() {
         plan
     );
     assert!(
-        plan.contains("other@0 as other"),
+        plan.contains(" as other"),
         "expected post-join projection to carry `other` from the target side: {}",
         plan
     );
