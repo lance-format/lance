@@ -278,6 +278,22 @@ impl InvertedIndex {
         self.tokenizer.clone()
     }
 
+    /// Get the configured tokenizer with the query syntax for the requested fuzziness.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::{InvertedIndex, query::MatchQuery};
+    ///
+    /// # fn example(index: &InvertedIndex, query: &MatchQuery) {
+    /// let mut tokenizer = index.tokenizer_for_match_query(query.fuzziness);
+    /// let tokens = tokenizer.token_stream_for_search(&query.terms);
+    /// # }
+    /// ```
+    pub fn tokenizer_for_match_query(&self, fuzziness: Option<u32>) -> Box<dyn LanceTokenizer> {
+        self.params
+            .match_query_tokenizer_override(self.tokenizer.as_ref(), fuzziness)
+            .unwrap_or_else(|| self.tokenizer())
+    }
+
     pub fn params(&self) -> &InvertedIndexParams {
         &self.params
     }

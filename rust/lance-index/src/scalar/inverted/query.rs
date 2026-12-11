@@ -23,9 +23,11 @@ pub fn uses_fuzzy_expansion(fuzziness: Option<u32>) -> bool {
 }
 
 /// Fully resolved fuzzy options for one token.
-pub(crate) struct FuzzyTermOptions<'a> {
-    pub(crate) edit_distance: u32,
-    pub(crate) exact_prefix: &'a str,
+pub struct FuzzyTermOptions<'a> {
+    /// Maximum number of edits in the value.
+    pub edit_distance: u32,
+    /// Leading bytes that every matching term must share.
+    pub exact_prefix: &'a str,
     pub(crate) fuzzy_suffix: &'a str,
 }
 
@@ -35,7 +37,15 @@ pub(crate) struct FuzzyTermOptions<'a> {
 /// exact; automatic fuzziness and the caller's prefix length apply only to the
 /// value. Prefix lengths count Unicode scalar values, even though the returned
 /// prefix remains a byte slice for the FST automaton.
-pub(crate) fn fuzzy_term_options<'a>(
+///
+/// ```
+/// use lance_index::scalar::inverted::{document_tokenizer::DocType, query::fuzzy_term_options};
+///
+/// let options = fuzzy_term_options("title,str,fox", &DocType::Json, Some(1), 1);
+/// assert_eq!(options.edit_distance, 1);
+/// assert_eq!(options.exact_prefix, "title,str,f");
+/// ```
+pub fn fuzzy_term_options<'a>(
     token: &'a str,
     token_type: &DocType,
     fuzziness: Option<u32>,
@@ -1716,10 +1726,14 @@ mod tests {
         assert!(uses_fuzzy_expansion(None));
 
         for (token, expected) in [
+            ("", 0),
+            ("a", 0),
             ("ab", 0),
             ("abc", 1),
+            ("abcd", 1),
             ("abcde", 1),
             ("abcdef", 2),
+            ("programming", 2),
             ("你好", 0),
             ("你好啊", 1),
             ("你好啊世界", 1),
