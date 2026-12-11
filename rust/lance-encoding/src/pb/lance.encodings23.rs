@@ -800,12 +800,17 @@ impl ::prost::Name for Rle {
 /// In ChunkedValues, chunks contain whole rows. Child validity buffers appear
 /// outermost first, followed by the leaf codec's buffers. The leaf is plain
 /// Flat, null Constant, OutOfLineBitpacking, InlineBitpacking, Rle,
-/// ByteStreamSplit, Alp, or General wrapping one of those payload codecs.
+/// ByteStreamSplit, Alp, ShiftedBitpacking, or General wrapping one of those
+/// payload codecs other than ShiftedBitpacking.
 /// InlineBitpacking holds consecutive 1024-item segments within each chunk.
 /// In fixed ZippedValues, OutOfLineBitpacking restarts at each row, with a
 /// raw tail when raw and padded sizes are equal. Child validity bytes precede
-/// the leaf frame in each row. Bitmaps are least-significant-bit first.
-/// Outer General compression of these rows requires bits_per_offset.
+/// the leaf frame in each row. Fixed ZippedValues also accept a
+/// ShiftedBitpacking leaf, which restarts at each row without a raw tail.
+/// Bitmaps are least-significant-bit first.
+/// Outer General compression of these rows requires bits_per_offset. A
+/// FixedSizeList with a ShiftedBitpacking leaf cannot be wrapped in an outer
+/// General row frame.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FixedSizeList {
     /// The positive number of children per value at this layer.
@@ -958,13 +963,22 @@ impl ::prost::Name for General {
 /// Note that this encoding is mostly useful when combined with other encodings.  It does not do any
 /// compression on its own.
 ///
+/// For a chunk of n physical values of B = bits_per_value / 8 bytes each,
+/// output\[j * n + i\] is byte j of value i, for 0 <= j < B and 0 <= i < n.
+/// Byte 0 is the first physical byte (the least-significant byte of a
+/// little-endian numeric value). Streams restart for each chunk. For a
+/// FixedSizeList leaf with flattened dimension D and N rows in the chunk,
+/// n = N * D. For 16-bit values (including Float16 and FixedSizeBinary(2)
+/// bfloat16), B = 2 and the physical bytes are transposed directly without
+/// floating-point conversion.
+///
 /// This is an opaque encoding.
 ///
 /// The input is a fixed-width data block
 /// The output is a single fixed-width data block
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ByteStreamSplit {
-    /// Width of each input value in bits. Must be 32 or 64.
+    /// Width of each input value in bits. Must be 16, 32, or 64.
     #[prost(uint64, tag = "1")]
     pub bits_per_value: u64,
 }
@@ -1080,12 +1094,48 @@ impl ::prost::Name for IntegerBitpacking {
         "/lance.encodings23.IntegerBitpacking".into()
     }
 }
+/// Unstable 2.3 bitpacking of a fixed window of element bits for fixed-size
+/// list leaves. Each element's little-endian bit pattern x has its lowest
+/// trailing_zero_bits bits zero and no bits set at or above
+/// trailing_zero_bits + compressed_bits_per_value. Writers pack
+/// x >> trailing_zero_bits, and readers restore it by shifting the unpacked
+/// unsigned word left by trailing_zero_bits, so integer and IEEE-754 bit
+/// patterns round-trip exactly. Each sequence packs its full 1024-element
+/// blocks in FastLanes order, then packs any remaining elements densely,
+/// least-significant bit first, with zero padding bits in the final byte.
+/// Valid only as the leaf of one or more FixedSizeList layers in ChunkedValues
+/// or fixed-width ZippedValues. See Shifted Bitpacking in the file encoding
+/// specification for the layout.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ShiftedBitpacking {
+    /// The physical width of each uncompressed element. Must be 16, 32, or 64.
+    #[prost(uint64, tag = "1")]
+    pub uncompressed_bits_per_value: u64,
+    /// The packed width of the retained bit window. Must be at least 1, and
+    /// trailing_zero_bits + compressed_bits_per_value must be at most
+    /// uncompressed_bits_per_value.
+    #[prost(uint64, tag = "2")]
+    pub compressed_bits_per_value: u64,
+    /// The number of guaranteed zero low bits discarded before packing. Must be at least 1.
+    #[prost(uint64, tag = "3")]
+    pub trailing_zero_bits: u64,
+}
+impl ::prost::Name for ShiftedBitpacking {
+    const NAME: &'static str = "ShiftedBitpacking";
+    const PACKAGE: &'static str = "lance.encodings23";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.encodings23.ShiftedBitpacking".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.encodings23.ShiftedBitpacking".into()
+    }
+}
 /// An encoding that compresses a data block into buffers
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompressiveEncoding {
     #[prost(
         oneof = "compressive_encoding::Compression",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
     )]
     pub compression: ::core::option::Option<compressive_encoding::Compression>,
 }
@@ -1131,6 +1181,8 @@ pub mod compressive_encoding {
         Pcodec(::prost::alloc::boxed::Box<super::Pcodec>),
         #[prost(message, tag = "19")]
         IntegerBitpacking(super::IntegerBitpacking),
+        #[prost(message, tag = "20")]
+        ShiftedBitpacking(super::ShiftedBitpacking),
     }
 }
 impl ::prost::Name for CompressiveEncoding {

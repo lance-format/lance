@@ -2901,6 +2901,7 @@ pub(crate) fn compression_name(compression: &Compression) -> &'static str {
         Compression::Alp(_) => "alp",
         Compression::Pcodec(_) => "pcodec",
         Compression::IntegerBitpacking(_) => "integer bitpacking",
+        Compression::ShiftedBitpacking(_) => "shifted bitpacking",
     }
 }
 
