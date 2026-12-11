@@ -19,6 +19,13 @@ increments the shared major version number.
   such as `tables/a/b` remain valid.
 * This applies to `oss`, `cos`, `cosn`, `tos`, `goosefs`, and `hf`, and to
   `s3`, `s3+ddb`, `gs`, `az`, and `abfss` when `use_opendal=true`.
+* To migrate the current version before upgrading, pause writes and open the
+  source with the SDK and storage configuration that can read it. Check that
+  it contains the expected data, then call
+  `source.deep_clone(new_uri, reference=source.version)` with an unused path
+  such as `tables/a-b`. Open the clone and verify its contents before pointing
+  clients at the new URI. The clone copies the selected version only. Keep the
+  source if you need its history.
 
 ## 15.0.0
 
