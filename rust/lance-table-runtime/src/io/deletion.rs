@@ -1,12 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use crate::Table;
 use crate::caches::DeletionFileKey;
+use crate::{Table, TableView};
 use lance_core::utils::deletion::DeletionVector;
 use lance_table::format::DeletionFile;
 use lance_table::io::deletion::read_deletion_file;
 use std::sync::Arc;
+
+impl TableView<'_> {
+    /// Read and cache the deletion vector referenced by a fragment's metadata.
+    pub async fn read_deletion_file(
+        &self,
+        fragment_id: u64,
+        deletion_file: &DeletionFile,
+    ) -> lance_core::Result<Arc<DeletionVector>> {
+        let key = DeletionFileKey {
+            fragment_id,
+            deletion_file,
+        };
+
+        // Scope external `base_id` deletion files by their resolved base path so
+        // distinct manifest views sharing a session cache stay isolated.
+        let scoped_cache;
+        let cache = if deletion_file.inline.is_none()
+            && let Some(base_id) = deletion_file.base_id
+        {
+            let Some(base_path) = self.manifest.base_paths.get(&base_id) else {
+                // Preserve dataset_dir_for_deletion's unknown-base error.
+                let _ = self.dataset_dir_for_deletion(deletion_file)?;
+                unreachable!("dataset_dir_for_deletion must reject unknown base_id");
+            };
+            scoped_cache = self.state.metadata_cache.with_key_prefix(&format!(
+                "base_path/{base_id}/{}/{}",
+                base_path.is_dataset_root as u8, base_path.path
+            ));
+            &scoped_cache
+        } else {
+            self.state.metadata_cache.as_ref()
+        };
+
+        cache
+            .get_or_insert_with_key(key, || async {
+                // Resolve the store inside the loader so cache hits skip it.
+                let dataset_dir = self.dataset_dir_for_deletion(deletion_file)?;
+                let object_store = self.object_store(deletion_file.base_id).await?;
+                read_deletion_file(
+                    fragment_id,
+                    deletion_file,
+                    &dataset_dir,
+                    object_store.as_ref(),
+                )
+                .await
+            })
+            .await
+    }
+}
 
 /// Read and cache the deletion vector referenced by a fragment's metadata.
 pub async fn read_table_deletion_file(
@@ -14,45 +63,9 @@ pub async fn read_table_deletion_file(
     fragment_id: u64,
     deletion_file: &DeletionFile,
 ) -> lance_core::Result<Arc<DeletionVector>> {
-    let key = DeletionFileKey {
-        fragment_id,
-        deletion_file,
-    };
-
-    // Scope external `base_id`-backed deletion files by their resolved base path
-    // so distinct manifest views sharing a session/metadata_cache cannot poison
-    // each other's cached deletion vectors.
-    let scoped_cache;
-    let cache = if deletion_file.inline.is_none()
-        && let Some(base_id) = deletion_file.base_id
-    {
-        let Some(base_path) = table.manifest.base_paths.get(&base_id) else {
-            // Delegate to `dataset_dir_for_deletion` to preserve its exact error.
-            let _ = table.view().dataset_dir_for_deletion(deletion_file)?;
-            unreachable!("dataset_dir_for_deletion must reject unknown base_id");
-        };
-        scoped_cache = table.state.metadata_cache.with_key_prefix(&format!(
-            "base_path/{base_id}/{}/{}",
-            base_path.is_dataset_root as u8, base_path.path
-        ));
-        &scoped_cache
-    } else {
-        table.state.metadata_cache.as_ref()
-    };
-
-    cache
-        .get_or_insert_with_key(key, || async {
-            // Resolve the store inside the loader so cache hits skip it.
-            let dataset_dir = table.view().dataset_dir_for_deletion(deletion_file)?;
-            let object_store = table.object_store(deletion_file.base_id).await?;
-            read_deletion_file(
-                fragment_id,
-                deletion_file,
-                &dataset_dir,
-                object_store.as_ref(),
-            )
-            .await
-        })
+    table
+        .view()
+        .read_deletion_file(fragment_id, deletion_file)
         .await
 }
 
