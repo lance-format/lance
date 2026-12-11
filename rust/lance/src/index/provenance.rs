@@ -2207,16 +2207,18 @@ async fn replay_staged_segments_from(
     if expected != snapshot + 1 {
         return Err(rebuild(expected, &gone()));
     }
-    for (version, transaction) in &window {
-        rebase
-            .check_txn(transaction, *version)
-            .map_err(|error| match error {
-                Error::RetryableCommitConflict { .. } | Error::CommitConflict { .. } => {
-                    rebuild(*version, &error)
-                }
-                other => other,
-            })?;
-    }
+    let committed: Vec<_> = window
+        .iter()
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
+        .collect();
+    rebase
+        .check_txns(&read_dataset, dataset, &committed)
+        .await
+        .map_err(|error| match error {
+            Error::RetryableCommitConflict { version, .. }
+            | Error::CommitConflict { version, .. } => rebuild(version, &error),
+            other => other,
+        })?;
     match rebase.finish(dataset).await?.operation {
         Operation::CreateIndex { new_indices, .. } => Ok(new_indices),
         _ => unreachable!("a CreateIndex rebase yields a CreateIndex"),
