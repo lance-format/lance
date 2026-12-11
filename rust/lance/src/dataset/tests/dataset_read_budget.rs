@@ -1586,13 +1586,14 @@ async fn load_ivf_partition(
 /// on finishing or on cancellation. One the cache keeps is charged to the
 /// cache.
 #[rstest]
-#[case::kept(true, 256 * 1024 * 1024, false)]
-#[case::refused(true, 0, true)]
-#[case::not_written(false, 256 * 1024 * 1024, true)]
+#[case::kept(true, Some(256 * 1024 * 1024), false)]
+#[case::refused(true, Some(0), true)]
+#[case::not_written(false, Some(256 * 1024 * 1024), true)]
+#[case::kept_below_ram(true, None, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_uncached_partitions_stay_charged_while_held(
     #[case] write_cache: bool,
-    #[case] index_cache_bytes: usize,
+    #[case] index_cache_bytes: Option<usize>,
     #[case] held: bool,
     #[values(false, true)] rabit: bool,
 ) {
@@ -1602,12 +1603,16 @@ async fn test_uncached_partitions_stay_charged_while_held(
     } else {
         write_indexed(&dir).await;
     }
-    let session = Session::new(
-        index_cache_bytes,
-        64 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
-    )
-    .with_read_memory_limit(64 * 1024 * 1024);
+    // Without a size, the index cache keeps entries below RAM.
+    let session = match index_cache_bytes {
+        Some(bytes) => Session::new(
+            bytes,
+            64 * 1024 * 1024,
+            Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        )
+        .with_read_memory_limit(64 * 1024 * 1024),
+        None => below_ram_session(),
+    };
     let dataset = open_with(&dir, session).await;
     let search = PartitionReservation::unpooled();
     let partition = with_partition_memory(

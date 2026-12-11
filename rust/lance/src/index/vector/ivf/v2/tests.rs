@@ -10619,7 +10619,7 @@ async fn test_shared_partition_load_keeps_each_query_to_its_own_reservation() {
         let key = &key;
         async move {
             with_partition_memory(Some(holder.clone()), async {
-                super::hold_for_scoring(super::unless_cached(weak, key, reservation).await)
+                super::hold_for_scoring(super::unless_resident(weak, key, reservation).await)
             })
             .await;
             holder

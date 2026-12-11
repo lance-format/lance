@@ -1615,9 +1615,10 @@ async fn open_reader_cached(
     }
 }
 
-/// `reservation`, if no tier of `cache` keeps `key`: the entry's bytes are
-/// then held only by the caller, which keeps the charge with them.
-async fn unless_cached<K>(
+/// `reservation`, unless `cache` keeps `key` in RAM: the caller then holds
+/// the only RAM copy, so it keeps the charge with it. A copy kept below RAM
+/// does not account for the one the caller decoded.
+async fn unless_resident<K>(
     cache: &WeakLanceCache,
     key: &K,
     reservation: Option<Reservation>,
@@ -1627,7 +1628,16 @@ where
     K::ValueType: DeepSizeOf + Send + Sync + 'static,
 {
     let reservation = reservation?;
-    (cache.peek_tier_with_key(key).await == CacheTier::Absent).then_some(reservation)
+    (!is_resident(cache, key).await).then_some(reservation)
+}
+
+/// Whether `cache` keeps `key` in RAM, so reading it allocates nothing.
+async fn is_resident<K>(cache: &WeakLanceCache, key: &K) -> bool
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    cache.peek_tier_with_key(key).await == CacheTier::Resident
 }
 
 /// Keeps `reservation` with the partition search that loaded it, so its
@@ -2990,7 +3000,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             }
             let (entry, _, reservation) = result?;
             let key = IVFPartitionKey::<S, Q>::new(partition_id);
-            hold_for_scoring(unless_cached(&self.index_cache, &key, reservation).await);
+            hold_for_scoring(unless_resident(&self.index_cache, &key, reservation).await);
             Ok(entry)
         } else {
             if let Some(entry) = get_cached(&self.index_cache, &cache_key, metrics).await {
@@ -3086,13 +3096,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         Ok((
             codes,
             hit,
-            unless_cached(&self.raw_cache, &key, reservation).await,
+            unless_resident(&self.raw_cache, &key, reservation).await,
         ))
     }
 
-    /// `reservation`, if no cache keeps any of `planes` of partition
-    /// `partition_id`; see [`unless_cached`].
-    pub(super) async fn unless_planes_cached(
+    /// `reservation`, unless the cache keeps all of `planes` of partition
+    /// `partition_id` in RAM; see [`unless_resident`].
+    pub(super) async fn unless_planes_resident(
         &self,
         partition_id: usize,
         planes: &[u8],
@@ -3101,7 +3111,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let reservation = reservation?;
         for &plane in planes {
             let key = self.storage.plane_key(partition_id, plane);
-            if self.raw_cache.peek_tier_with_key(&key).await == CacheTier::Absent {
+            if !is_resident(&self.raw_cache, &key).await {
                 return Some(reservation);
             }
         }
@@ -3121,7 +3131,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let mut missing = Vec::with_capacity(planes.len());
         for &plane in planes {
             let key = self.storage.plane_key(partition_id, plane);
-            if self.raw_cache.peek_tier_with_key(&key).await != CacheTier::Resident {
+            if !is_resident(&self.raw_cache, &key).await {
                 missing.push(plane);
             }
         }
@@ -3165,7 +3175,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .await?;
         entry.cache_whole_partition = false;
         hold_for_scoring(
-            self.unless_planes_cached(partition_id, &RABIT_PARTITION_PLANES, reservation)
+            self.unless_planes_resident(partition_id, &RABIT_PARTITION_PLANES, reservation)
                 .await,
         );
         Ok(Arc::new(entry))
@@ -4407,7 +4417,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             return Ok(None);
         }
         let key = IVFPartitionKey::<S, Q>::new(partition_id);
-        if self.index_cache.peek_tier_with_key(&key).await == CacheTier::Resident {
+        if is_resident(&self.index_cache, &key).await {
             return Ok(Some(0));
         }
         if let Some(bytes) = self

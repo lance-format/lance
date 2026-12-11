@@ -324,7 +324,7 @@ async fn load_direct_part(
                 metrics.record_part_load();
             }
             let reservation = index
-                .unless_planes_cached(partition_id, &[0], reservation)
+                .unless_planes_resident(partition_id, &[0], reservation)
                 .await;
             (CodeSource::SignPlane(plane), reservation)
         }
