@@ -442,6 +442,7 @@ fn fts_index_metadata_with_details(
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 

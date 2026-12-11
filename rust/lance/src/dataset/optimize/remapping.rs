@@ -269,6 +269,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
+            minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
         },
         RemapResult::Remapped(remapped_index) => IndexMetadata {
             uuid: remapped_index.new_id,
@@ -285,6 +286,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: Default::default(),
+            minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
         },
     };
 
@@ -955,7 +957,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         }
     };
 
-    let new_index_meta = match remap_result {
+    let mut new_index_meta = match remap_result {
         // The index type cannot be remapped (or the segment is otherwise
         // withdrawn by `remap_index`). On a tagged table that is not a drop:
         // the segment is kept as it is and queries keep translating through
@@ -990,6 +992,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
+            minor_version: 0,
         },
         RemapResult::Remapped(remapped_index) => IndexMetadata {
             uuid: remapped_index.new_id,
@@ -1006,8 +1009,10 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         },
     };
+    new_index_meta.minor_version = crate::index::segment::merged_minor_version([&curr_index_meta]);
 
     let transaction = Transaction::new(
         dataset.manifest.version,

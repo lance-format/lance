@@ -1759,6 +1759,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

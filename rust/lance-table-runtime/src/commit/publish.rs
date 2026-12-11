@@ -7,8 +7,8 @@ use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRAC
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{
-    apply_feature_flags, apply_index_object_metadata_flag, validate_non_reusable_field_id_flags,
-    validate_paired_feature_flags,
+    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
+    validate_non_reusable_field_id_flags, validate_paired_feature_flags,
 };
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, pb,
@@ -415,7 +415,7 @@ async fn publish_manifest(
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     manifest: &mut Manifest,
-    indices: Option<Vec<IndexMetadata>>,
+    mut indices: Option<Vec<IndexMetadata>>,
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
@@ -476,6 +476,8 @@ async fn publish_manifest(
         // this write with their index section but without a build, and a clone
         // starts from a masked writer word.
         apply_index_object_metadata_flag(manifest, indices.as_deref().unwrap_or_default());
+        // `apply_feature_flags` carries an activated flag; nothing here opts in.
+        apply_index_minor_versions(manifest, indices.as_deref_mut().unwrap_or_default(), false);
     }
     // Restore and clone bypass build_manifest and may copy an older snapshot
     // that predates the writer fence.

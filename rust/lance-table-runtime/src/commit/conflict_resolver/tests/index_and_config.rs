@@ -24,6 +24,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let column_index = IndexMetadata {
         uuid: uuid::Uuid::new_v4(),
@@ -122,6 +123,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let index1 = IndexMetadata {
         uuid: uuid::Uuid::new_v4(),
@@ -202,6 +204,7 @@ fn test_create_index_conflicts_only_on_same_name() {
                     clustering_id: None,
                     metadata: Default::default(),
                     local_fragment_aliases: Default::default(),
+                    minor_version: 0,
                 }],
                 removed_indices: vec![],
             },
@@ -253,6 +256,7 @@ fn test_create_index_conflicts_with_concurrent_drop(
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let drop_operation = Operation::CreateIndex {
         new_indices: vec![],
@@ -321,6 +325,7 @@ fn test_concurrent_index_drops_are_compatible() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let drop_operation = Operation::CreateIndex {
         new_indices: vec![],
@@ -369,6 +374,7 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let replaced = index(Uuid::new_v4());
     let concurrently_removed = index(Uuid::new_v4());
@@ -426,6 +432,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let frag_reuse_index = IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -442,6 +449,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let rewrite = Transaction::new(
         1,
@@ -518,6 +526,7 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         clustering_id: None,
         local_fragment_aliases: Default::default(),
         metadata: Default::default(),
+        minor_version: 0,
     };
     let json_segment = |fragment, target_url: &str| {
         let target_details = prost_types::Any {
@@ -613,6 +622,7 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let frag_reuse_index = IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -629,6 +639,7 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
 
     // The rewrite's own `old_fragments` are what the SRID inference reads:

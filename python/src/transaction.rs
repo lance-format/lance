@@ -145,6 +145,10 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
                 }
                 Err(err) => return Err(err),
             };
+        let minor_version: u32 = match ob.getattr("minor_version") {
+            Ok(value) => value.extract()?,
+            Err(_) => 0,
+        };
 
         Ok(Self(IndexMetadata {
             uuid: Uuid::parse_str(&uuid).map_err(|e| PyValueError::new_err(e.to_string()))?,
@@ -161,6 +165,7 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
             clustering_id,
             metadata,
             local_fragment_aliases,
+            minor_version,
         }))
     }
 }
@@ -200,7 +205,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexMetadata> {
             .getattr("Index")
             .expect("Failed to get Index class");
         // PyO3 accepts at most twelve positional arguments in one tuple; the
-        // two trailing dataclass fields go by keyword.
+        // trailing dataclass fields go by keyword.
         let kwargs = PyDict::new(py);
         kwargs.set_item(intern!(py, "clustering_id"), self.0.clustering_id)?;
         kwargs.set_item(intern!(py, "metadata"), self.0.metadata.clone())?;
@@ -208,6 +213,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexMetadata> {
             intern!(py, "local_fragment_aliases"),
             self.0.local_fragment_aliases.clone(),
         )?;
+        kwargs.set_item(intern!(py, "minor_version"), self.0.minor_version)?;
         cls.call(
             (
                 uuid,

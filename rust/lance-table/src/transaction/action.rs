@@ -480,6 +480,7 @@ mod tests {
                     created_at: None,
                     dataset_version: None,
                     data_change,
+                    minor_version: 0,
                 })
                 .unwrap(),
             );

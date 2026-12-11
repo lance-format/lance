@@ -13,8 +13,9 @@
 use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
     FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
-    FLAG_STABLE_ROW_IDS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY,
-    apply_feature_flags, apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
+    FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
+    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
+    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
     apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
     ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
     managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
@@ -150,21 +151,20 @@ fn changes_auto_cleanup_config(operation: &Operation) -> bool {
 }
 
 fn writes_zone_write_seeds_version_config(operation: &Operation) -> bool {
+    writes_config_key(operation, ZONE_WRITE_SEEDS_VERSION_KEY)
+}
+
+/// Whether `operation` itself writes or deletes config `key`.
+fn writes_config_key(operation: &Operation, key: &str) -> bool {
     match operation {
         Operation::Overwrite {
             config_upsert_values: Some(values),
             ..
-        } => values.contains_key(ZONE_WRITE_SEEDS_VERSION_KEY),
+        } => values.contains_key(key),
         Operation::UpdateConfig {
             config_updates: Some(update),
             ..
-        } => {
-            update.replace
-                || update
-                    .update_entries
-                    .iter()
-                    .any(|entry| entry.key == ZONE_WRITE_SEEDS_VERSION_KEY)
-        }
+        } => update.replace || update.update_entries.iter().any(|entry| entry.key == key),
         _ => false,
     }
 }
@@ -2268,6 +2268,11 @@ impl Transaction {
         )?;
 
         apply_index_object_metadata_flag(&mut manifest, &final_indices);
+        apply_index_minor_versions(
+            &mut manifest,
+            &mut final_indices,
+            writes_config_key(&self.operation, INDEX_MINOR_VERSIONS_KEY),
+        );
         #[cfg(test)]
         LAST_CLUSTERING_VISITS.with(|cell| cell.set(changed_clustering_references.visits()));
         validate_clustering_of(&manifest, &changed_clustering_references)?;
@@ -2970,6 +2975,41 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("nested_idx"));
         assert!(error.to_string().contains("unknown fragment coverage"));
+    }
+
+    /// Only an operation that writes the opt-in key activates minor-version
+    /// tracking: a key an older client left behind is not an opt-in.
+    #[rstest]
+    #[case::inherited(None, 0)]
+    #[case::written(Some("true"), crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS)]
+    fn index_minor_versions_activate_only_when_written(
+        #[case] written: Option<&str>,
+        #[case] expected: u64,
+    ) {
+        use crate::feature_flags::{FLAG_INDEX_MINOR_VERSIONS, INDEX_MINOR_VERSIONS_KEY};
+        let mut manifest = sample_manifest();
+        manifest
+            .config
+            .insert(INDEX_MINOR_VERSIONS_KEY.to_string(), "true".to_string());
+        let operation = match written {
+            None => Operation::ReserveFragments { num_fragments: 1 },
+            Some(value) => Operation::UpdateConfig {
+                config_updates: Some(crate::transaction::UpdateMap {
+                    update_entries: vec![(INDEX_MINOR_VERSIONS_KEY, Some(value)).into()],
+                    replace: false,
+                }),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+        };
+        let (next, _) = Transaction::new(manifest.version, operation, None)
+            .build_manifest(Some(&manifest), Vec::new(), "txn", &default_build_config())
+            .unwrap();
+        assert_eq!(
+            next.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS,
+            expected
+        );
     }
 
     #[rstest]
@@ -7263,6 +7303,7 @@ mod tests {
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
+                minor_version: 0,
             }
         }
 

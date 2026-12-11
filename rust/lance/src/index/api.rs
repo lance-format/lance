@@ -69,6 +69,9 @@ pub struct IndexSegment {
     clustering_id: Option<u32>,
     /// Generic metadata published with the segment; see `IndexMetadata::metadata`.
     metadata: HashMap<String, String>,
+    /// The minor version of the layout its writer produced; see
+    /// `IndexMetadata::minor_version`.
+    minor_version: u32,
     /// Optional footer-size hints carried from uncommitted index builds:
     /// `path -> (size_bytes, file_metadata_size_bytes)`. Preserved on commit
     /// only when the listed file on storage has the matching `size_bytes`.
@@ -86,6 +89,7 @@ impl PartialEq for IndexSegment {
             && self.dataset_version == other.dataset_version
             && self.clustering_id == other.clustering_id
             && self.metadata == other.metadata
+            && self.minor_version == other.minor_version
     }
 }
 
@@ -115,8 +119,21 @@ impl IndexSegment {
             dataset_version,
             clustering_id: None,
             metadata: HashMap::new(),
+            minor_version: 0,
             file_metadata_sizes: HashMap::new(),
         }
+    }
+
+    /// Publish the segment with the minor version of the layout its writer
+    /// produced. Without it, the segment records minor version 0.
+    pub fn with_minor_version(mut self, minor_version: u32) -> Self {
+        self.minor_version = minor_version;
+        self
+    }
+
+    /// Return the minor version of the segment's layout.
+    pub fn minor_version(&self) -> u32 {
+        self.minor_version
     }
 
     /// Publish the segment with a clustering reference and generic metadata.
@@ -274,6 +291,7 @@ impl IndexSegment {
             clustering_id: self.clustering_id,
             metadata: self.metadata,
             local_fragment_aliases: Default::default(),
+            minor_version: self.minor_version,
         }
     }
 }
@@ -324,7 +342,8 @@ impl IntoIndexSegment for IndexMetadata {
             self.dataset_version,
             self.covering_fields,
         )
-        .with_object_metadata(self.clustering_id, self.metadata);
+        .with_object_metadata(self.clustering_id, self.metadata)
+        .with_minor_version(self.minor_version);
         segment.file_metadata_sizes = file_metadata_sizes;
         Ok(segment)
     }
@@ -639,6 +658,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let segment = metadata.into_index_segment().unwrap();
@@ -698,6 +718,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let segment = metadata.into_index_segment().unwrap();
