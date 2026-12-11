@@ -33,7 +33,6 @@ use lance_table::transaction::action::{
     Action, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref,
     SetDeletionFile, TombstoneFieldData, UserStep,
 };
-use lance_table::transaction::coverage_repair::FragmentTrace;
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
 use object_store::path::Path;
 use object_store::{
@@ -559,11 +558,11 @@ async fn tracing_a_catch_up_reads_no_evicted_manifest() {
             .await
             .unwrap();
     let untraced_gets = manifest_gets.swap(0, Ordering::Relaxed);
-    let mut trace = FragmentTrace::default();
+    let mut tracer = super::transactions::Tracer::new(read.manifest.clone());
     let (_, traced, _) = super::transactions::load_and_sort_new_transactions_with_location(
         &read,
         source,
-        Some(&mut trace),
+        Some(&mut tracer),
     )
     .await
     .unwrap();

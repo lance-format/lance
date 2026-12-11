@@ -211,11 +211,11 @@ async fn load_transaction_input(
             .as_ref()
             .filter(|_| is_latest)
             .and_then(|_| cached.indices.as_ref().and_then(Weak::upgrade));
-        let is_complete = match &manifest {
-            None => !keeps_manifest,
-            Some(manifest) => !is_latest || manifest.index_section.is_none() || indices.is_some(),
-        };
-        if is_complete {
+        if !is_latest
+            || manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.index_section.is_none() || indices.is_some())
+        {
             if let Some(manifest) = &manifest {
                 ensure_can_read_manifest(manifest)?;
             }
@@ -413,8 +413,9 @@ async fn finish_transaction(
 struct FinishedTransaction {
     version: u64,
     transaction: Arc<Transaction>,
-    /// Kept for the latest version, and for every version when the caller
-    /// traces the fragments the window created and removed.
+    /// Kept for the latest version, and, when the caller traces the
+    /// fragments the window created and removed, for every version read or
+    /// still held by the session.
     manifest: Option<Arc<Manifest>>,
     latest: Option<LatestSnapshot>,
 }
@@ -539,32 +540,29 @@ type CaughtUp = (
 /// It can be the current version after migration; it is absent if no retained
 /// manifest satisfies the listing bound, so a commit must use its resolver.
 ///
-/// With `trace`, also record in it the fragments the new versions created and
-/// removed, from the manifests the catch-up reads anyway, holding only those
-/// whose neighbours have yet to arrive.
+/// With `tracer`, also fold into it the manifests the catch-up reads anyway.
 #[tracing::instrument(level = "debug", skip_all)]
 pub(super) async fn load_and_sort_new_transactions_with_location(
     dataset: &Table,
     source: TransactionReadSource,
-    trace: Option<&mut FragmentTrace>,
+    mut tracer: Option<&mut Tracer>,
 ) -> Result<CaughtUp> {
     let NewTransactionResult {
         dataset: new_ds,
         mut new_transactions,
-    } = load_new_transactions(dataset, source, trace.is_some());
+    } = load_new_transactions(dataset, source, tracer.is_some());
     // Owns the stream so its end drops the stage holding the latest
     // manifest's sender, which `new_ds` waits on when no version is new.
     let collect = async move {
-        let mut tracer = trace.map(|trace| Tracer::new(trace, dataset.manifest.clone()));
         let mut txns = Vec::new();
         while let Some(finished) = new_transactions.try_next().await? {
-            if let (Some(tracer), Some(manifest)) = (&mut tracer, finished.manifest) {
-                tracer.arrive(manifest);
+            if let Some(tracer) = &mut tracer {
+                match finished.manifest {
+                    Some(manifest) => tracer.arrive(manifest),
+                    None => tracer.unseen.push(finished.version),
+                }
             }
             txns.push((finished.version, finished.transaction));
-        }
-        if let Some(tracer) = tracer {
-            tracer.finish();
         }
         Ok::<_, Error>(txns)
     };
@@ -575,11 +573,14 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
 
 /// Folds manifests, arriving in any order, into a [`FragmentTrace`] one
 /// adjacent pair at a time, dropping each once both its neighbours are folded.
-struct Tracer<'a> {
-    trace: &'a mut FragmentTrace,
+pub(super) struct Tracer {
+    trace: FragmentTrace,
     /// The manifests a neighbour of which is still to come, by version, with
     /// whether the pair below and the pair above them have been folded.
     pending: BTreeMap<u64, Pending>,
+    /// The versions whose transaction the session held without the manifest,
+    /// which the catch-up therefore did not read.
+    pub(super) unseen: Vec<u64>,
 }
 
 struct Pending {
@@ -588,18 +589,22 @@ struct Pending {
     has_above: bool,
 }
 
-impl<'a> Tracer<'a> {
-    fn new(trace: &'a mut FragmentTrace, since: Arc<Manifest>) -> Self {
+impl Tracer {
+    pub(super) fn new(since: Arc<Manifest>) -> Self {
         let since = Pending {
             manifest: since,
             has_below: true,
             has_above: false,
         };
         let pending = BTreeMap::from([(since.manifest.version, since)]);
-        Self { trace, pending }
+        Self {
+            trace: FragmentTrace::default(),
+            pending,
+            unseen: Vec::new(),
+        }
     }
 
-    fn arrive(&mut self, manifest: Arc<Manifest>) {
+    pub(super) fn arrive(&mut self, manifest: Arc<Manifest>) {
         let version = manifest.version;
         self.pending.insert(
             version,
@@ -640,17 +645,17 @@ impl<'a> Tracer<'a> {
 
     /// Fold the pairs left across versions missing from the listing; a
     /// fragment created and removed inside such a gap goes unseen.
-    fn finish(self) {
+    pub(super) fn finish(mut self) -> FragmentTrace {
         let mut pending = self.pending.into_values();
-        let Some(mut before) = pending.next() else {
-            return;
-        };
-        for after in pending {
-            if !after.has_below {
-                self.trace.observe(&before.manifest, &after.manifest);
+        if let Some(mut before) = pending.next() {
+            for after in pending {
+                if !after.has_below {
+                    self.trace.observe(&before.manifest, &after.manifest);
+                }
+                before = after;
             }
-            before = after;
         }
+        self.trace
     }
 }
 
@@ -706,8 +711,7 @@ mod tests {
         }
 
         for order in [[0, 1, 2, 3], [3, 1, 0, 2], [2, 3, 1, 0]] {
-            let mut trace = FragmentTrace::default();
-            let mut tracer = Tracer::new(&mut trace, since.clone());
+            let mut tracer = Tracer::new(since.clone());
             for position in order {
                 tracer.arrive(arrivals[position].clone());
             }
@@ -716,8 +720,7 @@ mod tests {
                 vec![4, 6],
                 "arrival order {order:?}"
             );
-            tracer.finish();
-            assert_eq!(trace, walked, "arrival order {order:?}");
+            assert_eq!(tracer.finish(), walked, "arrival order {order:?}");
         }
     }
 }

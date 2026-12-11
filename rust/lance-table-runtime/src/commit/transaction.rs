@@ -43,10 +43,10 @@ use super::publish::{
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
 use super::transactions::{
-    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
+    Tracer, TransactionReadSource, cache_catch_up_transaction,
+    load_and_sort_new_transactions_with_location,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
-use lance_table::transaction::coverage_repair::FragmentTrace;
 
 const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
 
@@ -633,10 +633,10 @@ async fn check_commit_window<'a>(
     };
     // Traced as the catch-up reads each manifest, so the coverage repair need
     // not load or hold them all again.
-    let mut trace =
-        conflict_resolver::adds_index_coverage(&transaction).then(FragmentTrace::default);
+    let mut tracer = conflict_resolver::adds_index_coverage(&transaction)
+        .then(|| Tracer::new(checked_since.clone()));
     let (dataset, other_transactions, latest_location) =
-        load_and_sort_new_transactions_with_location(dataset, source, trace.as_mut()).await?;
+        load_and_sort_new_transactions_with_location(dataset, source, tracer.as_mut()).await?;
 
     ensure_can_write_manifest(&dataset.manifest)?;
 
@@ -716,14 +716,17 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
-    if let Some(trace) = trace
+    if let Some(mut tracer) = tracer
         && !committed.is_empty()
         && rebase.needs_committed_history(&committed)
     {
+        for version in std::mem::take(&mut tracer.unseen) {
+            tracer.arrive(dataset.checkout_version(version).await?.manifest.clone());
+        }
         rebase.record_history(CommittedHistory {
             since: checked_since.clone(),
             latest: dataset.manifest.clone(),
-            trace,
+            trace: tracer.finish(),
         });
     }
     // check_missing_versions ensured no commit up to `dataset` is missing,
