@@ -215,6 +215,10 @@ fn scorer_upper_bound<S: Scorer + ?Sized>(query_weight: f32, scorer: &S) -> f32 
 #[derive(Debug)]
 pub(in crate::scalar::inverted) struct GroupedTermScorer {
     query_weight: f32,
+    // The term index this term's frequency is recorded under on a candidate,
+    // after every query position (see `GroupedExpansionTerms`). 0 until set
+    // by `with_term_index`.
+    term_index: u32,
     freqs_by_posting_doc_id: Vec<(u64, u32)>,
     _memory: Option<MemoryReservation>,
 }
@@ -227,6 +231,7 @@ impl GroupedTermScorer {
             .collect();
         Self {
             query_weight,
+            term_index: 0,
             freqs_by_posting_doc_id,
             _memory: None,
         }
@@ -259,9 +264,15 @@ impl GroupedTermScorer {
         }
         Ok(Self {
             query_weight,
+            term_index: 0,
             freqs_by_posting_doc_id,
             _memory: Some(reservation),
         })
+    }
+
+    pub(in crate::scalar::inverted) fn with_term_index(mut self, term_index: u32) -> Self {
+        self.term_index = term_index;
+        self
     }
 
     pub(in crate::scalar::inverted) fn query_weight(&self) -> f32 {
@@ -858,7 +869,9 @@ impl PostingIterator {
     /// One required clause over the non-empty compressed postings of
     /// same-position alternatives, iterated lazily. `members` are in the order
     /// the exact score folds them (by token id within the position), and each
-    /// carries its own query weight. Returns `None` when there is no member.
+    /// carries its own query weight and, as its `term_index`, the term index
+    /// its frequency is recorded under (see `current_term_freqs`). Returns
+    /// `None` when there is no member.
     pub(in crate::scalar::inverted) fn same_position_union(
         token: String,
         token_id: u32,
@@ -1080,9 +1093,10 @@ impl PostingIterator {
     }
 
     /// `(term_index, frequency)` pairs this clause contributes to a candidate
-    /// for the final rescore. A same-position group reports one pair per
-    /// member, in member order, with frequency 0 for a member that is not on
-    /// the document, so the rescore can apply each member's query weight.
+    /// for the final rescore. A same-position group reports one pair for each
+    /// alternative on the document, in member order, under that alternative's
+    /// own term index, so the rescore can apply its query weight; alternatives
+    /// that are not on the document take no space.
     pub(super) fn current_term_freqs(&self) -> SmallVec<[(u32, u32); 2]> {
         let Some(doc) = self.doc() else {
             return SmallVec::new();
@@ -1090,22 +1104,19 @@ impl PostingIterator {
         if let Some(members) = &self.members {
             return members
                 .iter()
-                .map(|member| {
-                    let frequency = member
+                .filter_map(|member| {
+                    member
                         .doc_at(doc.doc_id())
-                        .map_or(0, |member_doc| member_doc.frequency());
-                    (self.term_index(), frequency)
+                        .map(|member_doc| (member.term_index(), member_doc.frequency()))
                 })
                 .collect();
         }
         if let Some(grouped_terms) = &self.grouped_terms {
             return grouped_terms
                 .iter()
-                .map(|term| {
-                    (
-                        self.term_index(),
-                        term.frequency(doc.doc_id()).unwrap_or_default(),
-                    )
+                .filter_map(|term| {
+                    term.frequency(doc.doc_id())
+                        .map(|frequency| (term.term_index, frequency))
                 })
                 .collect();
         }

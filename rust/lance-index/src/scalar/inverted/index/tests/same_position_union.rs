@@ -525,3 +525,62 @@ async fn test_compressed_same_position_group_reserves_members_and_weights(
         "{error:?}"
     );
 }
+
+/// 49 alternatives of `aaaa` at edit distance 1, each on 256 documents, AND
+/// `beta`. Every hit holds one alternative, so its candidate records a single
+/// pair for the group whatever the number of alternatives, and the unlimited
+/// search returns every hit, with the scores of an unaccounted search, within
+/// a 4 MiB pool.
+#[tokio::test]
+async fn test_unlimited_and_over_many_alternatives_fits_a_small_pool() {
+    let alternatives = (b'b'..=b'z')
+        .map(|c| format!("{}aaa", char::from(c)))
+        .chain((b'b'..=b'y').map(|c| format!("a{}aa", char::from(c))))
+        .collect::<Vec<_>>();
+    assert_eq!(alternatives.len(), 49);
+    let docs = (0..alternatives.len() * 256)
+        .map(|doc| format!("{} beta", alternatives[doc % alternatives.len()]))
+        .collect::<Vec<_>>();
+    let params = InvertedIndexParams::code().with_position(true);
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::memory()),
+        "index".into(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_analyzed_partitions(&store, &params, &docs, 1).await;
+    let cache = LanceCache::with_capacity(1 << 24);
+    let index = InvertedIndex::load(store, None, &cache).await.unwrap();
+    let tokens = Arc::new(Tokens::new(
+        vec!["aaaa".to_owned(), "beta".to_owned()],
+        DocType::Text,
+    ));
+    let search_params = Arc::new(
+        FtsSearchParams::new()
+            .with_limit(None)
+            .with_fuzziness(Some(1)),
+    );
+    let search = async |memory: Option<Arc<FtsSearchMemory>>| {
+        index
+            .bm25_search_documents_with_memory(
+                tokens.clone(),
+                search_params.clone(),
+                Operator::And,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                None,
+                memory,
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|hit| (hit.row_id, hit.score.0.to_bits()))
+            .collect::<Vec<_>>()
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let hits = search(FtsSearchMemory::for_pool(&pool)).await;
+    assert_eq!(hits.len(), docs.len());
+    assert_eq!(hits, search(None).await);
+    assert_eq!(pool.reserved(), 0);
+}

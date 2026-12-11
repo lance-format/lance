@@ -2311,6 +2311,16 @@ impl FetchedPostings {
         // are merged into one posting up front.
         #[cfg(not(test))]
         let is_same_position_union_eager = false;
+        // Each alternative of a group records its frequency on a candidate
+        // under its own term index, numbered after every query position.
+        let mut next_term_index = loaded_postings
+            .iter()
+            .map(|(_, _, position, _)| *position)
+            .max()
+            .map_or(Some(0), |position| position.checked_add(1))
+            .ok_or_else(|| {
+                Error::index("same-position query positions exceed the u32 term index range")
+            })?;
         let mut grouped_postings = Vec::new();
         let mut grouped_expansions = Vec::new();
         let mut iter = loaded_postings.into_iter().peekable();
@@ -2331,6 +2341,7 @@ impl FetchedPostings {
                     .all(|(_, _, posting)| matches!(posting, PostingList::Compressed(_)))
             {
                 let token = tokens.get_token(group[0].1).to_owned();
+                let first_term_index = next_term_index;
                 let mut query_weights = FtsSearchResults::with_capacity(group.len(), memory)?;
                 let mut members = FtsSearchResults::with_capacity(group.len(), memory)?;
                 for (member_token_id, member_token_index, posting) in group {
@@ -2343,12 +2354,15 @@ impl FetchedPostings {
                     let member = PostingIterator::with_query_weight(
                         member_token.to_owned(),
                         member_token_id,
-                        position,
+                        next_term_index,
                         query_weight,
                         posting,
                         num_docs,
                     )
                     .with_memory(memory)?;
+                    next_term_index = next_term_index.checked_add(1).ok_or_else(|| {
+                        Error::index("same-position alternatives exceed the u32 term index range")
+                    })?;
                     query_weights.rows.push(query_weight);
                     members.rows.push(if needs_scorer_upper_bound {
                         member.with_scorer_upper_bound()
@@ -2373,6 +2387,7 @@ impl FetchedPostings {
                 };
                 grouped_expansions.push(GroupedExpansionTerms {
                     position,
+                    first_term_index,
                     query_weights: query_weights.into(),
                     _terms_memory: terms_memory,
                 });
@@ -2381,13 +2396,20 @@ impl FetchedPostings {
             } else {
                 let token_id = group[0].0;
                 let token = tokens.get_token(group[0].1).to_owned();
+                let first_term_index = next_term_index;
                 let mut terms = FtsSearchResults::with_capacity(group.len(), memory)?;
                 for (_, token_index, posting) in &group {
-                    terms.rows.push(GroupedTermScorer::for_query(
-                        impact_scorer.query_weight(tokens.get_token(*token_index)),
-                        posting,
-                        memory,
-                    )?);
+                    terms.rows.push(
+                        GroupedTermScorer::for_query(
+                            impact_scorer.query_weight(tokens.get_token(*token_index)),
+                            posting,
+                            memory,
+                        )?
+                        .with_term_index(next_term_index),
+                    );
+                    next_term_index = next_term_index.checked_add(1).ok_or_else(|| {
+                        Error::index("same-position alternatives exceed the u32 term index range")
+                    })?;
                 }
                 // Two `Arc` slices: the term scorers the union posting scores
                 // with, and the query weights the rescore reads.
@@ -2406,6 +2428,7 @@ impl FetchedPostings {
                 let query_weight = score_upper_bound.query_weight;
                 grouped_expansions.push(GroupedExpansionTerms {
                     position,
+                    first_term_index,
                     query_weights: terms.iter().map(GroupedTermScorer::query_weight).collect(),
                     _terms_memory: terms_memory,
                 });

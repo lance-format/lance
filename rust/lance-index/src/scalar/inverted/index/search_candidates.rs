@@ -372,21 +372,29 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
         return FtsSearchResults::collect(scored, memory);
     }
 
-    // Grouped expansions are emitted in query-position order by into_loaded.
-    let mut grouped_positions = FtsSearchResults::with_capacity(grouped_expansions.len(), memory)?;
-    grouped_positions
-        .rows
-        .extend(grouped_expansions.iter().map(|group| group.position));
-    debug_assert!(grouped_positions.is_sorted());
-    // A grouped clause reports one frequency per member, in member order.
-    let mut next_member = smallvec::SmallVec::<[usize; 16]>::new();
-    if grouped_expansions.len() > next_member.inline_size() {
-        reserve_bytes(
-            scratch.as_ref(),
-            grouped_expansions.len() * size_of::<usize>(),
-        )?;
+    // into_loaded numbers the alternatives of every group consecutively after
+    // the query positions, so one table maps an alternative's term index to
+    // its group's position and its own query weight.
+    let first_member = grouped_expansions[0].first_term_index;
+    let num_members = grouped_expansions
+        .iter()
+        .map(|group| group.query_weights.len())
+        .sum();
+    let mut members = FtsSearchResults::with_capacity(num_members, memory)?;
+    for group in &grouped_expansions {
+        debug_assert_eq!(
+            group.first_term_index as usize,
+            first_member as usize + members.len(),
+            "same-position alternatives must be numbered consecutively"
+        );
+        members.rows.extend(
+            group
+                .query_weights
+                .iter()
+                .map(|&query_weight| (group.position, query_weight)),
+        );
     }
-    next_member.resize(grouped_expansions.len(), 0);
+    debug_assert!(idf_by_position.len() <= first_member as usize);
 
     let scored = candidates.into_iter().map(
         |DocCandidate {
@@ -396,24 +404,17 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
              ..
          }| {
             position_scores.fill(0.0);
-            next_member.fill(0);
             let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();
             for (term_index, freq) in freqs {
-                debug_assert!((term_index as usize) < idf_by_position.len());
-                let query_weight = match grouped_positions.binary_search(&term_index) {
-                    Ok(group) => {
-                        let member = next_member[group];
-                        next_member[group] += 1;
-                        // A member absent from the document adds nothing, as
-                        // in the grouped clause's own score.
-                        if freq == 0 {
-                            continue;
-                        }
-                        grouped_expansions[group].query_weights[member]
-                    }
-                    Err(_) => idf_by_position[term_index as usize],
+                // A group records only its alternatives on the document, in
+                // member order, so each position sums the same terms in the
+                // same order as the grouped clause's own score.
+                let (position, query_weight) = match term_index.checked_sub(first_member) {
+                    Some(member) => members[member as usize],
+                    None => (term_index, idf_by_position[term_index as usize]),
                 };
-                position_scores[term_index as usize] +=
+                debug_assert!((position as usize) < idf_by_position.len());
+                position_scores[position as usize] +=
                     query_weight * scorer.doc_weight(freq, doc_length);
             }
             if let Some(reservation) = &candidate_memory {
@@ -476,11 +477,13 @@ impl LoadedPostings {
 }
 
 /// Query weights of the alternatives that share one AND or phrase position.
-/// The grouped clause reports one `(position, frequency)` pair per member, in
-/// this order, for every candidate.
+/// On a candidate it is on, the alternative at index `i` records its frequency
+/// under term index `first_term_index + i`, which follows every query
+/// position; an alternative not on the candidate records nothing.
 #[derive(Debug)]
 pub(super) struct GroupedExpansionTerms {
     pub(super) position: u32,
+    pub(super) first_term_index: u32,
     pub(super) query_weights: Arc<[f32]>,
     pub(super) _terms_memory: Option<MemoryReservation>,
 }

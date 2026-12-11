@@ -735,3 +735,58 @@ fn test_same_position_union_window_bounds_count_a_member_on_the_window_end() {
     assert!(block_bound >= exact_score);
     assert!(window_bound >= exact_score);
 }
+
+#[test]
+fn test_same_position_union_reports_only_members_on_the_doc() {
+    // 49 alternatives: member `m` has frequency `m + 1` on document `m`, and
+    // member 0 is also on every eighth document. A candidate records one pair
+    // for each alternative on it, under that alternative's own term index and
+    // in member order, so the absent alternatives take no space.
+    const NUM_MEMBERS: u32 = 49;
+    const FIRST_TERM_INDEX: u32 = 2;
+    let members = (0..NUM_MEMBERS)
+        .map(|member| {
+            let doc_ids = if member == 0 {
+                (0..NUM_MEMBERS).step_by(8).collect::<Vec<_>>()
+            } else {
+                vec![member]
+            };
+            let num_postings = doc_ids.len();
+            let posting = generate_posting_list_with_freqs(
+                doc_ids,
+                vec![member + 1; num_postings],
+                1.0,
+                Some(vec![1.0]),
+                true,
+            );
+            PostingIterator::with_query_weight(
+                format!("t{member}"),
+                member,
+                FIRST_TERM_INDEX + member,
+                1.0,
+                posting,
+                NUM_MEMBERS as usize,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut group = PostingIterator::same_position_union("t0".to_owned(), 0, 0, members).unwrap();
+    group.shallow_next(0);
+
+    assert_eq!(group.current_doc_id(), Some(0));
+    assert_eq!(
+        group.current_term_freqs().as_slice(),
+        [(FIRST_TERM_INDEX, 1)]
+    );
+    group.next(5);
+    assert_eq!(group.current_doc_id(), Some(5));
+    assert_eq!(
+        group.current_term_freqs().as_slice(),
+        [(FIRST_TERM_INDEX + 5, 6)]
+    );
+    group.next(8);
+    assert_eq!(group.current_doc_id(), Some(8));
+    assert_eq!(
+        group.current_term_freqs().as_slice(),
+        [(FIRST_TERM_INDEX, 1), (FIRST_TERM_INDEX + 8, 9)]
+    );
+}
