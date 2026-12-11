@@ -99,6 +99,7 @@ pub struct TableState {
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<ObjectStoreParams>>,
     pub base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+    pub allow_external_blob_outside_bases: bool,
     pub(crate) base_object_stores: BaseObjectStores,
 }
 
@@ -151,6 +152,7 @@ impl TableState {
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
             base_store_params,
+            allow_external_blob_outside_bases: false,
             base_object_stores: Default::default(),
         }
     }
@@ -496,6 +498,7 @@ impl<'a> TableView<'a> {
                 self.state.file_reader_options.as_deref().cloned(),
                 self.state.store_params.as_deref().cloned(),
                 self.state.base_store_params.clone(),
+                self.state.allow_external_blob_outside_bases,
             )
             .await?
         };
@@ -1220,6 +1223,7 @@ impl Table {
         file_reader_options: Option<FileReaderOptions>,
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        allow_external_blob_outside_bases: bool,
     ) -> Result<Self> {
         let refs = Refs::new(
             object_store.clone(),
@@ -1241,7 +1245,7 @@ impl Table {
             log::Level::Debug,
         );
         let metadata_cache = Arc::new(session.metadata_cache().for_dataset(&uri));
-        let state = TableState::new(
+        let mut state = TableState::new(
             object_store,
             base_path,
             uri,
@@ -1255,12 +1259,15 @@ impl Table {
             store_params,
             base_store_params,
         );
+        state.allow_external_blob_outside_bases = allow_external_blob_outside_bases;
+        state.validate_base_paths(&manifest)?;
         Ok(Self::from_parts(state, manifest, refs))
     }
 
     /// Check out the latest version of the dataset
     pub async fn checkout_latest(&mut self) -> Result<()> {
         let (manifest, manifest_location) = self.latest_manifest().await?;
+        self.state.validate_base_paths(&manifest)?;
         self.state
             .set_manifest(&mut self.manifest, manifest, manifest_location);
         Ok(())

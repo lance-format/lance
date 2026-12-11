@@ -280,6 +280,7 @@ pub async fn commit_new_dataset_with_publication(
                     None,
                     None,
                     None,
+                    false,
                 )
                 .await?;
                 let lifecycle = hooks.lifecycle.ok_or_else(|| Error::not_supported(

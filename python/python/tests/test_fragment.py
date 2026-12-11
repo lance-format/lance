@@ -1418,6 +1418,10 @@ def test_fragment_update_columns_preserves_external_blob_v2(tmp_path):
         read_version=dataset.version,
     )
 
+    updated_dataset = lance.dataset(
+        dataset_uri, read_params={"allow_external_blob_outside_bases": True}
+    )
+
     result = updated_dataset.to_table(blob_handling="all_binary")
     assert result["payload"].to_pylist() == [b"outside", b"NEW"]
 

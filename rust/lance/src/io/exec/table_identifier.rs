@@ -39,6 +39,7 @@ pub async fn table_identifier_from_dataset(dataset: &Dataset) -> Result<pb::Tabl
 pub async fn table_identifier_from_dataset_with_manifest(
     dataset: &Dataset,
 ) -> Result<pb::TableIdentifier> {
+    dataset.ensure_published()?;
     let manifest_proto = lance_table::format::pb::Manifest::from(dataset.manifest.as_ref());
     Ok(pb::TableIdentifier {
         uri: dataset.uri().to_string(),

@@ -936,9 +936,11 @@ fn local_path_to_url(str_path: &str) -> Result<Url> {
     })
 }
 
+/// Default Hugging Face revision when neither the URL nor storage options specify one.
+pub(crate) const HF_DEFAULT_REVISION: &str = "main";
+
 /// Repository type prefixes accepted by Hugging Face URLs, mapped to the
 /// singular names OpenDAL expects.
-#[cfg(feature = "huggingface")]
 const HF_REPO_TYPE_PREFIXES: [(&str, &str); 8] = [
     ("datasets", "dataset"),
     ("dataset", "dataset"),
@@ -965,7 +967,6 @@ pub(crate) fn is_hf_repo_type_prefix(host: &str) -> bool {
 /// accepted. The legacy `hf://<owner>/<repo>/<path>` form is accepted and
 /// treated as a model repository. Only the repository segment is split on `@`,
 /// so an `@` in the path remains part of the path.
-#[cfg(feature = "huggingface")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedHfUrl {
     pub repo_type: String,
@@ -974,7 +975,6 @@ pub(crate) struct ParsedHfUrl {
     pub relative_path: String,
 }
 
-#[cfg(feature = "huggingface")]
 pub(crate) fn parse_hf_url(url: &Url) -> Result<ParsedHfUrl> {
     let host = url.host_str().ok_or_else(|| {
         Error::invalid_input("Huggingface URL must contain a repository type or owner")
@@ -1047,7 +1047,6 @@ pub(crate) fn parse_hf_url(url: &Url) -> Result<ParsedHfUrl> {
 /// Reject revisions that cannot be represented unambiguously in an `hf://`
 /// path. A revision that needs a slash or URL escaping can still be selected
 /// with the `hf_revision` or `revision` storage option.
-#[cfg(feature = "huggingface")]
 fn validate_hf_url_revision(revision: &str) -> Result<()> {
     if revision.is_empty() {
         return Err(Error::invalid_input(
@@ -1065,7 +1064,6 @@ fn validate_hf_url_revision(revision: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "huggingface")]
 pub(crate) fn validate_hf_revision_option(key: &str, revision: &str) -> Result<()> {
     if revision.is_empty() || revision.chars().all(char::is_whitespace) {
         return Err(Error::invalid_input(format!(
@@ -1082,7 +1080,6 @@ pub(crate) fn validate_hf_revision_option(key: &str, revision: &str) -> Result<(
 
 /// The revision selected for one `hf://` base, or the option that contradicts
 /// a revision in the URL.
-#[cfg(feature = "huggingface")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HfRevisionResolution {
     Selected(Option<String>),
@@ -1100,7 +1097,6 @@ pub(crate) enum HfRevisionResolution {
 /// reported as a conflict so a pin cannot silently change. Without a URL
 /// revision, `hf_revision` keeps precedence over `revision`, matching the
 /// documented option aliases.
-#[cfg(feature = "huggingface")]
 pub(crate) fn resolve_hf_revision_inner(
     url_revision: Option<&str>,
     storage_options: Option<&HashMap<String, String>>,
@@ -1137,7 +1133,6 @@ pub(crate) fn resolve_hf_revision_inner(
     ))
 }
 
-#[cfg(feature = "huggingface")]
 pub(crate) fn resolve_hf_revision(
     url_revision: Option<&str>,
     storage_options: Option<&HashMap<String, String>>,
@@ -1152,6 +1147,110 @@ pub(crate) fn resolve_hf_revision(
             "Huggingface storage option {key}={option_revision:?} conflicts with revision {url_revision:?} in the URL"
         ))),
     }
+}
+
+/// Returns true if `uri` targets local filesystem storage.
+#[doc(hidden)]
+pub fn is_local_storage_uri(uri: &str) -> Result<bool> {
+    let url = uri_to_url(uri)?;
+    Ok(matches!(
+        url.scheme(),
+        "file" | "file-object-store" | "file+uring" | "file+direct"
+    ))
+}
+
+/// Map equivalent storage scheme aliases to one canonical scheme for authority comparison.
+#[doc(hidden)]
+pub fn canonical_storage_scheme(scheme: &str) -> &str {
+    match scheme {
+        "file" | "file-object-store" | "file+uring" | "file+direct" => "file",
+        "s3+ddb" => "s3",
+        "cosn" => "cos",
+        other => other,
+    }
+}
+
+/// Normalize a storage URI into `(canonical_scheme, authority, path)` for
+/// store-boundary and prefix-grant matching.
+#[doc(hidden)]
+pub fn normalized_storage_location(
+    uri: &str,
+    storage_options: Option<&HashMap<String, String>>,
+) -> Result<(String, String, Path)> {
+    let url = uri_to_url(uri)?;
+    let scheme = canonical_storage_scheme(url.scheme()).to_string();
+    match scheme.as_str() {
+        "file" => {
+            let path = Path::from_url_path(url.path()).map_err(|e| {
+                Error::invalid_input(format!("Invalid path in URL '{}': {}", url.path(), e))
+            })?;
+            Ok((scheme, String::new(), path))
+        }
+        "memory" => {
+            let mut output = String::new();
+            if let Some(domain) = url.domain() {
+                output.push_str(domain);
+            }
+            output.push_str(url.path());
+            Ok((scheme, String::new(), Path::from(output)))
+        }
+        "hf" => {
+            let parsed = parse_hf_url(&url)?;
+            let authority = if parsed.repo_type == "bucket" {
+                format!("bucket/{}", parsed.repo_id)
+            } else {
+                let revision = resolve_hf_revision(parsed.revision.as_deref(), storage_options)?
+                    .unwrap_or_else(|| HF_DEFAULT_REVISION.to_string());
+                format!("{}/{}@{}", parsed.repo_type, parsed.repo_id, revision)
+            };
+            let path = Path::from_url_path(&parsed.relative_path).map_err(|_| {
+                Error::invalid_input(format!("Invalid path in Huggingface URL: {}", url.path()))
+            })?;
+            Ok((scheme, authority, path))
+        }
+        _ => {
+            let authority = url.authority().to_ascii_lowercase();
+            let path = Path::from_url_path(url.path()).map_err(|e| {
+                Error::invalid_input(format!("Invalid path in URL '{}': {}", url.path(), e))
+            })?;
+            Ok((scheme, authority, path))
+        }
+    }
+}
+
+/// Returns true if `target_uri` belongs to the same storage authority as
+/// `primary_uri` (same canonical scheme and normalized authority/bucket/repo+revision).
+#[doc(hidden)]
+pub fn is_same_storage_authority(
+    primary_uri: &str,
+    primary_options: Option<&HashMap<String, String>>,
+    target_uri: &str,
+) -> Result<bool> {
+    let (primary_scheme, primary_authority, _) =
+        normalized_storage_location(primary_uri, primary_options)?;
+    let (target_scheme, target_authority, _) = normalized_storage_location(target_uri, None)?;
+    Ok(primary_scheme == target_scheme && primary_authority == target_authority)
+}
+
+/// If `grant_prefix` authorizes `target_uri` (same canonical scheme and
+/// authority, and `target_uri`'s path is under `grant_prefix`'s path), returns
+/// a specificity score (higher means a more specific prefix).
+#[doc(hidden)]
+pub fn storage_prefix_match(grant_prefix: &str, target_uri: &str) -> Result<Option<usize>> {
+    let (grant_scheme, grant_authority, grant_path) =
+        normalized_storage_location(grant_prefix, None)?;
+    let (target_scheme, target_authority, target_path) =
+        normalized_storage_location(target_uri, None)?;
+    if grant_scheme != target_scheme || grant_authority != target_authority {
+        return Ok(None);
+    }
+    if grant_path.as_ref().is_empty() {
+        return Ok(Some(1));
+    }
+    if target_path.prefix_matches(&grant_path) {
+        return Ok(Some(grant_path.parts().count() + 1));
+    }
+    Ok(None)
 }
 
 impl ObjectStore {
@@ -1176,7 +1275,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, true).await
+        Self::from_uri_and_params_impl(registry, uri, params, true, false).await
     }
 
     /// Parse a URI and build a fresh object store outside the registry cache.
@@ -1189,7 +1288,28 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, false).await
+        Self::from_uri_and_params_impl(registry, uri, params, false, false).await
+    }
+
+    /// Parse a URI for an authorized table or base read, keeping mutable remote
+    /// revisions (such as unpinned Hugging Face stores) pinned across refreshes.
+    #[doc(hidden)]
+    pub async fn from_uri_and_params_for_authorized_read(
+        registry: Arc<ObjectStoreRegistry>,
+        uri: &str,
+        params: &ObjectStoreParams,
+    ) -> Result<(Arc<Self>, Path)> {
+        Self::from_uri_and_params_impl(registry, uri, params, true, true).await
+    }
+
+    /// Uncached variant of [`Self::from_uri_and_params_for_authorized_read`].
+    #[doc(hidden)]
+    pub async fn from_uri_and_params_for_authorized_read_uncached(
+        registry: Arc<ObjectStoreRegistry>,
+        uri: &str,
+        params: &ObjectStoreParams,
+    ) -> Result<(Arc<Self>, Path)> {
+        Self::from_uri_and_params_impl(registry, uri, params, false, true).await
     }
 
     async fn from_uri_and_params_impl(
@@ -1197,6 +1317,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
         use_registry_cache: bool,
+        authorized_read: bool,
     ) -> Result<(Arc<Self>, Path)> {
         #[allow(deprecated)]
         if let Some((store, path)) = params.object_store.as_ref() {
@@ -1252,10 +1373,19 @@ impl ObjectStore {
         }
         let url = uri_to_url(uri)?;
 
-        let store = if use_registry_cache {
-            registry.get_store(url.clone(), params).await?
-        } else {
-            registry.new_store(url.clone(), params).await?
+        let store = match (use_registry_cache, authorized_read) {
+            (true, false) => registry.get_store(url.clone(), params).await?,
+            (false, false) => registry.new_store(url.clone(), params).await?,
+            (true, true) => {
+                registry
+                    .get_store_for_authorized_read(url.clone(), params)
+                    .await?
+            }
+            (false, true) => {
+                registry
+                    .new_store_for_authorized_read(url.clone(), params)
+                    .await?
+            }
         };
         // We know the scheme is valid if we got a store back.
         let provider = registry.get_provider(url.scheme()).expect_ok()?;
@@ -6734,5 +6864,78 @@ mod tests {
             ("access_key_id".to_string(), "AKID".to_string()),
         ]));
         opts.client_options().unwrap();
+    }
+
+    #[test]
+    fn test_storage_authority_and_prefix_matching() {
+        assert!(is_local_storage_uri("/tmp/table.lance").unwrap());
+        assert!(is_local_storage_uri("file:///tmp/table.lance").unwrap());
+        assert!(is_local_storage_uri("file-object-store:///tmp/table.lance").unwrap());
+        assert!(is_local_storage_uri("file+uring:///tmp/table.lance").unwrap());
+        assert!(!is_local_storage_uri("s3://bucket/table.lance").unwrap());
+        assert!(!is_local_storage_uri("memory://table.lance").unwrap());
+        assert!(!is_local_storage_uri("hf://datasets/acme/repo/table.lance").unwrap());
+
+        assert!(is_same_storage_authority("/tmp/a", None, "file-object-store:///var/b").unwrap());
+        assert!(
+            is_same_storage_authority("s3+ddb://bucket/a", None, "s3://bucket/other/b").unwrap()
+        );
+        assert!(!is_same_storage_authority("s3://bucket-a/a", None, "s3://bucket-b/a").unwrap());
+        assert!(is_same_storage_authority("cosn://bucket/a", None, "cos://bucket/b").unwrap());
+        assert!(is_same_storage_authority("memory://table-a", None, "memory://table-b").unwrap());
+        assert!(
+            is_same_storage_authority(
+                "hf://datasets/acme/repo/a",
+                None,
+                "hf://datasets/acme/repo@main/b",
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_same_storage_authority(
+                "hf://datasets/acme/repo@rev-a/a",
+                None,
+                "hf://datasets/acme/repo@rev-b/b",
+            )
+            .unwrap()
+        );
+        let pinned_opts = HashMap::from([("hf_revision".to_string(), "rev-a".to_string())]);
+        assert!(
+            is_same_storage_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo@rev-a/b",
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_same_storage_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo/b",
+            )
+            .unwrap()
+        );
+
+        let bucket_score = storage_prefix_match("s3://bucket", "s3://bucket/dir/sub/file")
+            .unwrap()
+            .unwrap();
+        let dir_score = storage_prefix_match("s3://bucket/dir", "s3://bucket/dir/sub/file")
+            .unwrap()
+            .unwrap();
+        let sub_score = storage_prefix_match("s3://bucket/dir/sub", "s3://bucket/dir/sub/file")
+            .unwrap()
+            .unwrap();
+        assert!(bucket_score < dir_score && dir_score < sub_score);
+        assert!(
+            storage_prefix_match("s3://bucket/dir", "s3://bucket/dir2/file")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage_prefix_match("s3://bucket-a/dir", "s3://bucket-b/dir/file")
+                .unwrap()
+                .is_none()
+        );
     }
 }

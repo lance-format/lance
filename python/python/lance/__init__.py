@@ -236,6 +236,11 @@ def dataset(
           large string/binary columns. This is enabled by default. You can disable
           it globally by setting LANCE_READ_CACHE_REPETITION_INDEX=false.
         - validate_on_decode (bool): Whether to validate data during decoding
+        - allow_external_blob_outside_bases (bool): Allow trusted legacy tables
+          to read unregistered External Blobs (``base_id = 0``) and cross-store
+          registered bases without explicit ``base_store_params``. Defaults to
+          False. Cross-store reads never inherit primary credentials, and
+          remote tables still reject local destinations.
     session : optional, lance.Session
         A session to use for this dataset. This contains the caches used by the
         across multiple datasets.
@@ -249,12 +254,15 @@ def dataset(
         The table identifier when using a namespace (e.g., ["my_table"]).
         Must be provided together with `namespace_client`. Cannot be used with `uri`.
     base_store_params : dict of str to dict, optional
-        Runtime-only object store parameters keyed by base path URI. Each key
-        is a base path URI (e.g., "s3://bucket/path") and each value is a dict
-        of storage options (credentials, endpoint, etc.) for that base.  These
-        take precedence over ``base_<id>.<key>`` entries in ``storage_options``.
-        When a base has no explicit entry here, the top-level
-        ``storage_options`` is used as a fallback.
+        Runtime-only object store parameters keyed by registered base path URI
+        or URI prefix (e.g. ``"s3://bucket/path"``). The most specific matching
+        prefix within the same canonical scheme and storage authority supplies
+        that base's independent storage options and takes precedence over
+        primary store reuse and ``base_<id>.<key>`` entries. Registered bases
+        in the same storage authority as the dataset reuse the primary store by
+        default; cross-store registered bases require explicit entries here
+        (or ``read_params={"allow_external_blob_outside_bases": True}`` for
+        trusted legacy tables).
 
     Notes
     -----

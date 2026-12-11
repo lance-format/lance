@@ -186,6 +186,15 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Pass explicit per-base store parameters to retain on the committed handle.
+    pub fn with_base_store_params(
+        mut self,
+        base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+    ) -> Self {
+        self.inner = self.inner.with_base_store_params(base_store_params);
+        self
+    }
+
     /// Pass a session to use for the dataset.
     ///
     /// If a session is not passed, but a dataset is used as the destination,

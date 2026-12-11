@@ -17,6 +17,7 @@ use object_store::ObjectStore;
 use object_store::list::PaginatedListStore;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
+use crate::dataset::builder::DatasetBuilder;
 
 use super::*;
 
@@ -162,7 +163,7 @@ async fn mixed_fts_page_keeps_winners_reserved_during_blob_hydration() {
         )
         .await
         .unwrap();
-    let dataset = Dataset::write(
+    Dataset::write(
         batch(2),
         dataset_uri,
         Some(WriteParams {
@@ -172,6 +173,11 @@ async fn mixed_fts_page_keeps_winners_reserved_during_blob_hydration() {
     )
     .await
     .unwrap();
+    let dataset = DatasetBuilder::from_uri(dataset_uri)
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(
         dataset.unindexed_fragments("text_idx").await.unwrap().len(),
         1

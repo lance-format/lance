@@ -1485,7 +1485,7 @@ async fn test_object_store_uses_runtime_base_store_params() {
     };
 
     let dataset = DatasetBuilder::from_uri(uri)
-        .with_store_params(default_store_params)
+        .with_base_store_params(&base_b.path, default_store_params)
         .with_base_store_params(&base_a.path, base_a_store_params)
         .load()
         .await

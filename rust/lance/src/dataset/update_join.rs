@@ -2570,6 +2570,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let dataset = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
         let update_options = || UpdateColumnsOptions {
             skip_null: true,
             ..if is_external {
@@ -2624,7 +2625,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut scanner = dataset.scan();
+        let legacy_reader = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
+        let mut scanner = legacy_reader.scan();
         scanner.blob_handling(BlobHandling::AllBinary);
         let batch = scanner.try_into_batch().await.unwrap();
         assert_eq!(
@@ -2715,6 +2717,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let dataset = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
         let update = |a: [Blob; 2], b: [Blob; 2]| {
             let batch = RecordBatch::try_new(
                 schema.clone(),
@@ -2775,7 +2778,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut scanner = updated.scan();
+        let legacy_reader = crate::dataset::blob::test_util::with_legacy_blob_reads(&updated).await;
+        let mut scanner = legacy_reader.scan();
         scanner.blob_handling(BlobHandling::AllBinary);
         let batch = scanner.try_into_batch().await.unwrap();
         let a = batch.column_by_name("a").unwrap().as_binary::<i64>();

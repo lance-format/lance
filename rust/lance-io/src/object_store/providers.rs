@@ -73,6 +73,19 @@ pub enum CommitHandlerType {
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
 
+    /// Build a store for an authorized table or base read.
+    ///
+    /// Providers whose resolved target can drift across credential refreshes
+    /// (such as unpinned Hugging Face stores) can override this to pin the
+    /// initial revision.
+    async fn new_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<ObjectStore> {
+        self.new_store(base_path, params).await
+    }
+
     /// Override the default commit policy for stores built by this provider.
     ///
     /// `None` keeps the policy of the constructed store, or uses
@@ -194,6 +207,7 @@ struct ObjectStoreCacheKey {
     params: ObjectStoreParams,
     accessor_id: Option<String>,
     scheduler_error_mode: SchedulerErrorMode,
+    pin_default_revision: bool,
 }
 
 impl ObjectStoreCacheKey {
@@ -202,6 +216,7 @@ impl ObjectStoreCacheKey {
         cache_path: String,
         params: &ObjectStoreParams,
         scheduler_error_mode: SchedulerErrorMode,
+        pin_default_revision: bool,
     ) -> Self {
         let mut params = params.clone();
         let accessor_id = params
@@ -214,6 +229,7 @@ impl ObjectStoreCacheKey {
             params,
             accessor_id,
             scheduler_error_mode,
+            pin_default_revision,
         }
     }
 }
@@ -400,8 +416,15 @@ impl ObjectStoreRegistry {
         params: &ObjectStoreParams,
         metrics_base: &str,
         scheduler_error_mode: SchedulerErrorMode,
+        authorized_read: bool,
     ) -> Result<Arc<ObjectStore>> {
-        let mut store = provider.new_store(base_path, params).await?;
+        let mut store = if authorized_read {
+            provider
+                .new_store_for_authorized_read(base_path, params)
+                .await?
+        } else {
+            provider.new_store(base_path, params).await?
+        };
         let mutation_backend = store.selected_mutation_backend();
         let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
         // Providers only know the explicit parameter; the storage option is
@@ -464,6 +487,24 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
+        self.new_store_impl(base_path, params, false).await
+    }
+
+    #[doc(hidden)]
+    pub async fn new_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<Arc<ObjectStore>> {
+        self.new_store_impl(base_path, params, true).await
+    }
+
+    async fn new_store_impl(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        authorized_read: bool,
+    ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building a
         // store for this location.
@@ -484,6 +525,7 @@ impl ObjectStoreRegistry {
             params,
             &metrics_base,
             scheduler_error_mode,
+            authorized_read,
         )
         .await
     }
@@ -508,6 +550,24 @@ impl ObjectStoreRegistry {
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
+    ) -> Result<Arc<ObjectStore>> {
+        self.get_store_impl(base_path, params, false).await
+    }
+
+    #[doc(hidden)]
+    pub async fn get_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<Arc<ObjectStore>> {
+        self.get_store_impl(base_path, params, true).await
+    }
+
+    async fn get_store_impl(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        authorized_read: bool,
     ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building or
@@ -536,8 +596,18 @@ impl ObjectStoreRegistry {
         let store_prefix =
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let cache_path = crate::object_store::metrics_base(&store_prefix, &base_path);
-        let cache_key =
-            ObjectStoreCacheKey::new(&provider, cache_path.clone(), params, scheduler_error_mode);
+        #[cfg(feature = "huggingface")]
+        let pin_default_revision =
+            authorized_read && huggingface::needs_default_revision_pin(&base_path, params)?;
+        #[cfg(not(feature = "huggingface"))]
+        let pin_default_revision = false;
+        let cache_key = ObjectStoreCacheKey::new(
+            &provider,
+            cache_path.clone(),
+            params,
+            scheduler_error_mode,
+            pin_default_revision,
+        );
 
         // Check if we have a cached store for this base path and params
         {
@@ -607,6 +677,7 @@ impl ObjectStoreRegistry {
                 params,
                 &cache_path,
                 scheduler_error_mode,
+                authorized_read,
             )
             .await?;
 

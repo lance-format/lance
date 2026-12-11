@@ -111,6 +111,7 @@ pub struct CommitBuilder<'a> {
     commit_handler: Option<Arc<dyn CommitHandler>>,
     initial_insert_mode: Option<WriteMode>,
     store_params: Option<ObjectStoreParams>,
+    base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     object_store: Option<Arc<ObjectStore>>,
     source_store: Option<Arc<ObjectStore>>,
     session: Option<Arc<TableSession>>,
@@ -147,6 +148,7 @@ impl<'a> CommitBuilder<'a> {
             commit_handler: None,
             initial_insert_mode: None,
             store_params: None,
+            base_store_params: None,
             object_store: None,
             source_store: None,
             session: None,
@@ -294,6 +296,17 @@ impl<'a> CommitBuilder<'a> {
     /// If an object store is passed, these parameters will be ignored.
     pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
         self.store_params = Some(store_params);
+        self
+    }
+
+    /// Pass explicit per-base store parameters to retain on the committed handle.
+    pub fn with_base_store_params(
+        mut self,
+        base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+    ) -> Self {
+        self.base_store_params = base_store_params
+            .filter(|params| !params.is_empty())
+            .map(Arc::new);
         self
     }
 
@@ -957,6 +970,21 @@ impl<'a> CommitBuilder<'a> {
         match &self.dest {
             CommitDestination::Table(dataset) => {
                 let mut committed = dataset.as_ref().clone();
+                if let Some(extra_base_params) = &self.base_store_params {
+                    let mut merged = committed
+                        .state
+                        .base_store_params
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_default();
+                    merged.extend(
+                        extra_base_params
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone())),
+                    );
+                    committed.state.base_store_params = Some(Arc::new(merged));
+                    committed.state.clear_base_object_stores();
+                }
                 committed.set_manifest(Arc::new(manifest), manifest_location);
                 committed.state.session = session;
                 Ok(committed)
@@ -993,7 +1021,7 @@ impl<'a> CommitBuilder<'a> {
                     branch_identifier,
                     None,
                     self.store_params.clone(),
-                    None,
+                    self.base_store_params.clone(),
                 );
                 Ok(Table::from_parts(table_state, Arc::new(manifest), refs))
             }

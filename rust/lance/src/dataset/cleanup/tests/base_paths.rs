@@ -146,20 +146,7 @@ async fn cleanup_keeps_parent_objects_of_branch_across_a_link(
     };
     std::fs::create_dir(spelling("dataset")).unwrap();
     std::os::unix::fs::symlink(spelling("dataset"), spelling("link")).unwrap();
-    if recorded == "link" || cleaned == "link" {
-        let parent = fork_branch_holding_parent_objects(&spelling("dataset")).await;
-        assert!(Dataset::open(&spelling("link")).await.is_err());
-        clean_every_old_version_in(&parent).await;
-        let branch = Arc::new(parent.checkout_branch("branch").await.unwrap());
-        assert_eq!(branch.scan().try_into_batch().await.unwrap().num_rows(), 1);
-        let values = branch.take_blobs_by_indices(&[0], "blob").await.unwrap();
-        assert_eq!(
-            values[0].as_ref().unwrap().read().await.unwrap().as_ref(),
-            b"second"
-        );
-    } else {
-        assert_cleanup_keeps_branch_parent_objects(&spelling(recorded), &spelling(cleaned)).await;
-    }
+    assert_cleanup_keeps_branch_parent_objects(&spelling(recorded), &spelling(cleaned)).await;
 }
 
 async fn data_objects(dataset: &Dataset) -> Vec<Path> {

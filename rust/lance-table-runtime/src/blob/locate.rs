@@ -10,12 +10,13 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, StructArray, UInt64Array};
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, is_local_storage_uri, is_same_storage_authority};
 use lance_table::format::DataFile;
 use object_store::path::Path;
 
 use super::file::{BlobFile, BlobSource, BlobSourceKey, shared_blob_source};
 use crate::Table;
+use crate::base::matching_base_params;
 use crate::session::UnregisteredExternalBlobPolicy;
 use lance_core::datatypes::{BLOB_DESC_FIELDS, BlobKind, BlobV2Layout, BlobVersion};
 use lance_core::utils::blob::{blob_path, validate_managed_reference};
@@ -284,6 +285,7 @@ pub struct BlobLocator<'a> {
     base_roots: HashMap<u32, Path>,
     stores: HashMap<u32, Arc<ObjectStore>>,
     external_stores: HashMap<u32, Arc<ObjectStore>>,
+    unregistered_targets: HashMap<String, (Arc<ObjectStore>, Path)>,
     sources: HashMap<BlobSourceKey, Arc<BlobSource>>,
     external_sizes: ExternalBlobSizes,
 }
@@ -297,6 +299,7 @@ impl<'a> BlobLocator<'a> {
             base_roots: HashMap::new(),
             stores: HashMap::new(),
             external_stores: HashMap::new(),
+            unregistered_targets: HashMap::new(),
             sources: HashMap::new(),
             external_sizes: HashMap::new(),
         }
@@ -360,14 +363,55 @@ impl<'a> BlobLocator<'a> {
         uri: &str,
     ) -> Result<(Arc<ObjectStore>, Path)> {
         if base_id == 0 {
-            if self.table.state.session.unregistered_external_blob_policy()
-                == UnregisteredExternalBlobPolicy::Deny
-            {
-                return Err(Error::invalid_input(
-                    "External blob with base_id=0 is not allowed by this session; external blobs must reference a registered storage base",
-                ));
-            }
-            let registry = self.table.state.session.store_registry();
+            return self.unregistered_external_target(uri).await;
+        }
+        let root = self.base_root(Some(base_id))?;
+        let store = self.external_store(base_id).await?;
+        Ok((store, join_base_and_relative_path(&root, uri)?))
+    }
+
+    async fn unregistered_external_target(
+        &mut self,
+        uri: &str,
+    ) -> Result<(Arc<ObjectStore>, Path)> {
+        if self.table.state.session.unregistered_external_blob_policy()
+            == UnregisteredExternalBlobPolicy::Deny
+        {
+            return Err(Error::invalid_input(
+                "External blob with base_id=0 is not allowed by this session; external blobs must reference a registered storage base",
+            ));
+        }
+        if !self.table.state.allow_external_blob_outside_bases {
+            return Err(Error::invalid_input(format!(
+                "External blob '{}' with base_id=0 is outside registered storage bases. \
+                 Register a storage base, or open trusted legacy tables with \
+                 `allow_external_blob_outside_bases=true`.",
+                uri
+            )));
+        }
+        if !is_local_storage_uri(&self.table.state.uri)? && is_local_storage_uri(uri)? {
+            return Err(Error::invalid_input(format!(
+                "Remote dataset '{}' cannot read local external blob '{}'",
+                self.table.state.uri, uri
+            )));
+        }
+        if let Some(target) = self.unregistered_targets.get(uri) {
+            return Ok(target.clone());
+        }
+
+        let registry = self.table.state.session.store_registry();
+        let target = if let Some(params) =
+            matching_base_params(uri, self.table.state.base_store_params.as_deref())?
+        {
+            let (store, path) =
+                ObjectStore::from_uri_and_params_for_authorized_read(registry, uri, &params)
+                    .await?;
+            (store.for_external_blobs(), path)
+        } else if is_same_storage_authority(
+            &self.table.state.uri,
+            self.table.state.initial_storage_options(),
+            uri,
+        )? {
             let params = self
                 .table
                 .state
@@ -375,12 +419,20 @@ impl<'a> BlobLocator<'a> {
                 .as_deref()
                 .cloned()
                 .unwrap_or_default();
-            let (store, path) = ObjectStore::from_uri_and_params(registry, uri, &params).await?;
-            return Ok((store.for_external_blobs(), path));
-        }
-        let root = self.base_root(Some(base_id))?;
-        let store = self.external_store(base_id).await?;
-        Ok((store, join_base_and_relative_path(&root, uri)?))
+            let (store, path) =
+                ObjectStore::from_uri_and_params_for_authorized_read(registry, uri, &params)
+                    .await?;
+            (store.for_external_blobs(), path)
+        } else {
+            let params = self.table.state.independent_external_store_params();
+            let (store, path) =
+                ObjectStore::from_uri_and_params_for_authorized_read(registry, uri, &params)
+                    .await?;
+            (store.for_external_blobs(), path)
+        };
+        self.unregistered_targets
+            .insert(uri.to_string(), target.clone());
+        Ok(target)
     }
 
     /// Resolve `blob`, stored at `row_addr`, to a lazy handle on its payload.

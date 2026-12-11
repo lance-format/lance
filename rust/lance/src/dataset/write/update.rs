@@ -4741,6 +4741,8 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
+        let dataset =
+            Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await);
         let ids = batch["id"].as_primitive::<Int64Type>();
         assert_eq!(batch.num_rows(), 2);
         for row in 0..batch.num_rows() {

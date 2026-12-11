@@ -463,7 +463,9 @@ async fn test_unregistered_external_blob_policy(#[case] size: u64, #[case] prefe
 #[case::plain(false)]
 #[case::wrapped(true)]
 #[tokio::test]
-async fn test_unregistered_external_blob_allowed_by_default(#[case] is_wrapped: bool) {
+async fn test_unregistered_external_blob_denied_by_default_and_opt_in_works(
+    #[case] is_wrapped: bool,
+) {
     let fixture = create_multi_base_blob_v2_fixture(vec![1], None, false).await;
     let provider = Arc::new(BlobProvider::default());
     provider
@@ -481,15 +483,84 @@ async fn test_unregistered_external_blob_allowed_by_default(#[case] is_wrapped: 
     let cache = Arc::new(ImmutableCache::default());
     let params = ObjectStoreParams {
         object_store_wrapper: is_wrapped.then(|| cache.clone() as Arc<dyn WrappingObjectStore>),
+        storage_options_accessor: Some(Arc::new(
+            lance_io::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([(
+                "primary_secret".to_string(),
+                "must-not-leak".to_string(),
+            )])),
+        )),
         ..Default::default()
     };
-    let dataset = DatasetBuilder::from_uri(fixture.dataset.uri())
-        .with_session(session)
-        .with_store_params(params)
+
+    // Denied by default before any provider call or size discovery.
+    let default_dataset = DatasetBuilder::from_uri(fixture.dataset.uri())
+        .with_session(session.clone())
+        .with_store_params(params.clone())
         .load()
         .await
         .unwrap();
-    let field_id = dataset.schema().field("blob").unwrap().id as u32;
+    let field_id = default_dataset.schema().field("blob").unwrap().id as u32;
+    let default_table = default_dataset.table_view().to_table();
+    let err = BlobLocator::new(&default_table, field_id)
+        .locate(
+            &StoredBlob::External {
+                base_id: 0,
+                uri: "probe://bucket/payload",
+                position: 0,
+                size: 0,
+            },
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases"),
+        "{err}"
+    );
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+
+    // Session Deny overrides explicit read-side opt-in.
+    let deny_session = Arc::new(
+        session
+            .as_ref()
+            .clone()
+            .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny),
+    );
+    let denied_dataset = DatasetBuilder::from_uri(fixture.dataset.uri())
+        .with_session(deny_session)
+        .with_store_params(params.clone())
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
+    let denied_table = denied_dataset.table_view().to_table();
+    let err = BlobLocator::new(&denied_table, field_id)
+        .locate(
+            &StoredBlob::External {
+                base_id: 0,
+                uri: "probe://bucket/payload",
+                position: 0,
+                size: 0,
+            },
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("base_id=0"), "{err}");
+    assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+
+    // Explicit read-side opt-in allows reading, preserves wrappers, and never
+    // inherits primary credentials for cross-store targets.
+    let dataset = DatasetBuilder::from_uri(fixture.dataset.uri())
+        .with_session(session)
+        .with_store_params(params)
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
     let table = dataset.table_view().to_table();
     let file = BlobLocator::new(&table, field_id)
         .locate(
@@ -507,6 +578,9 @@ async fn test_unregistered_external_blob_allowed_by_default(#[case] is_wrapped: 
     assert!(provider.calls.load(Ordering::Relaxed) > 0);
     assert!(provider.tracker.stats().read_iops > 0);
     assert_eq!(cache.external_wraps.load(Ordering::Relaxed) > 0, is_wrapped);
+    for seen in provider.params.lock().unwrap().iter() {
+        assert!(seen.storage_options().is_none(), "{seen:?}");
+    }
 }
 
 #[rstest]
@@ -526,12 +600,13 @@ async fn test_external_preserves_runtime_base_store(#[values(false, true)] is_wr
         )
         .await
         .unwrap();
+    let base_params = ObjectStoreParams {
+        object_store_wrapper: is_wrapped
+            .then(|| Arc::new(IOTracker::default()) as Arc<dyn WrappingObjectStore>),
+        ..Default::default()
+    };
     let dataset = DatasetBuilder::from_uri(fixture.dataset.uri())
-        .with_store_params(ObjectStoreParams {
-            object_store_wrapper: is_wrapped
-                .then(|| Arc::new(IOTracker::default()) as Arc<dyn WrappingObjectStore>),
-            ..Default::default()
-        })
+        .with_base_store_params("memory://", base_params)
         .load()
         .await
         .unwrap();
@@ -564,13 +639,11 @@ async fn test_external_preserves_runtime_base_store(#[values(false, true)] is_wr
 }
 
 #[rstest]
-#[case::exact_binding(true, true)]
-#[case::scoped_options(true, false)]
-#[case::absolute_uri(false, false)]
+#[case::exact_binding(true)]
+#[case::absolute_uri(false)]
 #[tokio::test]
 async fn test_external_bypasses_cache_and_managed_keeps_cache(
     #[case] is_registered: bool,
-    #[case] exact_binding: bool,
     #[values(false, true)] prefetch: bool,
 ) {
     let fixture = create_multi_base_blob_v2_fixture(vec![1], None, false).await;
@@ -607,46 +680,21 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
         ("credential".to_string(), "base-secret".to_string()),
         ("endpoint".to_string(), "base-endpoint".to_string()),
     ]);
-    let params = ObjectStoreParams {
-        object_store_wrapper: Some(wrapper.clone()),
+    let base_params = ObjectStoreParams {
+        object_store_wrapper: Some(wrapper),
         block_size: Some(4096),
+        storage_options_accessor: Some(Arc::new(
+            lance_io::object_store::StorageOptionsAccessor::with_static_options(options.clone()),
+        )),
         ..Default::default()
     };
-    let builder = DatasetBuilder::from_uri(fixture.dataset.uri()).with_session(session);
-    let dataset = if !is_registered {
-        builder
-            .with_store_params(params)
-            .with_storage_options(options.clone())
-            .load()
-            .await
-            .unwrap()
-    } else if exact_binding {
-        let params = ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(
-                lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                    options.clone(),
-                ),
-            )),
-            ..params
-        };
-        builder
-            .with_base_store_params(&base.path, params)
-            .load()
-            .await
-            .unwrap()
-    } else {
-        builder
-            .with_store_params(params)
-            .with_storage_options(
-                options
-                    .iter()
-                    .map(|(k, v)| (format!("base_2.{k}"), v.clone()))
-                    .collect(),
-            )
-            .load()
-            .await
-            .unwrap()
-    };
+    let mut builder = DatasetBuilder::from_uri(fixture.dataset.uri())
+        .with_session(session)
+        .with_base_store_params(&base.path, base_params);
+    if !is_registered {
+        builder = builder.with_allow_external_blob_outside_bases(true);
+    }
+    let dataset = builder.load().await.unwrap();
     let field_id = dataset.schema().field("blob").unwrap().id as u32;
     let external_uri = if is_registered {
         "payload"
@@ -804,4 +852,364 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
         assert_eq!(params.storage_options().unwrap(), &options);
         assert_eq!(params.block_size, Some(4096));
     }
+}
+
+#[tokio::test]
+async fn test_remote_dataset_rejects_local_base_and_external_blob_unconditionally() {
+    let provider = Arc::new(BlobProvider::default());
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert("probe", provider);
+    let session = Arc::new(Session::new(0, 0, registry));
+
+    let local_dir = TempStdDir::default();
+    let local_file = local_dir.join("secret.bin");
+    std::fs::write(&local_file, b"secret").unwrap();
+    let local_dir_uri = Url::from_directory_path(&local_dir).unwrap().to_string();
+    let local_file_uri = Url::from_file_path(&local_file).unwrap().to_string();
+
+    let schema = Arc::new(Schema::new(vec![blob_field("blob", true)]));
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(b"ok").unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+    let dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "probe://bucket-a/table",
+            Some(WriteParams {
+                session: Some(session.clone()),
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Unregistered local external blob is rejected even with read opt-in and
+    // an explicit base_store_params grant.
+    let opted_in = DatasetBuilder::from_uri(dataset.uri())
+        .with_session(session.clone())
+        .with_base_store_params(&local_dir_uri, ObjectStoreParams::default())
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
+    let field_id = opted_in.schema().field("blob").unwrap().id as u32;
+    let table = opted_in.table_view().to_table();
+    let err = BlobLocator::new(&table, field_id)
+        .locate(
+            &StoredBlob::External {
+                base_id: 0,
+                uri: &local_file_uri,
+                position: 0,
+                size: 6,
+            },
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("local external blob"), "{err}");
+
+    // Registered local base is rejected at open even with base_store_params and
+    // allow_external_blob_outside_bases=true.
+    dataset
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                1,
+                local_dir_uri.clone(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    let err = DatasetBuilder::from_uri(dataset.uri())
+        .with_session(session)
+        .with_base_store_params(&local_dir_uri, ObjectStoreParams::default())
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("local storage base"), "{err}");
+}
+
+#[tokio::test]
+async fn test_same_store_shallow_clone_chained_clone_and_branch_work_without_grants() {
+    let provider = Arc::new(BlobProvider::default());
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert("probe", provider);
+    let session = Arc::new(Session::new(0, 0, registry));
+
+    let batch1 = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+    let batch2 = arrow_array::record_batch!(("id", Int32, [3, 4])).unwrap();
+
+    let mut source = Dataset::write(
+        RecordBatchIterator::new(
+            vec![Ok(batch1)],
+            arrow_array::record_batch!(("id", Int32, [1]))
+                .unwrap()
+                .schema(),
+        ),
+        "probe://bucket-a/source",
+        Some(WriteParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut first_clone = source
+        .shallow_clone("probe://bucket-a/clone1", source.version_id(), None)
+        .await
+        .unwrap();
+    let schema = batch2.schema();
+    first_clone
+        .append(RecordBatchIterator::new(vec![Ok(batch2)], schema), None)
+        .await
+        .unwrap();
+
+    let chained_clone = first_clone
+        .shallow_clone("probe://bucket-a/clone2", first_clone.version_id(), None)
+        .await
+        .unwrap();
+
+    // Reopen clone and chained clone in the same bucket without base_store_params.
+    let reopened_chained = DatasetBuilder::from_uri(chained_clone.uri())
+        .with_session(session.clone())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened_chained.count_rows(None).await.unwrap(), 4);
+    for &base_id in reopened_chained.manifest.base_paths.keys() {
+        let base_store = reopened_chained.object_store(Some(base_id)).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &base_store,
+            &reopened_chained.table_state.object_store
+        ));
+    }
+
+    // Physical branch URI opens directly in the same bucket without base_store_params.
+    let branch = source
+        .create_branch("feature", source.version_id(), None)
+        .await
+        .unwrap();
+    let reopened_branch = DatasetBuilder::from_uri(branch.uri())
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened_branch.count_rows(None).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_credentials() {
+    let provider = Arc::new(BlobProvider::default());
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert("probe", provider.clone());
+    let session = Arc::new(Session::new(0, 0, registry));
+
+    let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+    let primary_options = HashMap::from([("secret_key".to_string(), "primary-secret".to_string())]);
+    let primary_params = ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(
+            lance_io::object_store::StorageOptionsAccessor::with_static_options(primary_options),
+        )),
+        ..Default::default()
+    };
+    let dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(
+                vec![Ok(batch)],
+                arrow_array::record_batch!(("id", Int32, [1]))
+                    .unwrap()
+                    .schema(),
+            ),
+            "probe://bucket-a/table",
+            Some(WriteParams {
+                session: Some(session.clone()),
+                store_params: Some(primary_params.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Open handle before adding a cross-store base so we can also test checkout_latest.
+    let mut reader_before_base = DatasetBuilder::from_uri(dataset.uri())
+        .with_session(session.clone())
+        .with_store_params(primary_params.clone())
+        .load()
+        .await
+        .unwrap();
+
+    dataset
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                1,
+                "probe://bucket-b/external".to_string(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Open without base_store_params fails eagerly before contacting bucket-b.
+    provider.params.lock().unwrap().clear();
+    let err = DatasetBuilder::from_uri(dataset.uri())
+        .with_session(session.clone())
+        .with_store_params(primary_params.clone())
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("base_store_params"), "{err}");
+
+    // checkout_latest also rejects newly introduced unauthorized cross-store bases.
+    let err = reader_before_base.checkout_latest().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("base_store_params"), "{err}");
+
+    // Explicit prefix grant uses only its independent options (never primary credentials).
+    let base_options = HashMap::from([("secret_key".to_string(), "base-b-secret".to_string())]);
+    let base_params = ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(
+            lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                base_options.clone(),
+            ),
+        )),
+        ..Default::default()
+    };
+    provider.params.lock().unwrap().clear();
+    let granted = DatasetBuilder::from_uri(dataset.uri())
+        .with_session(session.clone())
+        .with_store_params(primary_params.clone())
+        .with_base_store_params("probe://bucket-b", base_params)
+        .load()
+        .await
+        .unwrap();
+    let _ = granted.object_store(Some(1)).await.unwrap();
+    let recorded = provider.params.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|p| p.storage_options() == Some(&base_options)),
+        "{recorded:?}"
+    );
+    assert!(
+        !recorded.iter().any(|p| {
+            p.storage_options()
+                .and_then(|o| o.get("secret_key"))
+                .is_some_and(|v| v == "primary-secret")
+        }),
+        "primary secret leaked into cross-store base: {recorded:?}"
+    );
+
+    // Legacy read opt-in opens cross-store base with independent default params
+    // (never primary credentials).
+    provider.params.lock().unwrap().clear();
+    let legacy = DatasetBuilder::from_uri(dataset.uri())
+        .with_session(session)
+        .with_store_params(primary_params)
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
+    let _ = legacy.object_store(Some(1)).await.unwrap();
+    let recorded = provider.params.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|p| p.storage_options().is_none()),
+        "{recorded:?}"
+    );
+    assert!(
+        !recorded.iter().any(|p| {
+            p.storage_options()
+                .and_then(|o| o.get("secret_key"))
+                .is_some_and(|v| v == "primary-secret")
+        }),
+        "primary secret leaked into legacy cross-store base: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_explicit_base_store_params_override_same_store_and_pick_longest_prefix() {
+    let provider = Arc::new(BlobProvider::default());
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    registry.insert("probe", provider.clone());
+    let session = Arc::new(Session::new(0, 0, registry));
+
+    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
+    let dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(
+                vec![Ok(batch)],
+                arrow_array::record_batch!(("id", Int32, [1]))
+                    .unwrap()
+                    .schema(),
+            ),
+            "probe://container/table",
+            Some(WriteParams {
+                session: Some(session.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    dataset
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                1,
+                "probe://container/dir/sub/base".to_string(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let broad_opts = HashMap::from([("account".to_string(), "broad".to_string())]);
+    let specific_opts = HashMap::from([("account".to_string(), "specific".to_string())]);
+    provider.params.lock().unwrap().clear();
+    let opened = DatasetBuilder::from_uri(dataset.uri())
+        .with_session(session)
+        .with_base_store_params(
+            "probe://container/dir",
+            ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    lance_io::object_store::StorageOptionsAccessor::with_static_options(broad_opts),
+                )),
+                ..Default::default()
+            },
+        )
+        .with_base_store_params(
+            "probe://container/dir/sub",
+            ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                        specific_opts.clone(),
+                    ),
+                )),
+                ..Default::default()
+            },
+        )
+        .load()
+        .await
+        .unwrap();
+    let base_store = opened.object_store(Some(1)).await.unwrap();
+    assert!(!Arc::ptr_eq(&base_store, &opened.table_state.object_store));
+    let recorded = provider.params.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|p| p.storage_options() == Some(&specific_opts)),
+        "{recorded:?}"
+    );
 }

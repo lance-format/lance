@@ -329,6 +329,12 @@ pub struct ReadParams {
     /// per-scan basis via [`Scanner::batch_size_bytes`](crate::dataset::scanner::Scanner::batch_size_bytes) or
     /// [`Scanner::with_file_reader_options`](crate::dataset::scanner::Scanner::with_file_reader_options).
     pub file_reader_options: Option<FileReaderOptions>,
+
+    /// Allow reading unregistered External Blobs (`base_id = 0`) and ungranted
+    /// cross-store registered bases for trusted legacy tables.
+    ///
+    /// Defaults to `false`. Independent of [`WriteParams::allow_external_blob_outside_bases`].
+    pub allow_external_blob_outside_bases: bool,
 }
 
 impl ReadParams {
@@ -381,6 +387,13 @@ impl ReadParams {
         self.file_reader_options = Some(options);
         self
     }
+
+    /// Allow reading unregistered External Blobs (`base_id = 0`) and ungranted
+    /// cross-store registered bases for trusted legacy tables.
+    pub fn allow_external_blob_outside_bases(&mut self, allow: bool) -> &mut Self {
+        self.allow_external_blob_outside_bases = allow;
+        self
+    }
 }
 
 impl Default for ReadParams {
@@ -392,6 +405,7 @@ impl Default for ReadParams {
             store_options: None,
             commit_handler: None,
             file_reader_options: None,
+            allow_external_blob_outside_bases: false,
         }
     }
 }
@@ -418,6 +432,9 @@ pub struct DatasetRuntimeConfig {
     pub storage_options_accessor: Option<Arc<StorageOptionsAccessor>>,
     /// Explicit per-base bindings to merge. Caller entries win over inherited ones.
     pub base_store_params: HashMap<String, ObjectStoreParams>,
+    /// Override whether unregistered External Blobs (`base_id = 0`) and ungranted
+    /// cross-store registered bases may be read.
+    pub allow_external_blob_outside_bases: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -594,6 +611,7 @@ impl Dataset {
     /// Check out the latest version of the dataset
     pub async fn checkout_latest(&mut self) -> Result<()> {
         let (manifest, manifest_location) = self.latest_manifest().await?;
+        self.table_state.validate_base_paths(&manifest)?;
         self.set_manifest(manifest, manifest_location);
         Ok(())
     }
@@ -773,7 +791,7 @@ impl Dataset {
         };
         let transaction = Transaction::new(source_version, clone_op, None);
 
-        CommitBuilder::new(WriteDestination::Uri(branch_location.uri.as_str()))
+        let mut branch_ds = CommitBuilder::new(WriteDestination::Uri(branch_location.uri.as_str()))
             // Fall back to the dataset's own store params
             .with_store_params(
                 store_params.unwrap_or(
@@ -784,11 +802,16 @@ impl Dataset {
                         .unwrap_or_default(),
                 ),
             )
+            .with_base_store_params(self.table_state.base_store_params.as_deref().cloned())
             .with_object_store(Arc::new(self.table_state.object_store.as_ref().clone()))
+            .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
             .execute(transaction)
-            .await
+            .await?;
+        branch_ds.table_state.allow_external_blob_outside_bases =
+            self.table_state.allow_external_blob_outside_bases;
+        Ok(branch_ds)
     }
 
     /// Deletes a branch and removes its directory when safe.
@@ -2228,7 +2251,7 @@ impl Dataset {
             // own bindings, or from the new default params when they have none,
             // instead of keeping the replaced stores.
             let params = store_params.clone().unwrap_or_default();
-            let (object_store, _) = ObjectStore::from_uri_and_params(
+            let (object_store, _) = ObjectStore::from_uri_and_params_for_authorized_read(
                 ds.session.store_registry(),
                 &ds.table_state.uri,
                 &params,
@@ -2270,6 +2293,10 @@ impl Dataset {
             ds.table_state.base_store_params = Some(Arc::new(base_store_params));
             ds.table_state.clear_base_object_stores();
         }
+        if let Some(allow) = config.allow_external_blob_outside_bases {
+            ds.table_state.allow_external_blob_outside_bases = allow;
+        }
+        ds.table_state.validate_base_paths(&ds.manifest)?;
 
         Ok(ds)
     }
@@ -2663,6 +2690,14 @@ impl Dataset {
         let mut cloned = self.clone();
         cloned.table_state.file_reader_options = file_reader_options.map(Arc::new);
         cloned
+    }
+
+    pub fn with_allow_external_blob_outside_bases(&self, allow: bool) -> Result<Self> {
+        let mut cloned = self.clone();
+        cloned.table_state.allow_external_blob_outside_bases = allow;
+        cloned.table_state.clear_base_object_stores();
+        cloned.table_state.validate_base_paths(&cloned.manifest)?;
+        Ok(cloned)
     }
 
     pub(crate) async fn object_store_for_index(
@@ -3549,6 +3584,8 @@ impl Dataset {
                 })
                 .collect(),
         ));
+        cloned.table_state.allow_external_blob_outside_bases =
+            self.table_state.allow_external_blob_outside_bases;
         Ok(cloned)
     }
 
@@ -3689,12 +3726,25 @@ impl Dataset {
             .with_store_params(store_params.clone().unwrap_or_default())
             .with_object_store(target_store.clone())
             .with_source_store(src_ds.table_state.object_store.clone())
+            .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
             .with_deep_clone_files_copied();
-        let new_ds = builder
+        let mut new_ds = builder
             .execute_with_initial_history_lock(txn, initial_history_lock)
             .await?;
+        if !new_ds.manifest.base_paths.is_empty() {
+            new_ds.table_state.base_store_params = Some(Arc::new(
+                new_ds
+                    .manifest
+                    .base_paths
+                    .values()
+                    .map(|base| (base.path.clone(), src_ds.store_params_for_base(Some(base))))
+                    .collect(),
+            ));
+        }
+        new_ds.table_state.allow_external_blob_outside_bases =
+            self.table_state.allow_external_blob_outside_bases;
         Ok(new_ds)
     }
 

@@ -621,6 +621,18 @@ impl PyTagSnapshot {
     }
 }
 
+fn allow_external_blob_outside_bases_from_read_params(
+    read_params: Option<&Bound<PyDict>>,
+) -> PyResult<Option<bool>> {
+    let Some(read_params_dict) = read_params else {
+        return Ok(None);
+    };
+    let Some(value) = read_params_dict.get_item("allow_external_blob_outside_bases")? else {
+        return Ok(None);
+    };
+    Ok(Some(value.extract::<bool>()?))
+}
+
 fn file_reader_options_from_read_params(
     read_params: Option<&Bound<PyDict>>,
 ) -> Option<FileReaderOptions> {
@@ -771,6 +783,9 @@ impl Dataset {
 
         // Handle read_params dict
         params.file_reader_options = file_reader_options_from_read_params(read_params);
+        if let Some(allow) = allow_external_blob_outside_bases_from_read_params(read_params)? {
+            params.allow_external_blob_outside_bases(allow);
+        }
 
         let mut builder = DatasetBuilder::from_uri(&uri).with_read_params(params);
 
@@ -879,14 +894,19 @@ impl Dataset {
     /// Used by Python wrapper methods that derive a handle from an existing
     /// native dataset without reopening it.
     #[pyo3(signature = (read_params=None))]
-    fn _with_read_params(&self, read_params: Option<&Bound<PyDict>>) -> Self {
-        Self {
-            ds: Arc::new(
-                self.ds
-                    .with_file_reader_options(file_reader_options_from_read_params(read_params)),
-            ),
-            uri: self.uri.clone(),
+    fn _with_read_params(&self, read_params: Option<&Bound<PyDict>>) -> PyResult<Self> {
+        let mut ds = self
+            .ds
+            .with_file_reader_options(file_reader_options_from_read_params(read_params));
+        if let Some(allow) = allow_external_blob_outside_bases_from_read_params(read_params)? {
+            ds = ds
+                .with_allow_external_blob_outside_bases(allow)
+                .infer_error()?;
         }
+        Ok(Self {
+            ds: Arc::new(ds),
+            uri: self.uri.clone(),
+        })
     }
 
     /// Internal: apply constructor-only configuration to this native handle.

@@ -45,8 +45,11 @@ pub struct TableBuilder {
     file_reader_options: Option<FileReaderOptions>,
     /// Storage options that override user-provided options (e.g., from namespace client)
     storage_options_override: Option<HashMap<String, String>>,
-    /// Runtime-only exact object store bindings keyed by base path URI.
+    /// Runtime-only object store bindings keyed by base path URI or URI prefix.
     base_store_params: HashMap<String, ObjectStoreParams>,
+    /// Allow reading unregistered External Blobs (`base_id = 0`) and ungranted
+    /// cross-store registered bases for trusted legacy tables.
+    allow_external_blob_outside_bases: bool,
     /// Namespace-managed table info `(client, table_id)`, set by `from_namespace`
     /// when the table uses managed versioning. The commit handler is built in
     /// `build_object_store`, rooted at the resolved table path; the branch a
@@ -69,6 +72,10 @@ impl std::fmt::Debug for TableBuilder {
                 &self.storage_options_override.is_some(),
             )
             .field("base_store_params", &!self.base_store_params.is_empty())
+            .field(
+                "allow_external_blob_outside_bases",
+                &self.allow_external_blob_outside_bases,
+            )
             .field("namespace_managed", &self.namespace_managed.is_some())
             .finish()
     }
@@ -87,6 +94,7 @@ impl TableBuilder {
             file_reader_options: None,
             storage_options_override: None,
             base_store_params: HashMap::new(),
+            allow_external_blob_outside_bases: false,
             namespace_managed: None,
         }
     }
@@ -355,13 +363,13 @@ impl TableBuilder {
         self
     }
 
-    /// Set runtime-only object store params for a specific registered base path.
+    /// Set runtime-only object store params for a registered base path or URI prefix.
     ///
-    /// These params are not persisted in the manifest. They are used as-is
-    /// whenever the dataset resolves an object store for the given
-    /// `BasePath.path`, taking precedence over `base_<id>.<key>` storage
-    /// options (see [`Self::with_storage_options`]). Table-level store params
-    /// remain the fallback for bases without an explicit binding.
+    /// These params are not persisted in the manifest. They are matched by
+    /// exact URI or longest matching URI prefix (within the same canonical
+    /// scheme and storage authority) whenever the dataset resolves a base
+    /// store, taking precedence over primary store reuse and `base_<id>.<key>`
+    /// storage options.
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
@@ -369,6 +377,18 @@ impl TableBuilder {
     ) -> Self {
         self.base_store_params
             .insert(base_path.as_ref().to_string(), store_params);
+        self
+    }
+
+    /// Allow reading unregistered External Blobs (`base_id = 0`) and ungranted
+    /// cross-store registered bases for trusted legacy tables.
+    ///
+    /// Defaults to `false`. Even when enabled, remote datasets cannot read
+    /// local storage, cross-store reads never inherit primary credentials, and
+    /// a session-level `UnregisteredExternalBlobPolicy::Deny` overrides this
+    /// option for `base_id = 0` blobs.
+    pub fn with_allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
+        self.allow_external_blob_outside_bases = allow;
         self
     }
 
@@ -433,8 +453,12 @@ impl TableBuilder {
                 Path::from(store.1.path()),
             ),
             None => {
-                ObjectStore::from_uri_and_params(store_registry, &self.table_uri, &self.options)
-                    .await?
+                ObjectStore::from_uri_and_params_for_authorized_read(
+                    store_registry,
+                    &self.table_uri,
+                    &self.options,
+                )
+                .await?
             }
         };
 
@@ -686,6 +710,7 @@ impl TableBuilder {
             self.file_reader_options,
             Some(self.options),
             (!self.base_store_params.is_empty()).then(|| Arc::new(self.base_store_params)),
+            self.allow_external_blob_outside_bases,
         )
         .await?;
         table.verify_branch_checkout(&identifier)?;
@@ -765,6 +790,7 @@ impl TableBuilder {
             commit_handler,
             Some(self.options),
             (!self.base_store_params.is_empty()).then(|| Arc::new(self.base_store_params)),
+            self.allow_external_blob_outside_bases,
         )
         .await?;
 
@@ -816,6 +842,7 @@ impl TableBuilder {
         commit_handler: Arc<dyn CommitHandler>,
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        allow_external_blob_outside_bases: bool,
     ) -> Result<Table> {
         let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
         let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
@@ -901,6 +928,7 @@ impl TableBuilder {
             file_reader_options,
             store_params,
             base_store_params,
+            allow_external_blob_outside_bases,
         )
         .await?;
         if let Some(indices) = prefetched_indices {

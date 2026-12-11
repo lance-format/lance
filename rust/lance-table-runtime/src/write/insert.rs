@@ -262,6 +262,9 @@ impl<'a> InsertBuilder<'a> {
         if let Some(params) = context.params.store_params.as_ref() {
             commit_builder = commit_builder.with_store_params(params.clone());
         }
+        if let Some(base_store_params) = context.params.base_store_params.as_ref() {
+            commit_builder = commit_builder.with_base_store_params(Some(base_store_params.clone()));
+        }
 
         if let Some(session) = context.params.session.as_ref() {
             commit_builder = commit_builder.with_session(session.clone());
