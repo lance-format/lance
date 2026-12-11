@@ -1257,13 +1257,6 @@ pub(crate) async fn load_raw_frag_reuse_content(
     table_fri::load_raw_frag_reuse_content(&dataset.table_view().to_table(), entry).await
 }
 
-pub(crate) async fn collect_tagged_row_map_paths(
-    dataset: &Dataset,
-    entry: &IndexMetadata,
-) -> lance_core::Result<Vec<(String, Path)>> {
-    table_fri::collect_tagged_row_map_paths(&dataset.table_view().to_table(), entry).await
-}
-
 /// Build the complete tagged history a rewrite on this snapshot proposes.
 /// Existing records retain their original bytes. The commit binds the added
 /// transitions to the rewrite groups and assembles them against the landing
@@ -3152,18 +3145,19 @@ mod tests {
         ));
     }
 
-    /// Shallow-cloning tagged histories. All fixtures are on-disk: base-path
-    /// resolution must reach the SOURCE dataset's store, which `memory://`
-    /// fixtures cannot demonstrate (each URI is its own store).
+    /// Shallow-cloning tagged histories through on-disk or shared-memory stores.
     mod shallow_clone {
         use super::*;
         use futures::TryStreamExt;
+        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::utils::tracking_store::IOTracker;
+        use lance_table::format::BasePath;
         use lance_table::io::commit::{
             CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
             RenameCommitHandler,
         };
 
-        /// An on-disk two-fragment dataset with a committed scalar index.
+        /// A two-fragment dataset with a committed scalar index.
         pub(super) async fn disk_fixture(uri: &str) -> Dataset {
             let mut dataset = lance_datagen::gen_batch()
                 .col("i", lance_datagen::array::step::<Int32Type>())
@@ -3560,6 +3554,92 @@ mod tests {
             assert_eq!(sorted_values(&clone2).await, before);
             assert_eq!(filtered_values(&clone2, "i = 3").await, vec![3]);
             assert_eq!(filtered_values(&clone2, "i >= 4").await, vec![4, 5, 6, 7]);
+        }
+
+        #[rstest::rstest]
+        #[case::create_branch(false)]
+        #[case::complete_branch(true)]
+        #[tokio::test]
+        #[serial_test::serial(frag_reuse_maintenance)]
+        async fn clone_reserved_branch_reads_tagged_details_through_source_base(
+            #[case] reserve: bool,
+        ) {
+            let source_dir = lance_core::utils::tempfile::TempStrDir::default();
+            let mut source = disk_fixture(source_dir.as_str()).await;
+            let base_uri = format!("shared-memory://fri-details-{}/history", Uuid::new_v4());
+            let base_id = 7;
+            let tracker = IOTracker::default();
+            source.table_state.base_store_params = Some(Arc::new(HashMap::from([(
+                base_uri.clone(),
+                ObjectStoreParams {
+                    object_store_wrapper: Some(Arc::new(tracker.clone())),
+                    ..Default::default()
+                },
+            )])));
+            Arc::make_mut(&mut source.manifest).base_paths.insert(
+                base_id,
+                BasePath::new(base_id, base_uri.clone(), None, true),
+            );
+
+            let (transition, destinations) = reader_tests::prepare(&source).await;
+            let content = reader_tests::field(2, &transition.encode_to_vec());
+            let entry =
+                reader_tests::install(&mut source, content.clone(), destinations, true).await;
+            let (store, base) = ObjectStore::from_uri(&base_uri).await.unwrap();
+            let details_path = base
+                .join("_indices")
+                .join(entry.uuid.to_string())
+                .join(FRAG_REUSE_DETAILS_FILE_NAME);
+            store.put(&details_path, &content).await.unwrap();
+            let mut indices = crate::index::loading::load_all_indices(&source)
+                .await
+                .unwrap()
+                .as_ref()
+                .clone();
+            let external_entry = indices
+                .iter_mut()
+                .find(|index| index.uuid == entry.uuid)
+                .unwrap();
+            assert!(lance_table::system_index::frag_reuse::metadata::is_tagged(
+                external_entry
+            ));
+            external_entry.base_id = Some(base_id);
+            reader_tests::persist_fixture(&mut source, indices).await;
+            tracker.incremental_stats();
+
+            let version = source.version_id();
+            let branch = if reserve {
+                let reservation = source.reserve_branch("child", version).await.unwrap();
+                source
+                    .complete_branch(reservation, Some(ObjectStoreParams::default()))
+                    .await
+                    .unwrap()
+            } else {
+                source
+                    .create_branch("child", version, Some(ObjectStoreParams::default()))
+                    .await
+                    .unwrap()
+            };
+            assert!(
+                tracker
+                    .incremental_stats()
+                    .requests
+                    .iter()
+                    .any(|request| request.path == details_path)
+            );
+            let indices = crate::index::loading::load_all_indices(&branch)
+                .await
+                .unwrap();
+            let entry = stored_fri(&indices);
+            assert_eq!(entry.base_id, None);
+            let ledger = decode_entry(&branch, &entry).await;
+            let bases = stable_partition_bases(&ledger);
+            assert_eq!(bases.len(), 1);
+            assert_eq!(
+                branch.manifest.base_paths[&bases[0].unwrap()].path,
+                source.uri()
+            );
+            assert_eq!(filtered_values(&branch, "i = 3").await, vec![3]);
         }
 
         /// Test 4a: trim on the clone splices retained records verbatim, so a
@@ -4314,14 +4394,28 @@ mod tests {
         /// Test 2: deep clone of a shallow clone materializes the row maps
         /// living in ancestor bases into the deep clone's own tree and
         /// unsets every stable-partition base reference.
+        #[rstest::rstest]
+        #[case::local(false)]
+        #[case::distinct_authorities(true)]
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn deep_clone_of_shallow_clone_materializes_parent_row_maps() {
+        async fn deep_clone_of_shallow_clone_materializes_parent_row_maps(#[case] distinct: bool) {
             let source_dir = lance_core::utils::tempfile::TempStrDir::default();
             let clone_dir = lance_core::utils::tempfile::TempStrDir::default();
-            let shallow_uri = format!("{}/shallow", clone_dir.as_str());
+            let (source_uri, shallow_uri) = if distinct {
+                let id = Uuid::new_v4();
+                (
+                    format!("shared-memory://fri-source-{id}/table"),
+                    format!("shared-memory://fri-shallow-{id}/table"),
+                )
+            } else {
+                (
+                    source_dir.as_str().to_owned(),
+                    format!("{}/shallow", clone_dir.as_str()),
+                )
+            };
             let deep_uri = format!("{}/deep", clone_dir.as_str());
-            let mut dataset = disk_fixture(source_dir.as_str()).await;
+            let mut dataset = disk_fixture(source_uri.as_str()).await;
             reserve_fragments(&mut dataset, 40).await;
             let before = sorted_values(&dataset).await;
             let source_ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
@@ -4364,11 +4458,15 @@ mod tests {
             assert_eq!(stable_partition_bases(&ledger), vec![None, None]);
 
             // Fully independent of both ancestors.
-            drop(dataset);
-            drop(shallow);
+            for ancestor in [dataset, shallow] {
+                ancestor
+                    .table_state
+                    .object_store
+                    .remove_dir_all(ancestor.table_state.base.clone())
+                    .await
+                    .unwrap();
+            }
             drop(deep);
-            std::fs::remove_dir_all(source_dir.as_str()).unwrap();
-            std::fs::remove_dir_all(shallow_uri.as_str()).unwrap();
             let deep = Dataset::open(deep_uri.as_str()).await.unwrap();
             assert_eq!(sorted_values(&deep).await, before);
             assert_eq!(filtered_values(&deep, "i = 3").await, vec![3]);

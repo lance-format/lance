@@ -335,7 +335,8 @@ impl DatasetBuilder {
     /// exact URI or longest matching URI prefix (within the same canonical
     /// scheme and storage authority) whenever the dataset resolves a base
     /// store, taking precedence over primary store reuse and `base_<id>.<key>`
-    /// storage options.
+    /// storage options. If prefixes normalize to the same path, the longer
+    /// spelling wins, followed by the lexicographically greater spelling.
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,

@@ -1180,7 +1180,13 @@ pub fn normalized_storage_location(
     uri: &str,
     storage_options: Option<&HashMap<String, String>>,
 ) -> Result<(String, String, Path)> {
-    let url = uri_to_url(uri)?;
+    storage_location_from_url(&uri_to_url(uri)?, storage_options)
+}
+
+fn storage_location_from_url(
+    url: &Url,
+    storage_options: Option<&HashMap<String, String>>,
+) -> Result<(String, String, Path)> {
     let scheme = canonical_storage_scheme(url.scheme()).to_string();
     match scheme.as_str() {
         "file" => {
@@ -1198,7 +1204,7 @@ pub fn normalized_storage_location(
             Ok((scheme, String::new(), Path::from(output)))
         }
         "hf" => {
-            let parsed = parse_hf_url(&url)?;
+            let parsed = parse_hf_url(url)?;
             let authority = if parsed.repo_type == "bucket" {
                 format!("bucket/{}", parsed.repo_id)
             } else {
@@ -1233,6 +1239,27 @@ pub fn is_same_storage_authority(
         normalized_storage_location(primary_uri, primary_options)?;
     let (target_scheme, target_authority, _) = normalized_storage_location(target_uri, None)?;
     Ok(primary_scheme == target_scheme && primary_authority == target_authority)
+}
+
+/// A registered read base can inherit an explicit primary revision option
+/// when its Hugging Face URI does not specify a revision. URI pins and
+/// independent prefix grants keep their own revision identity.
+#[doc(hidden)]
+pub fn is_same_registered_base_authority(
+    primary_uri: &str,
+    primary_options: Option<&HashMap<String, String>>,
+    base_uri: &str,
+) -> Result<bool> {
+    let base_url = uri_to_url(base_uri)?;
+    let base_options = if base_url.scheme() == "hf" && parse_hf_url(&base_url)?.revision.is_none() {
+        primary_options
+    } else {
+        None
+    };
+    let (primary_scheme, primary_authority, _) =
+        normalized_storage_location(primary_uri, primary_options)?;
+    let (base_scheme, base_authority, _) = storage_location_from_url(&base_url, base_options)?;
+    Ok(primary_scheme == base_scheme && primary_authority == base_authority)
 }
 
 /// If `grant_prefix` authorizes `target_uri` (same canonical scheme and
@@ -6933,6 +6960,28 @@ mod tests {
                 "hf://datasets/acme/repo/b",
             )
             .unwrap()
+        );
+
+        assert!(
+            is_same_registered_base_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo/b",
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_same_registered_base_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo@rev-b/b",
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            storage_prefix_match("hf://datasets/acme/repo@rev-a", "hf://datasets/acme/repo/b",)
+                .unwrap(),
+            None
         );
 
         let bucket_score = storage_prefix_match("s3://bucket", "s3://bucket/dir/sub/file")

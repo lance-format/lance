@@ -994,6 +994,7 @@ mod tests {
     #[rstest]
     #[case::same_account("az://container/shared", "account_key", "fixture-base-key", true)]
     #[case::opendal_account("az://container/shared", "account_name", "fixture-other", false)]
+    #[case::case_variant("az://container/shared", "ACCOUNT_NAME", "fixture-other", false)]
     #[case::uri_endpoint(
         "abfss://container@fixture-primary.dfs.core.windows.net/shared",
         "azure_storage_endpoint",
@@ -1011,7 +1012,7 @@ mod tests {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("use_opendal".into(), "true".into()),
-                    ("account_name".into(), "fixture-primary".into()),
+                    ("ACCOUNT_NAME".into(), "fixture-primary".into()),
                     (
                         "azure_storage_account_name".into(),
                         "fixture-primary".into(),

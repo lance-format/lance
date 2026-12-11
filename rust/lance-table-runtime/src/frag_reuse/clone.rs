@@ -378,6 +378,19 @@ pub async fn collect_tagged_row_map_paths(
     dataset: &Table,
     entry: &IndexMetadata,
 ) -> lance_core::Result<Vec<(String, Path)>> {
+    Ok(collect_tagged_row_map_sources(dataset, entry)
+        .await?
+        .into_iter()
+        .map(|(relative, root, _)| (relative, root))
+        .collect())
+}
+
+/// Collect row-map copy paths with the source base IDs for store resolution.
+#[doc(hidden)]
+pub async fn collect_tagged_row_map_sources(
+    dataset: &Table,
+    entry: &IndexMetadata,
+) -> lance_core::Result<Vec<(String, Path, Option<u32>)>> {
     let ledger = decode_frag_reuse_ledger(dataset, entry).await?;
     if ledger.has_unsupported_transitions() {
         return Err(Error::not_supported(
@@ -396,27 +409,14 @@ pub async fn collect_tagged_row_map_paths(
             continue;
         }
         // The same base-aware resolution the reader opens the map with.
-        let base_root = match reference.base_id {
-            None => dataset.state.base.clone(),
-            Some(id) => dataset
-                .manifest
-                .base_paths
-                .get(&id)
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "mapping {} references missing base {id}",
-                        reference.map_id
-                    ))
-                })?
-                .extract_path(dataset.state.session.store_registry())?,
-        };
+        let base_root = dataset.view().blob_base_path(reference.base_id)?;
         let map_dir = base_root
             .clone()
             .join(FRAG_REUSE_DIR)
             .join(reference.map_id.as_str());
         let mut mapping_size = None;
-        // Deep clone copies these paths through the source table's store.
-        let mut stream = dataset.state.object_store.read_dir_all(&map_dir, None);
+        let store = dataset.object_store(reference.base_id).await?;
+        let mut stream = store.read_dir_all(&map_dir, None);
         loop {
             match stream.try_next().await {
                 Ok(Some(meta)) => {
@@ -437,6 +437,7 @@ pub async fn collect_tagged_row_map_paths(
                     paths.push((
                         format!("{FRAG_REUSE_DIR}/{}/{relative}", reference.map_id),
                         base_root.clone(),
+                        reference.base_id,
                     ));
                 }
                 Ok(None) => break,

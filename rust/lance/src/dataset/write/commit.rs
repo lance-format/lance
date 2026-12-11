@@ -118,7 +118,9 @@ impl<'a> CommitBuilder<'a> {
     /// while the new dataset is written through the destination store. This lets a clone
     /// cross object stores/accounts (e.g. between two Azure accounts), where the source
     /// is not reachable with the destination's credentials. Without a source
-    /// store, the source URI is opened with its own provider defaults.
+    /// store, the source URI is opened with its own provider defaults. Supply
+    /// the source store whenever it needs custom configuration, even when both
+    /// URIs share an authority.
     pub fn with_source_store(mut self, source_store: Arc<ObjectStore>) -> Self {
         self.inner = self.inner.with_source_store(source_store);
         self

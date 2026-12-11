@@ -39,11 +39,25 @@ impl AzureBlobStoreProvider {
     fn normalize_opendal_azure_options(
         options: &HashMap<String, String>,
     ) -> HashMap<String, String> {
-        // Start with all options so unknown keys are forwarded to OpenDAL.
-        let mut config_map = options.clone();
+        // OpenDAL lowercases keys during deserialization. Resolve case
+        // conflicts before aliases so reads and operator construction agree.
+        let mut normalized = HashMap::<String, (&str, &str)>::with_capacity(options.len());
+        for (key, value) in options {
+            let lower = key.to_lowercase();
+            let key = key.as_str();
+            if normalized.get(&lower).is_some_and(|(selected, _)| {
+                (key != lower.as_str(), key) >= (*selected != lower.as_str(), *selected)
+            }) {
+                continue;
+            }
+            normalized.insert(lower, (key, value.as_str()));
+        }
+        let mut config_map: HashMap<_, _> = normalized
+            .into_iter()
+            .map(|(key, (_, value))| (key, value.to_string()))
+            .collect();
 
-        // Normalize well-known aliases into canonical OpenDAL key names.
-        // Remove the alias after resolving to avoid duplicate/conflicting entries.
+        // The OpenDAL key wins when supplied, followed by aliases in order.
         let alias_groups: &[(&str, &[&str])] = &[
             ("account_name", &["azure_storage_account_name"]),
             ("endpoint", &["azure_storage_endpoint", "azure_endpoint"]),
@@ -68,17 +82,9 @@ impl AzureBlobStoreProvider {
         ];
 
         for (canonical, aliases) in alias_groups {
-            if !config_map.contains_key(*canonical) {
-                for alias in *aliases {
-                    if let Some(value) = config_map.remove(*alias) {
-                        config_map.insert(canonical.to_string(), value);
-                        break;
-                    }
-                }
-            } else {
-                // Canonical key exists; remove aliases to avoid conflicts.
-                for alias in *aliases {
-                    config_map.remove(*alias);
+            for alias in *aliases {
+                if let Some(value) = config_map.remove(*alias) {
+                    config_map.entry(canonical.to_string()).or_insert(value);
                 }
             }
         }
@@ -454,6 +460,29 @@ mod tests {
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
     use crate::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
     use std::collections::HashMap;
+
+    #[rstest::rstest]
+    #[case::canonical("account_name", "ACCOUNT_NAME")]
+    #[case::canonical_after_case_normalization("ACCOUNT_NAME", "azure_storage_account_name")]
+    #[case::endpoint_alias_order("AZURE_STORAGE_ENDPOINT", "azure_endpoint")]
+    fn opendal_configuration_resolves_equivalent_keys(
+        #[case] preferred: &str,
+        #[case] conflicting: &str,
+    ) {
+        let options = StorageOptions(HashMap::from([
+            (preferred.to_owned(), "preferred".to_owned()),
+            (conflicting.to_owned(), "conflicting".to_owned()),
+        ]));
+        let url = Url::parse("az://container/table").unwrap();
+        let config = AzureBlobStoreProvider::opendal_azure_config(&url, &options).unwrap();
+        let canonical = if preferred.to_ascii_lowercase().ends_with("endpoint") {
+            "endpoint"
+        } else {
+            "account_name"
+        };
+        assert_eq!(config[canonical], "preferred");
+        assert!(!config.values().any(|value| value == "conflicting"));
+    }
 
     #[rstest::rstest]
     #[case::canonical("azure_storage_account_name", "account_name")]

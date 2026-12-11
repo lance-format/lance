@@ -34,6 +34,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use url::Url;
+#[cfg(feature = "huggingface")]
+use {lance_io::object_store::StorageOptionsAccessor, lance_table::format::BasePath};
 
 #[derive(Debug, Default)]
 struct BlobProvider {
@@ -1211,6 +1213,211 @@ async fn test_raw_clone_rejects_ungranted_source_base_before_publication(
     assert_eq!(foreign.calls.load(Ordering::Relaxed), calls);
     assert!(!target.join("_versions").exists());
     assert!(!target.join("_transactions").exists());
+}
+
+#[rstest]
+#[case::missing_destination_grant(false)]
+#[case::explicit_source_and_destination_grant(true)]
+#[tokio::test]
+async fn test_raw_shallow_clone_validates_destination_bases(#[case] grant_source: bool) {
+    let source_uri = format!(
+        "shared-memory://clone-source-{}/table",
+        uuid::Uuid::new_v4()
+    );
+    let target_uri = format!(
+        "shared-memory://clone-target-{}/table",
+        uuid::Uuid::new_v4()
+    );
+    let batch = arrow_array::record_batch!(("id", Int32, [17])).unwrap();
+    let source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &source_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let version = source.version_id();
+    let mut builder = CommitBuilder::new(target_uri.as_str());
+    if grant_source {
+        builder = builder
+            .with_source_store(source.table_state.object_store.clone())
+            .with_base_store_params(Some(HashMap::from([(
+                source_uri.clone(),
+                ObjectStoreParams::default(),
+            )])));
+    }
+    let result = builder
+        .execute(Transaction::new(
+            version,
+            Operation::Clone {
+                is_shallow: true,
+                ref_name: None,
+                ref_version: version,
+                ref_path: source_uri.clone(),
+                branch_name: None,
+            },
+            None,
+        ))
+        .await;
+    if grant_source {
+        let clone = result.unwrap();
+        assert_eq!(clone.scan().try_into_batch().await.unwrap(), batch);
+        let reopened = DatasetBuilder::from_uri(target_uri.as_str())
+            .with_base_store_params(source_uri, ObjectStoreParams::default())
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
+    } else {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("outside the dataset's storage authority"),
+            "{error}"
+        );
+        let (store, base) = ObjectStore::from_uri(&target_uri).await.unwrap();
+        for directory in ["_versions", "_transactions"] {
+            assert!(
+                store
+                    .read_dir(base.clone().join(directory))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_raw_clone_with_default_ref_requires_main() {
+    let directory = TempStdDir::default();
+    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
+    let mut source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        directory.join("source").to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let branch = source
+        .create_branch("branch", source.version_id(), None)
+        .await
+        .unwrap();
+    let version = branch.version_id();
+    let target = directory.join("clone");
+    let error = CommitBuilder::new(target.to_str().unwrap())
+        .execute(Transaction::new(
+            version,
+            Operation::Clone {
+                is_shallow: true,
+                ref_name: None,
+                ref_version: version,
+                ref_path: branch.uri().to_string(),
+                branch_name: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error.to_string().contains("requested branch and version"),
+        "{error}"
+    );
+    assert!(!target.join("_versions").exists());
+}
+
+#[cfg(feature = "huggingface")]
+#[rstest]
+#[case::hf_revision("hf_revision", None, None, true)]
+#[case::revision("revision", None, None, true)]
+#[case::different_uri_revision("hf_revision", Some("other"), None, false)]
+#[case::different_scoped_revision("hf_revision", None, Some("other"), false)]
+#[tokio::test]
+async fn test_loaded_hf_base_inherits_primary_revision(
+    #[case] revision_key: &str,
+    #[case] uri_revision: Option<&str>,
+    #[case] scoped_revision: Option<&str>,
+    #[case] inherited: bool,
+) {
+    // Keep real Hugging Face URI and option resolution with an in-memory backend.
+    let backing = Arc::new(InMemory::new());
+    let primary_uri = "hf://datasets/fixture/repo/table";
+    let base_uri = format!(
+        "hf://datasets/fixture/repo{}/external",
+        uri_revision.map_or_else(String::new, |revision| format!("@{revision}"))
+    );
+    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
+    let params_with_revision = |revision: &str, scoped: Option<&str>| {
+        let mut options = HashMap::from([(revision_key.to_string(), revision.to_string())]);
+        if let Some(scoped) = scoped {
+            options.insert(format!("base_1.{revision_key}"), scoped.to_owned());
+        }
+        #[allow(deprecated)]
+        ObjectStoreParams {
+            object_store: Some((backing.clone(), Url::parse("memory:///table").unwrap())),
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        }
+    };
+    let source = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            primary_uri,
+            Some(WriteParams {
+                store_params: Some(params_with_revision("pinned", None)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    source
+        .add_bases(vec![BasePath::new(1, base_uri.clone(), None, false)], None)
+        .await
+        .unwrap();
+    let path = Path::from("external/payload");
+    backing
+        .put(&path, bytes::Bytes::from_static(b"fixture").into())
+        .await
+        .unwrap();
+    let builder = || {
+        DatasetBuilder::from_uri(primary_uri)
+            .with_store_params(params_with_revision("pinned", scoped_revision))
+    };
+    let opened = if inherited {
+        builder().load().await.unwrap()
+    } else {
+        let error = builder().load().await.unwrap_err();
+        let reason = if scoped_revision.is_some() {
+            "change its storage authority"
+        } else {
+            "outside the dataset's storage authority"
+        };
+        assert!(error.to_string().contains(reason), "{error}");
+        builder()
+            .with_base_store_params(&base_uri, params_with_revision("other", None))
+            .load()
+            .await
+            .unwrap()
+    };
+    let store = opened.object_store(Some(1)).await.unwrap();
+    let expected_revision = if inherited { "pinned" } else { "other" };
+    assert!(
+        store
+            .store_prefix
+            .ends_with(&format!("@{expected_revision}")),
+        "{}",
+        store.store_prefix
+    );
+    assert_eq!(
+        store.read_one_all(&path).await.unwrap().as_ref(),
+        b"fixture"
+    );
 }
 
 #[derive(Debug)]

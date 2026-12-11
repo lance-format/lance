@@ -22,6 +22,7 @@ use object_store::path::Path;
 use tracing::info;
 use url::Url;
 
+use crate::base::BaseReadConfig;
 use crate::branch_location::BranchLocation;
 use crate::refs::Refs;
 use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
@@ -237,7 +238,9 @@ impl<'a> CommitBuilder<'a> {
     /// while the new dataset is written through the destination store. This lets a clone
     /// cross object stores/accounts (e.g. between two Azure accounts), where the source
     /// is not reachable with the destination's credentials. Without a source
-    /// store, the source URI is opened with its own provider defaults.
+    /// store, the source URI is opened with its own provider defaults. Supply
+    /// the source store whenever it needs custom configuration, even when both
+    /// URIs share an authority.
     pub fn with_source_store(mut self, source_store: Arc<ObjectStore>) -> Self {
         self.source_store = Some(source_store);
         self
@@ -887,6 +890,12 @@ impl<'a> CommitBuilder<'a> {
             manifest_config
         };
 
+        let allow_external_blob_outside_bases =
+            matches!(&transaction.operation, Operation::Clone { .. })
+                && hooks
+                    .lifecycle
+                    .and_then(|hook| hook.clone_source())
+                    .is_some_and(|source| source.state.allow_external_blob_outside_bases);
         let (manifest, manifest_location) = if let Some(dataset) = dest.table() {
             if self.detached {
                 if matches!(manifest_naming_scheme, ManifestNamingScheme::V1) {
@@ -944,7 +953,13 @@ impl<'a> CommitBuilder<'a> {
                 source_store.as_deref(),
                 &commit_handler,
                 &base_path,
-                &dest.uri(),
+                BaseReadConfig {
+                    uri: &dest.uri(),
+                    store_params: self.store_params.as_ref(),
+                    base_store_params: self.base_store_params.as_deref(),
+                    allow_external_blob_outside_bases,
+                    registry: session.store_registry(),
+                },
                 &transaction,
                 &manifest_config,
                 manifest_naming_scheme,
@@ -1009,7 +1024,7 @@ impl<'a> CommitBuilder<'a> {
                             .await?,
                     )
                 };
-                let table_state = TableState::new(
+                let mut table_state = TableState::new(
                     object_store,
                     base_path,
                     uri.to_string(),
@@ -1023,6 +1038,7 @@ impl<'a> CommitBuilder<'a> {
                     self.store_params.clone(),
                     self.base_store_params.clone(),
                 );
+                table_state.allow_external_blob_outside_bases = allow_external_blob_outside_bases;
                 Ok(Table::from_parts(table_state, Arc::new(manifest), refs))
             }
         }

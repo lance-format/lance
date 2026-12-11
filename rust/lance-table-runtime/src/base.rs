@@ -8,9 +8,10 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::{
-    ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, StorageOptions,
-    StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri, is_same_storage_authority,
-    parse_base_scoped_key, storage_prefix_match,
+    ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
+    StorageOptions, StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri,
+    is_same_registered_base_authority, is_same_storage_authority, parse_base_scoped_key,
+    storage_prefix_match,
 };
 use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manifest};
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
@@ -62,6 +63,8 @@ pub(crate) fn matching_base_params(
     if let Some(exact) = base_store_params.get(uri) {
         return Ok(Some(exact.clone()));
     }
+    // Aliases can normalize to the same path. Prefer the longer spelling,
+    // then lexicographically greater spelling so map iteration cannot pick the grant.
     let mut best: Option<(usize, usize, &str, &ObjectStoreParams)> = None;
     for (prefix, params) in base_store_params {
         if let Some(specificity) = storage_prefix_match(prefix, uri)? {
@@ -76,23 +79,30 @@ pub(crate) fn matching_base_params(
     Ok(best.map(|(_, _, _, params)| params.clone()))
 }
 
-impl TableState {
+pub(crate) struct BaseReadConfig<'a> {
+    pub uri: &'a str,
+    pub store_params: Option<&'a ObjectStoreParams>,
+    pub base_store_params: Option<&'a HashMap<String, ObjectStoreParams>>,
+    pub allow_external_blob_outside_bases: bool,
+    pub registry: Arc<ObjectStoreRegistry>,
+}
+
+impl BaseReadConfig<'_> {
     /// Non-credential store parameters for independent cross-store reads
     /// (such as opted-in legacy external bases or `base_id = 0` blobs).
     /// Preserves caller-installed wrappers (metrics/caching) without inheriting
     /// primary credentials or storage options.
-    pub(crate) fn independent_external_store_params(&self) -> ObjectStoreParams {
+    fn independent_external_store_params(&self) -> ObjectStoreParams {
         ObjectStoreParams {
             object_store_wrapper: self
                 .store_params
-                .as_deref()
                 .and_then(|params| params.object_store_wrapper.clone()),
             ..Default::default()
         }
     }
 
-    pub(crate) fn resolve_base_binding(&self, base_path: &BasePath) -> Result<BaseBinding> {
-        if !is_local_storage_uri(&self.uri)? && is_local_storage_uri(&base_path.path)? {
+    fn resolve_base_binding(&self, base_path: &BasePath) -> Result<BaseBinding> {
+        if !is_local_storage_uri(self.uri)? && is_local_storage_uri(&base_path.path)? {
             return Err(Error::invalid_input(format!(
                 "Remote dataset '{}' cannot read local storage base '{}'",
                 self.uri, base_path.path
@@ -118,35 +128,53 @@ impl TableState {
     }
 
     fn configured_base_binding(&self, base_path: &BasePath) -> Result<Option<BaseBinding>> {
-        if let Some(params) =
-            matching_base_params(&base_path.path, self.base_store_params.as_deref())?
-        {
+        if let Some(params) = matching_base_params(&base_path.path, self.base_store_params)? {
             return Ok(Some(BaseBinding::Open(Box::new(params))));
         }
-        if !is_same_storage_authority(&self.uri, self.initial_storage_options(), &base_path.path)? {
+        let initial_options = self
+            .store_params
+            .and_then(ObjectStoreParams::storage_options);
+        if !is_same_registered_base_authority(self.uri, initial_options, &base_path.path)? {
             return Ok(None);
         }
-        let params = self.store_params.as_deref().cloned().unwrap_or_default();
-        let registry = self.session.store_registry();
-        let scoped = registry.inherited_read_params(&base_path.path, base_path.id, &params)?;
+        let params = self.store_params.cloned().unwrap_or_default();
+        let scoped = self
+            .registry
+            .inherited_read_params(&base_path.path, base_path.id, &params)?;
         if base_path.path == self.uri && matches!(scoped, Cow::Borrowed(_)) {
             return Ok(Some(BaseBinding::Primary));
         }
         Ok(Some(BaseBinding::Open(Box::new(scoped.into_owned()))))
     }
 
-    /// Validate that every registered base path in `manifest` stays within the
-    /// caller-authorized storage boundary.
-    pub fn validate_base_paths(&self, manifest: &Manifest) -> Result<()> {
-        for base_path in manifest.base_paths.values() {
-            self.resolve_base_binding(base_path)?;
+    pub(crate) fn validate_bases(&self, manifest: &Manifest) -> Result<()> {
+        for base in manifest.base_paths.values() {
+            self.resolve_base_binding(base)?;
         }
         Ok(())
+    }
+}
+
+impl TableState {
+    fn base_read_config(&self) -> BaseReadConfig<'_> {
+        BaseReadConfig {
+            uri: &self.uri,
+            store_params: self.store_params.as_deref(),
+            base_store_params: self.base_store_params.as_deref(),
+            allow_external_blob_outside_bases: self.allow_external_blob_outside_bases,
+            registry: self.session.store_registry(),
+        }
+    }
+
+    /// Validate that every registered base path in the manifest stays within the
+    /// caller-authorized storage boundary.
+    pub fn validate_base_paths(&self, manifest: &Manifest) -> Result<()> {
+        self.base_read_config().validate_bases(manifest)
     }
 
     pub fn store_params_for_base(&self, base_path: Option<&BasePath>) -> ObjectStoreParams {
         self.checked_store_params_for_base(base_path)
-            .unwrap_or_else(|_| self.independent_external_store_params())
+            .unwrap_or_else(|_| self.base_read_config().independent_external_store_params())
     }
 
     /// Resolve configuration for a base whose URI will be used by a caller.
@@ -156,12 +184,13 @@ impl TableState {
         &self,
         base_path: Option<&BasePath>,
     ) -> Result<ObjectStoreParams> {
+        let config = self.base_read_config();
         match base_path
-            .map(|base| self.configured_base_binding(base))
+            .map(|base| config.configured_base_binding(base))
             .transpose()?
         {
             Some(Some(BaseBinding::Open(params))) => Ok(*params),
-            Some(None) => Ok(self.independent_external_store_params()),
+            Some(None) => Ok(config.independent_external_store_params()),
             None | Some(Some(BaseBinding::Primary)) => {
                 let params = self.store_params.as_deref().cloned().unwrap_or_default();
                 Ok(match params.scoped_to_base(None) {
@@ -291,7 +320,9 @@ impl TableView<'_> {
                 .cloned()
                 .unwrap_or_default()
         } else {
-            self.state.independent_external_store_params()
+            self.state
+                .base_read_config()
+                .independent_external_store_params()
         };
         let (store, path) = ObjectStore::from_uri_and_params_for_authorized_read(
             self.state.session.store_registry(),
@@ -321,7 +352,11 @@ impl TableView<'_> {
         let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
             Error::invalid_input(format!("Dataset base path with ID {} not found", base_id))
         })?;
-        let store_params = match self.state.resolve_base_binding(base_path)? {
+        let store_params = match self
+            .state
+            .base_read_config()
+            .resolve_base_binding(base_path)?
+        {
             BaseBinding::Primary => return Ok(self.state.object_store.clone()),
             BaseBinding::Open(params) => params,
         };
@@ -449,7 +484,9 @@ impl TableView<'_> {
         };
         let base_path = self.manifest.base_paths.get(&base_id)?;
         if matches!(
-            self.state.resolve_base_binding(base_path),
+            self.state
+                .base_read_config()
+                .resolve_base_binding(base_path),
             Ok(BaseBinding::Primary)
         ) {
             return Some(self.state.object_store.clone());
