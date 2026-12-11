@@ -34,11 +34,22 @@
 //! Phase I both wheels are built locally from the same branch and toolchain, so
 //! the constraint holds; distributing pre-built wheels that must interoperate
 //! is deferred (a packaging-phase concern).
+//!
+//! # Out-of-tree providers via the versioned C interface
+//!
+//! [`PyObjectStoreRegistry::register_provider`] also accepts any Python object
+//! implementing `__lance_object_store_provider__()`, which returns a `PyCapsule`
+//! named [`PYTHON_CAPSULE_NAME`] carrying a `lance_io_ffi` provider. That
+//! experimental interface uses the target C ABI, so the provider's package does
+//! not need to share Lance's Rust dependency versions. Both sides must follow
+//! the same interface major version and use compatible target C ABIs. Compiler
+//! and platform combinations require validation. Version 1 is read-only.
 
 use std::ffi::CStr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
@@ -46,6 +57,9 @@ use lance_io::object_store::providers::memory::MemoryStoreProvider;
 use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
 };
+use lance_io_ffi::abi::{FfiProvider, PYTHON_CAPSULE_NAME, PYTHON_PROTOCOL_METHOD};
+use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
+use lance_io_ffi::host::ForeignProvider;
 
 /// Name that every capsule passed to [`PyObjectStoreProvider::from_capsule`]
 /// must carry. External wheels create their capsule with this exact name so a
@@ -186,9 +200,72 @@ impl PyObjectStoreProvider {
         PyCapsule::new_with_value(py, provider, PROVIDER_CAPSULE_NAME)
     }
 
+    /// Test/reference producer for the versioned C interface: a `PyCapsule`
+    /// named [`PYTHON_CAPSULE_NAME`] carrying a provider that serves the local
+    /// directory `root`, as a separately built package returns it from
+    /// `__lance_object_store_provider__()`.
+    #[staticmethod]
+    fn _local_directory_capsule(py: Python<'_>, root: PathBuf) -> PyResult<Bound<'_, PyCapsule>> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| PyRuntimeError::new_err(format!("cannot start a runtime: {e}")))?;
+        let provider = ExportedProvider::new("local-directory", LocalDirectory(root), runtime);
+        PyCapsule::new_with_value(py, provider, PYTHON_CAPSULE_NAME)
+    }
+
     fn __repr__(&self) -> String {
         format!("_ObjectStoreProvider({:?})", self.inner)
     }
+}
+
+/// Serves a local directory through the versioned C interface.
+#[derive(Debug)]
+struct LocalDirectory(PathBuf);
+
+#[async_trait::async_trait]
+impl ExportProvider for LocalDirectory {
+    async fn open_store(&self, _request: OpenStoreRequest) -> object_store::Result<ExportStore> {
+        let store = object_store::local::LocalFileSystem::new_with_prefix(&self.0)?;
+        Ok(ExportStore::new(Arc::new(store)))
+    }
+}
+
+/// The provider `provider` stands for: an `_ObjectStoreProvider`, or an object
+/// implementing the versioned C interface through `__lance_object_store_provider__()`.
+fn provider_from_py(provider: &Bound<'_, PyAny>) -> PyResult<Arc<dyn ObjectStoreProvider>> {
+    if let Ok(provider) = provider.extract::<PyObjectStoreProvider>() {
+        return Ok(provider.inner);
+    }
+    if !provider.hasattr(PYTHON_PROTOCOL_METHOD)? {
+        return Err(PyTypeError::new_err(format!(
+            "provider must be an _ObjectStoreProvider or implement {PYTHON_PROTOCOL_METHOD}()"
+        )));
+    }
+    let capsule = provider.call_method0(PYTHON_PROTOCOL_METHOD)?;
+    let capsule = capsule.cast::<PyCapsule>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{PYTHON_PROTOCOL_METHOD}() must return a PyCapsule named {:?}",
+            PYTHON_CAPSULE_NAME.to_string_lossy(),
+        ))
+    })?;
+    // The name carries the interface major version, so a provider of another
+    // major version is refused here, before its pointer is read.
+    let pointer = capsule
+        .pointer_checked(Some(PYTHON_CAPSULE_NAME))
+        .map_err(|e| {
+            PyValueError::new_err(format!(
+                "{PYTHON_PROTOCOL_METHOD}() must return a PyCapsule named {:?}: {e}",
+                PYTHON_CAPSULE_NAME.to_string_lossy(),
+            ))
+        })?;
+    // SAFETY: a capsule with this name points to a provider of this interface
+    // major version that stays valid while the capsule is alive. The import adds
+    // a reference of its own, so the capsule may be collected afterwards.
+    let provider = unsafe { ForeignProvider::import(pointer.as_ptr().cast::<FfiProvider>()) }
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(Arc::new(provider))
 }
 
 /// Python-facing wrapper around `Arc<ObjectStoreRegistry>`.
@@ -220,11 +297,14 @@ impl PyObjectStoreRegistry {
     /// Register a provider under a scheme. Idempotent: registering the same
     /// scheme again replaces the previous provider. Registering under a
     /// built-in scheme (e.g. `"memory"`) overrides that built-in.
-    fn register_provider(&self, scheme: &str, provider: &PyObjectStoreProvider) -> PyResult<()> {
+    ///
+    /// `provider` is an `_ObjectStoreProvider`, or any object implementing
+    /// `__lance_object_store_provider__()` (see the module docs).
+    fn register_provider(&self, scheme: &str, provider: &Bound<'_, PyAny>) -> PyResult<()> {
         if scheme.is_empty() {
             return Err(PyValueError::new_err("scheme must be a non-empty string"));
         }
-        self.inner.insert(scheme, provider.inner.clone());
+        self.inner.insert(scheme, provider_from_py(provider)?);
         Ok(())
     }
 
