@@ -49,6 +49,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
 use itertools::Itertools;
 use lance_core::datatypes::Field;
+use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::utils::tracing::{IO_TYPE_OPEN_SCALAR, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
@@ -85,6 +86,7 @@ use lance_index::scalar::{
     lance_format::LanceIndexStore,
 };
 use lance_index::{Index, IndexCriteria, IndexType};
+use lance_io::scheduler::SchedulerConfig;
 use lance_table::format::{Fragment, IndexMetadata};
 use log::info;
 use prost::Message;
@@ -186,6 +188,105 @@ pub(crate) struct TrainingScanOptions {
     io_buffer_size: Option<u64>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ValueSortedTrainingBounds {
+    mem_pool_size: Option<u64>,
+    sort_batch_size: Option<usize>,
+    sort_input_batch_bytes: Option<usize>,
+    batch_size_bytes: Option<u64>,
+    batch_readahead: Option<usize>,
+    fragment_readahead: Option<usize>,
+    io_buffer_size: Option<u64>,
+}
+
+/// Resolve cgroup-aware sort and scan bounds for `TrainingOrdering::Values`
+/// scalar index training.
+///
+/// Only tightens defaults when a finite container cgroup limit (or explicit
+/// `LANCE_MEM_POOL_SIZE` for the pre-sort batch cap) is active; never enlarges
+/// a tighter caller/dataset `batch_size_bytes` or `io_buffer_size`, and leaves
+/// uncapped hosts and `2 CPU / 4 GiB` pods on their existing pool/batch sizes.
+fn resolve_value_sorted_training_bounds(
+    memory_limit: Option<u64>,
+    explicit_pool_override: Option<u64>,
+    use_spilling: bool,
+    default_pool_size: u64,
+    default_batch_readahead: usize,
+    existing_batch_size_bytes: Option<u64>,
+    default_io_buffer_bytes: u64,
+) -> ValueSortedTrainingBounds {
+    if !use_spilling {
+        return ValueSortedTrainingBounds::default();
+    }
+
+    const AUTOMATIC_BATCH_TARGET_BYTES: u64 = 16 << 20;
+    let is_constrained = memory_limit
+        .and_then(|l| constrained_cgroup_limit_bytes(Some(l)))
+        .is_some();
+    let mem_pool_size = match (memory_limit, explicit_pool_override) {
+        (Some(limit), None) => {
+            // Under constrained cgroups (< 2 GiB), DataFusion's external sort
+            // spill phase (in-memory batches + sorted take + streaming merge +
+            // IPC buffers) plus scanner/runtime/allocator overhead peaks at
+            // ~2.5x the pool reservation, so cap the pool at limit / 8. Larger
+            // production pods (>= 2 GiB) keep limit / 4 headroom.
+            let pool_cap = if is_constrained {
+                (limit / 8).max(1)
+            } else {
+                (limit / 4).max(1)
+            };
+            Some(default_pool_size.min(pool_cap))
+        }
+        _ => None,
+    };
+    let effective_pool = explicit_pool_override
+        .or(mem_pool_size)
+        .unwrap_or(default_pool_size);
+
+    let sort_input_batch_bytes =
+        (memory_limit.is_some() || explicit_pool_override.is_some()).then(|| {
+            usize::try_from((effective_pool / 6).clamp(1, AUTOMATIC_BATCH_TARGET_BYTES))
+                .unwrap_or(AUTOMATIC_BATCH_TARGET_BYTES as usize)
+        });
+
+    let Some(limit) = memory_limit.and_then(|l| constrained_cgroup_limit_bytes(Some(l))) else {
+        return ValueSortedTrainingBounds {
+            mem_pool_size,
+            sort_input_batch_bytes,
+            ..Default::default()
+        };
+    };
+
+    let target_batch_bytes = (effective_pool / 16).clamp(1 << 20, AUTOMATIC_BATCH_TARGET_BYTES);
+    // Keep wide-row (e.g. 4 KiB) spilled IPC batches small enough that
+    // DataFusion's merge reservation (~pool / 3) merges many runs in a single
+    // pass instead of thrashing multi-level merges.
+    let sort_batch_size = Some((effective_pool / (256 * 1024)).clamp(128, 8192) as usize);
+    let batch_size_bytes = (target_batch_bytes < AUTOMATIC_BATCH_TARGET_BYTES
+        && existing_batch_size_bytes.is_none_or(|existing| target_batch_bytes < existing))
+    .then_some(target_batch_bytes);
+
+    let readahead_budget = (limit / 64).max(target_batch_bytes);
+    let max_readahead = (readahead_budget / target_batch_bytes)
+        .clamp(1, default_batch_readahead.max(1) as u64) as usize;
+    let batch_readahead = (max_readahead < default_batch_readahead).then_some(max_readahead);
+
+    let fragment_readahead = Some(1);
+
+    let target_io = (limit / 32).clamp(4 << 20, 32 << 20);
+    let io_buffer_size = (target_io < default_io_buffer_bytes).then_some(target_io);
+
+    ValueSortedTrainingBounds {
+        mem_pool_size,
+        sort_batch_size,
+        sort_input_batch_bytes,
+        batch_size_bytes,
+        batch_readahead,
+        fragment_readahead,
+        io_buffer_size,
+    }
+}
+
 /// Reads the rows a scalar index is built from: `column` projected as the
 /// index's value column, with row ids or addresses as `criteria` asks, sorted
 /// by value when the index type needs it. The scan goes through the regular
@@ -205,6 +306,11 @@ pub(crate) async fn scan_training_data(
         None => dataset.count_all_rows().await?,
     };
 
+    let mut exec_options = LanceExecutionOptions {
+        use_spilling: true,
+        ..Default::default()
+    };
+
     let mut scan = dataset.scan();
     if let Some(batch_readahead) = options.batch_readahead {
         scan.batch_readahead(batch_readahead);
@@ -215,17 +321,81 @@ pub(crate) async fn scan_training_data(
     if let Some(io_buffer_size) = options.io_buffer_size {
         scan.io_buffer_size(io_buffer_size);
     }
-    #[cfg(test)]
-    if let Ok(io_buffer_size) = TEST_TRAINING_IO_BUFFER_SIZE.try_with(|size| *size) {
-        scan.io_buffer_size(io_buffer_size);
-    }
     // Fragment filtering is now handled in load_training_data function
     // This function just processes the fragments passed to it
+
+    let memory_limit = cgroup_memory_limit_bytes();
+    let explicit_pool_override = std::env::var("LANCE_MEM_POOL_SIZE")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok());
+    let existing_batch_size_bytes = dataset
+        .table_state
+        .file_reader_options
+        .as_deref()
+        .and_then(|opts| opts.batch_size_bytes);
+    let bounds = resolve_value_sorted_training_bounds(
+        memory_limit,
+        explicit_pool_override,
+        exec_options.use_spilling(),
+        exec_options.mem_pool_size(),
+        crate::dataset::scanner::Scanner::default_batch_readahead(),
+        existing_batch_size_bytes,
+        SchedulerConfig::default_io_buffer_bytes(),
+    );
+
+    // Apply constrained-cgroup (< 2 GiB) scan readahead / IO bounds for all
+    // scalar training scans (including TrainingOrdering::None such as
+    // JsonIndexPlugin, which decodes wide JSONB upstream and sorts internally).
+    if let Some(batch_size_bytes) = bounds.batch_size_bytes {
+        scan.batch_size_bytes(batch_size_bytes);
+    }
+    if options.batch_readahead.is_none()
+        && let Some(batch_readahead) = bounds.batch_readahead
+    {
+        scan.batch_readahead(batch_readahead);
+    }
+    if options.fragment_readahead.is_none()
+        && let Some(fragment_readahead) = bounds.fragment_readahead
+    {
+        scan.fragment_readahead(fragment_readahead);
+    }
+    if options.io_buffer_size.is_none()
+        && let Some(io_buffer_size) = bounds.io_buffer_size
+    {
+        scan.io_buffer_size(io_buffer_size);
+    }
 
     // Note: we don't need to sort for TrainingOrdering::Addresses because
     // Lance will return data in the order of the row_address by default.
     if TrainingOrdering::Values == criteria.ordering {
         scan.order_by_for_index_training(ColumnOrdering::asc_nulls_first(column.to_string()))?;
+
+        if let Some(pool_bytes) = bounds.mem_pool_size {
+            exec_options.mem_pool_size = Some(pool_bytes);
+        }
+        if let Some(batch_size) = bounds.sort_batch_size {
+            exec_options.batch_size = Some(batch_size);
+        }
+        if let Some(max_input_bytes) = bounds.sort_input_batch_bytes {
+            scan.sort_input_batch_bytes(max_input_bytes);
+        }
+        log::debug!(
+            "Value-sorted scalar training bounds (column={}, cgroup_limit={:?}, effective_pool={}, sort_batch_size={:?}, sort_input_batch_bytes={:?}, batch_size_bytes={:?}, batch_readahead={:?}, fragment_readahead={:?}, io_buffer_size={:?})",
+            column,
+            memory_limit,
+            exec_options.mem_pool_size(),
+            bounds.sort_batch_size,
+            bounds.sort_input_batch_bytes,
+            bounds.batch_size_bytes,
+            bounds.batch_readahead,
+            bounds.fragment_readahead,
+            bounds.io_buffer_size,
+        );
+    }
+
+    #[cfg(test)]
+    if let Ok(io_buffer_size) = TEST_TRAINING_IO_BUFFER_SIZE.try_with(|size| *size) {
+        scan.io_buffer_size(io_buffer_size);
     }
 
     if criteria.needs_row_ids {
@@ -253,12 +423,7 @@ pub(crate) async fn scan_training_data(
         scan.with_physical_row_addr_prefilter(physical_rows);
     }
 
-    let batches = scan
-        .try_into_dfstream(LanceExecutionOptions {
-            use_spilling: true,
-            ..Default::default()
-        })
-        .await?;
+    let batches = scan.try_into_dfstream(exec_options).await?;
 
     let schema = batches.schema();
     let mut rows_processed = 0;
@@ -3641,5 +3806,309 @@ mod tests {
         assert!(unconstrained.batch_readahead >= 1 && unconstrained.batch_readahead <= 16);
         assert_eq!(unconstrained.fragment_readahead, None);
         assert_eq!(unconstrained.io_buffer_size, None);
+    }
+
+    #[test]
+    fn test_value_sorted_training_bounds_matrix_and_read_params_preservation() {
+        const MIB: u64 = 1 << 20;
+
+        // 1. 256 MiB cgroup on 16-vCPU host (default pool 2.4 GiB, default readahead 16).
+        let b256 = super::resolve_value_sorted_training_bounds(
+            Some(256 * MIB),
+            None,
+            true,
+            16 * 150 * MIB,
+            16,
+            None,
+            32 * MIB,
+        );
+        assert_eq!(b256.mem_pool_size, Some(32 * MIB));
+        assert_eq!(b256.sort_batch_size, Some(128));
+        assert_eq!(b256.batch_size_bytes, Some(2 * MIB));
+        assert_eq!(b256.batch_readahead, Some(2));
+        assert_eq!(b256.fragment_readahead, Some(1));
+        assert_eq!(b256.io_buffer_size, Some(8 * MIB));
+        assert_eq!(b256.sort_input_batch_bytes, Some((32 * MIB / 6) as usize));
+
+        // 2. Tighter explicit ReadParams batch_size_bytes (1 MiB) must NEVER be enlarged.
+        let b256_tight_caller = super::resolve_value_sorted_training_bounds(
+            Some(256 * MIB),
+            None,
+            true,
+            16 * 150 * MIB,
+            16,
+            Some(MIB),
+            32 * MIB,
+        );
+        assert_eq!(b256_tight_caller.batch_size_bytes, None);
+
+        // 3. Production 4 GiB / 2 CPU pod: preserves 300 MiB pool, 2 readahead, default batch & IO.
+        let b4g_2cpu = super::resolve_value_sorted_training_bounds(
+            Some(4096 * MIB),
+            None,
+            true,
+            2 * 150 * MIB,
+            2,
+            None,
+            128 * MIB,
+        );
+        assert_eq!(b4g_2cpu.mem_pool_size, Some(300 * MIB));
+        assert_eq!(b4g_2cpu.sort_batch_size, None);
+        assert_eq!(b4g_2cpu.batch_size_bytes, None);
+        assert_eq!(b4g_2cpu.batch_readahead, None);
+        assert_eq!(b4g_2cpu.fragment_readahead, None);
+        assert_eq!(b4g_2cpu.io_buffer_size, None);
+
+        // 4. Explicit LANCE_MEM_POOL_SIZE override is preserved (not overwritten), still enables pre-sort cap.
+        let b_override = super::resolve_value_sorted_training_bounds(
+            Some(256 * MIB),
+            Some(12 * MIB),
+            true,
+            16 * 150 * MIB,
+            16,
+            None,
+            32 * MIB,
+        );
+        assert_eq!(b_override.mem_pool_size, None);
+        assert_eq!(b_override.sort_input_batch_bytes, Some((2 * MIB) as usize));
+
+        // 5. Uncapped host & no override -> completely untouched.
+        let uncapped = super::resolve_value_sorted_training_bounds(
+            None,
+            None,
+            true,
+            16 * 150 * MIB,
+            16,
+            None,
+            256 * MIB,
+        );
+        assert_eq!(uncapped, super::ValueSortedTrainingBounds::default());
+
+        // 6. Spilling bypassed -> completely untouched.
+        let bypassed = super::resolve_value_sorted_training_bounds(
+            Some(256 * MIB),
+            None,
+            false,
+            16 * 150 * MIB,
+            16,
+            None,
+            32 * MIB,
+        );
+        assert_eq!(bypassed, super::ValueSortedTrainingBounds::default());
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_v20_wide_and_json_wide_exact_row_addr_parity() {
+        use crate::dataset::WriteParams;
+        use arrow_array::{
+            Array, ArrayRef, RecordBatch, RecordBatchIterator, StringArray, UInt64Array,
+        };
+        use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
+        use lance_arrow::json::JsonArray;
+        use lance_file::version::LanceFileVersion;
+
+        // 1. V2.0 legacy format (no byte-bounded decode) with wide 4 KiB strings + nulls across 2 fragments.
+        let vals: Vec<Option<String>> = (0..256)
+            .map(|i| {
+                if i % 17 == 0 {
+                    None
+                } else {
+                    Some(format!("k{:03}_{}", (i * 13) % 16, "w".repeat(4096)))
+                }
+            })
+            .collect();
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            DataType::Utf8,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(
+                vals.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
+            ))],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://v20_wide_bitmap",
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_0),
+                max_rows_per_file: 128,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.get_fragments().len(), 2);
+
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap);
+        ds.create_index(
+            &["s"],
+            IndexType::Bitmap,
+            Some("s_bmp".into()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Full (key, _rowaddr) exact set parity against independent unindexed scan.
+        let mut full_scan = ds.scan();
+        full_scan
+            .project(&["s"])
+            .unwrap()
+            .with_row_address()
+            .use_scalar_index(false);
+        let full_batch = full_scan.try_into_batch().await.unwrap();
+        let s_col = full_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let addr_col = full_batch
+            .column_by_name(ROW_ADDR)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let mut expected: std::collections::BTreeMap<Option<String>, Vec<u64>> =
+            std::collections::BTreeMap::new();
+        for i in 0..full_batch.num_rows() {
+            let k = s_col.is_valid(i).then(|| s_col.value(i).to_string());
+            expected.entry(k).or_default().push(addr_col.value(i));
+        }
+
+        for (k, mut exp_addrs) in expected {
+            exp_addrs.sort_unstable();
+            let filter = match &k {
+                Some(v) => format!("s = '{v}'"),
+                None => "s IS NULL".to_string(),
+            };
+            let mut idx_scan = ds.scan();
+            idx_scan
+                .project::<&str>(&[])
+                .unwrap()
+                .with_row_address()
+                .filter(&filter)
+                .unwrap();
+            let plan = idx_scan.explain_plan(false).await.unwrap();
+            assert!(
+                plan.contains("ScalarIndex") || plan.contains("IndexSearch"),
+                "{plan}"
+            );
+            let idx_batch = idx_scan.try_into_batch().await.unwrap();
+            let mut actual: Vec<u64> = idx_batch
+                .column_by_name(ROW_ADDR)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .values()
+                .to_vec();
+            actual.sort_unstable();
+            assert_eq!(actual, exp_addrs, "exact _rowaddr mismatch for key={k:?}");
+        }
+
+        // 2. JSON-wrapped Bitmap on wide 4 KiB string path values.
+        let json_strings: Vec<Option<String>> = (0..128)
+            .map(|i| {
+                if i % 19 == 0 {
+                    None
+                } else {
+                    let v = format!("jk{:02}_{}", (i * 7) % 8, "j".repeat(4096));
+                    Some(format!(r#"{{"tag":"{v}"}}"#))
+                }
+            })
+            .collect();
+        let json_arr: ArrayRef = Arc::new(
+            JsonArray::try_from(Arc::new(StringArray::from(
+                json_strings
+                    .iter()
+                    .map(|v| v.as_deref())
+                    .collect::<Vec<_>>(),
+            )) as ArrayRef)
+            .unwrap()
+            .into_inner(),
+        );
+        let jschema = Arc::new(ArrowSchema::new(vec![lance_arrow::json::json_field(
+            "doc", true,
+        )]));
+        let jbatch = RecordBatch::try_new(jschema.clone(), vec![json_arr]).unwrap();
+        let mut jds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(jbatch)], jschema),
+            "memory://json_wide_bitmap",
+            Some(WriteParams {
+                max_rows_per_file: 64,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let scalar_params =
+            ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+                "path": "tag",
+                "target_index_type": "bitmap",
+                "target_index_parameters": null,
+                "target_data_type": "Utf8",
+            }));
+        jds.create_index(
+            &["doc"],
+            IndexType::Scalar,
+            Some("doc_tag_bmp".into()),
+            &scalar_params,
+            true,
+        )
+        .await
+        .unwrap();
+
+        for bucket in 0..8 {
+            let target = format!("jk{bucket:02}_{}", "j".repeat(4096));
+            let filter = format!("json_get_string(doc, 'tag') = '{target}'");
+            let mut indexed = jds.scan();
+            indexed
+                .project::<&str>(&[])
+                .unwrap()
+                .with_row_address()
+                .filter(&filter)
+                .unwrap();
+            let mut unindexed = jds.scan();
+            unindexed
+                .project::<&str>(&[])
+                .unwrap()
+                .with_row_address()
+                .use_scalar_index(false)
+                .filter(&filter)
+                .unwrap();
+            let mut a: Vec<u64> = indexed
+                .try_into_batch()
+                .await
+                .unwrap()
+                .column_by_name(ROW_ADDR)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .values()
+                .to_vec();
+            let mut b: Vec<u64> = unindexed
+                .try_into_batch()
+                .await
+                .unwrap()
+                .column_by_name(ROW_ADDR)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .values()
+                .to_vec();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert!(!a.is_empty());
+            assert_eq!(
+                a, b,
+                "JSON bitmap exact _rowaddr mismatch for bucket {bucket}"
+            );
+        }
     }
 }

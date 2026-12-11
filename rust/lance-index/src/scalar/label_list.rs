@@ -51,9 +51,11 @@ use super::{BuiltinIndexType, SargableQuery, ScalarIndexParams};
 use super::{MetricsCollector, SearchResult};
 use crate::pbold;
 use crate::progress::{IndexBuildProgress, NoopIndexBuildProgress};
+#[cfg(test)]
+use crate::scalar::bitmap::new_bitmap_batch_writer;
 use crate::scalar::bitmap::{
     BitmapIndexState, OldSegment, PostingRemap, build_index_map, merge_index_maps,
-    merge_source_entry_count, new_bitmap_batch_writer, remap_index_map,
+    merge_source_entry_count, new_bounded_bitmap_batch_writer, remap_index_map,
 };
 use crate::scalar::expression::{LabelListQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
@@ -278,10 +280,11 @@ impl LabelListIndex {
     ) -> Result<CreatedIndex> {
         let mut mapping = PostingRemap::new(mapping);
         let remapped_nulls = mapping.apply(&self.list_nulls).await?;
-        let mut writer = new_bitmap_batch_writer(
+        let mut writer = new_bounded_bitmap_batch_writer(
             dest_store,
             BITMAP_LOOKUP_NAME,
             self.values_index.value_type(),
+            cgroup_memory_limit_bytes(),
         )
         .await?;
         writer
@@ -437,8 +440,13 @@ impl LabelListIndex {
                 .stage_start("merge_label_list_segments", Some(entry_count), "entries")
                 .await?;
 
-            let mut writer =
-                new_bitmap_batch_writer(dest_store, BITMAP_LOOKUP_NAME, value_type).await?;
+            let mut writer = new_bounded_bitmap_batch_writer(
+                dest_store,
+                BITMAP_LOOKUP_NAME,
+                value_type,
+                cgroup_memory_limit_bytes(),
+            )
+            .await?;
             writer
                 .add_global_buffer(
                     LABEL_LIST_NULLS_METADATA_KEY.to_string(),
@@ -1078,24 +1086,11 @@ async fn write_label_list_index(
     memory_limit: Option<u64>,
     list_nulls: impl FnOnce() -> RowAddrTreeMap,
 ) -> Result<IndexFile> {
-    // The sort is still streaming when postings start to accumulate. A flush
-    // also allocates the Arrow columns and overlaps the file encoder's cache.
-    let bitmap_buffer = memory_limit.map(|limit| (limit / 64).max(1));
-    // The lookup file has two columns with a default cache of 8 MiB each.
-    let bounded_store = if let Some(bytes) = bitmap_buffer.filter(|bytes| *bytes < (16 << 20)) {
-        match store.with_write_buffer_size(bytes) {
-            Ok(store) => Some(store),
-            Err(Error::NotSupported { .. }) => None,
-            Err(err) => return Err(err),
-        }
-    } else {
-        None
-    };
-    let store = bounded_store.as_deref().unwrap_or(store);
-    let mut writer = new_bitmap_batch_writer(store, BITMAP_LOOKUP_NAME, value_type).await?;
-    if let Some(bytes) = bitmap_buffer {
-        writer = writer.with_max_buffered_bytes(usize::try_from(bytes).unwrap_or(usize::MAX));
-    }
+    // The sort is still streaming when postings start to accumulate. Tightening
+    // writer staging and encoder cache under small cgroups avoids overlapping peaks.
+    let mut writer =
+        new_bounded_bitmap_batch_writer(store, BITMAP_LOOKUP_NAME, value_type, memory_limit)
+            .await?;
     build_index_map(sorted_labels, old_segments, &mut writer, ROW_ADDR).await?;
     writer
         .add_global_buffer(

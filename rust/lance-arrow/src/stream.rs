@@ -3,11 +3,14 @@
 
 //! Utilities for working with streams of [`RecordBatch`].
 
-use arrow_array::RecordBatch;
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, Utf8Type};
+use arrow_array::{Array, GenericByteArray, RecordBatch, downcast_dictionary_array};
+use arrow_buffer::ArrowNativeType;
+use arrow_schema::{ArrowError, DataType, SchemaRef};
 use futures::stream::{self, Stream, StreamExt};
+use std::collections::HashSet;
 use std::pin::Pin;
-use std::vec::IntoIter;
 
 use crate::deepcopy::deep_copy_batch_sliced;
 
@@ -78,7 +81,7 @@ where
         RechunkState {
             input: Box::pin(input),
             accumulated: Vec::new(),
-            slices: Vec::new().into_iter(),
+            pending: None,
             acc_bytes: 0,
             done: false,
             input_schema,
@@ -87,10 +90,16 @@ where
             deep_copy,
         },
         |mut state| async move {
-            // These slices are already sized. Measuring their shared buffers
-            // again would repeatedly split the tail using the parent size.
-            if let Some(batch) = state.slices.next() {
-                return Ok(Some((batch, state)));
+            // Emit strictly one slice per poll from any oversized pending batch,
+            // never pre-materializing all slices into a queue.
+            if let Some((batch, offset)) = state.pending.take() {
+                let (slice, next_offset) =
+                    take_next_slice(&batch, offset, state.max_bytes, state.deep_copy)
+                        .map_err(E::from)?;
+                if next_offset < batch.num_rows() {
+                    state.pending = Some((batch, next_offset));
+                }
+                return Ok(Some((slice, state)));
             }
 
             if state.done && state.accumulated.is_empty() {
@@ -128,70 +137,186 @@ where
             };
             state.acc_bytes = 0;
 
-            // Slice the batch into ~max_bytes pieces assuming uniform row sizes.
-            let mut slices =
-                slice_batch(batch, state.max_bytes, state.deep_copy).map_err(E::from)?;
+            if batch.get_array_memory_size() <= state.max_bytes || batch.num_rows() == 0 {
+                return Ok(Some((batch, state)));
+            }
 
-            let first = slices.remove(0);
-            state.slices = slices.into_iter();
-            Ok(Some((first, state)))
+            let (slice, next_offset) =
+                take_next_slice(&batch, 0, state.max_bytes, state.deep_copy).map_err(E::from)?;
+            if next_offset < batch.num_rows() {
+                state.pending = Some((batch, next_offset));
+            }
+            Ok(Some((slice, state)))
         },
     )
 }
 
-/// Slice a batch into pieces of at most `max_bytes`.
+/// Extract a single next slice starting at `offset` within `max_bytes`.
 ///
-/// When `deep_copy` is false, slices share buffers with the original batch
-/// and `get_array_memory_size` will still report the parent buffer size.
-/// This is fine when the caller only needs approximate sizing.
-///
-/// When `deep_copy` is true, each slice is deep-copied so that
-/// `get_array_memory_size` reflects the true size.  If a deep-copied slice
-/// still exceeds `max_bytes` (due to non-uniform row sizes), it is
-/// recursively split until every piece is within budget or contains only a
-/// single row.
+/// When `deep_copy` is true, pre-sizes the row window against post-copy
+/// materialized bytes (bounding `.gc()` copies for byte views and per-slice
+/// compacted dictionaries for dictionary arrays) before copying that single slice.
+fn take_next_slice(
+    batch: &RecordBatch,
+    offset: usize,
+    max_bytes: usize,
+    deep_copy: bool,
+) -> Result<(RecordBatch, usize), ArrowError> {
+    let remaining = batch.num_rows() - offset;
+    if remaining <= 1 {
+        let slice = if offset == 0 && batch.num_rows() == remaining {
+            batch.clone()
+        } else {
+            batch.slice(offset, remaining)
+        };
+        let out = if deep_copy {
+            deep_copy_batch_sliced(&slice)?
+        } else {
+            slice
+        };
+        return Ok((out, batch.num_rows()));
+    }
+
+    if !deep_copy {
+        let batch_bytes = batch.get_array_memory_size().max(1);
+        let rows_per_chunk =
+            (max_bytes as u64 * batch.num_rows() as u64 / batch_bytes as u64).max(1) as usize;
+        let len = rows_per_chunk.min(remaining);
+        return Ok((batch.slice(offset, len), offset + len));
+    }
+
+    let mut len = estimate_deep_copy_rows_for_budget(batch, offset, max_bytes).min(remaining);
+    loop {
+        let copied = deep_copy_batch_sliced(&batch.slice(offset, len))?;
+        if len == 1 || copied.get_array_memory_size() <= max_bytes {
+            return Ok((copied, offset + len));
+        }
+        len = (len / 2).max(1);
+    }
+}
+
+fn byte_array_row_bytes<T: ByteArrayType>(array: &GenericByteArray<T>, row: usize) -> usize {
+    let offsets = array.value_offsets();
+    let data_bytes = offsets[row + 1].as_usize() - offsets[row].as_usize();
+    data_bytes + std::mem::size_of::<T::Offset>() + 1
+}
+
+fn element_materialized_bytes(array: &dyn Array, row: usize) -> usize {
+    match array.data_type() {
+        DataType::Utf8 => byte_array_row_bytes(array.as_bytes::<Utf8Type>(), row),
+        DataType::LargeUtf8 => byte_array_row_bytes(array.as_bytes::<LargeUtf8Type>(), row),
+        DataType::Binary => byte_array_row_bytes(array.as_bytes::<BinaryType>(), row),
+        DataType::LargeBinary => byte_array_row_bytes(array.as_bytes::<LargeBinaryType>(), row),
+        DataType::Utf8View => {
+            let view = array.as_string_view();
+            let payload = if view.is_valid(row) {
+                let len = view.value(row).len();
+                if len > 12 { len } else { 0 }
+            } else {
+                0
+            };
+            std::mem::size_of::<u128>() + payload + 1
+        }
+        DataType::BinaryView => {
+            let view = array.as_binary_view();
+            let payload = if view.is_valid(row) {
+                let len = view.value(row).len();
+                if len > 12 { len } else { 0 }
+            } else {
+                0
+            };
+            std::mem::size_of::<u128>() + payload + 1
+        }
+        DataType::Dictionary(key_type, _) => {
+            let key_bytes = key_type.primitive_width().unwrap_or(8) + 1;
+            let val_bytes = downcast_dictionary_array!(
+                array => {
+                    array
+                        .key(row)
+                        .map_or(0, |k| element_materialized_bytes(array.values().as_ref(), k))
+                }
+                _ => 0,
+            );
+            key_bytes + val_bytes
+        }
+        DataType::FixedSizeBinary(width) => (*width).max(0) as usize + 1,
+        DataType::Boolean => 1,
+        dt => dt
+            .primitive_width()
+            .map(|w| w + 1)
+            .unwrap_or_else(|| array.get_array_memory_size().div_ceil(array.len().max(1))),
+    }
+}
+
+fn estimate_deep_copy_rows_for_budget(
+    batch: &RecordBatch,
+    start: usize,
+    max_bytes: usize,
+) -> usize {
+    let num_rows = batch.num_rows();
+    let num_cols = batch.num_columns();
+    let mut dict_seen: Vec<Option<HashSet<usize>>> = batch
+        .columns()
+        .iter()
+        .map(|col| matches!(col.data_type(), DataType::Dictionary(_, _)).then(HashSet::new))
+        .collect();
+
+    // Reserve a small base overhead for Arrow buffer alignment per column.
+    let mut acc_bytes = num_cols * 64;
+    let mut count = 0usize;
+
+    for row in start..num_rows {
+        let mut row_bytes = 0usize;
+        for (col_idx, col) in batch.columns().iter().enumerate() {
+            let col_bytes = if let Some(seen) = dict_seen[col_idx].as_mut() {
+                let DataType::Dictionary(key_type, _) = col.data_type() else {
+                    unreachable!();
+                };
+                let key_bytes = key_type.primitive_width().unwrap_or(8) + 1;
+                let added_value_bytes = downcast_dictionary_array!(
+                    col => {
+                        match col.key(row) {
+                            Some(dict_idx) if seen.insert(dict_idx) => {
+                                element_materialized_bytes(col.values().as_ref(), dict_idx)
+                            }
+                            _ => 0,
+                        }
+                    }
+                    _ => 0,
+                );
+                key_bytes + added_value_bytes
+            } else {
+                element_materialized_bytes(col.as_ref(), row)
+            };
+            row_bytes = row_bytes.saturating_add(col_bytes);
+        }
+
+        if count > 0 && acc_bytes.saturating_add(row_bytes) > max_bytes {
+            break;
+        }
+        acc_bytes = acc_bytes.saturating_add(row_bytes);
+        count += 1;
+    }
+
+    count.max(1)
+}
+
+#[cfg(test)]
 fn slice_batch(
     batch: RecordBatch,
     max_bytes: usize,
     deep_copy: bool,
 ) -> Result<Vec<RecordBatch>, ArrowError> {
-    let batch_bytes = batch.get_array_memory_size();
-    let num_rows = batch.num_rows();
-
-    if batch_bytes <= max_bytes {
+    if batch.get_array_memory_size() <= max_bytes || batch.num_rows() == 0 {
         return Ok(vec![batch]);
     }
-    if num_rows <= 1 {
-        // A single row cannot be split further, but the size just measured may
-        // belong to its source buffer rather than to the row:
-        // `get_array_memory_size` reports whole buffers, and a slice shares
-        // them. Returning it uncopied hands the caller that inflated figure --
-        // a 100 KB row inside a 200 MB buffer measures as 200 MB, and a caller
-        // budgeting on it concludes the row cannot fit anywhere.
-        if deep_copy {
-            return Ok(vec![deep_copy_batch_sliced(&batch)?]);
-        }
-        return Ok(vec![batch]);
-    }
-
-    let rows_per_chunk = (max_bytes as u64 * num_rows as u64 / batch_bytes as u64).max(1) as usize;
-
     let mut result = Vec::new();
     let mut offset = 0;
-    while offset < num_rows {
-        let len = rows_per_chunk.min(num_rows - offset);
-        let slice = batch.slice(offset, len);
-        if deep_copy {
-            let copied = deep_copy_batch_sliced(&slice)?;
-            // Recurse: the deep-copied slice has accurate sizes, so if it
-            // still exceeds max_bytes we can split further.
-            result.extend(slice_batch(copied, max_bytes, true)?);
-        } else {
-            result.push(slice);
-        }
-        offset += len;
+    while offset < batch.num_rows() {
+        let (slice, next_offset) = take_next_slice(&batch, offset, max_bytes, deep_copy)?;
+        result.push(slice);
+        offset = next_offset;
     }
-
     Ok(result)
 }
 
@@ -201,7 +326,7 @@ fn slice_batch(
 struct RechunkState<S> {
     input: Pin<Box<S>>,
     accumulated: Vec<RecordBatch>,
-    slices: IntoIter<RecordBatch>,
+    pending: Option<(RecordBatch, usize)>,
     acc_bytes: usize,
     done: bool,
     input_schema: SchemaRef,
@@ -586,5 +711,92 @@ mod tests {
         let rechunked = rechunk_stream_by_size(input, test_schema(), 1, usize::MAX);
         let results: Vec<Result<RecordBatch, ArrowError>> = block_on(rechunked.collect());
         assert!(results.iter().any(|r| r.is_err()));
+    }
+
+    #[test]
+    fn test_incremental_deep_copy_repeated_dictionary_and_aliased_views() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+        use arrow_array::{DictionaryArray, StringArray, StringViewArray};
+        use futures::StreamExt;
+
+        // 1. Repeated cycling Dictionary keys: 128 distinct 8 KiB entries = 1 MiB dictionary
+        // cycled across 512 rows, with max_bytes = 64 KiB.
+        // Incremental emission must keep each emitted slice <= max_bytes and preserve exact values.
+        let dict_entries: Vec<String> = (0..128)
+            .map(|i| format!("d_{i:04}_{}", "x".repeat(8 * 1024)))
+            .collect();
+        let keys: Vec<Option<i32>> = (0..512).map(|r| Some(r % 128)).collect();
+        let dict = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(keys),
+            Arc::new(StringArray::from(dict_entries.clone())),
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            dict.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(dict)]).unwrap();
+        let max_bytes = 64 * 1024;
+        let input = stream::iter(vec![Ok::<_, ArrowError>(batch)]);
+        let mut s = Box::pin(rechunk_stream_by_size_deep_copy(
+            input, schema, 0, max_bytes,
+        ));
+
+        let mut out_rows = 0usize;
+        let mut slice_count = 0usize;
+        while let Some(item) = block_on(s.next()) {
+            let chunk = item.unwrap();
+            slice_count += 1;
+            assert!(
+                chunk.get_array_memory_size() <= max_bytes || chunk.num_rows() == 1,
+                "dictionary slice {slice_count} exceeded max_bytes: {} > {max_bytes}",
+                chunk.get_array_memory_size()
+            );
+            let d = chunk.column(0).as_dictionary::<Int32Type>();
+            let vals = d.values().as_string::<i32>();
+            for i in 0..chunk.num_rows() {
+                let expected = &dict_entries[(out_rows + i) % 128];
+                assert_eq!(vals.value(d.keys().value(i) as usize), expected.as_str());
+            }
+            out_rows += chunk.num_rows();
+        }
+        assert_eq!(out_rows, 512);
+        assert!(slice_count >= 16);
+
+        // 2. Aliased Utf8View payload: 128 rows referencing the same 8 KiB string in one backing buffer.
+        // `.gc()` copies per row, so pre-copy sizing must bound each slice <= max_bytes.
+        let payload = "v".repeat(8 * 1024);
+        let view_vals: Vec<&str> = (0..128).map(|_| payload.as_str()).collect();
+        let views = StringViewArray::from(view_vals);
+        let vschema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::Utf8View,
+            false,
+        )]));
+        let vbatch = RecordBatch::try_new(vschema.clone(), vec![Arc::new(views)]).unwrap();
+        let vinput = stream::iter(vec![Ok::<_, ArrowError>(vbatch)]);
+        let mut vs = Box::pin(rechunk_stream_by_size_deep_copy(
+            vinput, vschema, 0, max_bytes,
+        ));
+        let mut vrows = 0usize;
+        let mut vslices = 0usize;
+        while let Some(item) = block_on(vs.next()) {
+            let chunk = item.unwrap();
+            vslices += 1;
+            assert!(
+                chunk.get_array_memory_size() <= max_bytes || chunk.num_rows() == 1,
+                "view slice {vslices} exceeded max_bytes: {} > {max_bytes}",
+                chunk.get_array_memory_size()
+            );
+            let sv = chunk.column(0).as_string_view();
+            for i in 0..chunk.num_rows() {
+                assert_eq!(sv.value(i), payload.as_str());
+            }
+            vrows += chunk.num_rows();
+        }
+        assert_eq!(vrows, 128);
+        assert!(vslices >= 16);
     }
 }

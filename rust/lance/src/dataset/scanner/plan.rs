@@ -68,7 +68,7 @@ use crate::io::exec::{
 use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
-use super::sort_view::sort_with_byte_views;
+use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
 use super::{
     ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
@@ -734,6 +734,11 @@ impl Scanner {
             )
             .map_err(Into::into);
         }
+        let plan = if let Some(max_bytes) = self.sort_input_batch_bytes {
+            bound_sort_input(plan, max_bytes)
+        } else {
+            plan
+        };
         Ok(Arc::new(SortExec::new(sort_exprs, plan)))
     }
 
