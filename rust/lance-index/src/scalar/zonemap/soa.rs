@@ -15,6 +15,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use arrow::buffer::ScalarBuffer;
+use arrow::datatypes::i256;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array, UInt64Array, new_null_array, types};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -27,11 +28,19 @@ use roaring::RoaringBitmap;
 use super::super::in_list_bytes::BorrowedBytes;
 use super::super::zoned::ZoneBound;
 use super::super::{MetricsCollector, SargableQuery, SearchResult, compute_next_prefix};
+use super::simd::{
+    IS_IN_DIRECT_SIMD_LIMIT, eval_i32_in_simd, eval_i32_independent_simd, eval_i64_in_simd,
+    eval_i64_independent_simd, eval_ord_in, eval_ord_independent, eval_u32_in_simd,
+    eval_u32_independent_simd, eval_u64_in_simd, eval_u64_independent_simd,
+    eval_u64_stage1_bounded_simd, set_all_zones,
+};
 use super::{ZONEMAP_FILENAME, ZoneMapIndex, ZoneMapIndexVersion, ZoneMapStatistics, ZoneSummary};
 
-/// Maximum probe count for running direct SIMD passes in `IsIn`; larger lists
-/// use sort + dedup + single SIMD envelope + binary search.
-const IS_IN_DIRECT_SIMD_LIMIT: usize = 16;
+#[cfg(test)]
+pub(super) use super::simd::{
+    eval_i32_raw_scalar, eval_i32_raw_simd, eval_i64_raw_scalar, eval_i64_raw_simd,
+    eval_u32_raw_scalar, eval_u32_raw_simd, eval_u64_raw_scalar, eval_u64_raw_simd,
+};
 
 /// First up to 8 bytes packed as big-endian `u64` (zero-padded on the right).
 ///
@@ -61,6 +70,13 @@ pub(super) fn f32_to_sortable_i32(v: f32) -> i32 {
     b ^ (((b >> 31) as u32) >> 1) as i32
 }
 
+/// Order-preserving bijection from IEEE 754 `half::f16` to signed `i32` matching `f16::total_cmp`.
+#[inline]
+pub(super) fn f16_to_sortable_i32(v: half::f16) -> i32 {
+    let b = v.to_bits() as i16;
+    (b ^ (((b >> 15) as u16) >> 1) as i16) as i32
+}
+
 #[derive(Debug, Clone)]
 enum ZoneBoundsSoa {
     I64 {
@@ -79,12 +95,46 @@ enum ZoneBoundsSoa {
         mins: ScalarBuffer<u32>,
         maxs: ScalarBuffer<u32>,
     },
+    I16 {
+        mins: ScalarBuffer<i16>,
+        maxs: ScalarBuffer<i16>,
+    },
+    U16 {
+        mins: ScalarBuffer<u16>,
+        maxs: ScalarBuffer<u16>,
+    },
+    I8 {
+        mins: ScalarBuffer<i8>,
+        maxs: ScalarBuffer<i8>,
+    },
+    U8 {
+        mins: ScalarBuffer<u8>,
+        maxs: ScalarBuffer<u8>,
+    },
+    Decimal128 {
+        mins: ScalarBuffer<i128>,
+        maxs: ScalarBuffer<i128>,
+        precision: u8,
+        scale: i8,
+    },
+    Decimal256 {
+        mins: ScalarBuffer<i256>,
+        maxs: ScalarBuffer<i256>,
+        precision: u8,
+        scale: i8,
+    },
+    Bool,
     F64 {
         mins_sortable: Vec<i64>,
         maxs_sortable: Vec<i64>,
         has_any_nan_bound: bool,
     },
     F32 {
+        mins_sortable: Vec<i32>,
+        maxs_sortable: Vec<i32>,
+        has_any_nan_bound: bool,
+    },
+    F16 {
         mins_sortable: Vec<i32>,
         maxs_sortable: Vec<i32>,
         has_any_nan_bound: bool,
@@ -99,15 +149,30 @@ enum ZoneBoundsSoa {
 impl ZoneBoundsSoa {
     fn extra_memory_bytes(&self) -> usize {
         match self {
-            // I64/U64/I32/U32 share the underlying buffers already accounted for by
-            // `min_col.get_array_memory_size() + max_col.get_array_memory_size()`.
-            Self::I64 { .. } | Self::U64 { .. } | Self::I32 { .. } | Self::U32 { .. } => 0,
+            // Primitive/Decimal/Bool variants share the underlying Arrow buffers already
+            // accounted for by `min_col.get_array_memory_size() + max_col.get_array_memory_size()`.
+            Self::I64 { .. }
+            | Self::U64 { .. }
+            | Self::I32 { .. }
+            | Self::U32 { .. }
+            | Self::I16 { .. }
+            | Self::U16 { .. }
+            | Self::I8 { .. }
+            | Self::U8 { .. }
+            | Self::Decimal128 { .. }
+            | Self::Decimal256 { .. }
+            | Self::Bool => 0,
             Self::F64 {
                 mins_sortable,
                 maxs_sortable,
                 ..
             } => (mins_sortable.capacity() + maxs_sortable.capacity()) * std::mem::size_of::<i64>(),
             Self::F32 {
+                mins_sortable,
+                maxs_sortable,
+                ..
+            }
+            | Self::F16 {
                 mins_sortable,
                 maxs_sortable,
                 ..
@@ -994,6 +1059,131 @@ impl ZoneMapSoa {
                     return Ok(());
                 }
             }
+            ZoneBoundsSoa::F16 {
+                mins_sortable,
+                maxs_sortable,
+                has_any_nan_bound,
+            } if !*has_any_nan_bound => {
+                if let ScalarValue::Float16(Some(v)) = target {
+                    let k = f16_to_sortable_i32(*v);
+                    eval_i32_independent_simd(
+                        mins_sortable,
+                        maxs_sortable,
+                        Some(k),
+                        Some(k),
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::I16 { mins, maxs } => {
+                if let ScalarValue::Int16(Some(v)) = target {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        Some((*v, true)),
+                        Some((*v, true)),
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::U16 { mins, maxs } => {
+                if let ScalarValue::UInt16(Some(v)) = target {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        Some((*v, true)),
+                        Some((*v, true)),
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::I8 { mins, maxs } => {
+                if let ScalarValue::Int8(Some(v)) = target {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        Some((*v, true)),
+                        Some((*v, true)),
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::U8 { mins, maxs } => {
+                if let ScalarValue::UInt8(Some(v)) = target {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        Some((*v, true)),
+                        Some((*v, true)),
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::Decimal128 {
+                mins,
+                maxs,
+                precision,
+                scale,
+            } => {
+                if let ScalarValue::Decimal128(Some(v), p, s) = target
+                    && *p == *precision
+                    && *s == *scale
+                {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        Some((*v, true)),
+                        Some((*v, true)),
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::Decimal256 {
+                mins,
+                maxs,
+                precision,
+                scale,
+            } => {
+                if let ScalarValue::Decimal256(Some(v), p, s) = target
+                    && *p == *precision
+                    && *s == *scale
+                {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        Some((*v, true)),
+                        Some((*v, true)),
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::Bool => {
+                if let ScalarValue::Boolean(Some(v)) = target {
+                    self.eval_bool_range(Some((*v, true)), Some((*v, true)), matched);
+                    return Ok(());
+                }
+            }
             ZoneBoundsSoa::VarLen {
                 min_prefixes,
                 max_prefixes,
@@ -1184,6 +1374,161 @@ impl ZoneMapSoa {
                     return Ok(());
                 }
             }
+            ZoneBoundsSoa::F16 {
+                mins_sortable,
+                maxs_sortable,
+                has_any_nan_bound,
+            } if !*has_any_nan_bound => {
+                if let Some((lo, hi)) = parse_f16_sortable_range_bounds(start, end) {
+                    eval_i32_independent_simd(
+                        mins_sortable,
+                        maxs_sortable,
+                        lo,
+                        hi,
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    apply_unbounded_nans(matched);
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::I16 { mins, maxs } => {
+                if let Some((lo, hi)) = parse_ord_range_bounds(start, end, |s| match s {
+                    ScalarValue::Int16(Some(v)) => Some(*v),
+                    _ => None,
+                }) {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        lo,
+                        hi,
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    apply_unbounded_nans(matched);
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::U16 { mins, maxs } => {
+                if let Some((lo, hi)) = parse_ord_range_bounds(start, end, |s| match s {
+                    ScalarValue::UInt16(Some(v)) => Some(*v),
+                    _ => None,
+                }) {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        lo,
+                        hi,
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    apply_unbounded_nans(matched);
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::I8 { mins, maxs } => {
+                if let Some((lo, hi)) = parse_ord_range_bounds(start, end, |s| match s {
+                    ScalarValue::Int8(Some(v)) => Some(*v),
+                    _ => None,
+                }) {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        lo,
+                        hi,
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    apply_unbounded_nans(matched);
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::U8 { mins, maxs } => {
+                if let Some((lo, hi)) = parse_ord_range_bounds(start, end, |s| match s {
+                    ScalarValue::UInt8(Some(v)) => Some(*v),
+                    _ => None,
+                }) {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        lo,
+                        hi,
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    apply_unbounded_nans(matched);
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::Decimal128 {
+                mins,
+                maxs,
+                precision,
+                scale,
+            } => {
+                if let Some((lo, hi)) = parse_ord_range_bounds(start, end, |s| match s {
+                    ScalarValue::Decimal128(Some(v), p, sc)
+                        if *p == *precision && *sc == *scale =>
+                    {
+                        Some(*v)
+                    }
+                    _ => None,
+                }) {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        lo,
+                        hi,
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    apply_unbounded_nans(matched);
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::Decimal256 {
+                mins,
+                maxs,
+                precision,
+                scale,
+            } => {
+                if let Some((lo, hi)) = parse_ord_range_bounds(start, end, |s| match s {
+                    ScalarValue::Decimal256(Some(v), p, sc)
+                        if *p == *precision && *sc == *scale =>
+                    {
+                        Some(*v)
+                    }
+                    _ => None,
+                }) {
+                    eval_ord_independent(
+                        mins,
+                        maxs,
+                        lo,
+                        hi,
+                        &self.has_both_bounds,
+                        &self.missing_bounds_comparable,
+                        matched,
+                    );
+                    apply_unbounded_nans(matched);
+                    return Ok(());
+                }
+            }
+            ZoneBoundsSoa::Bool => {
+                if let Some((lo, hi)) = parse_ord_range_bounds(start, end, |s| match s {
+                    ScalarValue::Boolean(Some(v)) => Some(*v),
+                    _ => None,
+                }) {
+                    self.eval_bool_range(lo, hi, matched);
+                    apply_unbounded_nans(matched);
+                    return Ok(());
+                }
+            }
             ZoneBoundsSoa::VarLen {
                 min_prefixes,
                 max_prefixes,
@@ -1359,6 +1704,118 @@ impl ZoneMapSoa {
                             &self.has_both_bounds,
                             matched,
                         );
+                    }
+                    return Ok(());
+                }
+                ZoneBoundsSoa::F16 {
+                    mins_sortable,
+                    maxs_sortable,
+                    has_any_nan_bound,
+                } if !*has_any_nan_bound => {
+                    let mut has_pos_nan = false;
+                    let mut has_neg_nan = false;
+                    let mut finite_probes = Vec::with_capacity(values.len() - nulls);
+                    for v in values.as_primitive::<types::Float16Type>().iter().flatten() {
+                        if v.is_nan() {
+                            if v.is_sign_negative() {
+                                has_neg_nan = true;
+                            } else {
+                                has_pos_nan = true;
+                            }
+                        } else {
+                            finite_probes.push(f16_to_sortable_i32(v));
+                        }
+                    }
+                    if has_pos_nan {
+                        self.or_positive_nan_zones(matched);
+                    }
+                    if has_neg_nan {
+                        self.or_negative_nan_zones(matched);
+                    }
+                    if !finite_probes.is_empty() {
+                        self.or_missing_comparable(matched);
+                        eval_i32_in_simd(
+                            mins_sortable,
+                            maxs_sortable,
+                            &mut finite_probes,
+                            &self.has_both_bounds,
+                            matched,
+                        );
+                    }
+                    return Ok(());
+                }
+                ZoneBoundsSoa::I16 { mins, maxs } => {
+                    let mut probes: Vec<i16> = values
+                        .as_primitive::<types::Int16Type>()
+                        .iter()
+                        .flatten()
+                        .collect();
+                    eval_ord_in(mins, maxs, &mut probes, &self.has_both_bounds, matched);
+                    return Ok(());
+                }
+                ZoneBoundsSoa::U16 { mins, maxs } => {
+                    let mut probes: Vec<u16> = values
+                        .as_primitive::<types::UInt16Type>()
+                        .iter()
+                        .flatten()
+                        .collect();
+                    eval_ord_in(mins, maxs, &mut probes, &self.has_both_bounds, matched);
+                    return Ok(());
+                }
+                ZoneBoundsSoa::I8 { mins, maxs } => {
+                    let mut probes: Vec<i8> = values
+                        .as_primitive::<types::Int8Type>()
+                        .iter()
+                        .flatten()
+                        .collect();
+                    eval_ord_in(mins, maxs, &mut probes, &self.has_both_bounds, matched);
+                    return Ok(());
+                }
+                ZoneBoundsSoa::U8 { mins, maxs } => {
+                    let mut probes: Vec<u8> = values
+                        .as_primitive::<types::UInt8Type>()
+                        .iter()
+                        .flatten()
+                        .collect();
+                    eval_ord_in(mins, maxs, &mut probes, &self.has_both_bounds, matched);
+                    return Ok(());
+                }
+                ZoneBoundsSoa::Decimal128 { mins, maxs, .. } => {
+                    let mut probes: Vec<i128> = values
+                        .as_primitive::<types::Decimal128Type>()
+                        .iter()
+                        .flatten()
+                        .collect();
+                    eval_ord_in(mins, maxs, &mut probes, &self.has_both_bounds, matched);
+                    return Ok(());
+                }
+                ZoneBoundsSoa::Decimal256 { mins, maxs, .. } => {
+                    let mut probes: Vec<i256> = values
+                        .as_primitive::<types::Decimal256Type>()
+                        .iter()
+                        .flatten()
+                        .collect();
+                    eval_ord_in(mins, maxs, &mut probes, &self.has_both_bounds, matched);
+                    return Ok(());
+                }
+                ZoneBoundsSoa::Bool => {
+                    let mut has_false = false;
+                    let mut has_true = false;
+                    for v in values.as_boolean().iter().flatten() {
+                        if v {
+                            has_true = true;
+                        } else {
+                            has_false = true;
+                        }
+                        if has_false && has_true {
+                            break;
+                        }
+                    }
+                    if has_false {
+                        self.eval_bool_range(Some((false, true)), Some((false, true)), matched);
+                    }
+                    if has_true {
+                        self.eval_bool_range(Some((true, true)), Some((true, true)), matched);
                     }
                     return Ok(());
                 }
@@ -1687,6 +2144,42 @@ impl ZoneMapSoa {
             }
         }
     }
+
+    fn eval_bool_range(
+        &self,
+        lo: Option<(bool, bool /*inclusive*/)>,
+        hi: Option<(bool, bool /*inclusive*/)>,
+        matched: &mut [u64],
+    ) {
+        self.or_missing_comparable(matched);
+        let mn_arr = self.min_col.as_boolean();
+        let mx_arr = self.max_col.as_boolean();
+        for (word_idx, &hb) in self.has_both_bounds.iter().enumerate() {
+            let mut bits = hb;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let i = word_idx * 64 + tz;
+                if i < self.num_zones {
+                    let above_lo = match lo {
+                        None => true,
+                        Some((v, true)) => mx_arr.value(i) >= v,
+                        Some((v, false)) => mx_arr.value(i) && !v,
+                    };
+                    if above_lo {
+                        let below_hi = match hi {
+                            None => true,
+                            Some((v, true)) => mn_arr.value(i) <= v,
+                            Some((v, false)) => !mn_arr.value(i) && v,
+                        };
+                        if below_hi {
+                            matched[word_idx] |= 1u64 << tz;
+                        }
+                    }
+                }
+                bits &= bits - 1;
+            }
+        }
+    }
 }
 
 /// Returns true iff `BorrowedBytes::from_array` / `BorrowedBytes::from_scalar`
@@ -1785,6 +2278,47 @@ fn build_typed_bounds(
             mins: min_col.as_primitive::<types::UInt32Type>().values().clone(),
             maxs: max_col.as_primitive::<types::UInt32Type>().values().clone(),
         },
+        DataType::Int16 => ZoneBoundsSoa::I16 {
+            mins: min_col.as_primitive::<types::Int16Type>().values().clone(),
+            maxs: max_col.as_primitive::<types::Int16Type>().values().clone(),
+        },
+        DataType::UInt16 => ZoneBoundsSoa::U16 {
+            mins: min_col.as_primitive::<types::UInt16Type>().values().clone(),
+            maxs: max_col.as_primitive::<types::UInt16Type>().values().clone(),
+        },
+        DataType::Int8 => ZoneBoundsSoa::I8 {
+            mins: min_col.as_primitive::<types::Int8Type>().values().clone(),
+            maxs: max_col.as_primitive::<types::Int8Type>().values().clone(),
+        },
+        DataType::UInt8 => ZoneBoundsSoa::U8 {
+            mins: min_col.as_primitive::<types::UInt8Type>().values().clone(),
+            maxs: max_col.as_primitive::<types::UInt8Type>().values().clone(),
+        },
+        DataType::Decimal128(precision, scale) => ZoneBoundsSoa::Decimal128 {
+            mins: min_col
+                .as_primitive::<types::Decimal128Type>()
+                .values()
+                .clone(),
+            maxs: max_col
+                .as_primitive::<types::Decimal128Type>()
+                .values()
+                .clone(),
+            precision: *precision,
+            scale: *scale,
+        },
+        DataType::Decimal256(precision, scale) => ZoneBoundsSoa::Decimal256 {
+            mins: min_col
+                .as_primitive::<types::Decimal256Type>()
+                .values()
+                .clone(),
+            maxs: max_col
+                .as_primitive::<types::Decimal256Type>()
+                .values()
+                .clone(),
+            precision: *precision,
+            scale: *scale,
+        },
+        DataType::Boolean => ZoneBoundsSoa::Bool,
         DataType::Float64 => {
             let mn_arr = min_col.as_primitive::<types::Float64Type>();
             let mx_arr = max_col.as_primitive::<types::Float64Type>();
@@ -1827,12 +2361,34 @@ fn build_typed_bounds(
                 has_any_nan_bound,
             }
         }
+        DataType::Float16 => {
+            let mn_arr = min_col.as_primitive::<types::Float16Type>();
+            let mx_arr = max_col.as_primitive::<types::Float16Type>();
+            let mut mins_sortable = Vec::with_capacity(num_zones);
+            let mut maxs_sortable = Vec::with_capacity(num_zones);
+            let mut has_any_nan_bound = false;
+            for i in 0..num_zones {
+                let mn = mn_arr.value(i);
+                let mx = mx_arr.value(i);
+                if (mn_arr.is_valid(i) && mn.is_nan()) || (mx_arr.is_valid(i) && mx.is_nan()) {
+                    has_any_nan_bound = true;
+                }
+                mins_sortable.push(f16_to_sortable_i32(mn));
+                maxs_sortable.push(f16_to_sortable_i32(mx));
+            }
+            ZoneBoundsSoa::F16 {
+                mins_sortable,
+                maxs_sortable,
+                has_any_nan_bound,
+            }
+        }
         DataType::Utf8
         | DataType::LargeUtf8
         | DataType::Utf8View
         | DataType::Binary
         | DataType::LargeBinary
-        | DataType::BinaryView => {
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => {
             let mut min_prefixes = Vec::with_capacity(num_zones);
             let mut max_prefixes = Vec::with_capacity(num_zones);
             for i in 0..num_zones {
@@ -1878,6 +2434,7 @@ fn var_slice(arr: &dyn Array, i: usize) -> &[u8] {
         DataType::Binary => arr.as_binary::<i32>().value(i),
         DataType::LargeBinary => arr.as_binary::<i64>().value(i),
         DataType::BinaryView => arr.as_binary_view().value(i),
+        DataType::FixedSizeBinary(_) => arr.as_fixed_size_binary().value(i),
         other => unreachable!("var_slice called on non-varlen type {other:?}"),
     }
 }
@@ -1934,6 +2491,9 @@ fn extract_var_bound<'a>(val: &'a ScalarValue, dt: &DataType) -> Option<&'a [u8]
         (DataType::Binary, ScalarValue::Binary(Some(b)))
         | (DataType::LargeBinary, ScalarValue::LargeBinary(Some(b)))
         | (DataType::BinaryView, ScalarValue::BinaryView(Some(b))) => Some(b.as_slice()),
+        (DataType::FixedSizeBinary(w1), ScalarValue::FixedSizeBinary(w2, Some(b))) if w1 == w2 => {
+            Some(b.as_slice())
+        }
         _ => None,
     }
 }
@@ -2100,727 +2660,40 @@ fn parse_f32_sortable_range_bounds(
     Some((lo, hi))
 }
 
-// ============================================================================
-// Portable Branchless SIMD Kernels (NEON on aarch64, AVX2 on x86_64, Scalar)
-// ============================================================================
-
-/// Evaluate `(maxs[i] >= lo) & (mins[i] <= hi)` independently (NO `lo > hi`
-/// short-circuit!) and merge `(hit & has_both) | missing_comp` into `matched`.
-fn eval_i64_independent_simd(
-    mins: &[i64],
-    maxs: &[i64],
-    lo: Option<i64>,
-    hi: Option<i64>,
-    has_both: &[u64],
-    missing_comp: &[u64],
-    matched: &mut [u64],
-) {
-    let (Some(lo_v), Some(hi_v)) = (lo, hi) else {
-        for (m, &mc) in matched.iter_mut().zip(missing_comp) {
-            *m |= mc;
-        }
-        return;
+fn parse_f16_sortable_range_bounds(
+    start: &Bound<ScalarValue>,
+    end: &Bound<ScalarValue>,
+) -> Option<(Option<i32>, Option<i32>)> {
+    let lo = match start {
+        Bound::Unbounded => Some(i32::MIN),
+        Bound::Included(ScalarValue::Float16(Some(v))) => Some(f16_to_sortable_i32(*v)),
+        Bound::Excluded(ScalarValue::Float16(Some(v))) => f16_to_sortable_i32(*v).checked_add(1),
+        _ => return None,
     };
-    let mut hits = vec![0u64; matched.len()];
-    eval_i64_raw_simd(mins, maxs, lo_v, hi_v, &mut hits);
-    for w in 0..matched.len() {
-        matched[w] |= (hits[w] & has_both[w]) | missing_comp[w];
-    }
-}
-
-fn eval_u64_independent_simd(
-    mins: &[u64],
-    maxs: &[u64],
-    lo: Option<u64>,
-    hi: Option<u64>,
-    has_both: &[u64],
-    missing_comp: &[u64],
-    matched: &mut [u64],
-) {
-    let (Some(lo_v), Some(hi_v)) = (lo, hi) else {
-        for (m, &mc) in matched.iter_mut().zip(missing_comp) {
-            *m |= mc;
-        }
-        return;
+    let hi = match end {
+        Bound::Unbounded => Some(i32::MAX),
+        Bound::Included(ScalarValue::Float16(Some(v))) => Some(f16_to_sortable_i32(*v)),
+        Bound::Excluded(ScalarValue::Float16(Some(v))) => f16_to_sortable_i32(*v).checked_sub(1),
+        _ => return None,
     };
-    let mut hits = vec![0u64; matched.len()];
-    eval_u64_raw_simd(mins, maxs, lo_v, hi_v, &mut hits);
-    for w in 0..matched.len() {
-        matched[w] |= (hits[w] & has_both[w]) | missing_comp[w];
-    }
+    Some((lo, hi))
 }
 
-fn eval_u64_stage1_bounded_simd(
-    mins: &[u64],
-    maxs: &[u64],
-    lo_v: u64,
-    hi_v: u64,
-    has_both: &[u64],
-    out_candidates: &mut [u64],
-) {
-    eval_u64_raw_simd(mins, maxs, lo_v, hi_v, out_candidates);
-    for (c, &hb) in out_candidates.iter_mut().zip(has_both) {
-        *c &= hb;
-    }
-}
-
-fn eval_i32_independent_simd(
-    mins: &[i32],
-    maxs: &[i32],
-    lo: Option<i32>,
-    hi: Option<i32>,
-    has_both: &[u64],
-    missing_comp: &[u64],
-    matched: &mut [u64],
-) {
-    let (Some(lo_v), Some(hi_v)) = (lo, hi) else {
-        for (m, &mc) in matched.iter_mut().zip(missing_comp) {
-            *m |= mc;
-        }
-        return;
+#[allow(clippy::type_complexity)]
+fn parse_ord_range_bounds<T: Copy>(
+    start: &Bound<ScalarValue>,
+    end: &Bound<ScalarValue>,
+    extract: impl Fn(&ScalarValue) -> Option<T>,
+) -> Option<(Option<(T, bool)>, Option<(T, bool)>)> {
+    let lo = match start {
+        Bound::Unbounded => None,
+        Bound::Included(s) => Some((extract(s)?, true)),
+        Bound::Excluded(s) => Some((extract(s)?, false)),
     };
-    let mut hits = vec![0u64; matched.len()];
-    eval_i32_raw_simd(mins, maxs, lo_v, hi_v, &mut hits);
-    for w in 0..matched.len() {
-        matched[w] |= (hits[w] & has_both[w]) | missing_comp[w];
-    }
-}
-
-fn eval_u32_independent_simd(
-    mins: &[u32],
-    maxs: &[u32],
-    lo: Option<u32>,
-    hi: Option<u32>,
-    has_both: &[u64],
-    missing_comp: &[u64],
-    matched: &mut [u64],
-) {
-    let (Some(lo_v), Some(hi_v)) = (lo, hi) else {
-        for (m, &mc) in matched.iter_mut().zip(missing_comp) {
-            *m |= mc;
-        }
-        return;
+    let hi = match end {
+        Bound::Unbounded => None,
+        Bound::Included(e) => Some((extract(e)?, true)),
+        Bound::Excluded(e) => Some((extract(e)?, false)),
     };
-    let mut hits = vec![0u64; matched.len()];
-    eval_u32_raw_simd(mins, maxs, lo_v, hi_v, &mut hits);
-    for w in 0..matched.len() {
-        matched[w] |= (hits[w] & has_both[w]) | missing_comp[w];
-    }
-}
-
-fn eval_i64_in_simd(
-    mins: &[i64],
-    maxs: &[i64],
-    probes: &mut Vec<i64>,
-    has_both: &[u64],
-    matched: &mut [u64],
-) {
-    if probes.is_empty() {
-        return;
-    }
-    let z = mins.len();
-    if probes.len() <= IS_IN_DIRECT_SIMD_LIMIT {
-        let mut hits = vec![0u64; matched.len()];
-        for &v in probes.iter() {
-            hits.fill(0);
-            eval_i64_raw_simd(mins, maxs, v, v, &mut hits);
-            for w in 0..matched.len() {
-                matched[w] |= hits[w] & has_both[w];
-            }
-        }
-        return;
-    }
-    probes.sort_unstable();
-    probes.dedup();
-    let mut candidates = vec![0u64; matched.len()];
-    eval_i64_raw_simd(
-        mins,
-        maxs,
-        probes[0],
-        *probes.last().unwrap(),
-        &mut candidates,
-    );
-    for (word_idx, (&cand, &hb)) in candidates.iter().zip(has_both).enumerate() {
-        let mut bits = cand & hb;
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            let i = word_idx * 64 + tz;
-            if i < z {
-                let idx = probes.partition_point(|&p| p < mins[i]);
-                if idx < probes.len() && probes[idx] <= maxs[i] {
-                    matched[word_idx] |= 1u64 << tz;
-                }
-            }
-            bits &= bits - 1;
-        }
-    }
-}
-
-fn eval_u64_in_simd(
-    mins: &[u64],
-    maxs: &[u64],
-    probes: &mut Vec<u64>,
-    has_both: &[u64],
-    matched: &mut [u64],
-) {
-    if probes.is_empty() {
-        return;
-    }
-    let z = mins.len();
-    if probes.len() <= IS_IN_DIRECT_SIMD_LIMIT {
-        let mut hits = vec![0u64; matched.len()];
-        for &v in probes.iter() {
-            hits.fill(0);
-            eval_u64_raw_simd(mins, maxs, v, v, &mut hits);
-            for w in 0..matched.len() {
-                matched[w] |= hits[w] & has_both[w];
-            }
-        }
-        return;
-    }
-    probes.sort_unstable();
-    probes.dedup();
-    let mut candidates = vec![0u64; matched.len()];
-    eval_u64_raw_simd(
-        mins,
-        maxs,
-        probes[0],
-        *probes.last().unwrap(),
-        &mut candidates,
-    );
-    for (word_idx, (&cand, &hb)) in candidates.iter().zip(has_both).enumerate() {
-        let mut bits = cand & hb;
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            let i = word_idx * 64 + tz;
-            if i < z {
-                let idx = probes.partition_point(|&p| p < mins[i]);
-                if idx < probes.len() && probes[idx] <= maxs[i] {
-                    matched[word_idx] |= 1u64 << tz;
-                }
-            }
-            bits &= bits - 1;
-        }
-    }
-}
-
-fn eval_i32_in_simd(
-    mins: &[i32],
-    maxs: &[i32],
-    probes: &mut Vec<i32>,
-    has_both: &[u64],
-    matched: &mut [u64],
-) {
-    if probes.is_empty() {
-        return;
-    }
-    let z = mins.len();
-    if probes.len() <= IS_IN_DIRECT_SIMD_LIMIT {
-        let mut hits = vec![0u64; matched.len()];
-        for &v in probes.iter() {
-            hits.fill(0);
-            eval_i32_raw_simd(mins, maxs, v, v, &mut hits);
-            for w in 0..matched.len() {
-                matched[w] |= hits[w] & has_both[w];
-            }
-        }
-        return;
-    }
-    probes.sort_unstable();
-    probes.dedup();
-    let mut candidates = vec![0u64; matched.len()];
-    eval_i32_raw_simd(
-        mins,
-        maxs,
-        probes[0],
-        *probes.last().unwrap(),
-        &mut candidates,
-    );
-    for (word_idx, (&cand, &hb)) in candidates.iter().zip(has_both).enumerate() {
-        let mut bits = cand & hb;
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            let i = word_idx * 64 + tz;
-            if i < z {
-                let idx = probes.partition_point(|&p| p < mins[i]);
-                if idx < probes.len() && probes[idx] <= maxs[i] {
-                    matched[word_idx] |= 1u64 << tz;
-                }
-            }
-            bits &= bits - 1;
-        }
-    }
-}
-
-fn eval_u32_in_simd(
-    mins: &[u32],
-    maxs: &[u32],
-    probes: &mut Vec<u32>,
-    has_both: &[u64],
-    matched: &mut [u64],
-) {
-    if probes.is_empty() {
-        return;
-    }
-    let z = mins.len();
-    if probes.len() <= IS_IN_DIRECT_SIMD_LIMIT {
-        let mut hits = vec![0u64; matched.len()];
-        for &v in probes.iter() {
-            hits.fill(0);
-            eval_u32_raw_simd(mins, maxs, v, v, &mut hits);
-            for w in 0..matched.len() {
-                matched[w] |= hits[w] & has_both[w];
-            }
-        }
-        return;
-    }
-    probes.sort_unstable();
-    probes.dedup();
-    let mut candidates = vec![0u64; matched.len()];
-    eval_u32_raw_simd(
-        mins,
-        maxs,
-        probes[0],
-        *probes.last().unwrap(),
-        &mut candidates,
-    );
-    for (word_idx, (&cand, &hb)) in candidates.iter().zip(has_both).enumerate() {
-        let mut bits = cand & hb;
-        while bits != 0 {
-            let tz = bits.trailing_zeros() as usize;
-            let i = word_idx * 64 + tz;
-            if i < z {
-                let idx = probes.partition_point(|&p| p < mins[i]);
-                if idx < probes.len() && probes[idx] <= maxs[i] {
-                    matched[word_idx] |= 1u64 << tz;
-                }
-            }
-            bits &= bits - 1;
-        }
-    }
-}
-
-pub(super) fn eval_i64_raw_simd(mins: &[i64], maxs: &[i64], lo_v: i64, hi_v: i64, out: &mut [u64]) {
-    debug_assert_eq!(mins.len(), maxs.len());
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is always available on aarch64.
-        unsafe { eval_i64_raw_neon(mins, maxs, lo_v, hi_v, out) };
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability verified above.
-            unsafe { eval_i64_raw_avx2(mins, maxs, lo_v, hi_v, out) };
-            return;
-        }
-    }
-    #[allow(unreachable_code)]
-    eval_i64_raw_scalar(mins, maxs, lo_v, hi_v, out);
-}
-
-pub(super) fn eval_i64_raw_scalar(
-    mins: &[i64],
-    maxs: &[i64],
-    lo_v: i64,
-    hi_v: i64,
-    out: &mut [u64],
-) {
-    for i in 0..mins.len() {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn eval_i64_raw_neon(mins: &[i64], maxs: &[i64], lo_v: i64, hi_v: i64, out: &mut [u64]) {
-    use std::arch::aarch64::{
-        vandq_u64, vcgeq_s64, vcleq_s64, vdupq_n_s64, vgetq_lane_u64, vld1q_s64,
-    };
-    let z = mins.len().min(maxs.len());
-    let vlo = vdupq_n_s64(lo_v);
-    let vhi = vdupq_n_s64(hi_v);
-    let min_ptr = mins.as_ptr();
-    let max_ptr = maxs.as_ptr();
-    let mut i = 0usize;
-    while i + 2 <= z {
-        // SAFETY: `i + 2 <= z <= min(mins.len(), maxs.len())` guarantees both 16-byte loads lie
-        // within `mins` and `maxs`; `vld1q_s64` allows arbitrary alignment.
-        let (mn, mx) = unsafe { (vld1q_s64(min_ptr.add(i)), vld1q_s64(max_ptr.add(i))) };
-        let hit = vandq_u64(vcgeq_s64(mx, vlo), vcleq_s64(mn, vhi));
-        let mask = ((vgetq_lane_u64(hit, 0) & 1) | ((vgetq_lane_u64(hit, 1) & 1) << 1)) << (i % 64);
-        out[i / 64] |= mask;
-        i += 2;
-    }
-    while i < z {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn eval_i64_raw_avx2(mins: &[i64], maxs: &[i64], lo_v: i64, hi_v: i64, out: &mut [u64]) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_andnot_si256, _mm256_castsi256_pd, _mm256_cmpgt_epi64, _mm256_loadu_si256,
-        _mm256_movemask_pd, _mm256_or_si256, _mm256_set1_epi64x,
-    };
-    let z = mins.len().min(maxs.len());
-    let vlo = _mm256_set1_epi64x(lo_v);
-    let vhi = _mm256_set1_epi64x(hi_v);
-    let all_ones = _mm256_set1_epi64x(-1);
-    let min_ptr = mins.as_ptr();
-    let max_ptr = maxs.as_ptr();
-    let mut i = 0usize;
-    while i + 4 <= z {
-        // SAFETY: `i + 4 <= z <= min(mins.len(), maxs.len())` guarantees both 32-byte unaligned
-        // loads lie within `mins` and `maxs`.
-        let (mn, mx) = unsafe {
-            (
-                _mm256_loadu_si256(min_ptr.add(i) as *const __m256i),
-                _mm256_loadu_si256(max_ptr.add(i) as *const __m256i),
-            )
-        };
-        // hit <=> !(lo > mx) & !(mn > hi) <=> !((lo > mx) | (mn > hi))
-        let fail = _mm256_or_si256(_mm256_cmpgt_epi64(vlo, mx), _mm256_cmpgt_epi64(mn, vhi));
-        let hit = _mm256_andnot_si256(fail, all_ones);
-        let mask = (_mm256_movemask_pd(_mm256_castsi256_pd(hit)) as u32) as u64;
-        out[i / 64] |= mask << (i % 64);
-        i += 4;
-    }
-    while i < z {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-        i += 1;
-    }
-}
-
-pub(super) fn eval_u64_raw_simd(mins: &[u64], maxs: &[u64], lo_v: u64, hi_v: u64, out: &mut [u64]) {
-    debug_assert_eq!(mins.len(), maxs.len());
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is always available on aarch64.
-        unsafe { eval_u64_raw_neon(mins, maxs, lo_v, hi_v, out) };
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability verified above.
-            unsafe { eval_u64_raw_avx2(mins, maxs, lo_v, hi_v, out) };
-            return;
-        }
-    }
-    #[allow(unreachable_code)]
-    eval_u64_raw_scalar(mins, maxs, lo_v, hi_v, out);
-}
-
-pub(super) fn eval_u64_raw_scalar(
-    mins: &[u64],
-    maxs: &[u64],
-    lo_v: u64,
-    hi_v: u64,
-    out: &mut [u64],
-) {
-    for i in 0..mins.len() {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn eval_u64_raw_neon(mins: &[u64], maxs: &[u64], lo_v: u64, hi_v: u64, out: &mut [u64]) {
-    use std::arch::aarch64::{
-        vandq_u64, vcgeq_u64, vcleq_u64, vdupq_n_u64, vgetq_lane_u64, vld1q_u64,
-    };
-    let z = mins.len().min(maxs.len());
-    let vlo = vdupq_n_u64(lo_v);
-    let vhi = vdupq_n_u64(hi_v);
-    let min_ptr = mins.as_ptr();
-    let max_ptr = maxs.as_ptr();
-    let mut i = 0usize;
-    while i + 2 <= z {
-        // SAFETY: `i + 2 <= z <= min(mins.len(), maxs.len())` guarantees both 16-byte unaligned
-        // loads lie within `mins` and `maxs`.
-        let (mn, mx) = unsafe { (vld1q_u64(min_ptr.add(i)), vld1q_u64(max_ptr.add(i))) };
-        let hit = vandq_u64(vcgeq_u64(mx, vlo), vcleq_u64(mn, vhi));
-        let mask = ((vgetq_lane_u64(hit, 0) & 1) | ((vgetq_lane_u64(hit, 1) & 1) << 1)) << (i % 64);
-        out[i / 64] |= mask;
-        i += 2;
-    }
-    while i < z {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn eval_u64_raw_avx2(mins: &[u64], maxs: &[u64], lo_v: u64, hi_v: u64, out: &mut [u64]) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_andnot_si256, _mm256_castsi256_pd, _mm256_cmpgt_epi64, _mm256_loadu_si256,
-        _mm256_movemask_pd, _mm256_or_si256, _mm256_set1_epi64x, _mm256_xor_si256,
-    };
-    let z = mins.len().min(maxs.len());
-    let sign_bit = _mm256_set1_epi64x(i64::MIN);
-    let vlo = _mm256_set1_epi64x((lo_v ^ (1u64 << 63)) as i64);
-    let vhi = _mm256_set1_epi64x((hi_v ^ (1u64 << 63)) as i64);
-    let all_ones = _mm256_set1_epi64x(-1);
-    let min_ptr = mins.as_ptr();
-    let max_ptr = maxs.as_ptr();
-    let mut i = 0usize;
-    while i + 4 <= z {
-        // SAFETY: `i + 4 <= z <= min(mins.len(), maxs.len())` guarantees both 32-byte unaligned
-        // loads lie within `mins` and `maxs`.
-        let (mn_raw, mx_raw) = unsafe {
-            (
-                _mm256_loadu_si256(min_ptr.add(i) as *const __m256i),
-                _mm256_loadu_si256(max_ptr.add(i) as *const __m256i),
-            )
-        };
-        let mn = _mm256_xor_si256(mn_raw, sign_bit);
-        let mx = _mm256_xor_si256(mx_raw, sign_bit);
-        let fail = _mm256_or_si256(_mm256_cmpgt_epi64(vlo, mx), _mm256_cmpgt_epi64(mn, vhi));
-        let hit = _mm256_andnot_si256(fail, all_ones);
-        let mask = (_mm256_movemask_pd(_mm256_castsi256_pd(hit)) as u32) as u64;
-        out[i / 64] |= mask << (i % 64);
-        i += 4;
-    }
-    while i < z {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-        i += 1;
-    }
-}
-
-pub(super) fn eval_i32_raw_simd(mins: &[i32], maxs: &[i32], lo_v: i32, hi_v: i32, out: &mut [u64]) {
-    debug_assert_eq!(mins.len(), maxs.len());
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is always available on aarch64.
-        unsafe { eval_i32_raw_neon(mins, maxs, lo_v, hi_v, out) };
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability verified above.
-            unsafe { eval_i32_raw_avx2(mins, maxs, lo_v, hi_v, out) };
-            return;
-        }
-    }
-    #[allow(unreachable_code)]
-    eval_i32_raw_scalar(mins, maxs, lo_v, hi_v, out);
-}
-
-pub(super) fn eval_i32_raw_scalar(
-    mins: &[i32],
-    maxs: &[i32],
-    lo_v: i32,
-    hi_v: i32,
-    out: &mut [u64],
-) {
-    for i in 0..mins.len() {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn eval_i32_raw_neon(mins: &[i32], maxs: &[i32], lo_v: i32, hi_v: i32, out: &mut [u64]) {
-    use std::arch::aarch64::{
-        vandq_u32, vcgeq_s32, vcleq_s32, vdupq_n_s32, vgetq_lane_u32, vld1q_s32,
-    };
-    let z = mins.len().min(maxs.len());
-    let vlo = vdupq_n_s32(lo_v);
-    let vhi = vdupq_n_s32(hi_v);
-    let min_ptr = mins.as_ptr();
-    let max_ptr = maxs.as_ptr();
-    let mut i = 0usize;
-    while i + 4 <= z {
-        // SAFETY: `i + 4 <= z <= min(mins.len(), maxs.len())` guarantees both 16-byte unaligned
-        // loads lie within `mins` and `maxs`.
-        let (mn, mx) = unsafe { (vld1q_s32(min_ptr.add(i)), vld1q_s32(max_ptr.add(i))) };
-        let hit = vandq_u32(vcgeq_s32(mx, vlo), vcleq_s32(mn, vhi));
-        let m = ((vgetq_lane_u32(hit, 0) & 1)
-            | ((vgetq_lane_u32(hit, 1) & 1) << 1)
-            | ((vgetq_lane_u32(hit, 2) & 1) << 2)
-            | ((vgetq_lane_u32(hit, 3) & 1) << 3)) as u64;
-        out[i / 64] |= m << (i % 64);
-        i += 4;
-    }
-    while i < z {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn eval_i32_raw_avx2(mins: &[i32], maxs: &[i32], lo_v: i32, hi_v: i32, out: &mut [u64]) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_andnot_si256, _mm256_castsi256_ps, _mm256_cmpgt_epi32, _mm256_loadu_si256,
-        _mm256_movemask_ps, _mm256_or_si256, _mm256_set1_epi32,
-    };
-    let z = mins.len().min(maxs.len());
-    let vlo = _mm256_set1_epi32(lo_v);
-    let vhi = _mm256_set1_epi32(hi_v);
-    let all_ones = _mm256_set1_epi32(-1);
-    let min_ptr = mins.as_ptr();
-    let max_ptr = maxs.as_ptr();
-    let mut i = 0usize;
-    while i + 8 <= z {
-        // SAFETY: `i + 8 <= z <= min(mins.len(), maxs.len())` guarantees both 32-byte unaligned
-        // loads lie within `mins` and `maxs`.
-        let (mn, mx) = unsafe {
-            (
-                _mm256_loadu_si256(min_ptr.add(i) as *const __m256i),
-                _mm256_loadu_si256(max_ptr.add(i) as *const __m256i),
-            )
-        };
-        let fail = _mm256_or_si256(_mm256_cmpgt_epi32(vlo, mx), _mm256_cmpgt_epi32(mn, vhi));
-        let hit = _mm256_andnot_si256(fail, all_ones);
-        let mask = (_mm256_movemask_ps(_mm256_castsi256_ps(hit)) as u32) as u64;
-        out[i / 64] |= mask << (i % 64);
-        i += 8;
-    }
-    while i < z {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-        i += 1;
-    }
-}
-
-pub(super) fn eval_u32_raw_simd(mins: &[u32], maxs: &[u32], lo_v: u32, hi_v: u32, out: &mut [u64]) {
-    debug_assert_eq!(mins.len(), maxs.len());
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is always available on aarch64.
-        unsafe { eval_u32_raw_neon(mins, maxs, lo_v, hi_v, out) };
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability verified above.
-            unsafe { eval_u32_raw_avx2(mins, maxs, lo_v, hi_v, out) };
-            return;
-        }
-    }
-    #[allow(unreachable_code)]
-    eval_u32_raw_scalar(mins, maxs, lo_v, hi_v, out);
-}
-
-pub(super) fn eval_u32_raw_scalar(
-    mins: &[u32],
-    maxs: &[u32],
-    lo_v: u32,
-    hi_v: u32,
-    out: &mut [u64],
-) {
-    for i in 0..mins.len() {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn eval_u32_raw_neon(mins: &[u32], maxs: &[u32], lo_v: u32, hi_v: u32, out: &mut [u64]) {
-    use std::arch::aarch64::{
-        vandq_u32, vcgeq_u32, vcleq_u32, vdupq_n_u32, vgetq_lane_u32, vld1q_u32,
-    };
-    let z = mins.len().min(maxs.len());
-    let vlo = vdupq_n_u32(lo_v);
-    let vhi = vdupq_n_u32(hi_v);
-    let min_ptr = mins.as_ptr();
-    let max_ptr = maxs.as_ptr();
-    let mut i = 0usize;
-    while i + 4 <= z {
-        // SAFETY: `i + 4 <= z <= min(mins.len(), maxs.len())` guarantees both 16-byte unaligned
-        // loads lie within `mins` and `maxs`.
-        let (mn, mx) = unsafe { (vld1q_u32(min_ptr.add(i)), vld1q_u32(max_ptr.add(i))) };
-        let hit = vandq_u32(vcgeq_u32(mx, vlo), vcleq_u32(mn, vhi));
-        let m = ((vgetq_lane_u32(hit, 0) & 1)
-            | ((vgetq_lane_u32(hit, 1) & 1) << 1)
-            | ((vgetq_lane_u32(hit, 2) & 1) << 2)
-            | ((vgetq_lane_u32(hit, 3) & 1) << 3)) as u64;
-        out[i / 64] |= m << (i % 64);
-        i += 4;
-    }
-    while i < z {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-        i += 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn eval_u32_raw_avx2(mins: &[u32], maxs: &[u32], lo_v: u32, hi_v: u32, out: &mut [u64]) {
-    use std::arch::x86_64::{
-        __m256i, _mm256_andnot_si256, _mm256_castsi256_ps, _mm256_cmpgt_epi32, _mm256_loadu_si256,
-        _mm256_movemask_ps, _mm256_or_si256, _mm256_set1_epi32, _mm256_xor_si256,
-    };
-    let z = mins.len().min(maxs.len());
-    let sign_bit = _mm256_set1_epi32(i32::MIN);
-    let vlo = _mm256_set1_epi32((lo_v ^ (1u32 << 31)) as i32);
-    let vhi = _mm256_set1_epi32((hi_v ^ (1u32 << 31)) as i32);
-    let all_ones = _mm256_set1_epi32(-1);
-    let min_ptr = mins.as_ptr();
-    let max_ptr = maxs.as_ptr();
-    let mut i = 0usize;
-    while i + 8 <= z {
-        // SAFETY: `i + 8 <= z <= min(mins.len(), maxs.len())` guarantees both 32-byte unaligned
-        // loads lie within `mins` and `maxs`.
-        let (mn_raw, mx_raw) = unsafe {
-            (
-                _mm256_loadu_si256(min_ptr.add(i) as *const __m256i),
-                _mm256_loadu_si256(max_ptr.add(i) as *const __m256i),
-            )
-        };
-        let mn = _mm256_xor_si256(mn_raw, sign_bit);
-        let mx = _mm256_xor_si256(mx_raw, sign_bit);
-        let fail = _mm256_or_si256(_mm256_cmpgt_epi32(vlo, mx), _mm256_cmpgt_epi32(mn, vhi));
-        let hit = _mm256_andnot_si256(fail, all_ones);
-        let mask = (_mm256_movemask_ps(_mm256_castsi256_ps(hit)) as u32) as u64;
-        out[i / 64] |= mask << (i % 64);
-        i += 8;
-    }
-    while i < z {
-        if maxs[i] >= lo_v && mins[i] <= hi_v {
-            out[i / 64] |= 1u64 << (i % 64);
-        }
-        i += 1;
-    }
-}
-
-#[inline]
-fn set_all_zones(matched: &mut [u64], z: usize) {
-    let full = z / 64;
-    for w in &mut matched[..full] {
-        *w = u64::MAX;
-    }
-    let rem = z % 64;
-    if rem > 0 {
-        matched[full] = (1u64 << rem) - 1;
-    }
+    Some((lo, hi))
 }

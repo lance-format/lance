@@ -1128,6 +1128,358 @@ async fn test_step2a_r2_dictionary_upper_bound_and_mixed_nested_zero_row_batches
 }
 
 #[tokio::test]
+async fn test_extended_typed_soa_fsb_decimal_float16_small_ints_bool_parity() {
+    use arrow::datatypes::i256;
+    use arrow_array::{
+        BooleanArray, Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Float16Array,
+        Int8Array, Int16Array, UInt8Array, UInt16Array,
+    };
+
+    // 1. FixedSizeBinary(16): prefix ties, inverted range, cross-width query, missing extrema
+    let mut k1 = [0u8; 16];
+    k1[..8].copy_from_slice(b"samepref");
+    k1[15] = 1;
+    let mut k2 = [0u8; 16];
+    k2[..8].copy_from_slice(b"samepref");
+    k2[15] = 5;
+    let mut k3 = [0u8; 16];
+    k3[..8].copy_from_slice(b"samepref");
+    k3[15] = 3;
+    let fsb_batch = build_batch(
+        Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [Some(k1), Some([0x10; 16]), None].into_iter(),
+                16,
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [Some(k2), Some([0x20; 16]), None].into_iter(),
+                16,
+            )
+            .unwrap(),
+        ),
+        vec![0, 0, 0],
+        vec![0, 0, 0],
+        Some(vec![0, 0, 0]),
+        vec![0, 1, 2],
+        vec![0, 0, 0],
+        vec![10, 10, 1],
+    );
+    let fsb_idx = index_from_batch(fsb_batch, ZoneMapIndexVersion::V1);
+    let mut fsb_in_keys: Vec<[u8; 16]> = (0..20u8)
+        .map(|b| {
+            let mut a = [0u8; 16];
+            a[0] = b;
+            a
+        })
+        .collect();
+    fsb_in_keys.push(k3);
+    let fsb_in_arr: ArrayRef = Arc::new(
+        FixedSizeBinaryArray::try_from_iter(fsb_in_keys.iter().map(|k| k.as_slice())).unwrap(),
+    );
+    let fsb_cross_width_arr: ArrayRef = Arc::new(
+        FixedSizeBinaryArray::try_from_iter([[0x15u8; 8].as_slice()].into_iter()).unwrap(),
+    );
+    assert_soa_matches_oracle(
+        &fsb_idx,
+        &[
+            SargableQuery::Equals(ScalarValue::FixedSizeBinary(16, Some(k3.to_vec()))),
+            SargableQuery::Equals(ScalarValue::FixedSizeBinary(8, Some(vec![0x15; 8]))),
+            SargableQuery::Range(
+                Bound::Excluded(ScalarValue::FixedSizeBinary(16, Some(k1.to_vec()))),
+                Bound::Excluded(ScalarValue::FixedSizeBinary(16, Some(k2.to_vec()))),
+            ),
+            SargableQuery::Range(
+                Bound::Included(ScalarValue::FixedSizeBinary(16, Some([0x20; 16].to_vec()))),
+                Bound::Included(ScalarValue::FixedSizeBinary(16, Some([0x10; 16].to_vec()))),
+            ),
+            SargableQuery::IsIn(fsb_in_arr),
+            SargableQuery::IsIn(fsb_cross_width_arr),
+        ],
+    );
+
+    // 2. Decimal128 (with Excluded(MAX/MIN), inverted, IsIn K>16, and precision/scale mismatch)
+    let dec128_batch = build_batch(
+        Arc::new(
+            Decimal128Array::from(vec![Some(10), Some(5), None])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+        ),
+        Arc::new(
+            Decimal128Array::from(vec![Some(20), Some(6), None])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+        ),
+        vec![0, 0, 0],
+        vec![0, 0, 0],
+        Some(vec![0, 0, 0]),
+        vec![0, 1, 2],
+        vec![0, 0, 0],
+        vec![10, 10, 2],
+    );
+    let dec128_idx = index_from_batch(dec128_batch, ZoneMapIndexVersion::V1);
+    let dec128_in: ArrayRef = Arc::new(
+        Decimal128Array::from((0..24i128).map(Some).collect::<Vec<_>>())
+            .with_precision_and_scale(38, 2)
+            .unwrap(),
+    );
+    assert_soa_matches_oracle(
+        &dec128_idx,
+        &[
+            SargableQuery::Equals(ScalarValue::Decimal128(Some(15), 38, 2)),
+            SargableQuery::Equals(ScalarValue::Decimal128(Some(15), 18, 2)), // scale/precision mismatch
+            SargableQuery::Range(
+                Bound::Excluded(ScalarValue::Decimal128(Some(5), 38, 2)),
+                Bound::Excluded(ScalarValue::Decimal128(Some(6), 38, 2)),
+            ),
+            SargableQuery::Range(
+                Bound::Excluded(ScalarValue::Decimal128(Some(i128::MAX), 38, 2)),
+                Bound::Unbounded,
+            ),
+            SargableQuery::Range(
+                Bound::Unbounded,
+                Bound::Excluded(ScalarValue::Decimal128(Some(i128::MIN), 38, 2)),
+            ),
+            SargableQuery::Range(
+                Bound::Included(ScalarValue::Decimal128(Some(18), 38, 2)),
+                Bound::Included(ScalarValue::Decimal128(Some(12), 38, 2)),
+            ),
+            SargableQuery::IsIn(dec128_in),
+        ],
+    );
+
+    // 3. Decimal256
+    let dec256_batch = build_batch(
+        Arc::new(
+            Decimal256Array::from(vec![Some(i256::from_i128(100)), None])
+                .with_precision_and_scale(76, 0)
+                .unwrap(),
+        ),
+        Arc::new(
+            Decimal256Array::from(vec![Some(i256::from_i128(200)), None])
+                .with_precision_and_scale(76, 0)
+                .unwrap(),
+        ),
+        vec![0, 0],
+        vec![0, 0],
+        Some(vec![0, 0]),
+        vec![0, 1],
+        vec![0, 0],
+        vec![10, 2],
+    );
+    let dec256_idx = index_from_batch(dec256_batch, ZoneMapIndexVersion::V1);
+    let dec256_in: ArrayRef = Arc::new(
+        Decimal256Array::from(vec![Some(i256::from_i128(150)), Some(i256::from_i128(999))])
+            .with_precision_and_scale(76, 0)
+            .unwrap(),
+    );
+    assert_soa_matches_oracle(
+        &dec256_idx,
+        &[
+            SargableQuery::Equals(ScalarValue::Decimal256(Some(i256::from_i128(150)), 76, 0)),
+            SargableQuery::Range(
+                Bound::Excluded(ScalarValue::Decimal256(Some(i256::MAX), 76, 0)),
+                Bound::Unbounded,
+            ),
+            SargableQuery::IsIn(dec256_in),
+        ],
+    );
+
+    // 4. Float16 (sortable bijection + ±0.0 + ±NaN + IsIn K>16 + legacy V0 NaN-max)
+    let f16s = [
+        -half::f16::NAN,
+        half::f16::NEG_INFINITY,
+        half::f16::from_f32(-10.0),
+        half::f16::from_f32(-0.0),
+        half::f16::from_f32(0.0),
+        half::f16::from_f32(10.0),
+        half::f16::INFINITY,
+        half::f16::NAN,
+    ];
+    for w in f16s.windows(2) {
+        assert!(super::soa::f16_to_sortable_i32(w[0]) < super::soa::f16_to_sortable_i32(w[1]));
+    }
+    let f16_batch = build_batch(
+        Arc::new(Float16Array::from(vec![
+            Some(half::f16::from_f32(1.0)),
+            Some(half::f16::from_f32(-0.0)),
+            None,
+        ])),
+        Arc::new(Float16Array::from(vec![
+            Some(half::f16::from_f32(1.0)),
+            Some(half::f16::from_f32(5.0)),
+            None,
+        ])),
+        vec![0, 0, 0],
+        vec![1, 1, 0],
+        Some(vec![0, 1, 0]),
+        vec![0, 1, 2],
+        vec![0, 0, 0],
+        vec![10, 10, 2],
+    );
+    let f16_idx = index_from_batch(f16_batch, ZoneMapIndexVersion::V1);
+    let mut f16_in_vals: Vec<Option<half::f16>> = (2..22)
+        .map(|k| Some(half::f16::from_f32(k as f32 * 10.0)))
+        .collect();
+    f16_in_vals.push(Some(half::f16::NAN));
+    let f16_in_arr: ArrayRef = Arc::new(Float16Array::from(f16_in_vals));
+    assert_soa_matches_oracle(
+        &f16_idx,
+        &[
+            SargableQuery::Equals(ScalarValue::Float16(Some(half::f16::from_f32(0.0)))),
+            SargableQuery::Equals(ScalarValue::Float16(Some(half::f16::from_f32(-0.0)))),
+            SargableQuery::Equals(ScalarValue::Float16(Some(half::f16::NAN))),
+            SargableQuery::Equals(ScalarValue::Float16(Some(-half::f16::NAN))),
+            SargableQuery::Range(
+                Bound::Included(ScalarValue::Float16(Some(half::f16::from_f32(10.0)))),
+                Bound::Unbounded,
+            ),
+            SargableQuery::Range(
+                Bound::Unbounded,
+                Bound::Excluded(ScalarValue::Float16(Some(half::f16::from_f32(-1.0)))),
+            ),
+            SargableQuery::IsIn(f16_in_arr),
+        ],
+    );
+
+    // 5. Int8, Int16, UInt8, UInt16, Boolean
+    let i8_idx = index_from_batch(
+        build_batch(
+            Arc::new(Int8Array::from(vec![Some(-10), Some(5), None])),
+            Arc::new(Int8Array::from(vec![Some(0), Some(6), None])),
+            vec![0, 0, 0],
+            vec![0, 0, 0],
+            Some(vec![0, 0, 0]),
+            vec![0, 1, 2],
+            vec![0, 0, 0],
+            vec![5, 5, 1],
+        ),
+        ZoneMapIndexVersion::V1,
+    );
+    assert_soa_matches_oracle(
+        &i8_idx,
+        &[
+            SargableQuery::Equals(ScalarValue::Int8(Some(-5))),
+            SargableQuery::Range(
+                Bound::Excluded(ScalarValue::Int8(Some(5))),
+                Bound::Excluded(ScalarValue::Int8(Some(6))),
+            ),
+            SargableQuery::Range(
+                Bound::Excluded(ScalarValue::Int8(Some(i8::MAX))),
+                Bound::Unbounded,
+            ),
+            SargableQuery::IsIn(Arc::new(Int8Array::from(vec![Some(-5), Some(100)]))),
+        ],
+    );
+
+    let u8_idx = index_from_batch(
+        build_batch(
+            Arc::new(UInt8Array::from(vec![Some(1), Some(200)])),
+            Arc::new(UInt8Array::from(vec![Some(10), Some(255)])),
+            vec![0, 0],
+            vec![0, 0],
+            Some(vec![0, 0]),
+            vec![0, 1],
+            vec![0, 0],
+            vec![5, 5],
+        ),
+        ZoneMapIndexVersion::V1,
+    );
+    assert_soa_matches_oracle(
+        &u8_idx,
+        &[
+            SargableQuery::Equals(ScalarValue::UInt8(Some(5))),
+            SargableQuery::IsIn(Arc::new(UInt8Array::from(vec![Some(5), Some(250)]))),
+        ],
+    );
+
+    let i16_idx = index_from_batch(
+        build_batch(
+            Arc::new(Int16Array::from(vec![Some(-1000), Some(500)])),
+            Arc::new(Int16Array::from(vec![Some(0), Some(600)])),
+            vec![0, 0],
+            vec![0, 0],
+            Some(vec![0, 0]),
+            vec![0, 1],
+            vec![0, 0],
+            vec![5, 5],
+        ),
+        ZoneMapIndexVersion::V1,
+    );
+    assert_soa_matches_oracle(
+        &i16_idx,
+        &[
+            SargableQuery::Equals(ScalarValue::Int16(Some(550))),
+            SargableQuery::IsIn(Arc::new(Int16Array::from(vec![Some(-500), Some(700)]))),
+        ],
+    );
+
+    let u16_idx = index_from_batch(
+        build_batch(
+            Arc::new(UInt16Array::from(vec![Some(10), Some(50000)])),
+            Arc::new(UInt16Array::from(vec![Some(20), Some(60000)])),
+            vec![0, 0],
+            vec![0, 0],
+            Some(vec![0, 0]),
+            vec![0, 1],
+            vec![0, 0],
+            vec![5, 5],
+        ),
+        ZoneMapIndexVersion::V1,
+    );
+    assert_soa_matches_oracle(
+        &u16_idx,
+        &[
+            SargableQuery::Equals(ScalarValue::UInt16(Some(55000))),
+            SargableQuery::IsIn(Arc::new(UInt16Array::from(vec![Some(15), Some(65000)]))),
+        ],
+    );
+
+    let bool_idx = index_from_batch(
+        build_batch(
+            Arc::new(BooleanArray::from(vec![
+                Some(false),
+                Some(true),
+                Some(false),
+                None,
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(false),
+                Some(true),
+                Some(true),
+                None,
+            ])),
+            vec![0, 0, 0, 0],
+            vec![0, 0, 0, 0],
+            Some(vec![0, 0, 0, 0]),
+            vec![0, 1, 2, 3],
+            vec![0, 0, 0, 0],
+            vec![5, 5, 5, 2],
+        ),
+        ZoneMapIndexVersion::V1,
+    );
+    assert_soa_matches_oracle(
+        &bool_idx,
+        &[
+            SargableQuery::Equals(ScalarValue::Boolean(Some(true))),
+            SargableQuery::Equals(ScalarValue::Boolean(Some(false))),
+            SargableQuery::Range(
+                Bound::Excluded(ScalarValue::Boolean(Some(false))),
+                Bound::Unbounded,
+            ),
+            SargableQuery::Range(
+                Bound::Excluded(ScalarValue::Boolean(Some(true))),
+                Bound::Unbounded,
+            ),
+            SargableQuery::IsIn(Arc::new(BooleanArray::from(vec![Some(true)]))),
+            SargableQuery::IsIn(Arc::new(BooleanArray::from(vec![Some(false), None]))),
+        ],
+    );
+}
+
+#[tokio::test]
 #[ignore = "manual release-mode warm 13k-zone micro-benchmark for Gate 1 §3 verification"]
 #[allow(clippy::print_stdout)]
 async fn bench_warm_13k_zones_timestamp_and_uuid() {
@@ -1342,5 +1694,89 @@ async fn bench_warm_13k_zones_timestamp_and_uuid() {
             "BENCH_SEARCH {name}: stock={stock_search_us:.1} us, soa={soa_search_us:.1} us, speedup={:.2}x (hits={soa_cnt}/{Z})",
             stock_search_us / soa_search_us
         );
+    }
+
+    // 3. FixedSizeBinary(16), Decimal128, Float16 (13,000 zones — Gatekeeper fallback workload)
+    let keys: Vec<[u8; 16]> = (0..Z as u128).map(u128::to_be_bytes).collect();
+    let fsb_col: ArrayRef = Arc::new(
+        arrow_array::FixedSizeBinaryArray::try_from_iter(keys.iter().map(|k| k.as_slice()))
+            .unwrap(),
+    );
+    let dec_col: ArrayRef = Arc::new(
+        arrow_array::Decimal128Array::from((0..Z as i128).collect::<Vec<_>>())
+            .with_precision_and_scale(38, 0)
+            .unwrap(),
+    );
+    let f16_col: ArrayRef = Arc::new(arrow_array::Float16Array::from(
+        (0..Z)
+            .map(|i| half::f16::from_f32(i as f32))
+            .collect::<Vec<_>>(),
+    ));
+    for (name, col, target) in [
+        (
+            "fsb16",
+            fsb_col,
+            ScalarValue::FixedSizeBinary(16, Some(6500u128.to_be_bytes().to_vec())),
+        ),
+        (
+            "decimal128",
+            dec_col,
+            ScalarValue::Decimal128(Some(6500), 38, 0),
+        ),
+        (
+            "float16",
+            f16_col,
+            ScalarValue::Float16(Some(half::f16::from_f32(6500.0))),
+        ),
+    ] {
+        let batch = build_batch(
+            col.clone(),
+            col,
+            vec![0; Z],
+            vec![0; Z],
+            Some(vec![0; Z]),
+            (0..Z as u64).map(|i| i / 64).collect(),
+            (0..Z as u64).map(|i| (i % 64) * 8192).collect(),
+            vec![8192; Z],
+        );
+        let idx = index_from_batch(batch, ZoneMapIndexVersion::V1);
+        let zones = idx.zones();
+        for (kind, q) in [
+            ("eq", SargableQuery::Equals(target.clone())),
+            (
+                "range",
+                SargableQuery::Range(Bound::Included(target.clone()), Bound::Included(target)),
+            ),
+        ] {
+            let stock_map = stock_search_oracle(&idx, &zones, &q);
+            let soa_res = idx.search(&q, &NoOpMetricsCollector).await.unwrap();
+            assert_eq!(
+                soa_res,
+                SearchResult::at_most(stock_map),
+                "full search() parity mismatch on {name}_{kind}"
+            );
+            let t0 = Instant::now();
+            let mut stock_rows = 0u64;
+            for _ in 0..ITERS {
+                let m = stock_search_oracle(&idx, &zones, &q);
+                stock_rows += m.len().unwrap_or(0);
+            }
+            let stock_us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+            let t1 = Instant::now();
+            let mut soa_rows = 0u64;
+            for _ in 0..ITERS {
+                let SearchResult::AtMost(m) = idx.search(&q, &NoOpMetricsCollector).await.unwrap()
+                else {
+                    panic!("expected AtMost");
+                };
+                soa_rows += m.len().unwrap_or(0);
+            }
+            let soa_us = t1.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+            assert_eq!(stock_rows, soa_rows);
+            println!(
+                "BENCH_SEARCH {name}_{kind}: stock={stock_us:.1} us, soa={soa_us:.1} us, speedup={:.2}x",
+                stock_us / soa_us
+            );
+        }
     }
 }

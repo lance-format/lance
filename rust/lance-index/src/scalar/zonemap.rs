@@ -3884,6 +3884,7 @@ pub async fn write_zonemap_segment(
         .await
 }
 
+mod simd;
 mod soa;
 
 #[cfg(test)]
