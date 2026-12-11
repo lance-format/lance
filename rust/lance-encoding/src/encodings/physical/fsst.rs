@@ -15,6 +15,7 @@
 //!
 //! FSST encoding is transparent.
 
+use arrow_array::OffsetSizeTrait;
 use fsst::fsst::FsstDecompressor;
 use lance_core::{Error, Result};
 
@@ -22,9 +23,12 @@ use crate::{
     buffer::LanceBuffer,
     compression::{MiniBlockDecompressor, VariablePerValueDecompressor},
     data::{BlockInfo, DataBlock, VariableWidthBlock},
-    encodings::logical::primitive::{
-        fullzip::{PerValueCompressor, PerValueDataBlock},
-        miniblock::{MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor},
+    encodings::{
+        logical::primitive::{
+            fullzip::{PerValueCompressor, PerValueDataBlock},
+            miniblock::{MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor},
+        },
+        physical::block::BufferCompressor,
     },
     format::{
         EncodingUtils,
@@ -189,6 +193,153 @@ impl PerValueCompressor for FsstPerValueEncoder {
             EncodingUtils::fsst(binary_array_encoding, compressed.symbol_table),
         ))
     }
+}
+
+/// String bytes sampled to compare FSST with per-value general compression.
+const PER_VALUE_SAMPLE_BYTES: usize = 64 * 1024;
+/// Values sampled to compare FSST with per-value general compression. Empty
+/// values add no bytes, so the byte budget alone does not bound the sample.
+const PER_VALUE_SAMPLE_VALUES: usize = 1024;
+/// Evenly spaced windows of consecutive values that make up a large page's sample.
+const PER_VALUE_SAMPLE_WINDOWS: usize = 16;
+
+/// Whether FSST stores `data` in fewer bytes than compressing each value on its
+/// own with `compressor`.
+///
+/// Per-value compression cannot reuse context across values, so short values
+/// often compress better with one page-wide FSST symbol table. The estimate
+/// compresses a bounded sample of the page both ways and charges FSST for its
+/// symbol table. Per-value compression also frames every value, empty ones
+/// included, so that overhead is projected by value count and the compressed
+/// content by bytes. Both encodings keep one offset per value, so offsets are
+/// not counted.
+pub(crate) fn fsst_beats_per_value_compression(
+    data: &VariableWidthBlock,
+    compressor: &dyn BufferCompressor,
+) -> Result<bool> {
+    match data.bits_per_offset {
+        32 => fsst_beats_per_value_compression_typed::<i32>(data, compressor),
+        64 => fsst_beats_per_value_compression_typed::<i64>(data, compressor),
+        _ => Ok(false),
+    }
+}
+
+fn fsst_beats_per_value_compression_typed<T: OffsetSizeTrait>(
+    data: &VariableWidthBlock,
+    compressor: &dyn BufferCompressor,
+) -> Result<bool> {
+    let offsets = data.offsets.borrow_to_typed_slice::<T>();
+    let offsets = offsets.as_ref();
+    let Some(num_values) = offsets.len().checked_sub(1).filter(|&count| count > 0) else {
+        return Ok(false);
+    };
+    let bytes = data.data.as_ref();
+    let first_byte = offsets[0].as_usize();
+    let page_bytes = offsets[num_values].as_usize() - first_byte;
+    if page_bytes == 0 {
+        return Ok(false);
+    }
+    let windows = if page_bytes <= PER_VALUE_SAMPLE_BYTES && num_values <= PER_VALUE_SAMPLE_VALUES {
+        1
+    } else {
+        PER_VALUE_SAMPLE_WINDOWS
+    };
+    let window_bytes_budget = (page_bytes.min(PER_VALUE_SAMPLE_BYTES) / windows).max(1);
+    let window_values_budget = (PER_VALUE_SAMPLE_VALUES / windows).max(1);
+
+    // The frame a value gets regardless of its content.
+    let mut compressed_value = Vec::new();
+    compressor.compress(&[], &mut compressed_value)?;
+    let frame_bytes = compressed_value.len();
+
+    let mut sample = Vec::with_capacity(page_bytes.min(PER_VALUE_SAMPLE_BYTES));
+    let mut sample_offsets = Vec::with_capacity(PER_VALUE_SAMPLE_VALUES + 1);
+    sample_offsets.push(T::zero());
+    let mut per_value_bytes = 0_usize;
+
+    for window in 0..windows {
+        let first = (window as u128 * num_values as u128 / windows as u128) as usize;
+        let end = (((window + 1) as u128 * num_values as u128 / windows as u128) as usize)
+            .min(first.saturating_add(window_values_budget));
+        let mut window_bytes = 0;
+        for index in first..end {
+            let value = &bytes[offsets[index].as_usize()..offsets[index + 1].as_usize()];
+            if !value.is_empty()
+                && ((window_bytes > 0 && window_bytes + value.len() > window_bytes_budget)
+                    || sample.len() + value.len() > PER_VALUE_SAMPLE_BYTES)
+            {
+                break;
+            }
+            if value.is_empty() {
+                per_value_bytes += frame_bytes;
+            } else {
+                compressed_value.clear();
+                compressor.compress(value, &mut compressed_value)?;
+                per_value_bytes += compressed_value.len();
+                sample.extend_from_slice(value);
+            }
+            sample_offsets.push(T::from_usize(sample.len()).ok_or_else(|| {
+                Error::internal("FSST sample offsets overflow the page offset type")
+            })?);
+            window_bytes += value.len();
+        }
+    }
+
+    // If row-strided windows landed exclusively on empty strings in a sparse
+    // page with non-empty text, sample by content byte position so we still
+    // measure real text content and compare per-value frame overhead.
+    if sample.is_empty() {
+        sample_offsets.truncate(1);
+        per_value_bytes = 0;
+        let mut previous_index = None;
+        for slot in 0..PER_VALUE_SAMPLE_WINDOWS {
+            let target = first_byte
+                + ((2 * slot + 1) as u128 * page_bytes as u128
+                    / (2 * PER_VALUE_SAMPLE_WINDOWS) as u128) as usize;
+            let (mut low, mut high) = (0, num_values);
+            while high - low > 1 {
+                let mid = low + (high - low) / 2;
+                if offsets[mid].as_usize() <= target {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            if previous_index == Some(low) {
+                continue;
+            }
+            let value = &bytes[offsets[low].as_usize()..offsets[low + 1].as_usize()];
+            if value.is_empty() || sample.len() + value.len() > PER_VALUE_SAMPLE_BYTES {
+                continue;
+            }
+            previous_index = Some(low);
+            compressed_value.clear();
+            compressor.compress(value, &mut compressed_value)?;
+            per_value_bytes += compressed_value.len();
+            sample.extend_from_slice(value);
+            sample_offsets.push(T::from_usize(sample.len()).ok_or_else(|| {
+                Error::internal("FSST sample offsets overflow the page offset type")
+            })?);
+        }
+    }
+    if sample.is_empty() {
+        return Ok(false);
+    }
+    let sampled_values = sample_offsets.len() - 1;
+
+    // FSST copies a sample below its minimum input size. The page itself is
+    // large enough for a symbol table, so that copy only understates FSST.
+    let mut symbol_table = vec![0_u8; fsst::fsst::FSST_SYMBOL_TABLE_SIZE];
+    let (fsst_bytes, _) = fsst::fsst::compress_into(&mut symbol_table, &sample, &sample_offsets)?;
+
+    let scale_by_bytes =
+        |sampled: usize| sampled as u128 * page_bytes as u128 / sample.len() as u128;
+    let per_value_content = per_value_bytes.saturating_sub(sampled_values * frame_bytes);
+    let page_per_value_bytes =
+        num_values as u128 * frame_bytes as u128 + scale_by_bytes(per_value_content);
+    let page_fsst_bytes =
+        scale_by_bytes(fsst_bytes.len()) + fsst::fsst::FSST_SYMBOL_TABLE_SIZE as u128;
+    Ok(page_fsst_bytes < page_per_value_bytes)
 }
 
 #[derive(Debug)]
@@ -516,5 +667,116 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
         assert!(err.to_string().contains("symbol length"), "{err}");
+    }
+
+    /// A page of mostly empty strings stops sampling at the value budget,
+    /// and still charges per-value compression its frame for every row.
+    #[test]
+    fn test_fsst_per_value_probe_bounds_empty_values() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::buffer::LanceBuffer;
+        use crate::data::{BlockInfo, VariableWidthBlock};
+        use crate::encodings::physical::block::{BufferCompressor, CompressionConfig};
+
+        /// Stores each value uncompressed behind an 8-byte length frame.
+        #[derive(Debug, Default)]
+        struct FramedCopy {
+            calls: AtomicUsize,
+            input_bytes: AtomicUsize,
+        }
+        impl BufferCompressor for FramedCopy {
+            fn compress(&self, input: &[u8], output: &mut Vec<u8>) -> lance_core::Result<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.input_bytes.fetch_add(input.len(), Ordering::Relaxed);
+                output.extend_from_slice(&(input.len() as u64).to_le_bytes());
+                output.extend_from_slice(input);
+                Ok(())
+            }
+            fn decompress(&self, _input: &[u8], _output: &mut Vec<u8>) -> lance_core::Result<()> {
+                unreachable!()
+            }
+            fn config(&self) -> CompressionConfig {
+                CompressionConfig::default()
+            }
+        }
+
+        let num_values = 1_000_000;
+        let text = b"the history of the city by the river was founded in a century";
+        let mut bytes = Vec::new();
+        let mut offsets = vec![0_i32];
+        for row in 0..num_values {
+            if row % 1000 == 0 {
+                bytes.extend_from_slice(text);
+            }
+            offsets.push(bytes.len() as i32);
+        }
+        let data = VariableWidthBlock {
+            data: LanceBuffer::from(bytes),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            bits_per_offset: 32,
+            num_values: num_values as u64,
+            block_info: BlockInfo::new(),
+        };
+        let compressor = FramedCopy::default();
+        assert!(super::fsst_beats_per_value_compression(&data, &compressor).unwrap());
+        let calls = compressor.calls.load(Ordering::Relaxed);
+        let input_bytes = compressor.input_bytes.load(Ordering::Relaxed);
+        assert!(calls <= super::PER_VALUE_SAMPLE_VALUES + 1, "{calls} calls");
+        assert!(
+            input_bytes <= super::PER_VALUE_SAMPLE_BYTES,
+            "{input_bytes} bytes"
+        );
+
+        // 1,024 rows of 4,095 bytes must still respect the 64 KiB sample cap.
+        let near_max = b"the quick brown fox jumps over the lazy dog 0123456789 ".repeat(75);
+        let near_max = &near_max[..4095];
+        let mut bytes = Vec::with_capacity(1024 * near_max.len());
+        let mut offsets = Vec::with_capacity(1025);
+        offsets.push(0_i32);
+        for _ in 0..1024 {
+            bytes.extend_from_slice(near_max);
+            offsets.push(bytes.len() as i32);
+        }
+        let data = VariableWidthBlock {
+            data: LanceBuffer::from(bytes),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            bits_per_offset: 32,
+            num_values: 1024,
+            block_info: BlockInfo::new(),
+        };
+        let compressor = FramedCopy::default();
+        assert!(super::fsst_beats_per_value_compression(&data, &compressor).unwrap());
+        assert!(
+            compressor.input_bytes.load(Ordering::Relaxed) <= super::PER_VALUE_SAMPLE_BYTES,
+            "compressed {} bytes",
+            compressor.input_bytes.load(Ordering::Relaxed)
+        );
+
+        // Sparse text where row-strided windows miss every non-empty row:
+        // byte-position fallback still locates non-empty text and selects FSST.
+        let mut bytes = Vec::new();
+        let mut offsets = Vec::with_capacity(65_537);
+        offsets.push(0_i32);
+        for row in 0..65_536 {
+            if row % 4096 == 100 {
+                bytes.extend_from_slice(near_max);
+            }
+            offsets.push(bytes.len() as i32);
+        }
+        let data = VariableWidthBlock {
+            data: LanceBuffer::from(bytes),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            bits_per_offset: 32,
+            num_values: 65_536,
+            block_info: BlockInfo::new(),
+        };
+        let compressor = FramedCopy::default();
+        assert!(super::fsst_beats_per_value_compression(&data, &compressor).unwrap());
+        assert!(
+            compressor.input_bytes.load(Ordering::Relaxed) <= super::PER_VALUE_SAMPLE_BYTES,
+            "compressed {} bytes",
+            compressor.input_bytes.load(Ordering::Relaxed)
+        );
     }
 }

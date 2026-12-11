@@ -16,7 +16,9 @@ use crate::encodings::physical::alp::{AlpMiniBlockEncoder, alp_sample_applicable
 use crate::encodings::physical::block::{
     CompressionConfig, CompressionScheme, GeneralBufferCompressor,
 };
-use crate::encodings::physical::byte_stream_split::{ByteStreamSplitEncoder, should_use_bss};
+use crate::encodings::physical::byte_stream_split::{
+    ByteStreamSplitEncoder, bss_mode_applies_to, should_use_bss,
+};
 use crate::encodings::physical::rle::{RleEncoder, select_run_length_width};
 use crate::format::metadata::CompressiveEncoding;
 
@@ -60,8 +62,10 @@ impl FixedSizeListValues<'_> {
         let candidates = if let Some(scheme) = &params.compression {
             // Wide integer tensors may already use per-row General or AxisDelta.
             // Leave that decision with the per-value encoder.
+            let bss_mode = params.bss.unwrap_or(BssMode::Auto);
             let bss = (flat_is_chunked || !leaf_type.is_integer())
-                && should_use_bss(&self.leaf, params.bss.unwrap_or(BssMode::Auto));
+                && bss_mode_applies_to(bss_mode, leaf_type)
+                && should_use_bss(&self.leaf, bss_mode);
             let config = scheme
                 .parse()
                 .ok()

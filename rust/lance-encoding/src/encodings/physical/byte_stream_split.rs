@@ -60,6 +60,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use arrow_array::{cast::AsArray, types::UInt64Type};
+use arrow_schema::DataType;
 use futures::future::join_all;
 #[cfg(target_arch = "x86_64")]
 use lance_core::utils::cpu::CpuFeatures;
@@ -1021,6 +1022,17 @@ mod aarch64_neon {
         }
         unsplit_scalar_range::<8>(src, dst, num_values, i);
     }
+}
+
+/// Whether `mode` lets BSS consider values of `data_type`.
+///
+/// Automatic selection only considers floating-point values, whose sign and
+/// exponent bytes cluster after the split. Integer and temporal values have
+/// dedicated codecs (bitpacking, RLE, dictionary) that a split would otherwise
+/// displace whenever general compression is requested. An explicit `on` still
+/// applies to every supported width.
+pub fn bss_mode_applies_to(mode: BssMode, data_type: &DataType) -> bool {
+    mode != BssMode::Auto || matches!(data_type, DataType::Float32 | DataType::Float64)
 }
 
 /// Determine if BSS should be used based on mode and data characteristics
