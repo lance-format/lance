@@ -20,8 +20,9 @@ use datafusion_common::{
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::consumer::{
-    DefaultSubstraitConsumer, SubstraitConsumer, from_field_reference, from_singular_or_list,
-    from_substrait_agg_func, from_substrait_named_struct, from_substrait_rex, from_substrait_sorts,
+    DefaultSubstraitConsumer, SubstraitConsumer, from_field_reference, from_scalar_function,
+    from_singular_or_list, from_substrait_agg_func, from_substrait_named_struct,
+    from_substrait_rex, from_substrait_sorts,
 };
 use datafusion_substrait::substrait::proto::{
     AggregateRel, Expression, ExpressionReference, ExtendedExpression, ExtensionLeafRel,
@@ -810,6 +811,35 @@ impl SubstraitConsumer for FilterConsumer<'_> {
         from_singular_or_list(self, expr, input_schema).await
     }
 
+    async fn consume_scalar_function(
+        &self,
+        expr: &datafusion_substrait::substrait::proto::expression::ScalarFunction,
+        input_schema: &DFSchema,
+    ) -> datafusion_common::Result<Expr> {
+        // DataFusion drops function options and matches strings case-sensitively.
+        // Substrait has a consumer reject an option whose preferences it cannot follow.
+        if let Some(option) = expr.options.iter().find(|option| {
+            option.name.eq_ignore_ascii_case("case_sensitivity")
+                && !option
+                    .preference
+                    .iter()
+                    .any(|value| value.eq_ignore_ascii_case("CASE_SENSITIVE"))
+        }) {
+            let function = self
+                .inner
+                .get_extensions()
+                .functions
+                .get(&expr.function_reference)
+                .map_or("<unknown>", String::as_str);
+            return not_impl_err!(
+                "function `{function}` asks for {} {:?}, but Lance evaluates it case-sensitively",
+                option.name,
+                option.preference
+            );
+        }
+        from_scalar_function(self, expr, input_schema).await
+    }
+
     async fn consume_field_reference(
         &self,
         field_ref: &FieldReference,
@@ -1178,14 +1208,15 @@ mod tests {
     use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
     use datafusion::{
         execution::SessionState,
+        functions::expr_fn::starts_with,
         logical_expr::{BinaryExpr, Case, Operator},
         prelude::{Expr, SessionContext, col, lit},
     };
     use datafusion_common::{Column, ScalarValue};
     use datafusion_functions::core::expr_ext::FieldAccessor;
     use datafusion_substrait::substrait::proto::{
-        Expression, ExpressionReference, ExtendedExpression, FunctionArgument, NamedStruct, Type,
-        Version,
+        Expression, ExpressionReference, ExtendedExpression, FunctionArgument, FunctionOption,
+        NamedStruct, Type, Version,
         expression::{
             Cast, FieldReference, IfThen, Literal, Nested, ReferenceSegment, RexType,
             ScalarFunction,
@@ -2755,5 +2786,78 @@ mod tests {
         ]);
 
         assert_substrait_roundtrip(schema, starts_with_expr).await;
+    }
+
+    /// DataFusion drops function options, so a `case_sensitivity` option decodes only
+    /// when it accepts the case-sensitive match. Other options pass through.
+    #[rstest]
+    #[case::insensitive_only(
+        starts_with(col("name"), lit("a")),
+        "case_sensitivity",
+        &["CASE_INSENSITIVE"],
+        false
+    )]
+    #[case::sensitive_fallback(
+        starts_with(col("name"), lit("a")),
+        "case_sensitivity",
+        &["CASE_INSENSITIVE", "CASE_SENSITIVE"],
+        true
+    )]
+    #[case::sensitive_only(
+        starts_with(col("name"), lit("a")),
+        "case_sensitivity",
+        &["CASE_SENSITIVE"],
+        true
+    )]
+    #[case::mixed_case_insensitive(
+        starts_with(col("name"), lit("a")),
+        "Case_Sensitivity",
+        &["case_insensitive"],
+        false
+    )]
+    #[case::mixed_case_sensitive(
+        starts_with(col("name"), lit("a")),
+        "Case_Sensitivity",
+        &["Case_Sensitive"],
+        true
+    )]
+    #[case::overflow(col("id") + lit(1_i32), "overflow", &["ERROR"], true)]
+    #[tokio::test]
+    async fn test_function_option_preferences(
+        #[case] expr: Expr,
+        #[case] option: &str,
+        #[case] preference: &[&str],
+        #[case] accepted: bool,
+    ) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let state = session_state();
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        let Some(ExprType::Expression(Expression {
+            rex_type: Some(RexType::ScalarFunction(function)),
+        })) = &mut envelope.referred_expr[0].expr_type
+        else {
+            panic!("expected a function call: {envelope:?}");
+        };
+        function.options.push(FunctionOption {
+            name: option.to_string(),
+            preference: preference.iter().map(ToString::to_string).collect(),
+        });
+
+        let result = parse_substrait(&envelope.encode_to_vec(), schema, &state).await;
+        if accepted {
+            assert_eq!(result.unwrap(), expr);
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            let message = error.to_string();
+            assert!(
+                message.contains("starts_with") && message.contains(option),
+                "{message}"
+            );
+        }
     }
 }
