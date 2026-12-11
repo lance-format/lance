@@ -1332,11 +1332,14 @@ outermost-to-innermost order, followed by the leaf codec's buffers. Each validit
   segment.</li>
 <li><code>Rle</code> uses the mini-block run values and run lengths buffers, in that order, with the existing
   fixed-width child grammar.</li>
-<li><code>ByteStreamSplit</code> uses one buffer. Its <code>bits_per_value</code> is 32 or 64.</li>
+<li><code>ByteStreamSplit</code> uses one buffer. Its <code>bits_per_value</code> is 16, 32, or 64.</li>
+<li><code>ShiftedBitpacking</code> uses one buffer that packs the flattened chunk of <code>N * D</code> items as one sequence.
+  See <a href="#shifted-bitpacking">Shifted Bitpacking</a>.</li>
 <li><code>Alp</code> uses four buffers for 32- or 64-bit floating-point items. All chunks share the page's ALP
   descriptor and buffer count. The codec decodes the flattened chunk count, and exception positions
   are 16-bit indices into that flattened chunk.</li>
-<li><code>General</code> wraps one of the payload-bearing leaf codecs above and compresses its first buffer.
+<li><code>General</code> wraps one of the payload-bearing leaf codecs above other than <code>ShiftedBitpacking</code> and
+  compresses its first buffer.
   It appears inside the fixed-size list layers, after all validity buffers. The other leaf buffers
   retain the inner codec's framing.</li>
 </ul>
@@ -1347,7 +1350,10 @@ packed width <code>b</code>, each complete block uses <code>128 * b</code> bytes
 interpret equal lengths as raw. A row starts with one <code>ceil(c_i / 8)</code>-byte child validity bitmap for each
 layer with <code>has_validity</code>, in outermost-to-innermost order, followed by the packed leaf frame. Bits in
 each bitmap are stored least-significant bit first. <code>bits_per_value</code> must equal the width in bits derived
-from those bitmaps and the leaf frame, be positive, and be divisible by eight. Readers reject a mismatch.</p>
+from those bitmaps and the leaf frame, be positive, and be divisible by eight. Readers reject a mismatch.
+A fixed-size list in fixed-width <code>ZippedValues</code> can also use a <code>ShiftedBitpacking</code> leaf. Each row packs
+its <code>D</code> items as one independent sequence, so the leaf frame has the constant length given in
+<a href="#shifted-bitpacking">Shifted Bitpacking</a> and has no raw tail.</p>
 <p>With dense structure, <code>num_items</code> counts control events, including events without a visible value (such
 as an empty enclosing list). <code>num_visible_items</code> counts the visible fixed-size list slots, including
 visible null slots. Each visible event in a fixed-width stream carries a row frame, including when the
@@ -1359,6 +1365,7 @@ length matches that stride.</p>
 <p>With sparse structure, <code>num_items</code> and <code>num_visible_items</code> both count materialized fixed-size list slots.
 Frames follow the materialized positions in order, without control words or frames for null slots.</p>
 <p>Outer <code>General</code> wraps each complete fixed-width row independently in variable-width <code>ZippedValues</code>.
+A fixed-size list with a <code>ShiftedBitpacking</code> leaf cannot be wrapped in an outer <code>General</code> row frame.
 It requires <code>bits_per_offset</code> addressing, with the usual variable-width length prefixes and byte index.
 The child describes the uncompressed row width, including child validity and the leaf frame. In dense
 streams the control word remains outside the compressed frame. A valid visible event carries a length
@@ -1739,6 +1746,12 @@ on a per-value basis. We use ☑️ to mark a technique that is applied on a per
 <td>✅ (2.3)</td>
 </tr>
 <tr>
+<td>ShiftedBitpacking</td>
+<td>❌</td>
+<td>☑️ (2.3, FSL leaf only)</td>
+<td>✅ (2.3, FSL leaf only)</td>
+</tr>
+<tr>
 <td>AxisDelta</td>
 <td>❌</td>
 <td>☑️ (2.3)</td>
@@ -1993,6 +2006,41 @@ Readers reject unsupported leaf widths and locations, invalid counts, modes 2 an
 a nonzero final residual position in a 1024-value delta chunk or nonzero unused high bits in the
 final payload byte of a shorter chunk.
 Lance 2.0–2.2 retain their existing value codecs and on-disk representations.</p>
+<h3 id="shifted-bitpacking">Shifted Bitpacking<a class="headerlink" href="#shifted-bitpacking" title="Permanent link">&para;</a></h3>
+<p><code>ShiftedBitpacking</code> is a lossless leaf codec in unstable Lance 2.3. It is valid only as the leaf of one
+or more <code>FixedSizeList</code> layers in <code>PlanarLayout</code>, either in <code>ChunkedValues</code> or in fixed-width
+<code>ZippedValues</code>. It cannot be wrapped by <code>General</code> (either directly or via an outer <code>General</code> row frame
+around the enclosing <code>FixedSizeList</code>), used without a <code>FixedSizeList</code> layer, or used in
+stable Lance 2.1 and 2.2 files. It applies to any fixed-width leaf type whose physical width is 16, 32,
+or 64 bits, including integers and IEEE-754 floating-point values.</p>
+<p>Let <code>W</code> be <code>uncompressed_bits_per_value</code>, <code>b</code> be <code>compressed_bits_per_value</code>, and <code>z</code> be
+<code>trailing_zero_bits</code>. A valid descriptor has <code>W</code> equal to 16, 32, or 64, <code>b &gt;= 1</code>, <code>z &gt;= 1</code>, and
+<code>z + b &lt;= W</code>. The codec operates on the unsigned <code>W</code>-bit word formed by each element's little-endian
+bit pattern. Every encoded element <code>x</code> must have bits <code>0</code> through <code>z - 1</code> equal to zero and bits
+<code>z + b</code> through <code>W - 1</code> equal to zero. The writer packs the <code>b</code>-bit window <code>w = x &gt;&gt; z</code>. The reader
+unpacks each <code>b</code>-bit window as an unsigned word <code>w</code> and restores <code>x = w &lt;&lt; z</code>. Decoding therefore
+reproduces the original bit pattern exactly, including subnormals, signed zeros, infinities, and NaN
+payloads. Null child items still occupy element positions, and writers must store a bit pattern that
+satisfies the same constraint, such as zero.</p>
+<p>The codec packs a sequence of <code>n</code> elements. In <code>ChunkedValues</code> a chunk with <code>N</code> rows is one sequence of
+<code>n = N * D</code> elements, and blocks run across rows within the chunk. In fixed-width <code>ZippedValues</code> each
+row is an independent sequence of <code>n = D</code> elements, preceded by the row's child validity bitmaps. Set
+<code>q = floor(n / 1024)</code> and <code>r = n mod 1024</code>. The sequence payload is:</p>
+<ol>
+<li><code>q</code> full blocks. Block <code>j</code> contains elements <code>j * 1024</code> through <code>j * 1024 + 1023</code>, packed at width <code>b</code>
+   into <code>128 * b</code> bytes using the transposed layout described in <a href="#bitpacking">Bitpacking</a> with <code>k = W</code>.</li>
+<li>If <code>r &gt; 0</code>, the remaining <code>r</code> windows, packed consecutively in element order, least significant bit
+   first within each window and within each byte, in <code>ceil(r * b / 8)</code> bytes. All unused high bits in the
+   final byte must be zero.</li>
+</ol>
+<p>The exact payload length is <code>q * 128 * b + ceil(r * b / 8)</code> bytes. There are no headers, block widths,
+or padding elements. In <code>ChunkedValues</code> this is the length of the leaf buffer. In fixed-width
+<code>ZippedValues</code> the row frame is the child validity bytes followed by this payload, and
+<code>ZippedValues.bits_per_value</code> must equal eight times the frame length. Because the length depends only
+on <code>n</code> and <code>b</code>, every fixed-width row has the same stride, including list dimensions that are not
+multiples of 1024. Readers reject unsupported widths, widths that violate the constraints above,
+unsupported locations, payload lengths that differ from the exact length, and nonzero unused bits in the
+final byte of a remainder.</p>
 <h3 id="fsst">Fsst<a class="headerlink" href="#fsst" title="Permanent link">&para;</a></h3>
 <p>Fsst is a fast and transparent compression algorithm for variable-width data. It is the primary compression
 algorithm that we apply to variable-width data.</p>
@@ -2006,8 +2054,15 @@ of values and an array of run lengths. This is currently used in the mini-block 
 should apply run-length encoding we look at the number of runs divided by the number of values. If the ratio is
 below a threshold (by default 0.5) then we apply run-length encoding.</p>
 <h3 id="byte-stream-split-bss">Byte Stream Split (BSS)<a class="headerlink" href="#byte-stream-split-bss" title="Permanent link">&para;</a></h3>
-<p>Lance 2.3 stores the 32- or 64-bit input width in <code>ByteStreamSplit.bits_per_value</code>.
-Lance 2.1 and 2.2 store it in <code>values.flat.bits_per_value</code> with no buffer compression.</p>
+<p>Lance 2.3 stores the input width in <code>ByteStreamSplit.bits_per_value</code>, which must be 16, 32, or 64.
+For a chunk of <code>n</code> physical values of <code>B = W / 8</code> bytes each, <code>output[j * n + i]</code> is byte <code>j</code> of
+value <code>i</code>, for <code>0 &lt;= j &lt; B</code> and <code>0 &lt;= i &lt; n</code>. Byte <code>0</code> is the first physical byte (the
+least-significant byte of a little-endian numeric value). Streams restart for each chunk. For a
+<a href="#fixed-size-list-values">fixed-size list leaf</a> with flattened dimension <code>D</code> and <code>N</code> rows in the
+chunk, <code>n = N * D</code>. For 16-bit values — including Arrow <code>Float16</code> and <code>lance.bfloat16</code> stored as
+<code>FixedSizeBinary(2)</code> — <code>B = 2</code> and the two physical bytes are transposed directly without
+floating-point conversion. Lance 2.1 and 2.2 store the width in <code>values.flat.bits_per_value</code> with no
+buffer compression and support only 32 and 64.</p>
 <p>Byte stream split is a compression technique that splits multi-byte values by byte position, creating separate streams
 for each byte position across all values. This is a rudimentary and simple form of translating floating point values
 into a more compressible format because it tends to cluster the mantissa bits together which are often consistent
@@ -2454,7 +2509,7 @@ details).</p>
 <p><strong>Important:</strong> BSS is only applied when the <code>lance-encoding:compression</code> variable is also set (to a non-<code>none</code> value).
 BSS is a data transformation that makes floating-point data more compressible; it does not reduce size on its own.</p>
 <p><strong>Key points:</strong>
-- Supported types: Only 32-bit and 64-bit data (f32, f64, timestamps)
+- Supported types: The current Rust writer selects BSS for 32- and 64-bit data (f32, f64, timestamps); see <a href="#byte-stream-split-bss">Byte Stream Split (BSS)</a> for the format widths supported by Lance 2.3.
 - Default chunk sizes: 1024 values (f32), 512 values (f64). Lance 2.2 and later support an explicit MiniBlock byte target.
 - <code>auto</code> mode: Uses entropy analysis with 0.5 sensitivity threshold
 - <code>on</code> mode: Always applies BSS for supported types
@@ -2592,6 +2647,7 @@ improve throughput for highly compressible data, but it may increase random-read
       <a class="ld-toc__h3" href="#block-dictionary">Block Dictionary</a>
       <a class="ld-toc__h3" href="#bitpacking">Bitpacking</a>
       <a class="ld-toc__h3" href="#integer-bitpacking">Integer Bitpacking</a>
+      <a class="ld-toc__h3" href="#shifted-bitpacking">Shifted Bitpacking</a>
       <a class="ld-toc__h3" href="#fsst">Fsst</a>
       <a class="ld-toc__h3" href="#run-length-encoding-rle">Run Length Encoding (RLE)</a>
       <a class="ld-toc__h3" href="#byte-stream-split-bss">Byte Stream Split (BSS)</a>
