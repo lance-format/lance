@@ -14,16 +14,23 @@
 package org.lance.schema;
 
 import com.google.common.base.MoreObjects;
+import org.apache.arrow.util.Preconditions;
+import org.apache.arrow.vector.types.DateUnit;
+import org.apache.arrow.vector.types.TimeUnit;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
 public class LanceSchema {
   static final String LANCE_FIELD_ID_KEY = "lance:field_id";
+  private static final String ARROW_EXTENSION_NAME_KEY = "ARROW:extension:name";
   private final List<LanceField> fields;
   private final Map<String, String> metadata;
 
@@ -73,6 +80,188 @@ public class LanceSchema {
     return new Schema(
         fields.stream().map(LanceField::asArrowFieldWithFieldIds).collect(Collectors.toList()),
         metadata);
+  }
+
+  /**
+   * Build a schema from an Arrow schema whose fields carry Lance field IDs in their {@code
+   * lance:field_id} metadata, the inverse of {@link #asArrowSchemaWithFieldIds()}.
+   *
+   * <p>An Arrow {@link Schema} is not {@link java.io.Serializable} either, but it serializes to
+   * Arrow IPC bytes with {@link Schema#serialize()} and {@link Schema#serializeAsMessage()}, which
+   * is how a distributed writer can resolve the schema of a pinned version on the driver and ship
+   * it to its tasks instead of reopening the dataset at each one.
+   *
+   * @param schema the Arrow schema, with a Lance field ID in the metadata of every field
+   * @return the equivalent Lance schema
+   * @throws IllegalArgumentException if a field carries no Lance field ID, or one that is not an
+   *     integer
+   */
+  public static LanceSchema fromArrowSchemaWithFieldIds(Schema schema) {
+    Preconditions.checkNotNull(schema, "schema is required");
+    return new LanceSchema(
+        schema.getFields().stream()
+            .map(field -> fromArrowField(field, field.getName()))
+            .collect(Collectors.toList()),
+        schema.getCustomMetadata() == null ? Collections.emptyMap() : schema.getCustomMetadata());
+  }
+
+  private static LanceField fromArrowField(Field field, String path) {
+    Map<String, String> metadata =
+        field.getMetadata() == null ? new HashMap<>() : new HashMap<>(field.getMetadata());
+    String id = metadata.remove(LANCE_FIELD_ID_KEY);
+    if (id == null) {
+      throw new IllegalArgumentException(
+          "Field '" + path + "' has no Lance field ID in its " + LANCE_FIELD_ID_KEY + " metadata");
+    }
+    int fieldId;
+    try {
+      fieldId = Integer.parseInt(id);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(
+          "Field '" + path + "' has a non-integer Lance field ID: " + id, e);
+    }
+
+    // The item of a FixedSizeList is not a field of its own: LanceField#asArrowFieldWithFieldIds()
+    // synthesizes it from the parent's logical type, and #asArrowSchemaWithFieldIds() writes no ID
+    // for it. Rebuild the logical type instead of descending, or the item would need an ID that
+    // never exists and would be added twice on the way out.
+    if (field.getType() instanceof ArrowType.FixedSizeList) {
+      return fixedSizeListField(field, metadata, fieldId, path);
+    }
+
+    List<LanceField> children =
+        field.getChildren().stream()
+            .map(child -> fromArrowField(child, path + "." + child.getName()))
+            .collect(Collectors.toList());
+    // No logical type is needed: it is only consulted to synthesize the item field of a
+    // FixedSizeList, which is handled above. The primary and clustering key markers do not survive
+    // an Arrow schema, so they stay unset.
+    return new LanceField(
+        fieldId,
+        -1,
+        field.getName(),
+        field.isNullable(),
+        null,
+        field.getType(),
+        field.getDictionary(),
+        metadata,
+        children,
+        false,
+        0,
+        false,
+        0);
+  }
+
+  private static LanceField fixedSizeListField(
+      Field field, Map<String, String> metadata, int fieldId, String path) {
+    Field item = field.getChildren().get(0);
+    // Mirrors LogicalType::try_from in lance-core: "fixed_size_list:{item}:{dimension}". The item
+    // is carried by this string alone, so its own field is not a child of the Lance field.
+    String logicalType =
+        "fixed_size_list:"
+            + itemLogicalType(item, path + "." + item.getName())
+            + ":"
+            + ((ArrowType.FixedSizeList) field.getType()).getListSize();
+    return new LanceField(
+        fieldId,
+        -1,
+        field.getName(),
+        field.isNullable(),
+        logicalType,
+        field.getType(),
+        field.getDictionary(),
+        metadata,
+        Collections.emptyList(),
+        false,
+        0,
+        false,
+        0);
+  }
+
+  /** The logical type of a FixedSizeList item, as named by LogicalType::try_from in lance-core. */
+  private static String itemLogicalType(Field item, String path) {
+    ArrowType type = item.getType();
+    if (type instanceof ArrowType.Struct) {
+      return "struct";
+    }
+    if (type instanceof ArrowType.FixedSizeBinary) {
+      Map<String, String> extension =
+          item.getMetadata() == null ? Collections.emptyMap() : item.getMetadata();
+      if ("lance.bfloat16".equals(extension.get(ARROW_EXTENSION_NAME_KEY))) {
+        return "lance.bfloat16";
+      }
+      return "fixed_size_binary:" + ((ArrowType.FixedSizeBinary) type).getByteWidth();
+    }
+    if (type instanceof ArrowType.Null) {
+      return "null";
+    }
+    if (type instanceof ArrowType.Bool) {
+      return "bool";
+    }
+    if (type instanceof ArrowType.Int) {
+      ArrowType.Int integer = (ArrowType.Int) type;
+      return (integer.getIsSigned() ? "int" : "uint") + integer.getBitWidth();
+    }
+    if (type instanceof ArrowType.FloatingPoint) {
+      switch (((ArrowType.FloatingPoint) type).getPrecision()) {
+        case HALF:
+          return "halffloat";
+        case SINGLE:
+          return "float";
+        default:
+          return "double";
+      }
+    }
+    if (type instanceof ArrowType.Utf8) {
+      return "string";
+    }
+    if (type instanceof ArrowType.LargeUtf8) {
+      return "large_string";
+    }
+    if (type instanceof ArrowType.Binary) {
+      return "binary";
+    }
+    if (type instanceof ArrowType.LargeBinary) {
+      return "large_binary";
+    }
+    if (type instanceof ArrowType.Date) {
+      return "date" + (((ArrowType.Date) type).getUnit() == DateUnit.DAY ? "32:day" : "64:ms");
+    }
+    if (type instanceof ArrowType.Time) {
+      ArrowType.Time time = (ArrowType.Time) type;
+      return "time" + time.getBitWidth() + ":" + timeUnitSuffix(time.getUnit());
+    }
+    if (type instanceof ArrowType.Duration) {
+      return "duration:" + timeUnitSuffix(((ArrowType.Duration) type).getUnit());
+    }
+    if (type instanceof ArrowType.Decimal) {
+      ArrowType.Decimal decimal = (ArrowType.Decimal) type;
+      return "decimal:"
+          + decimal.getBitWidth()
+          + ":"
+          + decimal.getPrecision()
+          + ":"
+          + decimal.getScale();
+    }
+    throw new IllegalArgumentException(
+        "Field '"
+            + path
+            + "' is a FixedSizeList item of unsupported type "
+            + type
+            + "; only primitives and structs are supported");
+  }
+
+  private static String timeUnitSuffix(TimeUnit unit) {
+    switch (unit) {
+      case SECOND:
+        return "s";
+      case MILLISECOND:
+        return "ms";
+      case MICROSECOND:
+        return "us";
+      default:
+        return "ns";
+    }
   }
 
   @Override
