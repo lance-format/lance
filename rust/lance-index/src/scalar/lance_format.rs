@@ -1082,7 +1082,7 @@ impl IndexReader for CurrentIndexReader {
         Some(self.0.metadata().file_size())
     }
 
-    fn retained_size_bytes(&self) -> usize {
+    fn retained_size_bytes(&self) -> Option<usize> {
         let metadata = self.0.metadata();
         let total_pages: usize = metadata
             .column_infos
@@ -1094,9 +1094,11 @@ impl IndexReader for CurrentIndexReader {
         // `SingleGetIndex` arrays (`page_starts`, `page_ends`, `page_buffers`).
         let per_page_overhead = std::mem::size_of::<std::sync::RwLock<std::sync::Weak<()>>>()
             + 4 * std::mem::size_of::<u64>();
-        std::mem::size_of_val(self)
-            .saturating_add(metadata.deep_size_of())
-            .saturating_add(total_pages.saturating_mul(per_page_overhead))
+        Some(
+            std::mem::size_of_val(self)
+                .saturating_add(metadata.deep_size_of())
+                .saturating_add(total_pages.saturating_mul(per_page_overhead)),
+        )
     }
 }
 

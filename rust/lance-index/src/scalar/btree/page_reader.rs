@@ -157,13 +157,13 @@ impl std::fmt::Debug for CachedPageFileReader {
 }
 
 impl CachedPageFileReader {
-    fn new(store: Arc<dyn IndexStore>, reader: Arc<dyn IndexReader>) -> Self {
-        let retained_bytes = reader.retained_size_bytes();
-        Self {
+    fn try_new(store: Arc<dyn IndexStore>, reader: Arc<dyn IndexReader>) -> Option<Self> {
+        let retained_bytes = reader.retained_size_bytes()?;
+        Some(Self {
             store,
             reader,
             retained_bytes,
-        }
+        })
     }
 }
 
@@ -215,32 +215,18 @@ async fn open_or_reuse_page_file(
     };
 
     let key = BTreePageReaderKey { file_name };
-    if let Some(cached) = cache.get_with_key(&key).await {
-        if store.is_same_storage_binding(cached.store.as_ref()) {
-            return Ok(cached.reader.clone());
-        }
-        // Storage binding (e.g. credentials) rotated; open through the new store
-        // and replace the stale cache entry.
-        let reader = store.open_index_file(file_name).await?;
-        let entry = Arc::new(CachedPageFileReader::new(store.clone(), reader.clone()));
-        cache.insert_with_key(&key, entry).await;
-        return Ok(reader);
+    if let Some(cached) = cache.get_with_key(&key).await
+        && store.is_same_storage_binding(cached.store.as_ref())
+    {
+        return Ok(cached.reader.clone());
     }
 
-    let open_store = store.clone();
-    let owned_name = file_name.to_string();
-    let entry = cache
-        .get_or_insert_with_key(BTreePageReaderKey { file_name }, move || async move {
-            let reader = open_store.open_index_file(&owned_name).await?;
-            Ok(CachedPageFileReader::new(open_store, reader))
-        })
-        .await?;
-    if store.is_same_storage_binding(entry.store.as_ref()) {
-        return Ok(entry.reader.clone());
-    }
+    // Open on miss or storage-binding rotation. Only admit readers that report
+    // a complete retained-size estimate so legacy readers remain query scoped.
     let reader = store.open_index_file(file_name).await?;
-    let replacement = Arc::new(CachedPageFileReader::new(store.clone(), reader.clone()));
-    cache.insert_with_key(&key, replacement).await;
+    if let Some(entry) = CachedPageFileReader::try_new(store.clone(), reader.clone()) {
+        cache.insert_with_key(&key, Arc::new(entry)).await;
+    }
     Ok(reader)
 }
 

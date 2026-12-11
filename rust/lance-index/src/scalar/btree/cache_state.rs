@@ -1184,4 +1184,44 @@ mod tests {
         );
         assert!(sparse_slots.get_or_prepare(10, &weak_cache).is_err());
     }
+
+    #[tokio::test]
+    async fn test_legacy_v1_page_reader_stays_query_scoped() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../test_data/v0.18.2/index_no_details.lance/_indices/f1fc279b-59f2-4617-a3e7-057af5fee009",
+        );
+        let object_store = Arc::new(ObjectStore::memory());
+        for name in ["page_lookup.lance", BTREE_PAGES_NAME] {
+            let bytes = std::fs::read(fixture.join(name)).unwrap();
+            object_store.put(&Path::from(name), &bytes).await.unwrap();
+        }
+
+        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            object_store,
+            Path::default(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let index_cache = LanceCache::with_capacity(64 << 20);
+        let index = BTreeIndex::load(store, None, &index_cache, true)
+            .await
+            .unwrap();
+        let reader = index.page_reader().get().await.unwrap();
+        assert!(reader.retained_size_bytes().is_none());
+        assert!(
+            reader
+                .read_record_batch(0, index.batch_size)
+                .await
+                .unwrap()
+                .num_rows()
+                > 0
+        );
+        let weak_reader = Arc::downgrade(&reader);
+        drop(reader);
+        drop(index);
+        assert!(
+            weak_reader.upgrade().is_none(),
+            "legacy v1 page reader must stay query scoped and not be retained in index_cache"
+        );
+        assert_eq!(index_cache.size_bytes().await, 0);
+    }
 }

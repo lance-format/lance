@@ -417,9 +417,11 @@ pub trait IndexReader: Send + Sync {
     ///
     /// Used to weight cached remote readers in [`lance_core::cache::LanceCache`]
     /// so retained metadata and page-scheduler state stay bounded by the cache
-    /// capacity.
-    fn retained_size_bytes(&self) -> usize {
-        std::mem::size_of_val(self)
+    /// capacity. Returns `None` by default so legacy or custom readers without
+    /// a complete retained-size estimate remain query scoped instead of being
+    /// admitted with an understated weight.
+    fn retained_size_bytes(&self) -> Option<usize> {
+        None
     }
 }
 
