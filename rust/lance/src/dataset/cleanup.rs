@@ -9343,82 +9343,6 @@ mod tests {
             assert!(fixture.list_fri_map_dirs().await.is_empty());
         }
 
-        /// The action-based form of a stable-partition compaction: remove the
-        /// sources, add the destinations at their reserved ids, and record
-        /// `transition`'s mapping, with or without the source removals.
-        fn composite_compaction(
-            transition: &pb_fri::Transition,
-            destinations: &[Fragment],
-            remove_sources: bool,
-        ) -> Transaction {
-            use lance_table::transaction::action::{
-                Action, AddDataFile, AddFragment, AddFragmentParts, AppendFragReuseTransition,
-                CompositeOperation, FieldRef, Ref, RemoveFragment, UserStep,
-            };
-            let mut actions = Vec::new();
-            if remove_sources {
-                actions.extend(transition.sources.iter().map(|source| {
-                    Action::RemoveFragment(RemoveFragment::new_unchecked(
-                        Ref::Committed(source.id),
-                        false,
-                    ))
-                }));
-            }
-            for destination in destinations {
-                actions.push(Action::AddFragment(AddFragment::new_unchecked(
-                    AddFragmentParts {
-                        id: Ref::Committed(destination.id),
-                        physical_rows: destination.physical_rows.unwrap() as u64,
-                        row_id_meta: None,
-                        last_updated_at_version_meta: None,
-                        created_at_version_meta: None,
-                        data_change: false,
-                    },
-                )));
-                for file in &destination.files {
-                    actions.push(Action::AddDataFile(
-                        AddDataFile::try_new_unchecked(
-                            Ref::Committed(destination.id),
-                            lance_table::format::DataFile {
-                                fields: Arc::from([]),
-                                ..file.clone()
-                            },
-                            file.fields
-                                .iter()
-                                .copied()
-                                .map(FieldRef::Committed)
-                                .collect(),
-                            None,
-                            false,
-                        )
-                        .unwrap(),
-                    ));
-                }
-            }
-            actions.push(Action::AppendFragReuseTransition(
-                AppendFragReuseTransition::try_new_unchecked(
-                    transition
-                        .sources
-                        .iter()
-                        .map(|source| Ref::Committed(source.id))
-                        .collect(),
-                    destinations
-                        .iter()
-                        .map(|destination| Ref::Committed(destination.id))
-                        .collect(),
-                    transition.mapping.clone().unwrap(),
-                )
-                .unwrap(),
-            ));
-            Transaction::new(
-                0,
-                Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
-                    "compact", actions,
-                )])),
-                None,
-            )
-        }
-
         /// A row map written for an action-based compaction whose commit
         /// fails is collected like any other orphan once it ages out, while
         /// the map a committed action-based history references stays.
@@ -9441,10 +9365,11 @@ mod tests {
             let read_version = dataset.manifest.version;
             let dataset = CommitBuilder::new(Arc::new(dataset))
                 .with_experimental_composite_operations(true)
-                .execute(Transaction {
+                .execute(Transaction::new(
                     read_version,
-                    ..composite_compaction(&transition, &destinations, true)
-                })
+                    reader_tests::composite_compaction(&transition, &destinations, true),
+                    None,
+                ))
                 .await
                 .unwrap();
 
@@ -9460,10 +9385,11 @@ mod tests {
             let read_version = dataset.manifest.version;
             CommitBuilder::new(Arc::new(dataset))
                 .with_experimental_composite_operations(true)
-                .execute(Transaction {
+                .execute(Transaction::new(
                     read_version,
-                    ..composite_compaction(&orphan, &orphan_destinations, false)
-                })
+                    reader_tests::composite_compaction(&orphan, &orphan_destinations, false),
+                    None,
+                ))
                 .await
                 .unwrap_err();
             assert!(fixture.list_fri_map_dirs().await.contains(&orphan_map_id));

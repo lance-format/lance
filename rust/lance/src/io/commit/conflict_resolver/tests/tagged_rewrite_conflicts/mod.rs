@@ -11,7 +11,9 @@ use crate::index::frag_reuse::{
     build_frag_reuse_index_metadata, build_new_frag_reuse_index, decode_frag_reuse_ledger,
     load_raw_frag_reuse_content,
 };
-use crate::index::frag_reuse_reader::tests::{field, persist_fixture, prepare, prepare_partition};
+use crate::index::frag_reuse_reader::tests::{
+    composite_compaction, field, persist_fixture, prepare, prepare_partition,
+};
 use crate::session::Session;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 use arrow_array::Int32Array;
@@ -24,15 +26,14 @@ use lance_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
 use lance_index::scalar::ScalarIndexParams;
+use lance_table::format::Fragment;
 use lance_table::format::pb::fragment_reuse_index_details::{
     FragmentDigest, StablePartition, Transition, transition,
 };
-use lance_table::format::{DataFile, Fragment};
 use lance_table::system_index::frag_reuse::FragDigest;
 use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
 use lance_table::transaction::action::{
-    Action as TxnAction, AddDataFile, AddFragment, AddFragmentParts, AppendFragReuseTransition,
-    CompositeOperation, FieldRef, FragReuseMapping, Ref as ActionRef, RemoveFragment, UserStep,
+    Action as TxnAction, CompositeOperation, FieldRef, Ref as ActionRef, UserStep,
 };
 use prost::Message;
 use roaring::{RoaringBitmap, RoaringTreemap};
@@ -107,6 +108,7 @@ async fn tagged_rewrite(
 
 async fn commit_sp(dataset: &Dataset, read_version: u64, operation: Operation) -> Result<Dataset> {
     CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
         .execute(Transaction::new(read_version, operation, None))
         .await
 }
@@ -1577,16 +1579,15 @@ async fn commit_partition(
     dest_base_id: u64,
     form: CompactionForm,
 ) -> (Dataset, Transition) {
-    let old_fragments: Vec<Fragment> = dataset
-        .fragments()
-        .iter()
-        .filter(|f| source_ids.contains(&f.id))
-        .cloned()
-        .collect();
     let (transition, destinations) = prepare_partition(dataset, source_ids, dest_base_id).await;
-    let version = dataset.manifest.version;
     let operation = match form {
         CompactionForm::Legacy => {
+            let old_fragments = dataset
+                .fragments()
+                .iter()
+                .filter(|f| source_ids.contains(&f.id))
+                .cloned()
+                .collect();
             tagged_rewrite(
                 dataset,
                 old_fragments,
@@ -1595,87 +1596,12 @@ async fn commit_partition(
             )
             .await
         }
-        CompactionForm::Actions => {
-            action_partition(&old_fragments, &destinations, transition.clone())
-        }
+        CompactionForm::Actions => composite_compaction(&transition, &destinations, true),
     };
-    let committed = CommitBuilder::new(Arc::new(dataset.clone()))
-        .with_experimental_composite_operations(true)
-        .execute(Transaction::new(version, operation, None))
+    let committed = commit_sp(dataset, dataset.manifest.version, operation)
         .await
         .unwrap();
     (committed, transition)
-}
-
-/// The action-set form of a stable-partition compaction: the sources
-/// removed as moved, the destinations added at their reserved ids, and
-/// the move recorded as a transition.
-fn action_partition(
-    sources: &[Fragment],
-    destinations: &[Fragment],
-    transition: Transition,
-) -> Operation {
-    let Some(transition::Mapping::StablePartition(partition)) = transition.mapping else {
-        panic!("a stable-partition transition");
-    };
-    let mut actions: Vec<TxnAction> = sources
-        .iter()
-        .map(|source| {
-            TxnAction::RemoveFragment(RemoveFragment::new_unchecked(
-                ActionRef::Committed(source.id),
-                false,
-            ))
-        })
-        .collect();
-    for destination in destinations {
-        actions.push(TxnAction::AddFragment(AddFragment::new_unchecked(
-            AddFragmentParts {
-                id: ActionRef::Committed(destination.id),
-                physical_rows: destination.physical_rows.unwrap() as u64,
-                row_id_meta: None,
-                last_updated_at_version_meta: None,
-                created_at_version_meta: None,
-                data_change: false,
-            },
-        )));
-        for file in &destination.files {
-            actions.push(TxnAction::AddDataFile(
-                AddDataFile::try_new_unchecked(
-                    ActionRef::Committed(destination.id),
-                    DataFile {
-                        fields: Arc::from([]),
-                        ..file.clone()
-                    },
-                    file.fields
-                        .iter()
-                        .copied()
-                        .map(FieldRef::Committed)
-                        .collect(),
-                    None,
-                    false,
-                )
-                .unwrap(),
-            ));
-        }
-    }
-    actions.push(TxnAction::AppendFragReuseTransition(
-        AppendFragReuseTransition::try_new_unchecked(
-            sources
-                .iter()
-                .map(|source| ActionRef::Committed(source.id))
-                .collect(),
-            destinations
-                .iter()
-                .map(|destination| ActionRef::Committed(destination.id))
-                .collect(),
-            FragReuseMapping::StablePartition(partition),
-        )
-        .unwrap(),
-    ));
-    Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
-        "partition",
-        actions,
-    )]))
 }
 
 async fn tagged_fixture() -> Dataset {

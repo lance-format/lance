@@ -827,6 +827,78 @@ pub mod tests {
         prepare_partition_with_block_rows(dataset, source_ids, dest_base_id, 3).await
     }
 
+    /// The action-based form of a stable-partition compaction: remove the
+    /// sources, add the destinations at their reserved ids, and record
+    /// `transition`'s mapping, with or without the source removals.
+    pub fn composite_compaction(
+        transition: &Transition,
+        destinations: &[Fragment],
+        remove_sources: bool,
+    ) -> Operation {
+        use lance_table::transaction::action::{
+            Action, AddDataFile, AddFragment, AddFragmentParts, AppendFragReuseTransition,
+            CompositeOperation, FieldRef, Ref, RemoveFragment, UserStep,
+        };
+        let mut actions = Vec::new();
+        if remove_sources {
+            actions.extend(transition.sources.iter().map(|source| {
+                Action::RemoveFragment(RemoveFragment::new_unchecked(
+                    Ref::Committed(source.id),
+                    false,
+                ))
+            }));
+        }
+        for destination in destinations {
+            actions.push(Action::AddFragment(AddFragment::new_unchecked(
+                AddFragmentParts {
+                    id: Ref::Committed(destination.id),
+                    physical_rows: destination.physical_rows.unwrap() as u64,
+                    row_id_meta: None,
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    data_change: false,
+                },
+            )));
+            for file in &destination.files {
+                actions.push(Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(destination.id),
+                        lance_table::format::DataFile {
+                            fields: Arc::from([]),
+                            ..file.clone()
+                        },
+                        file.fields
+                            .iter()
+                            .copied()
+                            .map(FieldRef::Committed)
+                            .collect(),
+                        None,
+                        false,
+                    )
+                    .unwrap(),
+                ));
+            }
+        }
+        actions.push(Action::AppendFragReuseTransition(
+            AppendFragReuseTransition::try_new_unchecked(
+                transition
+                    .sources
+                    .iter()
+                    .map(|source| Ref::Committed(source.id))
+                    .collect(),
+                destinations
+                    .iter()
+                    .map(|destination| Ref::Committed(destination.id))
+                    .collect(),
+                transition.mapping.clone().unwrap(),
+            )
+            .unwrap(),
+        ));
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "compact", actions,
+        )]))
+    }
+
     /// [`prepare_partition`] with the row map's block size chosen by the
     /// caller, for tests that need several blocks per cache chunk.
     pub async fn prepare_partition_with_block_rows(
