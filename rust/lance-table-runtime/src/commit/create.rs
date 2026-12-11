@@ -137,7 +137,7 @@ pub async fn commit_new_dataset_with_publication(
             source.state.validate_base_paths(&source.manifest)?;
             source.view().ensure_branch_exists().await?;
             let location = &source.state.manifest_location;
-            let observed = source.state.object_store.inner.head(&location.path).await?;
+            let observed = source.state.object_store.stat(&location.path).await?;
             if location
                 .e_tag
                 .as_ref()

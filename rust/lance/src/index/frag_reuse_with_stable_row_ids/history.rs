@@ -2742,6 +2742,13 @@ pub mod tests {
     ) {
         let dir = TempStrDir::default();
         let (clone, _, base_id, elsewhere) = Box::pin(relocatable_history(&dir, relocation)).await;
+        let clone = clone
+            .reconfigure(crate::dataset::DatasetRuntimeConfig {
+                base_store_params: HashMap::from([(elsewhere.clone(), Default::default())]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         // Read through the replaced manifest first, so a stale resolution
         // would find the history cached at its old location.
         let recorded = history(&clone).await;
