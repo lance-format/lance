@@ -202,7 +202,7 @@ fn check_remaining(
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Array, Int64Array};
+    use arrow_array::Int64Array;
     use lance_core::utils::bloomfilter::sbbf::Sbbf;
     use rstest::rstest;
 

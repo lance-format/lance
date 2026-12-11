@@ -2840,8 +2840,8 @@ mod tests {
 
     #[rstest]
     #[case::absent(None, "at least one 32-byte block")]
-    #[case::empty(Some(&[]), "at least one 32-byte block")]
-    #[case::partial(Some(&[0u8; 33]), "multiple of 32")]
+    #[case::empty(Some(&[0u8; 0][..]), "at least one 32-byte block")]
+    #[case::partial(Some(&[0u8; 33][..]), "multiple of 32")]
     fn test_bloomfilter_load_rejects_invalid_bitsets(
         #[case] bytes: Option<&[u8]>,
         #[case] message: &str,
