@@ -124,7 +124,32 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
-    pub(crate) fn with_clone_source(mut self, source: &Dataset) -> Self {
+    /// Use a checked-out source snapshot and its read bindings for a clone transaction.
+    ///
+    /// The source URI and version must match the transaction. The builder still
+    /// resolves the destination store and commit handler independently. Use
+    /// [`Self::with_base_store_params`] to authorize bases for the returned dataset.
+    ///
+    /// ```
+    /// # use lance::dataset::CommitBuilder;
+    /// # use lance::Dataset;
+    /// # use lance_io::object_store::ObjectStoreParams;
+    /// # use lance_table::transaction::Transaction;
+    /// # use std::collections::HashMap;
+    /// # async fn commit_clone(
+    /// #     target: &str,
+    /// #     source: &Dataset,
+    /// #     clone: Transaction,
+    /// #     grants: HashMap<String, ObjectStoreParams>,
+    /// # ) -> lance::Result<Dataset> {
+    /// CommitBuilder::new(target)
+    ///     .with_clone_source(source)
+    ///     .with_base_store_params(Some(grants))
+    ///     .execute(clone)
+    ///     .await
+    /// # }
+    /// ```
+    pub fn with_clone_source(mut self, source: &Dataset) -> Self {
         self.inner = self.inner.with_clone_source(source.table_view().to_table());
         self
     }
@@ -519,7 +544,7 @@ pub struct BatchCommitResult {
 #[cfg(test)]
 mod tests {
     use arrow::array::{Int32Array, RecordBatch};
-    use arrow_array::record_batch;
+    use arrow_array::{RecordBatchIterator, record_batch};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 
     use crate::Error;
@@ -1003,6 +1028,50 @@ mod tests {
             shallow.scan().try_into_batch().await.unwrap().num_rows(),
             10
         );
+    }
+
+    #[tokio::test]
+    async fn clone_from_bound_snapshot_preserves_multiple_bases() {
+        let source_dir = TempStrDir::default();
+        let first_clone_dir = TempStrDir::default();
+        let final_clone_dir = TempStrDir::default();
+        let mut source = InsertBuilder::new(source_dir.as_str())
+            .execute(vec![record_batch!("i" => Int32, [0, 1]).unwrap()])
+            .await
+            .unwrap();
+        let version = source.version().version;
+        let mut first_clone = source
+            .shallow_clone(first_clone_dir.as_str(), version, None)
+            .await
+            .unwrap();
+        let appended = record_batch!("i" => Int32, [2, 3]).unwrap();
+        let schema = appended.schema();
+        first_clone
+            .append(RecordBatchIterator::new([Ok(appended)], schema), None)
+            .await
+            .unwrap();
+
+        let version = first_clone.version().version;
+        let operation = Operation::Clone {
+            is_shallow: true,
+            ref_name: None,
+            ref_version: version,
+            ref_path: first_clone.uri().to_string(),
+            branch_name: None,
+        };
+        let grants = HashMap::from([
+            (source.uri().to_string(), ObjectStoreParams::default()),
+            (first_clone.uri().to_string(), ObjectStoreParams::default()),
+        ]);
+        let cloned = CommitBuilder::new(final_clone_dir.as_str())
+            .with_clone_source(&first_clone)
+            .with_base_store_params(Some(grants))
+            .execute(Transaction::new(version, operation, None))
+            .await
+            .unwrap();
+        assert_eq!(cloned.version().version, version);
+        let batch = cloned.scan().try_into_batch().await.unwrap();
+        assert_eq!(batch["i"].as_ref(), &Int32Array::from(vec![0, 1, 2, 3]));
     }
 
     #[tokio::test(start_paused = true)]
