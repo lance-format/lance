@@ -167,7 +167,8 @@ async fn native_stable_row_id_cutoff_orders_list_elements_by_coordinate() {
         ScoredDoc::with_doc_index(address, vec![0, 2], 3.0),
     ]);
     let schema = fts_schema(DocumentGranularity::ListElement, FtsIdentityDomain::RowAddr);
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256));
+    // Leave room for the retained row-ID lookup and Arrow output buffers.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
     let memory = FtsSearchMemory::for_pool(&pool).unwrap();
     let batch = native_scored_documents_batch(
         schema,
