@@ -3387,6 +3387,99 @@ mod tests {
         assert_eq!(total_page_num, 8)
     }
 
+    /// Values above the 32 KiB per-value threshold get default zstd only when it saves space.
+    #[rstest]
+    #[case::random_binary(DataType::Binary, false)]
+    #[case::random_large_binary(DataType::LargeBinary, false)]
+    #[case::text_utf8(DataType::Utf8, true)]
+    #[case::text_large_utf8(DataType::LargeUtf8, true)]
+    #[tokio::test]
+    async fn test_large_values_use_default_compression_only_when_compressible(
+        #[case] data_type: DataType,
+        #[case] compressible: bool,
+        #[values(
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        use rand::{RngCore, SeedableRng, rngs::SmallRng};
+
+        let mut rng = SmallRng::seed_from_u64(7);
+        let values: Vec<Option<Vec<u8>>> = (0..24)
+            .map(|row| match row % 3 {
+                0 if compressible => Some(
+                    (0..1200)
+                        .map(|line| format!("row {row} line {line}: the quick brown fox\n"))
+                        .collect::<String>()
+                        .into_bytes(),
+                ),
+                0 => {
+                    let mut bytes = vec![0u8; 48 * 1024];
+                    rng.fill_bytes(&mut bytes);
+                    Some(bytes)
+                }
+                1 => None,
+                _ => Some(Vec::new()),
+            })
+            .collect();
+        let column: ArrayRef = match data_type {
+            DataType::Binary => Arc::new(arrow_array::BinaryArray::from_iter(values)),
+            DataType::LargeBinary => Arc::new(LargeBinaryArray::from_iter(values)),
+            DataType::Utf8 => {
+                Arc::new(StringArray::from_iter(values.into_iter().map(|value| {
+                    value.map(|bytes| String::from_utf8(bytes).unwrap())
+                })))
+            }
+            DataType::LargeUtf8 => Arc::new(arrow_array::LargeStringArray::from_iter(
+                values
+                    .into_iter()
+                    .map(|value| value.map(|bytes| String::from_utf8(bytes).unwrap())),
+            )),
+            _ => unreachable!(),
+        };
+        let fs = FsFixture::default();
+        write_single_column(
+            &fs,
+            ArrowField::new("data", data_type, true),
+            column.clone(),
+            version,
+        )
+        .await
+        .unwrap();
+
+        let file_reader = crate::testing::open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        let pages = &file_reader.metadata().column_metadatas[0].pages;
+        assert_eq!(pages.len(), 1);
+        let encoding = describe_encoding(&pages[0]);
+        assert_eq!(
+            encoding.contains("CompressionAlgorithmZstd"),
+            compressible,
+            "{encoding}"
+        );
+
+        let batches: Vec<RecordBatch> = file_reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                1024,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].column(0).to_data(), column.to_data());
+    }
+
     #[rstest]
     #[case::v2_1(ConcreteFileVersion::V2_1)]
     #[case::v2_2(ConcreteFileVersion::V2_2)]
