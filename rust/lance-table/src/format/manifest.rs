@@ -130,6 +130,9 @@ pub struct Manifest {
 // We use the most significant bit to indicate that a transaction is detached
 pub const DETACHED_VERSION_MASK: u64 = 0x8000_0000_0000_0000;
 
+/// Version carried by every uncommitted staged dataset.
+pub const STAGED_VERSION: u64 = u64::MAX;
+
 pub fn is_detached_version(version: u64) -> bool {
     version & DETACHED_VERSION_MASK != 0
 }

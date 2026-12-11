@@ -1597,3 +1597,36 @@ async fn standalone_overwrite_without_a_read_version_commits() {
 
     assert_eq!(committed.version_id(), 2);
 }
+
+#[tokio::test]
+async fn test_commit_builder_rejects_staged_version_in_batch_and_create() {
+    let table = test_commit_table(4, 1).await;
+    let ordinary = append_transaction(&table, "ordinary.lance", &[1, 2]).await;
+    let mut staged = append_transaction(&table, "staged.lance", &[3, 4]).await;
+    staged.read_version = u64::MAX;
+
+    let err = CommitBuilder::new(Arc::new(table.clone()))
+        .execute_batch(vec![ordinary, staged])
+        .await
+        .err()
+        .expect("staged batch commit should fail");
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("staged"), "{err}");
+
+    let schema = ArrowSchema::new(vec![ArrowField::new("id", DataType::Int32, false)]);
+    let err = CommitBuilder::new("memory://staged-new")
+        .execute(Transaction::new(
+            u64::MAX,
+            Operation::Overwrite {
+                schema: Schema::try_from(&schema).unwrap(),
+                fragments: vec![],
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("staged"), "{err}");
+}
