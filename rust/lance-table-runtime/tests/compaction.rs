@@ -13,13 +13,15 @@ use lance_file::version::LanceFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::IndexMetadata;
 use lance_table::transaction::{Operation, Transaction};
+use lance_table_runtime::optimize::remapping::transpose_row_addrs;
 use lance_table_runtime::optimize::{
     CompactionMode, CompactionOptions, CompactionPlan, CompactionScope, CompactionTask,
     CompactionTaskKind, RewriteResult, TaskData, commit_compaction, compact_files, plan_compaction,
 };
 use lance_table_runtime::{
-    CommitBuilder, InsertBuilder, Table, TableBuilder, WriteMode, WriteParams,
+    CommitBuilder, FileFragment, InsertBuilder, Table, TableBuilder, WriteMode, WriteParams,
 };
+use roaring::RoaringTreemap;
 use rstest::rstest;
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -463,4 +465,65 @@ async fn eager_compaction_without_bindings_preserves_opaque_index(#[case] stable
     assert_eq!(table.fragments()[0], protected);
     let stored = table.load_index_metadata().await.unwrap();
     assert_eq!(*stored, vec![index]);
+}
+
+#[tokio::test]
+async fn direct_remap_preserves_binary_copy_fragment_order() {
+    let table = write(
+        "memory://",
+        record_batch!(("value", Int32, [0, 1, 2, 3])).unwrap(),
+        &WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            max_rows_per_file: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let [first, second] = table.fragments().as_slice() else {
+        panic!("expected two source fragments");
+    };
+    let task = CompactionTask {
+        task: TaskData::rewrite_fragments(vec![second.clone(), first.clone()]),
+        read_version: table.version_id(),
+        options: CompactionOptions {
+            target_rows_per_fragment: 4,
+            compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+            defer_index_remap: true,
+            ..Default::default()
+        },
+    };
+    let rewrite = task.execute(&table).await.unwrap();
+    let [output] = rewrite.new_fragments.as_slice() else {
+        panic!("expected one output fragment");
+    };
+    let mut output = output.clone();
+    output.id = second.id + 1;
+    let file = FileFragment::new(Arc::new(table.clone()), output.clone());
+    let data = file.take(&[0, 1, 2, 3], table.schema()).await.unwrap();
+    assert_eq!(
+        data["value"].as_primitive::<Int32Type>().values().as_ref(),
+        &[2, 3, 0, 1]
+    );
+
+    let old_addrs =
+        RoaringTreemap::deserialize_from(rewrite.row_addrs.as_deref().unwrap()).unwrap();
+    let mapping = transpose_row_addrs(
+        old_addrs,
+        &rewrite.original_fragments,
+        std::slice::from_ref(&output),
+    );
+    let address =
+        |fragment_id, offset| u64::from(RowAddress::new_from_parts(fragment_id as u32, offset));
+    for offset in [0, 1] {
+        assert_eq!(
+            mapping[&address(second.id, offset)],
+            Some(address(output.id, offset)),
+            "rows copied from the second input fragment came first"
+        );
+        assert_eq!(
+            mapping[&address(first.id, offset)],
+            Some(address(output.id, offset + 2)),
+            "rows copied from the first input fragment came last"
+        );
+    }
 }
