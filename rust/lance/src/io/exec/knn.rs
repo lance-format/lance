@@ -887,9 +887,8 @@ impl KNNVectorDistanceExec {
         } = config;
         let query_dim = query.len() / query_count;
         let needs_slim_batch = stored_schema.fields().iter().any(|f| f.name() != ROW_ID);
-        let mut heaps = (0..query_count)
-            .map(|_| BinaryHeap::<BatchKnnCandidate>::with_capacity(k))
-            .collect::<Vec<_>>();
+        // k can exceed the number of rows in the entire scan.
+        let mut heaps = vec![BinaryHeap::<BatchKnnCandidate>::new(); query_count];
         let mut input = input;
 
         while let Some(batch) = input.next().await {
