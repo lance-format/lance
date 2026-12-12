@@ -779,27 +779,29 @@ fn fts_from_metadata_preserves_format_version() {
 
     // From INVERTED_ROW_ADDR_DOMAIN_VERSION the two axes are independent, so
     // the posting format is read from the details and any of them can pair
-    // with version 4.
-    for expected_format_version in [
-        InvertedListFormatVersion::V1,
-        InvertedListFormatVersion::V2,
-        InvertedListFormatVersion::V3,
-    ] {
-        let details = pbold::InvertedIndexDetails {
-            posting_format_version: Some(expected_format_version.index_version()),
-            ..Default::default()
-        };
-        let config = FtsMemIndexPlugin::resolve_from_metadata(
-            "fts_idx",
-            &schema,
-            &fts_index_metadata_with_details(4, Some(details)),
-        )
-        .unwrap();
-        let config = fts_params(&config);
-        assert_eq!(
-            config.params.resolved_format_version(),
-            expected_format_version
-        );
+    // with version 4, or with version 5 (the folding-policy gate).
+    for index_version in [4, 5] {
+        for expected_format_version in [
+            InvertedListFormatVersion::V1,
+            InvertedListFormatVersion::V2,
+            InvertedListFormatVersion::V3,
+        ] {
+            let details = pbold::InvertedIndexDetails {
+                posting_format_version: Some(expected_format_version.index_version()),
+                ..Default::default()
+            };
+            let config = FtsMemIndexPlugin::resolve_from_metadata(
+                "fts_idx",
+                &schema,
+                &fts_index_metadata_with_details(index_version, Some(details)),
+            )
+            .unwrap();
+            let config = fts_params(&config);
+            assert_eq!(
+                config.params.resolved_format_version(),
+                expected_format_version
+            );
+        }
     }
 }
 
