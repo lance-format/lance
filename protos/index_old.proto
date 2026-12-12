@@ -74,34 +74,9 @@ message BTreeKeyLayout {
   repeated KeyField keys = 3;
 }
 
-/* How ASCII folding treats a non-ASCII character that has no direct mapping
- * and whose compatibility decomposition (NFKD) mixes ASCII and non-ASCII
- * parts. The full algorithm for each policy is in the full text search index
- * specification.
- */
-enum AsciiFoldingPolicy {
-  /* The historical folding, defined by the algorithm in the specification: the
-   * non-ASCII parts of such a decomposition are dropped, so U+321C folds to "()"
-   * and U+00BD VULGAR FRACTION ONE HALF folds to "12".
-   */
-  ASCII_FOLDING_POLICY_HISTORICAL = 0;
-  /* The non-ASCII parts of such a decomposition are kept and recomposed, and
-   * U+2044 FRACTION SLASH folds to "/", so U+321C folds to "(" U+C8FC ")" and
-   * U+00BD folds to "1/2".
-   */
-  ASCII_FOLDING_POLICY_PRESERVE_NON_ASCII = 1;
-}
-
 message BitmapIndexDetails {}
 message LabelListIndexDetails {}
-message NGramIndexDetails {
-  /* The ASCII folding policy used to tokenize the indexed text. An absent
-   * value means ASCII_FOLDING_POLICY_HISTORICAL; every segment written before
-   * this field existed has it absent. A present value other than
-   * ASCII_FOLDING_POLICY_HISTORICAL requires index_version 2 or later.
-   */
-  optional AsciiFoldingPolicy ascii_folding_policy = 1;
-}
+message NGramIndexDetails {}
 message ZoneMapIndexDetails {
   /* Number of rows per zone. Optional for backwards compatibility: absent on
    * datasets written before this field was added. When absent, no seed writer
@@ -191,11 +166,4 @@ message InvertedIndexDetails {
    * which identifies the overall inverted-index layout.
    */
   optional uint32 posting_format_version = 15;
-  /* The ASCII folding policy used to tokenize the indexed text when
-   * ascii_folding is true; ignored when it is false. An absent value means
-   * ASCII_FOLDING_POLICY_HISTORICAL; every segment written before this field
-   * existed has it absent. A present value other than
-   * ASCII_FOLDING_POLICY_HISTORICAL requires index_version 5 or later.
-   */
-  optional AsciiFoldingPolicy ascii_folding_policy = 16;
 }

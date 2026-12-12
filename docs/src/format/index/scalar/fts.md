@@ -22,7 +22,7 @@ An FTS index may contain multiple partitions. Each partition has its own set of 
 
 From format version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowid` instead of the dataset's logical row id. A segment persisted before version 4 stores a row id there instead. The current implementation supports format versions 1 through 3; format version 4 is specified here but is not yet implemented.
 
-Format version 5 has the same layout as format version 4. It is the outer version gate for the ASCII folding policy: a segment whose `InvertedIndexDetails.ascii_folding_policy` is present and is not `ASCII_FOLDING_POLICY_HISTORICAL` must be committed at format version 5 or later, so that a reader that supports at most version 4 skips it as an unsupported version instead of folding query text differently from the indexed text. See [ASCII Folding](#ascii-folding). Format version 5 is specified here but is not yet implemented.
+Format version 5 has the same layout as format version 4. It changes only the ASCII folding algorithm: a segment at format version 5 or later folds with the preserving algorithm, and a segment at an earlier version folds with the historical algorithm. A reader that supports at most version 4 skips a version 5 segment as an unsupported version instead of folding query text differently from the indexed text. See [ASCII Folding](#ascii-folding). Format version 5 is specified here but is not yet implemented.
 
 ### Token Dictionary File Schema
 
@@ -185,7 +185,7 @@ The metadata file contains JSON-serialized configuration and partition informati
 
 The defaults above are for the text analyzer profile (`base_tokenizer = "simple"`); entries marked `(code: ...)` show the `code` profile's values. The `ngram` tokenizer disables stemming and stop word removal unless they are set explicitly. The `analyzer` key (`"text"` or `"code"`) is an input-only preset that is expanded into `base_tokenizer` and the flags above before params are persisted.
 
-The `document_granularity` and `ascii_folding_policy` fields are persisted in the index details, not in this params object. `memory_limit` (build memory cap in MiB), `num_workers` (build worker count), and the input `format_version` are creation-time fields accepted for builds but omitted from the params object. Creation resolves `format_version` as: explicit value, then the `LANCE_FTS_FORMAT_VERSION` environment variable, then the configuration default -- code analysis writes format version 3; text analysis writes version 2 with block size 128 and version 3 with block size 256. The resolved value is persisted in `metadata.lance` schema metadata and in `InvertedIndexDetails.posting_format_version`. Code analysis always requires format version 3. Existing indexes keep their format version when they are updated or optimized.
+The `document_granularity` field is persisted in the index details, not in this params object. `memory_limit` (build memory cap in MiB), `num_workers` (build worker count), and the input `format_version` are creation-time fields accepted for builds but omitted from the params object. Creation resolves `format_version` as: explicit value, then the `LANCE_FTS_FORMAT_VERSION` environment variable, then the configuration default -- code analysis writes format version 3; text analysis writes version 2 with block size 128 and version 3 with block size 256. The resolved value is persisted in `metadata.lance` schema metadata and in `InvertedIndexDetails.posting_format_version`. Code analysis always requires format version 3. Existing indexes keep their format version when they are updated or optimized.
 
 ## Tokenizers
 
@@ -276,7 +276,7 @@ Token filters are applied in sequence after the base tokenizer:
 
 ### ASCII Folding
 
-When `ascii_folding` is true, the AsciiFolding filter rewrites every token whose text contains a non-ASCII character. A token whose text is all ASCII (U+0000 to U+007F) is left unchanged. `InvertedIndexDetails.ascii_folding_policy` selects one of two policies. An absent value selects `ASCII_FOLDING_POLICY_HISTORICAL`, defined by the algorithm below. Segments written before the field existed have it absent. Some of them were written by older releases that folded with a different algorithm, which kept a character with no mapping unchanged; the historical policy is the algorithm below, not a description of every such segment. When `ascii_folding` is false the field has no meaning, and writers leave it absent.
+When `ascii_folding` is true, the AsciiFolding filter rewrites every token whose text contains a non-ASCII character. A token whose text is all ASCII (U+0000 to U+007F) is left unchanged. The segment's format version selects one of two algorithms: segments at format version 4 or earlier use the **historical** algorithm, and segments at format version 5 or later use the **preserving** algorithm. Both are defined below. Some segments at earlier versions were written by older releases that folded with a different algorithm, which kept a character with no mapping unchanged; the historical algorithm is the one below, not a description of every such segment. When `ascii_folding` is false the format version has no effect on folding.
 
 The filter builds the folded text by reading the token's Unicode scalar values in order. For each value `c`:
 
@@ -286,15 +286,15 @@ The filter builds the folded text by reading the token's Unicode scalar values i
     - an ASCII part: kept as `d`;
     - a combining mark (General_Category `Mn`, `Mc` or `Me`): dropped;
     - a part in the direct mapping table: kept as its mapping;
-    - any other part: dropped by `ASCII_FOLDING_POLICY_HISTORICAL`, kept as `d` by `ASCII_FOLDING_POLICY_PRESERVE_NON_ASCII`.
+    - any other part: dropped by the historical algorithm, kept as `d` by the preserving algorithm.
 4. If no part of the decomposition is ASCII or in the direct mapping table, append `c` unchanged. This keeps characters such as Hangul syllables, kana and CJK ideographs.
-5. Otherwise, `ASCII_FOLDING_POLICY_HISTORICAL` appends the kept parts in order. `ASCII_FOLDING_POLICY_PRESERVE_NON_ASCII` appends the canonical composition (NFC) of the kept parts in order.
+5. Otherwise, the historical algorithm appends the kept parts in order. The preserving algorithm appends the canonical composition (NFC) of the kept parts in order.
 
-Both policies use the Unicode Character Database for decomposition, composition and General_Category. The index does not record the Unicode version.
+Both algorithms use the Unicode Character Database for decomposition, composition and General_Category. The index does not record the Unicode version.
 
 Direct mapping table:
 
-| Character | Code point | Mapping | Policies |
+| Character | Code point | Mapping | Algorithms |
 |-----------|------------|---------|----------|
 | ß | U+00DF | `ss` | both |
 | ẞ | U+1E9E | `SS` | both |
@@ -321,17 +321,16 @@ Direct mapping table:
 | ı | U+0131 | `i` | both |
 | ĸ | U+0138 | `k` | both |
 | ſ | U+017F | `s` | both |
-| ⁄ (FRACTION SLASH) | U+2044 | `/` | `ASCII_FOLDING_POLICY_PRESERVE_NON_ASCII` only |
+| ⁄ (FRACTION SLASH) | U+2044 | `/` | preserving only |
 
-The two policies differ only for characters whose decomposition mixes ASCII or mapped parts with other parts, and for U+2044. For example, U+321C PARENTHESIZED HANGUL CIEUC U decomposes to `(`, U+110C, U+116E, `)`. The historical policy folds it to `()`; the preserving policy folds it to `(주)` (U+C8FC between the parentheses). U+00BD VULGAR FRACTION ONE HALF decomposes to `1`, U+2044, `2`. The historical policy folds it to `12`, the same token as the number twelve; the preserving policy folds it to `1/2`.
+The two algorithms differ only for characters whose decomposition mixes ASCII or mapped parts with other parts, and for U+2044. For example, U+321C PARENTHESIZED HANGUL CIEUC U decomposes to `(`, U+110C, U+116E, `)`. The historical algorithm folds it to `()`; the preserving algorithm folds it to `(주)` (U+C8FC between the parentheses). U+00BD VULGAR FRACTION ONE HALF decomposes to `1`, U+2044, `2`. The historical algorithm folds it to `12`, the same token as the number twelve; the preserving algorithm folds it to `1/2`.
 
-#### Folding policy rules
+#### Folding rules
 
-- **Readers** fold query text searched against a segment with that segment's policy. A reader must not use a segment whose `ascii_folding_policy` value it does not recognize; it falls back to scanning the fragments the segment covers, as for an unsupported format version.
-- **Version gate**: a segment with a present policy other than `ASCII_FOLDING_POLICY_HISTORICAL` is committed at format version 5 or later. A segment with an absent policy keeps the format version rules above, so a writer that keeps historical folding still writes segments that older readers can use. A policy added later must be gated the same way, by a format version that the readers which do not know the policy do not support.
-- **Writers** leave the field absent for historical folding. Readers treat a present `ASCII_FOLDING_POLICY_HISTORICAL` the same as an absent field.
-- **Updates and optimization**: a writer that adds a delta segment to an existing index, or that merges, optimizes or remaps segments, tokenizes the new or rewritten data with the policy of the segments it extends and keeps that policy, and its format version gate, on the result. Segments with different policies are never merged by combining their posting lists; a writer that wants one policy for the whole index rebuilds it from the column data.
+- **Readers** fold query text searched against a segment with the algorithm that the segment's format version selects.
+- **Updates and optimization**: a writer that adds a delta segment to an existing index, or that merges, optimizes or remaps segments, writes the new or rewritten segments at the format version of the segments it extends, and so folds them with the same algorithm. Segments at format versions that select different algorithms are never merged by combining their posting lists; a writer that wants the preserving algorithm for the whole index rebuilds it from the column data at format version 5 or later.
 - A writer that does not support format version 5 does not rewrite, merge or remap a version 5 segment, because it cannot read it.
+- A folding change added later must be gated the same way, by a new format version that readers which do not know the change do not support.
 
 ### Supported Languages
 
