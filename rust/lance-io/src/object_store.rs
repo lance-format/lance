@@ -504,6 +504,24 @@ pub trait WrappingObjectStore: std::fmt::Debug + Send + Sync {
     /// store being wrapped.
     fn wrap(&self, store_prefix: &str, original: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore>;
 
+    /// Wrap the provider's directory-removal view, when available.
+    ///
+    /// Lance uses the returned view for single-path deletes through
+    /// [`OSObjectStore::delete_stream`]. The supplied view interprets each path
+    /// as a directory marker and applies the provider's path encoding.
+    ///
+    /// The default calls [`Self::wrap`] so existing path rewrites, access checks,
+    /// and metrics also apply to marker cleanup. For example, a mirror can use
+    /// a directory-removal capability on its secondary and forward the primary
+    /// delete through `directory_store`.
+    fn wrap_directory_removal(
+        &self,
+        store_prefix: &str,
+        directory_store: Arc<dyn OSObjectStore>,
+    ) -> Arc<dyn OSObjectStore> {
+        self.wrap(store_prefix, directory_store)
+    }
+
     /// Wrap a store used to read mutable, externally owned blob payloads.
     ///
     /// The default retains `wrapped`, including authorization and observation.
@@ -588,6 +606,18 @@ impl WrappingObjectStore for ChainedWrappingObjectStore {
         self.wrappers
             .iter()
             .fold(original, |acc, wrapper| wrapper.wrap(store_prefix, acc))
+    }
+
+    fn wrap_directory_removal(
+        &self,
+        store_prefix: &str,
+        directory_store: Arc<dyn OSObjectStore>,
+    ) -> Arc<dyn OSObjectStore> {
+        self.wrappers
+            .iter()
+            .fold(directory_store, |store, wrapper| {
+                wrapper.wrap_directory_removal(store_prefix, store)
+            })
     }
 
     fn wrap_with_external_blobs(
@@ -2109,12 +2139,11 @@ impl ObjectStore {
             native_s3_lister_backend.then(|| Arc::downgrade(&self.inner));
     }
 
-    /// Apply a [`WrappingObjectStore`] to file operations, directory-marker deletion,
-    /// and `paginated_lister` together.
+    /// Apply a [`WrappingObjectStore`] to the file, external-blob, directory-removal,
+    /// and paginated listing views.
     ///
-    /// Keeps both halves in sync: a wrapper returning `None` from
-    /// [`WrappingObjectStore::wrap_paginated`] clears the lister so that
-    /// [`Self::read_dir_page`] falls back through the (already-wrapped) `inner`.
+    /// If [`WrappingObjectStore::wrap_paginated`] returns `None`,
+    /// [`Self::read_dir_page`] falls back to the wrapped store.
     pub fn apply_wrapper(&mut self, wrapper: &dyn WrappingObjectStore) {
         let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
@@ -2127,7 +2156,7 @@ impl ObjectStore {
             .clone();
         let directory_store = self
             .selected_directory_store()
-            .map(|store| wrapper.wrap(&self.store_prefix, store));
+            .map(|store| wrapper.wrap_directory_removal(&self.store_prefix, store));
         let (inner, external) =
             wrapper.wrap_with_external_blobs(&self.store_prefix, self.inner.clone(), external);
         self.inner = inner;

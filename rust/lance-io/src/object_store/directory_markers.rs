@@ -211,9 +211,10 @@ mod tests {
 
     use super::*;
     use crate::object_store::{
-        ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
-        WrappingObjectStore,
+        ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
+        StorageOptionsAccessor, WrappingObjectStore,
     };
+    use crate::utils::tracking_store::{IoStats, IoTrackingStore};
 
     #[derive(Clone, Default)]
     struct MarkerBucket {
@@ -332,6 +333,37 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct DirectoryRemovalTracker {
+        stats: Arc<Mutex<IoStats>>,
+    }
+
+    impl WrappingObjectStore for DirectoryRemovalTracker {
+        fn wrap(
+            &self,
+            _: &str,
+            store: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            store
+        }
+
+        fn wrap_directory_removal(
+            &self,
+            _: &str,
+            store: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(IoTrackingStore::new(store, self.stats.clone()))
+        }
+
+        fn wrap_paginated(
+            &self,
+            _: &str,
+            lister: Arc<dyn PaginatedListStore>,
+        ) -> Option<Arc<dyn PaginatedListStore>> {
+            Some(lister)
+        }
+    }
+
     #[rstest]
     #[case::s3("s3", false)]
     #[case::gcs("gs", true)]
@@ -385,12 +417,17 @@ mod tests {
             ("allow_http".to_owned(), "true".to_owned()),
             ("client_max_retries".to_owned(), "0".to_owned()),
         ]);
+        let directory_tracker = Arc::new(DirectoryRemovalTracker::default());
         let params = ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
-            object_store_wrapper: wrapped
-                .then(|| Arc::new(PrefixWrapper) as Arc<dyn WrappingObjectStore>),
+            object_store_wrapper: wrapped.then(|| {
+                Arc::new(ChainedWrappingObjectStore::new(vec![
+                    Arc::new(PrefixWrapper),
+                    directory_tracker.clone(),
+                ])) as Arc<dyn WrappingObjectStore>
+            }),
             ..Default::default()
         };
         let (store, _) = ObjectStore::from_uri_and_params(
@@ -441,6 +478,10 @@ mod tests {
             bucket.deleted.lock().unwrap().last().unwrap(),
             &format!("{prefix}dataset/")
         );
+        if wrapped {
+            // Both the prefix rewrite and the directory-only tracking must run.
+            assert_eq!(directory_tracker.stats.lock().unwrap().write_iops, 5);
+        }
         store.remove_dir_all("dataset").await.unwrap();
     }
 
