@@ -2540,7 +2540,7 @@ impl ObjectStore {
         })
     }
 
-    /// List objects with a single backend stream.
+    /// List files with a single backend stream, without the retries of [`Self::list`].
     pub fn list_objects(
         &self,
         prefix: Option<&Path>,
@@ -3325,9 +3325,16 @@ impl ObjectStore {
         Ok(result)
     }
 
-    /// List objects recursively. On unordered stores, a retryable failure after
-    /// the first entry is returned to the caller because resuming by lexical
-    /// offset could silently omit entries.
+    /// List the files under `path`, recursively.
+    ///
+    /// Only files are returned, on every backend: hierarchical stores do not report
+    /// their directories here. Use [`Self::list_with_delimiter`] or
+    /// [`Self::read_dir_page`] to see directories, as `common_prefixes`.
+    /// S3 and GCS still return folder-marker keys (`dir/`) as empty files at `dir`:
+    /// <https://github.com/lance-format/lance/issues/12437>.
+    ///
+    /// On unordered stores, a retryable failure after the first entry is returned
+    /// to the caller because resuming by lexical offset could silently omit entries.
     pub fn list(
         &self,
         path: Option<Path>,
@@ -3339,7 +3346,8 @@ impl ObjectStore {
         )
     }
 
-    /// Read all files (start from base directory) recursively
+    /// Read all files (start from base directory) recursively, with the same
+    /// files-only results as [`Self::list`].
     ///
     /// unmodified_since can be specified to only return files that have not been modified since the given time.
     pub fn read_dir_all<'a, 'b>(
@@ -3372,6 +3380,9 @@ impl ObjectStore {
     }
 
     /// Remove a directory recursively.
+    ///
+    /// Object stores delete the files that [`Self::list`] returns. Directory markers
+    /// on hierarchical stores, such as TOS, are left in place.
     pub async fn remove_dir_all(&self, dir_path: impl Into<Path>) -> Result<()> {
         let path = dir_path.into();
         let path = Path::parse(&path)?;
@@ -3394,32 +3405,15 @@ impl ObjectStore {
             metrics.record(&result, 0);
             return result;
         }
-        // The deletion stream owns its input; share only the deferred zero-size paths.
-        let deferred = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let deferred_entries = deferred.clone();
-        let files = self.inner.list(Some(&path)).try_filter_map(move |entry| {
-            let deferred_entries = deferred_entries.clone();
-            async move {
-                // OpenDAL directories have size zero. Empty files can be deferred too,
-                // since every child path is longer than its parent directory.
-                if entry.size == 0 {
-                    deferred_entries.lock().await.push(entry.location);
-                    Ok(None)
-                } else {
-                    Ok(Some(entry.location))
-                }
-            }
-        });
+        // Listing yields files only, so directory markers on hierarchical stores remain.
+        // TODO: remove them consistently across S3, GCS and TOS:
+        // https://github.com/lance-format/lance/issues/12437
+        let files = self.inner.list(Some(&path)).map_ok(|entry| entry.location);
         // Feed one continuous stream so each backend retains its batching and concurrency.
         self.inner
             .delete_stream(files.boxed())
             .try_for_each(|_| future::ready(Ok(())))
             .await?;
-        let mut deferred = std::mem::take(&mut *deferred.lock().await);
-        deferred.sort_unstable_by_key(|location| std::cmp::Reverse(location.as_ref().len()));
-        for location in deferred {
-            self.inner.delete(&location).await?;
-        }
         if self.has_absolute_local_mapping() && self.scheme == "file-object-store" {
             // file-object-store tries to do everything as similarly as possible to the remote
             // object stores. But we still have to delete the directory entries afterwards.
@@ -5132,7 +5126,6 @@ mod tests {
         active: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
         deleted: Arc<AtomicUsize>,
-        deferred: Arc<tokio::sync::Mutex<Vec<Path>>>,
     }
 
     impl Display for BatchedDeleteStore {
@@ -5160,15 +5153,10 @@ mod tests {
         }
 
         fn list(&self, _: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            let deferred = ["dataset", "dataset/data", "dataset/data/empty"]
-                .into_iter()
-                .map(|path| (Path::from(path), 0));
-            let files = (0..20_000)
-                .map(|index| (Path::from(format!("dataset/data/{index:05}.lance")), 128));
-            futures::stream::iter(deferred.chain(files).map(|(location, size)| {
+            futures::stream::iter((0..20_000).map(|index| {
                 Ok(ObjectMeta {
-                    location,
-                    size,
+                    location: Path::from(format!("dataset/data/{index:05}.lance")),
+                    size: 128,
                     last_modified: Utc::now(),
                     e_tag: None,
                     version: None,
@@ -5184,7 +5172,6 @@ mod tests {
             let active = self.active.clone();
             let peak = self.peak.clone();
             let deleted = self.deleted.clone();
-            let deferred = self.deferred.clone();
             // Match S3's batching and concurrency, without depending on cloud timing.
             locations
                 .try_chunks(1000)
@@ -5192,24 +5179,13 @@ mod tests {
                     let active = active.clone();
                     let peak = peak.clone();
                     let deleted = deleted.clone();
-                    let deferred = deferred.clone();
                     async move {
                         let chunk = chunk.map_err(|error| error.1)?;
-                        if chunk
-                            .first()
-                            .is_some_and(|path| path.extension() == Some("lance"))
-                        {
-                            assert!(chunk.iter().all(|path| path.extension() == Some("lance")));
-                            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
-                            peak.fetch_max(count, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                            deleted.fetch_add(chunk.len(), Ordering::SeqCst);
-                            active.fetch_sub(1, Ordering::SeqCst);
-                        } else {
-                            assert_eq!(active.load(Ordering::SeqCst), 0);
-                            assert_eq!(deleted.load(Ordering::SeqCst), 20_000);
-                            deferred.lock().await.extend(chunk.iter().cloned());
-                        }
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(count, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        deleted.fetch_add(chunk.len(), Ordering::SeqCst);
+                        active.fetch_sub(1, Ordering::SeqCst);
                         Ok::<_, object_store::Error>(futures::stream::iter(
                             chunk.into_iter().map(Ok),
                         ))
@@ -5237,14 +5213,6 @@ mod tests {
         store.remove_dir_all("dataset").await.unwrap();
         assert_eq!(backend.deleted.load(Ordering::SeqCst), 20_000);
         assert_eq!(backend.peak.load(Ordering::SeqCst), 20);
-        assert_eq!(
-            *backend.deferred.lock().await,
-            [
-                Path::from("dataset/data/empty"),
-                Path::from("dataset/data"),
-                Path::from("dataset")
-            ]
-        );
     }
 
     #[tokio::test]
