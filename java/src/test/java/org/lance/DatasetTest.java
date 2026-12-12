@@ -105,6 +105,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -2885,6 +2886,7 @@ public class DatasetTest {
 
       try (Dataset mainV1 = suite.createEmptyDataset()) {
         assertEquals(1, mainV1.version());
+        assertEquals(Optional.empty(), mainV1.getBranch());
 
         // Step 1. write to main dataset, 5 rows -> main:2
         try (Dataset mainV2 = suite.write(1, 5)) {
@@ -2894,6 +2896,7 @@ public class DatasetTest {
           // Step2. create branch2 based on main:2
           try (Dataset branch1V2 = mainV2.createBranch("branch1", Ref.ofMain(2))) {
             assertEquals(2, branch1V2.version());
+            assertEquals(Optional.of("branch1"), branch1V2.getBranch());
 
             // Write batch B on branch1: 3 rows -> global@3
             FragmentMetadata fragB = suite.createNewFragment(3);
@@ -2908,6 +2911,7 @@ public class DatasetTest {
 
               try (Dataset branch2V3 = branch1V2.createBranch("branch2", Ref.ofTag("tag"))) {
                 assertEquals(3, branch2V3.version());
+                assertEquals(Optional.of("branch2"), branch2V3.getBranch());
                 assertEquals(8, branch2V3.countRows()); // A(5) + B(3)
 
                 // Step 4. Write batch C on branch2: 2 rows -> branch2:4
@@ -3337,6 +3341,24 @@ public class DatasetTest {
         rowIds.stream().map(id -> deleted ? id - 1 : id).collect(Collectors.toList());
     assertBlobSelection(dataset.takeBlobs(rowIds, "blobs"));
     assertBlobSelection(dataset.takeBlobsByIndices(rowIndices, "blobs"));
+    BlobReadOptions batchOptions =
+        BlobReadOptions.builder().withIoParallelism(2).withPreserveOrder(false).build();
+    assertBlobReadSelection(dataset.readBlobs(rowIds, "blobs", batchOptions));
+    assertBlobReadSelection(dataset.readBlobsByIndices(rowIndices, "blobs", batchOptions));
+    assertBlobReadSelection(dataset.readBlobsByAddresses(rowAddresses, "blobs", batchOptions));
+    List<BlobReads.RowRange> idRanges = new ArrayList<>();
+    List<BlobReads.RowRange> indexRanges = new ArrayList<>();
+    List<BlobReads.RowRange> addressRanges = new ArrayList<>();
+    for (int i = 0; i < rowIds.size(); i++) {
+      long length = rowIds.get(i) == 3L ? 2 : 0;
+      idRanges.add(new BlobReads.RowRange(rowIds.get(i), 0, length));
+      indexRanges.add(new BlobReads.RowRange(rowIndices.get(i), 0, length));
+      addressRanges.add(new BlobReads.RowRange(rowAddresses.get(i), 0, length));
+    }
+    assertBlobReadSelection(dataset.readBlobRanges(idRanges, "blobs", batchOptions));
+    assertBlobReadSelection(dataset.readBlobRangesByIndices(indexRanges, "blobs", batchOptions));
+    assertBlobReadSelection(
+        dataset.readBlobRangesByAddresses(addressRanges, "blobs", batchOptions));
     assertBlobSelection(
         buffered
             ? dataset.takeBlobsByAddresses(rowAddresses, "blobs", 16L)
@@ -3372,6 +3394,250 @@ public class DatasetTest {
           blob.close();
         }
       }
+    }
+  }
+
+  private static void assertBlobReadSelection(BlobReadStream stream) throws IOException {
+    byte[][] expected = {
+      new byte[] {3, 10},
+      null,
+      new byte[0],
+      new byte[] {3, 10},
+      null,
+      new byte[0],
+      null,
+      new byte[0]
+    };
+    boolean[] seen = new boolean[expected.length];
+    try (BlobReadStream owned = stream) {
+      BlobReadResult result;
+      int count = 0;
+      while ((result = owned.next()) != null) {
+        int index = Math.toIntExact(result.getRequestIndex());
+        assertTrue(index >= 0 && index < expected.length);
+        assertFalse(seen[index]);
+        seen[index] = true;
+        assertArrayEquals(expected[index], result.getData());
+        count++;
+      }
+      assertEquals(expected.length, count);
+    }
+  }
+
+  @Test
+  void testScannedBlobDescriptorsAndBatchRanges(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset dataset = createBlobV2SelectorDataset(allocator, tempDir.toString());
+        LanceScanner scanner =
+            dataset.newScan(
+                new ScanOptions.Builder().columns(List.of("blobs")).withRowAddress(true).build());
+        ArrowReader reader = scanner.scanBatches()) {
+      int fieldId =
+          dataset.getLanceSchema().fields().stream()
+              .filter(field -> field.getName().equals("blobs"))
+              .findFirst()
+              .orElseThrow()
+              .getId();
+      int count = 0;
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        StructVector descriptors = (StructVector) root.getVector("blobs");
+        UInt8Vector addresses = (UInt8Vector) root.getVector("_rowaddr");
+        long[] fragments = new long[root.getRowCount()];
+        for (int i = 0; i < fragments.length; i++) fragments[i] = addresses.get(i) >>> 32;
+        List<BlobFile> handles = dataset.openBlobFiles(fieldId, fragments, descriptors);
+        try {
+          List<BlobReads.FileRange> requests = new ArrayList<>();
+          for (BlobFile handle : handles) {
+            requests.add(new BlobReads.FileRange(handle, 0, handle == null ? 1 : handle.size()));
+            requests.add(new BlobReads.FileRange(handle, 0, 0));
+          }
+          try (BlobReadStream stream = BlobReads.readFileRanges(requests)) {
+            for (int i = 0; i < requests.size(); i++) {
+              BlobReadResult result = stream.next();
+              assertEquals(i, result.getRequestIndex());
+              BlobFile handle = requests.get(i).getFile();
+              if (handle == null) assertNull(result.getData());
+              else
+                assertArrayEquals(
+                    i % 2 == 0 ? handle.readRange(0, (int) handle.size()) : new byte[0],
+                    result.getData());
+            }
+            assertNull(stream.next());
+          }
+          count += handles.size();
+        } finally {
+          for (BlobFile handle : handles) if (handle != null) handle.close();
+        }
+      }
+      assertEquals(6, count);
+      List<BlobFile> retained = dataset.takeBlobsByIndices(List.of(0L, 1L, 2L), "blobs");
+      retained.get(0).seek(1);
+      try (BlobReadStream stream = BlobReads.readFiles(retained)) {
+        assertEquals(1, retained.get(0).tell());
+        for (BlobFile handle : retained) if (handle != null) handle.close();
+        assertArrayEquals(new byte[] {0, 10}, stream.next().getData());
+        assertNull(stream.next().getData());
+        assertArrayEquals(new byte[0], stream.next().getData());
+        assertNull(stream.next());
+      }
+      try (BlobReadStream stream =
+          dataset.readBlobRangesByIndices(List.of(new BlobReads.RowRange(0, 1, 1)), "blobs")) {
+        assertArrayEquals(new byte[] {10}, stream.next().getData());
+        assertNull(stream.next());
+      }
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              BlobReads.readFiles(
+                  List.of(), BlobReadOptions.builder().withIoParallelism(0).build()));
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              dataset.readBlobsByIndices(
+                  List.of(), "blobs", BlobReadOptions.builder().withIoBufferSizeBytes(-1).build()));
+      try (BlobReadStream empty = BlobReads.readFiles(Arrays.asList(null, null))) {
+        assertNull(empty.next().getData());
+        empty.cancel();
+        assertNull(empty.next());
+      }
+    }
+  }
+
+  @Test
+  void testBlobBatchReadsMixSourcesAndRetainIndices(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset left = createBlobV2SelectorDataset(allocator, tempDir.resolve("left").toString());
+        Dataset right =
+            createBlobV2SelectorDataset(allocator, tempDir.resolve("right").toString())) {
+      BlobFile first = left.takeBlobsByIndices(List.of(0L), "blobs").get(0);
+      BlobFile last = right.takeBlobsByIndices(List.of(3L), "blobs").get(0);
+      BlobReadOptions options =
+          BlobReadOptions.builder().withIoBufferSizeBytes(1).withPreserveOrder(false).build();
+      boolean firstClosed = false;
+      boolean lastClosed = false;
+      try (BlobReadStream stream =
+          BlobReads.readFiles(Arrays.asList(first, last, null, first), options)) {
+        first.close();
+        firstClosed = true;
+        last.close();
+        lastClosed = true;
+        byte[][] expected = {new byte[] {0, 10}, new byte[] {3, 10}, null, new byte[] {0, 10}};
+        boolean[] seen = new boolean[expected.length];
+        BlobReadResult result;
+        int count = 0;
+        while ((result = stream.next()) != null) {
+          int index = Math.toIntExact(result.getRequestIndex());
+          assertTrue(index >= 0 && index < expected.length);
+          assertFalse(seen[index]);
+          seen[index] = true;
+          count++;
+          assertArrayEquals(expected[index], result.getData());
+        }
+        assertEquals(expected.length, count);
+      } finally {
+        if (!firstClosed) first.close();
+        if (!lastClosed) last.close();
+      }
+    }
+  }
+
+  private static Stream<Arguments> invalidBlobDescriptorIds() {
+    return Stream.of(true, false)
+        .flatMap(
+            asStruct ->
+                Stream.of(
+                    Arguments.of(asStruct, true, 0L),
+                    Arguments.of(asStruct, false, -1L),
+                    Arguments.of(asStruct, false, 0x100000000L)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testBlobStreamCloseRacesWithConsumptionAndCancellation(boolean cancel) throws Exception {
+    List<BlobReadStream> streams = new ArrayList<>();
+    ExecutorService workers = Executors.newFixedThreadPool(2);
+    try {
+      for (int i = 0; i < 512; i++) {
+        streams.add(BlobReads.readFiles(Collections.singletonList(null)));
+      }
+      CyclicBarrier barrier = new CyclicBarrier(2);
+      Future<?> consumer =
+          workers.submit(
+              () -> {
+                for (BlobReadStream stream : streams) {
+                  barrier.await();
+                  try {
+                    if (cancel) stream.cancel();
+                    else {
+                      BlobReadResult result = stream.next();
+                      if (result != null) {
+                        assertEquals(0L, result.getRequestIndex());
+                        assertNull(result.getData());
+                      }
+                    }
+                  } catch (IllegalStateException closed) {
+                    assertFalse(cancel);
+                    assertEquals("Blob read stream is closed", closed.getMessage());
+                  }
+                  barrier.await();
+                }
+                return null;
+              });
+      Future<?> closer =
+          workers.submit(
+              () -> {
+                for (BlobReadStream stream : streams) {
+                  barrier.await();
+                  stream.close();
+                  barrier.await();
+                }
+                return null;
+              });
+      consumer.get(10, TimeUnit.SECONDS);
+      closer.get(10, TimeUnit.SECONDS);
+    } finally {
+      workers.shutdownNow();
+      assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+      for (BlobReadStream stream : streams) stream.close();
+    }
+  }
+
+  @ParameterizedTest
+  @MethodSource("invalidBlobDescriptorIds")
+  void testRejectedBlobDescriptorIdsReleaseExportedBuffers(
+      boolean asStruct, boolean invalidField, long fragmentId, @TempDir Path tempDir)
+      throws Exception {
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset dataset = createBlobV2SelectorDataset(allocator, tempDir.toString());
+        LanceScanner scanner =
+            dataset.newScan(new ScanOptions.Builder().columns(List.of("blobs")).build());
+        ArrowReader reader = scanner.scanBatches()) {
+      assertTrue(reader.loadNextBatch());
+      StructVector descriptors = (StructVector) reader.getVectorSchemaRoot().getVector("blobs");
+      int fieldId =
+          invalidField
+              ? -1
+              : dataset.getLanceSchema().fields().stream()
+                  .filter(field -> field.getName().equals("blobs"))
+                  .findFirst()
+                  .orElseThrow()
+                  .getId();
+      long[] fragments = new long[descriptors.getValueCount()];
+      Arrays.fill(fragments, fragmentId);
+      // This root borrows the scanner's children; the reader still owns and closes them.
+      VectorSchemaRoot columns = new VectorSchemaRoot(descriptors.getChildrenFromFields());
+      long allocated = allocator.getAllocatedMemory();
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                if (asStruct) dataset.openBlobFiles(fieldId, fragments, descriptors);
+                else dataset.openBlobFiles(fieldId, fragments, columns);
+              });
+      assertTrue(error.getMessage().contains(invalidField ? "fieldId" : "fragmentId"));
+      assertEquals(
+          allocated, allocator.getAllocatedMemory(), "Rejected exports must release buffers");
     }
   }
 

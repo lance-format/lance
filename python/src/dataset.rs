@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::*;
 use arrow_array::Array;
-use arrow_array::{RecordBatch, RecordBatchReader, UInt64Array, make_array};
+use arrow_array::{RecordBatch, RecordBatchReader, StructArray, UInt64Array, make_array};
 use arrow_cast::cast_with_options;
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Schema as ArrowSchema};
@@ -1962,6 +1962,31 @@ impl Dataset {
         };
 
         batch.to_pyarrow(self_.py())
+    }
+
+    fn open_blob_files(
+        self_: PyRef<'_, Self>,
+        field_id: u32,
+        fragment_ids: Vec<u32>,
+        descriptions: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<Option<LanceBlobFile>>> {
+        let data = ArrayData::from_pyarrow_bound(descriptions)?;
+        if !matches!(data.data_type(), DataType::Struct(_)) {
+            return Err(PyTypeError::new_err("descriptions must be a StructArray"));
+        }
+        let descriptions = StructArray::from(data);
+        let files = rt()
+            .block_on(
+                Some(self_.py()),
+                self_
+                    .ds
+                    .open_blob_files(field_id, &fragment_ids, &descriptions),
+            )?
+            .infer_error()?;
+        Ok(files
+            .into_iter()
+            .map(|file| file.map(LanceBlobFile::from))
+            .collect())
     }
 
     fn take_blobs(
