@@ -44,8 +44,14 @@ use crate::index::segment::{
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
 
+mod fts;
 mod row_id_moves;
 mod staged_v0;
+
+pub(super) use fts::{
+    plain_fts_coverage_requires_verification, plain_fts_rewrite_candidates,
+    verify_plain_fts_coverage,
+};
 
 use row_id_moves::{
     CachedRowIdMoves, RowIdFragmentMove, collect_row_id_moves_by_version,
@@ -925,7 +931,11 @@ impl OrderedCoverageVerifier {
     }
 }
 
-async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<OrderedBuild>> {
+/// Segments published directly on their build snapshot by a CreateIndex commit.
+async fn read_index_publication(
+    current: &Dataset,
+    version: u64,
+) -> Result<Option<Vec<IndexMetadata>>> {
     let transaction = match current.read_transaction_by_version(version + 1).await {
         Ok(transaction) => transaction,
         Err(
@@ -941,9 +951,13 @@ async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<Or
     else {
         return Ok(None);
     };
-    if read_version != version {
+    Ok((read_version == version).then_some(new_indices))
+}
+
+async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<OrderedBuild>> {
+    let Some(new_indices) = read_index_publication(current, version).await? else {
         return Ok(None);
-    }
+    };
     let built = match current.checkout_version(version).await {
         Ok(built) => built,
         Err(

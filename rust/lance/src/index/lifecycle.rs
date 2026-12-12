@@ -53,9 +53,10 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    normalize_staged_coverage, normalize_staged_publication, prune_stale_segment_coverage,
+    normalize_staged_coverage, normalize_staged_publication,
+    plain_fts_coverage_requires_verification, prune_stale_segment_coverage,
     record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, with_local_optimize_coverage,
+    restore_staged_v0_sources, verify_plain_fts_coverage, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -685,29 +686,64 @@ impl Dataset {
         } else {
             indices
         };
-        let tagged = indices
-            .iter()
-            .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
-            .map(|fri| fri.index_version);
-        match tagged {
-            // Legacy FRI index version 0 already had its fragment coverage
-            // remapped in load_all_indices().
-            None | Some(0) => Ok(DerivedIndexListing {
+        let fri = indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME);
+        let (fts_provenance, unverifiable_fts) = if self.manifest.uses_stable_row_ids()
+            && self.staged_indices.is_none()
+            && indices.iter().any(plain_fts_coverage_requires_verification)
+        {
+            let table = self.table_view().to_table();
+            let sources = if fri.is_some_and(|fri| fri.index_version == 0) {
+                // load_all_indices() already applied v0 reuse. Verify the
+                // source bits, then replay v0 coverage for changed segments.
+                table.load_index_metadata().await?
+            } else {
+                indices.clone()
+            };
+            let (mut corrected, unverifiable) =
+                verify_plain_fts_coverage(self, sources.iter(), fri.is_some()).await;
+            if let Some(fri) = fri.filter(|fri| fri.index_version == 0)
+                && !corrected.is_empty()
+            {
+                let reuse =
+                    lance_table_runtime::commit::open_v0_frag_reuse_index(&table, fri).await?;
+                for coverage in corrected.values_mut() {
+                    reuse.remap_fragment_bitmap(coverage)?;
+                }
+            }
+            (corrected, unverifiable)
+        } else {
+            (HashMap::new(), BTreeSet::new())
+        };
+        let mut indices = indices;
+        if !fts_provenance.is_empty() {
+            for segment in Arc::make_mut(&mut indices) {
+                if let Some(coverage) = fts_provenance.get(&segment.uuid) {
+                    segment.fragment_bitmap = Some(coverage.clone());
+                }
+            }
+        }
+        let mut listing = match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
+            None
+            | Some(IndexMetadata {
+                index_version: 0, ..
+            }) => DerivedIndexListing {
                 indices: filter_unusable(indices),
                 unverifiable: BTreeSet::new(),
                 empty_segments: HashSet::new(),
-            }),
-            Some(1) => {
-                let fri = indices
-                    .iter()
-                    .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
-                    .expect("the v1 FRI entry was just located");
-                frag_reuse_reader::load_indices(self, fri, &indices).await
+                fts_provenance: HashMap::new(),
+            },
+            Some(fri) if fri.index_version == 1 => {
+                frag_reuse_reader::load_indices(self, fri, &indices, fts_provenance).await?
             }
-            Some(version) => Err(Error::not_supported(format!(
-                "FRI index_version {version} is unsupported. Please upgrade to a newer version",
-            ))),
-        }
+            Some(fri) => {
+                return Err(Error::not_supported(format!(
+                    "FRI index_version {} is unsupported. Please upgrade to a newer version",
+                    fri.index_version,
+                )));
+            }
+        };
+        listing.unverifiable.extend(unverifiable_fts);
+        Ok(listing)
     }
 
     /// A stable-ID wrapper that may have inherited stale coverage from an
@@ -822,10 +858,11 @@ pub struct DerivedIndexListing {
     pub indices: Arc<Vec<IndexMetadata>>,
     /// Usable segments omitted from the query listing after deriving empty coverage.
     pub empty_segments: HashSet<Uuid>,
-    /// Logical indices with at least one segment whose format marker could not
-    /// be read; empty when every segment was verified. Those indices' listings
-    /// hold for this call alone.
+    /// Logical indices with at least one segment whose coverage could not be
+    /// verified. Those indices' listings hold for this call alone.
     pub unverifiable: BTreeSet<String>,
+    /// Corrected FTS coverage in source fragment space for tagged reuse planning.
+    pub(super) fts_provenance: HashMap<Uuid, RoaringBitmap>,
 }
 
 /// Drop the segments no reader can open, keeping the input allocation when

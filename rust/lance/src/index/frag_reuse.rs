@@ -273,6 +273,7 @@ const PLAN_MISS: SegmentRemappingPlan =
 #[derive(Clone, Debug)]
 pub(crate) struct FriQueryPlan {
     pub(crate) segments: HashMap<Uuid, SegmentRemappingPlan>,
+    fts_provenance: HashMap<Uuid, RoaringBitmap>,
 }
 
 impl DeepSizeOf for FriQueryPlan {
@@ -299,6 +300,11 @@ impl DeepSizeOf for FriQueryPlan {
             })
             .sum::<usize>()
             + self.segments.len() * std::mem::size_of::<(Uuid, SegmentRemappingPlan)>()
+            + self
+                .fts_provenance
+                .values()
+                .map(RoaringBitmap::serialized_size)
+                .sum::<usize>()
     }
 }
 
@@ -370,8 +376,14 @@ async fn fri_query_plan(
             let listing = dataset.derived_index_listing().await?;
             unverifiable = listing.unverifiable;
             let indices = listing.indices;
+            let fts_provenance = listing.fts_provenance;
             let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
                 stored.iter().map(|entry| (entry.uuid, entry)).collect();
+            let source_bitmap = |uuid: &Uuid| {
+                fts_provenance
+                    .get(uuid)
+                    .or_else(|| stored_by_uuid.get(uuid)?.fragment_bitmap.as_ref())
+            };
             // Group the filtered listing by logical index name; the
             // backtrack derives each member's sibling exclusions from the
             // stored provenance of the whole group in one pass, so
@@ -392,12 +404,7 @@ async fn fri_query_plan(
             for members in groups.into_values() {
                 let provenance: Vec<RoaringBitmap> = members
                     .iter()
-                    .map(|uuid| {
-                        stored_by_uuid
-                            .get(uuid)
-                            .and_then(|source| source.fragment_bitmap.clone())
-                            .unwrap_or_default()
-                    })
+                    .map(|uuid| source_bitmap(uuid).cloned().unwrap_or_default())
                     .collect();
                 for (uuid, parts) in members.iter().zip(mapping.segment_plans(&provenance)) {
                     parts_by_uuid.insert(*uuid, parts);
@@ -413,7 +420,7 @@ async fn fri_query_plan(
                     // An empty bitmap needs no translation, but its pages
                     // may still hold the withdrawn rows: never identity.
                     SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Withdrawn)
-                } else if !mapping.may_need_translation(source.fragment_bitmap.as_ref()) {
+                } else if !mapping.may_need_translation(source_bitmap(&source.uuid)) {
                     SegmentRemappingPlan::Identity
                 } else if let Some(entry) = filtered_by_uuid.get(&source.uuid)
                     && let Some(bitmap) = &entry.fragment_bitmap
@@ -424,10 +431,8 @@ async fn fri_query_plan(
                     // mappings can merge them with this segment's
                     // contribution.
                     let parts = parts_by_uuid.remove(&source.uuid).unwrap_or_default();
-                    let ownership = source
-                        .fragment_bitmap
-                        .as_ref()
-                        .map(|stored| mapping.segment_ownership(stored));
+                    let ownership =
+                        source_bitmap(&source.uuid).map(|stored| mapping.segment_ownership(stored));
                     let fingerprint = mapping.translation_fingerprint_with_ownership(
                         &coverage,
                         &parts.excluded,
@@ -457,7 +462,10 @@ async fn fri_query_plan(
                 };
                 segments.insert(source.uuid, plan);
             }
-            Ok::<_, Error>(FriQueryPlan { segments })
+            Ok::<_, Error>(FriQueryPlan {
+                segments,
+                fts_provenance,
+            })
         };
         Arc::new(build.await?)
     };
@@ -534,6 +542,9 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
         .iter()
         .map(|segment| match plan.segments.get(&segment.uuid) {
             Some(SegmentRemappingPlan::Identity) => {
+                if let Some(coverage) = plan.fts_provenance.get(&segment.uuid) {
+                    return Ok(coverage & dataset.table_state.fragment_bitmap.as_ref());
+                }
                 let stored = stored_by_uuid.get(&segment.uuid).ok_or_else(|| {
                     Error::invalid_input(format!(
                         "Index segment {} is not registered in the manifest",

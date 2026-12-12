@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, UInt32Type, UInt64Type};
+use arrow_array::types::{Float32Type, Int32Type, UInt32Type, UInt64Type};
 use arrow_array::{
     ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray, record_batch,
 };
@@ -16,6 +16,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use futures::TryStreamExt;
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::exec::execute_plan;
 use lance_index::IndexType;
@@ -31,17 +32,22 @@ use lance_index::scalar::inverted::{
     PreparedBm25Query, prepare_bm25_query,
 };
 use lance_select::{RowAddrMask, RowAddrTreeMap};
+use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
+use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use prost::Message;
 use roaring::RoaringBitmap;
 use rstest::rstest;
 
 use super::dataset_overlay_index_masking::commit_overlay;
 use crate::Dataset;
+use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::scanner::{HitRelation, MetadataRequest, TotalHits, TrackTotalHits};
-use crate::dataset::{WriteMode, WriteParams};
-use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+use crate::dataset::{UpdateBuilder, WriteMode, WriteParams};
+use crate::index::frag_reuse_reader::tests::persist_fixture;
+use crate::index::{DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::fts::{
     CombinedFieldsQueryExec, CompoundQueryExec, FlatCombinedFieldsExec, FlatMatchQueryExec,
@@ -1292,6 +1298,211 @@ async fn indexed_fts_state_preserves_match_groups() {
         .await
         .len(),
         3
+    );
+}
+
+#[rstest]
+#[case::without_reuse(None, false)]
+#[case::after_cleanup(None, true)]
+#[case::v0_reuse(Some(0), false)]
+#[case::tagged_reuse(Some(1), false)]
+#[tokio::test]
+async fn fts_recovers_coverage_after_legacy_row_update(
+    #[case] reuse_version: Option<i32>,
+    #[case] clean_up_history: bool,
+) {
+    let dir = TempStrDir::default();
+    let batch = record_batch!(
+        ("text", Utf8, [Some("retained"), Some("needle"), None]),
+        ("business_id", Int32, [0, 1, 2]),
+        ("other", Int32, [0, 1, 2])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if reuse_version == Some(1) {
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        persist_fixture(&mut dataset, vec![]).await;
+    }
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    if reuse_version.is_some() {
+        let metrics = compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 16,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(metrics.fragments_removed, 3);
+    }
+    let before = dataset.clone();
+    let before_search = before
+        .scan()
+        .with_row_id()
+        .full_text_search(FullTextSearchQuery::new("needle".into()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(before_search.num_rows(), 1);
+    assert_eq!(
+        before_search[ROW_ID].as_primitive::<UInt64Type>().values(),
+        &[1]
+    );
+    assert_eq!(
+        before_search["other"].as_primitive::<Int32Type>().values(),
+        &[1]
+    );
+
+    let mut updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("business_id = 1")
+        .unwrap()
+        .set("other", "8")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    let oracle = updated
+        .scan()
+        .filter("text = 'needle'")
+        .unwrap()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(oracle.num_rows(), 1);
+    assert_eq!(oracle[ROW_ID].as_primitive::<UInt64Type>().values(), &[1]);
+    assert_eq!(oracle["other"].as_primitive::<Int32Type>().values(), &[8]);
+    let moved_to =
+        RowAddress::from(oracle[ROW_ADDR].as_primitive::<UInt64Type>().value(0)).fragment_id();
+    assert!(!before.fragment_bitmap().contains(moved_to));
+
+    // Reproduce the metadata left by 15.0.0 after the same Update. The
+    // transaction neither rewrote the FTS files nor replaced the segment UUID.
+    let mut stored = updated
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    assert_eq!(
+        stored
+            .iter()
+            .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+            .map(|idx| idx.index_version),
+        reuse_version
+    );
+    let segment = stored
+        .iter_mut()
+        .find(|idx| idx.name == "text_idx")
+        .unwrap();
+    assert!(segment.results_are_row_addrs());
+    let segment_uuid = segment.uuid;
+    let build_version = segment.dataset_version;
+    assert!(segment.fragment_bitmap.as_mut().unwrap().insert(moved_to));
+    persist_fixture(&mut updated, stored).await;
+    if clean_up_history {
+        updated
+            .cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
+            .await
+            .unwrap();
+    }
+
+    let reopened = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+    if clean_up_history {
+        assert!(matches!(
+            reopened.checkout_version(build_version + 1).await,
+            Err(lance_core::Error::DatasetNotFound { .. }
+                | lance_core::Error::NotFound { .. }
+                | lance_core::Error::VersionNotFound { .. })
+        ));
+    }
+    for dataset in [&reopened, &updated] {
+        let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].uuid, segment_uuid);
+        assert!(
+            !segments[0]
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .contains(moved_to)
+        );
+        let actual = dataset
+            .scan()
+            .with_row_id()
+            .with_row_address()
+            .full_text_search(FullTextSearchQuery::new("needle".into()))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        for column in [ROW_ID, ROW_ADDR, "other"] {
+            assert_eq!(actual[column].as_ref(), oracle[column].as_ref(), "{column}");
+        }
+        let retained = dataset
+            .scan()
+            .with_row_id()
+            .fast_search()
+            .full_text_search(FullTextSearchQuery::new("retained".into()))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(retained[ROW_ID].as_primitive::<UInt64Type>().values(), &[0]);
+        let moved_index_only = dataset
+            .scan()
+            .fast_search()
+            .full_text_search(FullTextSearchQuery::new("needle".into()))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(moved_index_only.num_rows(), 0);
+    }
+    let stats = reopened
+        .index_scan_statistics(
+            "text_idx",
+            IndexScanStatisticsOptions::default().with_segment_stats(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stats.coverage.unwrap().uncovered_fragment_ids,
+        [moved_to].into_iter().collect()
     );
 }
 
