@@ -400,6 +400,25 @@ def test_sharded_batch_sampler_filter_small_batches(tmp_path: Path, world_size):
     assert seen == [list(range(rank, 10, world_size)) for rank in range(world_size)]
 
 
+def test_filtered_shard_yields_full_batch_on_demand(tmp_path, monkeypatch):
+    lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=4)
+    ds = lance.dataset(tmp_path, default_scan_options={"batch_size": 1})
+    read_ids = []
+    to_batches = lance.LanceScanner.to_batches
+
+    def record_batches(scanner):
+        for batch in to_batches(scanner):
+            read_ids.extend(batch["id"].to_pylist())
+            yield batch
+
+    monkeypatch.setattr(lance.LanceScanner, "to_batches", record_batches)
+    sampler = ShardedBatchSampler(rank=1, world_size=2)
+    batches = sampler(ds, columns=["id"], filter="id >= 0", batch_size=2)
+    assert next(batches)["id"].to_pylist() == [1, 3]
+    assert read_ids == [0, 1, 2, 3]
+    assert [batch["id"].to_pylist() for batch in batches] == [[5, 7]]
+
+
 @pytest.mark.parametrize("randomize", [False, True])
 def test_sharded_batch_sampler_filter_no_match(tmp_path: Path, randomize):
     ds = lance.write_dataset(pa.table({"id": range(10)}), tmp_path / "data.lance")
