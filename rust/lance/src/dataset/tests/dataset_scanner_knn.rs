@@ -1501,6 +1501,41 @@ fn index_with_centroids(index: IndexType, centroids: &[f32]) -> VectorIndexParam
 }
 
 #[rstest]
+#[case::shared_ann(1)]
+#[case::per_query_ann(2)]
+#[tokio::test]
+async fn test_batch_knn_mixed_large_k_with_few_rows(#[case] nprobes: usize) {
+    let ds = mixed_ivf_dataset(
+        &[0.5, 1.5],
+        index_with_centroids(IndexType::IvfPq, &[0.0]),
+        &[2.5, 3.5],
+    )
+    .await;
+    let keys = one_dimensional_vectors(&[0.5, 3.5]);
+    // Reserving even one u64 per requested hit would overflow a Vec.
+    let k = (isize::MAX as usize / std::mem::size_of::<u64>()) + 1;
+    let mut scan = ds.scan();
+    scan.nearest("vec", &keys, k)
+        .unwrap()
+        .nprobes(nprobes)
+        .refine(2);
+    let plan = scan.create_plan().await.unwrap();
+    assert_eq!(
+        find_ann_ivf_batch_exec(plan.as_ref()).is_some(),
+        nprobes == 1
+    );
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        batch[QUERY_INDEX_COL].as_primitive::<Int32Type>().values(),
+        &[0, 0, 0, 0, 1, 1, 1, 1]
+    );
+    assert_eq!(
+        batch[DIST_COL].as_primitive::<Float32Type>().values(),
+        &[0., 1., 4., 9., 0., 1., 4., 9.]
+    );
+}
+
+#[rstest]
 #[case::pq(IndexType::IvfPq)]
 #[case::sq(IndexType::IvfSq)]
 #[tokio::test]

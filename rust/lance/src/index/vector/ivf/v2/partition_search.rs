@@ -898,10 +898,8 @@ pub(super) async fn search_partitions_batch(
         .fuse();
     futures::pin_mut!(loaded);
 
-    let heap_capacity = query.k * query.refine_factor.unwrap_or(1) as usize;
-    let mut heaps: Vec<BinaryHeap<OrderedNode<u64>>> = (0..query_count)
-        .map(|_| BinaryHeap::with_capacity(heap_capacity))
-        .collect();
+    // As in scalar search, grow each heap with the candidates actually found.
+    let mut heaps: QueryHeaps = vec![BinaryHeap::new(); query_count];
 
     // Score each chunk on the CPU pool while the next chunk loads. `spawn_cpu`
     // dispatches the scoring immediately and only touches CPU-bound state, so
