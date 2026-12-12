@@ -3534,7 +3534,8 @@ mod composite {
     };
     use lance_linalg::distance::DistanceType;
     use lance_table::feature_flags::{
-        FLAG_COVERED_INDEX_METADATA, FLAG_MANAGED_BLOBS, MANAGED_BLOBS_META_KEY,
+        FLAG_COVERED_INDEX_METADATA, FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA,
+        MANAGED_BLOBS_META_KEY,
     };
     use lance_table::format::key_existence::{FilterType, KeyExistenceFilter};
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -3775,6 +3776,8 @@ mod composite {
                             row_id_meta: None,
                             last_updated_at_version_meta: None,
                             created_at_version_meta: None,
+                            clustering_id: None,
+                            metadata: Default::default(),
                             data_change: true,
                         })),
                     ],
@@ -3797,6 +3800,8 @@ mod composite {
                         row_id_meta: None,
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                     })),
                     Action::AddDataFile(
@@ -4053,6 +4058,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -4289,6 +4296,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
@@ -4297,6 +4306,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
             ],
@@ -4349,6 +4360,8 @@ mod composite {
                     )),
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -4389,6 +4402,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 },
             ))]
@@ -4637,6 +4652,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -4660,6 +4677,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -4824,6 +4843,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -5176,6 +5197,8 @@ mod composite {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
             minor_version: 0,
         })
@@ -5196,11 +5219,34 @@ mod composite {
             .collect()
     }
 
+    #[rstest::rstest]
+    #[case::plain(false)]
+    #[case::metadata(true)]
     #[tokio::test]
-    async fn test_one_commit_appends_and_indexes_what_it_appended() {
-        let dataset = test_dataset(false).await;
+    async fn test_one_commit_appends_and_indexes_what_it_appended(#[case] has_metadata: bool) {
+        let dir = TempStrDir::default();
+        let data =
+            arrow_array::record_batch!(("a", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap();
+        let dataset = InsertBuilder::new(dir.as_str())
+            .with_params(&WriteParams {
+                max_rows_per_file: 5,
+                ..Default::default()
+            })
+            .execute(vec![data])
+            .await
+            .unwrap();
         let existing = dataset.fragments()[0].id;
         let file = existing_data_file(&dataset, 0);
+        let fragment_metadata = Arc::new(if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "fragment".into())])
+        } else {
+            HashMap::new()
+        });
+        let segment_metadata = Arc::new(if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "segment".into())])
+        } else {
+            HashMap::new()
+        });
 
         let dataset = commit(
             dataset,
@@ -5211,6 +5257,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: fragment_metadata.clone(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -5225,10 +5273,14 @@ mod composite {
                 ),
                 // The index covers the fragment this same commit minted, which
                 // has no id until the commit lands.
-                Action::AddIndexSegment(index_segment(
-                    "by_a",
-                    vec![Ref::Committed(existing), Ref::Local(0)],
-                )),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        metadata: segment_metadata.clone(),
+                        ..index_segment("by_a", vec![Ref::Committed(existing), Ref::Local(0)])
+                            .into_parts()
+                    })
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -5237,6 +5289,28 @@ mod composite {
         assert_eq!(
             index_coverage(&dataset, "by_a").await,
             vec![existing as u32, appended as u32]
+        );
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.fragments().len(), 3);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 15);
+        assert_eq!(
+            &reopened.fragments().last().unwrap().metadata,
+            fragment_metadata.as_ref()
+        );
+        let indices = load_all_indices(&reopened).await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(&indices[0].metadata, segment_metadata.as_ref());
+        assert_eq!(
+            index_coverage(&reopened, "by_a").await,
+            vec![existing as u32, appended as u32]
+        );
+        assert_eq!(
+            reopened.manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            has_metadata
+        );
+        assert_eq!(
+            reopened.manifest.reader_feature_flags & FLAG_OBJECT_METADATA,
+            0
         );
     }
 
@@ -5570,6 +5644,10 @@ mod composite {
                 base: metadata.base_id.map(|id| Ref::Committed(id as u64)),
                 created_at: metadata.created_at,
                 dataset_version: Some(metadata.dataset_version),
+                clustering_id: metadata
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(metadata.metadata),
                 data_change: false,
                 minor_version: 0,
             })
@@ -5723,6 +5801,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6019,6 +6099,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6165,6 +6247,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -6313,6 +6397,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6440,6 +6526,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -6559,6 +6647,10 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: written
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(written.metadata.clone()),
                     data_change: false,
                 },
             )));

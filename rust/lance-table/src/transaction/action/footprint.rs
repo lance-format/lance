@@ -35,8 +35,8 @@ mod window;
 pub use window::Window;
 
 use super::{Action, CompositeOperation, FieldRef, Ref};
-use crate::format::BasePath;
 use crate::format::key_existence::KeyExistenceFilter;
+use crate::format::{BasePath, Manifest};
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::{Operation, Transaction, UpdateMap};
 use lance_core::datatypes::{Field, Schema};
@@ -88,6 +88,9 @@ pub enum Part {
     FieldExists(i32),
     /// A field's definition: its name, type, nullability, and children.
     FieldDefinition(i32),
+    /// A field's id and type, its ancestors, and its ordered descendant shape.
+    /// Renames, metadata, and nullability changes preserve this identity.
+    FieldTypeIdentity(i32),
     /// The schema new rows and values are written in. It changes when a field
     /// becomes required, or a child is added under a committed field, which a
     /// stale writer may write packed without the child.
@@ -122,6 +125,8 @@ pub enum ConfigMap {
 /// one lookup per committed transaction.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Did {
+    /// Changed schema structure or metadata, even if another action restored it.
+    has_schema_changes: bool,
     /// Brought rows into the table that were not there before.
     /// Over-approximated: the rows a merge insert updates arrive in a new
     /// fragment too.
@@ -159,6 +164,8 @@ struct Did {
 /// recorded in both, so two such writes collide in either order.
 #[derive(Debug, Clone, PartialEq)]
 enum Forbid {
+    /// No schema change while the read version still allowed field ID reuse.
+    LegacySchemaChanges,
     /// No rows were inserted: rows prepared against an older schema may lack
     /// a value for, or hold a null in, a column made required since.
     Inserts,
@@ -190,8 +197,18 @@ enum Forbid {
 impl Forbid {
     /// Whether `theirs` did what this forbids, relating fields through
     /// `schema`, the window's `since` schema.
-    fn occurs_in(&self, theirs: &Did, schema: &Schema) -> bool {
+    fn occurs_in(
+        &self,
+        theirs: &Did,
+        manifest: &Manifest,
+        has_endpoint_schema_changes: bool,
+    ) -> bool {
+        let schema = &manifest.schema;
         match self {
+            Self::LegacySchemaChanges => {
+                !manifest.uses_non_reusable_field_ids()
+                    && (theirs.has_schema_changes || has_endpoint_schema_changes)
+            }
             Self::Inserts => theirs.inserted_rows,
             Self::ValueWrites(field) => {
                 theirs.inserted_rows
@@ -237,6 +254,7 @@ impl Forbid {
     /// reason.
     fn collision(&self) -> Collision {
         match self {
+            Self::LegacySchemaChanges => Collision::SchemaChanged,
             Self::Inserts => Collision::RowsInserted,
             Self::ValueWrites(field) => Collision::ValuesWritten(*field),
             Self::CollidingKeys(assertion) => Collision::KeysInserted(
@@ -393,6 +411,8 @@ pub enum ConflictCause {
 /// a pending one cannot land over.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Collision {
+    /// The schema changed while clustering keys could still have reusable IDs.
+    SchemaChanged,
     /// Rows were inserted.
     RowsInserted,
     /// Values were written for this field, or one related to it.
@@ -414,6 +434,33 @@ pub enum Collision {
 }
 
 impl Footprint {
+    /// Whether a composite operation explicitly changes schema fields or metadata,
+    /// including changes undone by later actions in the same operation.
+    /// Also compare the window's endpoint schemas for implicit changes, such as
+    /// blob promotion. Opaque named operations must be checked separately.
+    ///
+    /// ```
+    /// use lance_table::transaction::action::{CompositeOperation, Footprint};
+    /// let operation = CompositeOperation::new(vec![]);
+    /// assert!(!Footprint::from(&operation).changes_schema());
+    /// ```
+    pub fn changes_schema(&self) -> bool {
+        self.did.has_schema_changes
+    }
+
+    pub(super) fn require_clustering_fields(&mut self, columns: &[FieldRef]) {
+        let mut has_committed_keys = false;
+        for column in columns {
+            if let FieldRef::Committed(id) = column {
+                self.touch(Part::FieldTypeIdentity(*id));
+                has_committed_keys = true;
+            }
+        }
+        if has_committed_keys {
+            self.forbid(Forbid::LegacySchemaChanges);
+        }
+    }
+
     /// What `transaction` reads and writes. A named operation's cannot be
     /// stated, so it is opaque.
     pub fn of(transaction: &Transaction) -> Self {
@@ -793,6 +840,14 @@ impl From<&CompositeOperation> for Footprint {
         };
         for (step, action) in actions() {
             footprint.step = step;
+            footprint.did.has_schema_changes |= matches!(
+                action,
+                Action::AddField(_)
+                    | Action::DropField(_)
+                    | Action::AlterField(_)
+                    | Action::ResetTable(_)
+            ) || matches!(action, Action::ConfigUpdate(update)
+                if update.schema_metadata().is_some() || !update.field_metadata().is_empty());
             action.footprint(&mut footprint);
         }
 

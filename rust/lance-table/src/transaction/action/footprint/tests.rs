@@ -100,6 +100,8 @@ fn new_fragment(data_change: bool) -> Action {
         row_id_meta: None,
         last_updated_at_version_meta: None,
         created_at_version_meta: None,
+        clustering_id: None,
+        metadata: Default::default(),
         data_change,
     }))
 }
@@ -111,6 +113,8 @@ fn new_fragment_with_row_ids(row_id_meta: RowIdMeta) -> Action {
         row_id_meta: Some(row_id_meta),
         last_updated_at_version_meta: None,
         created_at_version_meta: None,
+        clustering_id: None,
+        metadata: Default::default(),
         data_change: true,
     }))
 }
@@ -326,6 +330,8 @@ fn index_over(fragments: &[u64]) -> Operation {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
             minor_version: 0,
         })
@@ -1399,6 +1405,8 @@ fn segment_parts(
         base: None,
         created_at: None,
         dataset_version: None,
+        clustering_id: None,
+        metadata: Default::default(),
         data_change: false,
         minor_version: 0,
     }
@@ -1721,4 +1729,106 @@ fn test_a_conflict_names_only_the_steps_its_cause_explains() {
             key: "a".into(),
         })
     );
+}
+
+#[rstest]
+#[case::independent_definition(set(vec![Action::AddClustering(crate::transaction::action::AddClustering::try_new(0, vec![FieldRef::Committed(A)], "other".into(), 1).unwrap())]), Lands, Lands)]
+#[case::rename(set(vec![Action::AlterField(AlterField::new(FieldRef::Committed(S)).with_name("renamed"))]), Conflicts, Lands)]
+#[case::new_child(add_child_under_s(), Conflicts, Conflicts)]
+#[case::drop_key(drop_s(), Conflicts, Conflicts)]
+fn test_clustering_definition_depends_on_key_identity(
+    #[case] concurrent: Operation,
+    #[case] legacy_expected: Outcome,
+    #[case] active_expected: Outcome,
+    #[values(false, true)] has_non_reusable_ids: bool,
+) {
+    let mut read = table();
+    if has_non_reusable_ids {
+        Transaction::activate_field_identity_for_clustering(&mut read).unwrap();
+    }
+    let clustering = set(vec![Action::AddClustering(
+        crate::transaction::action::AddClustering::try_new(
+            0,
+            vec![FieldRef::Committed(S)],
+            "provider".into(),
+            1,
+        )
+        .unwrap(),
+    )]);
+    assert_eq!(
+        outcome_at(&read, &clustering, &concurrent),
+        if has_non_reusable_ids {
+            active_expected
+        } else {
+            legacy_expected
+        }
+    );
+}
+
+#[rstest]
+#[case::rename(|schema: &mut Schema| schema.field_by_id_mut(4).unwrap().name = "renamed".into(), false)]
+#[case::nullable(|schema: &mut Schema| schema.field_by_id_mut(4).unwrap().nullable = false, false)]
+#[case::metadata(|schema: &mut Schema| { schema.field_by_id_mut(4).unwrap().metadata.insert("key".into(), "value".into()); }, false)]
+#[case::descendant_type(|schema: &mut Schema| schema.field_by_id_mut(4).unwrap().logical_type = "string".into(), true)]
+#[case::descendant_drop(|schema: &mut Schema| { schema.field_by_id_mut(3).unwrap().children.pop(); }, true)]
+#[case::ancestor_type(|schema: &mut Schema| schema.field_by_id_mut(S).unwrap().logical_type = "list".into(), true)]
+fn test_clustering_key_identity_includes_ancestors_and_descendants(
+    #[case] change: fn(&mut Schema),
+    #[case] conflicts: bool,
+    #[values(S, S + 1)] key: i32,
+) {
+    let mut read = table();
+    let mut grandchild = added_field("nested", true);
+    grandchild.id = 4;
+    grandchild.parent_id = 3;
+    let child = read.schema.field_by_id_mut(3).unwrap();
+    child.logical_type = "struct".into();
+    child.children = vec![grandchild];
+    let mut latest = read.clone();
+    latest.version += 1;
+    change(&mut latest.schema);
+    let operation = CompositeOperation::new(vec![UserStep::new(
+        "cluster",
+        vec![Action::AddClustering(
+            crate::transaction::action::AddClustering::try_new(
+                0,
+                vec![FieldRef::Committed(key)],
+                "provider".into(),
+                1,
+            )
+            .unwrap(),
+        )],
+    )]);
+    let window = Window::new(&read, &latest, vec![]);
+    assert_eq!(
+        matches!(
+            Footprint::from(&operation).check(&window),
+            Verdict::Conflict(_)
+        ),
+        conflicts
+    );
+}
+
+#[test]
+fn test_missing_clustering_key_is_invalid_input_not_a_concurrent_change() {
+    let read = table();
+    let invalid = set(vec![Action::AddClustering(
+        crate::transaction::action::AddClustering::try_new(
+            0,
+            vec![FieldRef::Committed(999)],
+            "provider".into(),
+            1,
+        )
+        .unwrap(),
+    )]);
+    let unrelated = set(vec![Action::ReserveFragmentIds(ReserveFragmentIds::new(1))]);
+    assert_eq!(outcome_at(&read, &invalid, &unrelated), Lands);
+    let error = Transaction::new(read.version, invalid, None)
+        .build_manifest(Some(&read), vec![], "tx", &default_build_config())
+        .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("999"), "{error}");
 }

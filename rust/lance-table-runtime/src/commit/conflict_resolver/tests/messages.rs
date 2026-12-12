@@ -44,12 +44,17 @@ fn action_set(description: &str) -> Transaction {
     Transaction::new_from_version(5, Operation::CompositeOperation(steps(&[description])))
 }
 
-#[test]
-fn test_a_window_conflict_names_the_step_the_commit_and_the_field() {
+#[rstest::rstest]
+#[case::removed(Part::FieldExists(1), "field 'b' no longer exists")]
+#[case::clustering_key(Part::FieldTypeIdentity(1), "the type identity of field 'b' changed")]
+fn test_a_window_conflict_names_the_step_the_commit_and_the_field(
+    #[case] part: Part,
+    #[case] reason: &str,
+) {
     let conflict = Conflict {
         steps: vec![0],
         other_steps: 0,
-        cause: ConflictCause::Changed(Part::FieldExists(1)),
+        cause: ConflictCause::Changed(part),
         committed: Some(1),
     };
     let append = action_set("load new rows");
@@ -64,8 +69,10 @@ fn test_a_window_conflict_names_the_step_the_commit_and_the_field() {
 
     assert_eq!(
         message,
-        "Commit conflict with a concurrent Delete (version 7) in step \"add column 'embedding'\": \
-         field 'b' no longer exists. Retry the operation."
+        format!(
+            "Commit conflict with a concurrent Delete (version 7) in step \"add column 'embedding'\": \
+         {reason}. Retry the operation."
+        )
     );
 }
 

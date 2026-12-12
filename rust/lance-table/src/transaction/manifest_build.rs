@@ -2290,11 +2290,11 @@ impl Transaction {
     /// contract is left alone. Duplicate file field ids are the one state the
     /// explicit migration repairs first and activation would freeze, so they
     /// are refused here rather than activated over.
-    fn activate_field_identity_for_clustering(manifest: &mut Manifest) -> Result<()> {
+    pub(super) fn activate_field_identity_for_clustering(manifest: &mut Manifest) -> Result<()> {
         if manifest.uses_non_reusable_field_ids() {
             return Ok(());
         }
-        if let Some((fragment, field)) = Self::duplicate_file_field_id(manifest) {
+        if let Some((fragment, field)) = Self::duplicate_file_field_id(&manifest.fragments) {
             return Err(Error::invalid_input(format!(
                 "cannot allocate a clustering definition: fragment {fragment} stores field id \
                  {field} in more than one data file, which must be repaired before field ids \
@@ -2308,9 +2308,9 @@ impl Transaction {
 
     /// The first (fragment, field id) whose field id appears in two data files
     /// of the same fragment, if any.
-    fn duplicate_file_field_id(manifest: &Manifest) -> Option<(u64, i32)> {
+    pub(super) fn duplicate_file_field_id(fragments: &[Fragment]) -> Option<(u64, i32)> {
         let mut seen = HashSet::new();
-        for fragment in manifest.fragments.iter().filter(|f| f.files.len() > 1) {
+        for fragment in fragments.iter().filter(|f| f.files.len() > 1) {
             seen.clear();
             for field in fragment.files.iter().flat_map(|file| file.fields.iter()) {
                 if *field >= 0 && !seen.insert(*field) {

@@ -951,6 +951,9 @@ pub struct ManifestBuildConfig {
     /// on a table with reusable field ids activates non-reusable field ids in
     /// the same commit, since definitions key on field ids.
     clustering_definitions: Option<Vec<ClusteringDefinition>>,
+    /// Read and landing versions whose complete intervening history was
+    /// checked for schema changes before replaying committed clustering keys.
+    verified_clustering_schema: Option<(u64, u64)>,
     /// Row lineage sequences of the current manifest's fragments that live
     /// outside the manifest, read ahead of the build. An update that rewrites
     /// rows needs the existing row ids and created-at versions to carry each
@@ -970,6 +973,7 @@ impl Default for ManifestBuildConfig {
             disable_transaction_file: false,
             activate_non_reusable_field_ids: false,
             clustering_definitions: None,
+            verified_clustering_schema: None,
             spilled_row_lineage: Default::default(),
         }
     }
@@ -1090,6 +1094,34 @@ impl ManifestBuildConfig {
     /// The desired clustering definitions list for an `UpdateConfig` commit, if provided.
     pub fn clustering_definitions(&self) -> Option<&[ClusteringDefinition]> {
         self.clustering_definitions.as_deref()
+    }
+
+    /// Certify that every commit after `read_version` through `landing_version`
+    /// was checked and none changed the schema. Required when replaying an
+    /// `AddClustering` with committed keys from a reusable-field-ID snapshot.
+    /// Missing history must be rejected before calling this method. The proof
+    /// applies only to this pair of versions and is never persisted.
+    ///
+    /// ```
+    /// use lance_table::format::ManifestBuildConfig;
+    /// // After checking every transaction in versions 8 through 10:
+    /// let config = ManifestBuildConfig::new().with_verified_clustering_schema(7, 10);
+    /// ```
+    pub fn with_verified_clustering_schema(
+        mut self,
+        read_version: u64,
+        landing_version: u64,
+    ) -> Self {
+        self.verified_clustering_schema = Some((read_version, landing_version));
+        self
+    }
+
+    pub(crate) fn has_verified_clustering_schema(
+        &self,
+        read_version: u64,
+        landing_version: u64,
+    ) -> bool {
+        self.verified_clustering_schema == Some((read_version, landing_version))
     }
 
     /// Whether the definitions list names an id the `read` manifest does not

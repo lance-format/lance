@@ -200,6 +200,9 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
             Part::FieldDefinition(id) => {
                 format!("the definition of {} changed", field(schema, *id))
             }
+            Part::FieldTypeIdentity(id) => {
+                format!("the type identity of {} changed", field(schema, *id))
+            }
             Part::NewRowSchema => "a field was added or made required".to_string(),
             Part::MapEntry {
                 map: ConfigMap::Field(id),
@@ -213,6 +216,10 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
             Part::BaseLocation(path) => format!("a base at '{path}' was added"),
         },
         ConflictCause::Collision(collision) => match collision {
+            Collision::SchemaChanged => {
+                "the schema changed since clustering keys were read with reusable field IDs"
+                    .to_string()
+            }
             Collision::RowsInserted => "rows were inserted".to_string(),
             Collision::ValuesWritten(id) => {
                 format!("values were written to {}", field(schema, *id))

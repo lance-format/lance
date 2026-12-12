@@ -474,12 +474,6 @@ fn actions_for_appended_fragment(id: Ref, fragment: Fragment) -> Result<Vec<Acti
     if deletion_file.is_some() {
         return Err(unstageable_fragment("deletion_file", first_path));
     }
-    if clustering_id.is_some() {
-        return Err(unstageable_fragment("clustering_id", first_path));
-    }
-    if !metadata.is_empty() {
-        return Err(unstageable_fragment("metadata", first_path));
-    }
     let physical_rows = physical_rows.ok_or_else(|| {
         Error::invalid_input(format!(
             "Fragment written for append must record physical rows. Its first data file is {first_path}"
@@ -497,6 +491,8 @@ fn actions_for_appended_fragment(id: Ref, fragment: Fragment) -> Result<Vec<Acti
             row_id_meta,
             last_updated_at_version_meta,
             created_at_version_meta,
+            clustering_id: clustering_id.map(|id| Ref::Committed(u64::from(id))),
+            metadata: Arc::new(metadata),
             data_change: true,
         },
     ))];
