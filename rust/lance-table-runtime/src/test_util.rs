@@ -4,7 +4,7 @@
 use std::num::NonZero;
 
 use arrow_array::RecordBatch;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_file::{version::ConcreteFileVersion, versions};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
@@ -13,6 +13,11 @@ use lance_table::format::{DataFile, Manifest};
 use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
 
 use crate::paths::DATA_DIR;
+
+/// Field IDs from their raw integers, for fixtures that name fields by number.
+pub fn field_ids(ids: impl IntoIterator<Item = i32>) -> Vec<FieldId> {
+    ids.into_iter().map(FieldId::from).collect()
+}
 
 pub async fn write_file(
     store: &Storage,

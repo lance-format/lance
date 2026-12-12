@@ -38,7 +38,9 @@ use prost::Message;
 use lance_core::{
     Error, Result,
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache},
-    datatypes::{BLOB_V2_DESC_LANCE_FIELD, Field, Schema, first_decimal32_or_decimal64_field},
+    datatypes::{
+        BLOB_V2_DESC_LANCE_FIELD, Field, FieldId, Schema, first_decimal32_or_decimal64_field,
+    },
 };
 use lance_encoding::encodings::logical::primitive::MiniBlockBuffers;
 use lance_encoding::format::metadata::page_layout;
@@ -740,8 +742,8 @@ pub(crate) fn verify_uniform_lengths(field_lengths: &[(&str, u64)]) -> Result<u6
 }
 
 fn descriptor_child_matches(field: &Field, expected: &Field) -> bool {
-    field.id == -1
-        && field.parent_id == -1
+    field.id == FieldId::UNASSIGNED
+        && field.parent_id == FieldId::UNASSIGNED
         && field.name == expected.name
         && field.logical_type == expected.logical_type
         && field.children.is_empty()
@@ -2405,7 +2407,7 @@ impl DecodeEngine {
         &self,
         ranges: &[Range<u64>],
         projection: &ReaderProjection,
-        decoded_widths: &BTreeMap<i32, f64>,
+        decoded_widths: &BTreeMap<FieldId, f64>,
     ) -> Result<ReadEstimates> {
         let (prepared, read_len) = self
             .read_projection
@@ -3678,7 +3680,7 @@ impl ProjectedFileReader {
         &self,
         ranges: &[Range<u64>],
         projection: ReaderProjection,
-        decoded_widths: &BTreeMap<i32, f64>,
+        decoded_widths: &BTreeMap<FieldId, f64>,
     ) -> Result<ReadEstimates> {
         self.core
             .estimate_read(ranges, &projection, decoded_widths)
@@ -3736,7 +3738,7 @@ struct LeafColumn {
 /// lists leave unknown.
 fn leaf_columns(
     fields: &[lance_core::datatypes::Field],
-    list_structure: &BTreeMap<i32, ListReadMode>,
+    list_structure: &BTreeMap<FieldId, ListReadMode>,
     structure_only: bool,
     values_per_row: Option<f64>,
     columns: &mut Vec<LeafColumn>,

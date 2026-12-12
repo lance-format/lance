@@ -20,7 +20,7 @@ fn claim(dataset: &Dataset, fragment: u64, file: usize, first_row_id: u64) -> Ve
             AddDataFile::try_new_unchecked(
                 Ref::Committed(fragment),
                 existing_data_file(dataset, file),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 None,
                 true,
             )

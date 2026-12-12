@@ -9,7 +9,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 use lance_core::utils::bit::pad_bytes;
 use lance_core::{Error, Result};
 use lance_encoding::encoder::{
@@ -155,7 +155,7 @@ pub struct Writer {
     expected_types: Option<ExpectedTypes>,
     column_writers: Vec<Box<dyn FieldEncoder>>,
     column_metadata: Vec<pbfile::ColumnMetadata>,
-    field_id_to_column_indices: Vec<(u32, u32)>,
+    field_id_to_column_indices: Vec<(FieldId, u32)>,
     num_columns: u32,
     rows_written: u64,
     // The number of rows written for each top-level field (i.e. each entry in
@@ -995,7 +995,7 @@ impl Writer {
         Ok((start, bytes.len() as u64))
     }
 
-    pub fn field_id_to_column_indices(&self) -> &[(u32, u32)] {
+    pub fn field_id_to_column_indices(&self) -> &[(FieldId, u32)] {
         &self.field_id_to_column_indices
     }
 }

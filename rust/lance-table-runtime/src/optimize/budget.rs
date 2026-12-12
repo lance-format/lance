@@ -517,6 +517,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use lance_core::datatypes::FieldId;
 
     #[rstest]
     #[case::uncapped(None, None)]
@@ -589,7 +590,7 @@ mod tests {
         frag.physical_rows = Some(512);
         frag.files.push(DataFile::new(
             "f0.lance",
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             NonZeroU64::new(16 * MIB),

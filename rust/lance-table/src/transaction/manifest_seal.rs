@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 
 use crate::format::Manifest;
 use crate::format::storage_contract::check_manifest_storage_version_for_commit;
@@ -66,7 +66,7 @@ pub fn fix_schema(manifest: &mut Manifest) -> Result<()> {
     }
 
     // First, see which, if any fields have duplicate ids, within any fragment.
-    // Data file field lists are interned `Arc<[i32]>`s shared across fragments, so
+    // Data file field lists are interned `Arc<[FieldId]>`s shared across fragments, so
     // fragments whose files carry the same lists were already checked.
     let mut fields_with_duplicate_ids = HashSet::new();
     let mut seen_fields = HashSet::new();
@@ -82,7 +82,7 @@ pub fn fix_schema(manifest: &mut Manifest) -> Result<()> {
         }
         for file in fragment.files.iter() {
             for field_id in file.fields.iter() {
-                if *field_id >= 0 && !seen_fields.insert(*field_id) {
+                if field_id.is_schema() && !seen_fields.insert(*field_id) {
                     fields_with_duplicate_ids.insert(*field_id);
                 }
             }
@@ -100,16 +100,16 @@ pub fn fix_schema(manifest: &mut Manifest) -> Result<()> {
     }
 
     // Now, we need to remap the field ids to be unique.
-    let mut old_field_id_mapping: HashMap<i32, i32> = HashMap::new();
+    let mut old_field_id_mapping: HashMap<FieldId, FieldId> = HashMap::new();
     let mut fields_with_duplicate_ids = fields_with_duplicate_ids.into_iter().collect::<Vec<_>>();
     fields_with_duplicate_ids.sort_unstable();
-    let next_field_ids = i64::from(manifest.max_field_id()) + 1..;
+    let next_field_ids = i64::from(manifest.max_field_id().get()) + 1..;
     for (next_field_id, field_id) in next_field_ids.zip(fields_with_duplicate_ids) {
-        let assigned_field_id = i32::try_from(next_field_id).map_err(|_| {
+        let assigned_field_id = FieldId::from(i32::try_from(next_field_id).map_err(|_| {
             Error::invalid_input(
                 "Cannot repair duplicate field IDs because the field-ID space is exhausted",
             )
-        })?;
+        })?);
         old_field_id_mapping.insert(field_id, assigned_field_id);
     }
 
@@ -120,7 +120,7 @@ pub fn fix_schema(manifest: &mut Manifest) -> Result<()> {
     seen_fields.clear();
     for fragment in fragments.iter_mut() {
         for file in fragment.files.iter_mut().rev() {
-            let new_fields: Arc<[i32]> = file
+            let new_fields: Arc<[FieldId]> = file
                 .fields
                 .iter()
                 .map(|field_id| {
@@ -194,9 +194,9 @@ mod tests {
         // Manifest has a fragment with no fields in use
         // Manifest has a duplicate field id in one fragment but not others.
         let mut field0 = Field::try_from(ArrowField::new("a", DataType::Int64, false)).unwrap();
-        field0.set_id(-1, &mut 0);
+        field0.set_id(FieldId::UNASSIGNED, &mut 0);
         let mut field2 = Field::try_from(ArrowField::new("b", DataType::Int64, false)).unwrap();
-        field2.set_id(-1, &mut 2);
+        field2.set_id(FieldId::UNASSIGNED, &mut 2);
 
         let schema = Schema {
             fields: vec![field0.clone(), field2.clone()],
@@ -206,8 +206,12 @@ mod tests {
             Fragment {
                 id: 0,
                 files: vec![
-                    DataFile::new_legacy_from_fields("path1", vec![0, 1, 2], None),
-                    DataFile::new_legacy_from_fields("unused", vec![9], None),
+                    DataFile::new_legacy_from_fields(
+                        "path1",
+                        [0, 1, 2].map(FieldId::from).to_vec(),
+                        None,
+                    ),
+                    DataFile::new_legacy_from_fields("unused", vec![FieldId::from(9)], None),
                 ],
                 overlays: vec![],
                 deletion_file: None,
@@ -221,8 +225,12 @@ mod tests {
             Fragment {
                 id: 1,
                 files: vec![
-                    DataFile::new_legacy_from_fields("path2", vec![0, 1, 2], None),
-                    DataFile::new_legacy_from_fields("path3", vec![2], None),
+                    DataFile::new_legacy_from_fields(
+                        "path2",
+                        [0, 1, 2].map(FieldId::from).to_vec(),
+                        None,
+                    ),
+                    DataFile::new_legacy_from_fields("path3", vec![FieldId::from(2)], None),
                 ],
                 overlays: vec![],
                 deletion_file: None,
@@ -245,7 +253,7 @@ mod tests {
         fix_schema(&mut manifest).unwrap();
 
         // Because of the duplicate field id, the field id of field2 should have been changed to 10
-        field2.id = 10;
+        field2.id = FieldId::from(10);
         let expected_schema = Schema {
             fields: vec![field0, field2],
             metadata: Default::default(),
@@ -261,7 +269,7 @@ mod tests {
                 id: 0,
                 files: vec![DataFile::new_legacy_from_fields(
                     "path1",
-                    vec![0, 1, 10],
+                    [0, 1, 10].map(FieldId::from).to_vec(),
                     None,
                 )],
                 overlays: vec![],
@@ -276,8 +284,12 @@ mod tests {
             Fragment {
                 id: 1,
                 files: vec![
-                    DataFile::new_legacy_from_fields("path2", vec![0, 1, 2], None),
-                    DataFile::new_legacy_from_fields("path3", vec![10], None),
+                    DataFile::new_legacy_from_fields(
+                        "path2",
+                        [0, 1, 2].map(FieldId::from).to_vec(),
+                        None,
+                    ),
+                    DataFile::new_legacy_from_fields("path3", vec![FieldId::from(10)], None),
                 ],
                 overlays: vec![],
                 deletion_file: None,
@@ -298,7 +310,7 @@ mod tests {
         // re-parented onto the new id. Otherwise the manifest serializes a
         // parent_id that no longer exists and can never be read back.
         let mut field0 = Field::try_from(ArrowField::new("a", DataType::Int64, false)).unwrap();
-        field0.set_id(-1, &mut 0);
+        field0.set_id(FieldId::UNASSIGNED, &mut 0);
 
         let inner = ArrowField::new(
             "inner",
@@ -312,7 +324,7 @@ mod tests {
         ))
         .unwrap();
         // ids: s = 1, text = 2, inner = 3, ordinal = 4
-        outer.set_id(-1, &mut 1);
+        outer.set_id(FieldId::UNASSIGNED, &mut 1);
 
         let schema = Schema {
             fields: vec![field0, outer],
@@ -323,8 +335,12 @@ mod tests {
         let fragments = vec![Fragment {
             id: 0,
             files: vec![
-                DataFile::new_legacy_from_fields("path1", vec![0, 1, 2, 3, 4], None),
-                DataFile::new_legacy_from_fields("path2", vec![1, 3], None),
+                DataFile::new_legacy_from_fields(
+                    "path1",
+                    [0, 1, 2, 3, 4].map(FieldId::from).to_vec(),
+                    None,
+                ),
+                DataFile::new_legacy_from_fields("path2", [1, 3].map(FieldId::from).to_vec(), None),
             ],
             overlays: vec![],
             deletion_file: None,
@@ -347,20 +363,23 @@ mod tests {
 
         // max_field_id was 4, so 1 -> 5 and 3 -> 6.
         let outer = &manifest.schema.fields[1];
-        assert_eq!(outer.id, 5);
+        assert_eq!(outer.id, FieldId::from(5));
         let text = &outer.children[0];
         let inner = &outer.children[1];
         assert_eq!(
-            text.parent_id, 5,
+            text.parent_id,
+            FieldId::from(5),
             "child of a renumbered struct kept a stale parent_id"
         );
         assert_eq!(
-            inner.parent_id, 5,
+            inner.parent_id,
+            FieldId::from(5),
             "child of a renumbered struct kept a stale parent_id"
         );
-        assert_eq!(inner.id, 6);
+        assert_eq!(inner.id, FieldId::from(6));
         assert_eq!(
-            inner.children[0].parent_id, 6,
+            inner.children[0].parent_id,
+            FieldId::from(6),
             "grandchild of a renumbered struct kept a stale parent_id"
         );
 
@@ -371,7 +390,7 @@ mod tests {
             .map(|f| f.id)
             .collect::<HashSet<_>>();
         for field in manifest.schema.fields_pre_order() {
-            if field.parent_id >= 0 {
+            if field.parent_id.is_schema() {
                 assert!(
                     live_ids.contains(&field.parent_id),
                     "field '{}' (id={}) references parent id {}, which no longer exists",
@@ -386,15 +405,15 @@ mod tests {
     #[test]
     fn test_fix_schema_rejects_field_id_exhaustion() {
         let mut field = Field::try_from(ArrowField::new("a", DataType::Int64, false)).unwrap();
-        field.id = i32::MAX;
+        field.id = FieldId::from(i32::MAX);
         let schema = Schema {
             fields: vec![field],
             metadata: Default::default(),
         };
         let mut fragment = Fragment::new(0);
         fragment.files = vec![
-            DataFile::new_legacy_from_fields("first", vec![i32::MAX], None),
-            DataFile::new_legacy_from_fields("second", vec![i32::MAX], None),
+            DataFile::new_legacy_from_fields("first", vec![FieldId::from(i32::MAX)], None),
+            DataFile::new_legacy_from_fields("second", vec![FieldId::from(i32::MAX)], None),
         ];
         let mut manifest = Manifest::new(
             schema,
@@ -411,15 +430,15 @@ mod tests {
     #[test]
     fn test_fix_schema_does_not_reassign_non_reusable_field_identity() {
         let mut field = Field::try_from(ArrowField::new("a", DataType::Int64, false)).unwrap();
-        field.id = 0;
+        field.id = FieldId::from(0);
         let schema = Schema {
             fields: vec![field],
             metadata: Default::default(),
         };
         let mut fragment = Fragment::new(0);
         fragment.files = vec![
-            DataFile::new_legacy_from_fields("first", vec![0], None),
-            DataFile::new_legacy_from_fields("second", vec![0], None),
+            DataFile::new_legacy_from_fields("first", vec![FieldId::from(0)], None),
+            DataFile::new_legacy_from_fields("second", vec![FieldId::from(0)], None),
         ];
         let mut manifest = Manifest::new(
             schema,
@@ -435,7 +454,7 @@ mod tests {
             err.to_string().contains("non-reusable field identity"),
             "{err}"
         );
-        assert_eq!(manifest.schema.field("a").unwrap().id, 0);
+        assert_eq!(manifest.schema.field("a").unwrap().id, FieldId::from(0));
     }
 
     #[test]
@@ -443,16 +462,16 @@ mod tests {
         // Fragments sharing interned field lists are scanned once; a later
         // fragment with a distinct duplicate-id list must still be remapped.
         let mut field0 = Field::try_from(ArrowField::new("a", DataType::Int64, false)).unwrap();
-        field0.set_id(-1, &mut 0);
+        field0.set_id(FieldId::UNASSIGNED, &mut 0);
         let mut field1 = Field::try_from(ArrowField::new("b", DataType::Int64, false)).unwrap();
-        field1.set_id(-1, &mut 1);
+        field1.set_id(FieldId::UNASSIGNED, &mut 1);
         let schema = Schema {
             fields: vec![field0.clone(), field1.clone()],
             metadata: Default::default(),
         };
 
-        let shared_a = DataFile::new_legacy_from_fields("a.lance", vec![0], None);
-        let shared_b = DataFile::new_legacy_from_fields("b.lance", vec![1], None);
+        let shared_a = DataFile::new_legacy_from_fields("a.lance", vec![FieldId::from(0)], None);
+        let shared_b = DataFile::new_legacy_from_fields("b.lance", vec![FieldId::from(1)], None);
         let make_fragment = |id: u64, files: Vec<DataFile>| Fragment {
             id,
             files,
@@ -472,7 +491,11 @@ mod tests {
                 2,
                 vec![
                     shared_a,
-                    DataFile::new_legacy_from_fields("dup.lance", vec![0, 1], None),
+                    DataFile::new_legacy_from_fields(
+                        "dup.lance",
+                        [0, 1].map(FieldId::from).to_vec(),
+                        None,
+                    ),
                 ],
             ),
         ];
@@ -486,7 +509,7 @@ mod tests {
         fix_schema(&mut manifest).unwrap();
 
         // Field 0 is duplicated only in fragment 2 -> remapped to max_field_id + 1 = 2.
-        field0.id = 2;
+        field0.id = FieldId::from(2);
         let expected_schema = Schema {
             fields: vec![field0, field1],
             metadata: Default::default(),
@@ -494,12 +517,21 @@ mod tests {
         assert_eq!(manifest.schema, expected_schema);
         // Shared lists in fragments 0/1 are remapped too; fragment 2's first
         // file only held the old id and is dropped as no longer in use.
-        assert_eq!(manifest.fragments[0].files[0].fields.as_ref(), &[2]);
-        assert_eq!(manifest.fragments[0].files[1].fields.as_ref(), &[1]);
+        assert_eq!(
+            manifest.fragments[0].files[0].fields.as_ref(),
+            &[FieldId::from(2)]
+        );
+        assert_eq!(
+            manifest.fragments[0].files[1].fields.as_ref(),
+            &[FieldId::from(1)]
+        );
         let frag2 = &manifest.fragments[2];
         assert_eq!(frag2.files.len(), 1);
         assert_eq!(frag2.files[0].path, "dup.lance");
-        assert_eq!(frag2.files[0].fields.as_ref(), &[2, 1]);
+        assert_eq!(
+            frag2.files[0].fields.as_ref(),
+            &[FieldId::from(2), FieldId::from(1)]
+        );
     }
 
     #[test]
@@ -527,7 +559,7 @@ mod tests {
         fragment.files = vec![
             DataFile::new(
                 "first.lance",
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 ConcreteFileVersion::V2_0,
                 None,
@@ -535,7 +567,7 @@ mod tests {
             ),
             DataFile::new(
                 "second.lance",
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 ConcreteFileVersion::V2_0,
                 None,
@@ -546,10 +578,13 @@ mod tests {
 
         seal_manifest_after_migration(&previous, &mut candidate, &noop_operation()).unwrap();
 
-        assert_eq!(candidate.schema.field("id").unwrap().id, 1);
+        assert_eq!(candidate.schema.field("id").unwrap().id, FieldId::from(1));
         assert_eq!(candidate.fragments.len(), 1);
         assert_eq!(candidate.fragments[0].files.len(), 1);
-        assert_eq!(candidate.fragments[0].files[0].fields.as_ref(), &[1]);
+        assert_eq!(
+            candidate.fragments[0].files[0].fields.as_ref(),
+            &[FieldId::from(1)]
+        );
     }
 
     #[test]
@@ -596,8 +631,8 @@ mod tests {
         candidate.activate_non_reusable_field_ids();
         let mut dup_fields = Fragment::new(0);
         dup_fields.files = vec![
-            DataFile::new_legacy_from_fields("first.lance", vec![0], None),
-            DataFile::new_legacy_from_fields("second.lance", vec![0], None),
+            DataFile::new_legacy_from_fields("first.lance", vec![FieldId::from(0)], None),
+            DataFile::new_legacy_from_fields("second.lance", vec![FieldId::from(0)], None),
         ];
         candidate.fragments = Arc::new(vec![dup_fields, Fragment::new(0)]);
 

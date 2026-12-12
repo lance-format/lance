@@ -33,7 +33,7 @@ use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_arrow::SchemaExt as ArrowSchemaExt;
-use lance_core::datatypes::{OnMissing, format_field_path_minimal};
+use lance_core::datatypes::{FieldId, OnMissing, format_field_path_minimal};
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
@@ -1069,7 +1069,7 @@ impl Scanner {
         #[derive(Default)]
         struct TargetState {
             granularity: Option<DocumentGranularity>,
-            list_element_field_id: Option<i32>,
+            list_element_field_id: Option<FieldId>,
         }
 
         fn add_leaf(

@@ -6,6 +6,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use lance_core::datatypes::FieldId;
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 pub async fn write_vector_segment_metadata(
@@ -30,7 +31,7 @@ pub async fn write_vector_segment_metadata(
     IndexMetadata {
         uuid,
         name: index_name.to_string(),
-        fields: vec![field_id],
+        fields: vec![FieldId::from(field_id)],
         covering_fields: vec![],
         dataset_version: dataset.manifest.version,
         fragment_bitmap: Some(fragment_bitmap.into_iter().collect()),
@@ -273,8 +274,8 @@ pub async fn write_two_int_column_dataset(uri: &str, rows_per_fragment: i32) -> 
 /// uninvolved column is a faithful stand-in for a genuinely covered segment.
 pub fn make_covered(
     segment: IndexMetadata,
-    keyed_field_id: i32,
-    carried_field_id: i32,
+    keyed_field_id: FieldId,
+    carried_field_id: FieldId,
 ) -> IndexMetadata {
     IndexMetadata {
         fields: vec![keyed_field_id, carried_field_id],
@@ -294,8 +295,8 @@ pub async fn assert_merge_preserves_covering(
     index_type: IndexType,
     params: &dyn IndexParams,
     fragment_ids: Vec<u32>,
-    keyed_field_id: i32,
-    carried_field_id: i32,
+    keyed_field_id: FieldId,
+    carried_field_id: FieldId,
 ) {
     let index_name = format!("covered_{column}");
     let mut covered_segments = Vec::new();
@@ -939,8 +940,8 @@ pub async fn write_btree_table(
 pub fn redeclare_covering(
     dataset: &Dataset,
     plain: &IndexMetadata,
-    fields: Vec<i32>,
-    covering_fields: Vec<i32>,
+    fields: Vec<FieldId>,
+    covering_fields: Vec<FieldId>,
 ) -> Transaction {
     Transaction::new(
         dataset.manifest.version,

@@ -49,6 +49,7 @@ def test_fragment_storage_stats(tmp_path: Path):
         assert pairs == sorted(pairs)
         assert pairs
         for field_id, nbytes in pairs:
+            assert isinstance(field_id, int)
             assert nbytes > 0
             totals[field_id] = totals.get(field_id, 0) + nbytes
 

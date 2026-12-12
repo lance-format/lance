@@ -140,9 +140,8 @@ impl Generation {
                 .fields
                 .iter()
                 .zip(file.column_indices.iter())
-                .filter_map(|(&id, &column)| {
-                    Some((u32::try_from(id).ok()?, u32::try_from(column).ok()?))
-                })
+                .filter(|(id, _)| id.get() >= 0)
+                .filter_map(|(&id, &column)| Some((id, u32::try_from(column).ok()?)))
                 .collect::<BTreeMap<_, _>>();
             let projection =
                 reader_projection_from_field_ids(metadata.data.version, &schema, &columns)?;

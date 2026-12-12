@@ -23,6 +23,7 @@ use datafusion::{
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 use futures::{StreamExt, stream};
 use lance_arrow::RecordBatchExt;
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::utils::from_datafusion_stream;
 use lance_select::RowAddrTreeMap;
@@ -930,7 +931,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         // primary key, so other merges skip collecting them.
         if self.is_primary_key {
             // Field IDs for the ON columns from the dataset schema.
-            let field_ids: Vec<i32> = self
+            let field_ids: Vec<FieldId> = self
                 .params
                 .on
                 .iter()

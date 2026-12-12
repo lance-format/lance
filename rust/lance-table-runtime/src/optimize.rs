@@ -31,6 +31,7 @@ mod column_layout;
 pub mod commit;
 #[doc(hidden)]
 pub mod execution;
+mod field_id_serde;
 mod hooks;
 mod io_pool;
 #[doc(hidden)]

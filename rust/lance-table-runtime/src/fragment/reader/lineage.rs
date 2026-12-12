@@ -12,6 +12,7 @@ use arrow_schema::Field as ArrowField;
 use futures::future::try_join_all;
 use futures::{FutureExt, StreamExt, stream, try_join};
 use lance_arrow::RecordBatchExt;
+use lance_core::datatypes::FieldId;
 use lance_core::{
     Error, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION_FIELD, Result,
 };
@@ -58,7 +59,7 @@ pub(super) struct SpilledLineage {
 
 #[derive(Debug)]
 struct SpilledLineageColumn {
-    field_id: i32,
+    field_id: FieldId,
     prepared: OnceCell<SparseLineageRead>,
 }
 
@@ -206,7 +207,7 @@ impl SpilledLineage {
         ctx: FragmentReadContext,
         read_config: FragReadConfig,
         fragment: Fragment,
-        field_ids: Vec<i32>,
+        field_ids: Vec<FieldId>,
     ) -> Self {
         Self {
             ctx,

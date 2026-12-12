@@ -9,6 +9,7 @@
 //! and cache behavior lives in `loading`.
 
 use super::field_dependencies::{described_field_ids, input_field_ids, input_field_ids_for};
+use super::numeric_field_ids;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -19,6 +20,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use itertools::Itertools;
 use lance_core::cache::LanceCache;
+use lance_core::datatypes::FieldId;
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::with_compute_concurrency;
 use lance_derive::async_trait;
@@ -93,7 +95,7 @@ use crate::{Dataset, Error, Result};
 pub(super) async fn build_index_metadata_from_segments(
     dataset: &Dataset,
     index_name: &str,
-    field_id: i32,
+    field_id: FieldId,
     mut segments: Vec<IndexSegment>,
 ) -> Result<Vec<IndexMetadata>> {
     if segments.is_empty() {
@@ -147,8 +149,8 @@ pub(super) async fn build_index_metadata_from_segments(
                 "CreateIndex: segment {} was built for fields {:?} (carried {:?}), \
                  expected keyed field [{}]",
                 segment.uuid(),
-                segment.fields(),
-                segment.covering_fields(),
+                numeric_field_ids(segment.fields()),
+                numeric_field_ids(segment.covering_fields()),
                 field_id
             )));
         }
@@ -171,7 +173,7 @@ pub(super) async fn build_index_metadata_from_segments(
                         "CreateIndex: segment {} repeats field id {} in {:?}",
                         segment.uuid(),
                         id,
-                        segment.fields()
+                        numeric_field_ids(segment.fields())
                     )));
                 }
             }
@@ -202,11 +204,11 @@ pub(super) async fn build_index_metadata_from_segments(
                  '{}' declares fields {:?} (carried {:?}); every segment of one index \
                  must declare the same columns",
                 segment.uuid(),
-                segment.fields(),
-                segment.covering_fields(),
+                numeric_field_ids(segment.fields()),
+                numeric_field_ids(segment.covering_fields()),
                 index_name,
-                expected.fields(),
-                expected.covering_fields(),
+                numeric_field_ids(expected.fields()),
+                numeric_field_ids(expected.covering_fields()),
             )));
         }
         if !seen_segment_ids.insert(segment.uuid()) {
@@ -415,7 +417,10 @@ impl Dataset {
                 return Err(Error::invalid_input(format!(
                     "merge_existing_index_segments: segment {} was built for fields {:?} \
                      (carried {:?}), expected keyed field [{}]",
-                    segment.uuid, segment.fields, segment.covering_fields, field_id
+                    segment.uuid,
+                    numeric_field_ids(&segment.fields),
+                    numeric_field_ids(&segment.covering_fields),
+                    field_id
                 )));
             }
             segment.validate_covering_fields()?;
@@ -1013,11 +1018,11 @@ fn check_retained_declaration(
          but retained segment {} declares fields {:?} and covering_fields {:?}; \
          a logical index cannot mix declarations - rebuild every segment in one commit",
         index_name,
-        expected.fields,
-        expected.covering_fields,
+        numeric_field_ids(&expected.fields),
+        numeric_field_ids(&expected.covering_fields),
         idx.uuid,
-        idx.fields,
-        idx.covering_fields
+        numeric_field_ids(&idx.fields),
+        numeric_field_ids(&idx.covering_fields)
     )))
 }
 
@@ -2642,7 +2647,7 @@ mod tests {
     fn segment(stored: &[u32]) -> IndexMetadata {
         IndexMetadata {
             uuid: Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "i".into(),
             dataset_version: 1,

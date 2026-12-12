@@ -1840,6 +1840,7 @@ mod tests {
     use super::*;
     use crate::CommitBuilder;
     use crate::test_util::test_commit_table;
+    use lance_core::datatypes::FieldId;
     use lance_table::transaction::RewrittenIndex;
     use lance_table::transaction::action::{
         AddClustering, AlterField, CompositeOperation, FieldRef, UserStep,
@@ -1871,7 +1872,7 @@ mod tests {
         let active = Arc::new(
             CommitBuilder::new(legacy.clone())
                 .with_experimental_composite_operations(true)
-                .execute(cluster(legacy.version_id(), 1))
+                .execute(cluster(legacy.version_id(), FieldId::from(1)))
                 .await
                 .unwrap(),
         );
@@ -1881,7 +1882,7 @@ mod tests {
         } else {
             legacy.clone()
         };
-        let pending = cluster(read.version_id(), 0);
+        let pending = cluster(read.version_id(), FieldId::from(0));
         let fence = clustering_identity_fence(&read, &pending, &ManifestBuildConfig::default());
         let window = check_commit_window(
             &read,
@@ -1906,7 +1907,7 @@ mod tests {
                 Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
                     "rename",
                     vec![Action::AlterField(
-                        AlterField::new(FieldRef::Committed(0)).with_name("renamed"),
+                        AlterField::new(FieldRef::Committed(FieldId::from(0))).with_name("renamed"),
                     )],
                 )])),
             ))
@@ -1954,7 +1955,7 @@ mod tests {
     fn test_index_metadata(uuid: Uuid, base_id: Option<u32>) -> IndexMetadata {
         IndexMetadata {
             uuid,
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "test_index".to_string(),
             dataset_version: 1,

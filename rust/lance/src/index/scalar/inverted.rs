@@ -33,7 +33,7 @@ use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{
     ROW_ADDR, ROW_ID,
-    datatypes::{Field, LogicalType, Schema, format_field_path, parse_field_path},
+    datatypes::{Field, FieldId, LogicalType, Schema, format_field_path, parse_field_path},
     utils::address::RowAddress,
 };
 use lance_derive::async_trait;
@@ -78,7 +78,7 @@ use crate::{
 pub(crate) fn covering_training_params(
     dataset: &Dataset,
     mut params: lance_index::scalar::ScalarIndexParams,
-    ids: &[i32],
+    ids: &[FieldId],
 ) -> Result<lance_index::scalar::ScalarIndexParams> {
     if !ids.is_empty() {
         let names = ids
@@ -111,7 +111,7 @@ struct DatasetDocumentColumns {
 pub(crate) async fn bind_document_columns(
     dataset: &Dataset,
     store: LanceIndexStore,
-    ids: &[i32],
+    ids: &[FieldId],
 ) -> Result<LanceIndexStore> {
     if ids.is_empty() {
         return Ok(store);
@@ -151,7 +151,11 @@ pub(crate) async fn bind_document_columns(
             dataset: dataset.clone(),
             fields,
             source: crate::index::fts_covering::source_snapshot(dataset).await?,
-            field_ids: ids.iter().map(i32::to_string).collect::<Vec<_>>().join(","),
+            field_ids: ids
+                .iter()
+                .map(|id| id.get().to_string())
+                .collect::<Vec<_>>()
+                .join(","),
             projection: dataset.schema().project_by_ids(ids, true),
         })),
     )
@@ -262,7 +266,7 @@ impl FtsTraversal {
 /// Schema-derived form of an FTS field path.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedFtsField {
-    pub final_field_id: i32,
+    pub final_field_id: FieldId,
     pub root_column: String,
     pub canonical_path: String,
     pub document_granularity: DocumentGranularity,
@@ -579,7 +583,7 @@ fn build_fts_traversal(
     field: &Field,
     remaining_names: &[String],
     canonical_names: &mut Vec<String>,
-    final_field_id: &mut i32,
+    final_field_id: &mut FieldId,
 ) -> Result<FtsTraversal> {
     match field.data_type() {
         DataType::List(_) | DataType::LargeList(_) => {
@@ -708,7 +712,7 @@ pub(crate) fn resolve_fts_field(
     })
 }
 
-fn find_public_path_by_id(field: &Field, field_id: i32, path: &mut Vec<String>) -> bool {
+fn find_public_path_by_id(field: &Field, field_id: FieldId, path: &mut Vec<String>) -> bool {
     if field.id == field_id {
         return true;
     }
@@ -729,7 +733,7 @@ fn find_public_path_by_id(field: &Field, field_id: i32, path: &mut Vec<String>) 
     }
 }
 
-fn find_physical_path_by_id(field: &Field, field_id: i32, path: &mut Vec<String>) -> bool {
+fn find_physical_path_by_id(field: &Field, field_id: FieldId, path: &mut Vec<String>) -> bool {
     if field.id == field_id {
         return false;
     }
@@ -754,7 +758,7 @@ fn find_physical_path_by_id(field: &Field, field_id: i32, path: &mut Vec<String>
 /// routing across field renames.
 pub(crate) fn resolve_fts_field_by_id(
     schema: &Schema,
-    field_id: i32,
+    field_id: FieldId,
     document_granularity: DocumentGranularity,
 ) -> Result<ResolvedFtsField> {
     for root in &schema.fields {
@@ -2606,7 +2610,7 @@ mod tests {
     fn normalize_legacy_metadata_as_row_document() {
         let metadata = IndexMetadata {
             uuid: Uuid::new_v4(),
-            fields: vec![1],
+            fields: vec![FieldId::from(1)],
             covering_fields: vec![],
             name: "tags_idx".to_string(),
             dataset_version: 1,
@@ -2634,7 +2638,7 @@ mod tests {
     fn normalize_keeps_v4_row_addr_domain_metadata() {
         let metadata = IndexMetadata {
             uuid: Uuid::new_v4(),
-            fields: vec![1],
+            fields: vec![FieldId::from(1)],
             covering_fields: vec![],
             name: "tags_idx".to_string(),
             dataset_version: 1,
@@ -2661,7 +2665,7 @@ mod tests {
     fn normalize_rejects_unsupported_metadata() {
         let metadata = IndexMetadata {
             uuid: Uuid::new_v4(),
-            fields: vec![1],
+            fields: vec![FieldId::from(1)],
             covering_fields: vec![],
             name: "tags_idx".to_string(),
             dataset_version: 1,

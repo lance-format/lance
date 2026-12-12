@@ -1168,6 +1168,7 @@ mod tests {
     use arrow_array::{Int32Array, ListArray, StringArray, StructArray, UInt32Array};
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::{Field, Fields};
+    use lance_core::datatypes::FieldId;
     use lance_index::scalar::inverted::{DOC_INDEX_COL, DocumentGranularity, InvertedIndexParams};
 
     use crate::dataset::mem_wal::index::IndexStore;
@@ -1258,7 +1259,7 @@ mod tests {
         use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
         let store = BatchStore::with_capacity(8);
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let b = id_pk_batch(ids);
         let (bp, off, _) = store.append(b.clone()).unwrap();
         index.insert_with_batch_position(&b, off, Some(bp)).unwrap();
@@ -1291,7 +1292,7 @@ mod tests {
             1,
         )
         .unwrap();
-        index.enable_pk_index(&[("id".into(), 0)]);
+        index.enable_pk_index(&[("id".into(), FieldId::from(0))]);
         let store = BatchStore::with_capacity(8);
         for id in 0..3 {
             let batch = id_pk_batch(&[id]);
@@ -1722,7 +1723,7 @@ mod tests {
             Field::new("name", DataType::Utf8, true),
         ]));
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let active = InMemoryMemTableRef {
             batch_store: Arc::new(BatchStore::with_capacity(2)),
             index_store: Arc::new(index),
@@ -1961,7 +1962,7 @@ mod tests {
 
         let store = Arc::new(BatchStore::with_capacity(16));
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index.add_hnsw(
             "vec_hnsw".to_string(),
             1,
@@ -2529,7 +2530,7 @@ mod tests {
 
         let store = Arc::new(BatchStore::with_capacity(16));
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index.add_fts("text_fts".to_string(), 1, "text".to_string());
         let batch = make_batch(&[99], &["zebra"]);
         store.append(batch.clone()).unwrap();
@@ -2608,7 +2609,7 @@ mod tests {
 
         let store = Arc::new(BatchStore::with_capacity(16));
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index.add_fts("title_fts".to_string(), 1, "title".to_string());
         index.add_fts("body_fts".to_string(), 2, "body".to_string());
         store.append(batch.clone()).unwrap();
@@ -2701,7 +2702,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes
             .add_fts_with_params(
                 "content_list_element_fts".to_string(),

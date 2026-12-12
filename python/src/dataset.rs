@@ -1031,7 +1031,7 @@ impl Dataset {
 
     #[getter(max_field_id)]
     fn max_field_id(self_: PyRef<'_, Self>) -> PyResult<i32> {
-        Ok(self_.ds.manifest().max_field_id())
+        Ok(self_.ds.manifest().max_field_id().get())
     }
 
     #[getter(schema)]
@@ -4992,7 +4992,14 @@ impl Dataset {
             for field in &spec.fields {
                 let field_dict = PyDict::new(py);
                 field_dict.set_item("field_id", &field.field_id)?;
-                field_dict.set_item("source_ids", field.source_ids.clone())?;
+                field_dict.set_item(
+                    "source_ids",
+                    field
+                        .source_ids
+                        .iter()
+                        .map(|id| id.get())
+                        .collect::<Vec<_>>(),
+                )?;
                 field_dict.set_item("transform", field.transform.clone())?;
                 field_dict.set_item("expression", field.expression.clone())?;
                 field_dict.set_item("result_type", &field.result_type)?;

@@ -72,7 +72,7 @@ pub(super) use error::ApplyResult;
 
 /// The field id written into a data file's field list once the file no longer
 /// backs that field. A file whose every slot is tombstoned is dropped.
-pub const TOMBSTONED_FIELD: i32 = -2;
+pub const TOMBSTONED_FIELD: FieldId = FieldId::TOMBSTONE;
 
 /// The largest fragment id a manifest can record: its high-water mark is a
 /// `u32`, so an id past it could be handed out again.
@@ -175,7 +175,7 @@ impl Transaction {
 #[derive(Clone)]
 struct ReadMarks {
     fragment: Option<u64>,
-    field: i32,
+    field: FieldId,
     base: u32,
     clustering: u32,
     /// The read version's row id watermark; `None` when it has no stable row
@@ -389,18 +389,18 @@ pub struct WorkingManifest {
     /// mint fails rather than wraps. No fragment id has been handed out while
     /// the fragment mark is `None`; base ids start at 1.
     fragment_high_water: Option<u64>,
-    field_high_water: i32,
+    field_high_water: FieldId,
     base_high_water: u32,
     clustering_high_water: u32,
 
     /// Local token -> the id minted for it, one map per id space.
     fragment_tokens: Arc<HashMap<u32, u64>>,
-    field_tokens: Arc<HashMap<u32, i32>>,
+    field_tokens: Arc<HashMap<u32, FieldId>>,
     base_tokens: Arc<HashMap<u32, u32>>,
     clustering_tokens: Arc<HashMap<u32, u32>>,
     /// Legacy blob field ids already promoted to blob v2 by earlier steps
     /// in this working manifest.
-    promoted_blob_fields: Arc<BTreeSet<i32>>,
+    promoted_blob_fields: Arc<BTreeSet<FieldId>>,
 
     /// Ids of the fragments this operation added, whether minted from the
     /// counter or claimed out of a reservation.
@@ -432,7 +432,7 @@ pub struct WorkingManifest {
     /// Every field a [`TombstoneFieldData`](super::TombstoneFieldData) freed,
     /// by fragment and field, so a re-encode can be checked to re-bind what it
     /// tombstoned.
-    tombstoned_fields: Arc<HashMap<(u64, i32), TombstonedField>>,
+    tombstoned_fields: Arc<HashMap<(u64, FieldId), TombstonedField>>,
 
     /// Whether a [`ConfigUpdate`](super::ConfigUpdate) changed field metadata,
     /// the only way an operation can change how a committed field decodes.
@@ -454,7 +454,7 @@ pub struct WorkingManifest {
     /// Committed fields whose values a data-changing tombstone replaced, by
     /// fragment. On a tagged fragment reuse history the coverage of segments
     /// translating into the fragment is withdrawn along the lineage.
-    rebound_fields: Arc<Vec<(u64, Vec<u32>)>>,
+    rebound_fields: Arc<Vec<(u64, Vec<FieldId>)>>,
     /// What the operation asks of the fragment reuse history, settled once
     /// the whole operation has run.
     frag_reuse: frag_reuse_history::FragReuseChanges,
@@ -757,7 +757,7 @@ impl WorkingManifest {
         Ok(outcome)
     }
 
-    fn newly_promoted_blobs(&self, dirty_fragments: &[Fragment]) -> Result<BTreeSet<i32>> {
+    fn newly_promoted_blobs(&self, dirty_fragments: &[Fragment]) -> Result<BTreeSet<FieldId>> {
         if dirty_fragments.is_empty() {
             return Ok(BTreeSet::new());
         }
@@ -784,7 +784,7 @@ impl WorkingManifest {
     fn needs_manifest_build_for_validation(
         &self,
         dirty_fragments: &[Fragment],
-        newly_promoted_blobs: Option<&BTreeSet<i32>>,
+        newly_promoted_blobs: Option<&BTreeSet<FieldId>>,
     ) -> bool {
         let may_promote_a_blob = newly_promoted_blobs.is_none_or(|blobs| !blobs.is_empty());
         self.unvalidated.changed_schema
@@ -1314,7 +1314,7 @@ impl WorkingManifest {
         Ref::Committed(u64::from(base_id))
     }
 
-    pub(crate) fn field_ref_for_id(&self, field_id: i32) -> FieldRef {
+    pub(crate) fn field_ref_for_id(&self, field_id: FieldId) -> FieldRef {
         if let Some(token) = self
             .field_tokens
             .iter()
@@ -1348,7 +1348,7 @@ impl WorkingManifest {
     /// the check the insert path makes.
     pub(super) fn check_field_name(
         &self,
-        parent_id: Option<i32>,
+        parent_id: Option<FieldId>,
         name: &str,
         action: &str,
     ) -> ApplyResult<()> {
@@ -1404,7 +1404,7 @@ impl WorkingManifest {
         Arc::make_mut(&mut self.table_metadata)
     }
 
-    pub(super) fn tombstone_dropped_field(&mut self, field_id: i32) -> ApplyResult<()> {
+    pub(super) fn tombstone_dropped_field(&mut self, field_id: FieldId) -> ApplyResult<()> {
         self.fragments
             .tombstone_dropped_field(field_id, &self.schema)
     }
@@ -1682,13 +1682,15 @@ impl WorkingManifest {
         Ok(())
     }
 
-    pub(super) fn mint_field(&mut self, token: u32) -> ApplyResult<i32> {
+    pub(super) fn mint_field(&mut self, token: u32) -> ApplyResult<FieldId> {
         if self.field_tokens.contains_key(&token) {
             return Err(duplicate_token_err("field", token));
         }
         let id = self
             .field_high_water
+            .get()
             .checked_add(1)
+            .map(FieldId::from)
             .ok_or_else(|| exhausted_err("field id", i32::MAX))?;
         self.field_high_water = id;
         Arc::make_mut(&mut self.field_tokens).insert(token, id);
@@ -1741,7 +1743,7 @@ impl WorkingManifest {
         }
     }
 
-    pub(super) fn resolve_clustering_column(&self, reference: FieldRef) -> ApplyResult<i32> {
+    pub(super) fn resolve_clustering_column(&self, reference: FieldRef) -> ApplyResult<FieldId> {
         let id = self.resolve_schema_field(reference, "AddClustering")?;
         if self.schema.field_by_id(id).is_none() {
             return Err(ApplyError::rejected(format!(
@@ -1816,12 +1818,11 @@ impl WorkingManifest {
                 id,
                 self.read_marks.field.to_string(),
             )),
-            FieldRef::Committed(id) => Ok(FieldId::from(id)),
+            FieldRef::Committed(id) => Ok(id),
             FieldRef::Local(token) => self
                 .field_tokens
                 .get(&token)
                 .copied()
-                .map(FieldId::from)
                 .ok_or_else(|| unbound_token_err("field", token)),
         }
     }
@@ -1833,7 +1834,7 @@ impl WorkingManifest {
         &self,
         reference: FieldRef,
         action: &str,
-    ) -> ApplyResult<i32> {
+    ) -> ApplyResult<FieldId> {
         let id = self.resolve_field(reference)?;
         if !id.is_schema() {
             return Err(ApplyError::rejected(format!(
@@ -1841,7 +1842,7 @@ impl WorkingManifest {
                  AddDataFile binds a reserved id, for a row lineage column"
             )));
         }
-        Ok(id.get())
+        Ok(id)
     }
 
     /// Whether this operation added the fragment, as opposed to finding it in
@@ -1900,16 +1901,10 @@ impl WorkingManifest {
     pub(super) fn rebind_fields(
         &mut self,
         fragment_id: u64,
-        fields: impl IntoIterator<Item = i32>,
+        fields: impl IntoIterator<Item = FieldId>,
     ) -> ApplyResult<()> {
-        let fields: Vec<i32> = fields.into_iter().collect();
-        Arc::make_mut(&mut self.rebound_fields).push((
-            fragment_id,
-            fields
-                .iter()
-                .filter_map(|field| u32::try_from(*field).ok())
-                .collect(),
-        ));
+        let fields: Vec<FieldId> = fields.into_iter().collect();
+        Arc::make_mut(&mut self.rebound_fields).push((fragment_id, fields.clone()));
         prune_rebound_fields_from_indices(
             Arc::make_mut(&mut self.indices).as_mut_slice(),
             fragment_id,
@@ -1929,7 +1924,12 @@ impl WorkingManifest {
 
     /// Record that a [`TombstoneFieldData`](super::TombstoneFieldData) freed
     /// `field_id` in `fragment_id`.
-    pub(super) fn note_tombstone(&mut self, fragment_id: u64, field_id: i32, data_change: bool) {
+    pub(super) fn note_tombstone(
+        &mut self,
+        fragment_id: u64,
+        field_id: FieldId,
+        data_change: bool,
+    ) {
         Arc::make_mut(&mut self.tombstoned_fields).insert(
             (fragment_id, field_id),
             TombstonedField {
@@ -1947,7 +1947,7 @@ impl WorkingManifest {
     pub(super) fn note_rebind(
         &mut self,
         fragment_id: u64,
-        field_id: i32,
+        field_id: FieldId,
         data_change: bool,
     ) -> ApplyResult<()> {
         let Some(tombstoned) =
@@ -2272,13 +2272,13 @@ fn check_required_fields_are_stored(
 /// requires checking every fragment. A brand-new nullable container has a fresh
 /// field id absent from every untouched fragment, so it masks its own subtree.
 fn schema_introduces_required_field(prior: &Schema, next: &Schema) -> bool {
-    fn collect_nullability(fields: &[Field], map: &mut HashMap<i32, bool>) {
+    fn collect_nullability(fields: &[Field], map: &mut HashMap<FieldId, bool>) {
         for field in fields {
             map.insert(field.id, field.nullable);
             collect_nullability(&field.children, map);
         }
     }
-    fn check(fields: &[Field], prior_nullable: &HashMap<i32, bool>) -> bool {
+    fn check(fields: &[Field], prior_nullable: &HashMap<FieldId, bool>) -> bool {
         for field in fields {
             let introduces = match prior_nullable.get(&field.id) {
                 Some(&was_nullable) => {
@@ -2320,7 +2320,7 @@ fn schema_introduces_required_field(prior: &Schema, next: &Schema) -> bool {
 fn prune_rebound_fields_from_indices(
     indices: &mut [IndexMetadata],
     fragment_id: u64,
-    fields: &[i32],
+    fields: &[FieldId],
     base_schema: &Schema,
     working_schema: &Schema,
 ) -> ApplyResult<()> {
@@ -2617,7 +2617,7 @@ mod tests {
         // two forms below are the same change said twice.
         let replacement = DataFile::new(
             "data/0-new.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -2629,7 +2629,7 @@ mod tests {
                 vec![
                     Action::TombstoneFieldData(TombstoneFieldData::new(
                         Ref::Committed(0),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                     )),
                     Action::AddDataFile(
                         AddDataFile::try_new_unchecked(
@@ -2638,7 +2638,7 @@ mod tests {
                                 fields: Arc::from([]),
                                 ..replacement
                             },
-                            vec![FieldRef::Committed(0)],
+                            vec![FieldRef::Committed(FieldId::from(0))],
                             None,
                             true,
                         )
@@ -2703,7 +2703,7 @@ mod tests {
         let mut read = unbacked_manifest();
         read.clustering.push(ClusteringDefinition {
             id: 7,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         });
@@ -2728,7 +2728,7 @@ mod tests {
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                     uuid: Uuid::from_u128(17),
                     name: "by_a".into(),
-                    fields: vec![FieldRef::Committed(0)],
+                    fields: vec![FieldRef::Committed(FieldId::from(0))],
                     covering_fields: Vec::new(),
                     index_details: None,
                     index_version: 1,
@@ -2857,12 +2857,12 @@ mod tests {
                 .fields_pre_order()
                 .map(|field| field.id)
                 .collect::<Vec<_>>(),
-            vec![0, 1, 2]
+            vec![FieldId::from(0), FieldId::from(1), FieldId::from(2)]
         );
         // The second run's data file points at the field the second run minted,
         // not at the one the first run did.
         let relocated = second.fragments.iter().find(|f| f.id == 2).unwrap();
-        assert_eq!(relocated.files[0].fields.as_ref(), &[2]);
+        assert_eq!(relocated.files[0].fields.as_ref(), &[FieldId::from(2)]);
     }
 
     #[test]
@@ -2905,7 +2905,7 @@ mod tests {
         let mut manifest = backed_manifest();
         manifest.schema = lance_core::datatypes::Schema::try_from(&arrow).unwrap();
         let mut fragment = manifest.fragments[0].clone();
-        fragment.files[0].fields = vec![rewritten].into();
+        fragment.files[0].fields = vec![FieldId::from(rewritten)].into();
         manifest.fragments = Arc::new(vec![fragment]);
 
         let (_, indices) = apply_with_indices(
@@ -2913,20 +2913,20 @@ mod tests {
             vec![
                 Action::TombstoneFieldData(TombstoneFieldData::new(
                     Ref::Committed(0),
-                    vec![FieldRef::Committed(rewritten)],
+                    vec![FieldRef::Committed(FieldId::from(rewritten))],
                 )),
                 Action::AddDataFile(
                     AddDataFile::try_new_unchecked(
                         Ref::Committed(0),
                         DataFile::new(
                             "data/0-new.lance",
-                            Vec::<i32>::new(),
+                            Vec::<FieldId>::new(),
                             vec![0],
                             ConcreteFileVersion::V2_0,
                             None,
                             None,
                         ),
-                        vec![FieldRef::Committed(rewritten)],
+                        vec![FieldRef::Committed(FieldId::from(rewritten))],
                         None,
                         true,
                     )
@@ -2934,7 +2934,7 @@ mod tests {
                 ),
             ],
             vec![IndexMetadata {
-                fields: vec![indexed],
+                fields: vec![FieldId::from(indexed)],
                 ..sample_index_metadata("idx")
             }],
         )
@@ -2962,7 +2962,8 @@ mod tests {
 
         let mut actions = vec![
             Action::AddField(
-                AddField::new(0, added_field("z")).with_parent(FieldRef::Committed(0)),
+                AddField::new(0, added_field("z"))
+                    .with_parent(FieldRef::Committed(FieldId::from(0))),
             ),
             Action::AddIndexSegment(
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
@@ -3009,7 +3010,7 @@ mod tests {
         #[case] rejected: bool,
     ) {
         let index = IndexMetadata {
-            fields: vec![indexed],
+            fields: vec![FieldId::from(indexed)],
             fragment_bitmap: None,
             ..sample_index_metadata("idx")
         };
@@ -3019,7 +3020,7 @@ mod tests {
             vec![
                 Action::TombstoneFieldData(TombstoneFieldData::new(
                     Ref::Committed(0),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                 )),
                 Action::AddDataFile(
                     AddDataFile::try_new_unchecked(
@@ -3032,7 +3033,7 @@ mod tests {
                             None,
                             None,
                         ),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -3115,7 +3116,7 @@ mod tests {
     }
 
     fn drop_field_zero() -> Action {
-        Action::DropField(DropField::new(FieldRef::Committed(0)))
+        Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(0))))
     }
 
     /// Actions apply in order, across steps as within one, so a reference is
@@ -3123,7 +3124,7 @@ mod tests {
     /// is a fragment of the rejection, or `None` for a sequence that applies.
     #[rstest]
     #[case::use_before_mint(
-        vec![vec![write_data(Ref::Local(0), FieldRef::Committed(0)), mint_fragment(0)]],
+        vec![vec![write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))), mint_fragment(0)]],
         Some("references local fragment token 0, which no earlier action in this operation minted"),
     )]
     #[case::child_before_its_local_parent(
@@ -3131,7 +3132,7 @@ mod tests {
         Some("references local field token 0, which no earlier action in this operation minted"),
     )]
     #[case::data_file_after_remove(
-        vec![vec![remove_fragment_zero(), write_data(Ref::Committed(0), FieldRef::Committed(0))]],
+        vec![vec![remove_fragment_zero(), write_data(Ref::Committed(0), FieldRef::Committed(FieldId::from(0)))]],
         Some("AddDataFile targets fragment 0, which does not exist"),
     )]
     #[case::deletion_file_after_remove(
@@ -3148,7 +3149,7 @@ mod tests {
             remove_fragment_zero(),
             Action::TombstoneFieldData(TombstoneFieldData::new(
                 Ref::Committed(0),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
             )),
         ]],
         Some("TombstoneFieldData targets fragment 0, which does not exist"),
@@ -3156,16 +3157,16 @@ mod tests {
     #[case::alter_after_drop(
         vec![vec![
             drop_field_zero(),
-            Action::AlterField(AlterField::new(FieldRef::Committed(0)).with_name("renamed")),
+            Action::AlterField(AlterField::new(FieldRef::Committed(FieldId::from(0))).with_name("renamed")),
         ]],
         Some("AlterField names field 0, which does not exist"),
     )]
     #[case::data_file_after_drop(
-        vec![vec![drop_field_zero(), write_data(Ref::Committed(0), FieldRef::Committed(0))]],
+        vec![vec![drop_field_zero(), write_data(Ref::Committed(0), FieldRef::Committed(FieldId::from(0)))]],
         Some("AddDataFile for fragment 0 names field 0, which does not exist"),
     )]
     #[case::child_after_its_parent_is_dropped(
-        vec![vec![drop_field_zero(), mint_field(0, "child", Some(FieldRef::Committed(0)))]],
+        vec![vec![drop_field_zero(), mint_field(0, "child", Some(FieldRef::Committed(FieldId::from(0))))]],
         Some("AddField names parent field 0, which does not exist"),
     )]
     #[case::double_remove(
@@ -3178,15 +3179,15 @@ mod tests {
     )]
     #[case::token_used_a_step_before_it_is_minted(
         vec![
-            vec![write_data(Ref::Local(0), FieldRef::Committed(0))],
+            vec![write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0)))],
             vec![mint_fragment(0)],
         ],
         Some("references local fragment token 0, which no earlier action in this operation minted"),
     )]
     #[case::token_minted_in_two_steps(
         vec![
-            vec![mint_fragment(0), write_data(Ref::Local(0), FieldRef::Committed(0))],
-            vec![mint_fragment(0), write_data(Ref::Local(0), FieldRef::Committed(0))],
+            vec![mint_fragment(0), write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0)))],
+            vec![mint_fragment(0), write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0)))],
         ],
         Some("local fragment token 0 is minted more than once in this operation"),
     )]
@@ -3201,14 +3202,14 @@ mod tests {
     #[case::token_minted_a_step_before_it_is_used(
         vec![
             vec![mint_fragment(0)],
-            vec![write_data(Ref::Local(0), FieldRef::Committed(0))],
+            vec![write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0)))],
         ],
         None,
     )]
     #[case::actions_before_a_reset(
         vec![vec![
             mint_fragment(0),
-            write_data(Ref::Local(0), FieldRef::Committed(0)),
+            write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))),
             Action::ResetTable(ResetTable),
             mint_field(1, "x", None),
             mint_fragment(1),
@@ -3286,7 +3287,7 @@ mod tests {
         false
     )]
     #[case::rename_top_level(
-        vec![Action::AlterField(AlterField::new(FieldRef::Committed(0)).with_name(ROW_ADDR))],
+        vec![Action::AlterField(AlterField::new(FieldRef::Committed(FieldId::from(0))).with_name(ROW_ADDR))],
         true
     )]
     #[case::rename_nested(
@@ -3331,7 +3332,7 @@ mod tests {
 
     fn field_counter_at_max() -> Manifest {
         let mut manifest = backed_manifest();
-        manifest.max_allocated_field_id = Some(i32::MAX);
+        manifest.max_allocated_field_id = Some(FieldId::from(i32::MAX));
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
         manifest
     }
@@ -3388,7 +3389,9 @@ mod tests {
     }
 
     fn rename_field_zero() -> Action {
-        Action::AlterField(AlterField::new(FieldRef::Committed(0)).with_name("renamed"))
+        Action::AlterField(
+            AlterField::new(FieldRef::Committed(FieldId::from(0))).with_name("renamed"),
+        )
     }
 
     #[test]
@@ -3459,7 +3462,7 @@ mod tests {
             AddDataFile::try_new_unchecked(
                 fragment,
                 one_column_file("data/new.lance"),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 Some(base),
                 true,
             )
@@ -3486,7 +3489,7 @@ mod tests {
         vec![
             mint_field(0, "added", None),
             mint_fragment(0),
-            write_data(Ref::Local(0), FieldRef::Committed(1)),
+            write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(1))),
         ],
         "field 1",
     )]
@@ -3523,7 +3526,10 @@ mod tests {
         Action::RemoveFragment(RemoveFragment::new(Ref::Committed(1))),
         "fragment 1"
     )]
-    #[case::data_file_for_a_field(write_data(Ref::Committed(0), FieldRef::Committed(1)), "field 1")]
+    #[case::data_file_for_a_field(
+        write_data(Ref::Committed(0), FieldRef::Committed(FieldId::from(1))),
+        "field 1"
+    )]
     #[case::data_file_under_a_base(
         data_file_under_base(Ref::Local(0), Ref::Committed(2)),
         "base 2"
@@ -3539,7 +3545,7 @@ mod tests {
                 mint_field(0, "concurrent", None),
                 mint_base(),
                 mint_fragment(0),
-                write_data(Ref::Local(0), FieldRef::Committed(0)),
+                write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))),
             ],
         )
         .unwrap();
@@ -3651,7 +3657,7 @@ mod tests {
             .unwrap(),
     ))])]
     #[case::tightened_field_without_data(vec![Action::AlterField(
-        AlterField::new(FieldRef::Committed(1)).with_nullable(false)
+        AlterField::new(FieldRef::Committed(FieldId::from(1))).with_nullable(false)
     )])]
     fn test_a_fragment_must_store_every_required_field(#[case] actions: Vec<Action>) {
         let error = apply(&manifest_with_an_unstored_nullable_field(), actions).unwrap_err();
@@ -3671,13 +3677,13 @@ mod tests {
                 ))
                 .unwrap(),
             )
-            .with_parent(FieldRef::Committed(1)),
+            .with_parent(FieldRef::Committed(FieldId::from(1))),
         )],
         Some("c")
     )]
     #[case::tighten_unstored_child(
         vec![Action::AlterField(
-            AlterField::new(FieldRef::Committed(3)).with_nullable(false),
+            AlterField::new(FieldRef::Committed(FieldId::from(3))).with_nullable(false),
         )],
         Some("b")
     )]
@@ -3724,13 +3730,13 @@ mod tests {
             ),
         ]))
         .unwrap();
-        assert_eq!(schema.fields[0].id, 0);
-        assert_eq!(schema.fields[1].id, 1);
-        assert_eq!(schema.fields[1].children[0].id, 2);
-        assert_eq!(schema.fields[1].children[1].id, 3);
+        assert_eq!(schema.fields[0].id, FieldId::from(0));
+        assert_eq!(schema.fields[1].id, FieldId::from(1));
+        assert_eq!(schema.fields[1].children[0].id, FieldId::from(2));
+        assert_eq!(schema.fields[1].children[1].id, FieldId::from(3));
 
         // Fragment 0 stores `id` (0) and `s.a` (2), omitting `s.b` (3).
-        let stored_schema = schema.project_by_ids(&[0, 2], false);
+        let stored_schema = schema.project_by_ids(&[FieldId::from(0), FieldId::from(2)], false);
         let (fields, column_indices) =
             lance_file::versions::data_file_columns(version, &stored_schema);
         let mut fragment = Fragment::new(0);
@@ -3772,7 +3778,7 @@ mod tests {
             &manifest,
             vec![
                 mint_fragment(0),
-                write_data(Ref::Local(0), FieldRef::Committed(0)),
+                write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))),
             ],
         );
         assert!(next.is_ok(), "{next:?}");
@@ -3792,7 +3798,7 @@ mod tests {
             &backed_manifest(),
             vec![
                 mint_fragment(0),
-                write_data(Ref::Local(0), FieldRef::Committed(0)),
+                write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))),
             ],
             vec![index],
         )
@@ -3836,7 +3842,7 @@ mod tests {
         "cannot contain `.`"
     )]
     #[case::renamed_to_a_dotted_name(
-        vec![Action::AlterField(AlterField::new(FieldRef::Committed(0)).with_name("x.y"))],
+        vec![Action::AlterField(AlterField::new(FieldRef::Committed(FieldId::from(0))).with_name("x.y"))],
         "cannot contain `.`"
     )]
     #[case::zero_dimension_fixed_size_list(
@@ -3848,7 +3854,7 @@ mod tests {
     )]
     #[case::child_under_a_primitive(
         vec![Action::AddField(
-            AddField::new(0, added_field("child")).with_parent(FieldRef::Committed(0))
+            AddField::new(0, added_field("child")).with_parent(FieldRef::Committed(FieldId::from(0)))
         )],
         "takes no children"
     )]
@@ -3860,7 +3866,7 @@ mod tests {
         "takes exactly one child"
     )]
     #[case::struct_left_empty(
-        vec![Action::DropField(DropField::new(FieldRef::Committed(2)))],
+        vec![Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(2))))],
         "takes at least one child"
     )]
     fn test_apply_rejects_a_malformed_schema(#[case] actions: Vec<Action>, #[case] expected: &str) {
@@ -3989,7 +3995,7 @@ mod tests {
     fn tombstone_field_zero(data_change: bool) -> Action {
         Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
             Ref::Committed(0),
-            vec![FieldRef::Committed(0)],
+            vec![FieldRef::Committed(FieldId::from(0))],
             data_change,
         ))
     }
@@ -3999,7 +4005,7 @@ mod tests {
             AddDataFile::try_new_unchecked(
                 Ref::Committed(0),
                 one_column_file("data/reencoded.lance"),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 None,
                 data_change,
             )
@@ -4086,7 +4092,7 @@ mod tests {
     ])]
     #[case::new_fragment(vec![
         mint_fragment(0),
-        write_data(Ref::Local(0), FieldRef::Committed(0)),
+        write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))),
     ])]
     #[case::deletion_in_a_committed_fragment(vec![Action::SetDeletionFile(
         SetDeletionFile::try_new_unchecked(Ref::Committed(0), any_deletion_file(), None, true).unwrap(),
@@ -4284,7 +4290,7 @@ mod tests {
         || {
             let mut manifest = table(3, false);
             Arc::make_mut(&mut manifest.fragments)[0].overlays.push(DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+                data_file: DataFile::new_legacy_from_fields("o.lance", [0].map(FieldId::from).to_vec(), None),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                 committed_version: 1,
             });
@@ -4551,7 +4557,7 @@ mod tests {
     pub(super) fn whole_fragment(token: u32) -> Vec<Action> {
         vec![
             mint_fragment(token),
-            write_data(Ref::Local(token), FieldRef::Committed(0)),
+            write_data(Ref::Local(token), FieldRef::Committed(FieldId::from(0))),
         ]
     }
 
@@ -4585,7 +4591,7 @@ mod tests {
     #[case::three_separate_appends(vec![whole_fragment(0), whole_fragment(1), whole_fragment(2)])]
     #[case::file_in_a_later_step(vec![
         vec![mint_fragment(0)],
-        vec![write_data(Ref::Local(0), FieldRef::Committed(0))],
+        vec![write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0)))],
     ])]
     #[case::add_base_then_fragment_in_later_step(vec![
         vec![Action::AddBase(AddBase::new(
@@ -4598,7 +4604,7 @@ mod tests {
                 AddDataFile::try_new_unchecked(
                     Ref::Local(0),
                     one_column_file("data/ext.lance"),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     Some(Ref::Local(0)),
                     true,
                 )
@@ -4713,7 +4719,7 @@ mod tests {
                         AddDataFile::try_new_unchecked(
                             Ref::Local(0),
                             one_column_file("data/ext.lance"),
-                            vec![FieldRef::Committed(0)],
+                            vec![FieldRef::Committed(FieldId::from(0))],
                             Some(Ref::Local(0)),
                             true,
                         )
@@ -4816,7 +4822,7 @@ mod tests {
             "step_one",
             vec![
                 mint_fragment(0),
-                write_data(Ref::Local(0), FieldRef::Committed(0)),
+                write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))),
                 Action::ReserveFragmentIds(ReserveFragmentIds::new(3)),
                 Action::ReserveRowIds(ReserveRowIds::new(5)),
                 tombstone_field_zero(true),
@@ -4975,7 +4981,7 @@ mod tests {
                         name: "idx".into(),
                         add_fragments: vec![Ref::Local(0)],
                         remove_fragments: vec![1],
-                        fields: vec![FieldRef::Committed(0)],
+                        fields: vec![FieldRef::Committed(FieldId::from(0))],
                         covering_fields: Vec::new(),
                     })
                     .unwrap(),
@@ -5142,9 +5148,9 @@ mod tests {
             &base,
             vec![vec![
                 mint_fragment(0),
-                write_data(Ref::Local(0), FieldRef::Committed(0)),
+                write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))),
                 claim_reserved,
-                write_data(Ref::Committed(1), FieldRef::Committed(0)),
+                write_data(Ref::Committed(1), FieldRef::Committed(FieldId::from(0))),
             ]],
         )
         .unwrap();
@@ -5180,7 +5186,7 @@ mod tests {
                 metadata: Default::default(),
                 data_change: true,
             })),
-            write_data(Ref::Local(0), FieldRef::Committed(0)),
+            write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))),
         ]
     }
 
@@ -5313,7 +5319,7 @@ mod tests {
                         column_indices: Arc::from([0]),
                         ..DataFile::new_unstarted("data/new_v22.lance", ConcreteFileVersion::V2_2)
                     },
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     true,
                 )
@@ -5348,7 +5354,7 @@ mod tests {
         frag_reuse::table(2, true),
         Vec::new(),
         vec![Action::AddClustering(AddClustering::try_new(
-            0, vec![FieldRef::Committed(0)], "provider".into(), 1,
+            0, vec![FieldRef::Committed(FieldId::from(0))], "provider".into(), 1,
         ).unwrap())],
         true
     )]
@@ -5496,8 +5502,13 @@ mod tests {
             .apply_step(&UserStep::new(
                 "clustering",
                 vec![Action::AddClustering(
-                    AddClustering::try_new(0, vec![FieldRef::Committed(0)], "provider".into(), 1)
-                        .unwrap(),
+                    AddClustering::try_new(
+                        0,
+                        vec![FieldRef::Committed(FieldId::from(0))],
+                        "provider".into(),
+                        1,
+                    )
+                    .unwrap(),
                 )],
             ))
             .unwrap();
@@ -5515,7 +5526,7 @@ mod tests {
         working.validate_step_invariants().unwrap();
 
         let assertion = AssertCellsUnchanged::try_new(
-            vec![FieldRef::Committed(0)],
+            vec![FieldRef::Committed(FieldId::from(0))],
             vec![RowSelection {
                 fragment_id: 1,
                 rows: SelectedRows::Full,
@@ -5565,7 +5576,7 @@ mod tests {
 
         let valid_follow_up = vec![
             mint_fragment(1),
-            write_data(Ref::Local(1), FieldRef::Committed(0)),
+            write_data(Ref::Local(1), FieldRef::Committed(FieldId::from(0))),
         ];
         let checked_err = working
             .apply_step_checked(&UserStep::new("valid_follow_up", valid_follow_up))
@@ -5800,7 +5811,7 @@ mod tests {
                         metadata: Default::default(),
                         data_change: true,
                     })),
-                    write_data(Ref::Local(0), FieldRef::Committed(0)),
+                    write_data(Ref::Local(0), FieldRef::Committed(FieldId::from(0))),
                 ],
             ))
             .unwrap();
@@ -5883,7 +5894,8 @@ mod tests {
         let next = apply(
             &manifest,
             vec![Action::ConfigUpdate(
-                ConfigUpdate::default().with_field_metadata(FieldRef::Committed(0), update_map),
+                ConfigUpdate::default()
+                    .with_field_metadata(FieldRef::Committed(FieldId::from(0)), update_map),
             )],
         )
         .unwrap();
@@ -5918,8 +5930,8 @@ mod tests {
         .unwrap();
 
         let mut idx = sample_index_metadata("cov_idx");
-        idx.fields = vec![0];
-        idx.covering_fields = vec![1];
+        idx.fields = vec![FieldId::from(0)];
+        idx.covering_fields = vec![FieldId::from(1)];
         idx.fragment_bitmap = Some(roaring::RoaringBitmap::from_iter([0]));
 
         let (_, next_indices) =
@@ -5964,7 +5976,7 @@ mod tests {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         one_column_file("frag1.lance"),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -5974,7 +5986,7 @@ mod tests {
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                         uuid: Uuid::new_v4(),
                         name: "btree_idx".into(),
-                        fields: vec![FieldRef::Committed(0)],
+                        fields: vec![FieldRef::Committed(FieldId::from(0))],
                         covering_fields: Vec::new(),
                         index_details: Some(btree_details),
                         index_version: 1,
@@ -6023,7 +6035,7 @@ mod tests {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         one_column_file("staged_3.lance"),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -6068,7 +6080,7 @@ mod tests {
                         AddDataFile::try_new_unchecked(
                             Ref::Local(1),
                             one_column_file("reused.lance"),
-                            vec![FieldRef::Committed(0)],
+                            vec![FieldRef::Committed(FieldId::from(0))],
                             None,
                             true,
                         )
@@ -6145,7 +6157,7 @@ mod tests {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         one_column_file("a.lance"),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -6171,7 +6183,7 @@ mod tests {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(1),
                         one_column_file("b.lance"),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -6227,7 +6239,7 @@ mod tests {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         one_column_file("a.lance"),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -6253,7 +6265,7 @@ mod tests {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(1),
                         one_column_file("b.lance"),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -6272,7 +6284,7 @@ mod tests {
             AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                 uuid,
                 name: name.into(),
-                fields: vec![FieldRef::Committed(0)],
+                fields: vec![FieldRef::Committed(FieldId::from(0))],
                 covering_fields: Vec::new(),
                 index_details: frag_reuse::btree_details(),
                 index_version: 1,

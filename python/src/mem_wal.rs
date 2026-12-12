@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use lance_core::datatypes::FieldId;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -101,7 +102,11 @@ fn sharding_spec_from_py(spec: &Bound<'_, PyAny>) -> PyResult<ShardingSpec> {
 fn sharding_field_from_py(field: &Bound<'_, PyAny>) -> PyResult<ShardingField> {
     Ok(ShardingField {
         field_id: get_py_value(field, "field_id")?.extract::<String>()?,
-        source_ids: get_py_value(field, "source_ids")?.extract::<Vec<i32>>()?,
+        source_ids: get_py_value(field, "source_ids")?
+            .extract::<Vec<i32>>()?
+            .into_iter()
+            .map(FieldId::from)
+            .collect(),
         transform: optional_string(get_py_value(field, "transform")?)?,
         expression: optional_string(get_py_value(field, "expression")?)?,
         result_type: get_py_value(field, "result_type")?.extract::<String>()?,

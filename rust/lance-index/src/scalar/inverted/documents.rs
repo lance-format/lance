@@ -3378,6 +3378,7 @@ mod tests {
     use arrow_array::{ArrayRef, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::cache::{LanceCache, QuickCacheBackend};
+    use lance_core::datatypes::FieldId;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_derive::async_trait;
     use lance_io::storage::Storage;
@@ -4429,7 +4430,11 @@ mod tests {
             writer.finish().await.unwrap();
             let reader = store.open_index_file(path).await.unwrap();
             assert_eq!(
-                super::super::covering_document_fields(reader.schema(), &[7, 8]).is_some(),
+                super::super::covering_document_fields(
+                    reader.schema(),
+                    &[FieldId::from(7), FieldId::from(8)]
+                )
+                .is_some(),
                 covers,
                 "{path}"
             );

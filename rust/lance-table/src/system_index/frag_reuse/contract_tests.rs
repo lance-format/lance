@@ -9,7 +9,7 @@
 //! rule decides more than the shared invariant, the case states it.
 
 use bytes::Bytes;
-use lance_core::Error;
+use lance_core::{Error, FieldId};
 use prost::Message;
 use roaring::RoaringBitmap;
 use rstest::rstest;
@@ -89,7 +89,7 @@ fn segment(name: &str, dataset_version: u64, fragments: &[u32]) -> IndexMetadata
     IndexMetadata {
         uuid: Uuid::new_v4(),
         name: name.to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: Vec::new(),
         dataset_version,
         fragment_bitmap: Some(fragments.iter().copied().collect()),

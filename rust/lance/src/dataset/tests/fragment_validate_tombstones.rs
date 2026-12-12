@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use arrow_array::{RecordBatchIterator, record_batch};
+use lance_core::datatypes::FieldId;
 use lance_file::version::LanceFileVersion;
 use rstest::rstest;
 
@@ -45,13 +46,19 @@ async fn test_validate_accepts_tombstoned_fields(#[case] version: LanceFileVersi
         .await
         .unwrap();
 
-    let layout: Vec<Vec<i32>> = updated
+    let layout: Vec<Vec<FieldId>> = updated
         .fragment
         .files
         .iter()
-        .map(|file| file.fields.as_ref().to_vec())
+        .map(|file| file.fields.to_vec())
         .collect();
-    assert_eq!(layout, vec![vec![0, -2], vec![1]]);
+    assert_eq!(
+        layout,
+        vec![
+            vec![FieldId::from(0), FieldId::from(-2)],
+            vec![FieldId::from(1)]
+        ]
+    );
 
     FileFragment::new(dataset, updated.fragment)
         .validate()

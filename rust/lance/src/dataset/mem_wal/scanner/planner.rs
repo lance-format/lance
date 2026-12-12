@@ -817,6 +817,7 @@ mod tests {
 /// - Both with and without BTree index optimization
 #[cfg(test)]
 mod integration_tests {
+    use lance_core::datatypes::FieldId;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -902,7 +903,7 @@ mod integration_tests {
     fn pk_indexed(batches: &[RecordBatch]) -> (Arc<BatchStore>, Arc<IndexStore>) {
         let batch_store = Arc::new(BatchStore::with_capacity(100));
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         for b in batches {
             let (bp, off, _) = batch_store.append(b.clone()).unwrap();
             index.insert_with_batch_position(b, off, Some(bp)).unwrap();
@@ -2047,7 +2048,7 @@ mod integration_tests {
         )
         .unwrap();
         // Reuse it as the PK index so the block-list can dedup this generation.
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
 
         let active_batch = create_test_batch(&schema, &[5, 6, 7], "active");
         let _ = batch_store.append(active_batch.clone());
@@ -2940,7 +2941,7 @@ mod integration_tests {
                 64,
             )
             .unwrap();
-            indexes.enable_pk_index(&[("id".to_string(), 0)]);
+            indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
             let cursors = Arc::new(WriterCursors::new(true));
             indexes.set_durability(cursors.clone(), 0);
             let store = Arc::new(BatchStore::with_capacity(64));

@@ -7,7 +7,7 @@ use super::*;
 use crate::dataset::fragment::FragReadConfig;
 use arrow_array::{LargeBinaryArray, cast::AsArray};
 use lance_arrow::BLOB_META_KEY;
-use lance_core::datatypes::BlobHandling;
+use lance_core::datatypes::{BlobHandling, FieldId};
 use lance_file::writer::FileWriterOptions;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 
@@ -1078,7 +1078,7 @@ async fn remapped_blob_summary_uses_physical_column() -> Result<()> {
     // manifest maps it to the first physical column.
     let fields = Arc::make_mut(&mut file.fields);
     fields.swap(0, 1);
-    fields[1] = -1;
+    fields[1] = FieldId::UNASSIGNED;
     let task = CleanupTask::new(&dataset.cleanup(Default::default()), CleanupAction::Execute)?;
     let inspection = Mutex::new(CleanupInspection::default());
     assert!(
@@ -1604,7 +1604,7 @@ async fn managed_cleanup_ignores_legacy_metadata_from_another_store() {
         .await
         .unwrap()
         .unwrap();
-    assert!(reader.is_legacy_blob(1));
+    assert!(reader.is_legacy_blob(FieldId::from(1)));
     let stats = dataset
         .cleanup(expire_below(dataset.version_id(), true))
         .execute()
@@ -1841,7 +1841,11 @@ async fn managed_cleanup_reads_base_and_overlay_columns(
     let fragments = Arc::make_mut(&mut Arc::make_mut(&mut dataset.manifest).fragments);
     let mut overlay = fragments.pop().unwrap().files.remove(0);
     if missing_mapping {
-        let slot = overlay.fields.iter().position(|&id| id == 1).unwrap();
+        let slot = overlay
+            .fields
+            .iter()
+            .position(|&id| id == FieldId::from(1))
+            .unwrap();
         Arc::make_mut(&mut overlay.column_indices)[slot] = -1;
     }
     fragments[0].overlays.push(DataOverlayFile {

@@ -15,7 +15,7 @@ use datafusion::{functions_aggregate::expr_fn::max, prelude::col};
 use futures::{StreamExt, TryStreamExt, future::ready, stream::FuturesUnordered};
 use lance_core::{
     Error, Result,
-    datatypes::{BlobHandling, Field as LanceField, Projection},
+    datatypes::{BlobHandling, Field as LanceField, FieldId, Projection},
 };
 use lance_datafusion::exec::{LanceExecutionOptions, SessionContextExt, new_session_context};
 use lance_io::storage::Path;
@@ -80,7 +80,7 @@ impl Dataset {
 
     async fn send_blob_object_keys(
         &self,
-        leaves: &[(i32, Vec<&LanceField>)],
+        leaves: &[(FieldId, Vec<&LanceField>)],
         schema: SchemaRef,
         tx: mpsc::Sender<datafusion::common::Result<RecordBatch>>,
     ) -> Result<()> {
@@ -103,7 +103,7 @@ impl Dataset {
             for (field_id, ancestry) in leaves {
                 // The locator caches data-file paths for each visited fragment.
                 // Retain them only while consuming this descriptor batch.
-                let mut locator = BlobLocator::new(view, *field_id as u32);
+                let mut locator = BlobLocator::new(view, *field_id);
                 for row in stored_blob_rows(&batch, ancestry)? {
                     let (addr, blob) = row?;
                     let (base, relative, required_end) = match blob {

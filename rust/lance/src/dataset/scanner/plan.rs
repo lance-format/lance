@@ -43,7 +43,7 @@ use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use futures::{FutureExt, TryFutureExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
-use lance_core::datatypes::{BlobHandling, Field, OnMissing, Projection};
+use lance_core::datatypes::{BlobHandling, Field, FieldId, OnMissing, Projection};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
@@ -492,7 +492,7 @@ impl Scanner {
         match self.materialization_style {
             MaterializationStyle::AllEarly => true,
             MaterializationStyle::AllLate => false,
-            MaterializationStyle::AllEarlyExcept(ref cols) => !cols.contains(&(field.id as u32)),
+            MaterializationStyle::AllEarlyExcept(ref cols) => !cols.contains(&field.id),
             MaterializationStyle::Heuristic => {
                 if field.is_blob() && self.blob_handling.returns_description(field) {
                     // A blob returned as a description (offset + size) is tiny, so it is
@@ -577,7 +577,7 @@ impl Scanner {
     fn blob_handling_with_descriptors(
         &self,
         handling: &BlobHandling,
-        descriptor_ids: &HashSet<i32>,
+        descriptor_ids: &HashSet<FieldId>,
     ) -> BlobHandling {
         if descriptor_ids.is_empty() {
             return handling.clone();
@@ -589,7 +589,7 @@ impl Scanner {
             .filter(|field| {
                 !handling.returns_description(field) && !descriptor_ids.contains(&field.id)
             })
-            .map(|field| field.id as u32)
+            .map(|field| field.id)
             .collect();
         BlobHandling::SomeBinary(binary_ids)
     }
@@ -602,7 +602,7 @@ impl Scanner {
             .into_schema()
     }
 
-    pub(super) fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
+    pub(super) fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<FieldId> {
         schema
             .resolve(column)?
             .into_iter()
@@ -762,7 +762,7 @@ impl Scanner {
     //
     // `forced` is true when a non-struct ancestor is late, in which case this field and all of
     // its descendants are late regardless of their own width.
-    fn collect_late_field_ids(&self, field: &Field, forced: bool, late_ids: &mut HashSet<i32>) {
+    fn collect_late_field_ids(&self, field: &Field, forced: bool, late_ids: &mut HashSet<FieldId>) {
         let is_late = forced || !self.is_early_field(field);
         if is_late {
             late_ids.insert(field.id);

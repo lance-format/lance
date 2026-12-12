@@ -9,6 +9,7 @@ use super::proto::{non_empty, required};
 use super::{FieldRef, Footprint, Ref};
 use crate::format::{IndexFile, IndexMetadata, pb, pb_actions};
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
@@ -264,25 +265,32 @@ impl AddIndexSegment {
     /// rather than silently flattened, which would drop the fact that the
     /// column is carried. Both this lowering and the rejection come out when a
     /// release implements the flag; the action's own shape does not change.
+    fn numeric_field_ids(fields: &[FieldId]) -> Vec<i32> {
+        fields.iter().map(|id| id.get()).collect()
+    }
+
     pub(super) fn lower_covering(
         name: &str,
-        keys: Vec<i32>,
-        covering: Vec<i32>,
-    ) -> ApplyResult<(Vec<i32>, Vec<i32>)> {
+        keys: Vec<FieldId>,
+        covering: Vec<FieldId>,
+    ) -> ApplyResult<(Vec<FieldId>, Vec<FieldId>)> {
         if covering.is_empty() {
             return Ok((keys, covering));
         }
 
-        let overlapping: Vec<i32> = covering
+        let overlapping: Vec<FieldId> = covering
             .iter()
             .copied()
             .filter(|field| keys.contains(field))
             .collect();
         if !overlapping.is_empty() {
             return Err(ApplyError::Unsupported(Error::not_supported(format!(
-                "index '{name}' declares fields {overlapping:?} as both keyed and \
+                "index '{name}' declares fields {:?} as both keyed and \
                  covering; that requires FLAG_INDEPENDENT_COVERING_FIELDS, which no \
-                 release implements yet (keys {keys:?}, covering {covering:?})"
+                 release implements yet (keys {:?}, covering {:?})",
+                Self::numeric_field_ids(&overlapping),
+                Self::numeric_field_ids(&keys),
+                Self::numeric_field_ids(&covering)
             ))));
         }
 
@@ -665,7 +673,7 @@ mod tests {
         if let Some(id) = clustering_id {
             manifest.clustering.push(ClusteringDefinition {
                 id,
-                columns: vec![0],
+                columns: vec![FieldId::from(0)],
                 provider: "org.example.cluster".into(),
                 version: 1,
             });
@@ -684,7 +692,7 @@ mod tests {
                 size_bytes: 1024,
                 file_metadata_size_bytes: None,
             }],
-            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+            ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
         })
         .unwrap();
 
@@ -699,7 +707,7 @@ mod tests {
         let index = &indices[0];
         assert_eq!(index.uuid, action.parts().uuid);
         assert_eq!(index.name, "by_a");
-        assert_eq!(index.fields, vec![0]);
+        assert_eq!(index.fields, vec![FieldId::from(0)]);
         assert_eq!(index.fragment_bitmap, Some([0].into_iter().collect()));
         assert_eq!(index.files, Some(action.parts().files.clone()));
         // A segment that does not say what it reflects reflects the version the
@@ -747,7 +755,7 @@ mod tests {
         actions.push(Action::AddIndexSegment(
             AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                 minor_version: 3,
-                ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
             })
             .unwrap(),
         ));
@@ -778,7 +786,7 @@ mod tests {
                 "step",
                 vec![Action::AddIndexSegment(segment(
                     "by_a",
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                 ))],
             )])),
             None,
@@ -816,7 +824,7 @@ mod tests {
                 vec![Action::AddIndexSegment(
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                         dataset_version: Some(read_version + 1),
-                        ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                        ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                     })
                     .unwrap(),
                 )],
@@ -849,7 +857,7 @@ mod tests {
     #[case::keyed(segment("idx", vec![FieldRef::Committed(ROW_ID_FIELD_ID)]))]
     #[case::carried(AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
         covering_fields: vec![FieldRef::Committed(ROW_ID_FIELD_ID)],
-        ..segment("idx", vec![FieldRef::Committed(0)]).into_parts()
+        ..segment("idx", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
     }).unwrap())]
     fn test_a_segment_over_a_reserved_field_id_is_rejected(#[case] action: AddIndexSegment) {
         let error = apply_with_indices(
@@ -874,7 +882,7 @@ mod tests {
             vec![Action::AddIndexSegment(
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                     dataset_version: Some(manifest.version - 1),
-                    ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                 })
                 .unwrap(),
             )],
@@ -897,7 +905,7 @@ mod tests {
             vec![Action::AddIndexSegment(
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                     dataset_version: Some(manifest.version),
-                    ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                 })
                 .unwrap(),
             )],
@@ -916,7 +924,7 @@ mod tests {
             vec![Action::AddIndexSegment(
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                     dataset_version: Some(manifest.version + 1),
-                    ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                 })
                 .unwrap(),
             )],
@@ -944,7 +952,7 @@ mod tests {
                 Action::AddIndexSegment(
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                         covering_fields: vec![FieldRef::Local(0)],
-                        ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                        ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                     })
                     .unwrap(),
                 ),
@@ -954,7 +962,7 @@ mod tests {
         .unwrap();
 
         let carried = next.schema.field("carried").unwrap().id;
-        assert_eq!(indices[0].fields, vec![0, carried]);
+        assert_eq!(indices[0].fields, vec![FieldId::from(0), carried]);
         assert_eq!(indices[0].covering_fields, vec![carried]);
     }
 
@@ -968,8 +976,8 @@ mod tests {
             &backed_manifest(),
             vec![Action::AddIndexSegment(
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
-                    covering_fields: vec![FieldRef::Committed(0)],
-                    ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    covering_fields: vec![FieldRef::Committed(FieldId::from(0))],
+                    ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                 })
                 .unwrap(),
             )],
@@ -988,11 +996,11 @@ mod tests {
 
     #[rstest]
     #[case::carried_twice(
-        vec![FieldRef::Committed(0)],
-        vec![FieldRef::Committed(1), FieldRef::Committed(1)],
+        vec![FieldRef::Committed(FieldId::from(0))],
+        vec![FieldRef::Committed(FieldId::from(1)), FieldRef::Committed(FieldId::from(1))],
         "more than once"
     )]
-    #[case::carried_without_keys(Vec::new(), vec![FieldRef::Committed(1)], "no fields")]
+    #[case::carried_without_keys(Vec::new(), vec![FieldRef::Committed(FieldId::from(1))], "no fields")]
     fn test_a_malformed_covering_declaration_is_refused_on_construction(
         #[case] fields: Vec<FieldRef>,
         #[case] covering_fields: Vec<FieldRef>,
@@ -1027,7 +1035,7 @@ mod tests {
             } else {
                 HashMap::new()
             }),
-            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+            ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
         })
         .unwrap();
 
@@ -1079,11 +1087,11 @@ mod tests {
     /// on what the index is and not describe a fragment twice.
     #[rstest]
     #[case::different_keyed_field(
-        |added: &mut AddIndexSegmentParts| added.fields = vec![FieldRef::Committed(1)],
+        |added: &mut AddIndexSegmentParts| added.fields = vec![FieldRef::Committed(FieldId::from(1))],
         Some("fields")
     )]
     #[case::different_carried_field(
-        |added: &mut AddIndexSegmentParts| added.covering_fields = vec![FieldRef::Committed(1)],
+        |added: &mut AddIndexSegmentParts| added.covering_fields = vec![FieldRef::Committed(FieldId::from(1))],
         Some("fields")
     )]
     #[case::different_index_type(
@@ -1123,7 +1131,7 @@ mod tests {
         let mut added = AddIndexSegmentParts {
             index_details: type_url("btree.Details"),
             covered_fragments: Some(vec![Ref::Committed(1)]),
-            ..segment("shared", vec![FieldRef::Committed(0)]).into_parts()
+            ..segment("shared", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
         };
         change(&mut added);
         let added = AddIndexSegment::try_new_unchecked(added).unwrap();
@@ -1167,13 +1175,13 @@ mod tests {
     ) {
         let first = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             index_details: type_url("btree.Details"),
-            ..segment("shared", vec![FieldRef::Committed(0)]).into_parts()
+            ..segment("shared", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
         })
         .unwrap();
         let mut second = AddIndexSegmentParts {
             index_details: type_url("btree.Details"),
             covered_fragments: Some(vec![Ref::Committed(1)]),
-            ..segment("shared", vec![FieldRef::Committed(0)]).into_parts()
+            ..segment("shared", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
         };
         change(&mut second);
         let second = AddIndexSegment::try_new_unchecked(second).unwrap();
@@ -1218,7 +1226,10 @@ mod tests {
         let (_, indices) = apply_with_indices(
             &manifest,
             vec![
-                Action::AddIndexSegment(segment("other", vec![FieldRef::Committed(0)])),
+                Action::AddIndexSegment(segment(
+                    "other",
+                    vec![FieldRef::Committed(FieldId::from(0))],
+                )),
                 Action::RemoveIndexSegment(
                     RemoveIndexSegment::try_new_unchecked(removed, "mixed", false).unwrap(),
                 ),
@@ -1236,7 +1247,7 @@ mod tests {
                     name: "mixed".into(),
                     add_fragments: Vec::new(),
                     remove_fragments: Vec::new(),
-                    fields: vec![FieldRef::Committed(0)],
+                    fields: vec![FieldRef::Committed(FieldId::from(0))],
                     covering_fields: Vec::new(),
                 })
                 .unwrap(),
@@ -1255,7 +1266,10 @@ mod tests {
         let (next, indices) = apply_with_indices(
             &backed_manifest(),
             vec![
-                Action::AddIndexSegment(segment("early", vec![FieldRef::Committed(0)])),
+                Action::AddIndexSegment(segment(
+                    "early",
+                    vec![FieldRef::Committed(FieldId::from(0))],
+                )),
                 Action::ResetTable(ResetTable),
                 Action::AddField(AddField::new(0, added_field("fresh"))),
                 Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
@@ -1309,7 +1323,7 @@ mod tests {
             vec![Action::AddIndexSegment(
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                     covered_fragments: Some(vec![Ref::Committed(beyond)]),
-                    ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                 })
                 .unwrap(),
             )],
@@ -1327,7 +1341,10 @@ mod tests {
     fn test_an_unrepresentable_created_at_is_rejected(#[case] millis: u64) {
         let message = pb_actions::AddIndexSegment {
             created_at: Some(millis),
-            ..pb_actions::AddIndexSegment::from(&segment("by_a", vec![FieldRef::Committed(0)]))
+            ..pb_actions::AddIndexSegment::from(&segment(
+                "by_a",
+                vec![FieldRef::Committed(FieldId::from(0))],
+            ))
         };
 
         let error = AddIndexSegment::try_from(message).unwrap_err();
@@ -1385,14 +1402,16 @@ mod tests {
                 Action::AddIndexSegment(
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                         base: Some(Ref::Committed(3)),
-                        ..segment("committed", vec![FieldRef::Committed(0)]).into_parts()
+                        ..segment("committed", vec![FieldRef::Committed(FieldId::from(0))])
+                            .into_parts()
                     })
                     .unwrap(),
                 ),
                 Action::AddIndexSegment(
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                         base: Some(Ref::Local(0)),
-                        ..segment("minted", vec![FieldRef::Committed(0)]).into_parts()
+                        ..segment("minted", vec![FieldRef::Committed(FieldId::from(0))])
+                            .into_parts()
                     })
                     .unwrap(),
                 ),
@@ -1427,7 +1446,7 @@ mod tests {
             vec![Action::AddIndexSegment(
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                     base: Some(base),
-                    ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                 })
                 .unwrap(),
             )],
@@ -1447,7 +1466,7 @@ mod tests {
             vec![Action::AddIndexSegment(
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                     uuid: existing.uuid,
-                    ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                 })
                 .unwrap(),
             )],
@@ -1503,7 +1522,7 @@ mod tests {
     fn test_a_user_index_segment_must_record_its_coverage() {
         let error = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             covered_fragments: None,
-            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+            ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
         })
         .unwrap_err();
 
@@ -1533,7 +1552,7 @@ mod tests {
                 Action::AddIndexSegment(
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                         covered_fragments: Some(vec![Ref::Committed(0), Ref::Local(0)]),
-                        ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                        ..segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
                     })
                     .unwrap(),
                 ),
@@ -1581,21 +1600,22 @@ mod tests {
         let rewrite = vec![
             Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
                 Ref::Committed(0),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 data_change,
             )),
             Action::AddDataFile(
                 AddDataFile::try_new_unchecked(
                     Ref::Committed(0),
                     DataFile::new_unstarted("data/new.lance", ConcreteFileVersion::V2_0),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     data_change,
                 )
                 .unwrap(),
             ),
         ];
-        let build = Action::AddIndexSegment(segment("by_a", vec![FieldRef::Committed(0)]));
+        let build =
+            Action::AddIndexSegment(segment("by_a", vec![FieldRef::Committed(FieldId::from(0))]));
         let actions = if segment_after_rewrite {
             rewrite.into_iter().chain([build]).collect()
         } else {
@@ -1614,8 +1634,11 @@ mod tests {
         let (_, indices) = apply_with_indices(
             &backed_manifest(),
             vec![
-                Action::DropField(DropField::new(FieldRef::Committed(0))),
-                Action::AddIndexSegment(segment("by_a", vec![FieldRef::Committed(0)])),
+                Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(0)))),
+                Action::AddIndexSegment(segment(
+                    "by_a",
+                    vec![FieldRef::Committed(FieldId::from(0))],
+                )),
             ],
             Vec::new(),
         )
@@ -1647,14 +1670,14 @@ mod tests {
             ]))
             .unwrap();
         let committed_segment = IndexMetadata {
-            fields: vec![2],
+            fields: vec![FieldId::from(2)],
             ..sample_index_metadata("by_a")
         };
         let (_, indices) = apply_with_indices(
             &manifest,
             vec![
-                Action::DropField(DropField::new(FieldRef::Committed(2))),
-                Action::DropField(DropField::new(FieldRef::Committed(1))),
+                Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(2)))),
+                Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(1)))),
             ],
             vec![committed_segment],
         )
@@ -1678,7 +1701,7 @@ mod tests {
         let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             index_details,
             index_version,
-            ..segment("idx", vec![FieldRef::Committed(0)]).into_parts()
+            ..segment("idx", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
         })
         .unwrap();
         let uuid = action.parts().uuid;
@@ -1715,7 +1738,7 @@ mod tests {
         let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             index_details: vector_details(),
             index_version: 3,
-            ..segment("idx", vec![FieldRef::Committed(0)]).into_parts()
+            ..segment("idx", vec![FieldRef::Committed(FieldId::from(0))]).into_parts()
         })
         .unwrap();
 

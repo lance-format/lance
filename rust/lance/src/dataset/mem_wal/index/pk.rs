@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::ScalarValue;
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 
 use super::pk_key::{encode_pk_batch, encode_pk_tuple};
@@ -50,7 +51,7 @@ pub(super) enum OwnedPk {
 impl PkIndex {
     /// The key index for `pk_columns`, sharing a user index on exactly the key
     /// column when one can serve.
-    pub(super) fn new(store: &IndexStore, pk_columns: &[(String, i32)]) -> Option<Self> {
+    pub(super) fn new(store: &IndexStore, pk_columns: &[(String, FieldId)]) -> Option<Self> {
         match pk_columns {
             [] => None,
             [(column, field_id)] => Some(
@@ -170,7 +171,7 @@ impl IndexStore {
     /// Maintain a primary-key index, so the memtable can answer the newest
     /// visible version of a key. Call once, after the indexes are added and
     /// before any row is inserted.
-    pub fn enable_pk_index(&mut self, pk_columns: &[(String, i32)]) {
+    pub fn enable_pk_index(&mut self, pk_columns: &[(String, FieldId)]) {
         assert!(
             pk_columns.is_empty() || !self.has_rows.load(Ordering::Acquire),
             "a primary-key index must be enabled before any row is inserted"

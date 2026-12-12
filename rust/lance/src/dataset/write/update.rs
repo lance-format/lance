@@ -40,7 +40,7 @@ use lance_arrow::json::{
     is_json_field, lance_json_to_arrow_json,
 };
 use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, FieldExt};
-use lance_core::datatypes::{BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobHandling};
+use lance_core::datatypes::{BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobHandling, FieldId};
 use lance_core::datatypes::{
     Field as LanceField, Schema as LanceSchema, format_field_path_minimal,
 };
@@ -63,8 +63,8 @@ use snafu::ResultExt;
 /// Collect a field id and all of its descendant field ids (pre-order). A struct
 /// column update rewrites the whole subtree, so an index on any descendant must be
 /// treated as modified.
-fn collect_subtree_field_ids(field: &lance_core::datatypes::Field, out: &mut Vec<u32>) {
-    out.push(field.id as u32);
+fn collect_subtree_field_ids(field: &lance_core::datatypes::Field, out: &mut Vec<FieldId>) {
+    out.push(field.id);
     for child in &field.children {
         collect_subtree_field_ids(child, out);
     }
@@ -343,7 +343,7 @@ pub struct UncommittedUpdate {
     pub rows_updated: u64,
     /// Field IDs (including nested descendants) whose index fragment bitmaps
     /// cannot be preserved across this rewrite.
-    pub fields_for_preserving_frag_bitmap: Vec<u32>,
+    pub fields_for_preserving_frag_bitmap: Vec<FieldId>,
     /// Dataset version this update read from.
     pub read_version: u64,
 }
@@ -885,7 +885,8 @@ impl UpdateJob {
             .schema()
             .fields_pre_order()
             .filter(|field| field.is_blob() && !field.is_blob_v2())
-            .filter_map(|field| u32::try_from(field.id).ok())
+            .filter(|field| field.id.is_schema())
+            .map(|field| field.id)
             .collect::<HashSet<_>>();
         if !legacy_blob_ids.is_empty() {
             scanner.blob_handling(BlobHandling::SomeBlobsBinary(legacy_blob_ids));

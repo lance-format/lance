@@ -17,7 +17,7 @@ use arrow_array::RecordBatch;
 use datafusion::common::ScalarValue;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_index::IndexType;
@@ -56,7 +56,7 @@ pub struct MemIndexBuildContext<'a> {
     pub schema: &'a LanceSchema,
     /// Field ids of the covered columns, in the order the base-table index
     /// names them.
-    pub field_ids: &'a [i32],
+    pub field_ids: &'a [FieldId],
     /// Those fields' column names, in the same order.
     pub columns: &'a [String],
     /// Most rows the memtable holds before it flushes; 0 while validating.
@@ -69,7 +69,7 @@ pub struct MemIndexBuildContext<'a> {
 
 impl MemIndexBuildContext<'_> {
     /// The single column this index covers, or an error if it covers several.
-    pub fn single_column(&self) -> Result<(&str, i32)> {
+    pub fn single_column(&self) -> Result<(&str, FieldId)> {
         match (self.columns, self.field_ids) {
             ([column], [field_id]) => Ok((column.as_str(), *field_id)),
             _ => Err(Error::invalid_input(format!(
@@ -212,7 +212,7 @@ pub struct ResolvedIndex {
     pub columns: Vec<String>,
     /// Each column's field id, when the plugin resolved them itself; `None`
     /// keeps the base index's ids for its own columns and looks up any other.
-    pub field_ids: Option<Vec<i32>>,
+    pub field_ids: Option<Vec<FieldId>>,
     /// Whatever the plugin needs when it builds an index.
     pub params: Arc<dyn MemIndexParams>,
 }
@@ -233,7 +233,7 @@ impl ResolvedIndex {
     }
 
     /// The field ids the plugin resolved for its columns, in the same order.
-    pub fn with_field_ids(mut self, field_ids: Vec<i32>) -> Self {
+    pub fn with_field_ids(mut self, field_ids: Vec<FieldId>) -> Self {
         self.field_ids = Some(field_ids);
         self
     }
@@ -268,7 +268,7 @@ impl GenerationWrite<'_> {
     pub fn index_metadata(
         &self,
         uuid: Uuid,
-        field_ids: Vec<i32>,
+        field_ids: Vec<FieldId>,
         index_details: prost_types::Any,
         index_version: i32,
     ) -> IndexMetadata {
@@ -605,7 +605,7 @@ pub struct MemIndexSpec {
     /// Index name, matching the base-table index it maintains.
     pub name: String,
     /// Field ids of the covered columns.
-    pub field_ids: Vec<i32>,
+    pub field_ids: Vec<FieldId>,
     /// Those fields' column names.
     pub columns: Vec<String>,
     /// The plugin that builds and answers for it.
@@ -618,7 +618,7 @@ impl MemIndexSpec {
     /// One index over one column, maintained by `plugin` with no parameters.
     pub fn for_plugin(
         name: impl Into<String>,
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column: impl Into<String>,
         plugin: Arc<dyn MemIndexPlugin>,
     ) -> Self {
@@ -628,14 +628,14 @@ impl MemIndexSpec {
     /// One index over one column, with the parameters its plugin builds from.
     pub fn single_column(
         name: impl Into<String>,
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column: impl Into<String>,
         plugin: Arc<dyn MemIndexPlugin>,
         params: Arc<dyn MemIndexParams>,
     ) -> Self {
         Self {
             name: name.into(),
-            field_ids: vec![field_id],
+            field_ids: vec![field_id.into()],
             columns: vec![column.into()],
             plugin,
             params,
@@ -705,7 +705,7 @@ impl MemIndexSpec {
 }
 
 /// Columns and field ids are parallel lists; a plugin indexes them pairwise.
-fn check_column_count(name: &str, columns: &[String], field_ids: &[i32]) -> Result<()> {
+fn check_column_count(name: &str, columns: &[String], field_ids: &[FieldId]) -> Result<()> {
     if columns.len() != field_ids.len() {
         return Err(Error::invalid_input(format!(
             "index '{name}' names {} columns but {} field ids",
@@ -760,7 +760,8 @@ mod tests {
         test_minor_version::set(2);
         let details =
             prost_types::Any::from_msg(&lance_index::pb::VectorIndexDetails::default()).unwrap();
-        let metadata = generation.index_metadata(Uuid::new_v4(), vec![0], details, 1);
+        let metadata =
+            generation.index_metadata(Uuid::new_v4(), vec![FieldId::from(0)], details, 1);
         assert_eq!(metadata.minor_version, 2);
     }
 }

@@ -14,6 +14,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_arrow::*;
 
+use super::FieldId;
 use super::field::{Field, OnTypeMismatch, SchemaCompareOptions};
 use crate::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION_FIELD, ROW_ID,
@@ -38,14 +39,14 @@ pub struct Schema {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FieldRef<'a> {
     /// Reference by field ID
-    ById(i32),
+    ById(FieldId),
     /// Reference by field path (e.g., "struct_field.sub_field")
     ByPath(&'a str),
 }
 
 impl FieldRef<'_> {
     /// Convert this field reference to a field ID by looking it up in the schema.
-    pub fn into_id(self, schema: &Schema) -> Result<i32> {
+    pub fn into_id(self, schema: &Schema) -> Result<FieldId> {
         match self {
             FieldRef::ById(id) => {
                 if schema.field_by_id(id).is_none() {
@@ -67,6 +68,12 @@ impl FieldRef<'_> {
 
 impl From<i32> for FieldRef<'_> {
     fn from(id: i32) -> Self {
+        FieldRef::ById(FieldId::from(id))
+    }
+}
+
+impl<'a> From<FieldId> for FieldRef<'a> {
+    fn from(id: FieldId) -> Self {
         FieldRef::ById(id)
     }
 }
@@ -191,9 +198,9 @@ impl Schema {
         pk_fields.sort_by_key(|f| {
             let pk_position = f.unenforced_primary_key_position.unwrap_or(0);
             if pk_position > 0 {
-                (false, pk_position as i32, f.id)
+                (false, pk_position as i32, f.id.get())
             } else {
-                (true, f.id, f.id)
+                (true, f.id.get(), f.id.get())
             }
         });
 
@@ -449,7 +456,7 @@ impl Schema {
         // Check for duplicate field ids
         let mut seen_ids = HashSet::new();
         for field in self.fields_pre_order() {
-            if field.id < 0 && !row_lineage_ids.contains(&field.id) {
+            if field.id.get() < 0 && !row_lineage_ids.contains(&field.id) {
                 return Err(Error::schema(format!(
                     "Field {} has a negative id {}",
                     field.name, field.id
@@ -656,7 +663,7 @@ impl Schema {
     /// then all children of that field will be included in the projection
     /// regardless of whether their ids were passed. If this is false, then
     /// only the child fields with the passed ids will be included.
-    pub fn project_by_ids(&self, column_ids: &[i32], include_all_children: bool) -> Self {
+    pub fn project_by_ids(&self, column_ids: &[FieldId], include_all_children: bool) -> Self {
         let filtered_fields = self
             .fields
             .iter()
@@ -800,24 +807,24 @@ impl Schema {
     }
 
     // TODO: This is not a public API, change to pub(crate) after refactor is done.
-    pub fn field_id(&self, column: &str) -> Result<i32> {
+    pub fn field_id(&self, column: &str) -> Result<FieldId> {
         self.field(column)
             .map(|f| f.id)
             .ok_or_else(|| Error::schema("Vector column not in schema".to_string()))
     }
 
-    pub fn top_level_field_ids(&self) -> Vec<i32> {
+    pub fn top_level_field_ids(&self) -> Vec<FieldId> {
         self.fields.iter().map(|f| f.id).collect()
     }
 
     // Recursively collect all the field IDs, in pre-order traversal order.
     // TODO: pub(crate)
-    pub fn field_ids(&self) -> Vec<i32> {
+    pub fn field_ids(&self) -> Vec<FieldId> {
         self.fields_pre_order().map(|f| f.id).collect()
     }
 
     /// Get field by its id.
-    pub fn field_by_id_mut(&mut self, id: impl Into<i32>) -> Option<&mut Field> {
+    pub fn field_by_id_mut(&mut self, id: impl Into<FieldId>) -> Option<&mut Field> {
         let id = id.into();
         for field in self.fields.iter_mut() {
             if field.id == id {
@@ -830,7 +837,7 @@ impl Schema {
         None
     }
 
-    pub fn field_by_id(&self, id: impl Into<i32>) -> Option<&Field> {
+    pub fn field_by_id(&self, id: impl Into<FieldId>) -> Option<&Field> {
         let id = id.into();
         for field in self.fields.iter() {
             if field.id == id {
@@ -844,7 +851,7 @@ impl Schema {
     }
 
     /// Get the sequence of fields from the root to the field with the given id.
-    pub fn field_ancestry_by_id(&self, id: i32) -> Option<Vec<&Field>> {
+    pub fn field_ancestry_by_id(&self, id: FieldId) -> Option<Vec<&Field>> {
         // Keep only ancestors and their remaining siblings, rather than copying
         // the whole path for every candidate. Preserve the reverse sibling order.
         let mut ancestors: Vec<(&Field, &[Field])> = Vec::new();
@@ -871,7 +878,7 @@ impl Schema {
         }
     }
 
-    pub fn mut_field_by_id(&mut self, id: impl Into<i32>) -> Option<&mut Field> {
+    pub fn mut_field_by_id(&mut self, id: impl Into<FieldId>) -> Option<&mut Field> {
         let id = id.into();
         for field in self.fields.as_mut_slice() {
             if field.id == id {
@@ -890,7 +897,7 @@ impl Schema {
     /// Note: When working with Datasets, you should prefer `Manifest::max_field_id()`
     /// over this method. This method does not take into account the field IDs
     /// of dropped fields.
-    pub fn max_field_id(&self) -> Option<i32> {
+    pub fn max_field_id(&self) -> Option<FieldId> {
         self.fields.iter().map(|f| f.max_id()).max()
     }
 
@@ -924,7 +931,7 @@ impl Schema {
     ///
     /// Panics when the ID space is exhausted. Prefer [`Self::try_set_field_id`],
     /// which reports the same condition as an error.
-    pub fn set_field_id(&mut self, max_existing_id: Option<i32>) {
+    pub fn set_field_id(&mut self, max_existing_id: Option<FieldId>) {
         self.try_set_field_id(max_existing_id)
             .expect("field ID space is exhausted while assigning field IDs");
     }
@@ -934,12 +941,12 @@ impl Schema {
     /// Existing IDs are preserved. New IDs start after both this schema's
     /// maximum ID and `max_existing_id`.
     /// If allocation fails, discard the partially updated schema.
-    pub fn try_set_field_id(&mut self, max_existing_id: Option<i32>) -> Result<()> {
-        let schema_max_id = self.max_field_id().unwrap_or(-1);
-        let max_existing_id = max_existing_id.unwrap_or(-1);
-        let mut current_id = i64::from(schema_max_id.max(max_existing_id)) + 1;
+    pub fn try_set_field_id(&mut self, max_existing_id: Option<FieldId>) -> Result<()> {
+        let schema_max_id = self.max_field_id().unwrap_or(FieldId::UNASSIGNED);
+        let max_existing_id = max_existing_id.unwrap_or(FieldId::UNASSIGNED);
+        let mut current_id = i64::from(schema_max_id.max(max_existing_id).get()) + 1;
         for field in &mut self.fields {
-            field.try_set_id(-1, &mut current_id)?;
+            field.try_set_id(FieldId::UNASSIGNED, &mut current_id)?;
         }
         Ok(())
     }
@@ -952,7 +959,7 @@ impl Schema {
     pub fn try_assign_new_table_field_ids(&mut self) -> Result<()> {
         self.try_keep_field_ids()?;
         if let Some(max_id) = self.max_field_id()
-            && max_id >= NEW_TABLE_FIELD_ID_LIMIT
+            && max_id.get() >= NEW_TABLE_FIELD_ID_LIMIT
         {
             return Err(Error::invalid_input(format!(
                 "field ID {max_id} is too large for a new table: field IDs must be below \
@@ -978,7 +985,7 @@ impl Schema {
     /// The first assigned ID is one greater than `max_existing_id`. Use this when
     /// every input field must receive a new identity.
     /// If allocation fails, discard the partially updated schema.
-    pub fn try_reassign_field_ids(&mut self, max_existing_id: Option<i32>) -> Result<()> {
+    pub fn try_reassign_field_ids(&mut self, max_existing_id: Option<FieldId>) -> Result<()> {
         self.reset_id();
         self.try_set_field_id(max_existing_id)
     }
@@ -1049,7 +1056,7 @@ impl Schema {
     ///
     /// The result is suitable for SQL parsing. For a human-readable path
     /// (e.g. for display in index metadata), use [`Self::field_path_minimal`].
-    pub fn field_path(&self, field_id: i32) -> Result<String> {
+    pub fn field_path(&self, field_id: FieldId) -> Result<String> {
         self.field_ancestry_by_id(field_id)
             .map(|ancestry| {
                 let field_refs: Vec<&str> = ancestry.iter().map(|f| f.name.as_str()).collect();
@@ -1100,7 +1107,7 @@ impl Schema {
     ///     vec!["parent".to_string(), "child.x".to_string()],
     /// );
     /// ```
-    pub fn field_path_minimal(&self, field_id: i32) -> Result<String> {
+    pub fn field_path_minimal(&self, field_id: FieldId) -> Result<String> {
         self.field_ancestry_by_id(field_id)
             .map(|ancestry| {
                 let field_refs: Vec<&str> = ancestry.iter().map(|f| f.name.as_str()).collect();
@@ -1390,11 +1397,11 @@ pub enum BlobHandling {
     /// Non-blob binary columns will be read as binary
     ///
     /// The set contains the field ids that should be read as binary
-    SomeBlobsBinary(HashSet<u32>),
+    SomeBlobsBinary(HashSet<FieldId>),
     /// Read specific columns as binary and all other binary columns as descriptions
     ///
     /// The set contains the field ids that should be read as binary
-    SomeBinary(HashSet<u32>),
+    SomeBinary(HashSet<FieldId>),
 }
 
 impl BlobHandling {
@@ -1404,7 +1411,7 @@ impl BlobHandling {
         }
         match self {
             Self::AllBinary => true,
-            Self::SomeBlobsBinary(set) | Self::SomeBinary(set) => set.contains(&(field.id as u32)),
+            Self::SomeBlobsBinary(set) | Self::SomeBinary(set) => set.contains(&field.id),
             Self::BlobsDescriptions | Self::AllDescriptions => false,
         }
     }
@@ -1419,8 +1426,8 @@ impl BlobHandling {
             Self::AllBinary => false,
             Self::BlobsDescriptions => field.is_blob(),
             Self::AllDescriptions => true,
-            Self::SomeBlobsBinary(set) => field.is_blob() && !set.contains(&(field.id as u32)),
-            Self::SomeBinary(set) => !set.contains(&(field.id as u32)),
+            Self::SomeBlobsBinary(set) => field.is_blob() && !set.contains(&field.id),
+            Self::SomeBinary(set) => !set.contains(&field.id),
         }
     }
 
@@ -1463,7 +1470,7 @@ impl BlobHandling {
 #[derive(Clone)]
 pub struct Projection {
     base: Arc<dyn Projectable>,
-    pub field_ids: HashSet<i32>,
+    pub field_ids: HashSet<FieldId>,
     pub with_row_id: bool,
     pub with_row_addr: bool,
     pub with_row_last_updated_at_version: bool,
@@ -1595,7 +1602,7 @@ impl Projection {
         self
     }
 
-    fn add_field_children(field_ids: &mut HashSet<i32>, field: &Field) {
+    fn add_field_children(field_ids: &mut HashSet<FieldId>, field: &Field) {
         for child in &field.children {
             field_ids.insert(child.id);
             Self::add_field_children(field_ids, child);
@@ -1677,7 +1684,7 @@ impl Projection {
     }
 
     /// True if the projection selects the given field id
-    pub fn contains_field_id(&self, id: i32) -> bool {
+    pub fn contains_field_id(&self, id: FieldId) -> bool {
         self.field_ids.contains(&id)
     }
 
@@ -1722,7 +1729,7 @@ impl Projection {
     pub fn intersect(mut self, other: &Self) -> Self {
         // Nested projections include their ancestors. Two sibling paths share
         // a struct ID even when they have no projected value in common.
-        fn retain_paths(field: &Field, common: &mut HashSet<i32>) -> bool {
+        fn retain_paths(field: &Field, common: &mut HashSet<FieldId>) -> bool {
             if field.is_leaf() || field.logical_type.is_map() || field.is_blob() {
                 return common.contains(&field.id);
             }
@@ -1763,7 +1770,7 @@ impl Projection {
     /// Will panic if a field in the given schema has a non-negative id and is not in the base schema.
     pub fn union_schema(mut self, other: &Schema) -> Self {
         for field in other.fields_pre_order() {
-            if field.id >= 0 {
+            if field.id.get() >= 0 {
                 self.field_ids.insert(field.id);
             } else if field.name == ROW_ID {
                 self.with_row_id = true;
@@ -1776,7 +1783,7 @@ impl Projection {
             } else {
                 // If a field is not in our schema then it should probably have an id of -1.  If it isn't -1
                 // that probably implies some kind of weird schema mixing is going on and we should panic.
-                debug_assert_eq!(field.id, -1);
+                debug_assert_eq!(field.id, FieldId::UNASSIGNED);
             }
         }
         self
@@ -1872,7 +1879,7 @@ impl Projection {
     /// Will panic if a field in the given schema has a non-negative id and is not in the base schema.
     pub fn subtract_schema(mut self, other: &Schema) -> Self {
         for field in other.fields_pre_order() {
-            if field.id >= 0 {
+            if field.id.get() >= 0 {
                 self.field_ids.remove(&field.id);
             } else if field.name == ROW_ID {
                 self.with_row_id = false;
@@ -1883,7 +1890,7 @@ impl Projection {
             } else if field.name == crate::ROW_CREATED_AT_VERSION {
                 self.with_row_created_at_version = false;
             } else {
-                debug_assert_eq!(field.id, -1);
+                debug_assert_eq!(field.id, FieldId::UNASSIGNED);
             }
         }
         self
@@ -2207,7 +2214,7 @@ mod tests {
             .union_column(format!("{path}.{child}"), OnMissing::Error)
             .unwrap();
         assert_eq!(actual.to_arrow_schema(), expected.to_arrow_schema());
-        assert!(actual.field_ids.iter().all(|id| *id >= 0));
+        assert!(actual.field_ids.iter().all(|id| id.get() >= 0));
 
         for missing in [format!("{path}.missing"), format!("{path}.{child}.missing")] {
             let error = Projection::empty(schema.clone())
@@ -2328,21 +2335,23 @@ mod tests {
         );
         let mut schema = Schema::try_from(&arrow_schema).unwrap();
         let result = if reassign {
-            schema.try_reassign_field_ids(Some(max_existing_id))
+            schema.try_reassign_field_ids(Some(FieldId::from(max_existing_id)))
         } else {
             schema.reset_id();
-            schema.try_set_field_id(Some(max_existing_id))
+            schema.try_set_field_id(Some(FieldId::from(max_existing_id)))
         };
         if succeeds {
             result.unwrap();
             for (i, field) in schema.fields.iter().enumerate() {
                 assert_eq!(
-                    i64::from(field.id),
+                    i64::from(field.id.get()),
                     i64::from(max_existing_id) + 1 + i as i64
                 );
             }
             // An exhausted ID space must still allow schemas with all IDs assigned.
-            schema.try_set_field_id(Some(i32::MAX)).unwrap();
+            schema
+                .try_set_field_id(Some(FieldId::from(i32::MAX)))
+                .unwrap();
         } else {
             let err = result.unwrap_err();
             assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
@@ -2360,7 +2369,7 @@ mod tests {
         )]);
         let mut schema = Schema::try_from(&arrow_schema).unwrap();
         schema.reset_id();
-        schema.set_field_id(Some(i32::MAX));
+        schema.set_field_id(Some(FieldId::from(i32::MAX)));
     }
 
     #[test]
@@ -2527,9 +2536,9 @@ mod tests {
     #[test]
     fn test_validate_top_level_names_without_field_id_lookup() {
         let mut first = Field::new_arrow("first", DataType::Int32, false).unwrap();
-        first.id = 0;
+        first.id = FieldId::from(0);
         let mut second = Field::new_arrow("second", DataType::Int32, false).unwrap();
-        second.id = 0;
+        second.id = FieldId::from(0);
         let schema = Schema {
             fields: vec![first, second],
             metadata: HashMap::new(),
@@ -2632,13 +2641,13 @@ mod tests {
 
     #[test]
     fn test_validate_admits_row_lineage_ids_only_at_top_level() {
-        let uint64_field = |name: &str, id: i32| {
+        let uint64_field = |name: &str, id: FieldId| {
             let mut field = Field::new_arrow(name, DataType::UInt64, false).unwrap();
             field.id = id;
             field
         };
         let mut key = Field::new_arrow("i", DataType::Int32, false).unwrap();
-        key.id = 0;
+        key.id = FieldId::from(0);
 
         // A hidden lineage column: top-level, under its own name's reserved id.
         let schema = Schema {
@@ -2670,7 +2679,7 @@ mod tests {
             true,
         )
         .unwrap();
-        parent.id = 1;
+        parent.id = FieldId::from(1);
         parent.children[0].id = crate::ROW_CREATED_AT_VERSION_FIELD_ID;
         let schema = Schema {
             fields: vec![key, parent],
@@ -2850,7 +2859,7 @@ mod tests {
         ]);
         let mut schema = Schema::try_from(&arrow_schema).unwrap();
         schema.set_field_id(None);
-        let projected = schema.project_by_ids(&[2, 4, 5], true);
+        let projected = schema.project_by_ids(&[2, 4, 5].map(FieldId::from), true);
 
         let expected_arrow_schema = ArrowSchema::new(vec![
             ArrowField::new(
@@ -2865,7 +2874,7 @@ mod tests {
         ]);
         assert_eq!(ArrowSchema::from(&projected), expected_arrow_schema);
 
-        let projected = schema.project_by_ids(&[2], true);
+        let projected = schema.project_by_ids(&[FieldId::from(2)], true);
         let expected_arrow_schema = ArrowSchema::new(vec![ArrowField::new(
             "b",
             DataType::Struct(ArrowFields::from(vec![ArrowField::new(
@@ -2877,7 +2886,7 @@ mod tests {
         )]);
         assert_eq!(ArrowSchema::from(&projected), expected_arrow_schema);
 
-        let projected = schema.project_by_ids(&[1], true);
+        let projected = schema.project_by_ids(&[FieldId::from(1)], true);
         let expected_arrow_schema = ArrowSchema::new(vec![ArrowField::new(
             "b",
             DataType::Struct(ArrowFields::from(vec![
@@ -2889,7 +2898,7 @@ mod tests {
         )]);
         assert_eq!(ArrowSchema::from(&projected), expected_arrow_schema);
 
-        let projected = schema.project_by_ids(&[1, 2], false);
+        let projected = schema.project_by_ids(&[1, 2].map(FieldId::from), false);
         let expected_arrow_schema = ArrowSchema::new(vec![ArrowField::new(
             "b",
             DataType::Struct(ArrowFields::from(vec![ArrowField::new(
@@ -3220,7 +3229,8 @@ mod tests {
         )]);
         let schema_with_list_struct = Schema::try_from(&schema_with_list_struct).unwrap();
 
-        let with_missing_field = schema_with_list_struct.project_by_ids(&[1, 3], false);
+        let with_missing_field =
+            schema_with_list_struct.project_by_ids(&[1, 3].map(FieldId::from), false);
         let intersection = schema_with_list_struct
             .intersection_ignore_types(&with_missing_field)
             .unwrap();
@@ -3246,7 +3256,8 @@ mod tests {
         let schema_with_large_list_struct =
             Schema::try_from(&schema_with_large_list_struct).unwrap();
 
-        let with_missing_field = schema_with_large_list_struct.project_by_ids(&[1, 3], false);
+        let with_missing_field =
+            schema_with_large_list_struct.project_by_ids(&[1, 3].map(FieldId::from), false);
         let intersection = schema_with_large_list_struct
             .intersection_ignore_types(&with_missing_field)
             .unwrap();
@@ -3280,7 +3291,7 @@ mod tests {
         ]);
         let schema = Schema::try_from(&arrow_schema).unwrap();
 
-        assert_eq!(schema.max_field_id(), Some(5));
+        assert_eq!(schema.max_field_id(), Some(FieldId::from(5)));
 
         let to_merged_arrow_schema = ArrowSchema::new(vec![
             ArrowField::new("d", DataType::Int32, false),
@@ -3288,24 +3299,24 @@ mod tests {
         ]);
         let to_merged = Schema::try_from(&to_merged_arrow_schema).unwrap();
         // It is already assigned with field ids.
-        assert_eq!(to_merged.max_field_id(), Some(1));
+        assert_eq!(to_merged.max_field_id(), Some(FieldId::from(1)));
 
         let mut merged = schema.merge(&to_merged).unwrap();
-        assert_eq!(merged.max_field_id(), Some(5));
+        assert_eq!(merged.max_field_id(), Some(FieldId::from(5)));
 
         let field = merged.field("d").unwrap();
-        assert_eq!(field.id, -1);
+        assert_eq!(field.id, FieldId::UNASSIGNED);
         let field = merged.field("e").unwrap();
-        assert_eq!(field.id, -1);
+        assert_eq!(field.id, FieldId::UNASSIGNED);
 
         // Need to explicitly assign field ids. Testing we can pass a larger
         // field id to set_field_id.
-        merged.set_field_id(Some(7));
+        merged.set_field_id(Some(FieldId::from(7)));
         let field = merged.field("d").unwrap();
-        assert_eq!(field.id, 8);
+        assert_eq!(field.id, FieldId::from(8));
         let field = merged.field("e").unwrap();
-        assert_eq!(field.id, 9);
-        assert_eq!(merged.max_field_id(), Some(9));
+        assert_eq!(field.id, FieldId::from(9));
+        assert_eq!(merged.max_field_id(), Some(FieldId::from(9)));
     }
 
     #[test]
@@ -3366,7 +3377,7 @@ mod tests {
 
         let ids: Vec<(&str, i32)> = schema
             .fields_pre_order()
-            .map(|field| (field.name.as_str(), field.id))
+            .map(|field| (field.name.as_str(), field.id.get()))
             .collect();
         assert_eq!(ids, vec![("a", 0), ("s", 3), ("x", 7), ("y", 8), ("b", 9)]);
     }
@@ -3382,7 +3393,7 @@ mod tests {
             .collect();
         let mut schema = Schema::try_from(&ArrowSchema::new(fields)).unwrap();
         for (field, id) in schema.fields.iter_mut().zip(ids) {
-            field.id = id;
+            field.id = FieldId::from(id);
         }
         assert!(schema.try_assign_new_table_field_ids().is_err());
     }
@@ -3404,7 +3415,7 @@ mod tests {
         ]);
         let schema = Schema::try_from(&arrow_schema).unwrap();
 
-        assert_eq!(schema.max_field_id(), Some(5));
+        assert_eq!(schema.max_field_id(), Some(FieldId::from(5)));
 
         let to_merged_arrow_schema = ArrowSchema::new(vec![
             ArrowField::new("d", DataType::Int32, false).with_metadata(HashMap::from([(
@@ -3418,12 +3429,12 @@ mod tests {
         ]);
         let mut merged = schema.merge(&to_merged_arrow_schema).unwrap();
         merged.set_field_id(None);
-        assert_eq!(merged.max_field_id(), Some(7));
+        assert_eq!(merged.max_field_id(), Some(FieldId::from(7)));
 
         let field = merged.field("d").unwrap();
-        assert_eq!(field.id, 6);
+        assert_eq!(field.id, FieldId::from(6));
         let field = merged.field("e").unwrap();
-        assert_eq!(field.id, 7);
+        assert_eq!(field.id, FieldId::from(7));
     }
 
     #[test]
@@ -3486,8 +3497,8 @@ mod tests {
             .unwrap()
             .child_mut("f22")
             .unwrap()
-            .id = 4;
-        expected_schema.fields[0].child_mut("f2").unwrap().id = 3;
+            .id = FieldId::from(4);
+        expected_schema.fields[0].child_mut("f2").unwrap().id = FieldId::from(3);
 
         let mut result = schema1.merge(&schema2).unwrap();
         result.set_field_id(None);
@@ -3525,64 +3536,83 @@ mod tests {
             (4, vec!["b", "f3"]),
             (5, vec!["c"]),
         ] {
-            let path = schema.field_ancestry_by_id(id).unwrap();
+            let path = schema.field_ancestry_by_id(FieldId::from(id)).unwrap();
             assert_eq!(
                 path.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
                 names
             );
             assert!(std::ptr::eq(
                 *path.last().unwrap(),
-                schema.field_by_id(id).unwrap()
+                schema.field_by_id(FieldId::from(id)).unwrap()
             ));
         }
-        assert!(schema.field_ancestry_by_id(-1).is_none());
-        assert!(Schema::default().field_ancestry_by_id(0).is_none());
+        assert!(schema.field_ancestry_by_id(FieldId::UNASSIGNED).is_none());
+        assert!(
+            Schema::default()
+                .field_ancestry_by_id(FieldId::from(0))
+                .is_none()
+        );
     }
 
     #[test]
     fn test_field_ancestry_backtracking_and_duplicate_ids() {
         let mut root =
             Field::new_arrow("root", DataType::Struct(Default::default()), true).unwrap();
-        root.id = 0;
+        root.id = FieldId::from(0);
         let mut left = Field::new_arrow("left", DataType::Int32, true).unwrap();
-        left.id = 1;
+        left.id = FieldId::from(1);
         let mut right =
             Field::new_arrow("right", DataType::Struct(Default::default()), true).unwrap();
-        right.id = 2;
+        right.id = FieldId::from(2);
         let mut leaf = Field::new_arrow("leaf", DataType::Int32, true).unwrap();
-        leaf.id = 3;
+        leaf.id = FieldId::from(3);
         right.children.push(leaf);
         root.children = vec![left, right];
         let mut schema = Schema {
             fields: vec![root],
             ..Default::default()
         };
-        let path = schema.field_ancestry_by_id(3).unwrap();
+        let path = schema.field_ancestry_by_id(FieldId::from(3)).unwrap();
         assert_eq!(
             path.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
             ["root", "right", "leaf"]
         );
-        let path = schema.field_ancestry_by_id(1).unwrap();
+        let path = schema.field_ancestry_by_id(FieldId::from(1)).unwrap();
         assert_eq!(
             path.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
             ["root", "left"]
         );
-        assert!(schema.field_ancestry_by_id(4).is_none());
+        assert!(schema.field_ancestry_by_id(FieldId::from(4)).is_none());
 
         // Preserve the original traversal's first match, even on unvalidated schemas.
-        schema.fields[0].children[1].children[0].id = 1;
+        schema.fields[0].children[1].children[0].id = FieldId::from(1);
         assert_eq!(
-            schema.field_ancestry_by_id(1).unwrap().last().unwrap().name,
+            schema
+                .field_ancestry_by_id(FieldId::from(1))
+                .unwrap()
+                .last()
+                .unwrap()
+                .name,
             "leaf"
         );
-        schema.fields[0].children[1].id = 1;
+        schema.fields[0].children[1].id = FieldId::from(1);
         assert_eq!(
-            schema.field_ancestry_by_id(1).unwrap().last().unwrap().name,
+            schema
+                .field_ancestry_by_id(FieldId::from(1))
+                .unwrap()
+                .last()
+                .unwrap()
+                .name,
             "right"
         );
-        schema.fields[0].id = 1;
+        schema.fields[0].id = FieldId::from(1);
         assert_eq!(
-            schema.field_ancestry_by_id(1).unwrap().last().unwrap().name,
+            schema
+                .field_ancestry_by_id(FieldId::from(1))
+                .unwrap()
+                .last()
+                .unwrap()
+                .name,
             "root"
         );
     }

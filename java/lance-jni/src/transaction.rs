@@ -30,8 +30,8 @@ use lance::table::format::key_existence::{FilterType, KeyExistenceFilter};
 use lance::table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance::table::format::{ClusteringDefinition, DataFile, Fragment, IndexFile, IndexMetadata};
 use lance_core::Error as LanceError;
-use lance_core::datatypes::Field;
 use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{Field, FieldId};
 use lance_file::version::{LanceFileVersion, V2_FORMAT_2_0, V2_FORMAT_2_1, V2_FORMAT_2_2};
 use lance_io::storage::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
 use lance_select::RowAddrTreeMap;
@@ -380,7 +380,14 @@ fn key_existence_filter_into_java<'a>(
     env: &mut JNIEnv<'a>,
     filter: &KeyExistenceFilter,
 ) -> Result<JObject<'a>> {
-    let field_ids = JLance(filter.field_ids.clone()).into_java(env)?;
+    let field_ids = JLance(
+        filter
+            .field_ids
+            .iter()
+            .map(|id| id.get())
+            .collect::<Vec<_>>(),
+    )
+    .into_java(env)?;
     match &filter.filter {
         FilterType::ExactSet(hashes) => {
             let hashes = JLance(hashes.iter().map(|hash| *hash as i64).collect::<Vec<_>>())
@@ -506,7 +513,10 @@ fn key_existence_filter_from_java(
             )));
         }
     };
-    Ok(KeyExistenceFilter { field_ids, filter })
+    Ok(KeyExistenceFilter {
+        field_ids: field_ids.into_iter().map(FieldId::from).collect(),
+        filter,
+    })
 }
 
 fn serialize_bitmap(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
@@ -757,8 +767,8 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
 
         Ok(IndexMetadata {
             uuid,
-            fields,
-            covering_fields,
+            fields: fields.into_iter().map(FieldId::from).collect(),
+            covering_fields: covering_fields.into_iter().map(FieldId::from).collect(),
             name,
             dataset_version,
             fragment_bitmap,
@@ -1094,9 +1104,20 @@ fn convert_to_java_operation_inner<'local>(
                 export_unsigned_longs(env, &removed_fragment_ids, "update.removedFragmentIds")?;
             let updated_fragments_obj = export_vec(env, &updated_fragments)?;
             let new_fragments_obj = export_vec(env, &new_fragments)?;
-            let fields_modified = JLance(fields_modified.clone()).into_java(env)?;
-            let fields_for_preserving_frag_bitmap =
-                JLance(fields_for_preserving_frag_bitmap.clone()).into_java(env)?;
+            let fields_modified = JLance(
+                fields_modified
+                    .iter()
+                    .map(|id| id.get() as u32)
+                    .collect::<Vec<_>>(),
+            )
+            .into_java(env)?;
+            let fields_for_preserving_frag_bitmap = JLance(
+                fields_for_preserving_frag_bitmap
+                    .iter()
+                    .map(|id| id.get() as u32)
+                    .collect::<Vec<_>>(),
+            )
+            .into_java(env)?;
             let update_mode = match update_mode {
                 Some(update_mode) => update_mode.into_java(env),
                 None => Ok(JObject::null()),
@@ -1232,8 +1253,11 @@ fn convert_to_java_operation_inner<'local>(
                 let map = JMap::from_env(env, &java_map)?;
 
                 for (field_id, update_map) in field_metadata_updates {
-                    let java_field_id =
-                        env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(field_id)])?;
+                    let java_field_id = env.new_object(
+                        "java/lang/Integer",
+                        "(I)V",
+                        &[JValue::Int(field_id.get())],
+                    )?;
 
                     let update_map_obj = export_update_map(env, &Some(update_map.clone()))?;
                     map.put(env, &java_field_id, &update_map_obj)?;
@@ -1719,7 +1743,7 @@ fn convert_to_rust_transaction(
 
 struct ConvertedSchema {
     schema: LanceSchema,
-    field_id_remap: HashMap<i32, i32>,
+    field_id_remap: HashMap<FieldId, FieldId>,
 }
 
 fn convert_arrow_schema(
@@ -1757,14 +1781,15 @@ fn convert_arrow_schema(
     let schema = LanceSchema::from_arrow_schema(
         arrow_schema,
         Some(manifest.schema.clone()),
-        Some(manifest.max_field_id()),
+        Some(manifest.max_field_id().get()),
     )?;
 
     let field_id_remap = original_schema
         .fields_pre_order()
         .zip(schema.fields_pre_order())
         .filter_map(|(original, canonical)| {
-            (original.id >= 0 && original.id != canonical.id).then_some((original.id, canonical.id))
+            (original.id.is_schema() && original.id != canonical.id)
+                .then_some((original.id, canonical.id))
         })
         .collect();
     Ok(ConvertedSchema {
@@ -1813,28 +1838,29 @@ type DataFileIdentity = (Option<u32>, String);
 /// file is staged on its own.
 fn remap_fragment_field_ids(
     fragments: &mut [Fragment],
-    field_id_remap: &HashMap<i32, i32>,
+    field_id_remap: &HashMap<FieldId, FieldId>,
     retained_files: &HashSet<DataFileIdentity>,
 ) -> Result<()> {
     if field_id_remap.is_empty() {
         return Ok(());
     }
     let identity = |file: &DataFile| (file.base_id, file.path.clone());
-    let remapped = |fields: &[i32]| -> Vec<i32> {
+    let remapped = |fields: &[FieldId]| -> Vec<FieldId> {
         fields
             .iter()
             .map(|id| *field_id_remap.get(id).unwrap_or(id))
             .collect()
     };
-    let dataset_ids: HashSet<i32> = field_id_remap.values().copied().collect();
-    let only_dataset = |id: &i32| dataset_ids.contains(id) && !field_id_remap.contains_key(id);
-    let only_positional = |id: &i32| field_id_remap.contains_key(id) && !dataset_ids.contains(id);
+    let dataset_ids: HashSet<FieldId> = field_id_remap.values().copied().collect();
+    let only_dataset = |id: &FieldId| dataset_ids.contains(id) && !field_id_remap.contains_key(id);
+    let only_positional =
+        |id: &FieldId| field_id_remap.contains_key(id) && !dataset_ids.contains(id);
 
     for fragment in fragments {
         // Overlay files repeat columns of the data files, so they are left out
         // of the comparison between files.
         let data_files: HashSet<_> = fragment.files.iter().map(identity).collect();
-        let mut stored_ids: HashSet<i32> = fragment
+        let mut stored_ids: HashSet<FieldId> = fragment
             .files
             .iter()
             .filter(|file| retained_files.contains(&identity(file)))
@@ -1851,7 +1877,7 @@ fn remap_fragment_field_ids(
             for file in pending {
                 let is_data_file = data_files.contains(&identity(file));
                 let is_stored =
-                    |ids: &[i32]| is_data_file && ids.iter().any(|id| stored_ids.contains(id));
+                    |ids: &[FieldId]| is_data_file && ids.iter().any(|id| stored_ids.contains(id));
                 let fields = remapped(&file.fields);
                 let positional =
                     if fields[..] == file.fields[..] || file.fields.iter().any(only_dataset) {
@@ -1874,7 +1900,7 @@ fn remap_fragment_field_ids(
                     }
                 }
                 if is_data_file {
-                    stored_ids.extend(file.fields.iter().filter(|id| **id >= 0));
+                    stored_ids.extend(file.fields.iter().filter(|id| id.is_schema()));
                 }
             }
             pending = undecided;
@@ -1936,17 +1962,18 @@ impl SchemaExt for LanceSchema {
         if let Some(base_schema) = &base_schema {
             for field in self.fields.iter_mut() {
                 if let Some(base_field) = base_schema.field(&field.name) {
-                    field.set_field_id_from_field(-1, base_field)?;
+                    field.set_field_id_from_field(FieldId::UNASSIGNED, base_field)?;
                 }
             }
         };
 
         // Set id from max_id
         let max_id = base_schema
-            .map(|s| s.max_field_id().unwrap_or(-1))
+            .and_then(|s| s.max_field_id())
+            .map(|id| id.get())
             .unwrap_or(-1);
         let max_id = max_id.max(max_existing_id.unwrap_or(-1));
-        self.try_set_field_id(Some(max_id))?;
+        self.try_set_field_id(Some(FieldId::from(max_id)))?;
         Ok(())
     }
 
@@ -1975,7 +2002,7 @@ trait FieldExt {
     /// Recursively set field ID and parent ID for this field and all its children.
     fn set_field_id_from_field(
         &mut self,
-        parent_id: i32,
+        parent_id: FieldId,
         base_field: &Field,
     ) -> lance_core::Result<()>;
 }
@@ -1983,7 +2010,7 @@ trait FieldExt {
 impl FieldExt for Field {
     fn set_field_id_from_field(
         &mut self,
-        parent_id: i32,
+        parent_id: FieldId,
         base_field: &Field,
     ) -> lance_core::Result<()> {
         self.parent_id = parent_id;
@@ -2002,7 +2029,7 @@ impl FieldExt for Field {
             ));
         }
 
-        if self.id < 0 {
+        if self.id.get() < 0 {
             // use id from base
             self.id = base_field.id;
         }
@@ -2129,7 +2156,7 @@ fn convert_to_rust_operation(
                     while let Some((key, value)) = iter.next(env)? {
                         let field_id = env.call_method(&key, "intValue", "()I", &[])?.i()?;
                         if let Some(update_map) = extract_update_map(env, &value)? {
-                            field_metadata_updates.insert(field_id, update_map);
+                            field_metadata_updates.insert(FieldId::from(field_id), update_map);
                         }
                     }
                     Ok::<(), Error>(())
@@ -2259,13 +2286,19 @@ fn convert_to_rust_operation(
                 java_operation,
                 "fieldsModified",
                 "update.fieldsModified",
-            )?;
+            )?
+            .into_iter()
+            .map(|id| FieldId::from(id as i32))
+            .collect::<Vec<_>>();
             let fields_for_preserving_frag_bitmap = import_field_ids(
                 env,
                 java_operation,
                 "fieldsForPreservingFragBitmap",
                 "update.fieldsForPreservingFragBitmap",
-            )?;
+            )?
+            .into_iter()
+            .map(|id| FieldId::from(id as i32))
+            .collect::<Vec<_>>();
 
             let update_mode: Option<UpdateMode> =
                 env.get_optional_from_method(java_operation, "updateMode", |env, update_mode| {
@@ -2807,7 +2840,7 @@ mod tests {
     #[test]
     fn legacy_java_schema_conversion_preserves_arrow_field_ids() {
         let mut base = Field::new_arrow("a", ArrowDataType::Int32, false).unwrap();
-        base.id = 0;
+        base.id = FieldId::from(0);
         let base_schema = LanceSchema {
             fields: vec![base],
             metadata: HashMap::new(),
@@ -2826,14 +2859,14 @@ mod tests {
         let schema =
             LanceSchema::from_arrow_schema(&arrow_schema, Some(base_schema), Some(0)).unwrap();
 
-        assert_eq!(schema.field("a").unwrap().id, 5);
-        assert_eq!(schema.field("b").unwrap().id, 9);
+        assert_eq!(schema.field("a").unwrap().id, FieldId::from(5));
+        assert_eq!(schema.field("b").unwrap().id, FieldId::from(9));
     }
 
     #[test]
     fn non_reusable_java_schema_conversion_preserves_unassigned_ids() {
         let mut base = Field::new_arrow("a", ArrowDataType::Int32, false).unwrap();
-        base.id = 0;
+        base.id = FieldId::from(0);
         let base_schema = LanceSchema {
             fields: vec![base],
             metadata: HashMap::new(),
@@ -2855,7 +2888,7 @@ mod tests {
         } = convert_arrow_schema(&arrow_schema, Some(&manifest), "Project").unwrap();
 
         assert!(schema.metadata.is_empty());
-        assert_eq!(schema.field("a").unwrap().id, -1);
+        assert_eq!(schema.field("a").unwrap().id, FieldId::UNASSIGNED);
         assert!(field_id_remap.is_empty());
     }
 
@@ -2882,7 +2915,10 @@ mod tests {
         );
         manifest.activate_non_reusable_field_ids();
         let converted = convert_arrow_schema(&arrow_schema, Some(&manifest), "Project").unwrap();
-        assert_eq!(converted.schema.field("renamed").unwrap().id, 0);
+        assert_eq!(
+            converted.schema.field("renamed").unwrap().id,
+            FieldId::from(0)
+        );
         assert_eq!(converted.schema.metadata, metadata);
         assert!(converted.field_id_remap.is_empty());
     }
@@ -2890,7 +2926,7 @@ mod tests {
     #[test]
     fn legacy_java_overwrite_allows_type_replacement() {
         let mut base = Field::new_arrow("a", ArrowDataType::Int32, false).unwrap();
-        base.id = 0;
+        base.id = FieldId::from(0);
         let base_schema = LanceSchema {
             fields: vec![base],
             metadata: HashMap::new(),
@@ -2976,7 +3012,7 @@ mod tests {
         if positional_ids {
             // The new columns follow `b` and `c`.
             let new_file = fragment.files.last_mut().unwrap();
-            new_file.fields = (2..2 + num_new_columns as i32).collect::<Vec<_>>().into();
+            new_file.fields = (2..2 + num_new_columns as i32).map(FieldId::from).collect();
         }
 
         let manifest = dataset.manifest();
@@ -3077,7 +3113,10 @@ mod tests {
             }
         };
         let (only_d, _) = add(&fragments[0], vec![("d", vec![Some(10), Some(20)])]).await;
-        assert_eq!(only_d.files.last().unwrap().fields.as_ref(), &[3]);
+        assert_eq!(
+            only_d.files.last().unwrap().fields.as_ref(),
+            &[FieldId::from(3)]
+        );
         let (mut d_and_e, merged_schema) = add(
             &fragments[1],
             vec![
@@ -3087,7 +3126,7 @@ mod tests {
         )
         .await;
         // Positional IDs: `d` and `e` follow `b` and `c`.
-        d_and_e.files.last_mut().unwrap().fields = vec![2, 3].into();
+        d_and_e.files.last_mut().unwrap().fields = [FieldId::from(2), FieldId::from(3)].into();
 
         let manifest = dataset.manifest();
         let ConvertedSchema {
@@ -3156,6 +3195,7 @@ mod tests {
         let data_file = |path: String, fields: Vec<i32>| {
             let columns = (0..fields.len() as i32).collect();
             let version = lance_file::version::ConcreteFileVersion::V2_2;
+            let fields = fields.into_iter().map(FieldId::from).collect();
             DataFile::new(path, fields, columns, version, None, None)
         };
         let mut retained_files = HashSet::new();
@@ -3171,7 +3211,10 @@ mod tests {
             }
             fragments.push(fragment);
         }
-        let remap = HashMap::from([(0, 1), (1, 2), (2, 3), (3, 4)]);
+        let remap = HashMap::from(
+            [(0, 1), (1, 2), (2, 3), (3, 4)]
+                .map(|(pos, id)| (FieldId::from(pos), FieldId::from(id))),
+        );
 
         let result = remap_fragment_field_ids(&mut fragments, &remap, &retained_files);
         let expected = match expected {
@@ -3190,9 +3233,15 @@ mod tests {
         };
         result.unwrap();
         for (fragment, expected) in fragments.iter().zip(expected) {
-            assert_eq!(fragment.files[0].fields.as_ref(), &[1, 2]);
+            assert_eq!(
+                fragment.files[0].fields.as_ref(),
+                &[FieldId::from(1), FieldId::from(2)]
+            );
             let new_files = &fragment.files[1..];
-            let fields: Vec<_> = new_files.iter().map(|file| file.fields.to_vec()).collect();
+            let fields: Vec<_> = new_files
+                .iter()
+                .map(|file| file.fields.iter().map(|id| id.get()).collect::<Vec<_>>())
+                .collect();
             assert_eq!(fields, expected);
         }
     }
@@ -3201,9 +3250,9 @@ mod tests {
     fn test_create_schema_from_arrow() {
         // base_schema has an existing field id
         let mut base_a = Field::new_arrow("a", ArrowDataType::Int32, false).unwrap();
-        base_a.set_id(-1, &mut 10);
+        base_a.set_id(FieldId::UNASSIGNED, &mut 10);
         let mut base_b = Field::new_arrow("b", ArrowDataType::Int32, false).unwrap();
-        base_b.set_id(-1, &mut 11);
+        base_b.set_id(FieldId::UNASSIGNED, &mut 11);
 
         // base struct: s{x,y}
         let mut base_s = Field::try_from(&ArrowField::new(
@@ -3215,11 +3264,11 @@ mod tests {
             false,
         ))
         .unwrap();
-        base_s.set_id(-1, &mut 20);
+        base_s.set_id(FieldId::UNASSIGNED, &mut 20);
         let base_s_x = base_s.children.iter_mut().find(|c| c.name == "x").unwrap();
-        base_s_x.set_id(20, &mut 21);
+        base_s_x.set_id(FieldId::from(20), &mut 21);
         let base_s_y = base_s.children.iter_mut().find(|c| c.name == "y").unwrap();
-        base_s_y.set_id(20, &mut 22);
+        base_s_y.set_id(FieldId::from(20), &mut 22);
 
         // base list: l<item>
         let mut base_l = Field::try_from(&ArrowField::new(
@@ -3232,13 +3281,13 @@ mod tests {
             true,
         ))
         .unwrap();
-        base_l.set_id(-1, &mut 30);
+        base_l.set_id(FieldId::UNASSIGNED, &mut 30);
         let base_l_item = base_l
             .children
             .iter_mut()
             .find(|c| c.name == "item")
             .unwrap();
-        base_l_item.set_id(30, &mut 31);
+        base_l_item.set_id(FieldId::from(30), &mut 31);
 
         // base map: m<entries{key,value}>
         let base_map_entries = ArrowField::new(
@@ -3255,28 +3304,28 @@ mod tests {
             true,
         ))
         .unwrap();
-        base_m.set_id(-1, &mut 40);
+        base_m.set_id(FieldId::UNASSIGNED, &mut 40);
 
         let base_m_entries = base_m
             .children
             .iter_mut()
             .find(|c| c.name == "entries")
             .unwrap();
-        base_m_entries.set_id(40, &mut 41);
+        base_m_entries.set_id(FieldId::from(40), &mut 41);
 
         let base_m_key = base_m_entries
             .children
             .iter_mut()
             .find(|c| c.name == "key")
             .unwrap();
-        base_m_key.set_id(41, &mut 42);
+        base_m_key.set_id(FieldId::from(41), &mut 42);
 
         let base_m_val = base_m_entries
             .children
             .iter_mut()
             .find(|c| c.name == "value")
             .unwrap();
-        base_m_val.set_id(41, &mut 43);
+        base_m_val.set_id(FieldId::from(41), &mut 43);
 
         let base_schema = LanceSchema {
             fields: vec![base_a, base_b, base_s, base_l, base_m],
@@ -3383,58 +3432,58 @@ mod tests {
 
         // 1. Manually specified field id
         let got_a = schema.field("a").unwrap();
-        assert_eq!(got_a.id, 5);
+        assert_eq!(got_a.id, FieldId::from(5));
         assert!(!got_a.metadata.contains_key(LANCE_FIELD_ID_KEY));
 
         // 2. Inherit field id + metadata from base_schema (field b)
         let got_b = schema.field("b").unwrap();
-        assert_eq!(got_b.id, 11);
+        assert_eq!(got_b.id, FieldId::from(11));
 
         // 3. Assign a new field id using max_field_id (field c)
         let got_c = schema.field("c").unwrap();
-        assert_eq!(got_c.id, 101);
+        assert_eq!(got_c.id, FieldId::from(101));
 
         // 4. struct: parent+child(x) manual, child(y) inherit, child(z) max_field_id
         let got_s = schema.field("s").unwrap();
-        assert_eq!(got_s.id, 50);
+        assert_eq!(got_s.id, FieldId::from(50));
         let got_sx = schema.field("s.x").unwrap();
-        assert_eq!(got_sx.id, 51);
+        assert_eq!(got_sx.id, FieldId::from(51));
         let got_sy = schema.field("s.y").unwrap();
-        assert_eq!(got_sy.id, 22);
+        assert_eq!(got_sy.id, FieldId::from(22));
         let got_sz = schema.field("s.z").unwrap();
-        assert_eq!(got_sz.id, 102);
+        assert_eq!(got_sz.id, FieldId::from(102));
 
         // 5. list l: parent manual, item inherit
         let got_l = schema.field("l").unwrap();
-        assert_eq!(got_l.id, 60);
+        assert_eq!(got_l.id, FieldId::from(60));
         let got_li = schema.field("l.item").unwrap();
-        assert_eq!(got_li.id, 31);
+        assert_eq!(got_li.id, FieldId::from(31));
 
         // 6. list l2: parent manual, item max_field_id
         let got_l2 = schema.field("l2").unwrap();
-        assert_eq!(got_l2.id, 61);
+        assert_eq!(got_l2.id, FieldId::from(61));
         let got_l2i = schema.field("l2.item").unwrap();
-        assert_eq!(got_l2i.id, 103);
+        assert_eq!(got_l2i.id, FieldId::from(103));
 
         // 7. map m: parent manual, entries/key/value inherit
         let got_m = schema.field("m").unwrap();
-        assert_eq!(got_m.id, 70);
+        assert_eq!(got_m.id, FieldId::from(70));
         let got_me = schema.field("m.entries").unwrap();
-        assert_eq!(got_me.id, 41);
+        assert_eq!(got_me.id, FieldId::from(41));
         let got_mk = schema.field("m.entries.key").unwrap();
-        assert_eq!(got_mk.id, 42);
+        assert_eq!(got_mk.id, FieldId::from(42));
         let got_mv = schema.field("m.entries.value").unwrap();
-        assert_eq!(got_mv.id, 43);
+        assert_eq!(got_mv.id, FieldId::from(43));
 
         // 8. map m2: parent manual, entries/key/value max_field_id
         let got_m2 = schema.field("m2").unwrap();
-        assert_eq!(got_m2.id, 71);
+        assert_eq!(got_m2.id, FieldId::from(71));
         let got_m2e = schema.field("m2.entries").unwrap();
-        assert_eq!(got_m2e.id, 104);
+        assert_eq!(got_m2e.id, FieldId::from(104));
         let got_m2k = schema.field("m2.entries.key").unwrap();
-        assert_eq!(got_m2k.id, 105);
+        assert_eq!(got_m2k.id, FieldId::from(105));
         let got_m2v = schema.field("m2.entries.value").unwrap();
-        assert_eq!(got_m2v.id, 106);
+        assert_eq!(got_m2v.id, FieldId::from(106));
 
         // 9. Schema metadata: when new_schema.metadata is non-empty, use new_schema metadata
         assert_eq!(

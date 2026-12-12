@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::prelude::Expr;
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 use lance_file::version::LanceFileVersion;
 use lance_table::format::{Fragment, RowIdMeta};
 use lance_table::rowids::read_row_ids;
@@ -63,7 +63,7 @@ impl<'a> StagedUpdateBuilder<'a> {
             .builder
             .condition()
             .is_some_and(|expr| super::predicate_fence_fields(target.schema(), expr).1);
-        let read_field_ids: Vec<i32> = target
+        let read_field_ids: Vec<FieldId> = target
             .schema()
             .fields
             .iter()

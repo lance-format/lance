@@ -26,6 +26,7 @@ use lance_arrow::iter_str_array;
 use lance_arrow::json::JsonEncoding;
 use lance_bitpacking::{BitPacker, BitPacker4x};
 use lance_core::cache::LanceCache;
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::error::LanceOptionExt;
 use lance_core::utils::address::RowAddress;
@@ -2355,11 +2356,16 @@ async fn write_remapped_docs(
             "FTS remap document and posting populations differ",
         ));
     }
-    let declared = super::covering_document_fields(reader.schema(), fields).unwrap_or_default();
+    let declared_ids = fields
+        .iter()
+        .map(|id| FieldId::from(*id))
+        .collect::<Vec<_>>();
+    let declared =
+        super::covering_document_fields(reader.schema(), &declared_ids).unwrap_or_default();
     let mut out_fields = docs.schema().fields.to_vec();
     let mut present = Vec::new();
     let mut names = Vec::new();
-    for id in fields {
+    for id in &declared_ids {
         if let Some(&field) = declared.get(id) {
             out_fields.push(Arc::new(arrow_schema::Field::from(field)));
             present.push(id.to_string());

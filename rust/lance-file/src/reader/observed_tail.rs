@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_core::datatypes::FieldId;
 use lance_encoding::encodings::logical::primitive::MiniBlockScheduler;
 
 // Ranges are checked against this one completed read. A missing byte always
@@ -31,12 +32,12 @@ impl FileReader {
     pub fn utf8_width_from_tail(
         bytes: &Bytes,
         file_len: u64,
-        field_id: i32,
+        field_id: FieldId,
         column: u32,
         rows: usize,
         limit: usize,
     ) -> Option<bool> {
-        if rows == 0 || rows > bytes.len() / 4 {
+        if !field_id.is_schema() || rows == 0 || rows > bytes.len() / 4 {
             return None;
         }
         let tail = Tail {
@@ -62,9 +63,7 @@ impl FileReader {
         let (file_rows, schema) =
             Self::decode_schema(tail.range(schema.position, schema.size)?, version).ok()?;
         let field = schema.field_by_id(field_id)?;
-        if super::structural::field_id_to_column_index(&schema).get(&u32::try_from(field_id).ok()?)
-            != Some(&column)
-        {
+        if super::structural::field_id_to_column_index(&schema).get(&field_id) != Some(&column) {
             return None;
         }
         if file_rows != rows as u64
@@ -122,15 +121,17 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
-    #[case::short("miniblock", false)]
-    #[case::one_long("miniblock", true)]
-    #[case::unsupported("fullzip", false)]
+    #[case::short("miniblock", false, 2)]
+    #[case::one_long("miniblock", true, 2)]
+    #[case::unsupported("fullzip", false, 2)]
+    #[case::row_lineage("miniblock", false, -3)]
     #[tokio::test]
     async fn observed_width_agrees_with_decoded_strings(
         #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)]
         version: ConcreteFileVersion,
         #[case] layout: &str,
         #[case] has_long_value: bool,
+        #[case] field_id: i32,
     ) {
         use crate::{
             testing::{FsFixture, test_cache},
@@ -148,10 +149,16 @@ mod tests {
 
         let fs = FsFixture::default();
         let limits = [12_usize, 13];
-        let field = ArrowField::new("text", DataType::Utf8, false).with_metadata(HashMap::from([
-            (STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned()),
-            (COMPRESSION_META_KEY.to_owned(), "none".to_owned()),
-        ]));
+        let field_name = if field_id < 0 {
+            lance_core::ROW_ID
+        } else {
+            "text"
+        };
+        let field =
+            ArrowField::new(field_name, DataType::Utf8, false).with_metadata(HashMap::from([
+                (STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned()),
+                (COMPRESSION_META_KEY.to_owned(), "none".to_owned()),
+            ]));
         let schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int64, false),
             ArrowField::new("bucket", DataType::Int32, false),
@@ -171,13 +178,11 @@ mod tests {
         )
         .unwrap();
         let writer = fs.storage.create(&fs.tmp_path).await.unwrap();
-        let mut writer = versions::create_writer(
-            version,
-            writer,
-            Schema::try_from(schema.as_ref()).unwrap(),
-            FileWriterOptions::default(),
-        )
-        .unwrap();
+        let mut file_schema = Schema::try_from(schema.as_ref()).unwrap();
+        file_schema.fields[2].id = FieldId::from(field_id);
+        let mut writer =
+            versions::create_writer(version, writer, file_schema, FileWriterOptions::default())
+                .unwrap();
         // Other data precedes this projection, so the reader captures a real
         // suffix even when all three projected columns are very compact.
         writer
@@ -244,7 +249,7 @@ mod tests {
             FileReader::utf8_width_from_tail(
                 bytes,
                 *file_len,
-                field_id as i32,
+                field_id,
                 column,
                 decoded.len(),
                 limit,
@@ -253,10 +258,13 @@ mod tests {
         // A consumer can group the whole three-column take only with a positive
         // width certificate. Partial and unsupported observations keep rank order.
         let group_take = check(tail, 12) == Some(true);
-        assert_eq!(group_take, layout == "miniblock" && !has_long_value);
+        assert_eq!(
+            group_take,
+            field_id.is_schema() && layout == "miniblock" && !has_long_value
+        );
         for limit in limits {
-            let expected =
-                (layout == "miniblock").then(|| decoded.iter().all(|value| value.len() <= limit));
+            let expected = (field_id.is_schema() && layout == "miniblock")
+                .then(|| decoded.iter().all(|value| value.len() <= limit));
             assert_eq!(check(tail, limit), expected);
         }
         if layout == "miniblock" {

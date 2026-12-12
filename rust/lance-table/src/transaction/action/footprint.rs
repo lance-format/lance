@@ -40,7 +40,7 @@ use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::{BasePath, Manifest};
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::{Operation, Transaction, UpdateMap};
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use roaring::RoaringTreemap;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -73,7 +73,7 @@ pub enum Part {
     /// One fragment's deletion file.
     Deletions(u64),
     /// The data file and column backing one field in one fragment.
-    FieldData { fragment: u64, field: i32 },
+    FieldData { fragment: u64, field: FieldId },
     /// The data an index segment was built from: the backing, in one fragment,
     /// of an indexed field and every field nested in or containing it. A
     /// fragment removed since is no change, since the segment then reaches its
@@ -81,17 +81,17 @@ pub enum Part {
     ///
     /// TODO: replace with repairing index coverage after the check, which
     /// withdraws rewritten fragments instead of conflicting.
-    IndexedFieldData { fragment: u64, field: i32 },
+    IndexedFieldData { fragment: u64, field: FieldId },
     /// What a reader sees of one field in one fragment: its data and the
     /// overlays over it.
-    Cells { fragment: u64, field: i32 },
+    Cells { fragment: u64, field: FieldId },
     /// Whether a field is in the schema.
-    FieldExists(i32),
+    FieldExists(FieldId),
     /// A field's definition: its name, type, nullability, and children.
-    FieldDefinition(i32),
+    FieldDefinition(FieldId),
     /// A field's id and type, its ancestors, and its ordered descendant shape.
     /// Renames, metadata, and nullability changes preserve this identity.
-    FieldTypeIdentity(i32),
+    FieldTypeIdentity(FieldId),
     /// The schema new rows and values are written in. It changes when a field
     /// becomes required, or a child is added under a committed field, which a
     /// stale writer may write packed without the child.
@@ -120,7 +120,7 @@ pub enum ConfigMap {
     /// Schema-level metadata.
     SchemaMetadata,
     /// One field's metadata, by field id.
-    Field(i32),
+    Field(FieldId),
 }
 
 /// What a committed transaction did that its manifests do not show, which a
@@ -141,7 +141,7 @@ struct Did {
     inserted_keys: Vec<Arc<KeyAssertion>>,
     /// Committed fields it wrote values for in committed fragments, in data
     /// files or overlays.
-    wrote_values: HashSet<i32>,
+    wrote_values: HashSet<FieldId>,
     /// Committed fragments it moved rows out of into a fragment of its own, as
     /// a row-moving update does. The moved rows carry the values it read.
     relocated_rows_from: HashSet<u64>,
@@ -153,18 +153,18 @@ struct Did {
     edited_segments: HashSet<Uuid>,
     /// The (fragment, field) pairs it wrote new base values for, which
     /// tombstone every overlay on them as they land.
-    superseded_overlays: HashSet<(u64, i32)>,
+    superseded_overlays: HashSet<(u64, FieldId)>,
     /// Committed fragments whose deletion file changed.
     modified_deletions: HashSet<u64>,
     /// Committed fields it removed from the schema.
-    removed_fields: HashSet<i32>,
+    removed_fields: HashSet<FieldId>,
     /// Added a field. Every field it removed then counts as replaced, as by a
     /// cast, renaming or not: a writer that bound the old id in a fragment of
     /// its own wrote values the new field would read back as null.
     adds_field: bool,
     /// The ids of the fields it added, when it names them (a legacy schema
     /// change does; an action-set add mints its id as it lands).
-    added_fields: HashSet<i32>,
+    added_fields: HashSet<FieldId>,
     /// Removed or redefined a committed field. A MemWAL write holds rows
     /// written against the fields as it read them, so it cannot land over
     /// this (see [`Self::write_index`]). The other way round, the manifest
@@ -195,7 +195,7 @@ enum Forbid {
     /// descendants, and no rows were inserted. For a transaction that
     /// validated or copied the values it read, such as a tightened
     /// nullability or a cast.
-    ValueWrites(i32),
+    ValueWrites(FieldId),
     /// No key this assertion covers was inserted, nor any value written into
     /// its key columns. One-way, like legacy merge insert: the assertion is a
     /// precondition of its own commit, not a table invariant.
@@ -217,14 +217,14 @@ enum Forbid {
     /// No cast replaced this field, which the transaction binds in a fragment
     /// it mints: the new field would read those values back as null.
     /// A plain drop is adapted to after the check instead.
-    FieldReplaced(i32),
+    FieldReplaced(FieldId),
     /// No committed field was removed or redefined: a MemWAL write holds rows
     /// written against the fields as they were.
     FieldsRedefined,
     /// No new base values were written for this field in this fragment: they
     /// tombstone every overlay on it as they land, this transaction's
     /// included, so its values would be lost without a trace.
-    OverlaySuperseded { fragment: u64, field: i32 },
+    OverlaySuperseded { fragment: u64, field: FieldId },
 }
 
 impl Forbid {
@@ -436,7 +436,7 @@ pub struct Rebase {
     /// [`CompositeOperation::forget_dropped_fields`]). Taken from the commits
     /// that removed them, not from the ids the latest schema has, since a
     /// field added since may reuse a removed field's id.
-    pub dropped_fields: HashSet<i32>,
+    pub dropped_fields: HashSet<FieldId>,
 }
 
 /// Why a pending transaction cannot land, in terms a user can be told: which
@@ -482,10 +482,10 @@ pub enum Collision {
     /// Rows were inserted.
     RowsInserted,
     /// Values were written for this field, or one related to it.
-    ValuesWritten(i32),
+    ValuesWritten(FieldId),
     /// Rows were inserted that may carry a key, over these fields, that the
     /// pending transaction asserts absent.
-    KeysInserted(Vec<i32>),
+    KeysInserted(Vec<FieldId>),
     /// Rows were moved out of this fragment.
     RowsMoved(u64),
     /// An index was written that covers, or may cover, rows the pending
@@ -499,10 +499,10 @@ pub enum Collision {
     IndexSegmentEdited(Uuid),
     /// New base values for this field in this fragment tombstone the
     /// pending transaction's overlay.
-    OverlaySuperseded { fragment: u64, field: i32 },
+    OverlaySuperseded { fragment: u64, field: FieldId },
     /// This field, which the pending transaction writes into a fragment of
     /// its own, was replaced by a new field.
-    FieldReplaced(i32),
+    FieldReplaced(FieldId),
     /// A committed field was removed or redefined.
     FieldsRedefined,
 }
@@ -622,7 +622,7 @@ impl Footprint {
         fields: impl IntoIterator<Item = FieldRef>,
         data_change: bool,
     ) {
-        let fields: Vec<i32> = fields.into_iter().filter_map(committed_field).collect();
+        let fields: Vec<FieldId> = fields.into_iter().filter_map(committed_field).collect();
         if data_change && !fields.is_empty() {
             self.touch(Part::NewRowSchema);
         }
@@ -654,7 +654,7 @@ impl Footprint {
         fragment: Ref,
         fields: impl IntoIterator<Item = FieldRef>,
     ) {
-        let fields: Vec<i32> = fields.into_iter().filter_map(committed_field).collect();
+        let fields: Vec<FieldId> = fields.into_iter().filter_map(committed_field).collect();
         if !fields.is_empty() {
             self.touch(Part::NewRowSchema);
         }
@@ -839,7 +839,7 @@ impl Footprint {
     /// `fragments` unchanged, at fragment granularity. A deletion does not
     /// count, since a deleted row's value is invisible; a change to a field's
     /// definition does, since it changes what the cells mean.
-    pub(super) fn assert_cells_unchanged(&mut self, fields: &[i32], fragments: &[u64]) {
+    pub(super) fn assert_cells_unchanged(&mut self, fields: &[FieldId], fragments: &[u64]) {
         for field in fields.iter().copied() {
             self.touch(Part::FieldDefinition(field));
         }
@@ -925,17 +925,17 @@ impl Footprint {
 /// A field id a concurrent writer could also name, or `None` for one this
 /// transaction mints. A reserved id is `None` too, since a lineage column
 /// belongs to a fragment this transaction adds.
-fn committed_field(reference: FieldRef) -> Option<i32> {
-    reference.committed().filter(|id| *id >= 0)
+fn committed_field(reference: FieldRef) -> Option<FieldId> {
+    reference.committed().filter(|id| id.get() >= 0)
 }
 
 /// `field`, its ancestors, and its descendants in `schema`: a write of any of
 /// them may change whether `field` holds a null.
-fn related_fields(schema: &Schema, field: i32) -> Vec<i32> {
+fn related_fields(schema: &Schema, field: FieldId) -> Vec<FieldId> {
     let Some(ancestry) = schema.field_ancestry_by_id(field) else {
         return vec![field];
     };
-    let mut related: Vec<i32> = ancestry.iter().map(|field| field.id).collect();
+    let mut related: Vec<FieldId> = ancestry.iter().map(|field| field.id).collect();
     let mut descendants: Vec<&Field> = ancestry
         .last()
         .map(|field| field.children.iter().collect())
@@ -949,10 +949,10 @@ fn related_fields(schema: &Schema, field: i32) -> Vec<i32> {
 
 /// The committed fields among `fields`. A negative id is a tombstone, which
 /// names no field.
-fn field_refs(fields: &[i32]) -> impl Iterator<Item = FieldRef> + '_ {
+fn field_refs(fields: &[FieldId]) -> impl Iterator<Item = FieldRef> + '_ {
     fields
         .iter()
-        .filter(|field| **field >= 0)
+        .filter(|field| field.is_schema())
         .map(|field| FieldRef::Committed(*field))
 }
 

@@ -32,7 +32,7 @@ async fn test_fragment_only_update_after_keyed_commit(
             },
         )
     };
-    let mut keys = KeyExistenceFilterBuilder::new(vec![0]);
+    let mut keys = KeyExistenceFilterBuilder::new(vec![FieldId::from(0)]);
     keys.insert(KeyValue::Int64(0)).unwrap();
     let mut latest = CommitBuilder::new(read.clone())
         .execute(update(Some(keys.build())))
@@ -116,7 +116,7 @@ async fn test_conflicting_rebase(
     let sample_file = Fragment::new(0)
         .with_file(
             "path1",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             LanceFileVersion::Stable.resolve(),
             NonZero::new(10),

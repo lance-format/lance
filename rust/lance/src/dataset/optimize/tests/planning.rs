@@ -3,6 +3,8 @@
 
 //! Compaction tests for the planning contract area.
 
+use lance_core::datatypes::FieldId;
+
 use super::*;
 use std::collections::BTreeSet;
 
@@ -76,12 +78,12 @@ fn merge_candidate_byte_threshold(
     .unwrap();
     let fragment = Fragment::new(0).with_file(
         "data.lance",
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         ConcreteFileVersion::V2_2,
         bytes.and_then(std::num::NonZero::new),
     );
-    let fields = HashSet::from([0]);
+    let fields = HashSet::from([FieldId::from(0)]);
     let metrics = FragmentMetrics {
         physical_rows: 10,
         num_deletions: 0,
@@ -249,7 +251,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
     async fn with_definition(dataset: Dataset, id: u32) -> Dataset {
         let definition = ClusteringDefinition {
             id,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         };
@@ -532,7 +534,7 @@ async fn grouped_compaction_writes_to_registered_bases(
     );
 
     let repack_kind = serde_json::to_value(CompactionTaskKind::RepackColumns {
-        files: vec![vec![0]],
+        files: vec![vec![FieldId::from(0)]],
     })
     .unwrap();
     let metrics = if distributed {
@@ -3414,7 +3416,7 @@ async fn compaction_skips_fragments_above_min_bytes() {
     assert_eq!(fragment_file_bytes(&multi_file, &fields), None);
     let mut obsolete = fragment.clone();
     let mut obsolete_fields = obsolete.files[0].fields.to_vec();
-    obsolete_fields.push(i32::MAX);
+    obsolete_fields.push(FieldId::from(i32::MAX));
     obsolete.files[0].fields = obsolete_fields.into();
     assert_eq!(fragment_file_bytes(&obsolete, &fields), None);
     let before = dataset.scan().try_into_batch().await.unwrap();

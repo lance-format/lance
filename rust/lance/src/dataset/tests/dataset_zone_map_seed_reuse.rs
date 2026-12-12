@@ -1318,7 +1318,7 @@ async fn test_overlaid_fragment_is_scanned_instead_of_reused() {
         dataset,
         "val_overlay",
         1,
-        &[val_field],
+        &[val_field.get()],
         OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
         vec![Arc::new(Int64Array::from(vec![Some(10_000_000)]))],
     )
@@ -1328,7 +1328,7 @@ async fn test_overlaid_fragment_is_scanned_instead_of_reused() {
         dataset,
         "name_overlay",
         2,
-        &[name_field],
+        &[name_field.get()],
         OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
         vec![Arc::new(StringArray::from(vec![Some("overlaid")]))],
     )
@@ -1509,7 +1509,7 @@ async fn test_historical_index_without_bitmap_still_collects_seed_positions(
             dataset,
             "replace_null",
             0,
-            &[field_id],
+            &[field_id.get()],
             OverlayCoverage::dense([0].into_iter().collect()),
             vec![Arc::new(Int64Array::from(vec![42]))],
         )

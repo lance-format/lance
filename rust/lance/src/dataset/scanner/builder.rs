@@ -1946,6 +1946,7 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_core::datatypes::FieldId;
 
     use arrow::datatypes::Int32Type;
     use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, ListBuilder};
@@ -2377,7 +2378,10 @@ mod tests {
         // 2 - x
         // 4 - age
         // A partial struct that keeps `location` but drops `y` from it.
-        let projection = data.schema().project_by_ids(&[0, 2, 4], false);
+        let projection = data.schema().project_by_ids(
+            &[FieldId::from(0), FieldId::from(2), FieldId::from(4)],
+            false,
+        );
 
         let mut scan = data.scan();
         scan.with_row_id()

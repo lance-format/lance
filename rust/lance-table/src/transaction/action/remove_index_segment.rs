@@ -132,6 +132,7 @@ mod tests {
         Action, AddIndexSegment, AddIndexSegmentParts, FieldRef, Ref,
     };
     use crate::transaction::test_support::sample_index_metadata;
+    use lance_core::datatypes::FieldId;
 
     fn remove(uuid: Uuid, name: &str) -> Action {
         Action::RemoveIndexSegment(
@@ -199,7 +200,7 @@ mod tests {
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                         uuid: new_uuid,
                         name: "by_a".into(),
-                        fields: vec![FieldRef::Committed(0)],
+                        fields: vec![FieldRef::Committed(FieldId::from(0))],
                         covering_fields: Vec::new(),
                         index_details: None,
                         index_version: 1,

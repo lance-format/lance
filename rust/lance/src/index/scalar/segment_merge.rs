@@ -15,6 +15,7 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
+use lance_core::datatypes::FieldId;
 #[cfg(feature = "geo")]
 use lance_geo::rtree::RTreeIndex;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -34,6 +35,7 @@ use uuid::Uuid;
 
 use super::merge::RowMergePlan;
 use crate::index::frag_reuse::{OpenPurpose, SegmentRemappingPlan, StagedRemappingPlans};
+use crate::index::numeric_field_ids;
 use crate::index::segment::{
     segment_has_bitmap_details, segment_has_btree_details, segment_has_fmindex_details,
     segment_has_inverted_details, segment_has_label_list_details, segment_has_minhashlsh_details,
@@ -45,7 +47,7 @@ use crate::{Dataset, Error, Result};
 /// segment, with the inputs every scalar merge shares.
 pub(in crate::index) struct MergeSources<'a> {
     segments: &'a [&'a IndexMetadata],
-    field_id: i32,
+    field_id: FieldId,
     field_path: String,
     dataset_version: u64,
 }
@@ -71,7 +73,9 @@ impl<'a> MergeSources<'a> {
             if !segment.declares_same_fields(first) {
                 return Err(Error::invalid_input(format!(
                     "Scalar merge_segments: segment {} has fields {:?}, expected {:?}",
-                    segment.uuid, segment.fields, first.fields,
+                    segment.uuid,
+                    numeric_field_ids(&segment.fields),
+                    numeric_field_ids(&first.fields),
                 )));
             }
         }
@@ -87,7 +91,7 @@ impl<'a> MergeSources<'a> {
         self.segments
     }
 
-    pub(in crate::index) fn field_id(&self) -> i32 {
+    pub(in crate::index) fn field_id(&self) -> FieldId {
         self.field_id
     }
 
@@ -350,7 +354,7 @@ async fn open_key_sources<T: ScalarIndex + Clone + 'static>(
 /// A row-empty value-and-address stream for merges that have no new data.
 fn empty_value_row_addr_stream_for_field(
     dataset: &Dataset,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<SendableRecordBatchStream> {
     let field = dataset.schema().field_by_id(field_id).ok_or_else(|| {
         Error::invalid_input(format!(

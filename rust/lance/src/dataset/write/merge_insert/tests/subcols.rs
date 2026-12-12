@@ -6,7 +6,7 @@ use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::rowids::{
     INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
 };
-use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
+use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION, datatypes::FieldId};
 use lance_table::format::RowDatasetVersionMeta;
 use rstest::rstest;
 
@@ -222,8 +222,11 @@ async fn test_merge_insert_subcols(
             let data_files = &frag.files;
             // Updated columns should be only columns in new data files
             // -2 field ids are tombstoned.
-            assert_eq!(data_files[0].fields.as_ref(), &[0, -2, 2]);
-            assert_eq!(data_files[1].fields.as_ref(), &[1]);
+            assert_eq!(
+                data_files[0].fields.as_ref(),
+                &[FieldId::from(0), FieldId::from(-2), FieldId::from(2)]
+            );
+            assert_eq!(data_files[1].fields.as_ref(), &[FieldId::from(1)]);
         };
         has_added_files(&fragments_after[1]);
         has_added_files(&fragments_after[2]);
@@ -1474,9 +1477,9 @@ async fn test_merge_insert_subcols_in_place_reports_fields_modified() {
     let Fixtures { ds, new_data } = Box::pin(setup(false)).await;
 
     // Join keys remain unchanged even though the source carries them.
-    let value_field_id = ds.schema().field("value").unwrap().id as u32;
-    let key_field_id = ds.schema().field("key").unwrap().id as u32;
-    let other_field_id = ds.schema().field("other").unwrap().id as u32;
+    let value_field_id = ds.schema().field("value").unwrap().id;
+    let key_field_id = ds.schema().field("key").unwrap().id;
+    let other_field_id = ds.schema().field("other").unwrap().id;
 
     let stream = RecordBatchStreamAdapter::new(
         new_data.schema(),
@@ -1631,11 +1634,16 @@ async fn test_merge_insert_subcols_preserves_join_columns(
             let files = &fragment.metadata().files;
             assert_eq!(
                 files[0].fields.as_ref(),
-                &[0, 1, if key_only { 2 } else { -2 }, 3]
+                &[
+                    FieldId::from(0),
+                    FieldId::from(1),
+                    FieldId::from(if key_only { 2 } else { -2 }),
+                    FieldId::from(3)
+                ]
             );
             assert_eq!(files.len(), if key_only { 1 } else { 2 });
             if !key_only {
-                assert_eq!(files.last().unwrap().fields.as_ref(), &[2]);
+                assert_eq!(files.last().unwrap().fields.as_ref(), &[FieldId::from(2)]);
             }
         }
         if scalar_index {
@@ -2064,9 +2072,12 @@ async fn test_merge_insert_subcols_deleted_and_spilled_lineage(
             assert_eq!(merged_fragment.files, original.files);
         } else {
             assert_eq!(merged_fragment.files.len(), original.files.len() + 1);
-            assert_eq!(merged_fragment.files.last().unwrap().fields.as_ref(), &[1]);
-            assert_eq!(merged_fragment.files[0].fields[0], 0);
-            assert_eq!(merged_fragment.files[0].fields[1], -2);
+            assert_eq!(
+                merged_fragment.files.last().unwrap().fields.as_ref(),
+                &[FieldId::from(1)]
+            );
+            assert_eq!(merged_fragment.files[0].fields[0], FieldId::from(0));
+            assert_eq!(merged_fragment.files[0].fields[1], FieldId::from(-2));
         }
     }
     let after = merged
