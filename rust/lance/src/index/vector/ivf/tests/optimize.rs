@@ -66,14 +66,18 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
         .await
         .unwrap();
     let ivf_view = logical_index.as_ivf().unwrap();
+    // The index is in the row-address domain (stable row ids, built by this
+    // version), so the rows it absorbs are identified the same way.
     let new_data = |fragments| async {
         let mut scanner = dataset.scan();
         scanner
             .with_fragments(fragments)
-            .with_row_id()
+            .with_row_address()
             .project(&["vector"])
             .unwrap();
-        scanner.try_into_stream().await.unwrap()
+        crate::index::vector::builder::rename_identity_column_to_row_id(
+            scanner.try_into_stream().await.unwrap(),
+        )
     };
     let unindexed = dataset.unindexed_fragments("vector_idx").await.unwrap();
     assert_eq!(
@@ -118,9 +122,10 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     assert!(
         matches!(
             sources[0].old_data_filter().await.unwrap(),
-            Some(OldIndexDataFilter::RowIds(_))
+            Some(OldIndexDataFilter::Fragments { .. } | OldIndexDataFilter::RowAddresses { .. })
         ),
-        "a stable-row-id segment must filter on exact row-id membership"
+        "a row-address-domain segment must be filtered on what it stores -- addresses -- \
+         even on a stable-row-id dataset, where row-id membership would name other rows"
     );
 }
 

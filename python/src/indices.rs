@@ -604,7 +604,12 @@ async fn do_load_shuffled_vectors(
         index_details: Some(Arc::new(
             prost_types::Any::from_msg(&lance_index::pb::VectorIndexDetails::default()).unwrap(),
         )),
-        index_version: IndexType::IvfPq.version(),
+        // The shuffled vectors this commits were written by
+        // `compute_partitions`/`compute_pq_codes`, which name each row by its
+        // logical row id, through a v1 writer that stores them unchanged. The
+        // segment is labelled for that domain, not for the row addresses a
+        // current build would store.
+        index_version: IndexType::IvfPq.row_id_domain_version(),
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(files),

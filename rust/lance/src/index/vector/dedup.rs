@@ -7,10 +7,13 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::{Float32Array, RecordBatch, UInt64Array};
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
+use arrow_array::{Float32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_arrow::RecordBatchExt;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
@@ -24,9 +27,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::Dataset;
+use crate::dataset::rowids::RowAddrToRowId;
 use crate::index::{
     DatasetIndexExt, loading::DatasetIndexInternalExt, prefilter::DatasetPreFilter,
-    segment::segment_has_vector_details,
+    segment::segment_has_vector_details, vector::vector_segments_row_addr_to_row_id,
 };
 
 /// Scoring and output remain bounded even when the staged partition spills.
@@ -334,7 +338,20 @@ async fn plan(
                 )));
             }
         }
-        let mask = if dataset.manifest().uses_stable_row_ids() {
+        let mask = if meta.results_are_row_addrs() {
+            // The mask is matched against the identifiers the segment itself
+            // stores, so it is built in that same domain. A rewrite retires
+            // the addresses such a segment holds rather than carrying them
+            // forward, so the stale-identifier problem below cannot arise.
+            let filter = DatasetPreFilter::new_with_filter_future(
+                dataset.clone(),
+                std::slice::from_ref(meta),
+                None,
+                /*force_address_domain=*/ true,
+            );
+            filter.wait_for_ready().await?;
+            filter.mask()
+        } else if dataset.manifest().uses_stable_row_ids() {
             // Compaction can materialize deletions without rewriting a stable
             // row-ID index. Its old IDs then survive in storage even though no
             // fragment has a deletion file: require current row-ID membership.
@@ -348,6 +365,12 @@ async fn plan(
             filter.wait_for_ready().await?;
             filter.mask()
         };
+        // Scoring compares and reports whatever the segment stores. An
+        // address-domain segment therefore pairs addresses, which mean
+        // nothing to a caller holding row ids, so they are translated on the
+        // pairs that survive the threshold.
+        let to_row_ids =
+            vector_segments_row_addr_to_row_id(&dataset, std::slice::from_ref(meta)).await?;
         let count = index.ivf_model().num_partitions();
         if let Some((_, p)) = selection {
             if p >= count {
@@ -356,12 +379,18 @@ async fn plan(
                     meta.uuid
                 )));
             }
-            partitions.push(Partition { index, id: p, mask });
+            partitions.push(Partition {
+                index,
+                id: p,
+                mask,
+                to_row_ids: to_row_ids.clone(),
+            });
         } else {
             partitions.extend((0..count).map(|id| Partition {
                 index: index.clone(),
                 id,
                 mask: mask.clone(),
+                to_row_ids: to_row_ids.clone(),
             }));
         }
     }
@@ -380,6 +409,9 @@ struct Partition {
     index: Arc<dyn VectorIndex>,
     id: usize,
     mask: Arc<RowAddrMask>,
+    /// The segment's stored identities are row addresses, which this turns
+    /// into the row ids this API documents. `None` when the two coincide.
+    to_row_ids: Option<Arc<RowAddrToRowId>>,
 }
 
 async fn partition_stream(
@@ -436,12 +468,57 @@ async fn partition_stream(
     });
     // Ordered completion keeps the tile order independent of concurrency
     // without collecting a whole tile's matches.
+    let to_row_ids = partition.to_row_ids;
     let batches = jobs
         .map_ok(|job| job.score())
         .try_buffered(options.max_concurrency)
+        .map_ok(move |batch| match &to_row_ids {
+            Some(lookup) => pairs_to_row_ids(batch, lookup.as_ref()),
+            None => Ok(batch),
+        })
+        .map(|batch| batch.and_then(std::convert::identity))
         .try_filter(|batch| std::future::ready(batch.num_rows() != 0))
         .map_err(datafusion::error::DataFusionError::from);
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
+}
+
+/// Replace a pair batch's stored row addresses with row ids.
+///
+/// A pair is dropped when either side no longer resolves -- deleted, or moved
+/// by a rewrite the segment has not caught up with -- rather than reported
+/// against whatever row now occupies that slot. The mask the partition was
+/// scored under already excludes those rows, so this normally drops nothing.
+fn pairs_to_row_ids(batch: RecordBatch, lookup: &RowAddrToRowId) -> Result<RecordBatch> {
+    let addrs_a = batch["row_id_a"].as_primitive::<UInt64Type>();
+    let addrs_b = batch["row_id_b"].as_primitive::<UInt64Type>();
+    let mut row_ids_a = Vec::with_capacity(addrs_a.len());
+    let mut row_ids_b = Vec::with_capacity(addrs_b.len());
+    let mut keep = Vec::with_capacity(addrs_a.len());
+    for (offset, (addr_a, addr_b)) in addrs_a
+        .values()
+        .iter()
+        .zip(addrs_b.values().iter())
+        .enumerate()
+    {
+        if let (Some(row_id_a), Some(row_id_b)) = (lookup(*addr_a), lookup(*addr_b)) {
+            row_ids_a.push(row_id_a);
+            row_ids_b.push(row_id_b);
+            keep.push(offset as u32);
+        }
+    }
+    let batch = if keep.len() == addrs_a.len() {
+        batch
+    } else {
+        batch.take(&UInt32Array::from(keep))?
+    };
+    Ok(RecordBatch::try_new(
+        batch.schema(),
+        vec![
+            Arc::new(UInt64Array::from(row_ids_a)),
+            Arc::new(UInt64Array::from(row_ids_b)),
+            batch["distance"].clone(),
+        ],
+    )?)
 }
 
 /// Produces scoring jobs lazily in tile order: anchor batch `I`, candidate

@@ -28,7 +28,7 @@ use crate::index::scalar::inverted::{
 };
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{
-    PreFilterMasks, build_prefilter_in_domain, build_prefilter_restricted_to_fragments_in_domain,
+    PreFilterMasks, build_prefilter, build_prefilter_restricted_to_fragments,
 };
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::ScalarIndex;
@@ -701,35 +701,29 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // rest go to the flat sibling. Otherwise the prefilter spans the union
             // of the target columns' segments.
             let mut pre_filter = match covered_fragments {
-                Some(covered) => {
-                    build_prefilter_restricted_to_fragments_in_domain(
-                        context.clone(),
-                        partition,
-                        &prefilter_source,
-                        ds,
-                        covered,
-                        masks,
-                        &exec_metrics,
-                        // The whole FTS path is address domain
-                        // (`fts_segments_are_address_domain`), so the masks pushed
-                        // into the index's own search are read in that domain.
-                        address_domain,
-                    )
-                    .await?
-                }
-                None => {
-                    build_prefilter_in_domain(
-                        context.clone(),
-                        partition,
-                        &prefilter_source,
-                        ds,
-                        &all_segments,
-                        masks,
-                        &exec_metrics,
-                        address_domain,
-                    )
-                    .await?
-                }
+                Some(covered) => build_prefilter_restricted_to_fragments(
+                    context.clone(),
+                    partition,
+                    &prefilter_source,
+                    ds,
+                    covered,
+                    masks,
+                    &exec_metrics,
+                    // The whole FTS path is address domain
+                    // (`fts_segments_are_address_domain`), so the masks pushed
+                    // into the index's own search are read in that domain.
+                    address_domain,
+                )?,
+                None => build_prefilter(
+                    context.clone(),
+                    partition,
+                    &prefilter_source,
+                    ds,
+                    &all_segments,
+                    masks,
+                    &exec_metrics,
+                    address_domain,
+                )?,
             };
             let deleted_fragments = columns.iter().flat_map(|column| &column.indices).fold(
                 roaring::RoaringBitmap::new(),

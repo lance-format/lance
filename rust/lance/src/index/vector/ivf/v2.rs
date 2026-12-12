@@ -732,7 +732,14 @@ async fn prewarm_partition_window(
         Some(projection) => projection.schema.as_ref().into(),
         None => files.index_reader.schema().as_ref().into(),
     });
-    let storage_schema = Arc::new(files.storage_reader.schema().as_ref().into());
+    // Named the way the quantizer storages read it, not the way the file
+    // spells it: an auxiliary file from `VECTOR_ROW_ADDR_DOMAIN_VERSION`
+    // onward calls its identity column `_rowaddr`.
+    let storage_schema = Arc::new(
+        lance_index::vector::storage::schema_with_row_id_identity(files.storage_reader.schema())
+            .as_ref()
+            .into(),
+    );
     let mut partition_id = partitions.start;
     while partition_id < partitions.end {
         if cache.is_cached(partition_id).await {
@@ -770,6 +777,17 @@ async fn prewarm_partition_window(
                     None,
                 )
             )?;
+            // Decoded straight off the reader, so the batches are named by the
+            // file; every quantizer storage reads the identity under one name.
+            let storage_batches = storage_batches
+                .into_iter()
+                .map(|batches| {
+                    batches
+                        .into_iter()
+                        .map(lance_index::vector::storage::batch_with_row_id_identity)
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
             if index_batches.len() != run.len() || storage_batches.len() != run.len() {
                 return Err(Error::internal(format!(
                     "IVF prewarm run {:?} produced {} index and {} storage partitions",

@@ -76,6 +76,7 @@ use lance_table::format::IndexMetadata;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::dataset::rowids::RowAddrToRowId;
 use crate::dataset::{Dataset, ProjectionRequest};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
@@ -86,6 +87,9 @@ use crate::index::vector::ivf::search_memory::{
 };
 use crate::index::vector::ivf::v2::{PreparedRqQuantizedQuery, RabitIndex};
 use crate::index::vector::utils::{get_vector_type, validate_distance_type_for};
+use crate::index::vector::{
+    vector_segments_are_address_domain, vector_segments_row_addr_to_row_id,
+};
 use crate::session::Session;
 use crate::session::index_caches::{
     QuantizedRefinementCache, QuantizedRefinementKey, QuantizedRefinementOptions,
@@ -2144,6 +2148,32 @@ impl PreFilter for SegmentPreFilter {
     }
 }
 
+/// Replace a search result's stored row addresses with row ids.
+///
+/// A row whose address no longer resolves -- deleted, or moved by a rewrite
+/// the segment has not caught up with -- is dropped rather than reported under
+/// whatever row now occupies its slot.
+pub fn translate_hits_to_row_ids(
+    batch: RecordBatch,
+    lookup: &RowAddrToRowId,
+) -> DataFusionResult<RecordBatch> {
+    let row_addrs = batch[ROW_ID].as_primitive::<UInt64Type>();
+    let mut row_ids = Vec::with_capacity(row_addrs.len());
+    let mut keep = Vec::with_capacity(row_addrs.len());
+    for (offset, row_addr) in row_addrs.values().iter().enumerate() {
+        if let Some(row_id) = lookup(*row_addr) {
+            row_ids.push(row_id);
+            keep.push(offset as u32);
+        }
+    }
+    let batch = if keep.len() == row_addrs.len() {
+        batch
+    } else {
+        batch.take(&UInt32Array::from(keep))?
+    };
+    Ok(batch.replace_column_by_name(ROW_ID, Arc::new(UInt64Array::from(row_ids)))?)
+}
+
 /// The cached [`SegmentOwnershipMaskKey`] entry of `index` at the dataset's
 /// version; `None` when the segment needs no restriction.
 pub async fn segment_ownership_mask(
@@ -2153,6 +2183,7 @@ pub async fn segment_ownership_mask(
     let Some(owned_fragments) = index.fragment_bitmap.as_ref() else {
         return Ok(None);
     };
+    let address_domain = index.results_are_row_addrs();
     let key = SegmentOwnershipMaskKey {
         uuid: &index.uuid,
         version: dataset.manifest.version,
@@ -2167,6 +2198,11 @@ pub async fn segment_ownership_mask(
             futures::future::OptionFuture::from(DatasetPreFilter::create_restricted_deletion_mask(
                 loader_dataset,
                 owned_fragments.clone(),
+                // This mask is checked against the identifiers the segment
+                // stores, the same way the shared prefilter is, so it follows
+                // the segment's own domain. The cache key names the segment,
+                // whose domain is fixed, so entries never collide.
+                address_domain,
             ))
             .await
             .transpose()
@@ -3887,6 +3923,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             })
             .try_flatten();
         let memory = PartitionSearchMemory::for_pool(context.memory_pool());
+        let address_domain = vector_segments_are_address_domain(indices.iter())?;
         let pre_filter = build_prefilter(
             context,
             partition,
@@ -3898,6 +3935,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 external_mask: self.external_mask.clone(),
             },
             &self.metrics,
+            // A vector search consults the prefilter against the identifiers
+            // its partitions actually store, before anything translates them
+            // to row ids, so the mask must be in that same domain.
+            address_domain,
         )?;
         let indices_by_uuid = Arc::new(
             indices
@@ -3979,6 +4020,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             None
                         };
 
+                        let row_addr_to_row_id = vector_segments_row_addr_to_row_id(
+                            &ds,
+                            std::slice::from_ref(index_metadata),
+                        )
+                        .await?;
                         let segment_pre_filter = if raw_index.supports_prepared_partition_search()
                             && query.k != 0
                             && query.refine_factor != Some(0)
@@ -4050,7 +4096,14 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             Some((ds, column)),
                             memory,
                         );
-                        DataFusionResult::Ok(early_search.chain(late_search).boxed())
+                        let hits = early_search.chain(late_search);
+                        let hits = match row_addr_to_row_id {
+                            Some(lookup) => hits
+                                .map(move |batch| translate_hits_to_row_ids(batch?, lookup.as_ref()))
+                                .boxed(),
+                            None => hits.boxed(),
+                        };
+                        DataFusionResult::Ok(hits)
                     }
                 })
                 // Must use flatten_unordered to avoid deadlock.

@@ -40,8 +40,8 @@ use uuid::Uuid;
 use super::segment::{merged_minor_version, written_minor_version};
 use super::vector::ivf::{
     IVFIndex, SteadyStateRebalance, VectorSegmentCompatibility, check_legacy_segment_readable,
-    index_type_for_segmented_optimize, optimize_vector_indices, select_steady_state_rebalance,
-    trailing_shared_model_segments, vector_segment_compatibility,
+    optimize_vector_indices, select_steady_state_rebalance, trailing_shared_model_segments,
+    vector_segment_compatibility,
 };
 use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params};
 use super::{CreateIndexBuilder, loading::DatasetIndexInternalExt};
@@ -55,6 +55,7 @@ use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
     load_fts_training_data, load_training_data, scan_training_data,
 };
+use crate::index::vector::builder::rename_identity_column_to_row_id;
 use crate::index::vector::details::vector_index_details_default;
 
 #[derive(Debug, Clone)]
@@ -1734,17 +1735,27 @@ pub fn is_definition_only_segment(metadata: &IndexMetadata) -> bool {
     no_files_recorded && covers_nothing
 }
 
+/// Scan `fragments` for the rows a vector index segment is about to absorb.
+///
+/// `row_addr_domain` is the domain the segments being extended store: a
+/// segment built before the row-address migration keeps taking row ids, so
+/// appending to it must not start handing it addresses. On a dataset without
+/// stable row ids the two columns hold the same numbers either way.
 async fn scan_vector_fragments(
     dataset: &Dataset,
     field_path: &str,
     column_nullable: bool,
     fragments: &[Fragment],
-) -> Result<crate::dataset::scanner::DatasetRecordBatchStream> {
+    row_addr_domain: bool,
+) -> Result<impl lance_io::stream::RecordBatchStream + Unpin + 'static> {
     let mut scanner = dataset.scan();
-    scanner
-        .with_fragments(fragments.to_vec())
-        .with_row_id()
-        .project(&[field_path])?;
+    scanner.with_fragments(fragments.to_vec());
+    if row_addr_domain {
+        scanner.with_row_address();
+    } else {
+        scanner.with_row_id();
+    }
+    scanner.project(&[field_path])?;
     if column_nullable {
         let column_expr = lance_datafusion::logical_expr::field_path_to_expr(field_path)?;
         scanner.filter_expr(column_expr.is_not_null());
@@ -1757,7 +1768,9 @@ async fn scan_vector_fragments(
             batch_bytes,
         )?;
     }
-    scanner.try_into_stream().await
+    Ok(rename_identity_column_to_row_id(
+        scanner.try_into_stream().await?,
+    ))
 }
 
 /// Train a column whose index is still only a definition, from the parameters
@@ -1924,8 +1937,14 @@ pub async fn append_vector_segment<'a>(
         vec![(reference_metadata.clone(), reference_index.clone())],
     )?;
     let reference_ivf_view = reference_logical_index.as_ivf()?;
-    let new_data_stream =
-        scan_vector_fragments(dataset, field_path, column_nullable, fragments).await?;
+    let new_data_stream = scan_vector_fragments(
+        dataset,
+        field_path,
+        column_nullable,
+        fragments,
+        reference_metadata.results_are_row_addrs(),
+    )
+    .await?;
     let mut append_options = options.clone();
     append_options.num_indices_to_merge = Some(0);
     append_options.enable_partition_rebalancing = false;
@@ -1949,7 +1968,11 @@ pub async fn append_vector_segment<'a>(
         removed_indices: Vec::new(),
         new_fragment_bitmap: fragments.iter().map(|frag| frag.id as u32).collect(),
         new_dataset_version: dataset.manifest.version,
-        new_index_version: index_type_for_segmented_optimize(reference_index.as_ref())?.version(),
+        // The new segment joins `reference_metadata`'s index and stores what
+        // that index stores, so it is labelled the same. Taking the index
+        // type's current version instead would announce the row-address
+        // domain for a segment appended to a row-id-domain index.
+        new_index_version: reference_metadata.index_version,
         new_index_details: reference_metadata
             .index_details
             .as_deref()
@@ -2355,6 +2378,7 @@ async fn merge_indices_impl<'a>(
                             &field_path,
                             column.nullable,
                             unindexed,
+                            merge_logical_index.results_are_row_addrs(),
                         )
                         .await?,
                     )
@@ -2413,10 +2437,13 @@ async fn merge_indices_impl<'a>(
                             .cloned()
                     })
                     .unwrap_or_else(vector_index_details_default);
+                // The merged segment replaces the sources it absorbed and
+                // stores what they stored, so it keeps their version -- which
+                // is also what records their identity domain.
                 let index_version = if let Some(metadata) = removed_indices.first() {
                     metadata.index_version as u32
                 } else {
-                    index_type_for_segmented_optimize(reference_index.as_ref())?.version() as u32
+                    reference_metadata.index_version as u32
                 };
 
                 Ok((
@@ -4471,10 +4498,15 @@ mod tests {
         assert_eq!(stats["num_indexed_fragments"], 2);
         assert_eq!(stats["num_unindexed_fragments"], 0);
         let appended_segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+        let expected_version = crate::index::vector::vector_index_version_for(
+            &dataset,
+            index_params.index_type(),
+            &index_params,
+        ) as i32;
         assert!(
             appended_segments
                 .iter()
-                .all(|segment| segment.index_version == index_params.index_type().version()),
+                .all(|segment| segment.index_version == expected_version),
             "append must preserve the storage type's index version"
         );
         let logical_index = dataset
@@ -4561,8 +4593,7 @@ mod tests {
             "the reference-compatible append segment must merge with its source"
         );
         assert_eq!(
-            merged[0].index_version,
-            index_params.index_type().version(),
+            merged[0].index_version, expected_version,
             "merge must preserve the storage type's index version"
         );
         assert_eq!(

@@ -208,10 +208,20 @@ pub(super) async fn update_ivf(
         })
         .collect::<Result<Vec<_>>>()?;
     let new_samples = sample_new_vectors(dataset, input, &samples).await?;
+    // A split re-reads the raw vectors of rows the partitions already hold, by
+    // the identifier those partitions store. Every source agrees on its domain.
+    let address_domain = sources.first().is_none_or(ExistingIndex::stores_row_addrs);
     let mut applied = Vec::new();
     for ((split, ids), new_sample) in splits.iter().zip(samples).zip(new_samples) {
-        let Some(vectors) =
-            sample_vectors(dataset, column, ids, new_sample, max_sample_vectors).await?
+        let Some(vectors) = sample_vectors(
+            dataset,
+            column,
+            ids,
+            new_sample,
+            max_sample_vectors,
+            address_domain,
+        )
+        .await?
         else {
             continue;
         };
@@ -682,6 +692,7 @@ async fn sample_vectors(
     mut ids: RoaringTreemap,
     new_sample: RawReplay,
     max_sample_vectors: Option<usize>,
+    address_domain: bool,
 ) -> Result<Option<FixedSizeListArray>> {
     let selected = ids.clone();
     let mut reservoir = BoundedVectorReservoir::new(max_sample_vectors);
@@ -728,7 +739,15 @@ async fn sample_vectors(
             default_prefetch
         };
         let ids = ids.iter().collect::<Vec<_>>();
-        let old = take_vectors_stream(dataset, column, &ids, rows_per_fetch, prefetch).await?;
+        let old = take_vectors_stream(
+            dataset,
+            column,
+            &ids,
+            rows_per_fetch,
+            prefetch,
+            address_domain,
+        )
+        .await?;
         let mut old = bound_raw_input(old.boxed(), column, batch_bytes);
         while let Some(batch) = old.try_next().await? {
             let batch = Flatten::new(column).transform(&batch)?;
@@ -872,6 +891,7 @@ mod tests {
             None,
         );
         let raw = RawVectorSource::Dataset {
+            address_domain: true,
             dataset: Arc::new(dataset.clone()),
             column: "vec".into(),
             fragments: None,
@@ -965,6 +985,7 @@ mod tests {
         let model = IvfModel::new(make_vectors(centers)?, None);
         validate_reference(&dataset, "vec", &model).await?;
         let raw = RawVectorSource::Dataset {
+            address_domain: true,
             dataset: Arc::new(dataset.clone()),
             column: "vec".into(),
             fragments: None,
@@ -1118,10 +1139,17 @@ mod tests {
             .finish(dataset.session().spill_store())
             .await?;
 
-        let bounded_a = sample_vectors(&dataset, "vec", all_ids.clone(), replay.clone(), Some(4))
-            .await?
-            .expect("expected bounded sample");
-        let bounded_b = sample_vectors(&dataset, "vec", all_ids, replay, Some(4))
+        let bounded_a = sample_vectors(
+            &dataset,
+            "vec",
+            all_ids.clone(),
+            replay.clone(),
+            Some(4),
+            true,
+        )
+        .await?
+        .expect("expected bounded sample");
+        let bounded_b = sample_vectors(&dataset, "vec", all_ids, replay, Some(4), true)
             .await?
             .expect("expected bounded sample");
         assert_eq!(bounded_a.len(), 4);
@@ -1179,7 +1207,7 @@ mod tests {
             .finish(dataset.session().spill_store())
             .await?;
 
-        let sample = sample_vectors(&dataset, "vec", all_ids, replay, Some(16))
+        let sample = sample_vectors(&dataset, "vec", all_ids, replay, Some(16), true)
             .await?
             .expect("expected bounded reservoir sample");
         assert_eq!(sample.len(), 16);

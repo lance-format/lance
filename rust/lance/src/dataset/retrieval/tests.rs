@@ -6,9 +6,11 @@ use std::ops::Not;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
-    RecordBatchIterator, StringArray, StructArray, UInt64Array, types::Float32Type,
+    RecordBatchIterator, StringArray, StructArray, UInt64Array,
+    types::{Float32Type, UInt64Type},
 };
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
 use datafusion_expr::{col, lit};
@@ -1775,4 +1777,111 @@ async fn test_scoped_exact_scalar_filter_empty_fragment_scope_returns_allow_noth
         }
         other => panic!("expected empty Exact mask, got {other:?}"),
     }
+}
+
+/// The retrieval kernel's documented contract is that `VectorCandidates`
+/// carries logical row ids ([`MaskDomain::RowId`]). An address-domain segment
+/// ranks and reports the identifier its partitions store, so the kernel
+/// translates its surviving hits — and builds the mask it pushes into the
+/// index's own search in that same stored domain, which is what the deletion
+/// below exercises.
+///
+/// Every fragment past the first is where a row id and a row address diverge,
+/// so this queries near a row in the last one. Untranslated, the hit comes
+/// back as `frag << 32 | offset`, far outside the dataset's row ids, and the
+/// take in `refine_vector_candidates` finds nothing.
+#[tokio::test]
+async fn vector_hits_cross_fragments_are_reported_as_row_ids() {
+    const ROWS: i32 = 40;
+    const PER_FRAGMENT: usize = 10;
+    let mut ds = write_vector_dataset(ROWS, 8, PER_FRAGMENT, true).await;
+    assert!(ds.manifest().uses_stable_row_ids());
+    assert_eq!(ds.fragments().len(), 4);
+    let params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let segments = ds.load_indices().await.unwrap();
+    assert!(
+        segments
+            .iter()
+            .all(|segment| segment.results_are_row_addrs()),
+        "this test is only meaningful over address-domain segments"
+    );
+
+    // Delete a row in the last fragment, so the deletion mask the prefilter
+    // builds is consulted against stored addresses too.
+    let deleted_row_id = (ROWS - 2) as u64;
+    ds.delete(&format!("id = {}", ROWS - 2)).await.unwrap();
+
+    let live: HashSet<u64> = ds
+        .scan()
+        .with_row_id()
+        .project::<&str>(&[])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap()[ROW_ID]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect();
+    assert!(!live.contains(&deleted_row_id));
+
+    let target = ds
+        .resolve_vector_target(&VectorTargetRequest {
+            column: "vec".to_string(),
+            requested_metric: Some(DistanceType::L2),
+            index_segments: None,
+            requested_fragments: None,
+            fast_search: false,
+        })
+        .await
+        .unwrap();
+    assert!(target.address_domain);
+    let prefilter = target
+        .query_prefilter(None, MaskDomain::RowId)
+        .await
+        .unwrap();
+
+    // Nearest the last fragment's rows, which sit furthest from their ids.
+    let last = (ROWS - 1) as f32;
+    let query = make_vector_query(
+        vec![last, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.25],
+        PER_FRAGMENT,
+        DistanceType::L2,
+    );
+    let hits = search_vector_segment(
+        &target.segments()[0],
+        &query,
+        false,
+        1,
+        None,
+        &prefilter,
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(hits.coordinate_domain, MaskDomain::RowId);
+    assert!(!hits.is_empty());
+    for row_id in &hits.row_ids {
+        assert!(
+            live.contains(row_id),
+            "hit {row_id} is not a live logical row id; \
+             row addresses in the last fragment would be >= {}",
+            3u64 << 32
+        );
+    }
+    assert!(
+        hits.row_ids.contains(&((ROWS - 1) as u64)),
+        "the row nearest the query must come back, got {:?}",
+        hits.row_ids
+    );
+    assert!(
+        !hits.row_ids.contains(&deleted_row_id),
+        "the deleted row must be masked out, got {:?}",
+        hits.row_ids
+    );
 }

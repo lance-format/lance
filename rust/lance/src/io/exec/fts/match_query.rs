@@ -23,7 +23,7 @@ use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
@@ -779,7 +779,7 @@ impl ExecutionPlan for MatchQueryExec {
             )
             .await?;
 
-            let mut pre_filter = build_prefilter_in_domain(
+            let mut pre_filter = build_prefilter(
                 context.clone(),
                 partition,
                 &prefilter_source,
@@ -794,8 +794,7 @@ impl ExecutionPlan for MatchQueryExec {
                 // (`fts_segments_are_address_domain`), so the masks pushed into the
                 // index's own search are read in that domain.
                 address_domain,
-            )
-            .await?;
+            )?;
             let deleted_fragments =
                 indices
                     .iter()

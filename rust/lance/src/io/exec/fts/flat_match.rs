@@ -1313,7 +1313,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     // Both sources finalize to the row-id domain every
                     // `PreFilter` mask is expressed in, while this node emits
                     // the row addresses the FTS path ranks on -- the same
-                    // translation `build_prefilter_in_domain` does for the
+                    // translation `build_prefilter` does for the
                     // indexed sibling's masks.
                     let mask = row_id_mask_to_row_addr_domain(&ds, mask).await?;
                     let schema = stream.schema();

@@ -8,7 +8,11 @@ use lance_core::utils::{address::RowAddress, row_addr_remap::RowAddrRemap};
 use lance_index::scalar::RowAddrTranslator;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
-use std::{any::Any, collections::HashMap, fmt::Display};
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet},
+    fmt::Display,
+};
 
 mod bounded_partition_stream;
 pub mod builder;
@@ -26,6 +30,7 @@ pub mod utils;
 mod fixture_test;
 
 use self::{ivf::*, pq::PQIndex};
+use crate::dataset::rowids::{RowAddrToRowId, live_row_addr_to_row_id_lookup};
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_schema::{DataType, Schema};
@@ -45,6 +50,7 @@ use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantize
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use lance_index::vector::ivf::storage::IvfModel;
+use lance_index::vector::storage::{file_identity_column, identity_column_for_version};
 use object_store::path::Path;
 pub use partition_artifact::PartitionArtifactBuilder;
 
@@ -122,6 +128,209 @@ fn has_unowned_fragment_rows(
         .any(|row_addr| !owned_fragments.contains(RowAddress::from(row_addr).fragment_id()))
 }
 
+/// Reject an auxiliary file that names its identity column for one domain
+/// while the manifest declares the other.
+///
+/// Both are written from a single `index_version`
+/// ([`identity_column_for_version`]), so a disagreement means the segment was
+/// produced by something other than that path -- and the identifiers inside
+/// are `u64` either way, so without this check the mismatch would be read as
+/// the wrong numbering system rather than reported. It turns the exact
+/// foot-gun the row-address migration is about into a loud failure.
+///
+/// Checked where the auxiliary file is first read, so a process that already
+/// holds a reconstructable state for this segment reuses it without
+/// rechecking. That is the point: the case worth catching is a bad segment
+/// reaching a reader that has never opened it, and a cached state was built
+/// by an open that passed this check.
+pub(crate) fn check_vector_identity_domain(
+    aux_schema: &lance_core::datatypes::Schema,
+    index_meta: &IndexMetadata,
+) -> Result<()> {
+    let expected = identity_column_for_version(index_meta.index_version as u32);
+    let found = file_identity_column(aux_schema);
+    if found == expected {
+        return Ok(());
+    }
+    Err(Error::index(format!(
+        "vector index segment '{}' ({}) stores its identities under `{found}`, but its \
+         index_version {} declares the {} domain, whose column is `{expected}`. Rebuild the \
+         index with create_index(..., replace: true).",
+        index_meta.name,
+        index_meta.uuid,
+        index_meta.index_version,
+        if expected == lance_core::ROW_ADDR {
+            "row-address"
+        } else {
+            "row-id"
+        },
+    )))
+}
+
+/// The one identity domain every segment in `segments` agrees on: `true` when
+/// they store physical row addresses, `false` when they store row ids. An
+/// empty set has nothing to contradict and answers `true`.
+///
+/// A vector query searches every segment of an index and merges their hits on
+/// the stored identifier alone, and so does a merge that folds one segment
+/// into another. Neither can combine the two domains, so a disagreement is
+/// reported naming both offenders rather than silently comparing a row id
+/// against a row address.
+///
+/// Committing a mixed set under one index name is already refused
+/// (`manifest_build`'s per-name check), so reaching this with one means the
+/// manifest was written by something other than that path.
+pub(crate) fn vector_segments_are_address_domain<'a>(
+    segments: impl IntoIterator<Item = &'a IndexMetadata>,
+) -> Result<bool> {
+    let mut segments = segments.into_iter();
+    let Some(first) = segments.next() else {
+        return Ok(true);
+    };
+    let first_is_row_addrs = first.results_are_row_addrs();
+    let Some(other) =
+        segments.find(|segment| segment.results_are_row_addrs() != first_is_row_addrs)
+    else {
+        return Ok(first_is_row_addrs);
+    };
+    let describe = |segment: &IndexMetadata| {
+        format!(
+            "'{}' ({}, index_version {}) stores row {}",
+            segment.name,
+            segment.uuid,
+            segment.index_version,
+            if segment.results_are_row_addrs() {
+                "addresses"
+            } else {
+                "ids"
+            },
+        )
+    };
+    Err(Error::invalid_input(format!(
+        "vector index segments disagree on the identity domain they store: segment {} \
+         while segment {}. A search merges their hits on that identifier alone and cannot \
+         combine the two domains. Rebuild the index with create_index(..., replace: true).",
+        describe(first),
+        describe(other),
+    )))
+}
+
+/// The translation from `segments`' stored row addresses to the row ids every
+/// caller outside the index expects, or `None` when the two coincide.
+///
+/// A segment built in the row-address domain identifies each vector by where
+/// it physically sits, so everything it reports names addresses. Every
+/// consumer -- the refine step, the take, the user's `_rowid` column, the row
+/// ids `find_duplicate_pairs` and the Hamming clustering document -- is keyed
+/// by row id, so results are translated here, on the few rows that actually
+/// come back, rather than by keeping the whole search in the row-id domain.
+///
+/// Every segment of one index agrees on its domain
+/// (`vector_segments_are_address_domain`), so the first one answers for all.
+pub(crate) async fn vector_segments_row_addr_to_row_id(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+) -> Result<Option<Arc<RowAddrToRowId>>> {
+    if !dataset.manifest.uses_stable_row_ids()
+        || !segments
+            .first()
+            .is_some_and(IndexMetadata::results_are_row_addrs)
+    {
+        return Ok(None);
+    }
+    // A hit can only come from a fragment one of these segments covers. A
+    // segment without a bitmap makes no claim, so every live fragment is
+    // loaded instead.
+    let fragment_ids = match segments
+        .iter()
+        .map(|segment| segment.fragment_bitmap.as_ref())
+        .collect::<Option<Vec<_>>>()
+    {
+        Some(bitmaps) => bitmaps
+            .into_iter()
+            .flat_map(roaring::RoaringBitmap::iter)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        None => dataset
+            .manifest
+            .fragments
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect(),
+    };
+    Ok(Some(Arc::new(
+        live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?,
+    )))
+}
+
+/// Whether a build of `params` over `dataset` stores each vector's row address
+/// rather than its row id.
+///
+/// A build stores addresses only when every identity reaching it is one. Three
+/// kinds of input are not:
+///
+/// - The legacy IVF_PQ writer selected by [`IndexFileVersion::Legacy`] scans
+///   `_rowid` and is not part of the row-address migration.
+/// - A precomputed partition map or shuffle buffer
+///   ([`IvfBuildParams::precomputed_partitions_file`],
+///   [`IvfBuildParams::precomputed_shuffle_buffers`]) is produced by a separate
+///   process -- today `lance.indices.compute_partitions` and `compute_pq_codes`
+///   -- which keys each row by its logical row id.
+/// - A precomputed partition artifact
+///   ([`IvfBuildParams::precomputed_partition_artifact_uri`]) carries the
+///   `_rowid` values its producer was told to encode.
+///
+/// Each of those keeps the whole build in the row-id domain, so that what a
+/// segment stores and the `index_version` it announces always agree. Changing
+/// any of those producers to emit addresses is a separate change to its own
+/// contract; until then, relabelling their output would be the silent
+/// corruption this returning `false` prevents.
+///
+/// Without stable row ids a row id and a row address are the same number, so
+/// no build stores anything an older reader cannot read.
+pub(crate) fn vector_build_stores_row_addrs(dataset: &Dataset, params: &VectorIndexParams) -> bool {
+    dataset.manifest.uses_stable_row_ids()
+        && !matches!(params.version, IndexFileVersion::Legacy)
+        && !vector_params_name_rows_by_row_id(params)
+}
+
+/// Whether `params` feeds the build identities a separate producer chose, which
+/// are row ids. See [`vector_build_stores_row_addrs`].
+pub(crate) fn vector_params_name_rows_by_row_id(params: &VectorIndexParams) -> bool {
+    matches!(
+        params.stages.first(),
+        Some(StageParams::Ivf(ivf)) if ivf_params_name_rows_by_row_id(ivf)
+    )
+}
+
+/// The [`IvfBuildParams`] half of [`vector_params_name_rows_by_row_id`], for
+/// the builder, which holds the IVF stage on its own.
+pub(crate) fn ivf_params_name_rows_by_row_id(ivf: &IvfBuildParams) -> bool {
+    ivf.precomputed_partitions_file.is_some()
+        || ivf.precomputed_shuffle_buffers.is_some()
+        || ivf.precomputed_partition_artifact_uri.is_some()
+}
+
+/// The `index_version` a vector segment built now with `params` is stamped
+/// with.
+///
+/// A segment that stores row addresses announces the version shared by every
+/// migrated subtype; one that stores row ids keeps the version its subtype
+/// carried before the migration and stays readable by releases that predate
+/// it. [`vector_build_stores_row_addrs`] decides which this build is.
+pub(crate) fn vector_index_version_for(
+    dataset: &Dataset,
+    index_type: IndexType,
+    params: &VectorIndexParams,
+) -> u32 {
+    if vector_build_stores_row_addrs(dataset, params) {
+        index_type.version() as u32
+    } else {
+        index_type.row_id_domain_version() as u32
+    }
+}
+
 /// A materialized snapshot of one logical vector index and all of its segments.
 #[derive(Debug)]
 pub struct LogicalVectorIndex {
@@ -152,6 +361,9 @@ impl LogicalVectorIndex {
                 name, column
             )));
         }
+        // Checked once, here, so every view built from this snapshot -- search,
+        // optimize, remap -- can take one domain for all of its segments.
+        vector_segments_are_address_domain(segments.iter().map(|(metadata, _)| metadata))?;
 
         Ok(Self {
             name,
@@ -178,6 +390,12 @@ impl LogicalVectorIndex {
     /// Returns the committed metadata for all physical segments.
     pub fn metadatas(&self) -> impl ExactSizeIterator<Item = &IndexMetadata> + '_ {
         self.segments.iter().map(|(metadata, _)| metadata)
+    }
+
+    /// Whether this index's segments store physical row addresses rather than
+    /// row ids. Every segment agrees (`LogicalVectorIndex::try_new` checks).
+    pub fn results_are_row_addrs(&self) -> bool {
+        self.segments[0].0.results_are_row_addrs()
     }
 
     /// Returns the indexed row count for each segment.
@@ -245,6 +463,13 @@ impl<'a> LogicalIvfView<'a> {
     ///
     /// The returned stream preserves segment boundaries only implicitly through
     /// concatenation order; callers should treat it as a merged partition view.
+    ///
+    /// This reports what the partitions physically hold, so its `_rowid`
+    /// column is in the index's own identity domain: row addresses when
+    /// [`LogicalVectorIndex::results_are_row_addrs`] is true, and row ids
+    /// otherwise. A caller that needs row ids on an address-domain index must
+    /// translate them, as a search does at the exec boundary; translating here
+    /// would deny the other callers the physical identifiers they came for.
     pub async fn read_partition(
         &self,
         partition_id: usize,
@@ -2879,7 +3104,13 @@ pub async fn initialize_vector_index(
         dataset_version: target_dataset.manifest.version,
         fragment_bitmap,
         index_details: source_index.index_details.clone(),
-        index_version: source_index.index_version,
+        // The build above wrote the target dataset's rows, so the segment
+        // stores the identities that build chose. Copying the source's
+        // version instead would label them by a dataset they never came from
+        // -- a source without stable row ids initializing a target with them
+        // would announce row ids over stored addresses.
+        index_version: vector_index_version_for(target_dataset, params.index_type(), &params)
+            as i32,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: Some(summary.files),
