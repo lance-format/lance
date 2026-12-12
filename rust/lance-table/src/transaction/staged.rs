@@ -196,12 +196,6 @@ fn actions_for_new_fragment(id: Ref, fragment: Fragment) -> Result<Vec<Action>> 
     if deletion_file.is_some() {
         return Err(unstageable_fragment("deletion_file", first_path));
     }
-    if clustering_id.is_some() {
-        return Err(unstageable_fragment("clustering_id", first_path));
-    }
-    if !metadata.is_empty() {
-        return Err(unstageable_fragment("metadata", first_path));
-    }
     let physical_rows = physical_rows.ok_or_else(|| {
         Error::invalid_input(format!(
             "Fragment written for append must record physical rows. Its first data file is {first_path}"
@@ -219,8 +213,8 @@ fn actions_for_new_fragment(id: Ref, fragment: Fragment) -> Result<Vec<Action>> 
             row_id_meta,
             last_updated_at_version_meta,
             created_at_version_meta,
-            clustering_id: None,
-            metadata: Default::default(),
+            clustering_id: clustering_id.map(|id| Ref::Committed(u64::from(id))),
+            metadata: Arc::new(metadata),
             data_change: true,
         },
     ))];
@@ -258,7 +252,9 @@ fn data_file_action(fragment: Ref, file: DataFile) -> Result<AddDataFile> {
 mod tests {
     use super::*;
     use crate::feature_flags::FLAG_STABLE_ROW_IDS;
-    use crate::format::{DataStorageFormat, RowDatasetVersionSequence, RowIdMeta};
+    use crate::format::{
+        DataStorageFormat, DeletionFile, DeletionFileType, RowDatasetVersionSequence, RowIdMeta,
+    };
     use crate::rowids::{RowIdSequence, read_row_ids, write_row_ids};
     use lance_arrow::BLOB_META_KEY;
     use lance_core::datatypes::Schema;
@@ -473,10 +469,19 @@ mod tests {
         let mut changes =
             StagedChanges::new(base, Vec::new(), &ManifestBuildConfig::default()).unwrap();
         let mut bad = new_fragment("data/bad.lance", 1, ConcreteFileVersion::V2_1);
-        bad.clustering_id = Some(7);
+        bad.deletion_file = Some(DeletionFile {
+            read_version: 3,
+            id: 0,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: None,
+        });
 
         let err = changes.stage_appended_fragments(vec![bad]).unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+        assert!(err.to_string().contains("deletion_file"), "{err}");
         assert!(changes.is_empty());
         assert_eq!(changes.next_local_fragment_id(), 0);
     }

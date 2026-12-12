@@ -65,8 +65,9 @@
 /// here. A module that does not supply the full set of methods fails to
 /// compile.
 ///
-/// The variant name doubles as the protobuf `oneof` variant name and as the
-/// action's name in errors and logs, so the three cannot drift apart.
+/// Most variants share the protobuf `oneof` name and the name in errors and
+/// logs. The protobuf conversion selects distinct wire variants for fragment
+/// and index-segment additions carrying object metadata.
 ///
 /// This is defined ahead of the modules below so it is in scope for all of
 /// them; `macro_rules!` visibility runs from the definition to the end of the

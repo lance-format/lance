@@ -2749,6 +2749,10 @@ async fn stage_action_append(read: &Arc<Dataset>, batch: RecordBatch) -> Transac
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: fragment
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(fragment.metadata),
                 data_change: true,
             },
         )));

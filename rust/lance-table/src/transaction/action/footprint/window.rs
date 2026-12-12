@@ -4,7 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
-use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Rebase, Verdict};
+use super::{ConfigMap, Conflict, ConflictCause, Footprint, Forbid, Part, Rebase, Verdict};
 use crate::format::clustering::same_field_type_identity;
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
@@ -319,12 +319,20 @@ impl Footprint {
                 changed.get_or_insert((part, part_steps));
             }
         }
+        // Compare wide schemas at most once, and only for legacy clustering.
+        let has_endpoint_schema_changes = !window.since.uses_non_reusable_field_ids()
+            && self
+                .forbids
+                .iter()
+                .any(|(forbid, _)| matches!(forbid, Forbid::LegacySchemaChanges))
+            && (window.since.schema != window.latest.schema
+                || window.since.schema.metadata != window.latest.schema.metadata);
         let mut collisions = vec![];
         // The commits that did something a forbid names.
         let mut offenders = BTreeSet::new();
         for (index, theirs) in committed.iter().enumerate() {
             for (forbid, step) in &self.forbids {
-                if forbid.occurs_in(&theirs.did, &window.since.schema) {
+                if forbid.occurs_in(&theirs.did, window.since, has_endpoint_schema_changes) {
                     steps.extend(*step);
                     offenders.insert(index);
                     collisions.push((forbid.collision(), *step));

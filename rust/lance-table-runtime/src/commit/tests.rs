@@ -32,8 +32,8 @@ use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
 use lance_table::transaction::action::{
-    Action, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref,
-    SetDeletionFile, TombstoneFieldData, UserStep,
+    Action, AddClustering, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField,
+    FieldRef, Ref, ReserveFragmentIds, SetDeletionFile, TombstoneFieldData, UserStep,
 };
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
 use object_store::path::Path;
@@ -1364,6 +1364,98 @@ fn action_set(table: &Table, actions: Vec<Action>) -> Transaction {
             "step", actions,
         )])),
     )
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn clustering_rejects_legacy_id_reuse_with_equal_endpoint_schemas(
+    #[values(false, true)] named_operations: bool,
+) {
+    let read = Arc::new(test_commit_table(0, 0).await);
+    assert!(!read.manifest.uses_non_reusable_field_ids());
+    let drop_field = if named_operations {
+        Transaction::new_from_version(
+            read.version_id(),
+            Operation::Project {
+                schema: read.schema().project(&["a"]).unwrap(),
+                preserves_nullability: true,
+            },
+        )
+    } else {
+        action_set(
+            &read,
+            vec![Action::DropField(DropField::new(FieldRef::Committed(1)))],
+        )
+    };
+    let dropped = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(drop_field)
+        .await
+        .unwrap();
+    let add_field = if named_operations {
+        Transaction::new_from_version(
+            dropped.version_id(),
+            Operation::Merge {
+                fragments: vec![],
+                schema: read.schema().clone(),
+                preserves_nullability: true,
+            },
+        )
+    } else {
+        action_set(
+            &dropped,
+            vec![Action::AddField(AddField::new(
+                0,
+                read.schema().field_by_id(1).unwrap().clone(),
+            ))],
+        )
+    };
+    let readded = CommitBuilder::new(Arc::new(dropped))
+        .with_experimental_composite_operations(true)
+        .execute(add_field)
+        .await
+        .unwrap();
+    assert_eq!(read.schema(), readded.schema());
+    let pending = action_set(
+        &read,
+        vec![Action::AddClustering(
+            AddClustering::try_new(0, vec![FieldRef::Committed(1)], "provider".into(), 1).unwrap(),
+        )],
+    );
+    let error = CommitBuilder::new(Arc::new(readded))
+        .with_experimental_composite_operations(true)
+        .execute(pending)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { version: 2, .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("across a schema change"),
+        "{error}"
+    );
+    assert_eq!(read.latest_version_id().await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn clustering_replays_legacy_keys_after_a_schema_free_commit() {
+    let read = test_commit_table(0, 0).await;
+    assert!(!read.manifest.uses_non_reusable_field_ids());
+    let concurrent = action_set(
+        &read,
+        vec![Action::ReserveFragmentIds(ReserveFragmentIds::new(1))],
+    );
+    let pending = action_set(
+        &read,
+        vec![Action::AddClustering(
+            AddClustering::try_new(0, vec![FieldRef::Committed(0)], "provider".into(), 1).unwrap(),
+        )],
+    );
+    let committed = commit_after(read, concurrent, pending).await.unwrap();
+    assert_eq!(committed.version_id(), 3);
+    assert!(committed.manifest.uses_non_reusable_field_ids());
+    assert_eq!(committed.manifest.clustering[0].columns, vec![0]);
 }
 
 /// Commit `theirs` on top of `read`, then `ours`, which read `read` too.

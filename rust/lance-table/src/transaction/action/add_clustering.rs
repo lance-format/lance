@@ -4,7 +4,7 @@
 //! Mint an immutable clustering definition.
 
 use super::apply::{ApplyError, ApplyResult, WorkingManifest};
-use super::{FieldRef, Footprint, Part};
+use super::{FieldRef, Footprint};
 use crate::format::{ClusteringDefinition, pb_actions};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -32,7 +32,9 @@ pub struct AddClustering {
 impl AddClustering {
     /// Create a definition with nonempty, distinct schema field references, a
     /// nonempty provider, and a nonzero provider-assigned version. Committed
-    /// columns must retain their type identity across concurrent commits;
+    /// columns must retain their type identity across concurrent commits. If
+    /// the read version allows field ID reuse, no intervening commit may change
+    /// the schema, even if the landing schema matches the read schema;
     /// local columns must have been minted earlier in the operation.
     pub fn try_new(
         local: u32,
@@ -119,11 +121,7 @@ impl AddClustering {
     }
 
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        for column in &self.columns {
-            if let FieldRef::Committed(id) = column {
-                footprint.touch(Part::FieldTypeIdentity(*id));
-            }
-        }
+        footprint.require_clustering_fields(&self.columns);
     }
 }
 
@@ -159,18 +157,24 @@ impl TryFrom<pb_actions::AddClustering> for AddClustering {
 mod tests {
     use super::*;
     use crate::feature_flags::{FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA};
+    use crate::format::DataFile;
     use crate::transaction::action::test_support::{
         added_field, apply, apply_after_reading, one_column_file, unbacked_manifest,
     };
     use crate::transaction::action::{
         Action, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
-        AddIndexSegmentParts, CompositeOperation, Ref, ResetTable, UserStep, Verdict, Window,
+        AddIndexSegmentParts, CompositeOperation, ConfigUpdate, DropField, Ref, ResetTable,
+        UserStep, Verdict, Window,
     };
     use crate::transaction::test_support::default_build_config;
-    use crate::transaction::{Operation, ReadVersionState, Transaction};
+    use crate::transaction::{Operation, ReadVersionState, Transaction, UpdateMap};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_arrow::BLOB_META_KEY;
+    use lance_core::datatypes::Field;
+    use lance_file::version::ConcreteFileVersion;
     use prost::Message;
     use rstest::rstest;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -380,6 +384,94 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::schema_metadata(None)]
+    #[case::field_metadata(Some(FieldRef::Committed(0)))]
+    #[case::local_field(Some(FieldRef::Local(0)))]
+    fn test_legacy_schema_changes_cannot_be_undone_to_allow_clustering(
+        #[case] field: Option<FieldRef>,
+    ) {
+        let read = unbacked_manifest();
+        let mut concurrent = vec![];
+        if matches!(field, Some(FieldRef::Local(_))) {
+            concurrent.push(Action::AddField(AddField::new(0, added_field("temporary"))));
+        }
+        for value in [Some("value"), None] {
+            let update = UpdateMap {
+                update_entries: vec![("test.key", value).into()],
+                replace: false,
+            };
+            let config = match field {
+                Some(field) => ConfigUpdate::default().with_field_metadata(field, update),
+                None => ConfigUpdate::default().with_schema_metadata(update),
+            };
+            concurrent.push(Action::ConfigUpdate(config));
+        }
+        if let Some(field @ FieldRef::Local(_)) = field {
+            concurrent.push(Action::DropField(DropField::new(field)));
+        }
+        let latest = apply(&read, concurrent.clone()).unwrap();
+        assert_eq!(latest.schema, read.schema);
+        assert_eq!(latest.schema.metadata, read.schema.metadata);
+        let concurrent =
+            CompositeOperation::new(vec![UserStep::new("change and restore", concurrent)]);
+        let pending = CompositeOperation::new(vec![UserStep::new(
+            "cluster",
+            vec![add(0, vec![FieldRef::Committed(0)])],
+        )]);
+        assert!(matches!(
+            Footprint::from(&pending).check(&Window::new(
+                &read,
+                &latest,
+                vec![Footprint::from(&concurrent)],
+            )),
+            Verdict::Conflict(_)
+        ));
+    }
+
+    #[test]
+    fn test_legacy_clustering_rejects_implicit_blob_schema_promotion() {
+        let blob = Field::try_from(
+            ArrowField::new("blob", DataType::LargeBinary, true)
+                .with_metadata(HashMap::from([(BLOB_META_KEY.into(), "true".into())])),
+        )
+        .unwrap();
+        let read = apply(
+            &unbacked_manifest(),
+            vec![Action::AddField(AddField::new(0, blob))],
+        )
+        .unwrap();
+        let concurrent = vec![Action::AddDataFile(
+            AddDataFile::try_new_unchecked(
+                Ref::Committed(0),
+                DataFile {
+                    column_indices: Arc::from([0]),
+                    ..DataFile::new_unstarted("blob.lance", ConcreteFileVersion::V2_2)
+                },
+                vec![FieldRef::Committed(1)],
+                None,
+                true,
+            )
+            .unwrap(),
+        )];
+        let latest = apply(&read, concurrent.clone()).unwrap();
+        assert!(latest.schema.field_by_id(1).unwrap().is_blob_v2());
+        let concurrent = CompositeOperation::new(vec![UserStep::new("write blob", concurrent)]);
+        assert!(!Footprint::from(&concurrent).changes_schema());
+        let pending = CompositeOperation::new(vec![UserStep::new(
+            "cluster unrelated key",
+            vec![add(0, vec![FieldRef::Committed(0)])],
+        )]);
+        assert!(matches!(
+            Footprint::from(&pending).check(&Window::new(
+                &read,
+                &latest,
+                vec![Footprint::from(&concurrent)],
+            )),
+            Verdict::Conflict(_)
+        ));
+    }
+
     #[test]
     fn test_definition_and_object_references_relocate_together() {
         let read = unbacked_manifest();
@@ -411,6 +503,7 @@ mod tests {
                         clustering_id: Some(Ref::Local(0)),
                         metadata: Default::default(),
                         data_change: false,
+                        minor_version: 0,
                     })
                     .unwrap(),
                 ),
@@ -546,7 +639,8 @@ mod tests {
 
     #[test]
     fn test_concurrent_type_change_is_rejected_at_apply() {
-        let read = unbacked_manifest();
+        let mut read = unbacked_manifest();
+        Transaction::activate_field_identity_for_clustering(&mut read).unwrap();
         let mut current = read.clone();
         current.version += 1;
         current.schema.fields[0].logical_type = "string".into();
@@ -626,6 +720,7 @@ mod tests {
     #[test]
     fn test_committed_ref_cannot_bind_a_same_operation_definition_on_another_branch() {
         let mut read = unbacked_manifest();
+        Transaction::activate_field_identity_for_clustering(&mut read).unwrap();
         read.max_clustering_id = 7;
         read.clustering = vec![ClusteringDefinition {
             id: 7,
@@ -657,5 +752,134 @@ mod tests {
         .unwrap();
         assert_eq!(next.max_clustering_id, 1);
         assert_eq!(next.fragments.last().unwrap().clustering_id, Some(1));
+    }
+
+    #[test]
+    fn test_landing_manifest_cannot_substitute_for_the_read_version() {
+        let read = unbacked_manifest();
+        let landing = apply(&read, vec![add(0, vec![FieldRef::Committed(0)])]).unwrap();
+        assert!(landing.uses_non_reusable_field_ids());
+        let transaction = Transaction::new(
+            read.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "cluster",
+                vec![add(0, vec![FieldRef::Committed(0)])],
+            )])),
+            None,
+        );
+        let error = transaction
+            .build_manifest_with_read_version(
+                Some(&landing),
+                vec![],
+                "tx",
+                &default_build_config(),
+                Some(ReadVersionState {
+                    manifest: &landing,
+                    indices: &[],
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("does not match supplied read manifest version"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_legacy_drop_and_readd_cannot_hide_in_equal_schemas() {
+        let read = apply(
+            &unbacked_manifest(),
+            vec![Action::AddField(AddField::new(0, added_field("key")))],
+        )
+        .unwrap();
+        let dropped = vec![Action::DropField(DropField::new(FieldRef::Committed(1)))];
+        let added = vec![Action::AddField(AddField::new(0, added_field("key")))];
+        let middle = apply(&read, dropped.clone()).unwrap();
+        let landing = apply(&middle, added.clone()).unwrap();
+        assert_eq!(read.schema, landing.schema);
+        let pending = CompositeOperation::new(vec![UserStep::new(
+            "cluster",
+            vec![add(0, vec![FieldRef::Committed(1)])],
+        )]);
+        let committed = [dropped, added]
+            .into_iter()
+            .map(|actions| {
+                Footprint::from(&CompositeOperation::new(vec![UserStep::new(
+                    "schema", actions,
+                )]))
+            })
+            .collect();
+        let verdict = Footprint::from(&pending).check(&Window::new(&read, &landing, committed));
+        let Verdict::Conflict(conflict) = verdict else {
+            panic!("reused field ID was accepted");
+        };
+        assert_eq!(
+            conflict.cause,
+            super::super::ConflictCause::Collision(super::super::Collision::SchemaChanged,)
+        );
+        let error =
+            apply_after_reading(&read, &landing, pending.steps[0].actions.clone()).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("verified schema history"),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    #[case::missing(None, false)]
+    #[case::verified(Some((0, 0)), true)]
+    #[case::wrong_read(Some((1, 0)), false)]
+    #[case::wrong_landing(Some((0, 1)), false)]
+    fn test_legacy_replay_requires_history_for_the_exact_versions(
+        #[case] offsets: Option<(u64, u64)>,
+        #[case] is_accepted: bool,
+    ) {
+        let read = unbacked_manifest();
+        let landing = apply(
+            &read,
+            vec![Action::ReserveFragmentIds(
+                super::super::ReserveFragmentIds::new(1),
+            )],
+        )
+        .unwrap();
+        let mut config = default_build_config();
+        if let Some((read_offset, landing_offset)) = offsets {
+            config = config.with_verified_clustering_schema(
+                read.version + read_offset,
+                landing.version + landing_offset,
+            );
+        }
+        let transaction = Transaction::new(
+            read.version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "cluster",
+                vec![add(0, vec![FieldRef::Committed(0)])],
+            )])),
+            None,
+        );
+        let result = transaction.build_manifest_with_read_version(
+            Some(&landing),
+            vec![],
+            "tx",
+            &config,
+            Some(ReadVersionState {
+                manifest: &read,
+                indices: &[],
+            }),
+        );
+        if is_accepted {
+            assert_eq!(result.unwrap().0.clustering[0].columns, vec![0]);
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("verified schema history"),
+                "{error}"
+            );
+        }
     }
 }
