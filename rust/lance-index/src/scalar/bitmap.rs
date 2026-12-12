@@ -834,11 +834,28 @@ impl BitmapIndex {
         // Checking here (before the cached-lookup fast path) also avoids
         // returning an unmapped-value response as a spurious cache hit if a
         // prior insert somehow ended up under `cache_key`.
-        let row_offset = match self.index_map.get(key) {
-            Some(loc) => *loc,
-            None => return Ok(Held::unheld(Arc::new(RowAddrTreeMap::default()))),
+        let Some(row_offset) = self.bitmap_offset(key) else {
+            return Ok(Held::unheld(Arc::new(RowAddrTreeMap::default())));
         };
         self.load_bitmap_at(row_offset, metrics, true).await
+    }
+
+    pub(super) fn bitmap_offset(&self, key: &OrderableScalarValue) -> Option<usize> {
+        self.index_map.get(key).copied()
+    }
+
+    /// Read a resolved non-null key, without propagating the NULL-key bitmap.
+    pub(super) async fn search_exact_at(
+        &self,
+        row_offset: usize,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<NullableRowAddrSet> {
+        metrics.record_comparisons(1);
+        let bitmap = self.load_bitmap_at(row_offset, Some(metrics), true).await?;
+        Ok(NullableRowAddrSet::new(
+            (*bitmap).clone(),
+            RowAddrTreeMap::default(),
+        ))
     }
 
     /// The row set at `row_offset`; `reserve` is false inside a cache loader,
@@ -2812,8 +2829,9 @@ pub(crate) mod test_util {
     use lance_io::object_store::ObjectStore;
     use lance_select::RowAddrTreeMap;
 
-    use crate::scalar::IndexStore;
+    use super::BitmapIndex;
     use crate::scalar::lance_format::LanceIndexStore;
+    use crate::scalar::{IndexReader, IndexStore};
 
     /// A local index store in a fresh temporary directory. The directory is
     /// returned because dropping it deletes the store.
@@ -2825,6 +2843,10 @@ pub(crate) mod test_util {
             Arc::new(LanceCache::no_cache()),
         ));
         (tmpdir, store)
+    }
+
+    pub async fn set_posting_reader(index: &BitmapIndex, reader: Arc<dyn IndexReader>) {
+        *index.lazy_reader.index_reader.lock().await = Some(reader);
     }
 
     /// Every `(key, bitmap)` row of a bitmap-shaped index file, in file order.

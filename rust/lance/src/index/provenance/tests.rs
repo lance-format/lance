@@ -6,7 +6,7 @@ use crate::index::tests::support::*;
 
 use std::sync::Arc;
 
-use arrow::datatypes::Int32Type;
+use arrow::datatypes::{Float32Type, Int32Type};
 use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field, Schema};
 use lance_core::utils::tempfile::TempStrDir;
@@ -14,19 +14,27 @@ use lance_datagen::{array, gen_batch};
 use lance_index::IndexType;
 use lance_index::frag_reuse::{FragDigest, FragReuseGroup, FragReuseIndexDetails};
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+use lance_index::vector::ivf::IvfBuildParams;
+use lance_linalg::distance::MetricType;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{DataStorageFormat, DeletionFileType};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
+use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::{WriteMode, WriteParams};
+use crate::dataset::{
+    MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WhenMatched, WhenNotMatched,
+    WriteMode, WriteParams,
+};
 use crate::index::DatasetIndexExt;
+use crate::index::api::IntoIndexSegment;
 use crate::index::frag_reuse_with_stable_row_ids::history::tests::{
     assert_answers_through, catch_up_i_idx, coverage_of, create_zone_map, history,
 };
 use crate::index::lifecycle::build_index_metadata_from_segments;
 use crate::index::loading::load_all_indices;
+use crate::index::vector::VectorIndexParams;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, compact_into_two};
 
 /// A compaction's commit is the version after its reuse record, and only if
@@ -1089,4 +1097,614 @@ async fn test_carried_coverage_holds_only_unchanged_rows() {
         covered += carry_under_workload(seed).await;
     }
     assert!(covered >= 1000, "only {covered} fragments stayed covered");
+}
+
+async fn write_stable_row_id_vector_fixture(uri: &str) -> (Dataset, u64) {
+    let reader = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("other", array::step_custom::<Int32Type>(100, 1))
+        .col("vec", array::rand_vec::<Float32Type>(8.into()))
+        .into_reader_rows(
+            lance_datagen::RowCount::from(32),
+            lance_datagen::BatchCount::from(1),
+        );
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 16,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, IvfBuildParams::new(2));
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    let build_version = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap()
+        .dataset_version;
+    (dataset, build_version)
+}
+
+fn empty_frag_reuse_index() -> CompactFragReuseIndex {
+    CompactFragReuseIndex::try_new(Uuid::new_v4(), FragReuseIndexDetails { versions: vec![] })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_row_id_index_fresh_after_non_deferred_compaction() {
+    let dir = TempStrDir::default();
+    let (mut dataset, build_version) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let compacted_fragments = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(compacted_fragments.len(), 1);
+    let idx = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idx.dataset_version, build_version);
+    assert_eq!(idx.fragment_bitmap.as_ref(), Some(&compacted_fragments));
+
+    let fresh = fresh_fragments(
+        &dataset,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&idx),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh, compacted_fragments);
+
+    let mut segments = [idx.into_index_segment().unwrap()];
+    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(segments[0].fragment_bitmap(), &compacted_fragments);
+}
+
+#[tokio::test]
+async fn test_row_id_index_fresh_after_pure_rewrite_rows_update() {
+    let dir = TempStrDir::default();
+    let (dataset, build_version) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id < 4")
+        .unwrap()
+        .set("other", "999")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let dataset = Arc::unwrap_or_clone(updated.new_dataset);
+
+    let live_fragments = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(live_fragments.len(), 3);
+    let idx = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idx.dataset_version, build_version);
+    assert_eq!(idx.fragment_bitmap.as_ref(), Some(&live_fragments));
+
+    let fresh = fresh_fragments(
+        &dataset,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&idx),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh, live_fragments);
+
+    let mut segments = [idx.into_index_segment().unwrap()];
+    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(segments[0].fragment_bitmap(), &live_fragments);
+}
+
+#[tokio::test]
+async fn test_row_id_index_fresh_after_whole_fragment_rewrite_rows_update() {
+    let dir = TempStrDir::default();
+    let (dataset, build_version) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+
+    // Update all rows in fragment 0 so fragment 0 is removed and its rows move
+    // into a brand-new fragment 2.
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id < 16")
+        .unwrap()
+        .set("other", "777")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let dataset = Arc::unwrap_or_clone(updated.new_dataset);
+
+    let live_fragments = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(live_fragments, RoaringBitmap::from_iter([1, 2]));
+    let idx = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idx.dataset_version, build_version);
+    // Update registers the new pure-update fragment without removing the
+    // deleted source fragment from the bitmap; freshness and pruning drop the
+    // retired fragment 0 while keeping live fragments [1, 2].
+    assert_eq!(
+        idx.fragment_bitmap.as_ref(),
+        Some(&RoaringBitmap::from_iter([0, 1, 2]))
+    );
+
+    let fresh = fresh_fragments(
+        &dataset,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&idx),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh, live_fragments);
+
+    let mut segments = [idx.into_index_segment().unwrap()];
+    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(segments[0].fragment_bitmap(), &live_fragments);
+}
+
+#[tokio::test]
+async fn test_row_id_index_fresh_after_chained_update_and_compaction() {
+    let dir = TempStrDir::default();
+    let (dataset, build_version) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+
+    // Hop 1: pure RewriteRows update on unindexed column adds fragment 2.
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id < 4")
+        .unwrap()
+        .set("other", "888")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut dataset = Arc::unwrap_or_clone(updated.new_dataset);
+
+    // Hop 2: non-deferred compaction merges {0, 1, 2} -> {3}.
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let compacted_fragments = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(compacted_fragments.len(), 1);
+    let idx = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idx.dataset_version, build_version);
+    assert_eq!(idx.fragment_bitmap.as_ref(), Some(&compacted_fragments));
+
+    let fresh = fresh_fragments(
+        &dataset,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&idx),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh, compacted_fragments);
+
+    let mut segments = [idx.into_index_segment().unwrap()];
+    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(segments[0].fragment_bitmap(), &compacted_fragments);
+}
+
+#[tokio::test]
+async fn test_row_id_index_rejects_update_modifying_indexed_column() {
+    let dir = TempStrDir::default();
+    let (mut dataset, build_version) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+
+    // Update the indexed column (`other`) via RewriteRows on a row-id-domain
+    // vector index that carries `other`? Simpler: update `vec` itself via
+    // RewriteRows so `vec` is in `fields_for_preserving_frag_bitmap`.
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id = 0")
+        .unwrap()
+        .set("vec", "[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    dataset = Arc::unwrap_or_clone(updated.new_dataset);
+
+    let live_fragments = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(live_fragments, RoaringBitmap::from_iter([0, 1, 2]));
+
+    // Even if a segment bitmap claims the newly produced fragment 2, freshness
+    // must reject it because the Update modified the indexed `vec` column.
+    let mut claimed = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.dataset_version, build_version);
+    claimed.fragment_bitmap = Some(live_fragments);
+
+    let fresh = fresh_fragments(
+        &dataset,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&claimed),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh, RoaringBitmap::from_iter([0, 1]));
+
+    let mut segments = [claimed.into_index_segment().unwrap()];
+    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        segments[0].fragment_bitmap(),
+        &RoaringBitmap::from_iter([0, 1])
+    );
+}
+
+#[tokio::test]
+async fn test_row_id_index_rejects_in_place_rewrite_before_or_after_compaction() {
+    // Use `RewriteColumns` merge_insert on `other` with a legacy row-id-domain
+    // BTree index on `other`, or a vector index carrying `other`. Here we
+    // test in-place RewriteColumns on `vec` directly with `vec_idx`.
+    for rewrite_before in [true, false] {
+        let dir = TempStrDir::default();
+        let (mut dataset, build_version) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+        let pre_idx = dataset
+            .load_index_by_name("vec_idx")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let rewrite_vec = |ds: Dataset| async move {
+            let schema = Arc::new(arrow_schema::Schema::from(
+                &ds.schema().project(&["id", "vec"]).unwrap(),
+            ));
+            // Touch one row in each initial fragment (id 0 in frag 0, id 16 in
+            // frag 1) so both fragments become unindexed when rewriting before
+            // compaction, allowing compaction to merge them into one fragment.
+            let vec_values = arrow_array::Float32Array::from(vec![9.0_f32; 16]);
+            let vec_field = Arc::new(arrow_schema::Field::new("item", DataType::Float32, true));
+            let vec_col =
+                arrow_array::FixedSizeListArray::try_new(vec_field, 8, Arc::new(vec_values), None)
+                    .unwrap();
+            let source = RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int32Array::from(vec![0, 16])), Arc::new(vec_col)],
+            )
+            .unwrap();
+            let (new_ds, _) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into()])
+                .unwrap()
+                .when_matched(WhenMatched::UpdateAll)
+                .when_not_matched(WhenNotMatched::DoNothing)
+                .write_mode(MergeInsertWriteMode::RewriteColumns)
+                .try_build()
+                .unwrap()
+                .execute_batches(vec![source])
+                .await
+                .unwrap();
+            Arc::unwrap_or_clone(new_ds)
+        };
+
+        if rewrite_before {
+            dataset = rewrite_vec(dataset).await;
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 100,
+                    defer_index_remap: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        } else {
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 100,
+                    defer_index_remap: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            dataset = rewrite_vec(dataset).await;
+        }
+
+        let compacted = dataset.fragment_bitmap().as_ref().clone();
+        assert_eq!(compacted.len(), 1);
+        let mut claimed = pre_idx;
+        assert_eq!(claimed.dataset_version, build_version);
+        claimed.fragment_bitmap = Some(compacted);
+
+        let fresh = fresh_fragments(
+            &dataset,
+            &empty_frag_reuse_index(),
+            std::slice::from_ref(&claimed),
+        )
+        .await
+        .unwrap();
+        assert!(
+            fresh.is_empty(),
+            "rewrite_before={rewrite_before}: {fresh:?}"
+        );
+
+        let mut segments = [claimed.into_index_segment().unwrap()];
+        prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
+            .await
+            .unwrap();
+        assert!(
+            segments[0].fragment_bitmap().is_empty(),
+            "rewrite_before={rewrite_before}: {:?}",
+            segments[0].fragment_bitmap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_row_id_index_rejects_inserted_rows_fragment_from_merge_insert() {
+    let dir = TempStrDir::default();
+    let (dataset, build_version) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+
+    // Merge-insert inserts brand-new rows (fragment 2 does not hold pre-existing
+    // row IDs), so claiming fragment 2 must be rejected.
+    let source = gen_batch()
+        .col("id", array::step_custom::<Int32Type>(100, 1))
+        .col("other", array::step_custom::<Int32Type>(200, 1))
+        .col("vec", array::rand_vec::<Float32Type>(8.into()))
+        .into_batch_rows(lance_datagen::RowCount::from(4))
+        .unwrap();
+    let (new_ds, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    let dataset = Arc::unwrap_or_clone(new_ds);
+
+    let live = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(live, RoaringBitmap::from_iter([0, 1, 2]));
+    let mut claimed = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.dataset_version, build_version);
+    claimed.fragment_bitmap = Some(live);
+
+    let fresh = fresh_fragments(
+        &dataset,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&claimed),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh, RoaringBitmap::from_iter([0, 1]));
+
+    let mut segments = [claimed.into_index_segment().unwrap()];
+    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        segments[0].fragment_bitmap(),
+        &RoaringBitmap::from_iter([0, 1])
+    );
+}
+
+#[tokio::test]
+async fn test_address_domain_index_does_not_follow_row_id_compaction_moves() {
+    let dir = TempStrDir::default();
+    let (mut dataset, _) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+
+    // A modern BTree stores physical row addresses (`can_follow_stable_row_ids == false`).
+    dataset
+        .create_index(
+            &["other"],
+            IndexType::BTree,
+            Some("other_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+    let btree = dataset
+        .load_index_by_name("other_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!btree.can_follow_stable_row_ids());
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let compacted = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(compacted.len(), 1);
+
+    // Claiming the new compacted fragment at the old build version must NOT be
+    // treated as fresh for an address-domain index without an FRI record.
+    let mut claimed = btree;
+    claimed.fragment_bitmap = Some(compacted);
+    let fresh = fresh_fragments(
+        &dataset,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&claimed),
+    )
+    .await
+    .unwrap();
+    assert!(fresh.is_empty());
+
+    let mut segments = [claimed.into_index_segment().unwrap()];
+    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
+        .await
+        .unwrap();
+    assert!(segments[0].fragment_bitmap().is_empty());
+}
+
+#[tokio::test]
+async fn test_row_id_index_update_does_not_leak_unlisted_surviving_source() {
+    let dir = TempStrDir::default();
+    let (dataset, build_version) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+
+    // Update rows in BOTH fragment 0 (id=0) and fragment 1 (id=20), leaving
+    // both surviving while adding fragment 2.
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id = 0 OR id = 20")
+        .unwrap()
+        .set("other", "555")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let dataset = Arc::unwrap_or_clone(updated.new_dataset);
+
+    let mut idx = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idx.dataset_version, build_version);
+    // Suppose fragment 1 was withdrawn from the segment's bitmap after the move.
+    // `fresh_fragments` may validate fragment 2 through {0, 1}, but must not
+    // emit the unlisted surviving fragment 1 as fresh.
+    idx.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 2]));
+
+    let fresh = fresh_fragments(
+        &dataset,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&idx),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh, RoaringBitmap::from_iter([0, 2]));
+}
+
+#[tokio::test]
+async fn test_row_id_index_cleaned_up_intermediate_version_breaks_chain() {
+    let dir = TempStrDir::default();
+    let (dataset, build_version) = write_stable_row_id_vector_fixture(dir.as_str()).await;
+
+    // Hop 1: pure RewriteRows update creates fragment 2.
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id < 4")
+        .unwrap()
+        .set("other", "888")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut dataset = Arc::unwrap_or_clone(updated.new_dataset);
+    let update_version = dataset.manifest.version;
+
+    // Hop 2: non-deferred compaction merges {0, 1, 2} -> {3}.
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Removing the intermediate manifest breaks the contiguous chain so
+    // provenance cannot skip unverified history.
+    let policy = CleanupPolicyBuilder::default()
+        .versions(vec![update_version])
+        .unwrap()
+        .build();
+    dataset.cleanup_with_policy(policy).await.unwrap();
+
+    let idx = dataset
+        .load_index_by_name("vec_idx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idx.dataset_version, build_version);
+
+    let fresh = fresh_fragments(
+        &dataset,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&idx),
+    )
+    .await
+    .unwrap();
+    assert!(fresh.is_empty(), "expected empty fresh set, got {fresh:?}");
+
+    let mut segments = [idx.into_index_segment().unwrap()];
+    prune_stale_segment_coverage(&dataset, &mut segments, true, &RoaringBitmap::new(), true)
+        .await
+        .unwrap();
+    assert!(
+        segments[0].fragment_bitmap().is_empty(),
+        "expected unverified compacted fragment to be pruned, got {:?}",
+        segments[0].fragment_bitmap()
+    );
 }

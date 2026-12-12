@@ -115,9 +115,7 @@ def cosine_distance(
 
 @torch.compile
 def argmin_l2(x: torch.Tensor, y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    x = x.reshape(1, x.shape[0], -1)
-    y = y.reshape(1, y.shape[0], -1)
-    dists = torch.cdist(x, y, p=2.0).reshape(-1, y.shape[1])
+    dists = torch.cdist(x, y, p=2.0)
     min_dists, idx = torch.min(dists, dim=1, keepdim=True)
     # We are using squared L2 distance today.
     # TODO: change this to L2 distance (which is a breaking change?)
