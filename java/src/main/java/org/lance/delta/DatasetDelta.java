@@ -63,19 +63,44 @@ public class DatasetDelta implements Closeable {
 
   private native List<Transaction> nativeListTransactions();
 
-  /** Return a streaming ArrowReader for inserted rows. */
+  /** Stream inserted rows with all user columns. See {@link #getInsertedRows(DeltaScanOptions)}. */
   public ArrowReader getInsertedRows() throws IOException {
+    return getInsertedRows(DeltaScanOptions.builder().build());
+  }
+
+  /**
+   * Stream rows inserted in the range and still present at the end version.
+   *
+   * <p>Values come from the end snapshot. The reader always includes {@code _rowid}, {@code
+   * _row_created_at_version}, and {@code _row_last_updated_at_version}.
+   *
+   * <pre>{@code
+   * DeltaScanOptions options = DeltaScanOptions.builder().columns(List.of("id")).build();
+   * try (ArrowReader reader = delta.getInsertedRows(options)) {
+   *   // Read the selected columns.
+   * }
+   * }</pre>
+   *
+   * @param options scan options for this read only
+   * @return a reader that the caller must close
+   * @throws IllegalArgumentException if a column is unknown or either nonzero endpoint lacks stable
+   *     row IDs
+   * @throws IOException if the stream cannot be opened
+   */
+  public ArrowReader getInsertedRows(DeltaScanOptions options) throws IOException {
+    Preconditions.checkNotNull(options);
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDeltaHandle != 0, "DatasetDelta is closed");
       BufferAllocator allocator = dataset.allocator();
       try (ArrowArrayStream s = ArrowArrayStream.allocateNew(allocator)) {
-        nativeGetInsertedRows(s.memoryAddress());
+        nativeGetInsertedRows(s.memoryAddress(), options);
         return Data.importArrayStream(allocator, s);
       }
     }
   }
 
-  private native void nativeGetInsertedRows(long streamAddress) throws IOException;
+  private native void nativeGetInsertedRows(long streamAddress, DeltaScanOptions options)
+      throws IOException;
 
   /** Return a streaming ArrowReader for updated rows. */
   public ArrowReader getUpdatedRows() throws IOException {
