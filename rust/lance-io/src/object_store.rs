@@ -57,6 +57,8 @@ pub(crate) mod dynamic_credentials;
 ))]
 pub(crate) mod dynamic_opendal;
 use copy_diagnostics::{CopyDiagnostics, CopyOperation, CopyOperationObserver};
+#[cfg(any(feature = "aws", feature = "gcp"))]
+mod directory_markers;
 pub(crate) mod hf_throttle;
 mod list_retry;
 mod local_mount;
@@ -401,6 +403,9 @@ pub struct ObjectStore {
     native_s3_lister_backend: Option<std::sync::Weak<dyn OSObjectStore>>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
+    // A delete-only view of marker keys, bound to the selected physical store.
+    // It passes through the same wrappers as file operations.
+    directory_store: Option<(Arc<dyn OSObjectStore>, std::sync::Weak<dyn OSObjectStore>)>,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
     scheme: String,
@@ -491,6 +496,24 @@ pub trait WrappingObjectStore: std::fmt::Debug + Send + Sync {
     /// store being wrapped.
     fn wrap(&self, store_prefix: &str, original: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore>;
 
+    /// Wrap the provider's directory-removal view, when available.
+    ///
+    /// Lance uses the returned view for single-path deletes through
+    /// [`OSObjectStore::delete_stream`]. The supplied view interprets each path
+    /// as a directory marker and applies the provider's path encoding.
+    ///
+    /// The default calls [`Self::wrap`] so existing path rewrites, access checks,
+    /// and metrics also apply to marker cleanup. For example, a mirror can use
+    /// a directory-removal capability on its secondary and forward the primary
+    /// delete through `directory_store`.
+    fn wrap_directory_removal(
+        &self,
+        store_prefix: &str,
+        directory_store: Arc<dyn OSObjectStore>,
+    ) -> Arc<dyn OSObjectStore> {
+        self.wrap(store_prefix, directory_store)
+    }
+
     /// Wrap a store used to read mutable, externally owned blob payloads.
     ///
     /// The default retains `wrapped`, including authorization and observation.
@@ -575,6 +598,18 @@ impl WrappingObjectStore for ChainedWrappingObjectStore {
         self.wrappers
             .iter()
             .fold(original, |acc, wrapper| wrapper.wrap(store_prefix, acc))
+    }
+
+    fn wrap_directory_removal(
+        &self,
+        store_prefix: &str,
+        directory_store: Arc<dyn OSObjectStore>,
+    ) -> Arc<dyn OSObjectStore> {
+        self.wrappers
+            .iter()
+            .fold(directory_store, |store, wrapper| {
+                wrapper.wrap_directory_removal(store_prefix, store)
+            })
     }
 
     fn wrap_with_external_blobs(
@@ -1384,6 +1419,7 @@ impl ObjectStore {
                 commit_handler_type: None,
                 native_s3_lister_backend: None,
                 local_dir_operations: None,
+                directory_store: None,
                 local_fsync: false,
                 scheme: path.scheme().to_string(),
                 block_size: resolved_block_size.unwrap_or(64 * 1024),
@@ -1933,6 +1969,18 @@ impl ObjectStore {
             uses_opendal_path_encoding.then(|| Arc::downgrade(&self.inner));
     }
 
+    fn selected_directory_store(&self) -> Option<Arc<dyn OSObjectStore>> {
+        self.directory_store.as_ref().and_then(|(store, backend)| {
+            backend
+                .ptr_eq(&Arc::downgrade(&self.inner))
+                .then(|| store.clone())
+        })
+    }
+
+    fn set_directory_store(&mut self, store: Option<Arc<dyn OSObjectStore>>) {
+        self.directory_store = store.map(|store| (store, Arc::downgrade(&self.inner)));
+    }
+
     fn has_native_s3_lister(&self) -> bool {
         self.native_s3_lister_backend
             .as_ref()
@@ -1944,11 +1992,11 @@ impl ObjectStore {
             native_s3_lister_backend.then(|| Arc::downgrade(&self.inner));
     }
 
-    /// Apply a [`WrappingObjectStore`] to both `inner` and `paginated_lister` together.
+    /// Apply a [`WrappingObjectStore`] to the file, external-blob, directory-removal,
+    /// and paginated listing views.
     ///
-    /// Keeps both halves in sync: a wrapper returning `None` from
-    /// [`WrappingObjectStore::wrap_paginated`] clears the lister so that
-    /// [`Self::read_dir_page`] falls back through the (already-wrapped) `inner`.
+    /// If [`WrappingObjectStore::wrap_paginated`] returns `None`,
+    /// [`Self::read_dir_page`] falls back to the wrapped store.
     pub fn apply_wrapper(&mut self, wrapper: &dyn WrappingObjectStore) {
         let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
@@ -1959,9 +2007,13 @@ impl ObjectStore {
             .map(|external| &external.inner)
             .unwrap_or(&self.inner)
             .clone();
+        let directory_store = self
+            .selected_directory_store()
+            .map(|store| wrapper.wrap_directory_removal(&self.store_prefix, store));
         let (inner, external) =
             wrapper.wrap_with_external_blobs(&self.store_prefix, self.inner.clone(), external);
         self.inner = inner;
+        self.set_directory_store(directory_store);
         self.set_opendal_path_encoding(uses_opendal_path_encoding);
         self.commit_handler_type =
             commit_handler_type.map(|kind| (kind, Arc::downgrade(&self.inner)));
@@ -3231,31 +3283,38 @@ impl ObjectStore {
             metrics.record(&result, 0);
             return result;
         }
-        // The deletion stream owns its input; share only the deferred zero-size paths.
-        let deferred = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let deferred_entries = deferred.clone();
-        let files = self.inner.list(Some(&path)).try_filter_map(move |entry| {
-            let deferred_entries = deferred_entries.clone();
-            async move {
-                // OpenDAL directories have size zero. Empty files can be deferred too,
-                // since every child path is longer than its parent directory.
-                if entry.size == 0 {
-                    deferred_entries.lock().await.push(entry.location);
-                    Ok(None)
-                } else {
-                    Ok(Some(entry.location))
+        // Discover directories through the wrapped listing before deleting files.
+        // This also finds empty directories, which files-only listings omit.
+        let directory_store = self.selected_directory_store();
+        let mut directories = Vec::new();
+        if directory_store.is_some() {
+            let mut pending = vec![path.clone()];
+            while let Some(directory) = pending.pop() {
+                let listed = self.inner.list_with_delimiter(Some(&directory)).await?;
+                for child in listed.common_prefixes {
+                    // Some hierarchical stores include the requested directory.
+                    if child != directory && child.prefix_matches(&directory) {
+                        pending.push(child);
+                    }
                 }
+                directories.push(directory);
             }
-        });
+        }
+        let files = self.inner.list(Some(&path)).map_ok(|entry| entry.location);
         // Feed one continuous stream so each backend retains its batching and concurrency.
         self.inner
             .delete_stream(files.boxed())
             .try_for_each(|_| future::ready(Ok(())))
             .await?;
-        let mut deferred = std::mem::take(&mut *deferred.lock().await);
-        deferred.sort_unstable_by_key(|location| std::cmp::Reverse(location.as_ref().len()));
-        for location in deferred {
-            self.inner.delete(&location).await?;
+        if let Some(directory_store) = directory_store {
+            // The traversal records parents before descendants; reversing it
+            // ensures a hierarchical backend never sees a nonempty directory.
+            for directory in directories.into_iter().rev().filter(|path| !path.is_root()) {
+                match directory_store.delete(&directory).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
         if self.has_absolute_local_mapping() && self.scheme == "file-object-store" {
             // file-object-store tries to do everything as similarly as possible to the remote
@@ -3894,6 +3953,7 @@ impl ObjectStore {
             commit_handler_type: None,
             native_s3_lister_backend: None,
             local_dir_operations: None,
+            directory_store: None,
             local_fsync: false,
             scheme: scheme.into(),
             block_size,
@@ -4964,7 +5024,6 @@ mod tests {
         active: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
         deleted: Arc<AtomicUsize>,
-        deferred: Arc<tokio::sync::Mutex<Vec<Path>>>,
     }
 
     impl Display for BatchedDeleteStore {
@@ -4992,12 +5051,13 @@ mod tests {
         }
 
         fn list(&self, _: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            let deferred = ["dataset", "dataset/data", "dataset/data/empty"]
-                .into_iter()
-                .map(|path| (Path::from(path), 0));
-            let files = (0..20_000)
-                .map(|index| (Path::from(format!("dataset/data/{index:05}.lance")), 128));
-            futures::stream::iter(deferred.chain(files).map(|(location, size)| {
+            let files = (0..20_000).map(|index| {
+                (
+                    Path::from(format!("dataset/data/{index:05}.lance")),
+                    if index % 2 == 0 { 0 } else { 128 },
+                )
+            });
+            futures::stream::iter(files.map(|(location, size)| {
                 Ok(ObjectMeta {
                     location,
                     size,
@@ -5016,7 +5076,6 @@ mod tests {
             let active = self.active.clone();
             let peak = self.peak.clone();
             let deleted = self.deleted.clone();
-            let deferred = self.deferred.clone();
             // Match S3's batching and concurrency, without depending on cloud timing.
             locations
                 .try_chunks(1000)
@@ -5024,24 +5083,14 @@ mod tests {
                     let active = active.clone();
                     let peak = peak.clone();
                     let deleted = deleted.clone();
-                    let deferred = deferred.clone();
                     async move {
                         let chunk = chunk.map_err(|error| error.1)?;
-                        if chunk
-                            .first()
-                            .is_some_and(|path| path.extension() == Some("lance"))
-                        {
-                            assert!(chunk.iter().all(|path| path.extension() == Some("lance")));
-                            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
-                            peak.fetch_max(count, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                            deleted.fetch_add(chunk.len(), Ordering::SeqCst);
-                            active.fetch_sub(1, Ordering::SeqCst);
-                        } else {
-                            assert_eq!(active.load(Ordering::SeqCst), 0);
-                            assert_eq!(deleted.load(Ordering::SeqCst), 20_000);
-                            deferred.lock().await.extend(chunk.iter().cloned());
-                        }
+                        assert!(chunk.iter().all(|path| path.extension() == Some("lance")));
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(count, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        deleted.fetch_add(chunk.len(), Ordering::SeqCst);
+                        active.fetch_sub(1, Ordering::SeqCst);
                         Ok::<_, object_store::Error>(futures::stream::iter(
                             chunk.into_iter().map(Ok),
                         ))
@@ -5069,14 +5118,6 @@ mod tests {
         store.remove_dir_all("dataset").await.unwrap();
         assert_eq!(backend.deleted.load(Ordering::SeqCst), 20_000);
         assert_eq!(backend.peak.load(Ordering::SeqCst), 20);
-        assert_eq!(
-            *backend.deferred.lock().await,
-            [
-                Path::from("dataset/data/empty"),
-                Path::from("dataset/data"),
-                Path::from("dataset")
-            ]
-        );
     }
 
     #[tokio::test]

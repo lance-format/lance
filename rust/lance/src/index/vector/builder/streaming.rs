@@ -905,6 +905,7 @@ mod tests {
             clustering_id: None,
             covering_fields: vec![],
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

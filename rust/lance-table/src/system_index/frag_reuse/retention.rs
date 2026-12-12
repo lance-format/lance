@@ -279,6 +279,7 @@ impl<'a> ReuseVersionReachIndex<'a> {
 /// #         clustering_id: None,
 /// #         metadata: Default::default(),
 /// #         local_fragment_aliases: Default::default(),
+/// #         minor_version: 0,
 /// #     }
 /// # }
 /// let v1 = version(10, &[1, 2], &[3]);
@@ -375,6 +376,7 @@ pub fn stable_v0_trimmable_versions<'a>(
 /// #         clustering_id: None,
 /// #         metadata: Default::default(),
 /// #         local_fragment_aliases: Default::default(),
+/// #         minor_version: 0,
 /// #     }
 /// # }
 /// let v1 = version(10, &[1], &[2]);
@@ -984,6 +986,7 @@ mod tests {
             clustering_id: None,
             metadata: HashMap::new(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
@@ -1088,6 +1091,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

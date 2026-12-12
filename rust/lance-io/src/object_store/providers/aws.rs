@@ -15,6 +15,7 @@ use mock_instant::thread_local::{SystemTime, UNIX_EPOCH};
 #[cfg(not(test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::object_store::directory_markers::MarkerConnector;
 use object_store::ObjectStore as OSObjectStore;
 use object_store::list::PaginatedListStore;
 use opendal::{Operator, services::S3};
@@ -187,7 +188,11 @@ impl AwsStoreProvider {
         is_s3_express: bool,
         throttle_state: Option<&AimdThrottleState>,
         // Keep the concrete client for paginated listing alongside the copy adapter.
-    ) -> Result<(Arc<dyn OSObjectStore>, Arc<AmazonS3>)> {
+    ) -> Result<(
+        Arc<dyn OSObjectStore>,
+        Arc<AmazonS3>,
+        Option<Arc<dyn OSObjectStore>>,
+    )> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
         let retry_config = storage_options.client_retry_config()?;
@@ -245,15 +250,34 @@ impl AwsStoreProvider {
         }
         builder = builder
             .with_url(base_path.as_ref())
-            .with_credentials(aws_creds)
+            .with_credentials(aws_creds.clone())
             .with_retry(retry_config)
             .with_region(region);
 
-        builder = builder.with_http_connector(cloud_http_connector(
+        // S3 Express removes empty directories with their last object or subdirectory.
+        let directory_store = if is_s3_express {
+            None
+        } else {
+            Some(Arc::new(
+                builder
+                    .clone()
+                    .with_config(AmazonS3ConfigKey::DisableBulkDelete, "true")
+                    .with_http_connector(MarkerConnector::s3_directories(
+                        cloud_http_connector(
+                            throttle_state,
+                            metrics_base.clone(),
+                            Transport::new(params.http_connector.as_ref()),
+                        ),
+                        aws_creds,
+                    ))
+                    .build()?,
+            ) as Arc<dyn OSObjectStore>)
+        };
+        builder = builder.with_http_connector(MarkerConnector::files(cloud_http_connector(
             throttle_state,
             metrics_base,
             Transport::new(params.http_connector.as_ref()),
-        ));
+        )));
 
         let use_multipart_copy = builder
             .get_config_value(&AmazonS3ConfigKey::CopyIfNotExists)
@@ -269,7 +293,7 @@ impl AwsStoreProvider {
         } else {
             store.clone()
         };
-        Ok((inner, store))
+        Ok((inner, store, directory_store))
     }
 
     async fn build_opendal_s3_store(
@@ -277,7 +301,7 @@ impl AwsStoreProvider {
         base_path: &Url,
         storage_options: &StorageOptions,
         aws_credentials: Option<&AwsCredentialProvider>,
-    ) -> Result<Arc<dyn OSObjectStore>> {
+    ) -> Result<crate::object_store::opendal_store::OpendalStore> {
         let bucket = base_path
             .host_str()
             .ok_or_else(|| Error::invalid_input("S3 URL must contain bucket name"))?
@@ -324,7 +348,7 @@ impl AwsStoreProvider {
             retries,
         );
         let store = finish_opendal_store(operator, retries).with_s3_conditionals(conditional);
-        Ok(Arc::new(store) as Arc<dyn OSObjectStore>)
+        Ok(store)
     }
 }
 
@@ -406,22 +430,25 @@ impl ObjectStoreProvider for AwsStoreProvider {
         let throttle_state = shared_throttle_state(&store_prefix, params, throttle_defaults)?;
 
         let update_conditions = resolved_s3_options.conditional_updates;
-        let (inner, paginated_lister) = if use_opendal {
+        let (inner, paginated_lister, directory_store) = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             // Use OpenDAL implementation
             // Listed in full: no paginated lister covers OpenDAL yet.
-            (
-                self.build_opendal_s3_store(
+            let store = self
+                .build_opendal_s3_store(
                     &base_path,
                     &storage_options,
                     params.aws_credentials.as_ref(),
                 )
-                .await?,
+                .await?;
+            (
+                Arc::new(store.clone()) as Arc<dyn OSObjectStore>,
                 None,
+                Some(Arc::new(store.directory_view()) as Arc<dyn OSObjectStore>),
             )
         } else {
             // Use default Amazon S3 implementation
-            let (inner, store) = self
+            let (inner, store, directory_store) = self
                 .build_amazon_s3_store(
                     &mut base_path,
                     params,
@@ -431,12 +458,19 @@ impl ObjectStoreProvider for AwsStoreProvider {
                     throttle_state.as_ref(),
                 )
                 .await?;
-            (inner, Some(store as Arc<dyn PaginatedListStore>))
+            (
+                inner,
+                Some(store as Arc<dyn PaginatedListStore>),
+                directory_store,
+            )
         };
+        let directory_store = directory_store
+            .map(|store| with_throttling(throttle_state.clone(), !use_opendal, store, None).0);
         let (inner, paginated_lister) =
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
+            directory_store: directory_store.map(|store| (store, Arc::downgrade(&inner))),
             native_s3_lister_backend: (!use_opendal && !is_s3_express)
                 .then(|| Arc::downgrade(&inner)),
             mutation_backend: update_conditions.then(|| {

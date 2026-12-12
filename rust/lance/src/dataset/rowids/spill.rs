@@ -59,6 +59,8 @@ pub async fn place_carried_row_lineage(
 
 #[cfg(test)]
 mod tests {
+    mod commit_scoping;
+
     use super::*;
     use crate::Error;
     use crate::dataset::cleanup::{CleanupPolicyBuilder, cleanup_old_versions};
@@ -446,6 +448,7 @@ mod tests {
         /// column to rename, drop or cast while `i` still identifies every
         /// row.
         WithCopy,
+        WithTwoCopies,
     }
 
     /// A batch of `columns` holding `keys` in column `i`.
@@ -476,9 +479,13 @@ mod tests {
                 fields.push(Field::new("tags", tags.data_type().clone(), true));
                 arrays.push(Arc::new(tags));
             }
-            UserColumns::WithCopy => {
+            UserColumns::WithCopy | UserColumns::WithTwoCopies => {
                 fields.push(Field::new("j", DataType::Int32, true));
-                arrays.push(Arc::new(Int32Array::from_iter_values(keys)));
+                arrays.push(Arc::new(Int32Array::from_iter_values(keys.clone())));
+                if matches!(columns, UserColumns::WithTwoCopies) {
+                    fields.push(Field::new("k", DataType::Int32, true));
+                    arrays.push(Arc::new(Int32Array::from_iter_values(keys)));
+                }
             }
         }
         RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays).unwrap()

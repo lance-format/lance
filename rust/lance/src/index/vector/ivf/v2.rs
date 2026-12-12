@@ -4301,7 +4301,23 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         } else {
             store
                 .to_batches()?
-                .map(|batch| Ok(batch.project_by_schema(&schema)?))
+                .map(|batch| {
+                    let batch = batch.project_by_schema(&schema)?;
+                    if with_vector {
+                        return Ok(batch);
+                    }
+                    // Arrow IPC slices report their backing allocation's capacity.
+                    // A row ID slice can keep the omitted vectors alive.
+                    let row_ids = batch
+                        .column_by_name(ROW_ID)
+                        .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?;
+                    let validity_bytes = row_ids.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
+                    let logical_bytes = row_ids.len() * size_of::<u64>() + validity_bytes;
+                    if row_ids.get_buffer_memory_size() > logical_bytes {
+                        return Ok(batch.shrink_to_fit()?);
+                    }
+                    Ok(batch)
+                })
                 .collect()
         };
 

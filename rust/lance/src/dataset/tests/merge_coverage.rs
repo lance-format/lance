@@ -2281,6 +2281,7 @@ async fn test_covering_dependency(#[case] check: SegmentFreshnessCheck) {
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
+                minor_version: 0,
             };
             assert_eq!(
                 check.marks_stale(&dataset, segment).await,

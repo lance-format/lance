@@ -327,6 +327,7 @@ fn index_over(fragments: &[u64]) -> Operation {
             created_at: None,
             dataset_version: None,
             data_change: false,
+            minor_version: 0,
         })
         .unwrap(),
     )])
@@ -1399,6 +1400,7 @@ fn segment_parts(
         created_at: None,
         dataset_version: None,
         data_change: false,
+        minor_version: 0,
     }
 }
 

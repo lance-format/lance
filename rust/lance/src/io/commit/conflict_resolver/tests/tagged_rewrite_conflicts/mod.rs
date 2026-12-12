@@ -2091,6 +2091,7 @@ async fn sp_rejects_mixed_fri_create_index() {
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let ours = Transaction::new(
         1,

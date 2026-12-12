@@ -176,6 +176,26 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
         first_latest.load_index_metadata().await.unwrap()[0].uuid,
         first_index.uuid
     );
+    let key = crate::caches::ManifestKey {
+        version: second_location.version,
+        e_tag: second_location.e_tag.as_deref(),
+    };
+    let cached = second
+        .state
+        .metadata_cache
+        .get_with_key(&key)
+        .await
+        .unwrap();
+    assert!(cached.config.contains_key("other"));
+    let parent = super::transactions::read_rebase_parent_manifest(&latest, second_location.version)
+        .await
+        .unwrap();
+    assert_eq!(
+        parent.config.get("touch").map(String::as_str),
+        Some("value")
+    );
+    assert!(!parent.config.contains_key("other"));
+
     let result = super::check_versions_since_read(
         &second,
         &update_config("touch"),
@@ -1111,6 +1131,7 @@ fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMe
         clustering_id: None,
         metadata: HashMap::from([("writer".to_string(), "example".to_string())]),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 

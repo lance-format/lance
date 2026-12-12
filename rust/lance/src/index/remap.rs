@@ -385,6 +385,7 @@ pub(crate) async fn remap_index(
         index_details,
         index_version,
         files: Some(files),
+        minor_version: super::segment::merged_minor_version([matched]),
     }))
 }
 

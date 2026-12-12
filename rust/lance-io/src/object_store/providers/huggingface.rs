@@ -338,6 +338,7 @@ impl HuggingfaceStoreProvider {
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            directory_store: None,
             local_fsync: false,
             block_size,
             has_explicit_block_size: params.block_size.is_some(),

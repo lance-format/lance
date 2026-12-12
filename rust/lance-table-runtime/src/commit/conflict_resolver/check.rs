@@ -271,6 +271,18 @@ impl<'a> TransactionRebase<'a> {
         other: &Transaction,
         version: u64,
     ) -> Result<()> {
+        let moves_rows = |operation: &Operation| {
+            matches!(
+                operation,
+                Operation::Update {
+                    update_mode: Some(UpdateMode::RewriteRows) | None,
+                    new_fragments,
+                    ..
+                } if !new_fragments.is_empty()
+            )
+        };
+        let check_inherited_stamps =
+            moves_rows(&self.transaction.operation) && moves_rows(&other.operation);
         for id in removed_fragment_ids {
             if self.modified_fragment_ids.contains(id) {
                 return Err(self.retryable_conflict_err(other, version));
@@ -287,6 +299,16 @@ impl<'a> TransactionRebase<'a> {
             if self.affected_rows.is_none() || !staged_update::same_row_layout(original, updated) {
                 return Err(self.retryable_conflict_err(other, version));
             }
+            if original.last_updated_at_version_meta != updated.last_updated_at_version_meta {
+                let Some(history) = self
+                    .row_history
+                    .as_mut()
+                    .filter(|_| check_inherited_stamps && original.row_id_meta.is_some())
+                else {
+                    return Err(self.retryable_conflict_err(other, version));
+                };
+                history.require_inherited_stamp(version, updated);
+            }
             *needs_rewrite |= updated.deletion_file != original.deletion_file;
         }
         Ok(())
@@ -302,6 +324,7 @@ impl<'a> TransactionRebase<'a> {
             compacted_sstables: self_compacted_sstables,
             new_fragments: self_new_fragments,
             update_mode: self_update_mode,
+            removed_fragment_ids: self_removed_fragment_ids,
             updated_fragments: self_updated_fragments,
             fields_modified: self_fields_modified,
             fields_for_preserving_frag_bitmap,
@@ -420,7 +443,20 @@ impl<'a> TransactionRebase<'a> {
                                     field >= 0 && self_fields_modified.contains(&(field as u32))
                                 })
                             });
-                            if overlaps_rewritten_field {
+                            // Old writers did not supply offsets. A staged
+                            // stamp cannot be merged with a newer overlay's
+                            // stamp without knowing which rows were rewritten.
+                            let loses_overlay_stamp = self
+                                .initial_fragments
+                                .get(&group.fragment_id)
+                                .is_some_and(|(read, _)| read.row_id_meta.is_some())
+                                && !self_removed_fragment_ids.contains(&group.fragment_id)
+                                && updated_fragment_offsets
+                                    .as_ref()
+                                    .and_then(|offsets| offsets.0.get(&group.fragment_id))
+                                    .is_none_or(|offsets| offsets.is_empty())
+                                && overlay_group_has_rows(group);
+                            if overlaps_rewritten_field || loses_overlay_stamp {
                                 return Err(
                                     self.retryable_conflict_err(other_transaction, other_version)
                                 );
@@ -435,9 +471,6 @@ impl<'a> TransactionRebase<'a> {
                     // moved rows intersect the overlay's coverage.
                     let moves_rows = !self_new_fragments.is_empty()
                         && matches!(self_update_mode, Some(UpdateMode::RewriteRows) | None);
-                    if !moves_rows {
-                        return Ok(());
-                    }
                     // `affected_rows` holds the physical offsets (per fragment)
                     // this update moved. The overlay's coverage is in the same
                     // physical-offset space, so we can intersect the two in
@@ -445,6 +478,26 @@ impl<'a> TransactionRebase<'a> {
                     // fall back to a fragment-granular conflict.
                     for group in groups {
                         if !self.modified_fragment_ids.contains(&group.fragment_id) {
+                            continue;
+                        }
+                        // Mode-less raw operations can also replace retained
+                        // data. Do not treat those post-images as mask-only
+                        // writes whose version metadata can be carried forward.
+                        if self_update_mode.is_none()
+                            && !self_removed_fragment_ids.contains(&group.fragment_id)
+                            && let Some((read, _)) = self.initial_fragments.get(&group.fragment_id)
+                            && read.row_id_meta.is_some()
+                            && self_updated_fragments
+                                .iter()
+                                .find(|f| f.id == group.fragment_id)
+                                .is_some_and(|staged| !is_deletion_only_post_image(staged, read))
+                            && overlay_group_has_rows(group)
+                        {
+                            return Err(
+                                self.retryable_conflict_err(other_transaction, other_version)
+                            );
+                        }
+                        if !moves_rows {
                             continue;
                         }
                         let Some(affected_rows) = self.affected_rows else {

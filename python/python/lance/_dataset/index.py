@@ -52,6 +52,9 @@ class Index:
     local_fragment_aliases: Dict[int, int] = dataclasses.field(default_factory=dict)
     """Fragment ids stored in the index files, mapped to the committed ids.
     Empty when the files already store committed ids."""
+    minor_version: int = 0
+    """The minor version of the segment's layout within ``index_version``.
+    Recorded only on tables that track index minor versions."""
 
 
 class IndexInformation(TypedDict):

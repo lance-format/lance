@@ -2122,6 +2122,20 @@ public class Dataset implements Closeable {
   private native void nativeOptimizeIndices(OptimizeOptions options);
 
   /**
+   * Record the minor version of the layout each new index segment is written in, so {@link
+   * OptimizeOptions.Builder#maxRowsToUpgrade(long)} can rebuild segments that are behind. This
+   * refuses writers that do not record minor versions, and cannot be undone.
+   */
+  public void startTrackingIndexMinorVersions() {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeStartTrackingIndexMinorVersions();
+    }
+  }
+
+  private native void nativeStartTrackingIndexMinorVersions();
+
+  /**
    * @return all the created indexes names
    */
   public List<String> listIndexes() {

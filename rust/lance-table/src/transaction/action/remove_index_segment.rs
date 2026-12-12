@@ -209,6 +209,7 @@ mod tests {
                         created_at: None,
                         dataset_version: None,
                         data_change: false,
+                        minor_version: 0,
                     })
                     .unwrap(),
                 ),

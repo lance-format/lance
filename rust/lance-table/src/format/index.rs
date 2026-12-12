@@ -142,6 +142,10 @@ pub struct IndexMetadata {
     /// translation. A missing id keeps its stored value. A row address keeps
     /// its row offset.
     pub local_fragment_aliases: BTreeMap<u32, u32>,
+    /// The minor version of this segment's layout within `index_version`; 0
+    /// when unrecorded. Written only to tables that set
+    /// [`FLAG_INDEX_MINOR_VERSIONS`](crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS).
+    pub minor_version: u32,
 }
 
 /// Built-in index details identities used by readers and rewrite operations.
@@ -530,6 +534,7 @@ impl IndexMetadata {
     ///     clustering_id: None,
     ///     metadata: Default::default(),
     ///     local_fragment_aliases: Default::default(),
+    ///     minor_version: 0,
     /// };
     /// assert!(entry(vec![7, 11], vec![11]).declares_same_fields(&entry(vec![7], vec![11])));
     /// assert!(!entry(vec![7], vec![11]).declares_same_fields(&entry(vec![7], vec![13])));
@@ -565,6 +570,7 @@ impl IndexMetadata {
     ///     clustering_id: None,
     ///     metadata: Default::default(),
     ///     local_fragment_aliases: Default::default(),
+    ///     minor_version: 0,
     /// };
     /// assert_eq!(index.dependency_fields().as_ref(), &[0, 1]);
     ///
@@ -930,6 +936,7 @@ impl IndexMetadata {
             clustering_id: proto.clustering_id,
             metadata: proto.metadata,
             local_fragment_aliases,
+            minor_version: proto.minor_version.unwrap_or_default(),
         })
     }
 }
@@ -1062,8 +1069,7 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             // No segment this build produces declares requirements, and
             // `from_manifest_proto` refuses one that does.
             index_feature_flags: 0,
-            // Not maintained yet: FLAG_INDEX_MINOR_VERSIONS is unsupported.
-            minor_version: None,
+            minor_version: (idx.minor_version != 0).then_some(idx.minor_version),
         }
     }
 }
@@ -1269,6 +1275,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let proto = pb::IndexMetadata::from(&metadata);
@@ -1355,6 +1362,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let with = |details: Arc<prost_types::Any>| IndexMetadata {
             index_details: Some(details),
@@ -1405,6 +1413,7 @@ mod tests {
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
+                minor_version: 0,
             },
             IndexMetadata {
                 uuid: Uuid::new_v4(),
@@ -1421,6 +1430,7 @@ mod tests {
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
+                minor_version: 0,
             },
             index_metadata_with(vec![3], vec![3, 4]),
         ];
@@ -1708,6 +1718,7 @@ mod tests {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

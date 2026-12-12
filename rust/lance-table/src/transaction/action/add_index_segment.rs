@@ -77,6 +77,9 @@ pub struct AddIndexSegmentParts {
     pub dataset_version: Option<u64>,
     /// See [`AddFragmentParts::data_change`](super::AddFragmentParts::data_change).
     pub data_change: bool,
+    /// The minor version of the segment's layout, as
+    /// [`IndexMetadata::minor_version`] records it.
+    pub minor_version: u32,
 }
 
 /// Add an index segment.
@@ -213,6 +216,7 @@ impl AddIndexSegment {
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
+            minor_version: self.parts.minor_version,
         };
         // Cannot fail: the constructor refused repeated or keyless covering
         // fields, and distinct references resolve to distinct fields.
@@ -445,8 +449,7 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                 .created_at
                 .map(|created_at| created_at.timestamp_millis() as u64),
             dataset_version: value.parts.dataset_version,
-            // Not maintained yet: FLAG_INDEX_MINOR_VERSIONS is unsupported.
-            minor_version: None,
+            minor_version: (value.parts.minor_version != 0).then_some(value.parts.minor_version),
         }
     }
 }
@@ -507,6 +510,7 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
             base: message.base.map(Ref::try_from).transpose()?,
             created_at,
             dataset_version: message.dataset_version,
+            minor_version: message.minor_version.unwrap_or_default(),
             data_change: !message.data_unchanged,
         })
     }
@@ -544,6 +548,7 @@ mod tests {
             created_at: None,
             dataset_version: None,
             data_change: false,
+            minor_version: 0,
         })
         .unwrap()
     }
@@ -579,6 +584,50 @@ mod tests {
         // operation read, so replaying it elsewhere restamps it.
         assert_eq!(index.dataset_version, manifest.version);
         assert!(index.dataset_version < next.version);
+    }
+
+    /// The stated minor version is recorded on a table that tracks minor
+    /// versions, including one that opts in within the same operation, and
+    /// dropped on one that does not.
+    #[rstest::rstest]
+    #[case::tracked(true, false, 3)]
+    #[case::opted_in_together(false, true, 3)]
+    #[case::untracked(false, false, 0)]
+    fn test_add_index_segment_records_its_minor_version(
+        #[case] tracked: bool,
+        #[case] opt_in: bool,
+        #[case] expected: u32,
+    ) {
+        let mut manifest = backed_manifest();
+        if tracked {
+            manifest.writer_feature_flags |= crate::feature_flags::FLAG_INDEX_MINOR_VERSIONS;
+        }
+        let mut actions = Vec::new();
+        if opt_in {
+            actions.push(Action::ConfigUpdate(
+                crate::transaction::action::ConfigUpdate::default().with_config(
+                    crate::transaction::UpdateMap {
+                        update_entries: vec![
+                            (crate::feature_flags::INDEX_MINOR_VERSIONS_KEY, Some("true")).into(),
+                        ],
+                        replace: false,
+                    },
+                ),
+            ));
+        }
+        actions.push(Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                minor_version: 3,
+                ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+            })
+            .unwrap(),
+        ));
+        let (next, indices) = apply_with_indices(&manifest, actions, Vec::new()).unwrap();
+        assert_eq!(indices[0].minor_version, expected);
+        assert_eq!(
+            crate::feature_flags::tracks_index_minor_versions(&next),
+            expected != 0
+        );
     }
 
     /// A segment that does not say what it reflects reflects the version its

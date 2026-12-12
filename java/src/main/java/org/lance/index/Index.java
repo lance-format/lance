@@ -46,6 +46,7 @@ public class Index {
   private final Long clusteringId;
   private final Map<String, String> metadata;
   private final Map<Long, Long> localFragmentAliases;
+  private final int minorVersion;
 
   private Index(
       UUID uuid,
@@ -63,7 +64,9 @@ public class Index {
       IndexType indexType,
       Long clusteringId,
       Map<String, String> metadata,
-      Map<Long, Long> localFragmentAliases) {
+      Map<Long, Long> localFragmentAliases,
+      int minorVersion) {
+    this.minorVersion = minorVersion;
     this.clusteringId = clusteringId;
     this.metadata =
         metadata == null
@@ -248,6 +251,16 @@ public class Index {
     return localFragmentAliases;
   }
 
+  /**
+   * The minor version of this segment's layout within its index version. Recorded only on datasets
+   * that track index minor versions.
+   *
+   * @return the minor version, 0 when unrecorded
+   */
+  public int minorVersion() {
+    return minorVersion;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) return true;
@@ -268,7 +281,8 @@ public class Index {
         && indexType == index.indexType
         && Objects.equals(clusteringId, index.clusteringId)
         && Objects.equals(metadata, index.metadata)
-        && Objects.equals(localFragmentAliases, index.localFragmentAliases);
+        && Objects.equals(localFragmentAliases, index.localFragmentAliases)
+        && minorVersion == index.minorVersion;
   }
 
   @Override
@@ -289,7 +303,8 @@ public class Index {
             indexType,
             clusteringId,
             metadata,
-            localFragmentAliases);
+            localFragmentAliases,
+            minorVersion);
     result = 31 * result + Arrays.hashCode(indexDetails);
     return result;
   }
@@ -311,6 +326,7 @@ public class Index {
         .add("clusteringId", clusteringId)
         .add("metadata", metadata)
         .add("localFragmentAliases", localFragmentAliases)
+        .add("minorVersion", minorVersion)
         .toString();
   }
 
@@ -341,6 +357,7 @@ public class Index {
     private Long clusteringId;
     private Map<String, String> metadata = Collections.emptyMap();
     private Map<Long, Long> localFragmentAliases = Collections.emptyMap();
+    private int minorVersion;
 
     private Builder() {}
 
@@ -430,6 +447,12 @@ public class Index {
       return this;
     }
 
+    /** The minor version of this segment's layout; must not be negative. */
+    public Builder minorVersion(int minorVersion) {
+      this.minorVersion = minorVersion;
+      return this;
+    }
+
     public Index build() {
       return new Index(
           uuid,
@@ -447,7 +470,8 @@ public class Index {
           indexType,
           clusteringId,
           metadata,
-          localFragmentAliases);
+          localFragmentAliases,
+          minorVersion);
     }
   }
 }

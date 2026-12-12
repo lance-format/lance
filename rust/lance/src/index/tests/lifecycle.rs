@@ -1509,6 +1509,7 @@ async fn test_commit_existing_index_segments_rejects_mixed_index_detail_types() 
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
 
     let err = dataset
