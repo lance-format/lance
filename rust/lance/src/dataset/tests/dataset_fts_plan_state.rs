@@ -1474,7 +1474,7 @@ async fn fts_recovers_coverage_after_legacy_row_update(
             .await
             .unwrap_err();
         assert!(
-            matches!(error.inner(), lance_core::Error::IO { .. }),
+            matches!(error.find_root(), lance_core::Error::IO { .. }),
             "{error}"
         );
         assert!(

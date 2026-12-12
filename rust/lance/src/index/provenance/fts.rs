@@ -5,10 +5,12 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::{Fragment, IndexMetadata, RowDatasetVersionMeta};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
+use crate::index::DatasetIndexInternalExt;
 use crate::index::frag_reuse_reader::FragmentReuseIndex;
 use crate::index::segment::{index_is_usable, segment_has_inverted_details};
 use crate::{Dataset, Result};
@@ -121,12 +123,10 @@ pub(in crate::index) async fn unverified_plain_fts_coverage(
     {
         return Ok(HashMap::new());
     }
-    let legacy = match fri.filter(|index| index.index_version == 0) {
-        Some(fri) => {
-            let table = dataset.table_view().to_table();
-            Some(lance_table_runtime::commit::open_v0_frag_reuse_index(&table, fri).await?)
-        }
-        None => None,
+    let legacy = if fri.is_some_and(|index| index.index_version == 0) {
+        dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+    } else {
+        None
     };
     let mut publications = HashMap::new();
     let mut unverified = HashMap::new();
