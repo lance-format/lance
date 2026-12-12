@@ -228,9 +228,13 @@ pub struct PostingListReader {
 pub(super) enum PostingMetadata {
     /// Legacy v1: offsets and max_scores are encoded in the file's schema
     /// metadata, so they are already in memory by the time `try_new` returns.
+    /// When loaded with a fragment-reuse remapper, `row_id_map` holds sorted
+    /// `(built_with, translated)` pairs for surviving documents so postings are
+    /// translated at read time while cached entries stay untranslated.
     LegacyV1 {
         offsets: Vec<usize>,
         max_scores: Option<Vec<f32>>,
+        row_id_map: Option<Arc<[(u64, u64)]>>,
     },
     /// V2: per-token `max_score` and `length` live as columns in the
     /// posting file. The bulk vectors are filled lazily by
@@ -269,10 +273,12 @@ impl std::fmt::Debug for PostingListReader {
             PostingMetadata::LegacyV1 {
                 offsets,
                 max_scores,
+                row_id_map,
             } => {
                 s.field("layout", &"legacy_v1")
                     .field("offsets", offsets)
-                    .field("max_scores", max_scores);
+                    .field("max_scores", max_scores)
+                    .field("remapped_docs", &row_id_map.as_ref().map(|m| m.len()));
             }
             PostingMetadata::V2 { metadata } => {
                 s.field("layout", &"v2")
@@ -289,7 +295,15 @@ impl DeepSizeOf for PostingListReader {
             PostingMetadata::LegacyV1 {
                 offsets,
                 max_scores,
-            } => offsets.deep_size_of_children(context) + max_scores.deep_size_of_children(context),
+                row_id_map,
+            } => {
+                offsets.deep_size_of_children(context)
+                    + max_scores.deep_size_of_children(context)
+                    + row_id_map
+                        .as_ref()
+                        .map(|map| map.len().saturating_mul(std::mem::size_of::<(u64, u64)>()))
+                        .unwrap_or(0)
+            }
             PostingMetadata::V2 { metadata } => metadata
                 .get()
                 .map(|loaded| {
@@ -332,6 +346,7 @@ impl PostingListReader {
             PostingMetadata::LegacyV1 {
                 offsets,
                 max_scores,
+                row_id_map: None,
             }
         } else {
             PostingMetadata::V2 {
@@ -433,6 +448,14 @@ impl PostingListReader {
             .map(|max_scores| serde_json::from_str(max_scores))
             .transpose()?;
         Ok((offsets, max_scores))
+    }
+
+    /// Attach sorted `(built_with, translated)` row address pairs for a
+    /// legacy v1 posting reader so postings are translated at read time.
+    pub(super) fn set_legacy_row_id_map(&mut self, map: Arc<[(u64, u64)]>) {
+        if let PostingMetadata::LegacyV1 { row_id_map, .. } = &mut self.metadata {
+            *row_id_map = Some(map);
+        }
     }
 
     // the number of posting lists
@@ -878,6 +901,17 @@ impl PostingListReader {
             posting.hold_read(charge);
         }
 
+        if let (
+            PostingMetadata::LegacyV1 {
+                row_id_map: Some(row_id_map),
+                ..
+            },
+            PostingList::Plain(plain),
+        ) = (&self.metadata, &mut posting)
+        {
+            *plain = remap_plain_posting_list(plain, row_id_map)?;
+        }
+
         Ok(posting)
     }
 
@@ -1179,4 +1213,48 @@ impl PostingListReader {
             self.positions_layout,
         )
     }
+}
+
+/// Translate a legacy plain posting list's row addresses through sorted
+/// `(built_with, translated)` pairs, dropping deleted entries and re-sorting
+/// row IDs, frequencies, and optional positions together by translated address.
+pub(super) fn remap_plain_posting_list(
+    plain: &PlainPostingList,
+    row_id_map: &[(u64, u64)],
+) -> Result<PlainPostingList> {
+    let mut mapped: Vec<(u64, u32)> = Vec::with_capacity(plain.len());
+    for (idx, &built_row_id) in plain.row_ids.iter().enumerate() {
+        if let Ok(pos) = row_id_map.binary_search_by_key(&built_row_id, |&(built, _)| built) {
+            let translated = row_id_map[pos].1;
+            if translated != RowAddress::TOMBSTONE_ROW {
+                mapped.push((translated, idx as u32));
+            }
+        }
+    }
+    mapped.sort_unstable_by_key(|&(translated, _)| translated);
+
+    let row_ids = ScalarBuffer::from_iter(mapped.iter().map(|&(translated, _)| translated));
+    let frequencies = ScalarBuffer::from_iter(
+        mapped
+            .iter()
+            .map(|&(_, idx)| plain.frequencies[idx as usize]),
+    );
+    let positions = match &plain.positions {
+        Some(positions) => {
+            let indices = UInt32Array::from_iter_values(mapped.iter().map(|&(_, idx)| idx));
+            let taken = arrow_select::take::take(positions, &indices, None)?;
+            let taken = taken
+                .as_list_opt::<i32>()
+                .ok_or_else(|| Error::index("FTS legacy positions column must be a ListArray"))?
+                .clone();
+            Some(taken)
+        }
+        None => None,
+    };
+    Ok(PlainPostingList::new(
+        row_ids,
+        frequencies,
+        plain.max_score,
+        positions,
+    ))
 }

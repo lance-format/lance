@@ -620,21 +620,24 @@ impl InvertedIndex {
                 let invert_list_reader = store.open_index_file(INVERT_LIST_FILE).await?;
                 let invert_list =
                     PostingListReader::try_new(invert_list_reader, &index_cache_clone).await?;
-                Result::Ok(Arc::new(invert_list))
+                Result::Ok(invert_list)
             }
         });
         let docs_fut = lance_core::utils::tokio::spawn({
             let store = store.clone();
             async move {
                 let docs_reader = store.open_index_file(DOCS_FILE).await?;
-                let docs = DocSet::load(docs_reader, true, frag_reuse_index).await?;
-                Result::Ok(docs)
+                DocSet::load_legacy_with_row_id_map(docs_reader, frag_reuse_index).await
             }
         });
 
         let (tokenizer_config, tokens) = tokens_fut.await??;
-        let inverted_list = invert_list_fut.await??;
-        let docs = docs_fut.await??;
+        let mut inverted_list = invert_list_fut.await??;
+        let (docs, row_id_map) = docs_fut.await??;
+        if let Some(row_id_map) = row_id_map {
+            inverted_list.set_legacy_row_id_map(row_id_map);
+        }
+        let inverted_list = Arc::new(inverted_list);
 
         let tokenizer = tokenizer_config.build()?;
 
