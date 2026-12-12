@@ -7,7 +7,7 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{FieldRef, Footprint};
 use crate::format::pb_actions;
-use lance_core::datatypes::Field;
+use lance_core::datatypes::{Field, FieldId};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
@@ -83,7 +83,7 @@ impl DropField {
 }
 
 /// Remove the field with `field_id` from `fields`, at whatever depth it sits.
-fn remove_field(fields: &mut Vec<Field>, field_id: i32) {
+fn remove_field(fields: &mut Vec<Field>, field_id: FieldId) {
     let before = fields.len();
     fields.retain(|field| field.id != field_id);
     if fields.len() != before {
@@ -133,7 +133,9 @@ mod tests {
     fn test_drop_field_removes_it_and_its_data() {
         let (next, indices) = apply_with_indices(
             &backed_manifest(),
-            vec![Action::DropField(DropField::new(FieldRef::Committed(0)))],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                FieldId::from(0),
+            )))],
             vec![sample_index_metadata("idx")],
         )
         .unwrap();
@@ -151,28 +153,28 @@ mod tests {
     /// Once nothing in it is live the file is pruned either way.
     #[rstest]
     #[case::v2(
-        DataFile::new("data/0.lance", vec![0, 1], vec![0, 1], ConcreteFileVersion::V2_0, None, None),
+        DataFile::new("data/0.lance", vec![FieldId::from(0), FieldId::from(1)], vec![0, 1], ConcreteFileVersion::V2_0, None, None),
         &[0],
-        Some(&[TOMBSTONED_FIELD, 1][..])
+        Some(&[TOMBSTONED_FIELD, FieldId::from(1)][..])
     )]
     #[case::v1(
-        DataFile::new_legacy_from_fields("data/0.lance", vec![0, 1], None),
+        DataFile::new_legacy_from_fields("data/0.lance", [0, 1].map(FieldId::from).to_vec(), None),
         &[0],
-        Some(&[0, 1][..])
+        Some(&[FieldId::from(0), FieldId::from(1)][..])
     )]
     #[case::v1_with_every_field_dropped(
-        DataFile::new_legacy_from_fields("data/0.lance", vec![0, 1], None),
+        DataFile::new_legacy_from_fields("data/0.lance", [0, 1].map(FieldId::from).to_vec(), None),
         &[0, 1],
         None
     )]
     fn test_drop_field_keeps_a_file_with_a_surviving_field(
         #[case] file: DataFile,
         #[case] dropped: &[i32],
-        #[case] expected_fields: Option<&[i32]>,
+        #[case] expected_fields: Option<&[FieldId]>,
     ) {
         let mut manifest = backed_manifest();
         let mut schema_field = added_field("keep");
-        schema_field.id = 1;
+        schema_field.id = FieldId::from(1);
         manifest.schema.fields.push(schema_field);
         let mut fragment = manifest.fragments[0].clone();
         fragment.files[0] = file;
@@ -181,7 +183,7 @@ mod tests {
         let next = apply(&manifest, dropped.iter().copied().map(drop_field).collect()).unwrap();
 
         assert!(next.schema.field_by_id(0).is_none());
-        let fields: Option<Vec<i32>> = next.fragments[0]
+        let fields: Option<Vec<FieldId>> = next.fragments[0]
             .files
             .first()
             .map(|file| file.fields.to_vec());
@@ -215,7 +217,12 @@ mod tests {
         let mut fragment = manifest.fragments[0].clone();
         fragment.files.push(DataFile::new(
             "data/0-s.lance",
-            vec![1, 2, 3, 4],
+            vec![
+                FieldId::from(1),
+                FieldId::from(2),
+                FieldId::from(3),
+                FieldId::from(4),
+            ],
             vec![0, 1, 2, 3],
             ConcreteFileVersion::V2_0,
             None,
@@ -226,7 +233,7 @@ mod tests {
     }
 
     fn drop_field(id: i32) -> Action {
-        Action::DropField(DropField::new(FieldRef::Committed(id)))
+        Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(id))))
     }
 
     /// A drop names exactly one field, so that every field it removes is in
@@ -264,7 +271,7 @@ mod tests {
         assert_eq!(
             next.schema
                 .fields_pre_order()
-                .map(|field| field.id)
+                .map(|field| field.id.get())
                 .collect::<Vec<_>>(),
             vec![0]
         );
@@ -283,7 +290,7 @@ mod tests {
         concurrent.id = 1;
         concurrent.files = vec![DataFile::new(
             "data/1-a.lance",
-            vec![2],
+            vec![FieldId::from(2)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -307,7 +314,9 @@ mod tests {
     fn test_drop_field_rejects_a_missing_field() {
         let error = apply(
             &backed_manifest(),
-            vec![Action::DropField(DropField::new(FieldRef::Committed(7)))],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                FieldId::from(7),
+            )))],
         )
         .unwrap_err();
 
@@ -320,7 +329,7 @@ mod tests {
         let next = apply(
             &backed_manifest(),
             vec![
-                Action::DropField(DropField::new(FieldRef::Committed(0))),
+                Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(0)))),
                 Action::AddField(AddField::new(0, added_field("replacement"))),
             ],
         )
@@ -331,7 +340,7 @@ mod tests {
         let ids = next
             .schema
             .fields_pre_order()
-            .map(|field| field.id)
+            .map(|field| field.id.get())
             .collect::<Vec<_>>();
         assert_eq!(ids, vec![1]);
     }

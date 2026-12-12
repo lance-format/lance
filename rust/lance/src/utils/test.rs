@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use lance_core::datatypes::FieldId;
 use lance_core::utils::tempfile::{TempDir, TempStrDir};
 
 use arrow_array::{RecordBatch, RecordBatchIterator};
@@ -150,7 +151,7 @@ impl TestDatasetGenerator {
         if new_ids.len() > 2 {
             let hole_pos = rng.random_range(1..new_ids.len() - 1);
             for id in new_ids.iter_mut().skip(hole_pos) {
-                *id += 1;
+                *id = FieldId::from(id.get() + 1);
             }
         }
         // Randomize the order of ids
@@ -277,7 +278,7 @@ fn field_structure(fragment: &Fragment) -> Vec<Vec<i32>> {
     fragment
         .files
         .iter()
-        .map(|file| file.fields.to_vec())
+        .map(|file| file.fields.iter().map(|id| id.get()).collect())
         .collect::<Vec<_>>()
 }
 
@@ -720,7 +721,7 @@ mod tests {
         for w in sorted_ids.windows(2) {
             let prev = w[0];
             let next = w[1];
-            if next - prev > 1 {
+            if next.get() - prev.get() > 1 {
                 num_holes += 1;
             }
         }

@@ -16,6 +16,7 @@ use lance::datatypes::Schema;
 use lance::table::format::{
     DataFile, DeletionFile, DeletionFileType, Fragment, RowDatasetVersionMeta, RowIdMeta,
 };
+use lance_core::datatypes::FieldId;
 use lance_io::utils::CachedFileSize;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 use std::iter::once;
@@ -591,7 +592,7 @@ fn inner_update_column<'local>(
     let updated_row_offset_bytes = serialize_matched_offsets(&r.matched_offsets)?;
     let result = FragmentUpdateResult {
         updated_fragment: r.fragment,
-        fields_modified: r.fields_modified,
+        fields_modified: r.fields_modified.iter().map(|id| id.get() as u32).collect(),
         updated_row_offset_bytes,
     };
     result.into_java(env)
@@ -1231,7 +1232,11 @@ impl FromJObjectWithEnv<DataFile> for JObject<'_> {
             .extract_object(env)?;
         Ok(DataFile {
             path,
-            fields: fields.into(),
+            fields: fields
+                .into_iter()
+                .map(FieldId::from)
+                .collect::<Vec<_>>()
+                .into(),
             column_indices: column_indices.into(),
             file_major_version,
             file_minor_version,

@@ -1333,7 +1333,7 @@ async fn test_core12_min_merge_watermark_healthy_vs_corrupted_and_unrelated_upda
         let ins_frag_id = ins_frag.id as u32;
         // Re-stamp that commit version with an `Operation::Update(RewriteRows)`
         // carrying `!new_fragments.is_empty()` and non-empty disjoint `g` field!
-        let g_field_id = rw_ds.schema().field("g").unwrap().id as u32;
+        let g_field_id = rw_ds.schema().field("g").unwrap().id;
         let mut rw_stored = rw_ds
             .table_view()
             .to_table()

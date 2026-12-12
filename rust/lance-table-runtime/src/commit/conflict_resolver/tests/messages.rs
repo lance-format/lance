@@ -45,8 +45,11 @@ fn action_set(description: &str) -> Transaction {
 }
 
 #[rstest::rstest]
-#[case::removed(Part::FieldExists(1), "field 'b' no longer exists")]
-#[case::clustering_key(Part::FieldTypeIdentity(1), "the type identity of field 'b' changed")]
+#[case::removed(Part::FieldExists(FieldId::from(1)), "field 'b' no longer exists")]
+#[case::clustering_key(
+    Part::FieldTypeIdentity(FieldId::from(1)),
+    "the type identity of field 'b' changed"
+)]
 fn test_a_window_conflict_names_the_step_the_commit_and_the_field(
     #[case] part: Part,
     #[case] reason: &str,

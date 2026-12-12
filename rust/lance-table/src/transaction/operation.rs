@@ -22,7 +22,7 @@ use crate::transaction::UpdateMap;
 use crate::transaction::action::CompositeOperation;
 use crate::transaction::action::TOMBSTONED_FIELD;
 use lance_core::Result;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
@@ -193,7 +193,7 @@ pub enum Operation {
         /// Fragments that have been added
         new_fragments: Vec<Fragment>,
         /// The fields that have been modified
-        fields_modified: Vec<u32>,
+        fields_modified: Vec<FieldId>,
         /// MemWAL SSTables to mark as compacted after this transaction.
         compacted_sstables: Vec<CompactedSsTable>,
         /// The `dir_id` of the MemWAL `compacted_sstables` belongs to; required
@@ -201,7 +201,7 @@ pub enum Operation {
         mem_wal_dir_id: Option<String>,
         /// The fields that used to judge whether to preserve the new frag's id into
         /// the frag bitmap of the specified indices.
-        fields_for_preserving_frag_bitmap: Vec<u32>,
+        fields_for_preserving_frag_bitmap: Vec<FieldId>,
         /// The mode of update
         update_mode: Option<UpdateMode>,
         /// Optional filter for detecting conflicts on inserted row keys.
@@ -233,7 +233,7 @@ pub enum Operation {
         config_updates: Option<UpdateMap>,
         table_metadata_updates: Option<UpdateMap>,
         schema_metadata_updates: Option<UpdateMap>,
-        field_metadata_updates: HashMap<i32, UpdateMap>,
+        field_metadata_updates: HashMap<FieldId, UpdateMap>,
     },
     /// Update SSTable compaction progress in the MemWAL index.
     ///
@@ -314,7 +314,7 @@ impl DeepSizeOf for UpdatedFragmentOffsets {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FragmentColumnRewrite {
     pub fragment_id: u64,
-    pub tombstoned_fields: Vec<i32>,
+    pub tombstoned_fields: Vec<FieldId>,
     pub added_files: Vec<DataFile>,
     /// Physical row offsets rewritten in this fragment (populated when stable row IDs are enabled).
     pub updated_row_offsets: RoaringBitmap,
@@ -340,7 +340,7 @@ impl FragmentColumnRewrite {
                 {
                     continue;
                 }
-                let new_fields: Arc<[i32]> = data_file
+                let new_fields: Arc<[FieldId]> = data_file
                     .fields
                     .iter()
                     .map(|field| {

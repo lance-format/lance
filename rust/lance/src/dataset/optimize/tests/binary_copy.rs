@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use lance_core::datatypes::FieldId;
+
 use super::*;
 use crate::dataset::NewColumnTransform;
 use crate::dataset::transaction::TransactionBuilder;
@@ -233,7 +235,10 @@ async fn test_binary_copy_falls_back_for_non_schema_column_order() {
         .collect();
     assert_eq!(fragments.len(), 2);
     for fragment in &fragments {
-        assert_eq!(fragment.files[0].fields.as_ref(), &[1, 0]);
+        assert_eq!(
+            fragment.files[0].fields.as_ref(),
+            &[FieldId::from(1), FieldId::from(0)]
+        );
         assert_eq!(fragment.files[0].column_indices.as_ref(), &[0, 1]);
     }
 
@@ -250,7 +255,10 @@ async fn test_binary_copy_falls_back_for_non_schema_column_order() {
     let after = dataset.scan().try_into_batch().await.unwrap();
     assert_eq!(before, after);
     let compacted_file = &dataset.manifest.fragments[0].files[0];
-    assert_eq!(compacted_file.fields.as_ref(), &[0, 1]);
+    assert_eq!(
+        compacted_file.fields.as_ref(),
+        &[FieldId::from(0), FieldId::from(1)]
+    );
     assert_eq!(compacted_file.column_indices.as_ref(), &[0, 1]);
 }
 
@@ -1306,7 +1314,7 @@ async fn test_try_binary_copy_materializes_data_overlay() {
     let mut dataset = commit_overlay(
         dataset,
         0,
-        &[1],
+        &[FieldId::from(1)],
         OverlayCoverage::dense(bitmap([1, 4])),
         vec![i32_array([Some(111), None])],
     )

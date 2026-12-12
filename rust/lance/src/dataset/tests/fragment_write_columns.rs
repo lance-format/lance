@@ -17,7 +17,7 @@ use arrow_array::{
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{Error, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
 use lance_encoding::constants::PACKED_STRUCT_META_KEY;
@@ -75,7 +75,7 @@ fn new_column_schema(dataset: &Dataset, name: &str) -> LanceSchema {
         true,
     )]))
     .unwrap();
-    schema.fields[0].id = dataset.manifest.max_field_id() + 1;
+    schema.fields[0].id = FieldId::from(dataset.manifest.max_field_id().get() + 1);
     schema
 }
 
@@ -920,7 +920,7 @@ async fn test_replacement_survives_compaction() {
     );
 
     let files = dataset.get_fragments()[0].metadata().files.clone();
-    let covering: Vec<&[i32]> = files
+    let covering: Vec<&[FieldId]> = files
         .iter()
         .filter(|f| f.fields.contains(&v_id))
         .map(|f| f.fields.as_ref())
@@ -1021,7 +1021,7 @@ async fn test_stale_column_drop_prunes_committed_replacement() {
 
     dataset.validate().await.unwrap();
     assert!(dataset.schema().field("v").is_none());
-    let live_ids: Vec<i32> = dataset.schema().fields.iter().map(|f| f.id).collect();
+    let live_ids: Vec<FieldId> = dataset.schema().fields.iter().map(|f| f.id).collect();
     for file in &dataset.get_fragments()[0].metadata().files {
         assert!(
             file.fields.iter().any(|f| live_ids.contains(f)),

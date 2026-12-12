@@ -62,8 +62,8 @@ fn convert_to_java_field<'local>(
         "org/lance/schema/LanceField",
         CTOR_SIG,
         &[
-            JValue::Int(lance_field.id as jint),
-            JValue::Int(lance_field.parent_id as jint),
+            JValue::Int(lance_field.id.get()),
+            JValue::Int(lance_field.parent_id.get()),
             JValue::Object(&JObject::from(name)),
             JValue::Bool(lance_field.nullable as jboolean),
             JValue::Object(&JObject::from(logical_type)),

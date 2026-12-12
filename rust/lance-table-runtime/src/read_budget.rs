@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
 use lance_file::reader::{ReadEstimate, ReadEstimates};
@@ -55,13 +55,13 @@ const WHOLE_PROBE_HEADROOM: f64 = 16.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WidthProjection {
     /// Physical field IDs in projection order, including the root.
-    pub(crate) field_ids: Vec<i32>,
+    pub(crate) field_ids: Vec<FieldId>,
     pub(crate) layout: DataType,
 }
 
 impl WidthProjection {
     pub(crate) fn new(field: &Field) -> Self {
-        fn append_ids(field: &Field, ids: &mut Vec<i32>) {
+        fn append_ids(field: &Field, ids: &mut Vec<FieldId>) {
             ids.push(field.id);
             for child in &field.children {
                 append_ids(child, ids);
@@ -83,7 +83,7 @@ impl WidthProjection {
 /// page metadata leaves the size unknown and the file has no measured width.
 /// A hint matches the ordered field IDs and Arrow layout of the supplied field.
 #[derive(Clone, Debug, Default)]
-pub struct DecodedColumnWidths(BTreeMap<i32, (WidthProjection, f64)>);
+pub struct DecodedColumnWidths(BTreeMap<FieldId, (WidthProjection, f64)>);
 
 impl DecodedColumnWidths {
     /// Supply or replace an estimate for a projected field of this dataset.
@@ -142,7 +142,7 @@ impl DecodedColumnWidths {
         (*projection == WidthProjection::new(field)).then_some(*width)
     }
 
-    pub(crate) fn for_projection(&self, schema: &Schema) -> BTreeMap<i32, f64> {
+    pub(crate) fn for_projection(&self, schema: &Schema) -> BTreeMap<FieldId, f64> {
         schema
             .fields
             .iter()

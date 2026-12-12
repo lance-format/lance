@@ -17,6 +17,7 @@ use arrow_array::types::{ArrowPrimitiveType, Float16Type, Float32Type};
 use arrow_array::{Array, FixedSizeListArray, Float16Array, Float32Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use lance_arrow::FixedSizeListArrayExt;
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, ROW_ID, Result};
 use lance_encoding::constants::{STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY};
 use lance_file::versions as file_versions;
@@ -77,7 +78,7 @@ pub const DEFAULT_SEARCH_EF: usize = 64;
 
 /// In-memory HNSW index queryable while building.
 pub struct HnswMemIndex {
-    field_id: i32,
+    field_id: FieldId,
     column: String,
     distance_type: DistanceType,
     /// Capacity (max vectors) for both the HNSW graph and vector store.
@@ -132,7 +133,7 @@ impl HnswStorage {
 impl std::fmt::Debug for HnswMemIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HnswMemIndex")
-            .field("field_id", &self.field_id)
+            .field("field_id", &self.field_id.get())
             .field("column", &self.column_name())
             .field("distance_type", &self.distance_type)
             .field("dim", &self.dim())
@@ -144,7 +145,7 @@ impl std::fmt::Debug for HnswMemIndex {
 
 impl HnswMemIndex {
     pub fn with_capacity(
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column: String,
         distance_type: DistanceType,
         build_params: HnswBuildParams,
@@ -152,7 +153,7 @@ impl HnswMemIndex {
         max_batches: usize,
     ) -> Self {
         Self {
-            field_id,
+            field_id: field_id.into(),
             column,
             distance_type,
             capacity,
@@ -162,7 +163,7 @@ impl HnswMemIndex {
         }
     }
 
-    pub fn field_id(&self) -> i32 {
+    pub fn field_id(&self) -> FieldId {
         self.field_id
     }
 
@@ -924,7 +925,7 @@ impl MemIndexPlugin for HnswMemIndexPlugin {
         let (column, field_id) = ctx.single_column()?;
         let params = ctx.params::<HnswParams>()?;
         Ok(Arc::new(HnswMemIndex::with_capacity(
-            field_id,
+            field_id.get(),
             column.to_string(),
             params.distance_type,
             params.build_params.clone(),
@@ -938,7 +939,7 @@ impl MemIndexSpec {
     /// An HNSW graph over one vector column, with default graph parameters.
     pub fn hnsw(
         name: impl Into<String>,
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column: impl Into<String>,
         distance_type: DistanceType,
     ) -> Self {
@@ -954,7 +955,7 @@ impl MemIndexSpec {
     /// An HNSW graph over one vector column.
     pub fn hnsw_with_params(
         name: impl Into<String>,
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column: impl Into<String>,
         distance_type: DistanceType,
         build_params: HnswBuildParams,
@@ -1949,7 +1950,7 @@ mod tests {
             let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap();
             let specs = vec![MemIndexSpec::hnsw("vec_idx", 1, "vector", metric)];
 
-            let mut memtable = MemTable::new(schema, 1, vec![0]).unwrap();
+            let mut memtable = MemTable::new(schema, 1, vec![FieldId::from(0)]).unwrap();
             memtable.set_indexes(IndexStore::from_specs(&specs, &lance_schema, 256, 8).unwrap());
             memtable.insert(batch1).await.unwrap();
             memtable.insert(batch2).await.unwrap();

@@ -32,7 +32,7 @@ use crate::dataset::files::file_types::FileType;
 use crate::dataset::files::scan::{ManifestScan, scan_manifests};
 use crate::dataset::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_core::utils::blob::blob_path;
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 use lance_table::io::deletion::relative_deletion_file_path;
 
 mod arrow;
@@ -268,7 +268,7 @@ struct BlobColumnCacheKey {
     base_uri: String,
     is_dataset_root: bool,
     file_path: String,
-    field_id: i32,
+    field_id: FieldId,
     column_index: Option<i32>,
 }
 
@@ -449,7 +449,7 @@ async fn emit_manifest_blob_files(
         return Ok(false);
     }
 
-    let blob_field_ids: HashSet<i32> = blob_leaf_paths(&manifest.schema)
+    let blob_field_ids: HashSet<FieldId> = blob_leaf_paths(&manifest.schema)
         .into_iter()
         .map(|(id, _)| id)
         .collect();
@@ -460,7 +460,7 @@ async fn emit_manifest_blob_files(
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut builder = TrackedFileBatch::with_capacity(BATCH_SIZE);
     let mut uncached_files: HashMap<BlobColumnCacheKey, Vec<DataFile>> = HashMap::new();
-    let mut scan_queue: Vec<(usize, DataFile, i32, BlobColumnCacheKey)> = Vec::new();
+    let mut scan_queue: Vec<(usize, DataFile, FieldId, BlobColumnCacheKey)> = Vec::new();
 
     for (frag_idx, fragment) in fragments.iter().enumerate() {
         if tx.is_closed() {
@@ -529,7 +529,7 @@ async fn emit_manifest_blob_files(
         let mut in_flight = FuturesUnordered::new();
 
         let make_scan =
-            |frag_idx: usize, data_file: DataFile, field_id: i32, key: BlobColumnCacheKey| {
+            |frag_idx: usize, data_file: DataFile, field_id: FieldId, key: BlobColumnCacheKey| {
                 let context = context.clone();
                 let fragments = fragments.clone();
                 async move {
@@ -1403,7 +1403,7 @@ mod tests {
 
         let mk_file = |path: &str, base_id: Option<u32>| DataFile {
             path: path.to_string(),
-            fields: Arc::from(vec![0]),
+            fields: Arc::from(vec![FieldId::from(0)]),
             column_indices: Arc::from(Vec::<i32>::new()),
             file_major_version: 2,
             file_minor_version: 0,
@@ -1505,7 +1505,7 @@ mod tests {
             id: 0,
             files: vec![DataFile {
                 path: "data.lance".to_string(),
-                fields: Arc::from(vec![0]),
+                fields: Arc::from(vec![FieldId::from(0)]),
                 column_indices: Arc::from(Vec::<i32>::new()),
                 file_major_version: 2,
                 file_minor_version: 0,

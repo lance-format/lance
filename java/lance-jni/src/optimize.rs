@@ -18,6 +18,7 @@ use lance::dataset::{
     },
 };
 use lance::table::format::Fragment;
+use lance_core::datatypes::FieldId;
 
 use crate::{
     block_on,
@@ -469,7 +470,7 @@ impl IntoJava for &TaskData {
             CompactionTaskKind::RepackColumns { files } => {
                 let lists = files
                     .iter()
-                    .map(|file| to_java_int_list(env, file.iter().copied().map(Ok)))
+                    .map(|file| to_java_int_list(env, file.iter().map(|id| Ok(id.get()))))
                     .collect::<Result<Vec<_>>>()?;
                 to_java_list(env, &lists)?
             }
@@ -698,7 +699,10 @@ impl FromJObjectWithEnv<TaskData> for JObject<'_> {
             CompactionTaskKind::RewriteFragments
         } else {
             let files =
-                import_vec_to_rust(env, &repack_files, |env, file| env.get_integers(&file))?;
+                import_vec_to_rust(env, &repack_files, |env, file| env.get_integers(&file))?
+                    .into_iter()
+                    .map(|ids| ids.into_iter().map(FieldId::from).collect())
+                    .collect();
             CompactionTaskKind::RepackColumns { files }
         };
         Ok(TaskData {

@@ -3,6 +3,8 @@
 
 use std::sync::atomic::AtomicBool;
 
+use lance_core::datatypes::FieldId;
+
 use super::*;
 use crate::scalar::inverted::remap_budget;
 use crate::scalar::lance_format::{
@@ -549,7 +551,7 @@ impl InvertedIndexBuilder {
         mapping: RowAddrTranslatorRef<'_>,
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
-        covered: &[i32],
+        covered: &[FieldId],
     ) -> Result<Vec<IndexFile>> {
         self.remap_with_existing_tokens(mapping, src_store, dest_store, covered, &HashMap::new(), 0)
             .await
@@ -560,7 +562,7 @@ impl InvertedIndexBuilder {
         mapping: RowAddrTranslatorRef<'_>,
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
-        covered: &[i32],
+        covered: &[FieldId],
         existing_tokens: &HashMap<u64, Arc<TokenSet>>,
         existing_partition_overhead_bytes: usize,
     ) -> Result<Vec<IndexFile>> {
@@ -584,7 +586,7 @@ impl InvertedIndexBuilder {
         mapping: RowAddrTranslatorRef<'_>,
         src_store: Arc<dyn IndexStore>,
         dest_store: &dyn IndexStore,
-        covered: &[i32],
+        covered: &[FieldId],
         existing_tokens: &HashMap<u64, Arc<TokenSet>>,
         existing_partition_overhead_bytes: usize,
     ) -> Result<Vec<IndexFile>> {
@@ -3801,7 +3803,7 @@ fn estimate_fixed_doc_output_bytes(
     surviving_docs_count: usize,
     doc_schema: Option<&lance_core::datatypes::Schema>,
     doc_row_bytes: usize,
-    covered: &[i32],
+    covered: &[FieldId],
     src_doc_file_bytes: Option<u64>,
 ) -> Option<u64> {
     let surviving_docs = surviving_docs_count as u64;
@@ -3867,7 +3869,7 @@ pub(super) fn select_doc_write_store_and_upload_bound_for_rows(
     surviving_docs_count: usize,
     doc_schema: Option<&lance_core::datatypes::Schema>,
     doc_row_bytes: usize,
-    covered: &[i32],
+    covered: &[FieldId],
     src_doc_file_bytes: Option<u64>,
     doc_format_may_expand: bool,
 ) -> (Arc<dyn IndexStore>, usize) {
@@ -3902,7 +3904,7 @@ pub(in crate::scalar::inverted) fn select_doc_write_store_and_upload_bound(
     docs: &DocSet,
     doc_schema: Option<&lance_core::datatypes::Schema>,
     doc_row_bytes: usize,
-    covered: &[i32],
+    covered: &[FieldId],
     src_doc_file_bytes: Option<u64>,
     doc_format_may_expand: bool,
 ) -> (Arc<dyn IndexStore>, usize) {
@@ -3928,7 +3930,7 @@ pub(super) fn estimate_doc_write_upload_bound_for_rows(
     surviving_docs_count: usize,
     doc_schema: Option<&lance_core::datatypes::Schema>,
     doc_row_bytes: usize,
-    covered: &[i32],
+    covered: &[FieldId],
     src_doc_file_bytes: Option<u64>,
     doc_format_may_expand: bool,
 ) -> usize {
@@ -4044,7 +4046,7 @@ pub(super) fn doc_schema_matches_for_copy(
     reader: &dyn crate::scalar::IndexReader,
     dest_store: &dyn IndexStore,
     docs: &DocSet,
-    covered: &[i32],
+    covered: &[FieldId],
 ) -> bool {
     if document_columns(dest_store).is_some() {
         return false;
@@ -4105,7 +4107,7 @@ pub(in crate::scalar::inverted) struct RemappedColumns<'a> {
     doc_path: &'a str,
     cached_meta: Option<std::sync::Weak<lance_file::reader::CachedFileMetadata>>,
     removed: &'a [u32],
-    fields: &'a [i32],
+    fields: &'a [FieldId],
     batch_bytes: Option<u64>,
     strict_read_budget_bytes: Option<usize>,
 }
@@ -4116,7 +4118,7 @@ impl<'a> RemappedColumns<'a> {
         reader: Arc<dyn crate::scalar::IndexReader>,
         src_store: &'a dyn IndexStore,
         doc_path: &'a str,
-        fields: &'a [i32],
+        fields: &'a [FieldId],
         removed: &'a [u32],
         batch_bytes: Option<u64>,
     ) -> Self {

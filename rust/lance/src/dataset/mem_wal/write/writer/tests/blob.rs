@@ -17,7 +17,7 @@ use arrow_array::{
     UInt32Array,
 };
 use lance_arrow::FixedSizeListArrayExt;
-use lance_core::datatypes::{BlobKind, BlobV2Layout};
+use lance_core::datatypes::{BlobKind, BlobV2Layout, FieldId};
 use rstest::rstest;
 
 #[tokio::test]
@@ -467,7 +467,7 @@ async fn test_blob_v2_keeps_field_ids_through_put_and_flush(
         .unwrap();
     assert!(generation.manifest().has_managed_blobs());
     assert_eq!(generation.version().version, 1);
-    let blob_children = |schema: &Schema| -> Vec<(String, i32)> {
+    let blob_children = |schema: &Schema| -> Vec<(String, FieldId)> {
         schema
             .field("blob")
             .unwrap()

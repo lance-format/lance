@@ -279,6 +279,7 @@ fn unknown(ctx: &SearchContext) -> MemSearchResult {
 
 #[cfg(test)]
 mod tests {
+    use lance_core::datatypes::FieldId;
     use std::sync::Arc;
 
     use arrow_array::{Int32Array, RecordBatch, StringArray};
@@ -462,7 +463,7 @@ mod tests {
         let arrow = schema();
         let lance = LanceSchema::try_from(arrow.as_ref()).unwrap();
         let mut store = IndexStore::from_specs(&[], &lance, 1_000, 16).unwrap();
-        store.enable_pk_index(&[("id".to_string(), 0)]);
+        store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let ids: Vec<i32> = (0..10).collect();
         let batch = RecordBatch::try_new(
             arrow.clone(),

@@ -27,6 +27,7 @@ use futures::{FutureExt, TryStreamExt};
 use lance_arrow::{list::ListArrayExt, r#struct::StructArrayExt};
 use lance_core::datatypes::{
     BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobKind, BlobV2Layout, Field as LanceField,
+    FieldId,
 };
 use lance_core::{Error, Result};
 
@@ -182,7 +183,7 @@ fn external_blob_uri(base_uri: &str, relative_path: &str) -> Result<String> {
 /// a writer takes for a legacy blob.
 async fn legacy_blob_array(
     dataset: &Table,
-    blob_field_id: u32,
+    blob_field_id: FieldId,
     array: &StructArray,
     row_addrs: &[u64],
     batch_reservation: Option<&ActiveBatchReservation>,
@@ -218,7 +219,7 @@ fn legacy_payload_bytes(array: &StructArray) -> u64 {
 #[allow(clippy::too_many_arguments)]
 async fn descriptor_to_logical_blob_array(
     dataset: &Table,
-    blob_field_id: u32,
+    blob_field_id: FieldId,
     struct_arr: &StructArray,
     descriptor: &BlobV2Descriptor<'_>,
     classification: &RowClassification,
@@ -428,13 +429,13 @@ enum BlobV2FieldRewritePlan {
     Blob {
         rewrite: Option<PayloadRewrite>,
         refuse_links: bool,
-        field_id: u32,
+        field_id: FieldId,
         field_name: String,
         output_field: Arc<ArrowField>,
     },
     /// Descriptors of a legacy blob, which become its bytes.
     LegacyBlob {
-        field_id: u32,
+        field_id: FieldId,
         output_field: Arc<ArrowField>,
     },
     Struct {
@@ -473,12 +474,13 @@ impl BlobV2FieldRewritePlan {
         }
 
         if field.is_blob() || field.is_blob_v2() {
-            let field_id = u32::try_from(field.id).map_err(|_| {
-                Error::internal(format!(
+            let field_id = field.id;
+            if !field_id.is_schema() {
+                return Err(Error::internal(format!(
                     "Blob field id {} for '{}' does not fit in u32",
-                    field.id, field.name
-                ))
-            })?;
+                    field_id, field.name
+                )));
+            }
             if !field.is_blob_v2() {
                 return Ok(match input_field.data_type() {
                     ArrowDataType::Struct(_) => Self::LegacyBlob {
@@ -1218,6 +1220,27 @@ mod tests {
     use arrow_array::{ListArray, StringArray, UInt8Array, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::datatypes::BLOB_V2_DESC_FIELDS;
+
+    #[rstest::rstest]
+    #[case::unassigned(-1)]
+    #[case::tombstone(-2)]
+    #[case::row_id(-3)]
+    #[case::unknown_reserved(-6)]
+    #[case::minimum(i32::MIN)]
+    fn test_blob_v2_rewrite_plan_rejects_negative_field_ids(#[case] raw_id: i32) {
+        let blob = crate::blob::blob_field("blob", true);
+        let mut schema =
+            lance_core::datatypes::Schema::try_from(&Schema::new(vec![blob.clone()])).unwrap();
+        schema.fields[0].id = FieldId::from(raw_id);
+        let input = Schema::new(vec![blob, lance_core::ROW_ADDR_FIELD.clone()]);
+        let error = BlobV2BatchRewritePlan::try_new(&schema, &input, false, false)
+            .err()
+            .expect("negative blob field IDs must be rejected");
+        assert!(matches!(error, Error::Internal { .. }));
+        assert!(error.to_string().contains(&format!(
+            "Blob field id {raw_id} for 'blob' does not fit in u32"
+        )));
+    }
 
     #[test]
     fn test_blob_v2_rewrite_plan_skips_non_blob_list_subtree() {

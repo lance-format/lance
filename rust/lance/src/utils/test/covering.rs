@@ -23,6 +23,7 @@ use crate::Dataset;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
+use lance_core::datatypes::FieldId;
 
 /// Rows written per fragment by the fixtures in this module.
 pub const ROWS_PER_FRAGMENT: i32 = 512;
@@ -172,7 +173,7 @@ pub async fn commit_synthetic_covered_index(
     name: &str,
     keyed: &str,
     carried: &str,
-) -> (i32, i32) {
+) -> (FieldId, FieldId) {
     let keyed_id = dataset.schema().field_id(keyed).unwrap();
     let carried_id = dataset.schema().field_id(carried).unwrap();
 
@@ -233,7 +234,11 @@ pub async fn append_three_int_column_rows(dataset: &mut Dataset, rows: i32) {
 /// Only that index is replaced; any other index on the table is left in place,
 /// which is what tests about one covered index not blocking the others rely
 /// on.
-pub async fn declare_covering(dataset: &mut Dataset, keyed: &str, carried: &str) -> (i32, i32) {
+pub async fn declare_covering(
+    dataset: &mut Dataset,
+    keyed: &str,
+    carried: &str,
+) -> (FieldId, FieldId) {
     let keyed_id = dataset.schema().field_id(keyed).unwrap();
     let carried_id = dataset.schema().field_id(carried).unwrap();
 

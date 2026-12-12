@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 use arrow_array::{ArrayRef, UInt64Array};
-use lance_core::Result;
+use lance_core::{FieldId, Result};
 use lance_table::format::ROW_ID_FIELD_ID;
 
 use super::*;
@@ -95,7 +95,7 @@ impl RowIdTable {
             let mut file =
                 write_file(&store, &base, &format!("{slot}.lance"), &batch, version).await;
             let row_id_meta = if rows.spilled {
-                file.fields = vec![0, ROW_ID_FIELD_ID].into();
+                file.fields = vec![FieldId::from(0), ROW_ID_FIELD_ID].into();
                 RowIdMeta::Column
             } else {
                 RowIdMeta::Inline(write_row_ids(&rows.row_ids).into())

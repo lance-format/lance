@@ -9,7 +9,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, StructArray};
 use lance_core::datatypes::BlobKind;
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 use lance_file::blob_ref_summary::{FieldIdBlobRefSummary, ManagedBlobExtent, ManagedBlobObject};
 
 // Enable zero-allocation BTreeMap lookups on foreign `ManagedBlobObject`
@@ -74,7 +74,7 @@ impl<'a> Borrow<dyn AsObjectKey + 'a> for ManagedBlobObject {
 /// One collector per data file. Only observed leaves can prove absence.
 /// None permanently disables a field after overflow, even across batches.
 pub(super) struct RefSummaryBuilder {
-    fields: BTreeMap<i32, Option<BTreeMap<ManagedBlobObject, ManagedBlobExtent>>>,
+    fields: BTreeMap<FieldId, Option<BTreeMap<ManagedBlobObject, ManagedBlobExtent>>>,
     // A pack may span several fields, including a field that exceeds the cap.
     created_sizes: BTreeMap<ManagedBlobObject, u64>,
     limit: usize,
@@ -93,7 +93,7 @@ impl RefSummaryBuilder {
     /// prepared descriptors that will actually reach the file encoder.
     pub(super) fn observe(
         &mut self,
-        id: i32,
+        id: FieldId,
         input: Option<&StructArray>,
         output: &StructArray,
     ) -> Result<()> {
@@ -217,7 +217,7 @@ mod tests {
 
     /// Reference implementation mirroring the original per-row-allocating logic.
     struct ReferenceBuilder {
-        fields: BTreeMap<i32, Option<BTreeMap<ManagedBlobObject, ManagedBlobExtent>>>,
+        fields: BTreeMap<FieldId, Option<BTreeMap<ManagedBlobObject, ManagedBlobExtent>>>,
         created_sizes: BTreeMap<ManagedBlobObject, u64>,
         limit: usize,
     }
@@ -233,7 +233,7 @@ mod tests {
 
         fn observe(
             &mut self,
-            id: i32,
+            id: FieldId,
             input: Option<&StructArray>,
             output: &StructArray,
         ) -> Result<()> {
@@ -420,6 +420,7 @@ mod tests {
         input: Option<&StructArray>,
         output: &StructArray,
     ) {
+        let id = FieldId::from(id);
         let a = actual.observe(id, input, output);
         let e = expected.observe(id, input, output);
         assert_eq!(a.is_ok(), e.is_ok(), "ok/err mismatch: {a:?} vs {e:?}");
@@ -497,7 +498,7 @@ mod tests {
         let e = expected.finish();
         assert_eq!(a, e);
         assert_eq!(
-            a.get(1)
+            a.get(FieldId::from(1))
                 .unwrap()
                 .get(&ManagedBlobObject {
                     base_id: None,
@@ -510,7 +511,7 @@ mod tests {
             })
         );
         assert_eq!(
-            a.get(2)
+            a.get(FieldId::from(2))
                 .unwrap()
                 .get(&ManagedBlobObject {
                     base_id: Some(1),
@@ -561,7 +562,7 @@ mod tests {
         );
         let res_exact = actual_exact.finish();
         assert_eq!(res_exact, expected_exact.finish());
-        assert_eq!(res_exact.get(1).unwrap().len(), 3);
+        assert_eq!(res_exact.get(FieldId::from(1)).unwrap().len(), 3);
 
         // 4th distinct (base_id, uri) overflows and disables field 1
         let overflow_row = [Row::managed_with_base(
@@ -590,7 +591,7 @@ mod tests {
         );
         let res_over = actual_over.finish();
         assert_eq!(res_over, expected_over.finish());
-        assert!(!res_over.contains_key(1));
+        assert!(!res_over.contains_key(FieldId::from(1)));
 
         // Verify borrowed key ordering matches ManagedBlobObject::Ord (base_id before blob_uri)
         let mut ord_builder = RefSummaryBuilder::new(2);
@@ -600,11 +601,13 @@ mod tests {
             Row::managed(10, 15, "z.blob", BlobKind::Inline as u8),
         ];
         let (in_ord, out_ord) = build_arrays(&ord_rows);
-        ord_builder.observe(1, in_ord.as_ref(), &out_ord).unwrap();
+        ord_builder
+            .observe(FieldId::from(1), in_ord.as_ref(), &out_ord)
+            .unwrap();
         let ord_res = ord_builder.finish();
         assert_eq!(
             ord_res
-                .get(1)
+                .get(FieldId::from(1))
                 .unwrap()
                 .get(&ManagedBlobObject {
                     base_id: None,
@@ -647,9 +650,9 @@ mod tests {
         let a = actual.finish();
         let e = expected.finish();
         assert_eq!(a, e);
-        assert!(!a.contains_key(2));
+        assert!(!a.contains_key(FieldId::from(2)));
         assert_eq!(
-            a.get(1)
+            a.get(FieldId::from(1))
                 .unwrap()
                 .get(&ManagedBlobObject {
                     base_id: None,
@@ -686,9 +689,9 @@ mod tests {
         let a = actual.finish();
         let e = expected.finish();
         assert_eq!(a, e);
-        assert!(!a.contains_key(1));
+        assert!(!a.contains_key(FieldId::from(1)));
         assert_eq!(
-            a.get(2)
+            a.get(FieldId::from(2))
                 .unwrap()
                 .get(&ManagedBlobObject {
                     base_id: None,
@@ -739,13 +742,21 @@ mod tests {
         let (in2, out2) = build_arrays(&f2_overflow);
         assert_pair_observe_eq(&mut actual2, &mut expected2, 2, in2.as_ref(), &out2);
         // Field 2 is now None, created_sizes is non-empty -> invalid kind must error
-        let err_a = actual2.observe(2, in_bad.as_ref(), &out_bad);
-        let err_e = expected2.observe(2, in_bad.as_ref(), &out_bad);
+        let err_a = actual2.observe(FieldId::from(2), in_bad.as_ref(), &out_bad);
+        let err_e = expected2.observe(FieldId::from(2), in_bad.as_ref(), &out_bad);
         assert!(err_a.is_err());
         assert!(err_e.is_err());
         // Missing columns must also error when created_sizes is non-empty
-        assert!(actual2.observe(2, None, &empty_struct).is_err());
-        assert!(expected2.observe(2, None, &empty_struct).is_err());
+        assert!(
+            actual2
+                .observe(FieldId::from(2), None, &empty_struct)
+                .is_err()
+        );
+        assert!(
+            expected2
+                .observe(FieldId::from(2), None, &empty_struct)
+                .is_err()
+        );
         assert_eq!(actual2.finish(), expected2.finish());
     }
 }

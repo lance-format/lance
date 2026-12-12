@@ -786,9 +786,9 @@ impl MemTableFlusher {
                         return Err(Error::internal(format!(
                             "index '{}' on fields {:?} recorded its file as '{}' on fields {:?}",
                             spec.name,
-                            spec.field_ids,
+                            crate::index::numeric_field_ids(&spec.field_ids),
                             index_meta.name,
-                            index_meta.keyed_fields()
+                            crate::index::numeric_field_ids(index_meta.keyed_fields())
                         )));
                     }
                     created.push(*index_meta);
@@ -1034,6 +1034,7 @@ mod tests {
         types::Int8Type,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use lance_core::datatypes::FieldId;
     use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V2;
     use rstest::rstest;
     use std::sync::Arc;
@@ -1135,7 +1136,7 @@ mod tests {
         let mut memtable = MemTable::with_capacity_at(
             batch.schema(),
             generation,
-            vec![0],
+            vec![FieldId::from(0)],
             Default::default(),
             8,
             0,
@@ -1144,7 +1145,7 @@ mod tests {
         let position = memtable.insert(batch).await.unwrap();
         let schema = lance_core::datatypes::Schema::try_from(memtable.schema().as_ref()).unwrap();
         let id = schema.field("attrs.code").unwrap().id;
-        let mut spec = MemIndexSpec::btree("nested", id, "attrs.code");
+        let mut spec = MemIndexSpec::btree("nested", id.get(), "attrs.code");
         spec.params = Arc::new(NestedBTree::resolve(&spec.name, &schema, id).unwrap());
 
         let error = flusher
@@ -1494,7 +1495,8 @@ mod tests {
     async fn flushed_sstable_records_its_primary_key_size() {
         let fixture = FlushFixture::new().await;
         let schema = create_pk_schema();
-        let mut memtable = MemTable::new(schema.clone(), 1, vec![0]).unwrap();
+        let mut memtable =
+            MemTable::new(schema.clone(), 1, [0].map(FieldId::from).to_vec()).unwrap();
         let rows = 10;
         let frag_id = memtable
             .insert(create_test_batch(&schema, rows))
@@ -1636,7 +1638,8 @@ mod tests {
         let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
 
         let schema = create_pk_schema();
-        let mut memtable = MemTable::new(schema.clone(), 1, vec![0]).unwrap();
+        let mut memtable =
+            MemTable::new(schema.clone(), 1, [0].map(FieldId::from).to_vec()).unwrap();
         // Append order (newest last): id=1 a->a2, id=2 b, id=3 c->c2.
         let batch = RecordBatch::try_new(
             schema.clone(),
@@ -1734,7 +1737,8 @@ mod tests {
                 true,
             ),
         ]));
-        let mut memtable = MemTable::new(schema.clone(), 1, vec![0]).unwrap();
+        let mut memtable =
+            MemTable::new(schema.clone(), 1, [0].map(FieldId::from).to_vec()).unwrap();
         let batch = |start| {
             let values =
                 StringArray::from_iter_values((start..start + 100).map(|i| format!("v{i}")));
@@ -1819,9 +1823,10 @@ mod tests {
 
         // Primary-key index on `id`, no user indexes.
         let schema = create_pk_schema();
-        let mut memtable = MemTable::new(schema.clone(), 1, vec![0]).unwrap();
+        let mut memtable =
+            MemTable::new(schema.clone(), 1, [0].map(FieldId::from).to_vec()).unwrap();
         let mut registry = IndexStore::new();
-        registry.enable_pk_index(&[("id".to_string(), 0)]);
+        registry.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         memtable.set_indexes(registry);
 
         // id=1 updated in-gen (a -> a2); id=2 unique.
@@ -1928,9 +1933,10 @@ mod tests {
 
         // Primary-key index on `id`, no user indexes.
         let schema = create_pk_schema();
-        let mut memtable = MemTable::new(schema.clone(), 1, vec![0]).unwrap();
+        let mut memtable =
+            MemTable::new(schema.clone(), 1, [0].map(FieldId::from).to_vec()).unwrap();
         let mut registry = IndexStore::new();
-        registry.enable_pk_index(&[("id".to_string(), 0)]);
+        registry.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         memtable.set_indexes(registry);
 
         let batch = RecordBatch::try_new(
@@ -2026,7 +2032,8 @@ mod tests {
         let index_specs = vec![MemIndexSpec::btree("name_btree", 1, "name")];
 
         let schema = create_pk_schema();
-        let mut memtable = MemTable::new(schema.clone(), 1, vec![0]).unwrap();
+        let mut memtable =
+            MemTable::new(schema.clone(), 1, [0].map(FieldId::from).to_vec()).unwrap();
         let registry =
             IndexStore::from_specs(&index_specs, &test_lance_schema(), 100_000, 1_000).unwrap();
         memtable.set_indexes(registry);

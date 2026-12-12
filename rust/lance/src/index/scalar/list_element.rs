@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use lance_core::datatypes::Field;
+use lance_core::datatypes::{Field, FieldId};
 use lance_index::pb::ListElementIndexDetails;
 use lance_index::scalar::list_element::ListElementIndex;
 use lance_index::scalar::{CreatedIndex, ScalarIndex};
@@ -68,7 +68,7 @@ pub fn record_key_field_ids(column: &Field, created: &mut CreatedIndex) -> Resul
             fields
                 .iter()
                 .find(|field| &field.name == key)
-                .map(|field| field.id)
+                .map(|field| field.id.get())
                 .ok_or_else(|| {
                     Error::internal(format!(
                         "trained list-element key '{key}' is not a field of the elements of '{}'",
@@ -101,7 +101,7 @@ pub fn bind_key_fields(
     }
     let mut names = Vec::with_capacity(decoded.key_field_ids.len());
     for (id, key_type) in decoded.key_field_ids.iter().zip(&decoded.key_types) {
-        let Some(field) = fields.iter().find(|field| field.id == *id) else {
+        let Some(field) = fields.iter().find(|field| field.id == FieldId::from(*id)) else {
             return Ok(None);
         };
         if field.logical_type.to_string() != *key_type {
@@ -196,7 +196,7 @@ mod tests {
             .iter()
             .map(|f| f.id)
             .collect::<Vec<_>>();
-        assert_eq!(ids, [2, 3, 4]);
+        assert_eq!(ids, [FieldId::from(2), FieldId::from(3), FieldId::from(4)]);
         column
     }
 

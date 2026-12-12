@@ -37,7 +37,7 @@ fn test_delete_build_manifest_applies_deletion_to_current_fragment() {
         ));
     }
 
-    let projected_file = DataFile::new_legacy_from_fields("projected.lance", vec![0], Some(3));
+    let projected_file = DataFile::new_legacy_from_fields("projected.lance", vec![FieldId::from(0)], Some(3));
     let current_row_id_meta = Some(RowIdMeta::Inline(
         write_row_ids(&RowIdSequence::from(100u64..142)).into(),
     ));
@@ -65,8 +65,8 @@ fn test_delete_build_manifest_applies_deletion_to_current_fragment() {
     };
     let mut updated2 = Fragment::new(2).with_physical_rows(99);
     updated2.files = vec![
-        DataFile::new_legacy_from_fields("projected.lance", vec![0], Some(99)),
-        DataFile::new_legacy_from_fields("dropped.lance", vec![1], None),
+        DataFile::new_legacy_from_fields("projected.lance", vec![FieldId::from(0)], Some(99)),
+        DataFile::new_legacy_from_fields("dropped.lance", vec![FieldId::from(1)], None),
     ];
     updated2.row_id_meta = Some(RowIdMeta::Inline(
         write_row_ids(&RowIdSequence::from(900u64..999)).into(),
@@ -105,7 +105,7 @@ fn test_delete_build_manifest_applies_deletion_to_current_fragment() {
         (&current_row_id_meta, &current_metadata)
     );
     assert_eq!(
-        (next.max_field_id(), next.max_fragment_id, next.next_row_id),
+        (next.max_field_id().get(), next.max_fragment_id, next.next_row_id),
         (0, Some(4), 500)
     );
     assert_eq!(created_at_versions(&next, 2), vec![1; 42]);

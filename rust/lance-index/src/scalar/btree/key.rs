@@ -11,7 +11,7 @@ use std::ops::Bound;
 
 use arrow_schema::{DataType, SortOptions};
 use datafusion_common::ScalarValue;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::{Error, Result};
 use lance_table::feature_flags::FLAG_BTREE_KEY_LAYOUT;
 use lance_table::format::{IndexMetadata, Manifest};
@@ -56,7 +56,7 @@ pub struct EncodedRange {
 /// use arrow_array::{ArrayRef, Int64Array, StringArray};
 /// use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 /// use datafusion_common::ScalarValue;
-/// use lance_core::datatypes::Schema;
+/// use lance_core::datatypes::{FieldId, Schema};
 /// use lance_index::pbold::b_tree_key_layout::{
 ///     ArrowRow, KeyEncoding, KeyField, KeyOrdering, Lexicographic, key_encoding, key_ordering,
 /// };
@@ -93,7 +93,7 @@ pub struct EncodedRange {
 /// };
 /// let index = IndexMetadata {
 ///     uuid: uuid::Uuid::new_v4(),
-///     fields: vec![0, 1],
+///     fields: vec![FieldId::from(0), FieldId::from(1)],
 ///     covering_fields: vec![],
 ///     name: "tenant_name".to_string(),
 ///     dataset_version: 1,
@@ -193,7 +193,11 @@ impl BTreeKeyLayout {
         if !index.covering_fields.is_empty() {
             return Err(unusable(format!(
                 "covering_fields is {:?}, but a key layout defines no covering fields",
-                index.covering_fields
+                index
+                    .covering_fields
+                    .iter()
+                    .map(|id| id.get())
+                    .collect::<Vec<_>>()
             )));
         }
         if layout.keys.len() != index.fields.len() {
@@ -361,7 +365,7 @@ impl BTreeKeyLayout {
     }
 }
 
-fn key_column(schema: &Schema, field_id: i32) -> Option<(String, DataType)> {
+fn key_column(schema: &Schema, field_id: FieldId) -> Option<(String, DataType)> {
     let field = schema.field_by_id(field_id)?;
     Some((schema.field_path(field_id).ok()?, field.data_type()))
 }
@@ -471,7 +475,7 @@ mod tests {
         let details = BTreeIndexDetails { key_layout };
         IndexMetadata {
             uuid: uuid::Uuid::nil(),
-            fields,
+            fields: fields.into_iter().map(FieldId::from).collect(),
             covering_fields: vec![],
             name: "tenant_name".to_string(),
             dataset_version: 1,
@@ -508,16 +512,16 @@ mod tests {
         "keys [] is unusable: fields is empty"
     )]
     #[case::repeated_field(
-        |index: &mut IndexMetadata| index.fields = vec![TENANT, TENANT],
+        |index: &mut IndexMetadata| index.fields = vec![FieldId::from(TENANT), FieldId::from(TENANT)],
         "key 1 repeats field id 0 of key 0"
     )]
     #[case::field_missing_from_schema(
-        |index: &mut IndexMetadata| index.fields = vec![TENANT, NOT_IN_SCHEMA],
+        |index: &mut IndexMetadata| index.fields = vec![FieldId::from(TENANT), FieldId::from(NOT_IN_SCHEMA)],
         "keys [0: 'tenant' Int64, 1: field id 9, not in the schema] is unusable: key 1 names field \
          id 9, which is not in the dataset schema"
     )]
     #[case::covering_fields_not_empty(
-        |index: &mut IndexMetadata| index.covering_fields = vec![NAME],
+        |index: &mut IndexMetadata| index.covering_fields = vec![FieldId::from(NAME)],
         "covering_fields is [1], but a key layout defines no covering fields"
     )]
     #[case::key_count_mismatch(
@@ -555,7 +559,7 @@ mod tests {
         "ordering is missing or of a kind this reader does not know"
     )]
     #[case::type_not_admitted(
-        |index: &mut IndexMetadata| index.fields = vec![TENANT, AMOUNT],
+        |index: &mut IndexMetadata| index.fields = vec![FieldId::from(TENANT), FieldId::from(AMOUNT)],
         "key 1 'amount' has type Decimal128(10, 2), which the arrow_row version 1 encoding does \
          not admit"
     )]

@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use futures::stream::{self, StreamExt};
 use lance_core::Result;
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::pbold;
@@ -98,7 +98,7 @@ impl WriteSeedHook for LanceWriteSeedHook {
         seed_writers_for(&dataset, &indices, schema, config, zone_map_seed_version).await
     }
 
-    async fn index_rows_per_zone(&self, table: &Table) -> Result<HashMap<i32, u64>> {
+    async fn index_rows_per_zone(&self, table: &Table) -> Result<HashMap<FieldId, u64>> {
         let dataset = Dataset::from_committed_table(table.clone(), self.session.clone());
         let indices = load_all_indices(&dataset).await?;
         Ok(index_rows_per_zone_for(&dataset, &indices).await)
@@ -136,7 +136,7 @@ async fn seed_metadata_concurrency(dataset: &Dataset, indices: &[&IndexMetadata]
 async fn index_rows_per_zone_for(
     dataset: &Dataset,
     indices: &[IndexMetadata],
-) -> HashMap<i32, u64> {
+) -> HashMap<FieldId, u64> {
     let schema = dataset.schema();
     let mut candidates = Vec::new();
     for index in indices.iter().filter(|index| index_is_usable(index)) {
@@ -167,7 +167,7 @@ async fn index_rows_per_zone_for(
     }
     let mut resolved = stream::iter(futs).buffered(concurrency);
 
-    let mut zone_maps: HashMap<i32, Vec<(bool, Option<u64>)>> = HashMap::new();
+    let mut zone_maps: HashMap<FieldId, Vec<(bool, Option<u64>)>> = HashMap::new();
     while let Some(item) = resolved.next().await {
         if let Some((field_id, use_seeds, rows_per_zone)) = item {
             zone_maps
@@ -232,18 +232,18 @@ async fn seed_writers_for(
     let mut writers: Vec<Box<dyn IndexSeedWriter>> = Vec::new();
     // Zone map requirements per column: every ZoneMap index on the column
     // that collects seeds, as (index name, rows_per_zone, null positions).
-    let mut zone_map_columns: HashMap<i32, Vec<(String, u64, bool)>> = HashMap::new();
-    let mut other_columns: HashSet<i32> = HashSet::new();
+    let mut zone_map_columns: HashMap<FieldId, Vec<(String, u64, bool)>> = HashMap::new();
+    let mut other_columns: HashSet<FieldId> = HashSet::new();
     enum ResolvedSeedIndex<'a> {
         ZoneMap {
-            field_id: i32,
+            field_id: FieldId,
             field: &'a Field,
             index_name: &'a str,
             rows_per_zone: u64,
             positions: Result<bool>,
         },
         Other {
-            field_id: i32,
+            field_id: FieldId,
             field: &'a Field,
             index_details: Arc<prost_types::Any>,
         },

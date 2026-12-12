@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use bytes::Bytes;
 use lance_core::{
     Result,
-    datatypes::{Field, Schema},
+    datatypes::{Field, FieldId, Schema},
 };
 use lance_encoding::{
     decoder::PageInfo,
@@ -64,25 +64,25 @@ fn cache_owner_count(field: &Field) -> usize {
 }
 
 /// Build persisted field-to-column entries for a v2.0 data file.
-pub fn data_file_columns(schema: &Schema) -> (Vec<i32>, Vec<i32>) {
+pub fn data_file_columns(schema: &Schema) -> (Vec<FieldId>, Vec<i32>) {
     let mut field_ids = Vec::new();
     let mut column_indices = Vec::new();
     append_physical_fields(&schema.fields, &mut field_ids, &mut column_indices, &mut 0);
     (field_ids, column_indices)
 }
 
-pub(super) fn field_id_to_column_index(schema: &Schema) -> BTreeMap<u32, u32> {
+pub(super) fn field_id_to_column_index(schema: &Schema) -> BTreeMap<FieldId, u32> {
     let (field_ids, column_indices) = data_file_columns(schema);
     field_ids
         .into_iter()
         .zip(column_indices)
-        .map(|(field_id, column_index)| (field_id as u32, column_index as u32))
+        .map(|(field_id, column_index)| (field_id, column_index as u32))
         .collect()
 }
 
 fn append_physical_fields(
     fields: &[Field],
-    field_ids: &mut Vec<i32>,
+    field_ids: &mut Vec<FieldId>,
     column_indices: &mut Vec<i32>,
     next_column: &mut i32,
 ) {

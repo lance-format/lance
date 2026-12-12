@@ -31,7 +31,13 @@ impl UpdatedMap {
             Self::Config => &mut manifest.config,
             Self::TableMetadata => &mut manifest.table_metadata,
             Self::SchemaMetadata => &mut manifest.schema.metadata,
-            Self::FieldMetadata => &mut manifest.schema.field_by_id_mut(0_i32).unwrap().metadata,
+            Self::FieldMetadata => {
+                &mut manifest
+                    .schema
+                    .field_by_id_mut(FieldId::from(0))
+                    .unwrap()
+                    .metadata
+            }
         }
     }
 
@@ -44,7 +50,7 @@ impl UpdatedMap {
             Self::TableMetadata => table_metadata_updates = Some(update),
             Self::SchemaMetadata => schema_metadata_updates = Some(update),
             Self::FieldMetadata => {
-                field_metadata_updates.insert(0_i32, update);
+                field_metadata_updates.insert(FieldId::from(0), update);
             }
         }
         Operation::UpdateConfig {
@@ -232,7 +238,7 @@ async fn test_field_metadata_update_over_missing_versions_checks_the_field(
 
     let mut latest = read.clone();
     latest.version = version + 2;
-    let next_id = latest.schema.max_field_id().unwrap() + 1;
+    let next_id = FieldId::from(latest.schema.max_field_id().unwrap().get() + 1);
     match change {
         "none" => {}
         "drop" => latest.schema.fields.retain(|field| field.id != changed_id),

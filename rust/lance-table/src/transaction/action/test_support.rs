@@ -14,7 +14,7 @@ use crate::transaction::test_support::{default_build_config, sample_manifest};
 use crate::transaction::{Operation, ReadVersionState, Transaction};
 use arrow_schema::{DataType, Field as ArrowField};
 use lance_core::Result;
-use lance_core::datatypes::Field;
+use lance_core::datatypes::{Field, FieldId};
 use lance_file::version::ConcreteFileVersion;
 use std::sync::Arc;
 
@@ -85,7 +85,7 @@ pub(super) fn backed_manifest() -> Manifest {
     fragment.physical_rows = Some(10);
     fragment.files.push(DataFile::new(
         "data/0.lance",
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         ConcreteFileVersion::V2_0,
         None,
@@ -110,7 +110,7 @@ pub(super) fn manifest_with_base() -> Manifest {
 /// Tombstone `field` in `fragment` and bind a new file for it, both carrying
 /// `data_change`: a rewrite when true, a re-encode when false.
 pub(super) fn replace_field_data(fragment: u64, field: i32, data_change: bool) -> Vec<Action> {
-    let field_ids = vec![FieldRef::Committed(field)];
+    let field_ids = vec![FieldRef::Committed(FieldId::from(field))];
     vec![
         Action::TombstoneFieldData(super::TombstoneFieldData::new_unchecked(
             Ref::Committed(fragment),
@@ -214,6 +214,7 @@ pub(super) mod frag_reuse {
     use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use crate::system_index::frag_reuse::ledger::FragReuseLedger;
     use crate::transaction::test_support::{make_stable_row_id_manifest, sample_manifest};
+    use lance_core::datatypes::FieldId;
     use lance_core::utils::address::RowAddress;
     use lance_file::version::ConcreteFileVersion;
     use prost::Message;
@@ -230,7 +231,7 @@ pub(super) mod frag_reuse {
                 fragment.physical_rows = Some(ROWS as usize);
                 fragment.files.push(DataFile::new(
                     format!("data/{id}.lance"),
-                    vec![0],
+                    vec![FieldId::from(0)],
                     vec![0],
                     ConcreteFileVersion::V2_0,
                     None,
@@ -329,7 +330,7 @@ pub(super) mod frag_reuse {
             AddDataFile::try_new_unchecked(
                 Ref::Local(token),
                 super::one_column_file(&format!("data/compacted-{token}.lance")),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 None,
                 false,
             )

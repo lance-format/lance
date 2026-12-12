@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use lance_core::FieldId;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::format::overlay::DataOverlayFile;
 use lance_table::format::overlay::staleness::field_affects_index;
@@ -342,7 +343,7 @@ fn is_missing_history_error(error: &Error) -> bool {
 }
 
 fn field_list_affects_index(
-    field_ids: &[u32],
+    field_ids: &[FieldId],
     index: &IndexMetadata,
     dataset_schema: &lance_core::datatypes::Schema,
     prev_schema: Option<&lance_core::datatypes::Schema>,
@@ -350,10 +351,10 @@ fn field_list_affects_index(
     if index.fields.is_empty() {
         return true;
     }
-    field_ids.iter().any(|&raw_id| {
-        let Ok(fid) = i32::try_from(raw_id) else {
+    field_ids.iter().any(|&fid| {
+        if !fid.is_schema() {
             return true;
-        };
+        }
         if field_affects_index(fid, &index.fields, dataset_schema) {
             return true;
         }
@@ -411,7 +412,7 @@ async fn merge_affects_index(
     Ok(false)
 }
 
-type AffectingFileFingerprint<'a> = (Option<u32>, &'a str, Vec<(i32, Option<i32>)>, u32, u32);
+type AffectingFileFingerprint<'a> = (Option<u32>, &'a str, Vec<(FieldId, Option<i32>)>, u32, u32);
 
 fn affecting_files<'a>(
     fragment: &'a Fragment,
@@ -422,7 +423,7 @@ fn affecting_files<'a>(
         .files
         .iter()
         .filter_map(|file| {
-            let matching: Vec<(i32, Option<i32>)> = file
+            let matching: Vec<(FieldId, Option<i32>)> = file
                 .fields
                 .iter()
                 .enumerate()
@@ -612,7 +613,7 @@ fn overlays_affect_index<'a>(
     }
     overlays.into_iter().any(|overlay| {
         overlay.data_file.fields.iter().any(|&fid| {
-            fid >= 0
+            fid.is_schema()
                 && (field_affects_index(fid, &segment.fields, dataset_schema)
                     || prev_schema
                         .is_some_and(|schema| field_affects_index(fid, &segment.fields, schema)))
@@ -1042,7 +1043,7 @@ fn live_overlay_offsets_by_version(
                 covered_by_version.remove(&v);
                 break;
             };
-            if fid < 0 {
+            if !fid.is_schema() {
                 *tombstoned_by_version.entry(v).or_default() |= bitmap.as_ref();
             } else {
                 *covered_by_version.entry(v).or_default() |= bitmap.as_ref();

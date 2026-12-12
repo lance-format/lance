@@ -387,6 +387,7 @@ pub fn sequence_identity(view: TableView<'_>, fragment: &Fragment) -> Result<Int
 
 #[cfg(test)]
 mod tests {
+    use lance_core::FieldId;
     use lance_table::format::BasePath;
 
     use super::*;
@@ -427,7 +428,7 @@ mod tests {
         let mut table = test_commit_table(2, 1).await;
         let mut fragment = table.manifest.fragments[0].clone();
         fragment.row_id_meta = Some(RowIdMeta::Column);
-        fragment.files[0].fields = vec![0, ROW_ID_FIELD_ID].into();
+        fragment.files[0].fields = vec![FieldId::from(0), ROW_ID_FIELD_ID].into();
         let carrier = fragment
             .files
             .iter()

@@ -73,7 +73,7 @@ use crate::transaction::{
     CoverageIdentity, LogicalIndexSegments, Operation, ReadVersionState, RewriteGroup, Transaction,
 };
 use lance_core::datatypes::{
-    LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, LANCE_UNENFORCED_PRIMARY_KEY,
+    FieldId, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, LANCE_UNENFORCED_PRIMARY_KEY,
     LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
 };
 use lance_core::utils::parse::str_is_truthy;
@@ -135,7 +135,7 @@ pub(super) fn check_blob_nesting_schemas(
                 ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
             )
     };
-    let already_nested: HashSet<i32> = parent
+    let already_nested: HashSet<FieldId> = parent
         .map(|(parent_schema, parent_format)| {
             parent_schema
                 .nested_blob_fields()
@@ -321,7 +321,7 @@ fn parent_header_from_files<'a, 'b>(
             if needs_promotion_watermark {
                 manifest.max_field_id()
             } else {
-                manifest.schema.max_field_id().unwrap_or(-1)
+                manifest.schema.max_field_id().unwrap_or(FieldId::UNASSIGNED)
             }
         }
     };
@@ -1008,13 +1008,12 @@ impl Transaction {
                 {
                     for (fragment, fields) in &rewrites {
                         if fields.iter().any(|field| {
-                            i32::try_from(*field).is_ok_and(|field| {
-                                field_affects_index(
-                                    field,
+                            field.get() >= 0
+                                && field_affects_index(
+                                    *field,
                                     &index.dependency_fields(),
                                     &manifest.schema,
                                 )
-                            })
                         }) {
                             return Err(Error::invalid_input(format!(
                                 "Cannot rewrite indexed columns in fragment {fragment}: index {} \
@@ -1563,7 +1562,7 @@ impl Transaction {
             Self::promote_blobs_to_v2(
                 &mut schema,
                 blob_v2_fields,
-                current_manifest.map(Manifest::max_field_id).unwrap_or(-1),
+                current_manifest.map(Manifest::max_field_id).unwrap_or(FieldId::UNASSIGNED),
             )?;
         }
 
@@ -2010,7 +2009,7 @@ impl Transaction {
                 // violations can be rejected below. This runs on every apply,
                 // including conflict-rebase, so it also rejects the
                 // concurrent-writer race.
-                let primary_key_before: Vec<i32> = manifest
+                let primary_key_before: Vec<FieldId> = manifest
                     .schema
                     .unenforced_primary_key()
                     .iter()
@@ -2022,7 +2021,7 @@ impl Transaction {
                             || entry.key == LANCE_UNENFORCED_PRIMARY_KEY_POSITION
                     })
                 });
-                let clustering_key_before: Vec<i32> = manifest
+                let clustering_key_before: Vec<FieldId> = manifest
                     .schema
                     .unenforced_clustering_key()
                     .iter()
@@ -2049,7 +2048,7 @@ impl Transaction {
                 if let Some(before) = &schema_before_field_updates {
                     decoding_check = check_field_decoding_unchanged(before, &manifest.schema);
                 }
-                let primary_key_after: Vec<i32> = manifest
+                let primary_key_after: Vec<FieldId> = manifest
                     .schema
                     .unenforced_primary_key()
                     .iter()
@@ -2076,7 +2075,7 @@ impl Transaction {
                     // conversion that would otherwise validate the key.
                     manifest.schema.verify_primary_key()?;
                 }
-                let clustering_key_after: Vec<i32> = manifest
+                let clustering_key_after: Vec<FieldId> = manifest
                     .schema
                     .unenforced_clustering_key()
                     .iter()
@@ -2255,12 +2254,12 @@ impl Transaction {
 
     /// The first (fragment, field id) whose field id appears in two data files
     /// of the same fragment, if any.
-    pub(super) fn duplicate_file_field_id(fragments: &[Fragment]) -> Option<(u64, i32)> {
+    pub(super) fn duplicate_file_field_id(fragments: &[Fragment]) -> Option<(u64, FieldId)> {
         let mut seen = HashSet::new();
         for fragment in fragments.iter().filter(|f| f.files.len() > 1) {
             seen.clear();
             for field in fragment.files.iter().flat_map(|file| file.fields.iter()) {
-                if *field >= 0 && !seen.insert(*field) {
+                if field.get() >= 0 && !seen.insert(*field) {
                     return Some((fragment.id, *field));
                 }
             }
@@ -2320,7 +2319,7 @@ impl Transaction {
     pub(super) fn legacy_blobs_written_as_v2(
         schema: &lance_core::datatypes::Schema,
         fragments: &[Fragment],
-    ) -> Result<std::collections::BTreeSet<i32>> {
+    ) -> Result<std::collections::BTreeSet<FieldId>> {
         let legacy_blob_ids = schema
             .fields_pre_order()
             .filter(|field| field.is_blob() && !field.is_blob_v2())
@@ -2356,14 +2355,17 @@ impl Transaction {
     /// Returns an error if there are not enough field ids for the children.
     pub(super) fn promote_blobs_to_v2(
         schema: &mut lance_core::datatypes::Schema,
-        field_ids: std::collections::BTreeSet<i32>,
-        field_high_water: i32,
+        field_ids: std::collections::BTreeSet<FieldId>,
+        field_high_water: FieldId,
     ) -> Result<()> {
         if field_ids.is_empty() {
             return Ok(());
         }
-        let mut next_field_id =
-            i64::from(field_high_water.max(schema.max_field_id().unwrap_or(-1))) + 1;
+        let mut next_field_id = i64::from(
+            field_high_water
+                .max(schema.max_field_id().unwrap_or(FieldId::UNASSIGNED))
+                .get(),
+        ) + 1;
         for id in field_ids {
             if let Some(field) = schema.mut_field_by_id(id) {
                 field.promote_blob_v2()?;
@@ -2560,7 +2562,9 @@ impl Transaction {
             let num_files = fragment.files.len();
             fragment.files.retain(|file| {
                 // Keep file if it has at least one non-tombstoned field
-                file.fields.iter().any(|&field_id| field_id != -2)
+                file.fields
+                    .iter()
+                    .any(|&field_id| field_id != FieldId::TOMBSTONE)
             });
             if fragment.files.len() != num_files {
                 cleaned_fragment_ids.push(fragment.id);
@@ -2592,7 +2596,10 @@ impl Transaction {
     }
 
     /// Remove overlays that no longer supply any field in the schema.
-    fn retain_relevant_overlays(fragments: &mut [Fragment], remaining_field_ids: &HashSet<i32>) {
+    fn retain_relevant_overlays(
+        fragments: &mut [Fragment],
+        remaining_field_ids: &HashSet<FieldId>,
+    ) {
         for fragment in fragments {
             fragment.overlays.retain(|overlay| {
                 overlay

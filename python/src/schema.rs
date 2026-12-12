@@ -49,7 +49,7 @@ impl LanceField {
     }
 
     pub fn id(&self) -> PyResult<i32> {
-        Ok(self.0.id)
+        Ok(self.0.id.get())
     }
 
     #[getter]

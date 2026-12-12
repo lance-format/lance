@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use lance_core::datatypes::FieldId;
+
 use super::support::*;
 use super::*;
 use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
@@ -229,8 +231,8 @@ fn test_merged_covered_metadata_is_committable() {
     let source = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "covered".to_string(),
-        fields: vec![7, 11],
-        covering_fields: vec![11],
+        fields: vec![FieldId::from(7), FieldId::from(11)],
+        covering_fields: vec![FieldId::from(11)],
         dataset_version: 1,
         fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
         index_details: None,
@@ -246,8 +248,8 @@ fn test_merged_covered_metadata_is_committable() {
 
     let merged = IndexMetadata {
         uuid: Uuid::new_v4(),
-        fields: vec![7, 11, 11],
-        covering_fields: vec![11, 11],
+        fields: vec![FieldId::from(7), FieldId::from(11), FieldId::from(11)],
+        covering_fields: vec![FieldId::from(11), FieldId::from(11)],
         ..source.clone()
     };
     assert!(
@@ -275,8 +277,8 @@ fn test_merged_covered_metadata_is_committable() {
     fixed
         .validate_covering_fields()
         .expect("merged covered metadata must be committable");
-    assert_eq!(fixed.fields, vec![7, 11]);
-    assert_eq!(fixed.covering_fields, vec![11]);
+    assert_eq!(fixed.fields, vec![FieldId::from(7), FieldId::from(11)]);
+    assert_eq!(fixed.covering_fields, vec![FieldId::from(11)]);
 }
 
 /// Two shapes of the same bug, one per `merge_segments` family:

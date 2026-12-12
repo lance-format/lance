@@ -4,7 +4,7 @@
 //! Compaction tests for the execution contract area.
 
 use super::*;
-use lance_core::datatypes::Field as LanceField;
+use lance_core::datatypes::{Field as LanceField, FieldId};
 
 #[rstest]
 #[case::custom_planner(true)]
@@ -106,7 +106,7 @@ async fn test_compact_v2_0_file_missing_evolved_struct_child() {
     let mut evolved_schema = dataset.schema().clone();
     let parent_id = evolved_schema.fields[0].id;
     let mut later_child = LanceField::new_arrow("later", DataType::Int32, true).unwrap();
-    later_child.id = evolved_schema.max_field_id().unwrap() + 1;
+    later_child.id = FieldId::from(evolved_schema.max_field_id().unwrap().get() + 1);
     later_child.parent_id = parent_id;
     evolved_schema.fields[0].children = vec![later_child];
     let read_version = dataset.version().version;

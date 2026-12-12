@@ -225,6 +225,22 @@ impl NumericElement for i64 {
 
 pub struct JLance<T>(pub T);
 
+impl IntoJava for JLance<&[lance_core::FieldId]> {
+    fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        let len = i32::try_from(self.0.len()).map_err(|_| {
+            crate::error::Error::runtime_error("Array exceeds Java capacity".into())
+        })?;
+        let arr = env.new_int_array(len)?;
+        let mut buffer = Vec::with_capacity(self.0.len().min(NUMERIC_BATCH_SIZE));
+        for (i, ids) in self.0.chunks(NUMERIC_BATCH_SIZE).enumerate() {
+            buffer.clear();
+            buffer.extend(ids.iter().map(|id| id.get()));
+            env.set_int_array_region(&arr, (i * NUMERIC_BATCH_SIZE) as i32, &buffer)?;
+        }
+        Ok(arr.into())
+    }
+}
+
 impl IntoJava for JLance<&[i32]> {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
         let len = i32::try_from(self.0.len()).map_err(|_| {

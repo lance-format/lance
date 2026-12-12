@@ -18,6 +18,7 @@ use arrow_array::{
 };
 use arrow_schema::{ArrowError, DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use futures::TryStreamExt;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
@@ -212,8 +213,8 @@ async fn test_overwrites_live_rows_in_place(
         .await
         .unwrap();
 
-    let v_id = dataset.schema().field("v").unwrap().id as u32;
-    let s_id = dataset.schema().field("s").unwrap().id as u32;
+    let v_id = dataset.schema().field("v").unwrap().id;
+    let s_id = dataset.schema().field("s").unwrap().id;
     let mut fields_modified = result.fields_modified.clone();
     fields_modified.sort_unstable();
     assert_eq!(fields_modified, vec![v_id, s_id]);
@@ -223,13 +224,19 @@ async fn test_overwrites_live_rows_in_place(
         expected_offsets
     );
     // The replaced fields are tombstoned in the original file, which keeps `id`.
-    let layout: Vec<Vec<i32>> = result
+    let layout: Vec<Vec<FieldId>> = result
         .fragment
         .files
         .iter()
-        .map(|file| file.fields.as_ref().to_vec())
+        .map(|file| file.fields.to_vec())
         .collect();
-    assert_eq!(layout, vec![vec![0, -2, -2], vec![1, 2]]);
+    assert_eq!(
+        layout,
+        vec![
+            vec![FieldId::from(0), FieldId::from(-2), FieldId::from(-2)],
+            vec![FieldId::from(1), FieldId::from(2)]
+        ]
+    );
 
     let dataset = commit_rewrite(&dataset, result).await;
     dataset.validate().await.unwrap();
@@ -974,7 +981,7 @@ async fn test_backfills_column_declared_all_null() {
         .await
         .unwrap();
     let tag_id = dataset.schema().field("tag").unwrap().id;
-    assert_eq!(result.fields_modified, vec![tag_id as u32]);
+    assert_eq!(result.fields_modified, vec![tag_id]);
     assert_eq!(
         &result.fragment.files[..files_before.len()],
         &files_before[..]
@@ -1032,18 +1039,18 @@ async fn test_preserves_other_data_files() {
         .await
         .unwrap();
 
-    let layout: Vec<Vec<i32>> = result
+    let layout: Vec<Vec<FieldId>> = result
         .fragment
         .files
         .iter()
-        .map(|file| file.fields.as_ref().to_vec())
+        .map(|file| file.fields.to_vec())
         .collect();
     let v_id = dataset.schema().field("v").unwrap().id;
     let s_id = dataset.schema().field("s").unwrap().id;
     assert_eq!(
         layout,
         vec![
-            vec![0, TOMBSTONE_FIELD_ID, TOMBSTONE_FIELD_ID],
+            vec![FieldId::from(0), TOMBSTONE_FIELD_ID, TOMBSTONE_FIELD_ID],
             vec![extra_id],
             vec![v_id, s_id],
         ]

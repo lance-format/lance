@@ -25,7 +25,7 @@ use crate::io::deletion::DELETIONS_DIR;
 use crate::rowids::version::{
     RowDatasetVersionMeta, created_at_version_meta_to_pb, last_updated_at_version_meta_to_pb,
 };
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::error::Result;
 
 /// Lance Data File
@@ -40,7 +40,7 @@ pub struct DataFile {
     /// When identical across many fragments (common case), multiple `DataFile`
     /// instances share a single heap allocation via `Arc`, significantly
     /// reducing manifest memory for large tables.
-    pub fields: Arc<[i32]>,
+    pub fields: Arc<[FieldId]>,
     /// The offsets of the fields listed in `fields`, empty in v1 files
     ///
     /// Note that -1 is a possibility and it indicates that the field has
@@ -79,13 +79,14 @@ impl DeepSizeOf for DataFile {
     }
 }
 
-// Custom Serialize: convert Arc<[i32]> to slice for transparent JSON output
+// Keep field IDs and physical column indices as integer arrays in JSON.
 impl Serialize for DataFile {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut s = serializer.serialize_struct("DataFile", 8)?;
         s.serialize_field("path", &self.path)?;
-        s.serialize_field("fields", self.fields.as_ref())?;
+        let fields = self.fields.iter().map(|id| id.get()).collect::<Vec<_>>();
+        s.serialize_field("fields", &fields)?;
         s.serialize_field("column_indices", self.column_indices.as_ref())?;
         s.serialize_field("file_major_version", &self.file_major_version)?;
         s.serialize_field("file_minor_version", &self.file_minor_version)?;
@@ -96,7 +97,6 @@ impl Serialize for DataFile {
     }
 }
 
-// Custom Deserialize: read Vec<i32> and convert to Arc<[i32]>
 impl<'de> Deserialize<'de> for DataFile {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -117,7 +117,13 @@ impl<'de> Deserialize<'de> for DataFile {
         let helper = DataFileHelper::deserialize(deserializer)?;
         Ok(Self {
             path: helper.path,
-            fields: Arc::from(helper.fields),
+            fields: Arc::from(
+                helper
+                    .fields
+                    .into_iter()
+                    .map(FieldId::from)
+                    .collect::<Vec<_>>(),
+            ),
             column_indices: Arc::from(helper.column_indices),
             file_major_version: helper.file_major_version,
             file_minor_version: helper.file_minor_version,
@@ -152,7 +158,7 @@ impl DataFile {
     /// Create a `DataFile` and encode its exact format version for manifest storage.
     pub fn new(
         path: impl Into<String>,
-        fields: Vec<i32>,
+        fields: Vec<FieldId>,
         column_indices: Vec<i32>,
         file_version: ConcreteFileVersion,
         file_size_bytes: Option<NonZero<u64>>,
@@ -188,7 +194,7 @@ impl DataFile {
 
     pub fn new_legacy_from_fields(
         path: impl Into<String>,
-        fields: Vec<i32>,
+        fields: Vec<FieldId>,
         base_id: Option<u32>,
     ) -> Self {
         Self::new(path, fields, vec![], ConcreteFileVersion::V1, None, base_id)
@@ -230,7 +236,7 @@ impl DataFile {
         // schema evolution replaces its last old child with a new one.
         fn project_field(
             field: &lance_core::datatypes::Field,
-            mapped_columns: &HashSet<i32>,
+            mapped_columns: &HashSet<FieldId>,
             is_v2_0: bool,
         ) -> Option<lance_core::datatypes::Field> {
             // Older writers ignored some truthy packed values and stored the
@@ -273,7 +279,7 @@ impl DataFile {
             schema.fields.retain(|field| keep(field));
             return schema;
         }
-        fn collect_ids(field: &lance_core::datatypes::Field, ids: &mut HashSet<i32>) {
+        fn collect_ids(field: &lance_core::datatypes::Field, ids: &mut HashSet<FieldId>) {
             ids.insert(field.id);
             for child in &field.children {
                 collect_ids(child, ids);
@@ -320,7 +326,7 @@ impl DataFile {
     /// The ids of the fields this file answers for in a `DataReplacement`:
     /// those of [`Self::schema`], which adds a nested parent with no column
     /// of its own, and every id in [`Self::fields`].
-    pub fn covered_field_ids(&self, full_schema: &Schema) -> HashSet<i32> {
+    pub fn covered_field_ids(&self, full_schema: &Schema) -> HashSet<FieldId> {
         self.schema(full_schema)
             .field_ids()
             .into_iter()
@@ -345,7 +351,7 @@ impl DataFile {
             // A tombstone marks a field superseded by a later data file. It is
             // not a field id, so it carries no ordering; the live ids around it
             // must still be sorted and distinct.
-            let live: Vec<i32> = self
+            let live: Vec<FieldId> = self
                 .fields
                 .iter()
                 .copied()
@@ -373,7 +379,7 @@ impl From<&DataFile> for pb::DataFile {
     fn from(df: &DataFile) -> Self {
         Self {
             path: df.path.clone(),
-            fields: df.fields.to_vec(),
+            fields: df.fields.iter().map(|id| id.get()).collect(),
             column_indices: df.column_indices.to_vec(),
             file_major_version: df.file_major_version,
             file_minor_version: df.file_minor_version,
@@ -390,7 +396,13 @@ impl TryFrom<pb::DataFile> for DataFile {
     fn try_from(proto: pb::DataFile) -> Result<Self> {
         Ok(Self {
             path: proto.path,
-            fields: Arc::from(proto.fields),
+            fields: Arc::from(
+                proto
+                    .fields
+                    .into_iter()
+                    .map(FieldId::from)
+                    .collect::<Vec<_>>(),
+            ),
             column_indices: Arc::from(proto.column_indices),
             file_major_version: proto.file_major_version,
             file_minor_version: proto.file_minor_version,
@@ -413,7 +425,7 @@ impl TryFrom<pb::DataFile> for DataFile {
 /// case (1-3 unique values), linear scan avoids per-fragment hashing overhead.
 #[derive(Default)]
 pub struct DataFileFieldInterner {
-    fields: InternCache<i32>,
+    fields: InternCache<FieldId>,
     column_indices: InternCache<i32>,
     inline_bytes: InternCache<u8>,
 }
@@ -501,7 +513,9 @@ impl DataFileFieldInterner {
     pub fn intern_data_file(&mut self, proto: pb::DataFile) -> Result<DataFile> {
         Ok(DataFile {
             path: proto.path,
-            fields: self.fields.intern(proto.fields),
+            fields: self
+                .fields
+                .intern(proto.fields.into_iter().map(FieldId::from).collect()),
             column_indices: self.column_indices.intern(proto.column_indices),
             file_major_version: proto.file_major_version,
             file_minor_version: proto.file_minor_version,
@@ -867,10 +881,8 @@ impl Fragment {
     }
 
     /// Gets the data file for a given field.
-    pub fn data_file_for_field(&self, field_id: u32) -> Option<&DataFile> {
-        self.files
-            .iter()
-            .find(|f| f.fields.contains(&(field_id as i32)))
+    pub fn data_file_for_field(&self, field_id: FieldId) -> Option<&DataFile> {
+        self.files.iter().find(|f| f.fields.contains(&field_id))
     }
 
     /// Mutable counterpart of [`Self::referenced_lance_files`], for rewriting
@@ -915,7 +927,7 @@ impl Fragment {
     /// it. `None` when no file does, which for a sequence whose metadata says
     /// it is spilled is corruption; so is more than one file carrying the id,
     /// which this reports as an error.
-    pub fn row_lineage_file(&self, field_id: i32) -> Result<Option<&DataFile>> {
+    pub fn row_lineage_file(&self, field_id: FieldId) -> Result<Option<&DataFile>> {
         let mut carriers = self
             .files
             .iter()
@@ -941,7 +953,7 @@ impl Fragment {
     /// These ids are never in the dataset schema, so code that decides whether
     /// a data file is still needed by its schema fields has to keep a file
     /// carrying one of them as well: that file is the sequence's only copy.
-    pub fn spilled_row_lineage_field_ids(&self) -> Vec<i32> {
+    pub fn spilled_row_lineage_field_ids(&self) -> Vec<FieldId> {
         let mut field_ids = Vec::new();
         if matches!(self.row_id_meta, Some(RowIdMeta::Column)) {
             field_ids.push(ROW_ID_FIELD_ID);
@@ -1017,7 +1029,7 @@ impl Fragment {
     pub fn with_file(
         mut self,
         path: impl Into<String>,
-        field_ids: Vec<i32>,
+        field_ids: Vec<FieldId>,
         column_indices: Vec<i32>,
         version: ConcreteFileVersion,
         file_size_bytes: Option<NonZero<u64>>,
@@ -1042,7 +1054,7 @@ impl Fragment {
     pub fn add_file(
         &mut self,
         path: impl Into<String>,
-        field_ids: Vec<i32>,
+        field_ids: Vec<FieldId>,
         column_indices: Vec<i32>,
         version: ConcreteFileVersion,
         file_size_bytes: Option<NonZero<u64>>,
@@ -1165,7 +1177,7 @@ impl Fragment {
             let live_ids = schema
                 .fields_pre_order()
                 .map(|field| field.id)
-                .collect::<HashSet<i32>>();
+                .collect::<HashSet<FieldId>>();
             let spilled = new_frag.spilled_row_lineage_field_ids();
             new_frag.files.retain(|file| {
                 file.fields
@@ -1310,14 +1322,18 @@ mod tests {
         bitmap.insert(3);
 
         let overlay = DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("overlay-0.lance", vec![3], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "overlay-0.lance",
+                vec![FieldId::from(3)],
+                None,
+            ),
             coverage: OverlayCoverage::dense(bitmap.clone()),
             committed_version: 7,
         };
         let mut fragment = Fragment::new(0);
         fragment.files = vec![DataFile::new_legacy_from_fields(
             "base.lance",
-            vec![1, 3],
+            [1, 3].map(FieldId::from).to_vec(),
             None,
         )];
         fragment.overlays = vec![overlay];
@@ -1342,7 +1358,11 @@ mod tests {
         let name_coverage = RoaringBitmap::from_iter([2u32, 3]);
         let embedding_coverage = RoaringBitmap::from_iter([1u32]);
         let overlay = DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("overlay-1.lance", vec![2, 4], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "overlay-1.lance",
+                [2, 4].map(FieldId::from).to_vec(),
+                None,
+            ),
             coverage: OverlayCoverage::sparse(vec![
                 name_coverage.clone(),
                 embedding_coverage.clone(),
@@ -1367,14 +1387,19 @@ mod tests {
     fn test_overlays_sorted_newest_last_on_load() {
         // Overlays load stable-sorted by committed_version (newest last), with
         // list position preserved as the tiebreak for equal versions.
-        let mk = |version: u64, field: i32| DataOverlayFile {
+        let mk = |version: u64, field: FieldId| DataOverlayFile {
             data_file: DataFile::new_legacy_from_fields("o.lance", vec![field], None),
             coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
             committed_version: version,
         };
         let mut fragment = Fragment::new(0);
         // Written out of order: v5, v2, v2 (second), v3.
-        fragment.overlays = vec![mk(5, 1), mk(2, 2), mk(2, 3), mk(3, 4)];
+        fragment.overlays = vec![
+            mk(5, FieldId::from(1)),
+            mk(2, FieldId::from(2)),
+            mk(2, FieldId::from(3)),
+            mk(3, FieldId::from(4)),
+        ];
 
         let loaded = Fragment::try_from(pb::DataFragment::from(&fragment)).unwrap();
         let versions: Vec<u64> = loaded
@@ -1387,11 +1412,11 @@ mod tests {
         // before field 3).
         assert_eq!(
             loaded.overlays[0].data_file.fields.as_ref(),
-            [2i32].as_slice()
+            [FieldId::from(2)].as_slice()
         );
         assert_eq!(
             loaded.overlays[1].data_file.fields.as_ref(),
-            [3i32].as_slice()
+            [FieldId::from(3)].as_slice()
         );
     }
 
@@ -1418,7 +1443,7 @@ mod tests {
             fragment.files,
             vec![DataFile::new_legacy_from_fields(
                 path.to_string(),
-                vec![0, 1, 2, 3],
+                [0, 1, 2, 3].map(FieldId::from).to_vec(),
                 None,
             )]
         )
@@ -1456,7 +1481,7 @@ mod tests {
 
         let v2_0 = Fragment::new(0).with_file(
             "v2_0.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -1475,7 +1500,7 @@ mod tests {
         );
         let v2_0_second = Fragment::new(1).with_file(
             "v2_0_second.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -1489,7 +1514,7 @@ mod tests {
         mixed_overlay.overlays.push(DataOverlayFile {
             data_file: DataFile::new(
                 "overlay-v2_1.lance",
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 ConcreteFileVersion::V2_1,
                 None,
@@ -1504,7 +1529,7 @@ mod tests {
 
         let v2_1 = Fragment::new(2).with_file(
             "v2_1.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_1,
             None,
@@ -1536,7 +1561,7 @@ mod tests {
         let parent_id = schema.fields[0].id;
         let later_id = schema.fields[0].children[0].id;
         let id_field_id = schema.fields[1].id;
-        schema.fields[0].children[0].id = later_id + 2;
+        schema.fields[0].children[0].id = FieldId::from(later_id.get() + 2);
 
         let stale_file = DataFile::new(
             "stale.lance",
@@ -1572,13 +1597,75 @@ mod tests {
 
         let current_file = DataFile::new(
             "current.lance",
-            vec![parent_id, later_id + 2, id_field_id],
+            vec![parent_id, FieldId::from(later_id.get() + 2), id_field_id],
             vec![0, 1, 2],
             ConcreteFileVersion::V2_0,
             None,
             None,
         );
         assert_eq!(current_file.schema(&schema), schema);
+    }
+
+    #[rstest]
+    #[case::small(0)]
+    #[case::large(INTERN_CACHE_UPGRADE_THRESHOLD)]
+    fn test_interned_field_arrays_preserve_identity_and_alignment(#[case] distinct_arrays: usize) {
+        let proto = pb::DataFile {
+            path: "data.lance".to_string(),
+            fields: vec![42, -2, -3, 7],
+            column_indices: vec![2, -1, 0, 1, 3],
+            file_major_version: 2,
+            file_minor_version: 1,
+            ..Default::default()
+        };
+        let mut interner = DataFileFieldInterner::default();
+        let first = interner.intern_data_file(proto.clone()).unwrap();
+        // Keep the first arrays alive across the transition to the hash cache.
+        for id in 0..distinct_arrays {
+            interner
+                .intern_data_file(pb::DataFile {
+                    fields: vec![id as i32],
+                    column_indices: vec![id as i32],
+                    ..proto.clone()
+                })
+                .unwrap();
+        }
+        let repeated = interner
+            .intern_data_file(pb::DataFile {
+                path: "another.lance".to_string(),
+                ..proto.clone()
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&first.fields, &repeated.fields));
+        assert!(Arc::ptr_eq(&first.column_indices, &repeated.column_indices));
+        assert_eq!(
+            first.fields.as_ref(),
+            [42, -2, -3, 7].map(FieldId::from).as_slice()
+        );
+        assert_eq!(first.column_indices.as_ref(), &[2, -1, 0, 1, 3]);
+
+        let mut other_fields = proto.clone();
+        other_fields.fields.swap(0, 3);
+        let other_fields = interner.intern_data_file(other_fields).unwrap();
+        assert!(!Arc::ptr_eq(&first.fields, &other_fields.fields));
+        assert!(Arc::ptr_eq(
+            &first.column_indices,
+            &other_fields.column_indices
+        ));
+        let mut other_columns = proto.clone();
+        other_columns.column_indices.swap(0, 3);
+        let other_columns = interner.intern_data_file(other_columns).unwrap();
+        assert!(Arc::ptr_eq(&first.fields, &other_columns.fields));
+        assert!(!Arc::ptr_eq(
+            &first.column_indices,
+            &other_columns.column_indices
+        ));
+
+        assert_eq!(pb::DataFile::from(&first), proto);
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json["fields"], json!([42, -2, -3, 7]));
+        assert_eq!(json["column_indices"], json!([2, -1, 0, 1, 3]));
+        assert_eq!(serde_json::from_value::<DataFile>(json).unwrap(), first);
     }
 
     #[rstest]
@@ -1816,7 +1903,7 @@ mod tests {
     fn data_file_validate_allows_extra_columns() {
         let data_file = DataFile {
             path: "foo.lance".to_string(),
-            fields: Arc::from([1, 2]),
+            fields: Arc::from([FieldId::from(1), FieldId::from(2)]),
             // One extra column without a field id mapping
             column_indices: Arc::from([0, 1, 2]),
             file_major_version: MAJOR_VERSION as u32,

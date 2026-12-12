@@ -38,6 +38,7 @@ pub mod staleness;
 use std::sync::Arc;
 
 use lance_core::Error;
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::error::Result;
 use roaring::RoaringBitmap;
@@ -51,7 +52,7 @@ use crate::format::pb;
 /// Field-id sentinel marking a tombstoned (obsolete) field within an overlay's
 /// `data_file.fields`. Matches the tombstone convention for obsolete columns in
 /// base data files; a tombstoned field's values are ignored on read.
-pub const TOMBSTONE_FIELD_ID: i32 = -2;
+pub const TOMBSTONE_FIELD_ID: FieldId = FieldId::TOMBSTONE;
 
 /// Which `(physical offset, field)` cells a [`DataOverlayFile`] provides values
 /// for.
@@ -249,14 +250,14 @@ pub fn verify_overlays_newest_last(overlays: &[DataOverlayFile]) -> Result<()> {
 /// (a per-field coverage bitmap stays aligned with `data_file.fields`). An overlay
 /// whose fields are now all tombstoned is removed entirely. See the [module
 /// documentation](self) for the tombstone invariant.
-pub fn tombstone_overlay_fields(overlays: &mut Vec<DataOverlayFile>, fields: &[u32]) {
+pub fn tombstone_overlay_fields(overlays: &mut Vec<DataOverlayFile>, fields: &[FieldId]) {
     for overlay in overlays.iter_mut() {
-        let tombstoned: Vec<i32> = overlay
+        let tombstoned: Vec<FieldId> = overlay
             .data_file
             .fields
             .iter()
             .map(|&field| {
-                if field >= 0 && fields.contains(&(field as u32)) {
+                if field.get() >= 0 && fields.contains(&field) {
                     TOMBSTONE_FIELD_ID
                 } else {
                     field
@@ -336,7 +337,7 @@ mod tests {
         let no_coverage = pb::DataOverlayFile {
             data_file: Some(pb::DataFile::from(&DataFile::new_legacy_from_fields(
                 "overlay.lance",
-                vec![3],
+                vec![FieldId::from(3)],
                 None,
             ))),
             coverage: None,
@@ -362,7 +363,11 @@ mod tests {
         let unoptimized_size = bitmap.serialized_size();
 
         let overlay = DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![3], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "overlay.lance",
+                vec![FieldId::from(3)],
+                None,
+            ),
             coverage: OverlayCoverage::dense(bitmap.clone()),
             committed_version: 1,
         };
@@ -410,7 +415,11 @@ mod tests {
         // dropped entirely. An overlay touching no replaced field is untouched.
         let mut overlays = vec![
             DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("a.lance", vec![3, 5], None),
+                data_file: DataFile::new_legacy_from_fields(
+                    "a.lance",
+                    [3, 5].map(FieldId::from).to_vec(),
+                    None,
+                ),
                 coverage: OverlayCoverage::sparse(vec![
                     RoaringBitmap::from_iter([0u32]),
                     RoaringBitmap::from_iter([1u32]),
@@ -418,34 +427,42 @@ mod tests {
                 committed_version: 1,
             },
             DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("b.lance", vec![5], None),
+                data_file: DataFile::new_legacy_from_fields(
+                    "b.lance",
+                    vec![FieldId::from(5)],
+                    None,
+                ),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                 committed_version: 1,
             },
             DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("c.lance", vec![7], None),
+                data_file: DataFile::new_legacy_from_fields(
+                    "c.lance",
+                    vec![FieldId::from(7)],
+                    None,
+                ),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                 committed_version: 1,
             },
         ];
 
-        tombstone_overlay_fields(&mut overlays, &[5]);
+        tombstone_overlay_fields(&mut overlays, &[FieldId::from(5)]);
 
         // The single-field overlay on field 5 is gone; the others remain.
         assert_eq!(overlays.len(), 2);
         // Field 3 preserved, field 5 tombstoned in place (coverage stays aligned).
         assert_eq!(
             overlays[0].data_file.fields.as_ref(),
-            &[3, TOMBSTONE_FIELD_ID]
+            &[FieldId::from(3), TOMBSTONE_FIELD_ID]
         );
         // The untouched overlay keeps its field.
-        assert_eq!(overlays[1].data_file.fields.as_ref(), &[7]);
+        assert_eq!(overlays[1].data_file.fields.as_ref(), &[FieldId::from(7)]);
     }
 
     #[test]
     fn test_verify_overlays_newest_last() {
         let mk = |version: u64| DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("o.lance", vec![3], None),
+            data_file: DataFile::new_legacy_from_fields("o.lance", vec![FieldId::from(3)], None),
             coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
             committed_version: version,
         };
@@ -460,7 +477,11 @@ mod tests {
     #[test]
     fn test_coverage_for_field_out_of_bounds() {
         let overlay = DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("o.lance", vec![2, 4], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "o.lance",
+                [2, 4].map(FieldId::from).to_vec(),
+                None,
+            ),
             coverage: OverlayCoverage::sparse(vec![
                 RoaringBitmap::from_iter([1u32]),
                 RoaringBitmap::from_iter([2u32]),

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use itertools::Either;
 use lance_core::{
-    Error, Result,
+    Error, FieldId, Result,
     cache::LanceCache,
     datatypes::{Projectable, Schema},
 };
@@ -109,7 +109,7 @@ pub enum ManifestSource {
 struct SnapshotIdentity {
     backend: lance_io::storage::BackendIdentity,
     cache_scope: OnceLock<String>,
-    max_field_id: OnceLock<i32>,
+    max_field_id: OnceLock<FieldId>,
 }
 
 impl SnapshotIdentity {
@@ -1118,7 +1118,7 @@ impl<'a> TableView<'a> {
     ///
     /// Finding it can walk every data file, so the walk runs once per snapshot.
     #[doc(hidden)]
-    pub async fn load_max_field_id(&self) -> Result<i32> {
+    pub async fn load_max_field_id(&self) -> Result<FieldId> {
         if !self.state.is_same_manifest(self.manifest) {
             return Ok(self.manifest.max_field_id());
         }
@@ -2522,16 +2522,17 @@ mod tests {
         // Fragments share the answer with the table they came from.
         let fragment = table.get_fragment(0).unwrap();
         let view = fragment.table().view();
-        assert_eq!(view.load_max_field_id().await.unwrap(), 1);
-        assert_eq!(cached(&table), Some(1));
+        assert_eq!(view.load_max_field_id().await.unwrap(), FieldId::from(1));
+        assert_eq!(cached(&table), Some(FieldId::from(1)));
 
         // An edited manifest is walked by itself.
         let mut edited = table.manifest.as_ref().clone();
-        Arc::make_mut(&mut edited.fragments)[0].files[0].fields = Arc::from([0, 5]);
+        Arc::make_mut(&mut edited.fragments)[0].files[0].fields =
+            Arc::from([FieldId::from(0), FieldId::from(5)]);
         let edited = Arc::new(edited);
         let view = TableView::new(&table.state, &edited, &table.refs);
-        assert_eq!(view.load_max_field_id().await.unwrap(), 5);
-        assert_eq!(cached(&table), Some(1));
+        assert_eq!(view.load_max_field_id().await.unwrap(), FieldId::from(5));
+        assert_eq!(cached(&table), Some(FieldId::from(1)));
 
         // A new version starts over.
         let location = table.manifest_location().clone();
@@ -2539,6 +2540,9 @@ mod tests {
             .state
             .set_manifest(&mut table.manifest, edited, location);
         assert_eq!(cached(&table), None);
-        assert_eq!(table.view().load_max_field_id().await.unwrap(), 5);
+        assert_eq!(
+            table.view().load_max_field_id().await.unwrap(),
+            FieldId::from(5)
+        );
     }
 }

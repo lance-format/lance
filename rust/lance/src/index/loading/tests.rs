@@ -532,7 +532,7 @@ async fn test_list_element_dependency_fields_preserve_single_input() {
         .await
         .unwrap();
     assert_eq!(described.len(), 1);
-    assert_eq!(described[0].field_ids(), [fields[0] as u32]);
+    assert_eq!(described[0].field_ids(), [fields[0]]);
     let metadata = dataset.load_indices_by_name("objects_idx").await.unwrap();
     assert_eq!(metadata[0].fields, fields);
     for detailed in [false, true] {
@@ -689,13 +689,10 @@ async fn test_legacy_list_element_index_stays_listed_and_droppable() {
     let mut dataset = dataset_with_legacy_list_element_index().await;
     let schema = dataset.schema();
     let expected = vec![
-        (
-            "id_idx".to_string(),
-            vec![schema.field("id").unwrap().id as u32],
-        ),
+        ("id_idx".to_string(), vec![schema.field("id").unwrap().id]),
         (
             "objects_idx".to_string(),
-            vec![schema.field("objects").unwrap().id as u32],
+            vec![schema.field("objects").unwrap().id],
         ),
     ];
     let described = dataset.describe_indices(None).await.unwrap();
