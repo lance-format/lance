@@ -1275,7 +1275,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         dataset::{
-            CommitBuilder, InsertBuilder,
+            CommitBuilder, InsertBuilder, UpdateJoinStrategy,
             transaction::{Operation, Transaction, UpdateMode, UpdatedFragmentOffsets},
         },
         session::Session,
@@ -3585,6 +3585,52 @@ pub(crate) mod tests {
             .validate()
             .await
             .unwrap();
+    }
+
+    #[rstest]
+    #[case::hash(UpdateJoinStrategy::Hash)]
+    #[case::sort_merge(UpdateJoinStrategy::SortMerge)]
+    #[tokio::test]
+    async fn test_update_columns_literal_column_names(#[case] strategy: UpdateJoinStrategy) {
+        let data = arrow_array::record_batch!(
+            ("id", Int64, [1, 2, 3, 4]),
+            ("a`b", Int64, [10, 20, 30, 40])
+        )
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+                "memory://",
+                Some(WriteParams {
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let right = arrow_array::record_batch!(("id", Int64, [2]), ("a`b", Int64, [200])).unwrap();
+        let mut fragment = dataset.get_fragments().remove(0);
+        let updated = fragment
+            .update_columns_with_options(
+                RecordBatchIterator::new([Ok(right.clone())], right.schema()),
+                "id",
+                "id",
+                UpdateJoinOptions::default().with_strategy(strategy),
+            )
+            .await
+            .unwrap()
+            .fragment;
+
+        let actual = FileFragment::new(dataset, updated)
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected =
+            arrow_array::record_batch!(("id", Int64, [1, 2]), ("a`b", Int64, [10, 200])).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[rstest]

@@ -34,7 +34,9 @@ use datafusion_physical_plan::joins::SortMergeJoinExec;
 use futures::{StreamExt, stream};
 use lance_arrow::memory::MemoryAccumulator;
 use lance_arrow::{FieldExt, SchemaExt, interleave_batches};
-use lance_core::datatypes::{BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema};
+use lance_core::datatypes::{
+    BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal,
+};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::{
@@ -649,7 +651,12 @@ pub(super) async fn update_columns_with_options(
                 field.name()
             )));
         }
-        if fragment.schema().field(field.name()).is_none() {
+        if !fragment
+            .schema()
+            .fields
+            .iter()
+            .any(|f| f.name == *field.name())
+        {
             return Err(Error::invalid_input(format!(
                 "Column {} in right side fragment does not exist in left side fragment",
                 field.name()
@@ -781,10 +788,11 @@ async fn run_hash_update(
             .with_skip_null(skip_null),
     );
 
+    // The updater takes field paths, so quote names that contain a backtick.
     let mut read_columns = write_schema
         .fields
         .iter()
-        .map(|field| field.name.clone())
+        .map(|field| format_field_path_minimal(&[&field.name]))
         .collect::<Vec<_>>();
     if !read_columns.iter().any(|name| name == left_on) {
         read_columns.push(left_on.to_string());
@@ -1028,7 +1036,7 @@ async fn run_external_update(
     let mut update_projection = write_schema
         .fields
         .iter()
-        .map(|field| field.name.clone())
+        .map(|field| format_field_path_minimal(&[&field.name]))
         .collect::<Vec<_>>();
     if !update_projection.iter().any(|name| name == ROW_ADDR) {
         update_projection.push(ROW_ADDR.to_string());

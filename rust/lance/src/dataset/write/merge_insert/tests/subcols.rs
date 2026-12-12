@@ -2679,3 +2679,79 @@ async fn test_merge_insert_rewrite_columns_rejects_nested_blob() {
         );
     }
 }
+
+#[rstest]
+#[case::full_source(
+    record_batch!(("id", Int64, [2, 5]), ("a`b", Int64, [200, 500]), ("`c`", Utf8, ["X", "V"]))
+        .unwrap(),
+    record_batch!(
+        ("id", Int64, [1, 2, 3, 4, 5]),
+        ("a`b", Int64, [10, 200, 30, 40, 500]),
+        ("`c`", Utf8, ["w", "X", "y", "z", "V"])
+    )
+    .unwrap()
+)]
+#[case::source_without_quoted_name(
+    record_batch!(("id", Int64, [2, 5]), ("a`b", Int64, [200, 500])).unwrap(),
+    record_batch!(
+        ("id", Int64, [1, 2, 3, 4, 5]),
+        ("a`b", Int64, [10, 200, 30, 40, 500]),
+        ("`c`", Utf8, [Some("w"), Some("x"), Some("y"), Some("z"), None])
+    )
+    .unwrap()
+)]
+#[case::source_without_backtick_name(
+    record_batch!(("id", Int64, [2, 5]), ("`c`", Utf8, ["X", "V"])).unwrap(),
+    record_batch!(
+        ("id", Int64, [1, 2, 3, 4, 5]),
+        ("a`b", Int64, [Some(10), Some(20), Some(30), Some(40), None]),
+        ("`c`", Utf8, ["w", "X", "y", "z", "V"])
+    )
+    .unwrap()
+)]
+#[tokio::test]
+async fn test_merge_insert_literal_column_names(
+    #[case] source: RecordBatch,
+    #[case] expected: RecordBatch,
+) {
+    let data = record_batch!(
+        ("id", Int64, [1, 2, 3, 4]),
+        ("a`b", Int64, [10, 20, 30, 40]),
+        ("`c`", Utf8, ["w", "x", "y", "z"])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        ))
+        .await
+        .unwrap();
+
+    let actual = dataset
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+}
