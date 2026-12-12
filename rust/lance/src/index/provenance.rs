@@ -48,7 +48,8 @@ mod row_id_moves;
 mod staged_v0;
 
 use row_id_moves::{
-    RowIdFragmentMove, collect_row_id_moves_by_version, extract_row_id_fragment_moves,
+    CachedRowIdMoves, RowIdFragmentMove, collect_row_id_moves_by_version,
+    operation_can_produce_row_id_moves,
 };
 pub(super) use staged_v0::restore_staged_v0_sources;
 
@@ -367,14 +368,12 @@ pub(crate) trait TableVersion: Clone {
         deletion_file: &DeletionFile,
     ) -> Result<Arc<DeletionVector>>;
 
-    /// Fragment moves committed at `version` that can extend a row-id-domain
-    /// index's bitmap without changing `dataset_version`.
-    async fn row_id_fragment_moves(
-        &self,
-        _version: u64,
-        _next_fragment_id: u64,
-    ) -> Result<Vec<RowIdFragmentMove>> {
-        Ok(Vec::new())
+    /// Committed `Operation` at `version` when it can produce row-id-domain
+    /// fragment moves (`Rewrite` or `Update` in `RewriteRows` mode), or `None`
+    /// when the commit cannot produce such moves or its transaction file is
+    /// unavailable.
+    async fn row_id_move_operation(&self, _version: u64) -> Result<Option<Operation>> {
+        Ok(None)
     }
 }
 
@@ -420,14 +419,10 @@ impl TableVersion for Dataset {
         read_dataset_deletion_file(self, fragment.id, deletion_file).await
     }
 
-    async fn row_id_fragment_moves(
-        &self,
-        version: u64,
-        next_fragment_id: u64,
-    ) -> Result<Vec<RowIdFragmentMove>> {
+    async fn row_id_move_operation(&self, version: u64) -> Result<Option<Operation>> {
         let transaction = match self.read_transaction_by_version(version).await {
             Ok(Some(tx)) => tx,
-            Ok(None) => return Ok(Vec::new()),
+            Ok(None) => return Ok(None),
             Err(error)
                 if error.is_not_found()
                     || matches!(
@@ -435,11 +430,12 @@ impl TableVersion for Dataset {
                         Error::DatasetNotFound { .. } | Error::VersionNotFound { .. }
                     ) =>
             {
-                return Ok(Vec::new());
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
-        extract_row_id_fragment_moves(&transaction.operation, next_fragment_id)
+        Ok(operation_can_produce_row_id_moves(&transaction.operation)
+            .then_some(transaction.operation))
     }
 }
 
@@ -481,6 +477,8 @@ struct History<'a, T> {
     /// Every version the table still lists, ascending.
     retained: Vec<u64>,
     snapshots: HashMap<u64, Arc<Snapshot<T>>>,
+    /// Unfiltered row-id-domain fragment moves extracted per commit version.
+    row_id_moves: HashMap<u64, Option<CachedRowIdMoves>>,
 }
 
 impl<'a, T: TableVersion> History<'a, T> {
@@ -496,6 +494,7 @@ impl<'a, T: TableVersion> History<'a, T> {
             table,
             retained,
             snapshots,
+            row_id_moves: HashMap::new(),
         })
     }
 
@@ -1967,6 +1966,7 @@ async fn fresh_fragments_in_history<T: TableVersion>(
     frag_reuse_index: &CompactFragReuseIndex,
     segments: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
+    let pinned_snapshots: HashSet<u64> = history.snapshots.keys().copied().collect();
     let mut indexed = HashSet::new();
     for segment in segments {
         indexed.extend(indexed_field_ids(
@@ -2122,9 +2122,9 @@ async fn fresh_fragments_in_history<T: TableVersion>(
                 if !mv.old_frags.iter().all(|old| following.contains_key(old)) {
                     continue;
                 }
+                let after_retained = history.retained.binary_search(&commit_version).is_ok();
                 let before_commit = history.at(commit_version - 1).await?;
-                let after_commit = history.at(commit_version).await?;
-                let mut stale = before_commit.is_none() || after_commit.is_none();
+                let mut stale = before_commit.is_none() || !after_retained;
                 for &old in &mv.old_frags {
                     let recorded_versions = if mv.retires_old_frags {
                         following.remove(&old)
@@ -2168,6 +2168,16 @@ async fn fresh_fragments_in_history<T: TableVersion>(
                 }
             }
         }
+
+        // Release snapshots opened during replay once no future hop or
+        // remaining entry in `following` can reference them.
+        history.snapshots.retain(|&version, _| {
+            version >= commit_version
+                || pinned_snapshots.contains(&version)
+                || following
+                    .values()
+                    .any(|versions| versions.contains(&Some(version)))
+        });
     }
 
     let current = history.current();
@@ -2195,6 +2205,9 @@ async fn fresh_fragments_in_history<T: TableVersion>(
             fresh.insert(fragment);
         }
     }
+    history
+        .snapshots
+        .retain(|version, _| pinned_snapshots.contains(version));
     Ok(fresh)
 }
 
@@ -2255,6 +2268,9 @@ pub(crate) async fn prune_stale_segment_coverage(
         .filter(|version| *version < dataset.manifest.version)
         .collect::<HashSet<_>>();
 
+    let mut shared_reuse: Option<Arc<CompactFragReuseIndex>> = None;
+    let mut shared_history: Option<History<'_, Dataset>> = None;
+
     for version in historical_versions {
         let historical = match dataset.checkout_version(version).await {
             Ok(historical) => historical,
@@ -2297,16 +2313,31 @@ pub(crate) async fn prune_stale_segment_coverage(
                             && current_fragments.contains_key(&fragment_id)
                     });
                 if has_live_missing {
-                    let reuse = match dataset.open_frag_reuse_index(&NoOpMetricsCollector).await? {
+                    let reuse = match &shared_reuse {
                         Some(reuse) => reuse,
-                        None => Arc::new(CompactFragReuseIndex::try_new(
-                            Uuid::nil(),
-                            FragReuseIndexDetails { versions: vec![] },
-                        )?),
+                        None => {
+                            let loaded =
+                                match dataset.open_frag_reuse_index(&NoOpMetricsCollector).await? {
+                                    Some(reuse) => reuse,
+                                    None => Arc::new(CompactFragReuseIndex::try_new(
+                                        Uuid::nil(),
+                                        FragReuseIndexDetails { versions: vec![] },
+                                    )?),
+                                };
+                            shared_reuse.insert(loaded)
+                        }
                     };
+                    let history = match &mut shared_history {
+                        Some(history) => history,
+                        None => shared_history.insert(History::new(dataset).await?),
+                    };
+                    history
+                        .snapshots
+                        .entry(version)
+                        .or_insert_with(|| Arc::new(Snapshot::new(historical.clone())));
                     Some(
-                        fresh_fragments(
-                            dataset,
+                        fresh_fragments_in_history(
+                            history,
                             reuse.as_ref(),
                             std::slice::from_ref(&segment_meta),
                         )
@@ -2381,6 +2412,11 @@ pub(crate) async fn prune_stale_segment_coverage(
             for fragment_id in stale_fragments {
                 segment.fragment_bitmap_mut().remove(fragment_id);
             }
+        }
+        if let Some(history) = &mut shared_history
+            && version != dataset.manifest.version
+        {
+            history.snapshots.remove(&version);
         }
     }
     Ok(())
