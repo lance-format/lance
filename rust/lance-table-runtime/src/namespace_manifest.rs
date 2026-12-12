@@ -8,7 +8,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, normalized_storage_location, uri_to_url,
+    EXPIRES_AT_MILLIS_KEY, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
+    parse_base_scoped_key, uri_to_url,
 };
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
@@ -22,6 +23,7 @@ use lance_table::io::commit::{
 use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use object_store::{ObjectStore as OSObjectStore, ObjectStoreExt};
+use url::{Position, Url};
 
 use lance_namespace::error::NamespaceError;
 
@@ -219,6 +221,58 @@ impl LanceNamespaceExternalManifestStore {
     }
 }
 
+// Branch paths may lose a trailing slash. Preserve the escaped path otherwise:
+// OpenDAL can use it verbatim as the root, so decoding can conflate two stores.
+fn retention_location(url: &Url) -> (&str, &str, &str) {
+    (
+        &url[..Position::BeforePath],
+        url.path().strip_suffix('/').unwrap_or(url.path()),
+        &url[Position::AfterPath..],
+    )
+}
+
+// The URI and store prefix omit provider-specific routing options. Before
+// deletion, require an exact match for the primary store except for credentials
+// that the namespace can rotate. Merging options would hide withdrawals.
+fn retention_options_match(
+    scheme: &str,
+    opened: &HashMap<String, String>,
+    current: &HashMap<String, String>,
+) -> bool {
+    let credentials: &[&str] = match scheme {
+        "s3" | "s3+ddb" => &[
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "aws_session_token",
+        ],
+        "az" | "abfss" => &[
+            "azure_storage_sas_token",
+            "azure_storage_account_key",
+            "account_key",
+        ],
+        "gs" => &["google_storage_token"],
+        "hf" => &["hf_token"],
+        "oss" => &[
+            "oss_access_key_id",
+            "oss_secret_access_key",
+            "oss_security_token",
+        ],
+        "cos" | "cosn" => &["cos_secret_id", "cos_secret_key", "cos_security_token"],
+        "tos" => &[
+            "tos_access_key_id",
+            "tos_secret_access_key",
+            "tos_security_token",
+        ],
+        _ => &[],
+    };
+    opened.keys().chain(current.keys()).all(|key| {
+        opened.get(key) == current.get(key)
+            || parse_base_scoped_key(key).is_some()
+            || key == EXPIRES_AT_MILLIS_KEY
+            || credentials.contains(&key.as_str())
+    })
+}
+
 #[async_trait]
 impl VersionTagResolver for LanceNamespaceExternalManifestStore {
     fn table_identity(&self) -> (String, &[String], &Path) {
@@ -259,17 +313,17 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                 url.scheme()
             ))
         })?;
-        // Compare the two descriptions independently. Merging them would hide
-        // a withdrawn endpoint or a change supplied under a different alias.
         let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
         let current = table.storage_options.as_ref();
         let empty = HashMap::new();
-        if provider.extract_path(&url)? != self.table_root
-            || !provider
-                .storage_routes_match(opened_options.unwrap_or(&empty), current.unwrap_or(&empty))
+        if retention_location(&url) != retention_location(&uri_to_url(table_uri)?)
+            || provider.extract_path(&url)? != self.table_root
+            || !retention_options_match(
+                url.scheme(),
+                opened_options.unwrap_or(&empty),
+                current.unwrap_or(&empty),
+            )
             || provider.calculate_object_store_prefix(&url, current)? != object_store.store_prefix
-            || normalized_storage_location(&location, current)?
-                != normalized_storage_location(table_uri, opened_options)?
         {
             return Err(Error::invalid_input(format!(
                 "Cannot resolve retention tags: table {:?} no longer refers to the opened location",
@@ -495,6 +549,36 @@ mod tests {
     use super::*;
     use lance_namespace::models::{DescribeTableVersionResponse, ListTableVersionsResponse};
 
+    #[rstest::rstest]
+    #[case::s3("s3", "root", "aws_session_token")]
+    #[case::azure("az", "root", "azure_storage_sas_token")]
+    #[case::oss("oss", "oss_endpoint", "oss_security_token")]
+    #[case::cos("cos", "cos_endpoint", "cos_security_token")]
+    #[case::tos("tos", "tos_endpoint", "tos_security_token")]
+    #[case::gs("gs", "endpoint", "google_storage_token")]
+    #[case::gs_root("gs", "root", "google_storage_token")]
+    #[case::hf("hf", "hf_root", "hf_token")]
+    #[case::unknown("custom", "aws_session_token", "base_2.root")]
+    fn retention_checks_the_namespace_options(
+        #[case] scheme: &str,
+        #[case] route: &str,
+        #[case] rotatable: &str,
+    ) {
+        let opened = HashMap::from([
+            (route.into(), "first".into()),
+            (rotatable.into(), "old".into()),
+        ]);
+        let mut current = opened.clone();
+        current.insert(rotatable.into(), "new".into());
+        current.insert(EXPIRES_AT_MILLIS_KEY.into(), "123".into());
+        assert!(retention_options_match(scheme, &opened, &current));
+        current.insert(route.into(), "second".into());
+        assert!(!retention_options_match(scheme, &opened, &current));
+        current.remove(route);
+        assert!(!retention_options_match(scheme, &opened, &current));
+        assert!(!retention_options_match(scheme, &current, &opened));
+    }
+
     #[cfg(any(feature = "aws", feature = "azure"))]
     const FIRST: &str = "https://first.example";
     #[cfg(any(feature = "aws", feature = "azure"))]
@@ -618,11 +702,17 @@ mod tests {
             ObjectStore::from_uri_and_params_for_table(registry.clone(), uri, &params)
                 .await
                 .unwrap();
-        for (route, can_list) in [(opened, true), (moved, false)] {
+        for (location, route, can_list) in [
+            (uri.to_owned(), opened, true),
+            (format!("{uri}/"), opened, true),
+            (uri.to_owned(), moved, false),
+            (uri.replace("history", "%68istory"), opened, false),
+            (format!("{uri}?revision=other"), opened, false),
+        ] {
             let mut options = options(route);
             options.insert(credential.0.to_owned(), credential.1.to_owned());
             let catalog = Arc::new(Catalog {
-                uri: uri.to_owned(),
+                uri: location,
                 options,
                 lists: AtomicUsize::new(0),
             });

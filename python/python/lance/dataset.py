@@ -3447,7 +3447,9 @@ class LanceDataset(pa.dataset.Dataset):
         Open a table with managed versioning through its namespace to protect
         both storage tags and catalog tags. Cleanup stops before deleting files
         if the catalog cannot list all tags or confirm the storage location.
-        For example, a custom S3 endpoint must also be returned by the namespace.
+        For manual and automatic cleanup, have the namespace return the same
+        storage options (including custom endpoints) in `describe_table`, then
+        reopen the table. Vended credentials can rotate.
         Opening a storage URI directly gives cleanup access only to storage tags.
 
         Parameters
