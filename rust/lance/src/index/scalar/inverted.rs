@@ -2333,7 +2333,15 @@ mod tests {
             .io_stats_snapshot()
             .read_iops;
         assert!(after_first > before);
-        assert!(first.same_tokenization(&json_params));
+        // A new index folds with the preserving algorithm, and the loaded
+        // params name the algorithm their segment's version selects.
+        assert!(
+            first.same_tokenization(
+                &json_params
+                    .clone()
+                    .ascii_folding_policy(AsciiFoldingPolicy::PreserveNonAscii)
+            )
+        );
         assert_eq!(
             dataset.index_cache_entry_count().await,
             index_entries_before,
@@ -2387,7 +2395,13 @@ mod tests {
         let new_segment = dataset.load_indices().await.unwrap()[0].clone();
         assert_ne!(old_segment.uuid, new_segment.uuid);
         let replacement = load_segment_params(&dataset, &new_segment).await.unwrap();
-        assert!(replacement.same_tokenization(&text_params));
+        assert!(
+            replacement.same_tokenization(
+                &text_params
+                    .clone()
+                    .ascii_folding_policy(AsciiFoldingPolicy::PreserveNonAscii)
+            )
+        );
         assert!(!replacement.same_tokenization(&first));
         assert_eq!(
             load_segment_params(&old_snapshot, &old_segment)

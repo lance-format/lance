@@ -6288,8 +6288,18 @@ async fn test_fts_v1_remains_queryable_after_append_optimize() {
     let mut dataset = Dataset::write(batches, "memory://test.lance", None)
         .await
         .unwrap();
+    // A new index is written at the version that selects the preserving
+    // folding algorithm. Build the segment an older writer left, which the
+    // append and optimize below must keep at version 1.
+    let segment = dataset
+        .create_index_builder(&["text"], IndexType::Inverted, &params)
+        .name("text_idx".into())
+        .compatible_index_version(lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V1)
+        .execute_uncommitted()
+        .await
+        .unwrap();
     dataset
-        .create_index(&["text"], IndexType::Inverted, None, &params, true)
+        .commit_existing_index_segments("text_idx", "text", vec![segment])
         .await
         .unwrap();
     assert_eq!(dataset.load_indices().await.unwrap()[0].index_version, 1);

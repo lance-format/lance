@@ -1905,10 +1905,13 @@ async fn layout(plugin: &str) -> (u32, String) {
     0,
     "bitmap_page_lookup.lance(keys:Int32,bitmaps:Binary)[lance:index_stats,lance:label_list_nulls]"
 )]
+// A new inverted index is written at the version that selects the preserving
+// ASCII folding algorithm, which stores row addresses whatever the dataset's
+// row-id mode.
 #[case(
     "inverted",
     0,
-    "metadata.lance(deleted_fragments:Binary)[format_version,params,partitions,posting_block_size,posting_tail_codec,token_set_format] part_N_docs.lance(_rowid:UInt64,_num_tokens:UInt32)[total_tokens] part_N_invert.lance(_posting:List(LargeBinary),_max_score:Float32,_length:UInt32,_impacts:List(LargeBinary))[format_version,posting_block_size,posting_tail_codec] part_N_tokens.lance(_token_fst_bytes:LargeBinary,_token_next_id:UInt32,_token_total_length:UInt64)[]"
+    "metadata.lance(deleted_fragments:Binary)[format_version,params,partitions,posting_block_size,posting_tail_codec,token_set_format] part_N_docs.lance(_rowaddr:UInt64,_num_tokens:UInt32)[total_tokens] part_N_invert.lance(_posting:List(LargeBinary),_max_score:Float32,_length:UInt32,_impacts:List(LargeBinary))[format_version,posting_block_size,posting_tail_codec] part_N_tokens.lance(_token_fst_bytes:LargeBinary,_token_next_id:UInt32,_token_total_length:UInt64)[]"
 )]
 #[case(
     "fm",

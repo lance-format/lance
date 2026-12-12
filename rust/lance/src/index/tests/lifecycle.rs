@@ -1685,12 +1685,16 @@ async fn test_commit_existing_index_segments_accepts_equivalent_inverted_details
     )
     .await
     .unwrap();
+    // Only segments from before version 4 may omit their posting format
+    // version, so both are built as an older writer left them.
+    let legacy_version = lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V3;
     let original = dataset
         .create_index_builder(
             &["text"],
             IndexType::Inverted,
             &InvertedIndexParams::default(),
         )
+        .compatible_index_version(legacy_version)
         .fragments(vec![0])
         .execute_uncommitted()
         .await
@@ -1702,6 +1706,7 @@ async fn test_commit_existing_index_segments_accepts_equivalent_inverted_details
     let mut incoming = dataset
         .create_index_builder(&["text"], IndexType::Inverted, &incoming_params)
         .name("staged_text_idx".to_owned())
+        .compatible_index_version(legacy_version)
         .fragments(vec![1])
         .execute_uncommitted()
         .await
