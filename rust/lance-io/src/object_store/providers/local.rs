@@ -179,6 +179,7 @@ impl ObjectStoreProvider for FileStoreProvider {
             *DEFAULT_MAX_IOP_SIZE
         };
         Ok(ObjectStore {
+            directory_store: None,
             mutation_backend: Some((
                 MutationBackend::Local {
                     external_tag_coordination,

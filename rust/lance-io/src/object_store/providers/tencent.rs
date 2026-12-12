@@ -142,22 +142,23 @@ impl ObjectStoreProvider for TencentStoreProvider {
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
         let base_options = Self::base_cos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
-        let inner: Arc<dyn OSObjectStore> =
+        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                Arc::new(
-                    DynamicOpenDalStore::new(
-                        format!("cos:{base_path}"),
-                        base_options,
-                        accessor,
-                        Self::normalize_cos_config,
-                        Self::build_cos_store,
-                    )
-                    .with_protected_keys(["bucket", "root"]),
+                let dynamic = DynamicOpenDalStore::new(
+                    format!("cos:{base_path}"),
+                    base_options,
+                    accessor,
+                    Self::normalize_cos_config,
+                    Self::build_cos_store,
+                )
+                .with_protected_keys(["bucket", "root"]);
+                (
+                    Arc::new(dynamic.clone()),
+                    Arc::new(dynamic.with_directory_view()),
                 )
             } else {
-                Arc::new(Self::build_cos_store(Self::normalize_cos_config(
-                    &base_options,
-                )?)?)
+                let store = Self::build_cos_store(Self::normalize_cos_config(&base_options)?)?;
+                (Arc::new(store.clone()), Arc::new(store.directory_view()))
             };
 
         let mut url = base_path;
@@ -170,6 +171,7 @@ impl ObjectStoreProvider for TencentStoreProvider {
             native_s3_lister_backend: None,
             commit_handler_type: Some((CommitHandlerType::TencentCos, Arc::downgrade(&inner))),
             opendal_path_encoding: Some(Arc::downgrade(&inner)),
+            directory_store: Some((directory_store, Arc::downgrade(&inner))),
             inner,
             external_blob_inner: None,
             mutation_backend: None,

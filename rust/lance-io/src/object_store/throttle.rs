@@ -824,7 +824,7 @@ impl<C> AimdHttpConnector<C> {
 
 /// The caller's connector from [`ObjectStoreParams::http_connector`], or object_store's default.
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Transport(Arc<dyn HttpConnector>);
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
