@@ -4,10 +4,10 @@
 //! Provider side: serve object stores through the C interface.
 //!
 //! Implement [`ExportProvider`] and wrap it with [`ExportedProvider::new`], which takes the
-//! runtime the provider runs its I/O on. The exporter keeps every promise of the interface for
-//! you: each operation runs on that runtime and completes exactly once, including when the host
-//! cancels it, when provider code panics and when the runtime shuts down; every buffer it hands
-//! out is freed by this side's code; and no panic crosses the boundary.
+//! multi-thread runtime the provider runs its I/O on. The exporter keeps every promise of the
+//! interface for you: each operation runs on that runtime and completes exactly once, including
+//! when the host cancels it, when provider code panics and when the runtime shuts down; every
+//! buffer it hands out is freed by this side's code; and no panic crosses the boundary.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -28,7 +28,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt, future};
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 use tokio::task::AbortHandle;
 
 use crate::abi::{
@@ -123,9 +123,9 @@ pub trait ExportProvider: Send + Sync + 'static {
 
 /// An [`ExportProvider`] as an [`FfiProvider`] that holds one reference.
 ///
-/// Dropping it releases the reference; cloning it adds one. The runtime stays alive until the
-/// last reference to the provider and to every store it opened is released, and then shuts
-/// down without blocking.
+/// Dropping it releases the reference; cloning it adds one. The provider's multi-thread runtime
+/// stays alive until the last reference to the provider and to every store it opened is
+/// released, and then shuts down without blocking.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -164,10 +164,23 @@ unsafe impl Sync for ExportedProvider {}
 impl ExportedProvider {
     /// Export `provider`, which runs its operations on `runtime`. `name` appears in host
     /// messages and logs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `runtime` is a current-thread runtime. Nothing drives a runtime once it is
+    /// handed over here, so only a runtime with its own worker threads, built with
+    /// [`tokio::runtime::Builder::new_multi_thread`], completes operations.
     pub fn new(name: impl Into<String>, provider: impl ExportProvider, runtime: Runtime) -> Self {
+        let name = name.into();
+        assert!(
+            runtime.handle().runtime_flavor() != RuntimeFlavor::CurrentThread,
+            "object store provider {name:?} needs a multi-thread Tokio runtime: nothing drives \
+             a current-thread runtime once it is handed over, so its operations would never \
+             complete"
+        );
         let handle = runtime.handle().clone();
         let state = Arc::new(ProviderState {
-            name: name.into(),
+            name,
             provider: Arc::new(provider),
             handle,
             runtime: Arc::new(RuntimeHolder(Some(runtime))),
@@ -1598,6 +1611,17 @@ mod tests {
         assert!(operation.data.is_null());
         assert_eq!(recorder.error().unwrap().0, ErrorKind::InvalidArgument);
         unsafe { (fixture.store.release.unwrap())(fixture.store.data) };
+    }
+
+    #[test]
+    #[should_panic(expected = "needs a multi-thread Tokio runtime")]
+    fn test_current_thread_runtime_is_rejected() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = Arc::new(ScriptedStore::default());
+        ExportedProvider::new("scripted", ScriptedProvider(backend), runtime);
     }
 
     #[test]

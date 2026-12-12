@@ -41,8 +41,10 @@
 //! provider to stop; the operation still completes exactly once.
 //!
 //! **Threads and runtimes.** All functions are thread-safe and none of them blocks. The
-//! provider runs its I/O on a runtime it owns, which lives until the last reference to the
-//! provider and its stores is released.
+//! provider runs its I/O on a runtime it owns and that runs on its own threads, since the host
+//! never drives it; the runtime lives until the last reference to the provider and its stores
+//! is released. [`export::ExportedProvider::new`] therefore requires a multi-thread Tokio
+//! runtime.
 //!
 //! **Panics.** No panic crosses the boundary. A panic in provider code completes its operation
 //! with [`abi::ErrorKind::Panicked`].
