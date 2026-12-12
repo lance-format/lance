@@ -22,6 +22,31 @@ use lance_table::transaction::{Operation, UpdateMode};
 
 use super::{History, TableVersion};
 
+/// Unfiltered row-id-domain fragment moves extracted for a single commit
+/// version, cached in `History` so repeated freshness checks across segments
+/// avoid rescanning the same transaction and predecessor manifest.
+#[derive(Clone, Debug)]
+pub(super) struct CachedRowIdMoves {
+    moves: Vec<RowIdFragmentMove>,
+    /// Only populated when at least one move has non-empty `modified_fields`
+    /// (i.e. `Update` in `RewriteRows` mode), avoiding schema clones for
+    /// `Rewrite` commits.
+    schema: Option<LanceSchema>,
+}
+
+/// Whether `operation` is a commit kind that can add fragments to a
+/// row-id-domain index without advancing `dataset_version`.
+pub(super) fn operation_can_produce_row_id_moves(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Rewrite { .. }
+            | Operation::Update {
+                update_mode: Some(UpdateMode::RewriteRows),
+                ..
+            }
+    )
+}
+
 /// A fragment move committed at a single version that can legitimately add
 /// fragments to a row-id-domain index's `fragment_bitmap` without bumping
 /// `dataset_version`.
@@ -169,7 +194,9 @@ pub(super) fn move_affects_indexed_fields(
 ///
 /// Only contiguous commits whose immediate predecessor snapshot is retained
 /// are considered; a cleaned-up version breaks the chain so provenance never
-/// skips unverified history.
+/// skips unverified history. Predecessor snapshots opened only to extract
+/// move metadata are evicted immediately so `History::snapshots` stays
+/// bounded across long retained histories.
 pub(super) async fn collect_row_id_moves_by_version<T: TableVersion>(
     history: &mut History<'_, T>,
     min_build_version: u64,
@@ -184,24 +211,55 @@ pub(super) async fn collect_row_id_moves_by_version<T: TableVersion>(
         .collect();
     let mut moves_by_version: BTreeMap<u64, Vec<RowIdFragmentMove>> = BTreeMap::new();
     for version in versions {
-        let Some(before) = history.at(version - 1).await? else {
-            continue;
-        };
-        let next_fragment_id = before
-            .manifest()
-            .max_fragment_id()
-            .map(|id| id + 1)
-            .unwrap_or(0);
-        let schema = before.manifest().schema.clone();
-        let moves = history
-            .table
-            .row_id_fragment_moves(version, next_fragment_id)
-            .await?
-            .into_iter()
-            .filter(|mv| !move_affects_indexed_fields(mv, indexed_fields, &schema))
-            .collect::<Vec<_>>();
-        if !moves.is_empty() {
-            moves_by_version.insert(version, moves);
+        if !history.row_id_moves.contains_key(&version) {
+            let prev_version = version - 1;
+            let cached = if history.retained.binary_search(&prev_version).is_err() {
+                None
+            } else if let Some(operation) = history.table.row_id_move_operation(version).await? {
+                let was_cached = history.snapshots.contains_key(&prev_version);
+                let loaded = if let Some(before) = history.at(prev_version).await? {
+                    let next_fragment_id = before
+                        .manifest()
+                        .max_fragment_id()
+                        .map(|id| id + 1)
+                        .unwrap_or(0);
+                    let moves = extract_row_id_fragment_moves(&operation, next_fragment_id)?;
+                    if moves.is_empty() {
+                        None
+                    } else {
+                        let schema = moves
+                            .iter()
+                            .any(|mv| !mv.modified_fields.is_empty())
+                            .then(|| before.manifest().schema.clone());
+                        Some(CachedRowIdMoves { moves, schema })
+                    }
+                } else {
+                    None
+                };
+                if !was_cached {
+                    history.snapshots.remove(&prev_version);
+                }
+                loaded
+            } else {
+                None
+            };
+            history.row_id_moves.insert(version, cached);
+        }
+
+        if let Some(Some(cached)) = history.row_id_moves.get(&version) {
+            let filtered: Vec<RowIdFragmentMove> = cached
+                .moves
+                .iter()
+                .filter(|mv| {
+                    cached.schema.as_ref().is_none_or(|schema| {
+                        !move_affects_indexed_fields(mv, indexed_fields, schema)
+                    })
+                })
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                moves_by_version.insert(version, filtered);
+            }
         }
     }
     Ok(moves_by_version)
