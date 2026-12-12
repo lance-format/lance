@@ -183,6 +183,16 @@ def test_kmeans_rejects_unsupported_initialization():
         model.fit(data)
 
 
+def test_kmeans_transform_fixed_shape_tensor():
+    vectors = np.array([[0, 1], [1, 0], [9, 10], [10, 9]], dtype=np.float32)
+    tensors = pa.FixedShapeTensorArray.from_numpy_ndarray(vectors)
+    kmeans = KMeans(2, centroids=torch.from_numpy(vectors[[0, 2]]), device="cpu")
+    kmeans.fit(tensors)
+
+    assert kmeans.transform(tensors).tolist() == [0, 0, 1, 1]
+    assert kmeans.transform(tensors.slice(1, 2)).tolist() == [0, 1]
+
+
 def test_kmeans_random_init_is_seeded():
     data = torch.arange(64 * 4, dtype=torch.float32).reshape(64, 4)
 

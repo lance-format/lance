@@ -89,9 +89,15 @@ class KMeans:
         return f"KMeans(k={self.k}, metric={self.metric}, device={self.device})"
 
     def _to_tensor(
-        self, data: Union[pa.FixedSizeListArray, np.ndarray, torch.Tensor]
+        self,
+        data: Union[
+            pa.FixedSizeListArray, pa.FixedShapeTensorArray, np.ndarray, torch.Tensor
+        ],
     ) -> torch.Tensor:
-        if isinstance(data, pa.FixedSizeListArray):
+        if isinstance(data, pa.FixedShapeTensorArray):
+            # ``fit`` reads a tensor array as an ndarray, so read it the same way.
+            data = torch.from_numpy(data.to_numpy_ndarray())
+        elif isinstance(data, pa.FixedSizeListArray):
             # ``values`` ignores the array offset and length, so slice explicitly.
             dim = data.type.list_size
             values = data.values.slice(data.offset * dim, len(data) * dim)
