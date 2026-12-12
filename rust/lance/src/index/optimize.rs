@@ -139,7 +139,9 @@ use super::frag_reuse::{
 use super::frag_reuse_reader::FragmentReuseIndex;
 use super::loading::{DatasetIndexInternalExt, load_all_indices};
 use super::memory_progress::observing_progress;
-use super::provenance::plain_fts_coverage_requires_verification;
+use super::provenance::{
+    plain_fts_coverage_requires_verification, plain_fts_merge_source_coverage,
+};
 use super::scalar;
 use super::segment::{
     index_is_usable, index_type_is_known, merged_minor_version, rebuild_changes_index_version,
@@ -854,7 +856,22 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             consolidate::plan_index(&mut plan, dataset, &segments, options, tagged).await?;
             continue;
         }
-        let unindexed = dataset.unindexed_fragments(&name).await?;
+        // Query coverage can still include a fragment whose overlaid rows
+        // are masked. Maintenance needs to schedule those fragments even if
+        // no rows were appended and no segment merge was requested.
+        let unindexed = if !tagged
+            && dataset.manifest.uses_stable_row_ids()
+            && segment_has_inverted_details(last)
+            && dataset
+                .fragments()
+                .iter()
+                .any(|fragment| !fragment.overlays.is_empty())
+            && let Some(coverage) = plain_fts_merge_source_coverage(dataset, &segments).await?
+        {
+            coverage.missing_fragments(dataset)
+        } else {
+            dataset.unindexed_fragments(&name).await?
+        };
         // BloomFilter splits only where its segments merge by their zones.
         // That reads their metadata, so it waits until the index is known to
         // be available.

@@ -5541,12 +5541,16 @@ async fn test_column_value_range_none_under_overlay() {
 
 /// FTS: after an overlay replaces a row's text and the index is optimized, searching for the old
 /// terms must not return the stale row, and the new terms must find it.
+#[rstest]
+#[case::merge_without_stable_ids(false, false)]
+#[case::merge_with_stable_ids(true, false)]
+#[case::append_with_stable_ids(true, true)]
 #[tokio::test]
-async fn test_optimize_preserves_fts_overlay_masking() {
-    use crate::index::DatasetIndexExt;
-    use lance_index::optimize::OptimizeOptions;
-
-    let mut dataset = create_text_dataset(false).await;
+async fn test_optimize_preserves_fts_overlay_masking(
+    #[case] stable_row_ids: bool,
+    #[case] append_only: bool,
+) {
+    let mut dataset = create_text_dataset(stable_row_ids).await;
     build_text_fts_index(&mut dataset).await;
 
     // fragment 0, offset 1 (id=1): "apple banana" -> "cherry mango".
@@ -5564,34 +5568,34 @@ async fn test_optimize_preserves_fts_overlay_masking() {
     assert_eq!(fts_ids_matching(&dataset, "banana").await, vec![3]);
     assert_eq!(fts_ids_matching(&dataset, "apple").await, vec![0]);
 
-    // Append an unindexed fragment of new text, then merge all deltas.
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", DataType::Int32, true),
-        ArrowField::new("text", DataType::Utf8, true),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int32Array::from_iter_values(12..18)),
-            Arc::new(StringArray::from(vec![
-                "kiwi", "melon", "date", "guava", "papaya", "lychee",
-            ])),
-        ],
-    )
-    .unwrap();
-    dataset
-        .append(
-            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
-            None,
+    let options = if append_only {
+        // The overlay alone must schedule a replacement when no fragments
+        // were appended.
+        OptimizeOptions::append()
+    } else {
+        let batch = record_batch!(
+            ("id", Int32, [12, 13, 14, 15, 16, 17]),
+            (
+                "text",
+                Utf8,
+                ["kiwi", "melon", "date", "guava", "papaya", "lychee"]
+            )
         )
-        .await
         .unwrap();
-    dataset
-        .optimize_indices(&OptimizeOptions::merge(10))
+        let schema = batch.schema();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+        OptimizeOptions::merge(10)
+    };
+    let read_snapshot = dataset.clone();
+    dataset.optimize_indices(&options).await.unwrap();
+    let dataset = read_snapshot
+        .checkout_version(dataset.version_id())
         .await
         .unwrap();
 
-    // Still masked: id=1's stale "apple"/"banana" postings stay dropped.
     assert_eq!(
         fts_ids_matching(&dataset, "banana").await,
         vec![3],
@@ -5602,9 +5606,49 @@ async fn test_optimize_preserves_fts_overlay_masking() {
         vec![0],
         "stale FTS posting for id=1 (apple) resurfaced after optimize"
     );
-    // The overlaid terms are found via the flat path.
-    assert!(fts_ids_matching(&dataset, "cherry").await.contains(&1));
-    assert!(fts_ids_matching(&dataset, "mango").await.contains(&1));
+    assert_eq!(fts_ids_matching(&dataset, "cherry").await, vec![1, 2]);
+    assert_eq!(fts_ids_matching(&dataset, "mango").await, vec![1, 6]);
+    if stable_row_ids {
+        let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].dataset_version, read_snapshot.version_id());
+        let mut scan = dataset.scan();
+        scan.full_text_search(FullTextSearchQuery::new("mango".to_owned()))
+            .unwrap()
+            .project(&["id"])
+            .unwrap()
+            .fast_search();
+        let mut ids = ids_from_batches(&[scan.try_into_batch().await.unwrap()]);
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 6]);
+    }
+
+    if append_only {
+        let mut dataset = commit_overlay(
+            dataset,
+            "text_opt_unrelated",
+            1,
+            &[0],
+            OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
+            vec![i32_array([Some(6)])],
+        )
+        .await;
+        let version = dataset.version_id();
+        dataset.optimize_indices(&options).await.unwrap();
+        assert_eq!(dataset.version_id(), version);
+
+        let dataset = commit_overlay(
+            dataset,
+            "text_opt_later",
+            1,
+            &[1],
+            OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+            vec![Arc::new(StringArray::from(vec![Some("watermelon")]))],
+        )
+        .await;
+        assert!(fts_ids_matching(&dataset, "pear").await.is_empty());
+        assert_eq!(fts_ids_matching(&dataset, "watermelon").await, vec![7]);
+    }
 }
 
 /// Vector (IVF): after an overlay moves a row's vector and the index is optimized, the ANN must

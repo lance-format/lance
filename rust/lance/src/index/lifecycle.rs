@@ -716,7 +716,9 @@ impl Dataset {
             let withdrawals = self
                 .fts_coverage_withdrawals
                 .get_or_try_init(|| async {
-                    unverified_plain_fts_coverage(self, &indices)
+                    // Fragment reuse planning shares this listing. Keep the
+                    // FTS proof's state out of the remapping future.
+                    Box::pin(unverified_plain_fts_coverage(self, &indices))
                         .await
                         .map(Arc::new)
                 })

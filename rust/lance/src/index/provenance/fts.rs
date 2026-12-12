@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 use arrow_schema::DataType;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
 use lance_table::format::{Fragment, IndexMetadata, RowDatasetVersionMeta};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -36,12 +38,29 @@ pub(in crate::index) fn plain_fts_coverage_requires_verification(index: &IndexMe
             .is_some_and(|bitmap| !bitmap.is_empty())
 }
 
+/// Copyable source coverage and the fragments to rebuild on one optimize snapshot.
+pub(in crate::index) struct PlainFtsMergeCoverage {
+    pub(in crate::index) copyable: HashMap<Uuid, RoaringBitmap>,
+    pub(in crate::index) missing: RoaringBitmap,
+}
+
+impl PlainFtsMergeCoverage {
+    pub(in crate::index) fn missing_fragments(&self, dataset: &Dataset) -> Vec<Fragment> {
+        dataset
+            .fragments()
+            .iter()
+            .filter(|fragment| self.missing.contains(fragment.id as u32))
+            .cloned()
+            .collect()
+    }
+}
+
 /// The live coverage a merge can copy from each committed plain FTS input.
 /// Other inputs keep their existing merge path and build watermark.
 pub(in crate::index) async fn plain_fts_merge_source_coverage(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
-) -> Result<Option<HashMap<Uuid, RoaringBitmap>>> {
+) -> Result<Option<PlainFtsMergeCoverage>> {
     let Some(reference) = segments.first() else {
         return Ok(None);
     };
@@ -67,15 +86,40 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
         return Ok(None);
     }
     let listing = dataset.derive_index_listing(stored).await?;
-    let covered = segments.iter().map(|source| {
-        let verified = listing
+    let has_overlays = dataset
+        .fragments()
+        .iter()
+        .any(|fragment| !fragment.overlays.is_empty());
+    let mut copyable = HashMap::with_capacity(segments.len());
+    let mut missing = dataset.fragment_bitmap().as_ref().clone();
+    for &source in segments {
+        let Some(mut coverage) = listing
             .indices
             .iter()
-            .find(|index| index.uuid == source.uuid)?;
-        let coverage = verified.effective_fragment_bitmap(dataset.fragment_bitmap())?;
-        Some((source.uuid, coverage))
-    });
-    Ok(covered.collect())
+            .find(|index| index.uuid == source.uuid)
+            .and_then(|index| index.effective_fragment_bitmap(dataset.fragment_bitmap()))
+        else {
+            return Ok(None);
+        };
+        if has_overlays && !coverage.is_empty() {
+            // Address remapping does not incorporate overlays. Use the source
+            // watermark, treating every committed overlay as newer when the
+            // source version is foreign or otherwise incomparable.
+            let mut overlay_reference = Cow::Borrowed(source);
+            if local_build_version(dataset, source).is_none() {
+                overlay_reference.to_mut().dataset_version = 0;
+            }
+            remove_overlay_stale_frags(
+                &mut coverage,
+                dataset.fragments(),
+                overlay_reference.as_ref(),
+                dataset.schema(),
+            );
+        }
+        missing -= &coverage;
+        copyable.insert(source.uuid, coverage);
+    }
+    Ok(Some(PlainFtsMergeCoverage { copyable, missing }))
 }
 
 fn local_build_version(dataset: &Dataset, index: &IndexMetadata) -> Option<u64> {

@@ -2053,34 +2053,31 @@ async fn merge_indices_impl<'a>(
     }
 
     let upgrade = options.max_rows_to_upgrade.is_some();
-    let verified_fts_coverage = if !first_is_vector_index && !upgrade && resolved_fts.is_some() {
+    let plain_fts_coverage = if !first_is_vector_index && !upgrade && resolved_fts.is_some() {
         plain_fts_merge_source_coverage(&dataset, old_indices).await?
     } else {
         None
     };
-    let (unindexed_rows, base_unindexed_bitmap) = if let Some(verified) = &verified_fts_coverage {
-        // Use the execution snapshot's proof for both paths. A distributed
-        // worker may have access to less history than the planner did.
-        let mut missing = dataset.fragment_bitmap().as_ref().clone();
-        for covered in verified.values() {
-            missing -= covered;
-        }
-        let fragments = dataset
-            .fragments()
-            .iter()
-            .filter(|fragment| missing.contains(fragment.id as u32))
-            .cloned()
-            .collect::<Vec<_>>();
-        (Cow::Owned(fragments), missing)
-    } else {
-        (
-            Cow::Borrowed(unindexed),
-            unindexed
-                .iter()
-                .map(|fragment| fragment.id as u32)
-                .collect(),
-        )
-    };
+    let (verified_fts_coverage, unindexed_rows, base_unindexed_bitmap) =
+        if let Some(verified) = plain_fts_coverage {
+            // Use the execution snapshot's proof for both paths. A distributed
+            // worker may have access to less history than the planner did.
+            let fragments = verified.missing_fragments(&dataset);
+            (
+                Some(verified.copyable),
+                Cow::Owned(fragments),
+                verified.missing,
+            )
+        } else {
+            (
+                None,
+                Cow::Borrowed(unindexed),
+                unindexed
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect(),
+            )
+        };
     let unindexed = unindexed_rows.as_ref();
     // Even append must replace an old segment that still claims a fragment
     // being rebuilt. Otherwise the two claims overlap in the commit.
