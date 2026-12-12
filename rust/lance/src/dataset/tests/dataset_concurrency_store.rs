@@ -273,6 +273,8 @@ async fn registered_base_reads_from_the_writer_store(
         "append",
         "first_append",
         "staged",
+        "override_append",
+        "override_staged",
         "merge",
         "block_size",
         "add_base",
@@ -288,7 +290,8 @@ async fn registered_base_reads_from_the_writer_store(
     let data = record_batch!(("id", Int32, [1, 2])).unwrap();
     let base = "memory:///secondary";
     let session = Arc::new(crate::session::Session::default());
-    let first_use = matches!(change, "first_append" | "staged" | "merge");
+    let explicit = matches!(change, "override_append" | "override_staged");
+    let first_use = explicit || matches!(change, "first_append" | "staged" | "merge");
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(data.clone())], data.schema()),
         "memory:///primary",
@@ -315,17 +318,26 @@ async fn registered_base_reads_from_the_writer_store(
         // The first write must be readable without the writer's store map.
         let dataset = Arc::new(dataset);
         let next = record_batch!(("id", Int32, [3, 4])).unwrap();
+        let primary = dataset.store_params().cloned().unwrap_or_default();
+        let bindings = explicit.then(|| HashMap::from([(base.into(), primary.clone())]));
         let params = WriteParams {
             mode: WriteMode::Append,
             target_bases: Some(vec![1]),
             session: Some(session.clone()),
+            base_store_params: bindings.clone(),
             ..Default::default()
         };
         let insert = InsertBuilder::new(dataset.clone()).with_params(&params);
         let committed = match change {
-            "staged" => {
+            "staged" | "override_staged" => {
                 let txn = insert.execute_uncommitted(vec![next]).await.unwrap();
-                Arc::new(CommitBuilder::new(dataset).execute(txn).await.unwrap())
+                Arc::new(
+                    CommitBuilder::new(dataset)
+                        .with_base_store_params(bindings)
+                        .execute(txn)
+                        .await
+                        .unwrap(),
+                )
             }
             "merge" => {
                 let reader = RecordBatchIterator::new([Ok(next)], data.schema());
@@ -344,12 +356,20 @@ async fn registered_base_reads_from_the_writer_store(
         };
         let reopened = DatasetBuilder::from_uri("memory:///primary")
             .with_session(session)
-            .with_store_params(committed.store_params().cloned().unwrap_or_default())
-            .with_base_store_params(base, ObjectStoreParams::default())
+            .with_store_params(primary.clone())
+            .with_base_store_params(
+                base,
+                if explicit {
+                    primary
+                } else {
+                    ObjectStoreParams::default()
+                },
+            )
             .load()
             .await
             .unwrap();
         let expected = record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+        assert_eq!(committed.base_grant_origins().contains_key(base), !explicit);
         assert_eq!(reopened.scan().try_into_batch().await.unwrap(), expected);
         assert_eq!(committed.scan().try_into_batch().await.unwrap(), expected);
         return;

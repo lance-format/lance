@@ -405,6 +405,18 @@ impl<'a> InsertBuilder<'a> {
         .await?;
 
         if let Some(targets) = &mut target_base_info {
+            // Resolve memory targets against the same grants as the committed
+            // snapshot. A writer can replace an inherited grant for a base.
+            if let CommitDestination::Table(table) = &mut context.dest
+                && let Some(bindings) = &context.params.base_store_params
+                && targets
+                    .iter()
+                    .any(|target| target.object_store.is_ephemeral_memory())
+            {
+                Arc::make_mut(table)
+                    .state
+                    .merge_base_store_params(bindings.clone());
+            }
             TargetBaseInfo::bind_memory_stores(targets, context.dest.table().map(Table::view))
                 .await?;
         }
