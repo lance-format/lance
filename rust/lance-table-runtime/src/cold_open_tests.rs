@@ -397,8 +397,12 @@ async fn write_indexed_manifest(
 }
 
 #[rstest::rstest]
+#[case::route("route", ["aa", "bb"])]
+#[case::expiration("expires_at_millis", ["2000000000000", "2100000000000"])]
 #[tokio::test]
 async fn shared_session_reads_the_manifest_and_indices_of_each_route(
+    #[case] option: &str,
+    #[case] values: [&str; 2],
     #[values(false, true)] strip_etag: bool,
 ) {
     let uri = "memory:///tables/one";
@@ -407,10 +411,10 @@ async fn shared_session_reads_the_manifest_and_indices_of_each_route(
     let session = private_session(1 << 20, 1 << 20);
     let builder = builder_with_counter(uri, &counters, session, None).with_version(1);
     let mut fixtures = Vec::new();
-    for route in ["aa", "bb"] {
+    for (route, value) in ["aa", "bb"].into_iter().zip(values) {
         let builder = builder
             .clone()
-            .with_storage_options(HashMap::from([("route".into(), route.into())]));
+            .with_storage_options(HashMap::from([(option.into(), value.into())]));
         let (store, base, _) = builder.clone().build_object_store().await.unwrap();
         let (_, _, index) = write_indexed_manifest(&store, &base, 0, route).await;
         fixtures.push((builder, store, route, index));

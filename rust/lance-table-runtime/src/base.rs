@@ -244,12 +244,33 @@ impl TableState {
         }
     }
 
-    pub(crate) fn merge_base_store_params(&mut self, params: HashMap<String, ObjectStoreParams>) {
+    /// Add read grants and invalidate stores whose binding changed.
+    #[doc(hidden)]
+    pub fn merge_base_store_params(&mut self, params: HashMap<String, ObjectStoreParams>) {
         if !params.is_empty() {
-            Arc::make_mut(self.base_store_params.get_or_insert_with(Default::default))
-                .extend(params);
-            self.clear_base_object_stores();
+            let mut bindings = self.base_store_params.take().unwrap_or_default();
+            let previous = bindings.clone();
+            Arc::make_mut(&mut bindings).extend(params);
+            self.retain_memory_base_stores(|uri| {
+                matches!(
+                    (matching_base_params(uri, Some(&previous)), matching_base_params(uri, Some(&bindings))),
+                    (Ok(Some(old)), Ok(Some(new))) if old == new
+                )
+            });
+            self.base_store_params = Some(bindings);
         }
+    }
+
+    // Native memory stores own their data. Invalidating a cached store would
+    // drop the files themselves. Access still goes through base_binding.
+    pub(crate) fn retain_memory_base_stores(&mut self, keep: impl Fn(&str) -> bool) {
+        let mut stores = HashMap::new();
+        for (uri, cell) in self.base_object_stores.lock().unwrap().iter() {
+            if cell.get().is_some_and(|store| store.is_ephemeral_memory()) && keep(uri) {
+                stores.insert(uri.clone(), cell.clone());
+            }
+        }
+        self.base_object_stores = Arc::new(std::sync::Mutex::new(stores));
     }
 
     /// Discard resolved additional stores when their scope or bindings change.

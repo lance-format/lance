@@ -2188,7 +2188,7 @@ def _open_managed_dataset(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "operation", ["write", "commit", "batch", "legacy", "explicit"]
+    "operation", ["write", "commit", "batch", "legacy", "explicit", "override", "flag"]
 )
 def test_pickled_write_result_keeps_managed_retention(tmp_path, operation, monkeypatch):
     client = lance.namespace.DirectoryNamespace(
@@ -2220,15 +2220,35 @@ def test_pickled_write_result_keeps_managed_retention(tmp_path, operation, monke
     elif operation in ("write", "legacy"):
         result = lance.write_dataset(data, source, mode="append")
     else:
+        if operation == "override":
+            source = lance.LanceDataset(
+                source.uri,
+                namespace_client=CustomNamespace(client),
+                table_id=table_id,
+                storage_options={"read_option": "original"},
+                base_store_params={base: {}},
+            )
+            expected = {}
         fragments = lance.fragment.write_fragments(data, source)
         txn = lance.Transaction(source.version, lance.LanceOperation.Append(fragments))
-        if operation == "commit":
-            result = lance.LanceDataset.commit(source, txn)
+        if operation == "override":
+            result = lance.LanceDataset.commit(
+                source,
+                txn,
+                namespace_client=CustomNamespace(client),
+                table_id=table_id,
+                namespace_client_managed_versioning=True,
+            )
+        elif operation in ("commit", "flag"):
+            result = lance.LanceDataset.commit(
+                source, txn, namespace_client_managed_versioning=operation == "flag"
+            )
         else:
             result = lance.LanceDataset.commit_batch(source, [txn])["dataset"]
 
     restored = pickle.loads(pickle.dumps(result))
     assert restored._table_id == table_id
+    assert restored._namespace_client_managed_versioning
     assert restored.to_table()["a"].to_pylist() == [1, 2, 3]
     assert restored._ds._base_grant_origins() == expected
     namespace = restored._namespace_client
@@ -2237,9 +2257,17 @@ def test_pickled_write_result_keeps_managed_retention(tmp_path, operation, monke
 
     def list_tags(request):
         requests.append(request.id)
+        if operation == "override":
+            return {"tags": {"pin": {"version": 1, "manifestSize": 0}}}
         return {"tags": {}}
 
     monkeypatch.setattr(namespace, "list_table_tags", list_tags)
+    if operation == "override":
+        assert restored._storage_options == {"read_option": "original"}
+        restored.cleanup_old_versions(versions=[1], error_if_tagged_old_versions=False)
+        assert restored.checkout_version(1).to_table()["a"].to_pylist() == [1, 2]
+        assert requests == [table_id]
+        return
     restored.explain_cleanup_old_versions(versions=[1])
     assert requests == [table_id]
 

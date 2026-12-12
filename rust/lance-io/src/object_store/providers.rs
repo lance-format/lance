@@ -524,7 +524,8 @@ impl ObjectStoreRegistry {
         } else {
             provider.new_store(base_path, params).await?
         };
-        if let Some(accessor) = params.storage_options_accessor.as_ref()
+        if store.cache_binding.is_none()
+            && let Some(accessor) = params.storage_options_accessor.as_ref()
             && (accessor.has_provider()
                 || params
                     .storage_options()

@@ -2299,17 +2299,8 @@ impl Dataset {
             );
         }
 
-        if !config.base_store_params.is_empty() {
-            let mut base_store_params = ds
-                .table_state
-                .base_store_params
-                .as_deref()
-                .cloned()
-                .unwrap_or_default();
-            base_store_params.extend(config.base_store_params);
-            ds.table_state.base_store_params = Some(Arc::new(base_store_params));
-            ds.table_state.clear_base_object_stores();
-        }
+        ds.table_state
+            .merge_base_store_params(config.base_store_params);
 
         if let Some(allow) = config.allow_external_blob_outside_bases {
             ds.table_state.allow_external_blob_outside_bases = allow;

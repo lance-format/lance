@@ -266,6 +266,7 @@ async fn test_add_bases() {
 #[tokio::test]
 async fn registered_base_reads_from_the_writer_store(
     #[case] options: Option<HashMap<String, String>>,
+    #[values("append", "block_size", "add_base")] change: &str,
 ) {
     use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
 
@@ -303,6 +304,23 @@ async fn registered_base_reads_from_the_writer_store(
         )
         .await
         .unwrap();
+    let dataset = match change {
+        "block_size" => dataset
+            .reconfigure(crate::dataset::DatasetRuntimeConfig {
+                block_size: Some(65536),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        "add_base" => Arc::new(dataset)
+            .add_bases(
+                vec![BasePath::new(0, "memory:///other".into(), None, true)],
+                None,
+            )
+            .await
+            .unwrap(),
+        _ => dataset,
+    };
     // Read the old snapshot first so the latest scan cannot warm the cache.
     let original = dataset.checkout_version(1).await.unwrap();
     assert_eq!(original.scan().try_into_batch().await.unwrap(), data);

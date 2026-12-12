@@ -59,7 +59,12 @@ impl MemoryStoreProvider {
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for MemoryStoreProvider {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        self.new_store_with_backend(&base_path, params, Arc::new(InMemory::new()))
+        let mut store =
+            self.new_store_with_backend(&base_path, params, Arc::new(InMemory::new()))?;
+        // Each allocation owns a different set of objects, even if its URI
+        // and all non-credential options match a previous allocation.
+        store.cache_binding = Some(uuid::Uuid::new_v4());
+        Ok(store)
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {

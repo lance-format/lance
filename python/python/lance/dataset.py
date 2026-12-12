@@ -5403,14 +5403,23 @@ class LanceDataset(pa.dataset.Dataset):
 
     def _inherit_namespace_binding(self, source: Optional[LanceDataset]) -> None:
         # A commit to a Dataset returns a new snapshot of the same bound store.
-        if source is not None and source._namespace_client is not None:
+        if source is None:
+            return
+        self._storage_options = source._storage_options
+        self._namespace_override_keys = source._namespace_override_keys
+        # An explicit managed commit installs its own handler on the result.
+        if (
+            self._namespace_client_managed_versioning
+            and self._namespace_client is not None
+            and self._table_id is not None
+        ):
+            return
+        if source._namespace_client is not None:
             self._namespace_client = source._namespace_client
             self._table_id = source._table_id
             self._namespace_client_managed_versioning = (
                 source._namespace_client_managed_versioning
             )
-            self._storage_options = source._storage_options
-            self._namespace_override_keys = source._namespace_override_keys
 
     @staticmethod
     def _validate_commit_lock(

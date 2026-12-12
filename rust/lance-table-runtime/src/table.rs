@@ -170,8 +170,12 @@ impl TableState {
         let cache_key = self.object_store.dataset_cache_key(&self.uri);
         self.index_cache = session.index_cache().with_key_prefix(&cache_key);
         self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&cache_key));
+        if Arc::ptr_eq(&self.session.store_registry(), &session.store_registry()) {
+            self.retain_memory_base_stores(|_| true);
+        } else {
+            self.clear_base_object_stores();
+        }
         self.session = session;
-        self.clear_base_object_stores();
         self.clear_loaded_index_metadata();
     }
 
@@ -232,7 +236,7 @@ impl TableState {
 
     fn update_fragment_and_base_state(&mut self, current: &Manifest, new: &Arc<Manifest>) {
         if new.base_paths != current.base_paths {
-            self.clear_base_object_stores();
+            self.retain_memory_base_stores(|_| true);
         }
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
         self.snapshot_manifest = Some(Arc::downgrade(new));
@@ -542,9 +546,7 @@ impl<'a> TableView<'a> {
         .await?;
         // This checkout uses the same session and grants. Reopening a native
         // memory base with its read options could allocate an empty backend.
-        if table.manifest.base_paths == self.manifest.base_paths {
-            table.state.base_object_stores = self.state.base_object_stores.clone();
-        }
+        table.state.base_object_stores = self.state.base_object_stores.clone();
         Ok(table)
     }
 
