@@ -33,6 +33,10 @@
 //! the process, so it may only call immutable functions: a call to `now()` or
 //! `random()` is rejected when the query is planned.
 //!
+//! `all_elements(list, predicate)` is the universal counterpart: it is TRUE when
+//! every element satisfies the predicate, with the same three-valued logic, so
+//! the empty list is TRUE.
+//!
 //! `filter_elements(list, 'predicate')` uses the same predicate rules, returning
 //! only elements for which it is TRUE, in their original order. NULL lists stay
 //! NULL; empty lists stay empty. List and LargeList preserve their item field;
@@ -74,6 +78,8 @@ pub use lambda::rewrite_element_lambdas;
 pub const ANY_ELEMENT: &str = "any_element";
 
 const FILTER_ELEMENTS: &str = "filter_elements";
+
+const ALL_ELEMENTS: &str = "all_elements";
 
 /// Compiled predicates kept per process; the cache is cleared when it is full.
 const MAX_COMPILED: usize = 1024;
@@ -403,6 +409,135 @@ impl ScalarUDFImpl for AnyElement {
 /// The `any_element` function, registered by [`super::register_functions`].
 pub fn any_element_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(AnyElement::default())
+}
+
+/// Evaluate `predicate` on every element of `list` and fold the element
+/// results into one value per list, in SQL three-valued logic.
+fn all_elements<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> DFResult<BooleanArray> {
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let elements = list.values().slice(start, end - start);
+    let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
+    let mut out = BooleanBuilder::with_capacity(list.len());
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            out.append_null();
+            continue;
+        }
+        let (first, last) = (
+            offsets[row].as_usize() - start,
+            offsets[row + 1].as_usize() - start,
+        );
+        let mut is_unknown = false;
+        let mut is_false = false;
+        for element in first..last {
+            if matched.is_null(element) {
+                is_unknown = true;
+            } else if !matched.value(element) {
+                is_false = true;
+                break;
+            }
+        }
+        out.append_option(if is_false {
+            Some(false)
+        } else if is_unknown {
+            None
+        } else {
+            Some(true)
+        });
+    }
+    Ok(out.finish())
+}
+
+/// `all_elements(list, predicate)`; the universal counterpart of
+/// [`any_element`](AnyElement).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct AllElements {
+    signature: Signature,
+}
+
+impl Default for AllElements {
+    fn default() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for AllElements {
+    fn name(&self) -> &str {
+        ALL_ELEMENTS
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        let [list, predicate] = arg_types else {
+            return plan_err!("{ALL_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        if let Err(err) = element_schema(list, ALL_ELEMENTS) {
+            return plan_err!("{err}");
+        }
+        if !matches!(
+            predicate,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return plan_err!(
+                "{ALL_ELEMENTS}: the predicate must be a string literal, got {predicate}"
+            );
+        }
+        Ok(DataType::Boolean)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        let [list, predicate] = args.arg_fields else {
+            return plan_err!("{ALL_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        let return_type =
+            self.return_type(&[list.data_type().clone(), predicate.data_type().clone()])?;
+        if let Some(Some(literal)) = args.scalar_arguments.get(1) {
+            let Some(predicate) = predicate_str(literal) else {
+                return plan_err!(
+                    "{ALL_ELEMENTS}: the predicate must be a non-null string literal"
+                );
+            };
+            compile(predicate, list.data_type(), ALL_ELEMENTS).map_err(DataFusionError::from)?;
+        }
+        Ok(Arc::new(Field::new(ALL_ELEMENTS, return_type, true)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let [list, predicate] = args.args.as_slice() else {
+            return exec_err!("{ALL_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        let ColumnarValue::Scalar(predicate) = predicate else {
+            return exec_err!("{ALL_ELEMENTS}: the predicate must be a non-null string literal");
+        };
+        let Some(predicate) = predicate_str(predicate) else {
+            return exec_err!("{ALL_ELEMENTS}: the predicate must be a non-null string literal");
+        };
+        let list = list.to_array(args.number_rows)?;
+        let (schema, physical) =
+            compile(predicate, list.data_type(), ALL_ELEMENTS).map_err(DataFusionError::from)?;
+        let result = match list.data_type() {
+            DataType::List(_) => all_elements(list.as_list::<i32>(), &schema, &physical)?,
+            DataType::LargeList(_) => all_elements(list.as_list::<i64>(), &schema, &physical)?,
+            other => return exec_err!("{ALL_ELEMENTS} needs a list<struct> column, got {other}"),
+        };
+        Ok(ColumnarValue::Array(Arc::new(result)))
+    }
+}
+
+/// The `all_elements` function, registered by [`super::register_functions`].
+pub(super) fn all_elements_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(AllElements::default())
 }
 
 /// Filtering changes the length of each row, so fixed-size lists return List.
@@ -943,6 +1078,32 @@ mod tests {
             eval(&format!("{Q1} AND width > 1920"), is_large),
             BooleanArray::from(vec![F, F, F, N, T, F, F, F, T])
         );
+    }
+
+    const Q_ALL: &str = "all_elements(detections, 'label = ''car'' AND confidence > 0.9')";
+
+    #[rstest]
+    #[case::list(false)]
+    #[case::large_list(true)]
+    fn test_all_elements_semantics_and_nulls(#[case] is_large: bool) {
+        // Empty lists are vacuously TRUE, a NULL element keeps the result
+        // unknown when no element is FALSE, and a FALSE element decides FALSE.
+        assert_eq!(
+            eval(Q_ALL, is_large),
+            BooleanArray::from(vec![F, T, T, N, N, N, N, F, F])
+        );
+        // NULL AND FALSE is FALSE: rows 5 and 6 are narrow.
+        assert_eq!(
+            eval(&format!("{Q_ALL} AND width > 1920"), is_large),
+            BooleanArray::from(vec![F, F, T, N, N, F, F, F, F])
+        );
+    }
+
+    /// The lambda form plans to the same `all_elements` call.
+    #[rstest]
+    fn test_all_elements_lambda_form() {
+        let lambda = "array_all_match(detections, d -> d.label = 'car' AND d.confidence > 0.9)";
+        assert_eq!(eval(lambda, false), eval(Q_ALL, false));
     }
 
     /// The lambda form plans to the same `any_element` call, so it gets the
