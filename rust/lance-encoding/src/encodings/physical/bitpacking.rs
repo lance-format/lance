@@ -379,14 +379,7 @@ impl InlineBitpacking {
                 bits_per_value
             ),
         };
-        (
-            compressed,
-            EncodingUtils::inline_bitpacking(
-                bits_per_value,
-                // TODO: Could potentially compress the data here
-                None,
-            ),
-        )
+        (compressed, EncodingUtils::inline_bitpacking(bits_per_value))
     }
 
     #[inline]
@@ -924,7 +917,7 @@ impl BlockCompressor for InlineBitpacking {
             })?;
         Ok((
             Some(payload),
-            EncodingUtils::inline_bitpacking(self.uncompressed_bit_width, None),
+            EncodingUtils::inline_bitpacking(self.uncompressed_bit_width),
         ))
     }
 }

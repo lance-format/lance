@@ -417,11 +417,10 @@ pub(super) fn validate_page(
                             levels.bits_repetition as u8,
                             levels.bits_definition as u8,
                         );
-                        let expected = v
-                            .num_items
+                        let expected = u64::from(v.num_items)
                             .checked_mul(parser.bytes_per_word() as u64)
                             .and_then(|controls| {
-                                v.num_visible_items
+                                u64::from(v.num_visible_items)
                                     .checked_mul(u64::from(bits / 8))?
                                     .checked_add(controls)
                             })
@@ -1084,9 +1083,9 @@ mod tests {
                 EncodingUtils::constant(Some(vec![4_u8].into())),
                 0,
             ),
-            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64, None), 64),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64), 64),
             EncodingUtils::packed_struct_field_fixed(
-                EncodingUtils::variable(EncodingUtils::range(32, 0, 16), None),
+                EncodingUtils::variable(EncodingUtils::range(32, 0, 16)),
                 128,
             ),
         ]);
@@ -1220,7 +1219,7 @@ mod tests {
                                 meaning:
                                     pb23::sparse_validity_set::Meaning::SparseValidityValidPositions
                                         as i32,
-                                positions: Some(EncodingUtils::flat(64, None)),
+                                positions: Some(EncodingUtils::flat(64)),
                                 num_positions: 2,
                             },
                         )),

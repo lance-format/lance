@@ -568,8 +568,8 @@ impl IntegerMiniBlockCompressor {
                     .iter()
                     .map(|&width| word_bytes as u64 + InlineBitpacking::min_size_bytes(width)),
             );
-            let flat_encoding = EncodingUtils::flat(bits, None);
-            let inline_encoding = EncodingUtils::inline_bitpacking(bits, None);
+            let flat_encoding = EncodingUtils::flat(bits);
+            let inline_encoding = EncodingUtils::inline_bitpacking(bits);
 
             // Identical partitions share the chunk headers, level buffers and index
             // sizes. Compare value bytes before file-buffer alignment because the
@@ -1535,7 +1535,7 @@ mod tests {
                     }],
                     num_values: page.num_values(),
                 },
-                EncodingUtils::flat(64, None),
+                EncodingUtils::flat(64),
             ))
         }
     }
@@ -1600,7 +1600,7 @@ mod tests {
         assert_eq!(partitions[0], integer_counts);
         if fallback_wins {
             assert_eq!(partitions[1], vec![num_values]);
-            assert_eq!(encoding, EncodingUtils::flat(64, None));
+            assert_eq!(encoding, EncodingUtils::flat(64));
         } else {
             assert!(
                 matches!(

@@ -536,7 +536,7 @@ mod tests {
             !matches!(
                 top_level_codec(&encoding),
                 Compression::IntegerBitpacking(_)
-            ) && format!("{encoding:?}").contains("CompressionAlgorithmZstd"),
+            ) && format!("{encoding:?}").contains("scheme: Zstd"),
             "{encoding:?}"
         );
     }

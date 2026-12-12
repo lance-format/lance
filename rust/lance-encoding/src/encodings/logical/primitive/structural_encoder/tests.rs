@@ -322,10 +322,8 @@ async fn test_large_dictionary_general_compression() {
                         // Verify it's using LZ4 or Zstd
                         let compression = general.compression.as_ref().unwrap();
                         assert!(
-                            compression.scheme()
-                                == metadata::CompressionScheme::CompressionAlgorithmLz4
-                                || compression.scheme()
-                                    == metadata::CompressionScheme::CompressionAlgorithmZstd,
+                            compression.scheme() == metadata::CompressionScheme::Lz4
+                                || compression.scheme() == metadata::CompressionScheme::Zstd,
                             "Expected LZ4 or Zstd compression for large dictionary"
                         );
                     }
@@ -416,10 +414,7 @@ async fn test_dict_values_general_compression_default_lz4_for_variable_dict_valu
         panic!("Expected General compression for dictionary values");
     };
     let compression = general.compression.as_ref().unwrap();
-    assert_eq!(
-        compression.scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmLz4
-    );
+    assert_eq!(compression.scheme(), metadata::CompressionScheme::Lz4);
 }
 
 #[tokio::test]
@@ -430,10 +425,7 @@ async fn test_dict_values_general_compression_default_lz4_for_fixed_dict_values(
         panic!("Expected General compression for dictionary values");
     };
     let compression = general.compression.as_ref().unwrap();
-    assert_eq!(
-        compression.scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmLz4
-    );
+    assert_eq!(compression.scheme(), metadata::CompressionScheme::Lz4);
 }
 
 #[tokio::test]
@@ -449,10 +441,7 @@ async fn test_dict_values_general_compression_zstd() {
         panic!("Expected General compression for dictionary values");
     };
     let compression = general.compression.as_ref().unwrap();
-    assert_eq!(
-        compression.scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmZstd
-    );
+    assert_eq!(compression.scheme(), metadata::CompressionScheme::Zstd);
 }
 
 #[tokio::test]
@@ -3342,9 +3331,9 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
         Some(Compression::ByteStreamSplit(_))
     ));
     let expected_scheme = if compression == "zstd" {
-        metadata::CompressionScheme::CompressionAlgorithmZstd
+        metadata::CompressionScheme::Zstd
     } else {
-        metadata::CompressionScheme::CompressionAlgorithmLz4
+        metadata::CompressionScheme::Lz4
     };
     assert_eq!(
         general.compression.as_ref().unwrap().scheme,

@@ -787,8 +787,7 @@ async fn test_ivf_sq_and_ivf_flat_default_colocation_single_get_and_parity() {
                             matches!(
                                 g.values.as_deref().and_then(|v| v.compression.as_ref()),
                                 Some(Compression::ByteStreamSplit(_))
-                            ) && g.compression.as_ref().unwrap().scheme()
-                                == CompressionScheme::CompressionAlgorithmLz4
+                            ) && g.compression.as_ref().unwrap().scheme() == CompressionScheme::Lz4
                         }
                         Some(Compression::ShiftedBitpacking(s)) => {
                             s.compressed_bits_per_value < s.uncompressed_bits_per_value

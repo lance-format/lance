@@ -8715,7 +8715,7 @@ mod tests {
         };
         assert_eq!(
             compression.compression.as_ref().unwrap().scheme(),
-            metadata::CompressionScheme::CompressionAlgorithmZstd
+            metadata::CompressionScheme::Zstd
         );
         assert!(pages[0].buffer_offsets_and_sizes[1].1 < target / 4);
 

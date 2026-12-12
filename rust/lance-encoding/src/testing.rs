@@ -1053,13 +1053,8 @@ fn tag(e: &Compression) -> &'static str {
 
 /// Returns any buffer outputs of this encoding
 fn buffer(c: &Compression) -> Option<Vec<&BufferCompression>> {
-    use Compression::*;
-
     match c {
-        Flat(f) => f.data.as_ref().map(|b| vec![b]),
-        Variable(v) => v.values.as_ref().map(|b| vec![b]),
-        InlineBitpacking(i) => i.values.as_ref().map(|b| vec![b]),
-        General(g) => g.compression.as_ref().map(|c| vec![c]),
+        Compression::General(g) => g.compression.as_ref().map(|c| vec![c]),
         _ => None,
     }
 }

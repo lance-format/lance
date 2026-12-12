@@ -4424,7 +4424,7 @@ pub(super) mod tests {
             bits_rep: 200,
             bits_def: 100,
             details: Some(metadata::full_zip_layout::Details::BitsPerValue(32)),
-            value_compression: Some(EncodingUtils::flat(32, None)),
+            value_compression: Some(EncodingUtils::flat(32)),
             ..Default::default()
         };
         let error = FullZipScheduler::try_new(

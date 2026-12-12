@@ -733,8 +733,8 @@ impl RleEncoder {
             }
         };
         let encoding = EncodingUtils::rle(
-            EncodingUtils::flat(data.bits_per_value, None),
-            EncodingUtils::flat(self.run_length_width.bits_per_value(), None),
+            EncodingUtils::flat(data.bits_per_value),
+            EncodingUtils::flat(self.run_length_width.bits_per_value()),
         );
         Ok((compressed, encoding))
     }
@@ -1086,7 +1086,7 @@ impl RleEncoder {
         bits_per_value: u64,
     ) -> RleChildCandidate {
         RleChildCandidate {
-            encoding: EncodingUtils::flat(bits_per_value, None),
+            encoding: EncodingUtils::flat(bits_per_value),
             data: buffers[buffer_index].clone(),
             chunk_sizes: chunks
                 .iter()
@@ -1153,8 +1153,7 @@ impl RleEncoder {
             return Ok(None);
         }
 
-        let encoding =
-            EncodingUtils::wrapped(compression, EncodingUtils::flat(bits_per_value, None))?;
+        let encoding = EncodingUtils::wrapped(compression, EncodingUtils::flat(bits_per_value))?;
         Ok(Some(
             RleChildCandidate {
                 encoding,
@@ -1483,8 +1482,8 @@ impl MiniBlockCompressor for RleEncoder {
                         num_values,
                     };
                     let encoding = EncodingUtils::rle(
-                        EncodingUtils::flat(bits_per_value, None),
-                        EncodingUtils::flat(self.run_length_width.bits_per_value(), None),
+                        EncodingUtils::flat(bits_per_value),
+                        EncodingUtils::flat(self.run_length_width.bits_per_value()),
                     );
                     return Ok((compressed, encoding));
                 }
@@ -1553,8 +1552,8 @@ impl BlockCompressor for RleEncoder {
                 Ok((
                     Some(LanceBuffer::from(combined)),
                     EncodingUtils::rle(
-                        EncodingUtils::flat(bits_per_value, None),
-                        EncodingUtils::flat(self.run_length_width.bits_per_value(), None),
+                        EncodingUtils::flat(bits_per_value),
+                        EncodingUtils::flat(self.run_length_width.bits_per_value()),
                     ),
                 ))
             }
@@ -3445,8 +3444,8 @@ mod tests {
         compressed_frame.extend_from_slice(lengths.as_ref());
 
         let encoding = EncodingUtils::rle(
-            EncodingUtils::wrapped(compression, EncodingUtils::flat(16, None)).unwrap(),
-            EncodingUtils::flat(8, None),
+            EncodingUtils::wrapped(compression, EncodingUtils::flat(16)).unwrap(),
+            EncodingUtils::flat(8),
         );
         let decompressor = create_rle_decompressor(
             expect_rle(&encoding),
@@ -3683,7 +3682,7 @@ mod tests {
                 .0
                 .unwrap();
         let encoding = EncodingUtils::rle(
-            EncodingUtils::flat(32, None),
+            EncodingUtils::flat(32),
             EncodingUtils::out_of_line_bitpacking(8, 3),
         );
 

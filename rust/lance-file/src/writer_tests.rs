@@ -379,9 +379,9 @@ mod tests {
                 panic!("expected {codec} compression, got {encoding:?}");
             };
             let expected_scheme = if codec == "zstd" {
-                metadata::CompressionScheme::CompressionAlgorithmZstd
+                metadata::CompressionScheme::Zstd
             } else {
-                metadata::CompressionScheme::CompressionAlgorithmLz4
+                metadata::CompressionScheme::Lz4
             };
             assert_eq!(
                 general.compression.as_ref().unwrap().scheme,
@@ -701,7 +701,7 @@ mod tests {
             };
             assert_eq!(
                 general.compression.as_ref().unwrap().scheme,
-                metadata::CompressionScheme::CompressionAlgorithmZstd as i32
+                metadata::CompressionScheme::Zstd as i32
             );
         }
         for page in columns[1].page_infos.iter() {
@@ -1268,8 +1268,7 @@ mod tests {
         (leaf, chunked)
     }
 
-    const LZ4_SPLIT: FloatLeaf =
-        FloatLeaf::Split(metadata::CompressionScheme::CompressionAlgorithmLz4);
+    const LZ4_SPLIT: FloatLeaf = FloatLeaf::Split(metadata::CompressionScheme::Lz4);
 
     /// Lance 2.3 stores trailing-zero float tensors (such as widened f16/bf16
     /// embeddings) with lossless ShiftedBitpacking by default, and stores other
@@ -1310,7 +1309,7 @@ mod tests {
         64,
         &[(COMPRESSION_META_KEY, "zstd"), (BSS_META_KEY, "on")],
         false,
-        FloatLeaf::Split(metadata::CompressionScheme::CompressionAlgorithmZstd)
+        FloatLeaf::Split(metadata::CompressionScheme::Zstd)
     )]
     #[case::sparse_nulls(FloatTensor::NarrowExponent, 1024, 64, &[], true, FloatLeaf::Flat)]
     #[tokio::test]
@@ -4010,8 +4009,13 @@ mod tests {
         let pages = &file_reader.metadata().column_metadatas[0].pages;
         assert_eq!(pages.len(), 1);
         let encoding = describe_encoding(&pages[0]);
+        let expected_scheme = if version == ConcreteFileVersion::V2_3 {
+            "scheme: Zstd"
+        } else {
+            "CompressionAlgorithmZstd"
+        };
         assert_eq!(
-            encoding.contains("CompressionAlgorithmZstd"),
+            encoding.contains(expected_scheme),
             compressible,
             "{encoding}"
         );

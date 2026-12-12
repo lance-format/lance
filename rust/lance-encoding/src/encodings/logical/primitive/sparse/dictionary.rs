@@ -39,7 +39,6 @@ pub(in crate::encodings::logical::primitive) fn validate(
         .as_ref()
         .ok_or_else(|| Error::invalid_input("Indexed values are missing dictionary items"))?;
     if items.num_items == 0
-        || items.num_items > u32::MAX as u64
         || items.num_items != items.num_visible_items
         || items.levels.is_some()
         || !matches!(
@@ -177,7 +176,7 @@ impl IndexedScheduler {
                 "Dictionary index payload does not match its codec",
             ));
         }
-        let count = item_layout.num_items + 1;
+        let count = u64::from(item_layout.num_items) + 1;
         if !buffers[2].1.is_multiple_of(count) || ![1, 2, 4, 8].contains(&(buffers[2].1 / count)) {
             return Err(Error::invalid_input(
                 "Dictionary item offset buffer has an invalid length",
@@ -186,7 +185,7 @@ impl IndexedScheduler {
         let mut items = FullZipScheduler::try_new(
             &buffers[1..],
             priority,
-            item_layout.num_items,
+            u64::from(item_layout.num_items),
             &item_layout.full_zip(vec![metadata::RepDefLayer::RepdefAllValidItem as i32], None)?,
             decompressors,
         )?;
@@ -195,7 +194,7 @@ impl IndexedScheduler {
             indices: Arc::from(create_fixed_width_block_decompressor(index_encoding, 32)?),
             index_range: checked_buffer_range(buffers[0].0, buffers[0].1, "dictionary indices")?,
             slots,
-            num_items: item_layout.num_items,
+            num_items: u64::from(item_layout.num_items),
             items,
             state: None,
             cache: None,

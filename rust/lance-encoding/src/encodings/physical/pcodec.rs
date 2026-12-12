@@ -97,7 +97,7 @@ impl MiniBlockCompressor for PcodecMiniBlockEncoder {
             ));
         }
         let (values, data) = match page {
-            DataBlock::FixedWidth(data) => (EncodingUtils::flat(data.bits_per_value, None), data),
+            DataBlock::FixedWidth(data) => (EncodingUtils::flat(data.bits_per_value), data),
             DataBlock::FixedSizeList(fsl) => {
                 let values = ValueEncoder::fsl_to_encoding(&fsl);
                 let data = fsl.try_into_flat().ok_or_else(|| {
@@ -198,15 +198,10 @@ impl ValueShape {
         loop {
             match encoding.compression.as_ref() {
                 Some(Compression::Flat(flat)) => {
-                    if !matches!(flat.bits_per_value, 16 | 32 | 64) || flat.data.is_some() {
+                    if !matches!(flat.bits_per_value, 16 | 32 | 64) {
                         return Err(Error::invalid_input(format!(
-                            "pcodec requires plain 16, 32 or 64-bit Flat items, got {} bits{}",
+                            "pcodec requires plain 16, 32 or 64-bit Flat items, got {} bits",
                             flat.bits_per_value,
-                            if flat.data.is_some() {
-                                " with buffer compression"
-                            } else {
-                                ""
-                            }
                         )));
                     }
                     return Ok(Self {
@@ -538,8 +533,8 @@ mod tests {
     #[test]
     fn test_rejects_unsupported_descriptors() {
         let nullable_items =
-            EncodingUtils::pcodec(EncodingUtils::fsl(3, true, EncodingUtils::flat(32, None)));
-        let byte_items = EncodingUtils::pcodec(EncodingUtils::flat(8, None));
+            EncodingUtils::pcodec(EncodingUtils::fsl(3, true, EncodingUtils::flat(32)));
+        let byte_items = EncodingUtils::pcodec(EncodingUtils::flat(8));
         for encoding in [nullable_items, byte_items] {
             let Some(Compression::Pcodec(description)) = encoding.compression.as_ref() else {
                 unreachable!()

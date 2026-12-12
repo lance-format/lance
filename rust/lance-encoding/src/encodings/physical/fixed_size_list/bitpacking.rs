@@ -203,10 +203,7 @@ impl FixedSizeListValues<'_> {
             .collect::<Option<Vec<_>>>()?;
         Some(InlineListPlan {
             chunks,
-            encoding: self.encoding(EncodingUtils::inline_bitpacking(
-                self.leaf.bits_per_value,
-                None,
-            )),
+            encoding: self.encoding(EncodingUtils::inline_bitpacking(self.leaf.bits_per_value)),
             widths,
             leaf_bytes,
             rows_per_chunk,

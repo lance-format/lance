@@ -142,7 +142,7 @@ impl PackedStructFixedWidthMiniBlockDecompressor {
                 sum.checked_add(width)
                     .ok_or_else(|| Error::invalid_input("PackedStruct bit width sum overflows"))
             })?;
-        if bits == 0 || bits != flat.bits_per_value || flat.data.is_some() {
+        if bits == 0 || bits != flat.bits_per_value {
             return Err(Error::invalid_input(
                 "PackedStruct field widths must match its plain Flat values",
             ));
@@ -397,7 +397,7 @@ fn check_struct_validity(data: DataBlock, field_length: usize) -> Result<StructD
 pub(crate) const MAX_INLINE_CONSTANT_BYTES: usize = 256;
 
 /// Maximum byte length `L` for encoding an equal-length variable-width child as fixed-width
-/// `Variable { offsets: Range(0, L), values: None }` when doing so promotes the entire packed
+/// `Variable { offsets: Range(0, L) }` when doing so promotes the entire packed
 /// struct row to fixed-width `ZippedValues` (eliminating `rep_index`).
 ///
 /// Chosen from Local NVMe and AWS S3 ablation benchmarks: `64 B` covers 48-byte Managed Blob v2
@@ -1310,10 +1310,11 @@ impl PackedStructVariablePerValueEncoder {
                     } => {
                         debug_assert!(allow_fixed_range);
                         let bits = (len as u64) * 8;
-                        let range_encoding = EncodingUtils::variable(
-                            EncodingUtils::range(bits_per_offset as u64, 0, len as u64),
-                            None,
-                        );
+                        let range_encoding = EncodingUtils::variable(EncodingUtils::range(
+                            bits_per_offset as u64,
+                            0,
+                            len as u64,
+                        ));
                         field_metadata.push(EncodingUtils::packed_struct_field_fixed(
                             range_encoding,
                             bits,
@@ -1664,10 +1665,7 @@ impl PerValueCompressor for PackedStructFixedPerValueEncoder {
 
         Ok((
             PerValueDataBlock::Fixed(data_block),
-            EncodingUtils::packed_struct(
-                EncodingUtils::flat(bits_per_row, None),
-                field_bits_per_value,
-            ),
+            EncodingUtils::packed_struct(EncodingUtils::flat(bits_per_row), field_bits_per_value),
         ))
     }
 }
@@ -2302,10 +2300,7 @@ impl PackedStructFixedPerValueDecompressor {
             .bits_per_value
             .iter()
             .map(|&bits_per_value| {
-                let flat = crate::format::metadata::Flat {
-                    bits_per_value,
-                    data: None,
-                };
+                let flat = crate::format::metadata::Flat { bits_per_value };
                 PackedStructFixedFieldDecoder {
                     bits_per_value,
                     decompressor: Box::new(ValueDecompressor::from_flat(&flat)),
@@ -2847,13 +2842,13 @@ mod tests {
         let fixed_decompressor = Arc::from(
             crate::compression::DecompressionStrategy::create_fixed_per_value_decompressor(
                 &strategy,
-                &EncodingUtils::flat(32, None),
+                &EncodingUtils::flat(32),
             )?,
         );
         let variable_decompressor = Arc::from(
             crate::compression::DecompressionStrategy::create_variable_per_value_decompressor(
                 &strategy,
-                &EncodingUtils::variable(EncodingUtils::flat(32, None), None),
+                &EncodingUtils::variable(EncodingUtils::flat(32)),
             )?,
         );
 
@@ -3072,10 +3067,7 @@ mod tests {
         #[case] expected: Option<u64>,
     ) {
         let description = PackedStruct {
-            values: Some(Box::new(EncodingUtils::flat(
-                bits_per_values.iter().sum(),
-                None,
-            ))),
+            values: Some(Box::new(EncodingUtils::flat(bits_per_values.iter().sum()))),
             bits_per_value: bits_per_values,
         };
         let decompressor =
@@ -3175,10 +3167,7 @@ mod tests {
         );
 
         let fixed_child: Arc<dyn FixedPerValueDecompressor> = Arc::new(
-            ValueDecompressor::from_flat(&crate::format::metadata::Flat {
-                bits_per_value: 32,
-                data: None,
-            }),
+            ValueDecompressor::from_flat(&crate::format::metadata::Flat { bits_per_value: 32 }),
         );
         let decompressor = PackedStructVariablePerValueDecompressor::new(vec![
             VariablePackedStructFieldDecoder {
@@ -3330,13 +3319,13 @@ mod tests {
                 EncodingUtils::constant(Some(0_u64.to_le_bytes().to_vec().into())),
                 0,
             ),
-            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64, None), 64),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64), 64),
             EncodingUtils::packed_struct_field_fixed(
                 EncodingUtils::constant(Some(0_u32.to_le_bytes().to_vec().into())),
                 0,
             ),
             EncodingUtils::packed_struct_field_fixed(
-                EncodingUtils::variable(EncodingUtils::range(32, 0, 48), None),
+                EncodingUtils::variable(EncodingUtils::range(32, 0, 48)),
                 384,
             ),
         ]);
@@ -3397,7 +3386,7 @@ mod tests {
                 0,
             ),
             EncodingUtils::packed_struct_field_fixed(
-                EncodingUtils::variable(EncodingUtils::range(64, 0, 4), None),
+                EncodingUtils::variable(EncodingUtils::range(64, 0, 4)),
                 32,
             ),
         ]);
@@ -3441,7 +3430,7 @@ mod tests {
                 0,
             ),
             EncodingUtils::packed_struct_field_variable(
-                EncodingUtils::variable(EncodingUtils::flat(32, None), None),
+                EncodingUtils::variable(EncodingUtils::flat(32)),
                 32,
             ),
         ]);
@@ -3569,16 +3558,14 @@ mod tests {
         assert!(
             planar_utf8
                 .create_fixed_per_value_decompressor(&EncodingUtils::variable(
-                    EncodingUtils::range(64, 0, 4),
-                    None
+                    EncodingUtils::range(64, 0, 4)
                 ))
                 .is_err()
         );
         assert!(
             planar_u32
                 .create_fixed_per_value_decompressor(&EncodingUtils::variable(
-                    EncodingUtils::range(32, 0, 4),
-                    None
+                    EncodingUtils::range(32, 0, 4)
                 ))
                 .is_err()
         );
@@ -3586,7 +3573,6 @@ mod tests {
         // Variable(Range) signed i32::MAX overflow rejected BEFORE allocation.
         let var_meta = crate::format::metadata::Variable {
             offsets: Some(Box::new(EncodingUtils::range(32, 0, 16))),
-            values: None,
         };
         let range_dec =
             FixedLengthVariablePerValueDecompressor::try_new(&var_meta, Some(&DataType::Utf8))?;
@@ -3612,7 +3598,6 @@ mod tests {
         assert!(std::str::from_utf8(&split_utf8_bytes).is_ok());
         let var2 = crate::format::metadata::Variable {
             offsets: Some(Box::new(EncodingUtils::range(32, 0, 2))),
-            values: None,
         };
         let range2_dec =
             FixedLengthVariablePerValueDecompressor::try_new(&var2, Some(&DataType::Utf8))?;
