@@ -62,7 +62,7 @@ use lance_tokenizer::{
 };
 use log::info;
 use roaring::{RoaringBitmap, RoaringTreemap};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tracing::instrument;
 
 mod ngram_regex;
@@ -1076,65 +1076,10 @@ impl ScalarIndex for NGramIndex {
     }
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
-        // Name the algorithm explicitly: parameters without one select the
-        // algorithm of a new index, and a segment derived from this one must
-        // be written at a version that selects this segment's algorithm.
-        Ok(
-            ScalarIndexParams::for_builtin(BuiltinIndexType::NGram).with_params(
-                &NGramIndexParams {
-                    ascii_folding_policy: Some(self.ascii_folding_policy),
-                },
-            ),
-        )
-    }
-}
-
-/// The training parameters of an NGram index. They are build-time options:
-/// none of them is persisted with the index.
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct NGramIndexParams {
-    /// The ASCII folding algorithm to build with, which selects the format
-    /// version written: [`AsciiFoldingPolicy::PreserveNonAscii`] writes
-    /// [`NGRAM_PRESERVING_FOLDING_VERSION`], [`AsciiFoldingPolicy::Historical`]
-    /// the version written before it existed. Absent selects the preserving
-    /// algorithm, that of a new index; parameters derived from an existing
-    /// segment always name the algorithm its version selects.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_ascii_folding_policy",
-        deserialize_with = "super::inverted::tokenizer::deserialize_ascii_folding_policy"
-    )]
-    pub ascii_folding_policy: Option<AsciiFoldingPolicy>,
-}
-
-impl NGramIndexParams {
-    /// Parse `params`, the JSON parameters of an NGram index. Empty parameters
-    /// are the defaults.
-    pub fn from_json(params: &str) -> Result<Self> {
-        if params.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        serde_json::from_str(params)
-            .map_err(|err| Error::invalid_input(format!("invalid NGram index parameters: {err}")))
-    }
-
-    /// The algorithm a segment built with these parameters folds with.
-    pub fn effective_ascii_folding_policy(&self) -> AsciiFoldingPolicy {
-        self.ascii_folding_policy
-            .unwrap_or(AsciiFoldingPolicy::PreserveNonAscii)
-    }
-}
-
-fn serialize_ascii_folding_policy<S: serde::Serializer>(
-    policy: &Option<AsciiFoldingPolicy>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    match policy {
-        Some(policy) => serializer.serialize_str(
-            super::inverted::tokenizer::ascii_folding_policy_name(*policy),
-        ),
-        None => serializer.serialize_none(),
+        // NGram has no training parameters. The folding algorithm is not
+        // one: the format version selects it, and a build that extends this
+        // segment is told its version.
+        Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::NGram))
     }
 }
 
@@ -2361,8 +2306,9 @@ pub struct NGramIndexPlugin;
 impl NGramIndexPlugin {
     /// Train a segment with the historical folding algorithm, as every older
     /// writer did; commit it at a version below
-    /// [`NGRAM_PRESERVING_FOLDING_VERSION`]. Plugin training picks the
-    /// algorithm, and so the version, from the parameters.
+    /// [`NGRAM_PRESERVING_FOLDING_VERSION`]. Plugin training builds a new
+    /// index with the preserving algorithm, and a segment extending existing
+    /// ones with theirs.
     pub async fn train_ngram_index(
         batches_source: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
@@ -2403,7 +2349,7 @@ impl NGramIndexPlugin {
 impl BasicTrainer for NGramIndexPlugin {
     fn new_training_request(
         &self,
-        params: &str,
+        _params: &str,
         field: &Field,
     ) -> Result<Box<dyn TrainingRequest>> {
         if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
@@ -2413,12 +2359,13 @@ impl BasicTrainer for NGramIndexPlugin {
             )
             .into()));
         }
-        let params = NGramIndexParams::from_json(params)?;
         // NGram indexes store physical row addresses rather than row ids, so
-        // an FRI can repair them after a rewrite.
+        // an FRI can repair them after a rewrite. A new index folds with the
+        // preserving algorithm; a build that extends existing segments is
+        // told their version (see `set_compatible_index_version`).
         Ok(Box::new(NGramTrainingRequest {
             criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
-            ascii_folding_policy: params.effective_ascii_folding_policy(),
+            ascii_folding_policy: AsciiFoldingPolicy::PreserveNonAscii,
         }))
     }
 
@@ -2462,6 +2409,12 @@ struct NGramTrainingRequest {
 impl TrainingRequest for NGramTrainingRequest {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    /// The segment folds the way segments at `index_version` do, so it is
+    /// written at a version that selects the same algorithm.
+    fn set_compatible_index_version(&mut self, index_version: u32) {
+        self.ascii_folding_policy = ngram_ascii_folding_policy_for_version(index_version);
     }
 
     fn criteria(&self) -> &TrainingCriteria {
@@ -3070,8 +3023,11 @@ mod tests {
     }
 
     /// Train through the plugin, as `create_index` does, with `params`.
+    /// Train a segment through the plugin, as `create_index` does; with
+    /// `compatible_version`, as a build extending segments at that version
+    /// does.
     async fn plugin_train(
-        params: &str,
+        compatible_version: Option<u32>,
         values: &[&str],
     ) -> (crate::scalar::CreatedIndex, Arc<LanceIndexStore>, TempDir) {
         use crate::scalar::registry::BasicTrainer;
@@ -3082,9 +3038,12 @@ mod tests {
             Arc::new(LanceCache::no_cache()),
         ));
         let plugin = crate::scalar::ngram::NGramIndexPlugin;
-        let request = plugin
-            .new_training_request(params, &Field::new("text", DataType::Utf8, true))
+        let mut request = plugin
+            .new_training_request("{}", &Field::new("text", DataType::Utf8, true))
             .unwrap();
+        if let Some(version) = compatible_version {
+            request.set_compatible_index_version(version);
+        }
         let created = plugin
             .train_index(
                 text_stream(values),
@@ -3172,17 +3131,15 @@ mod tests {
     #[tokio::test]
     async fn test_new_index_preserves_non_ascii() {
         let (created, store, _tmpdir) =
-            plugin_train("{}", &["xa\u{bd}by", "xa1/2by", "xa12by"]).await;
+            plugin_train(None, &["xa\u{bd}by", "xa1/2by", "xa12by"]).await;
         assert_eq!(
             created.index_version,
             crate::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION
         );
         assert_empty_details(&created);
         let index = plugin_load(store, &created).await.unwrap();
-        assert_eq!(
-            index.derive_index_params().unwrap().params.as_deref(),
-            Some(r#"{"ascii_folding_policy":"preserve_non_ascii"}"#)
-        );
+        // The folding algorithm is not a training parameter.
+        assert_eq!(index.derive_index_params().unwrap().params, None);
         // "½" folds to "1/2", so a row with "½" no longer holds the trigrams
         // of "12": only the row that spells "12" is a candidate for it.
         assert_eq!(
@@ -3201,13 +3158,16 @@ mod tests {
         );
     }
 
-    /// Parameters naming the historical algorithm (what an existing segment
-    /// derives) build what every older writer built, at a version an older
+    /// A build extending segments written before the preserving algorithm
+    /// existed builds what every older writer built, at a version an older
     /// reader understands.
+    #[rstest]
+    #[case::row_id_domain(crate::scalar::ngram::NGRAM_ROW_ID_DOMAIN_VERSION)]
+    #[case::row_addr_domain(crate::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION)]
     #[tokio::test]
-    async fn test_historical_params_build_old_format() {
+    async fn test_build_extending_old_segments_keeps_old_format(#[case] compatible_version: u32) {
         let (created, store, _tmpdir) = plugin_train(
-            r#"{"ascii_folding_policy":"historical"}"#,
+            Some(compatible_version),
             &["xa\u{bd}by", "xa1/2by", "xa12by"],
         )
         .await;
@@ -3231,11 +3191,12 @@ mod tests {
     /// Updating and remapping a segment keep its version, and so its folding
     /// algorithm, whichever algorithm it has.
     #[rstest]
-    #[case::historical("{\"ascii_folding_policy\":\"historical\"}")]
-    #[case::preserve_non_ascii("{}")]
+    #[case::historical(Some(crate::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION))]
+    #[case::preserve_non_ascii(None)]
     #[tokio::test]
-    async fn test_update_and_remap_keep_policy(#[case] params: &str) {
-        let (created, store, _tmpdir) = plugin_train(params, &["xa\u{bd}by", "other"]).await;
+    async fn test_update_and_remap_keep_policy(#[case] compatible_version: Option<u32>) {
+        let (created, store, _tmpdir) =
+            plugin_train(compatible_version, &["xa\u{bd}by", "other"]).await;
         let index = plugin_load(store, &created).await.unwrap();
 
         let update_dir = TempDir::default();
@@ -3295,7 +3256,7 @@ mod tests {
         #[case] expected: &[u64],
     ) {
         let (mut created, store, _tmpdir) =
-            plugin_train("{}", &["xa12by", "xa1/2by", "other"]).await;
+            plugin_train(None, &["xa12by", "xa1/2by", "other"]).await;
         created.index_version = index_version;
         let index = plugin_load(store, &created).await.unwrap();
         assert_eq!(

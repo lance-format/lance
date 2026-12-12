@@ -57,25 +57,6 @@ class InvertedIndexParamsTest {
   }
 
   @Test
-  void asciiFoldingPolicyIsSerializedOnlyWhenSet() {
-    Map<String, Object> unset =
-        JsonUtils.fromJson(InvertedIndexParams.builder().build().getJsonParams().orElseThrow());
-    assertNull(unset.get("ascii_folding_policy"));
-
-    ScalarIndexParams params =
-        InvertedIndexParams.builder().asciiFoldingPolicy("historical").build();
-    Map<String, Object> json = JsonUtils.fromJson(params.getJsonParams().orElseThrow());
-    assertEquals("historical", json.get("ascii_folding_policy"));
-  }
-
-  @Test
-  void unknownAsciiFoldingPolicyIsRejected() {
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> InvertedIndexParams.builder().asciiFoldingPolicy("fold_everything"));
-  }
-
-  @Test
   void documentGranularityIsSerialized() {
     ScalarIndexParams params =
         InvertedIndexParams.builder().documentGranularity(DocumentGranularity.LIST_ELEMENT).build();

@@ -59,20 +59,21 @@ def _creator_rejects_json_wrapped_row_address_index(compat_version):
     return Version("14.0.0") <= Version(compat_version) < Version("15.0.0")
 
 
-def _historical_folding_kwargs(test):
-    """Index kwargs that keep the current build on historical ASCII folding.
+def _old_format_fts_kwargs(test):
+    """FTS index kwargs that keep the current build on an old index version.
 
-    A new INVERTED or NGRAM index preserves the non-ASCII parts of a folded
-    decomposition, which the current build gates behind an index version that
-    no released reader supports. Tests about other format changes pin the
-    historical policy so that they keep checking what they were written for;
-    `AsciiFoldingPolicyFtsIndex` and `AsciiFoldingPolicyNgramIndex` check the
-    new default. Released builds do not know the keyword and always fold
-    historically, so they get no kwargs.
+    A new INVERTED index with ASCII folding is written at index_version 5,
+    which selects folding that preserves the non-ASCII parts of a
+    decomposition and which no released reader supports. Tests about other
+    format changes turn folding off, which keeps the old version, so that they
+    keep checking what they were written for; their data is ASCII-only, so
+    folding would not change it. `AsciiFoldingPolicyFtsIndex` checks the new
+    default. Released builds always write an old version, so they get no
+    kwargs.
     """
     if test is not None and test._running_in_old_venv:
         return {}
-    return {"ascii_folding_policy": "historical"}
+    return {"ascii_folding": False}
 
 
 def _assert_row_address_writes_fenced(dataset, data, compat_version):
@@ -804,10 +805,19 @@ class LabelListRowIdDomainIndex(UpgradeDowngradeTest):
 
 @compat_test(min_version="0.36.0")
 class NgramIndex(UpgradeDowngradeTest):
-    """Test NGRAM index compatibility (introduced in 0.36.0)."""
+    """Test NGRAM index compatibility (introduced in 0.36.0).
+
+    The current build writes a new NGRAM index at format version 2, which no
+    released reader supports, so only the round trip from an index a released
+    build created is checked here; AsciiFoldingPolicyNgramIndex checks how
+    released builds handle a version 2 index.
+    """
 
     def __init__(self, path: Path):
         self.path = path
+
+    def skip_downgrade(self, version: str) -> bool:
+        return True
 
     def create(self):
         """Create dataset with NGRAM index."""
@@ -824,9 +834,7 @@ class NgramIndex(UpgradeDowngradeTest):
             max_rows_per_file=100,
             data_storage_version=safe_data_storage_version(self.compat_version),
         )
-        dataset.create_scalar_index(
-            "ngram", "NGRAM", **_historical_folding_kwargs(self)
-        )
+        dataset.create_scalar_index("ngram", "NGRAM")
 
     def check_read(self):
         """Verify NGRAM index can be queried."""
@@ -880,14 +888,19 @@ class NgramRowAddressDomainIndex(UpgradeDowngradeTest):
       it. Stable writers without the row-address capability must reject
       inserts and unsafe updates without changing the dataset.
 
-    Without stable row ids the current build keeps writing format version 0,
-    which NgramIndex above checks every build keeps using. Both tests pin the
-    historical ASCII folding policy; AsciiFoldingPolicyNgramIndex checks the
-    format version 2 that the preserving policy writes.
+    A new NGRAM index from the current build is written at format version 2
+    whether or not the dataset uses stable row ids, and no released reader
+    supports it, so only the round trip from an index a released build created
+    is checked here; an update by the current build keeps that index's
+    version. AsciiFoldingPolicyNgramIndex checks how released builds handle a
+    version 2 index.
     """
 
     def __init__(self, path: Path):
         self.path = path
+
+    def skip_downgrade(self, version: str) -> bool:
+        return True
 
     def _supports_row_address_index(self) -> bool:
         return not self._running_in_old_venv or Version(self.compat_version) >= Version(
@@ -910,9 +923,7 @@ class NgramRowAddressDomainIndex(UpgradeDowngradeTest):
             data_storage_version=safe_data_storage_version(self.compat_version),
             enable_stable_row_ids=True,
         )
-        dataset.create_scalar_index(
-            "ngram", "NGRAM", **_historical_folding_kwargs(self)
-        )
+        dataset.create_scalar_index("ngram", "NGRAM")
 
     def _assert_queryable(self, expect_index_used: bool):
         ds = lance.dataset(self.path)
@@ -1412,7 +1423,7 @@ class FtsIndex(UpgradeDowngradeTest):
         # stay on the legacy posting block layout.
         if os.environ.get("LANCE_COMPAT_FTS_LEGACY_BLOCK_SIZE") == "1":
             kwargs["block_size"] = 128
-        kwargs.update(_historical_folding_kwargs(self))
+        kwargs.update(_old_format_fts_kwargs(self))
         dataset.create_scalar_index("text", "INVERTED", format_version=1, **kwargs)
 
     def check_read(self):
@@ -1629,7 +1640,7 @@ def run_fts_covering_old_writer_case(old, tmp_path, covered=True):
         block_size=128,
         format_version=2,
         covering_columns=["_doc_index_0"] if covered else [],
-        **_historical_folding_kwargs(None),
+        **_old_format_fts_kwargs(None),
     )
     before_version = ds.version
     if covered and old.version in {"13.0.0", "14.0.3"}:
@@ -1703,7 +1714,7 @@ def test_v15_update_with_row_address_fts_covering(
         "text",
         "FTS",
         covering_columns=["business_id"],
-        **_historical_folding_kwargs(None),
+        **_old_format_fts_kwargs(None),
     )
     original_version = ds.version
     old = venv_factory.get_venv("15.0.0")
@@ -1782,9 +1793,9 @@ class InvertedRowAddressDomainIndex(UpgradeDowngradeTest):
 
     Without stable row ids the current build keeps writing the legacy
     posting-format version, which FtsIndex above checks every build keeps
-    using. Both tests pin the historical ASCII folding policy;
-    AsciiFoldingPolicyFtsIndex checks the index_version 5 that the preserving
-    policy writes.
+    using. Both tests turn ASCII folding off so that the current build keeps
+    writing those versions; AsciiFoldingPolicyFtsIndex checks the
+    index_version 5 that a new index with folding is written at.
     """
 
     def __init__(self, path: Path):
@@ -1813,9 +1824,7 @@ class InvertedRowAddressDomainIndex(UpgradeDowngradeTest):
             data_storage_version=safe_data_storage_version(self.compat_version),
             enable_stable_row_ids=True,
         )
-        dataset.create_scalar_index(
-            "text", "INVERTED", **_historical_folding_kwargs(self)
-        )
+        dataset.create_scalar_index("text", "INVERTED", **_old_format_fts_kwargs(self))
 
     def _assert_queryable(self, expect_index_used: bool):
         ds = lance.dataset(self.path)
@@ -1945,8 +1954,8 @@ class _AsciiFoldingPolicyIndex(UpgradeDowngradeTest):
             max_rows_per_file=100,
             data_storage_version=safe_data_storage_version(self.compat_version),
         )
-        # No policy keyword: released builds fold historically and the current
-        # build preserves by default.
+        # Released builds fold historically; the current build writes a new
+        # index with the preserving folding.
         dataset.create_scalar_index("text", self.index_type, name="text_idx")
         self._policy_file().write_text(
             "historical" if self._running_in_old_venv else "preserve_non_ascii"

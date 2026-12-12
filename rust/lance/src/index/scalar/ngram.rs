@@ -9,9 +9,7 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
 use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::ngram::{
-    NGramIndex, NGramIndexParams, ngram_ascii_folding_policy_for_version,
-};
+use lance_index::scalar::ngram::{NGramIndex, ngram_ascii_folding_policy_for_version};
 use lance_index::scalar::{
     BuiltinIndexType, CreatedIndex, IndexStore, OldIndexDataFilter, RowIdRemapper,
     ScalarIndexParams,
@@ -91,7 +89,10 @@ pub(in crate::index) async fn merge_segments(
         IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
     });
 
-    let ascii_folding_policy = shared_segment_ascii_folding_policy(merge.segments())?;
+    // The segments share one folding algorithm, so any of their versions
+    // selects it for the rebuilt segment.
+    shared_segment_ascii_folding_policy(merge.segments())?;
+    let compatible_index_version = merge.segments()[0].index_version as u32;
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let has_retired_coverage = merge.segments().iter().any(|segment| {
         segment
@@ -140,11 +141,9 @@ pub(in crate::index) async fn merge_segments(
                 "target_data_type": "Utf8",
             }))
         } else {
-            // The rebuilt segment is written at a version that selects the
-            // folding algorithm of the segments it replaces.
-            ScalarIndexParams::for_builtin(BuiltinIndexType::NGram).with_params(&NGramIndexParams {
-                ascii_folding_policy: Some(ascii_folding_policy),
-            })
+            // The rebuilt segment is told the version of the segments it
+            // replaces, so it keeps their folding algorithm.
+            ScalarIndexParams::for_builtin(BuiltinIndexType::NGram)
         };
         (
             new_uuid,
@@ -157,6 +156,7 @@ pub(in crate::index) async fn merge_segments(
                 Some(fragment_bitmap.iter().collect()),
                 None,
                 Arc::new(NoopIndexBuildProgress),
+                Some(compatible_index_version),
             )
             .await?,
             dataset.manifest.version,

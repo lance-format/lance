@@ -243,19 +243,19 @@ pub struct InvertedIndexParams {
     /// How ASCII folding treats characters whose decomposition mixes ASCII
     /// and non-ASCII parts. Only changes tokens when `ascii_folding` is true.
     ///
-    /// Nothing persists this value: a segment's format version selects its
-    /// algorithm (see [`super::ascii_folding_policy_for_version`]). When
-    /// building, it selects the version written:
-    /// [`AsciiFoldingPolicy::PreserveNonAscii`] writes
-    /// [`super::INVERTED_PRESERVING_FOLDING_VERSION`], and
-    /// [`AsciiFoldingPolicy::Historical`] the version written before it
-    /// existed. A loaded index sets it from its segment's version, and ignores
-    /// any value in the tokenizer params stored inside the index. `None` means
-    /// the caller did not pick one: tokenizers then fold with the historical
-    /// algorithm, and a request to train a new index through
-    /// [`Self::from_training_json`] picks the preserving algorithm. Without
-    /// folding no algorithm changes a token, so the version written is the
-    /// one written before the preserving algorithm existed.
+    /// This is not a creation option and nothing persists it: a segment's
+    /// format version selects its algorithm (see
+    /// [`super::ascii_folding_policy_for_version`]). A new index trained
+    /// through [`Self::from_training_json`] folds with
+    /// [`AsciiFoldingPolicy::PreserveNonAscii`] and is written at
+    /// [`super::INVERTED_PRESERVING_FOLDING_VERSION`]; a segment trained to
+    /// extend existing ones keeps the algorithm, and so the version, of those
+    /// segments (see [`crate::scalar::registry::TrainingRequest::set_compatible_index_version`]).
+    /// A loaded index sets it from its segment's version. `None` means no
+    /// version selected one: tokenizers then fold with the historical
+    /// algorithm. Without folding no algorithm changes a token, so the
+    /// version written is the one written before the preserving algorithm
+    /// existed.
     #[serde(skip_serializing)]
     pub(crate) ascii_folding_policy: Option<AsciiFoldingPolicy>,
 
@@ -356,8 +356,6 @@ struct RawInvertedIndexParams {
     remove_stop_words: Option<bool>,
     custom_stop_words: Option<Vec<String>>,
     ascii_folding: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_ascii_folding_policy")]
-    ascii_folding_policy: Option<AsciiFoldingPolicy>,
     min_ngram_length: Option<u32>,
     max_ngram_length: Option<u32>,
     prefix_only: Option<bool>,
@@ -460,7 +458,6 @@ impl RawInvertedIndexParams {
         if let Some(ascii_folding) = self.ascii_folding {
             params.ascii_folding = ascii_folding;
         }
-        params.ascii_folding_policy = self.ascii_folding_policy;
         if let Some(min_ngram_length) = self.min_ngram_length {
             params.min_ngram_length = min_ngram_length;
         }
@@ -527,9 +524,8 @@ impl TryFrom<&InvertedIndexParams> for pbold::InvertedIndexDetails {
 
 /// The details do not say which ASCII folding algorithm the segment uses: its
 /// format version does. The returned params name none, so they fold with the
-/// historical algorithm; a caller that knows the segment's version sets it
-/// with [`InvertedIndexParams::ascii_folding_policy`] and
-/// [`super::ascii_folding_policy_for_version`].
+/// historical algorithm; a caller that knows the segment's version sets the
+/// algorithm [`super::ascii_folding_policy_for_version`] selects.
 impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
     type Error = Error;
 
@@ -600,31 +596,6 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
         params.validate(None)?;
         Ok(params)
     }
-}
-
-pub(crate) fn ascii_folding_policy_name(policy: AsciiFoldingPolicy) -> &'static str {
-    match policy {
-        AsciiFoldingPolicy::Historical => "historical",
-        AsciiFoldingPolicy::PreserveNonAscii => "preserve_non_ascii",
-    }
-}
-
-pub(crate) fn deserialize_ascii_folding_policy<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<AsciiFoldingPolicy>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)?
-        .map(|name| match name.as_str() {
-            "historical" => Ok(AsciiFoldingPolicy::Historical),
-            "preserve_non_ascii" => Ok(AsciiFoldingPolicy::PreserveNonAscii),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown ascii_folding_policy '{other}', expected 'historical' or \
-                 'preserve_non_ascii'"
-            ))),
-        })
-        .transpose()
 }
 
 fn normalize_analyzer(analyzer: &str) -> Result<&'static str> {
@@ -1032,27 +1003,24 @@ impl InvertedIndexParams {
         self
     }
 
-    /// Fold with `policy` when `ascii_folding` is true.
+    /// Fold with `policy` when `ascii_folding` is true: the algorithm the
+    /// format version of the segment these params describe selects (see
+    /// [`super::ascii_folding_policy_for_version`]).
     ///
-    /// When building, this selects the format version written:
-    /// [`AsciiFoldingPolicy::PreserveNonAscii`] writes
-    /// [`super::INVERTED_PRESERVING_FOLDING_VERSION`], which only readers that
-    /// know the preserving algorithm open. A new index created through the
-    /// dataset API folds with it unless a policy is set here. Existing indexes
-    /// keep the algorithm their format version selects, whatever is set here.
+    /// This is not a creation option. Nothing serializes it, so creating an
+    /// index through the dataset API ignores it: a new index folds with the
+    /// preserving algorithm, and a segment extending existing ones keeps
+    /// theirs. It exists so that text tokenized alongside a loaded segment
+    /// folds the way the segment does.
+    #[doc(hidden)]
     pub fn ascii_folding_policy(mut self, policy: AsciiFoldingPolicy) -> Self {
         self.ascii_folding_policy = Some(policy);
         self
     }
 
-    /// The policy that was set, or that a loaded index's format version
-    /// selects, if any.
-    pub fn get_ascii_folding_policy(&self) -> Option<AsciiFoldingPolicy> {
-        self.ascii_folding_policy
-    }
-
     /// The policy tokenizers built from these params fold with: the one set,
     /// or the historical folding when none was.
+    #[doc(hidden)]
     pub fn effective_ascii_folding_policy(&self) -> AsciiFoldingPolicy {
         self.ascii_folding_policy.unwrap_or_default()
     }
@@ -1243,12 +1211,6 @@ impl InvertedIndexParams {
                 serde_json::Value::from(format_version.index_version()),
             );
         }
-        if let Some(policy) = self.ascii_folding_policy {
-            object.insert(
-                "ascii_folding_policy".to_string(),
-                serde_json::Value::from(ascii_folding_policy_name(policy)),
-            );
-        }
         Ok(value)
     }
 
@@ -1261,14 +1223,11 @@ impl InvertedIndexParams {
         })?;
 
         let mut params: Self = serde_json::from_value(supplied)?;
-        // A request that names no policy creates a new index, which folds
-        // with the preserving algorithm and so is written at the version that
-        // selects it. Requests derived from an existing index name the
-        // algorithm its version selects, so the segments they add keep that
-        // version.
-        if params.ascii_folding_policy.is_none() {
-            params.ascii_folding_policy = Some(AsciiFoldingPolicy::PreserveNonAscii);
-        }
+        // The JSON names no folding algorithm. A request trains a new index,
+        // which folds with the preserving algorithm and so is written at the
+        // version that selects it; a request that extends existing segments
+        // is told their version afterwards and keeps their algorithm.
+        params.ascii_folding_policy = Some(AsciiFoldingPolicy::PreserveNonAscii);
         let default_format_version = params.resolved_format_version();
         let (format_version, env_value) =
             resolve_creation_format_version(params.format_version, default_format_version)?;

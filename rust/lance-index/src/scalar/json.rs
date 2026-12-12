@@ -498,37 +498,30 @@ impl ScalarIndex for JsonIndex {
     }
 }
 
-/// The parameters a JSON index trains its target with.
+/// Start the training request of a JSON index's target.
 ///
 /// A JSON segment's own version gates nothing about its target's ASCII
 /// folding algorithm: a build that predates the preserving algorithm reads a
 /// JSON segment it understands and loads the NGram target inside it without
 /// refusing a target version it does not support, so it would fold query text
-/// the historical way. A JSON-wrapped NGram target therefore keeps the
-/// historical algorithm, and so a version below
-/// [`crate::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION`]; asking for the
-/// preserving algorithm is refused.
-fn target_training_params(
+/// the historical way. A JSON-wrapped NGram target is therefore trained as if
+/// it extended segments written before
+/// [`crate::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION`], and keeps the
+/// historical algorithm.
+fn new_target_training_request(
+    target_plugin: &dyn ScalarIndexPlugin,
+    target_trainer: &dyn BasicTrainer,
     params: &JsonIndexParameters,
-    target_plugin_name: &str,
-) -> Result<String> {
-    let target_params = params.target_index_parameters.as_deref().unwrap_or("{}");
-    if !target_plugin_name.eq_ignore_ascii_case("ngram") {
-        return Ok(target_params.to_string());
+    target_field: &Field,
+) -> Result<Box<dyn TrainingRequest>> {
+    let mut request = target_trainer.new_training_request(
+        params.target_index_parameters.as_deref().unwrap_or("{}"),
+        target_field,
+    )?;
+    if target_plugin.name().eq_ignore_ascii_case("ngram") {
+        request.set_compatible_index_version(crate::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION);
     }
-    let mut ngram_params = crate::scalar::ngram::NGramIndexParams::from_json(target_params)?;
-    match ngram_params.ascii_folding_policy {
-        None | Some(lance_tokenizer::AsciiFoldingPolicy::Historical) => {}
-        Some(_) => {
-            return Err(Error::not_supported(format!(
-                "JSON-path NGram indexes for path '{}' support only the historical ASCII \
-                 folding policy",
-                params.path
-            )));
-        }
-    }
-    ngram_params.ascii_folding_policy = Some(lance_tokenizer::AsciiFoldingPolicy::Historical);
-    Ok(serde_json::to_string(&ngram_params)?)
+    Ok(request)
 }
 
 /// Parameters for a [`JsonIndex`]
@@ -1614,8 +1607,10 @@ impl BasicTrainer for JsonIndexPlugin {
                 format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", params.target_index_type).into(),
             )
         })?;
-        let target_request = target_trainer.new_training_request(
-            &target_training_params(&params, target_plugin.name())?,
+        let target_request = new_target_training_request(
+            target_plugin,
+            target_trainer,
+            &params,
             &Field::new("", target_type, true),
         )?;
 
@@ -1692,8 +1687,10 @@ impl BasicTrainer for JsonIndexPlugin {
                 format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", request.parameters.target_index_type).into(),
             )
         })?;
-        let target_request = target_trainer.new_training_request(
-            &target_training_params(&request.parameters, target_plugin.name())?,
+        let target_request = new_target_training_request(
+            target_plugin,
+            target_trainer,
+            &request.parameters,
             &Field::new("", target_type, true),
         )?;
 

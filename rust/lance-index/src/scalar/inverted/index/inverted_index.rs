@@ -765,22 +765,19 @@ impl InvertedIndex {
     /// Recover training parameters without opening the index's partitions.
     ///
     /// Reads the tokenizer parameters and physical posting format from the
-    /// index files. `document_granularity` must come from the segment's
-    /// manifest details, and `ascii_folding_policy` from its format version
-    /// (see [`ascii_folding_policy_for_version`]), since neither is stored in
-    /// the tokenizer parameters. Build-time
-    /// resource settings such as worker counts and memory limits are not retained.
+    /// index files. `document_granularity` must come from the segment's manifest
+    /// details, since it is not stored in the tokenizer parameters. The ASCII
+    /// folding algorithm is not a training parameter: the segment's format
+    /// version selects it, and a build that extends the segment is told that
+    /// version (see
+    /// [`crate::scalar::registry::TrainingRequest::set_compatible_index_version`]).
+    /// Build-time resource settings such as worker counts and memory limits
+    /// are not retained.
     ///
     /// ```
     /// use lance_index::scalar::{IndexStore, inverted::{DocumentGranularity, InvertedIndex}};
-    /// use lance_tokenizer::AsciiFoldingPolicy;
     /// # async fn example(store: &dyn IndexStore) -> lance_core::Result<()> {
-    /// let params = InvertedIndex::load_training_params(
-    ///     store,
-    ///     DocumentGranularity::Row,
-    ///     AsciiFoldingPolicy::Historical,
-    /// )
-    /// .await?;
+    /// let params = InvertedIndex::load_training_params(store, DocumentGranularity::Row).await?;
     /// assert_eq!(params.index_type, "inverted");
     /// # Ok(())
     /// # }
@@ -788,7 +785,6 @@ impl InvertedIndex {
     pub async fn load_training_params(
         store: &dyn IndexStore,
         document_granularity: DocumentGranularity,
-        ascii_folding_policy: AsciiFoldingPolicy,
     ) -> Result<ScalarIndexParams> {
         let (params, metadata_reader) = Self::load_params_with_metadata(store).await?;
         let format_version = match metadata_reader {
@@ -796,9 +792,7 @@ impl InvertedIndex {
             None => InvertedListFormatVersion::V1,
         };
         Self::params_for_training(
-            params
-                .document_granularity(document_granularity)
-                .ascii_folding_policy(ascii_folding_policy),
+            params.document_granularity(document_granularity),
             format_version,
         )
     }

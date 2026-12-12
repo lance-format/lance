@@ -6,6 +6,12 @@
 //! the preserving algorithm, and every segment derived from an existing index
 //! (by an append, an optimize or a merge) keeps that index's format version
 //! and so its algorithm.
+//!
+//! The algorithm is not a creation option. An index written before the
+//! preserving algorithm existed is reproduced here by a build compatible with
+//! such a segment's version
+//! ([`lance::index::CreateIndexBuilder::compatible_index_version`]), which is
+//! what an older writer built.
 
 use std::sync::Arc;
 
@@ -34,7 +40,6 @@ use lance_index::{
     },
 };
 use lance_io::object_store::ObjectStore;
-use lance_tokenizer::AsciiFoldingPolicy;
 use prost::Message;
 use rstest::rstest;
 use uuid::Uuid;
@@ -205,33 +210,48 @@ async fn test_new_fts_index_preserves_non_ascii(#[values(false, true)] stable_ro
     );
 }
 
+/// Build an FTS index named `text_idx` the way a writer that predates the
+/// preserving algorithm did.
+async fn create_historical_fts_index(dataset: &mut Dataset) {
+    dataset
+        .create_index_builder(
+            &["text"],
+            IndexType::Inverted,
+            &InvertedIndexParams::default(),
+        )
+        .name("text_idx".into())
+        .replace(true)
+        .compatible_index_version(INVERTED_ROW_ADDR_DOMAIN_VERSION)
+        .await
+        .unwrap();
+}
+
 /// An FTS index with the historical algorithm -- what every older writer built
-/// -- stays at a version older readers understand, and keeps folding "½" to
-/// "12" through appends, optimization and merges.
+/// -- stays at the version it was written at, which older readers understand,
+/// and keeps folding "½" to "12" through appends, optimization and merges.
 #[rstest]
 #[tokio::test]
 async fn test_historical_fts_index_keeps_its_policy(#[values(false, true)] stable_row_ids: bool) {
     let dir = TempStrDir::default();
     let mut dataset = write_text(&dir, &["\u{bd} cup", "12 cup"], stable_row_ids).await;
-    dataset
-        .create_index(
-            &["text"],
-            IndexType::Inverted,
-            Some("text_idx".into()),
-            &InvertedIndexParams::default().ascii_folding_policy(AsciiFoldingPolicy::Historical),
-            true,
-        )
-        .await
-        .unwrap();
+    create_historical_fts_index(&mut dataset).await;
+    let written = fts_segments(&dataset).await;
+    assert_eq!(written.len(), 1);
+    let written = written[0];
+    if stable_row_ids {
+        assert_eq!(written, INVERTED_ROW_ADDR_DOMAIN_VERSION as i32);
+    } else {
+        // Without stable row ids the pre-migration version, as before.
+        assert!(
+            written < INVERTED_ROW_ADDR_DOMAIN_VERSION as i32,
+            "{written}"
+        );
+    }
     let check = |segments: Vec<i32>| {
         for version in segments {
-            assert!(
-                version <= INVERTED_ROW_ADDR_DOMAIN_VERSION as i32,
-                "{version}"
-            );
+            assert_eq!(version, written);
         }
     };
-    check(fts_segments(&dataset).await);
     assert_eq!(fts_texts(&dataset, half()).await, ["12 cup", "\u{bd} cup"]);
 
     // Rows the index does not cover yet are tokenized like the index.
@@ -258,6 +278,129 @@ async fn test_historical_fts_index_keeps_its_policy(#[values(false, true)] stabl
     assert_eq!(
         fts_texts(&dataset, half()).await,
         ["12 cup", "12 jar", "\u{bd} cup", "\u{bd} jar"]
+    );
+}
+
+/// The values of `column` whose FTS index on `column` matches "½".
+async fn fts_column_texts(dataset: &Dataset, column: &str) -> Vec<String> {
+    let batch = dataset
+        .scan()
+        .project(&[column])
+        .unwrap()
+        .full_text_search(
+            FullTextSearchQuery::new(half().to_string())
+                .with_column(column.to_string())
+                .unwrap(),
+        )
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut texts = batch
+        .column_by_name(column)
+        .unwrap()
+        .as_string::<i32>()
+        .iter()
+        .map(|text| text.unwrap().to_string())
+        .collect::<Vec<_>>();
+    texts.sort();
+    texts
+}
+
+/// An old-version FTS index and a new one on the same table each fold query
+/// text the way they folded their own rows, through appends and optimization;
+/// rebuilding the old one with `replace` makes it a new index.
+#[rstest]
+#[tokio::test]
+async fn test_old_and_new_fts_indexes_side_by_side(#[values(false, true)] stable_row_ids: bool) {
+    let dir = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new("other", DataType::Utf8, false),
+    ]));
+    let batch = |values: &[&str]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from_iter_values(values.iter().copied())),
+                Arc::new(StringArray::from_iter_values(values.iter().copied())),
+            ],
+        )
+        .unwrap()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch(&["\u{bd} cup", "12 cup"]))], schema.clone()),
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    create_historical_fts_index(&mut dataset).await;
+    dataset
+        .create_index(
+            &["other"],
+            IndexType::Inverted,
+            Some("other_idx".into()),
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let old_version = fts_segments(&dataset).await[0];
+    assert!(old_version <= INVERTED_ROW_ADDR_DOMAIN_VERSION as i32);
+    let new_version = [INVERTED_PRESERVING_FOLDING_VERSION as i32];
+    assert_eq!(fts_segments_named(&dataset, "other_idx").await, new_version);
+
+    assert_eq!(
+        fts_column_texts(&dataset, "text").await,
+        ["12 cup", "\u{bd} cup"]
+    );
+    assert_eq!(fts_column_texts(&dataset, "other").await, ["\u{bd} cup"]);
+
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch(&["\u{bd} jar", "12 jar"]))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    for version in fts_segments(&dataset).await {
+        assert_eq!(version, old_version);
+    }
+    for version in fts_segments_named(&dataset, "other_idx").await {
+        assert_eq!(version, new_version[0]);
+    }
+    assert_eq!(
+        fts_column_texts(&dataset, "text").await,
+        ["12 cup", "12 jar", "\u{bd} cup", "\u{bd} jar"]
+    );
+    assert_eq!(
+        fts_column_texts(&dataset, "other").await,
+        ["\u{bd} cup", "\u{bd} jar"]
+    );
+
+    // Rebuilding the old index makes it a new one.
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fts_segments(&dataset).await, new_version);
+    assert_eq!(
+        fts_column_texts(&dataset, "text").await,
+        ["\u{bd} cup", "\u{bd} jar"]
     );
 }
 
@@ -304,23 +447,24 @@ async fn test_new_ngram_index_preserves_non_ascii(#[values(false, true)] stable_
     assert_eq!(contains_texts(&dataset, "a12b").await, ["xa12by", "ya12bz"]);
 }
 
-/// An NGram index with the historical algorithm keeps the format version every
-/// older writer used through appends and optimization.
+/// An NGram index with the historical algorithm, built the way a writer that
+/// predates the preserving algorithm did, keeps the format version every older
+/// writer used through appends and optimization, and its candidates follow
+/// the historical folding ("½" holds the trigrams of "12").
 #[rstest]
 #[tokio::test]
 async fn test_historical_ngram_index_keeps_its_policy(#[values(false, true)] stable_row_ids: bool) {
     let dir = TempStrDir::default();
     let mut dataset = write_text(&dir, &["xa\u{bd}by", "xa12by"], stable_row_ids).await;
-    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram)
-        .with_params(&serde_json::json!({ "ascii_folding_policy": "historical" }));
     dataset
-        .create_index(
+        .create_index_builder(
             &["text"],
             IndexType::NGram,
-            Some("text_idx".into()),
-            &params,
-            true,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::NGram),
         )
+        .name("text_idx".into())
+        .replace(true)
+        .compatible_index_version(NGRAM_ROW_ADDR_DOMAIN_VERSION)
         .await
         .unwrap();
     let expected_version = if stable_row_ids {
@@ -329,6 +473,7 @@ async fn test_historical_ngram_index_keeps_its_policy(#[values(false, true)] sta
         NGRAM_ROW_ID_DOMAIN_VERSION
     } as i32;
     assert_eq!(ngram_segments(&dataset).await, [expected_version]);
+    assert_eq!(contains_texts(&dataset, "a\u{bd}b").await, ["xa\u{bd}by"]);
 
     append_text(&mut dataset, &["ya\u{bd}bz", "ya12bz"]).await;
     dataset
@@ -336,18 +481,55 @@ async fn test_historical_ngram_index_keeps_its_policy(#[values(false, true)] sta
         .await
         .unwrap();
     for version in ngram_segments(&dataset).await {
-        assert!(version <= NGRAM_ROW_ADDR_DOMAIN_VERSION as i32, "{version}");
+        assert_eq!(version, expected_version);
     }
     dataset
         .optimize_indices(&OptimizeOptions::merge(10))
         .await
         .unwrap();
-    for version in ngram_segments(&dataset).await {
-        assert!(version <= NGRAM_ROW_ADDR_DOMAIN_VERSION as i32, "{version}");
-    }
+    assert_eq!(ngram_segments(&dataset).await, [expected_version]);
     assert_eq!(
         contains_texts(&dataset, "a\u{bd}b").await,
         ["xa\u{bd}by", "ya\u{bd}bz"]
+    );
+    assert_eq!(contains_texts(&dataset, "a12b").await, ["xa12by", "ya12bz"]);
+}
+
+/// The folding algorithm is not a creation option: parameters naming one
+/// build a new index.
+#[tokio::test]
+async fn test_ascii_folding_policy_is_not_a_creation_option() {
+    let dir = TempStrDir::default();
+    let mut dataset = write_text(&dir, &["xa\u{bd}by", "xa12by"], true).await;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::NGram,
+            Some("text_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::NGram)
+                .with_params(&serde_json::json!({ "ascii_folding_policy": "historical" })),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ngram_segments(&dataset).await,
+        [NGRAM_PRESERVING_FOLDING_VERSION as i32]
+    );
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("fts_idx".into()),
+            &ScalarIndexParams::new("inverted".into())
+                .with_params(&serde_json::json!({ "ascii_folding_policy": "historical" })),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fts_segments_named(&dataset, "fts_idx").await,
+        [INVERTED_PRESERVING_FOLDING_VERSION as i32]
     );
 }
 

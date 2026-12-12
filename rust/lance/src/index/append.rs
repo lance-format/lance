@@ -811,10 +811,12 @@ async fn load_unindexed_training_data(
 }
 
 /// Build a fresh, canonical (non-sharded) scalar index over `fragment_ids`,
-/// reusing `reference_index`'s params and training criteria.
+/// reusing `reference_index`'s params and training criteria and keeping what
+/// its format version, `compatible_index_version`, selects.
 async fn rebuild_scalar_segment(
     dataset: &Dataset,
     reference_index: &Arc<dyn ScalarIndex>,
+    compatible_index_version: u32,
     field_path: &str,
     uuid: Uuid,
     fragment_ids: Vec<u32>,
@@ -866,6 +868,7 @@ async fn rebuild_scalar_segment(
         None,
         Some((training_data, update_criteria.data_criteria.clone())),
         progress,
+        Some(compatible_index_version),
     )
     .await
 }
@@ -1273,6 +1276,7 @@ async fn merge_scalar_indices<'a>(
             rebuild_scalar_segment(
                 dataset.as_ref(),
                 &reference_index,
+                reference_idx.index_version as u32,
                 field_path,
                 new_uuid,
                 rebuild_frags.iter().collect(),
@@ -2361,6 +2365,7 @@ async fn merge_indices_impl<'a>(
                 None,
                 Some((data, criteria)),
                 options.progress.clone(),
+                Some(reference.index_version as u32),
             )
             .await?;
             Ok((
@@ -2427,6 +2432,9 @@ async fn merge_indices_impl<'a>(
                     // single-partition reference handle (and its TokenSet) is
                     // dropped before any rebuild, declined-merge reopen, or
                     // streaming merge begins.
+                    // A segment built from these params extends the reference
+                    // segment, so it keeps what that segment's version selects.
+                    let mut reference_version = reference_idx.index_version as u32;
                     let (mut reference_params, mut derived_params, mut update_criteria) = {
                         let reference_index =
                             super::scalar::inverted::open_fts_segment_for_reference(
@@ -2493,6 +2501,7 @@ async fn merge_indices_impl<'a>(
                             None,
                             Some((new_data_stream, update_criteria.data_criteria.clone())),
                             Arc::new(NoopIndexBuildProgress),
+                            Some(reference_version),
                         )
                         .await?;
                         return Ok(Some(IndexMergeResults {
@@ -2562,6 +2571,7 @@ async fn merge_indices_impl<'a>(
                             index.derive_index_params()?,
                             &last.covering_fields,
                         )?;
+                        reference_version = last.index_version as u32;
                     }
 
                     let fragments = Some(unindexed.to_vec());
@@ -2638,6 +2648,7 @@ async fn merge_indices_impl<'a>(
                                 None,
                                 Some((new_data_stream, update_criteria.data_criteria.clone())),
                                 options.progress.clone(),
+                                Some(reference_version),
                             )
                             .await?,
                             dataset.manifest.version,

@@ -858,33 +858,32 @@ impl InvertedIndexPlugin {
 struct InvertedIndexTrainingRequest {
     parameters: InvertedIndexParams,
     criteria: TrainingCriteria,
+    /// Whether the dataset trained over uses stable row ids (see
+    /// [`TrainingRequest::set_stable_row_ids`]). Assumed until told
+    /// otherwise, which keeps the row-address domain the training data is
+    /// always scanned in.
+    stable_row_ids: bool,
     /// The `index_version` the trained segment will be committed with, which
     /// also decides the column it writes document identities under (see
-    /// [`InvertedIndexPlugin::identity_column_for_version`]). Defaults to the
-    /// row-address domain the training data is always scanned in;
-    /// [`TrainingRequest::set_stable_row_ids`] lowers it where an older reader
-    /// can still be served.
+    /// [`InvertedIndexPlugin::identity_column_for_version`]) and the ASCII
+    /// folding algorithm it selects. Always derived from the other fields by
+    /// [`Self::resolve_index_version`].
     index_version: u32,
 }
 
 impl InvertedIndexTrainingRequest {
     pub fn new(parameters: InvertedIndexParams) -> Self {
-        Self {
-            index_version: InvertedIndexPlugin::preserving_folding_index_version(&parameters)
-                .unwrap_or(INVERTED_ROW_ADDR_DOMAIN_VERSION),
+        let mut request = Self {
             parameters,
             criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
-        }
+            stable_row_ids: true,
+            index_version: INVERTED_ROW_ADDR_DOMAIN_VERSION,
+        };
+        request.resolve_index_version();
+        request
     }
-}
 
-impl TrainingRequest for InvertedIndexTrainingRequest {
-    fn set_stable_row_ids(&mut self, stable_row_ids: bool) {
-        // Training always scans row addresses. Without stable row ids a row id
-        // is that same value, so the segment can be committed in the
-        // pre-migration format an older reader still understands -- and
-        // naming the version here, before training, is what makes it write
-        // that format's `ROW_ID` column too.
+    fn resolve_index_version(&mut self) {
         self.index_version = if let Some(version) =
             InvertedIndexPlugin::preserving_folding_index_version(&self.parameters)
         {
@@ -892,11 +891,31 @@ impl TrainingRequest for InvertedIndexTrainingRequest {
             // segment from readers that predate it, whatever the row-id
             // layout.
             version
-        } else if stable_row_ids {
+        } else if self.stable_row_ids {
             INVERTED_ROW_ADDR_DOMAIN_VERSION
         } else {
+            // Training always scans row addresses. Without stable row ids a
+            // row id is that same value, so the segment can be committed in
+            // the pre-migration format an older reader still understands --
+            // and naming the version here, before training, is what makes it
+            // write that format's `ROW_ID` column too.
             InvertedIndexPlugin::legacy_index_version(&self.parameters)
         };
+    }
+}
+
+impl TrainingRequest for InvertedIndexTrainingRequest {
+    fn set_stable_row_ids(&mut self, stable_row_ids: bool) {
+        self.stable_row_ids = stable_row_ids;
+        self.resolve_index_version();
+    }
+
+    /// The segment folds the way segments at `index_version` do, so it is
+    /// written at a version that selects the same algorithm.
+    fn set_compatible_index_version(&mut self, index_version: u32) {
+        self.parameters.ascii_folding_policy =
+            Some(ascii_folding_policy_for_version(index_version));
+        self.resolve_index_version();
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1512,9 +1531,12 @@ mod tests {
         }
     }
 
-    /// Train an FTS segment through the plugin, as `create_index` does.
+    /// Train an FTS segment through the plugin, as `create_index` does; with
+    /// `compatible_version`, as a build extending segments at that version
+    /// does.
     async fn train_fts_through_plugin(
         params: &str,
+        compatible_version: Option<u32>,
         values: &[&str],
     ) -> (CreatedIndex, Arc<LanceIndexStore>, TempDir) {
         let plugin = InvertedIndexPlugin;
@@ -1522,9 +1544,12 @@ mod tests {
         let rows = Arc::new(UInt64Array::from_iter_values(0..values.len() as u64)) as ArrayRef;
         let training = RecordBatch::try_from_iter([("text", docs), (ROW_ADDR, rows)]).unwrap();
         let schema = training.schema();
-        let request = plugin
+        let mut request = plugin
             .new_training_request(params, schema.field(0))
             .unwrap();
+        if let Some(version) = compatible_version {
+            request.set_compatible_index_version(version);
+        }
         let input = RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(training)]));
         let directory = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
@@ -1583,31 +1608,38 @@ mod tests {
     }
 
     /// A new FTS index is written at the version that selects the preserving
-    /// algorithm; parameters naming the historical algorithm, which an
-    /// existing segment derives, build what every older writer built. The
-    /// details are the same either way. Each folds query text the way it
-    /// folded the documents.
+    /// algorithm; a segment trained to extend segments written before that
+    /// version builds what every older writer built. The details are the same
+    /// either way. Each folds query text the way it folded the documents.
     #[rstest]
     // Folding runs on each token after splitting, so "½" stays one token, "1/2",
     // and no longer matches the "12" of the third document.
-    #[case::new_index("{}", INVERTED_PRESERVING_FOLDING_VERSION, "preserve_non_ascii", &["1/2"], &[0])]
-    #[case::historical(
-        r#"{"ascii_folding_policy":"historical"}"#,
+    #[case::new_index(None, INVERTED_PRESERVING_FOLDING_VERSION, &["1/2"], &[0])]
+    #[case::extends_v4(
+        Some(INVERTED_ROW_ADDR_DOMAIN_VERSION),
         INVERTED_ROW_ADDR_DOMAIN_VERSION,
-        "historical",
         &["12"],
         &[0, 2]
     )]
+    #[case::extends_v5(
+        Some(INVERTED_PRESERVING_FOLDING_VERSION),
+        INVERTED_PRESERVING_FOLDING_VERSION,
+        &["1/2"],
+        &[0]
+    )]
     #[tokio::test]
     async fn test_fts_ascii_folding_round_trip(
-        #[case] params: &str,
+        #[case] compatible_version: Option<u32>,
         #[case] expected_version: u32,
-        #[case] expected_name: &str,
         #[case] expected_tokens: &[&str],
         #[case] expected_rows: &[u64],
     ) {
-        let (created, store, _directory) =
-            train_fts_through_plugin(params, &["\u{bd} cup", "1/2 cup", "12 cup"]).await;
+        let (created, store, _directory) = train_fts_through_plugin(
+            "{}",
+            compatible_version,
+            &["\u{bd} cup", "1/2 cup", "12 cup"],
+        )
+        .await;
         assert_eq!(created.index_version, expected_version);
         let details = decode_inverted_details(&created.index_details).unwrap();
         assert_eq!(
@@ -1625,12 +1657,30 @@ mod tests {
         assert_eq!(query_tokens(index, "\u{bd}"), expected_tokens);
         assert_eq!(fts_rows(index, "\u{bd}").await, expected_rows);
 
-        // Segments derived from this one name the algorithm its version
-        // selects, so they are written at the same version.
+        // The derived parameters name no algorithm: a segment trained from
+        // them alone is a new index, and one told it extends this segment
+        // keeps this segment's version.
         let derived = index.derive_index_params().unwrap();
-        let derived: serde_json::Value =
-            serde_json::from_str(derived.params.as_deref().unwrap()).unwrap();
-        assert_eq!(derived["ascii_folding_policy"], expected_name);
+        let derived_json = derived.params.as_deref().unwrap();
+        let value: serde_json::Value = serde_json::from_str(derived_json).unwrap();
+        assert!(value.get("ascii_folding_policy").is_none(), "{value}");
+        let (extended, _store, _directory) =
+            train_fts_through_plugin(derived_json, Some(created.index_version), &["\u{bd} cup"])
+                .await;
+        assert_eq!(extended.index_version, created.index_version);
+    }
+
+    /// The folding algorithm is not a creation option: a request naming one
+    /// is an unknown key, which the parameters ignore, and builds a new index.
+    #[tokio::test]
+    async fn test_fts_ascii_folding_policy_is_not_a_training_param() {
+        let (created, _store, _directory) = train_fts_through_plugin(
+            r#"{"ascii_folding_policy":"historical"}"#,
+            None,
+            &["\u{bd} cup"],
+        )
+        .await;
+        assert_eq!(created.index_version, INVERTED_PRESERVING_FOLDING_VERSION);
     }
 
     /// "㈜" (U+321C) folds to "(주)" with the preserving algorithm, and to
@@ -1638,27 +1688,30 @@ mod tests {
     /// "()".
     #[rstest]
     #[case::new_index(
-        r#"{"base_tokenizer":"whitespace"}"#,
+        None,
         INVERTED_PRESERVING_FOLDING_VERSION,
         "(\u{c8fc})\u{d55c}\u{ad6d}",
         &[0]
     )]
-    #[case::historical(
-        r#"{"base_tokenizer":"whitespace","ascii_folding_policy":"historical"}"#,
+    #[case::extends_v4(
+        Some(INVERTED_ROW_ADDR_DOMAIN_VERSION),
         INVERTED_ROW_ADDR_DOMAIN_VERSION,
         "()\u{d55c}\u{ad6d}",
         &[0, 1]
     )]
     #[tokio::test]
     async fn test_fts_folds_parenthesized_hangul(
-        #[case] params: &str,
+        #[case] compatible_version: Option<u32>,
         #[case] expected_version: u32,
         #[case] expected_token: &str,
         #[case] expected_rows: &[u64],
     ) {
-        let (created, store, _directory) =
-            train_fts_through_plugin(params, &["\u{321c}\u{d55c}\u{ad6d}", "()\u{d55c}\u{ad6d}"])
-                .await;
+        let (created, store, _directory) = train_fts_through_plugin(
+            r#"{"base_tokenizer":"whitespace"}"#,
+            compatible_version,
+            &["\u{321c}\u{d55c}\u{ad6d}", "()\u{d55c}\u{ad6d}"],
+        )
+        .await;
         assert_eq!(created.index_version, expected_version);
         let index = load_fts_through_plugin(store, &created.index_details, created.index_version)
             .await
@@ -1674,18 +1727,19 @@ mod tests {
     /// either.
     #[rstest]
     #[case::historical_at_v5(
-        r#"{"ascii_folding_policy":"historical"}"#,
+        Some(INVERTED_ROW_ADDR_DOMAIN_VERSION),
         INVERTED_PRESERVING_FOLDING_VERSION,
         "1/2"
     )]
-    #[case::preserving_at_v4("{}", INVERTED_ROW_ADDR_DOMAIN_VERSION, "12")]
+    #[case::preserving_at_v4(None, INVERTED_ROW_ADDR_DOMAIN_VERSION, "12")]
     #[tokio::test]
     async fn test_fts_version_selects_query_folding(
-        #[case] params: &str,
+        #[case] compatible_version: Option<u32>,
         #[case] index_version: u32,
         #[case] expected: &str,
     ) {
-        let (created, store, _directory) = train_fts_through_plugin(params, &["alpha"]).await;
+        let (created, store, _directory) =
+            train_fts_through_plugin("{}", compatible_version, &["alpha"]).await;
         let index = load_fts_through_plugin(store, &created.index_details, index_version)
             .await
             .unwrap();
@@ -1698,7 +1752,7 @@ mod tests {
     #[tokio::test]
     async fn test_fts_without_folding_keeps_row_addr_version() {
         let (created, _store, _directory) =
-            train_fts_through_plugin(r#"{"ascii_folding":false}"#, &["\u{bd} cup"]).await;
+            train_fts_through_plugin(r#"{"ascii_folding":false}"#, None, &["\u{bd} cup"]).await;
         assert_eq!(created.index_version, INVERTED_ROW_ADDR_DOMAIN_VERSION);
     }
 }

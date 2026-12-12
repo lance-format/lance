@@ -333,19 +333,14 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
         .await
         .expect("Failed to create dataset");
 
-    // The historical folding policy keeps the base index in the v1 format,
-    // which a new index's policy would gate behind a later version.
-    let fts_params = InvertedIndexParams::default()
-        .format_version(InvertedListFormatVersion::V1)
-        .ascii_folding_policy(lance_tokenizer::AsciiFoldingPolicy::Historical);
+    // An index compatible with version 4, which predates the preserving
+    // ASCII folding, keeps the v1 format; a new index is gated behind a
+    // later version.
+    let fts_params = InvertedIndexParams::default().format_version(InvertedListFormatVersion::V1);
     dataset
-        .create_index(
-            &["text"],
-            IndexType::Inverted,
-            Some("text_fts".to_string()),
-            &fts_params,
-            false,
-        )
+        .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
+        .name("text_fts".to_string())
+        .compatible_index_version(lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION)
         .await
         .expect("Failed to create v1 FTS index");
     let base_indices = dataset.load_indices().await.unwrap();

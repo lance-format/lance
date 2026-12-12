@@ -4149,26 +4149,6 @@ class LanceDataset(pa.dataset.Dataset):
             This is for the ``INVERTED`` index. If True, the index will convert
             non-ascii characters to ascii characters if possible.
             This would remove accents like "é" -> "e".
-        ascii_folding_policy: str, optional
-            This is for the ``INVERTED`` and ``NGRAM`` indices. Selects how
-            ASCII folding treats a character whose decomposition mixes ASCII and
-            non-ASCII parts, by selecting the index format version written.
-            ``"preserve_non_ascii"`` (the default for a new index) keeps the
-            non-ASCII parts, so "½" folds to "1/2"; it writes ``INVERTED``
-            format version 5 or ``NGRAM`` format version 2, which older Lance
-            releases do not read: they ignore the index and scan the column
-            instead. ``"historical"`` drops them, as indices written before
-            this option existed do, so "½" folds to "12", and writes the
-            version written before. The choice itself is not stored: an
-            existing index folds the way its format version selects, and
-            updating or optimizing it keeps that version; changing the
-            folding means rebuilding the index with ``replace=True``.
-            An ``INVERTED`` index built here with ``fragment_ids`` uses
-            ``"historical"``, because the commit that follows
-            :meth:`merge_index_metadata` records no index details or version,
-            and naming another policy there raises ``ValueError``; use
-            :meth:`create_index_uncommitted` for distributed builds that
-            keep the new default.
         analyzer: str, optional
             This is for the ``INVERTED`` index. Selects an analyzer profile:
             ``"text"`` (the default) or ``"code"``. The ``"code"`` profile sets
@@ -4255,30 +4235,26 @@ class LanceDataset(pa.dataset.Dataset):
         # Add fragment_ids and index_uuid to kwargs if provided
         if fragment_ids is not None:
             kwargs["fragment_ids"] = fragment_ids
-            # This path returns no metadata: its callers merge the files with
-            # merge_index_metadata and commit an Index that names no index
-            # details or version. Such a commit can only describe a segment
-            # with the historical folding, so that is the default here, and a
-            # request for another policy is rejected before any file is written.
-            if str(logical_index_type).upper() in ("INVERTED", "FTS"):
-                policy = kwargs.get("ascii_folding_policy")
-                if policy is None:
-                    kwargs["ascii_folding_policy"] = "historical"
-                elif policy != "historical" and kwargs.get("ascii_folding", True):
-                    raise ValueError(
-                        f"ascii_folding_policy={policy!r} cannot be used with "
-                        "create_scalar_index(fragment_ids=...), because the "
-                        "commit that follows merge_index_metadata records no "
-                        "index details or version. Use create_index_uncommitted "
-                        "and commit_existing_index_segments instead."
-                    )
         if index_uuid is not None:
             kwargs["index_uuid"] = index_uuid
         if progress_callback is not None:
             kwargs["progress_callback"] = progress_callback
         if format_version is not None:
             kwargs["format_version"] = format_version
-        self._ds.create_index([column], index_type, name, replace, train, None, kwargs)
+        # A fragment build here returns no metadata: its callers merge the
+        # files with merge_index_metadata and commit an Index that names no
+        # index details or version, so an INVERTED segment is built at a
+        # version such a commit can describe.
+        self._ds.create_index(
+            [column],
+            index_type,
+            name,
+            replace,
+            train,
+            None,
+            kwargs,
+            legacy_fragment_commit=fragment_ids is not None,
+        )
 
     def _create_index_impl(
         self,

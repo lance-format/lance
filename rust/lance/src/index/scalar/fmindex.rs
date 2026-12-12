@@ -103,6 +103,7 @@ pub(in crate::index) async fn merge_segments(
             Some(fragment_bitmap.iter().collect()),
             None,
             noop_progress(),
+            None,
         )
         .await?;
         (uuid, created, dataset.manifest.version)

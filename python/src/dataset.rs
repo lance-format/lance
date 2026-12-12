@@ -75,7 +75,9 @@ use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, PhraseQuery};
 use lance_index::{
     FtsPrewarmOptions, IndexParams, IndexType, PrewarmOptions,
     progress::{IndexBuildProgress, NoopIndexBuildProgress},
-    scalar::inverted::{AsciiFoldingPolicy, DocumentGranularity, InvertedListFormatVersion},
+    scalar::inverted::{
+        DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedListFormatVersion,
+    },
     scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
     vector::{
         hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams,
@@ -2981,7 +2983,10 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None))]
+    /// `legacy_fragment_commit` marks a fragment build of
+    /// `create_scalar_index(fragment_ids=...)`, whose caller commits the
+    /// merged files through a path that records no index details or version.
+    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, legacy_fragment_commit = false))]
     #[allow(clippy::too_many_arguments)]
     fn create_index(
         &mut self,
@@ -2992,6 +2997,7 @@ impl Dataset {
         train: Option<bool>,
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
+        legacy_fragment_commit: bool,
     ) -> PyResult<PyLance<IndexMetadata>> {
         // An external encoder can release Python while it reads a pinned snapshot.
         if let Some(kwargs) = kwargs
@@ -3038,25 +3044,10 @@ impl Dataset {
                 index_type: "bitmap".to_string(),
                 params: None,
             }),
-            "NGRAM" => {
-                let mut params = None;
-                if let Some(kwargs) = kwargs
-                    && let Some(policy) = kwargs.get_item("ascii_folding_policy")?
-                    && !policy.is_none()
-                {
-                    let policy = parse_ascii_folding_policy(&policy)?;
-                    params = Some(
-                        serde_json::json!({
-                            "ascii_folding_policy": ascii_folding_policy_name(policy)
-                        })
-                        .to_string(),
-                    );
-                }
-                Box::new(ScalarIndexParams {
-                    index_type: "ngram".to_string(),
-                    params,
-                })
-            }
+            "NGRAM" => Box::new(ScalarIndexParams {
+                index_type: "ngram".to_string(),
+                params: None,
+            }),
             "ZONEMAP" => Box::new(ScalarIndexParams {
                 index_type: "zonemap".to_string(),
                 params: None,
@@ -3131,7 +3122,6 @@ impl Dataset {
                         "remove_stop_words",
                         "custom_stop_words",
                         "ascii_folding",
-                        "ascii_folding_policy",
                         "min_ngram_length",
                         "max_ngram_length",
                         "prefix_only",
@@ -3175,11 +3165,6 @@ impl Dataset {
                         params = params
                             .block_size(block_size.extract()?)
                             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                    }
-                    if let Some(policy) = kwargs.get_item("ascii_folding_policy")?
-                        && !policy.is_none()
-                    {
-                        params = params.ascii_folding_policy(parse_ascii_folding_policy(&policy)?);
                     }
                     if let Some(memory_limit) = kwargs.get_item("memory_limit")? {
                         params = params.memory_limit_mb(memory_limit.extract()?);
@@ -3266,6 +3251,13 @@ impl Dataset {
         let has_fragment_ids = fragment_ids.is_some();
         if let Some(fragment_ids) = fragment_ids {
             builder = builder.fragments(fragment_ids);
+            // That commit cannot describe a segment at a version that
+            // postdates the legacy layout, so an FTS segment built for it is
+            // made compatible with the last such version and keeps the
+            // historical ASCII folding.
+            if legacy_fragment_commit && idx_type == IndexType::Inverted {
+                builder = builder.compatible_index_version(INVERTED_ROW_ADDR_DOMAIN_VERSION);
+            }
         }
         if let Some(index_uuid) = index_uuid {
             builder = builder.index_uuid(index_uuid);
@@ -5579,26 +5571,6 @@ fn prepare_vector_index_params(
             .insert("lancedb.accelerator".to_string(), acc.to_string());
     }
     Ok(params)
-}
-
-/// Parse the `ascii_folding_policy` keyword of an INVERTED or NGRAM index.
-fn parse_ascii_folding_policy(value: &Bound<'_, PyAny>) -> PyResult<AsciiFoldingPolicy> {
-    let name: String = value.extract()?;
-    match name.as_str() {
-        "historical" => Ok(AsciiFoldingPolicy::Historical),
-        "preserve_non_ascii" => Ok(AsciiFoldingPolicy::PreserveNonAscii),
-        other => Err(PyValueError::new_err(format!(
-            "unknown ascii_folding_policy '{other}', expected 'historical' or \
-             'preserve_non_ascii'"
-        ))),
-    }
-}
-
-fn ascii_folding_policy_name(policy: AsciiFoldingPolicy) -> &'static str {
-    match policy {
-        AsciiFoldingPolicy::Historical => "historical",
-        AsciiFoldingPolicy::PreserveNonAscii => "preserve_non_ascii",
-    }
 }
 
 #[cfg(test)]

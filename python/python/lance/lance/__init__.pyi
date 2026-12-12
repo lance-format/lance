@@ -775,6 +775,8 @@ class _Dataset:
         replace: Optional[bool] = None,
         storage_options: Optional[Dict[str, str]] = None,
         kwargs: Optional[Dict[str, Any]] = None,
+        *,
+        legacy_fragment_commit: bool = False,
     ): ...
     def drop_index(self, name: str): ...
     def prewarm_index(

@@ -2362,17 +2362,19 @@ mod tests {
             // Keep a deletion vector on a surviving indexed fragment, to cover the block-list path.
             dataset.delete("id = 202").await.unwrap();
         }
-        // The historical folding policy keeps the segments in the legacy
-        // row-id domain this test exercises.
+        // Segments compatible with version 4, which predates the preserving
+        // ASCII folding, stay in the legacy row-id domain this test
+        // exercises; a new index is gated behind a later version.
+        let compatible = lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION;
         let params = InvertedIndexParams::default()
             .format_version(InvertedListFormatVersion::V1)
-            .with_position(false)
-            .ascii_folding_policy(lance_tokenizer::AsciiFoldingPolicy::Historical);
+            .with_position(false);
         // An existing index overlaps the rewrite, causing deferred compaction to
         // record reuse history while its replacement builds on a pinned snapshot.
         let old_index = dataset
             .create_index_builder(&["text"], IndexType::Inverted, &params)
             .name("text_idx".into())
+            .compatible_index_version(compatible)
             .fragments((0..3).chain(101..259).collect())
             .execute_uncommitted()
             .await
@@ -2388,6 +2390,7 @@ mod tests {
                 build_snapshot
                     .create_index_builder(&["text"], IndexType::Inverted, &params)
                     .name("text_idx".into())
+                    .compatible_index_version(compatible)
                     .replace(true)
                     .fragments(fragments)
                     .execute_uncommitted()
