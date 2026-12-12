@@ -823,16 +823,25 @@ fn do_write_fragments(
 ) -> PyResult<Transaction> {
     let batches = convert_reader(reader)?;
 
-    let params = match kwargs {
+    let mut params = match kwargs {
         Some(params) => get_write_params(params, &dest.table_root_uri()?)?.unwrap_or_default(),
         None => WriteParams::default(),
     };
-
+    let defaults = if let Some(kwargs) = kwargs
+        && let Some(inherited) = kwargs.get_item("inherited_storage_options")?
+        && inherited.extract::<bool>()?
+    {
+        params.store_params.take()
+    } else {
+        None
+    };
+    let mut builder = InsertBuilder::new(dest.as_dest()).with_params(&params);
+    if let Some(defaults) = &defaults {
+        builder = builder.with_default_store_params(defaults);
+    }
     rt().block_on(
         Some(reader.py()),
-        InsertBuilder::new(dest.as_dest())
-            .with_params(&params)
-            .execute_uncommitted_stream(batches),
+        builder.execute_uncommitted_stream(batches),
     )?
     .map_err(|err| PyIOError::new_err(err.to_string()))
 }

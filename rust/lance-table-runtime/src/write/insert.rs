@@ -11,7 +11,7 @@ use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::tracing::{DATASET_WRITING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result, is_system_column};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
 use lance_table::format::Fragment;
@@ -58,6 +58,7 @@ pub struct InsertBuilder<'a> {
     disable_dictionary_split: bool,
     observed: bool,
     default_session: Option<Arc<TableSession>>,
+    default_store_params: Option<&'a ObjectStoreParams>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     lifecycle_hook: Option<Arc<dyn CommitLifecycleHook>>,
@@ -75,6 +76,7 @@ impl<'a> InsertBuilder<'a> {
             disable_dictionary_split: false,
             observed: true,
             default_session: None,
+            default_store_params: None,
             seed_hook: None,
             index_hook: None,
             lifecycle_hook: None,
@@ -117,6 +119,13 @@ impl<'a> InsertBuilder<'a> {
     #[doc(hidden)]
     pub fn with_default_session(mut self, session: Arc<TableSession>) -> Self {
         self.default_session = Some(session);
+        self
+    }
+
+    /// Keep inherited connection defaults distinct from an explicit writer override.
+    #[doc(hidden)]
+    pub fn with_default_store_params(mut self, params: &'a ObjectStoreParams) -> Self {
+        self.default_store_params = Some(params);
         self
     }
 
@@ -416,12 +425,10 @@ impl<'a> InsertBuilder<'a> {
         .await?;
 
         if let Some(targets) = &mut target_base_info {
-            TargetBaseInfo::bind_memory_stores(
-                targets,
-                destination.map(Table::view),
-                Some(&context.params),
-            )
-            .await?;
+            // Inherited connection defaults must not replace an existing
+            // memory store. Only the caller's own options select a new one.
+            TargetBaseInfo::bind_memory_stores(targets, destination.map(Table::view), self.params)
+                .await?;
         }
 
         if self.preassigned_data_file_name.is_some() && target_base_info.is_some() {
@@ -639,6 +646,9 @@ impl<'a> InsertBuilder<'a> {
 
     async fn resolve_context(&self) -> Result<WriteContext<'a>> {
         let mut params = self.params.cloned().unwrap_or_default();
+        if params.store_params.is_none() {
+            params.store_params = self.default_store_params.cloned();
+        }
         if let Some(cb) = self.write_progress.clone() {
             params.write_progress = Some(cb);
         }
