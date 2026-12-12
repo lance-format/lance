@@ -21,6 +21,7 @@ pub(crate) mod zonemap;
 
 use super::field_dependencies::input_field_ids;
 use super::frag_reuse::{ResolvedRemapping, SegmentRemappingPlan};
+use super::numeric_field_ids;
 #[doc(hidden)]
 pub use cursor_text::AdmittedFtsText;
 pub use inverted::{
@@ -53,7 +54,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_functions::core::expr_ext::FieldAccessor;
 use futures::TryStreamExt;
 use itertools::Itertools;
-use lance_core::datatypes::{Field, format_field_path};
+use lance_core::datatypes::{Field, FieldId, format_field_path};
 use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::utils::tracing::{IO_TYPE_OPEN_SCALAR, TRACE_IO_EVENTS};
@@ -1143,7 +1144,7 @@ pub async fn load_scalar_segment_params(
                 "Scalar index {} ({}) must have one keyed field, got {:?}",
                 segment.name,
                 segment.uuid,
-                segment.keyed_fields()
+                numeric_field_ids(segment.keyed_fields())
             ))
         })?;
     let column = dataset.schema().field_path(field_id)?;
@@ -1655,7 +1656,7 @@ pub struct AdmittedFtsSnapshot<'a> {
 #[doc(hidden)]
 pub struct AdmittedFtsColumn {
     segments: Vec<IndexMetadata>,
-    field_id: i32,
+    field_id: FieldId,
     canonical_path: String,
     snapshot_uri: String,
     snapshot_etag: Option<String>,
@@ -1669,7 +1670,7 @@ impl AdmittedFtsColumn {
         &self.segments
     }
 
-    pub fn field_id(&self) -> i32 {
+    pub fn field_id(&self) -> FieldId {
         self.field_id
     }
 
@@ -2017,7 +2018,7 @@ impl<'a> AdmittedFtsSnapshot<'a> {
         Ok(index)
     }
 
-    fn decode_segment(&self, entry: &[u8], field_id: i32) -> Result<IndexMetadata> {
+    fn decode_segment(&self, entry: &[u8], field_id: FieldId) -> Result<IndexMetadata> {
         let proto = lance_table::format::pb::IndexMetadata::decode(entry)?;
         if proto.base_id.is_some()
             || !proto.local_fragment_aliases.is_empty()
@@ -2412,7 +2413,7 @@ pub fn index_matches_criteria(
             return Err(Error::invalid_input_source(format!(
                 "An index {} on the field with id {} co-exists with other indices on the same column but was written with an older Lance version, and this is not supported.  Please retrain this index.",
                 index.name,
-                index.fields.first().unwrap_or(&0),
+                index.fields.first().map_or(0, |id| id.get()),
             ).into()));
         }
 
@@ -2570,7 +2571,7 @@ mod tests {
         lance_table::format::IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
             name: name.to_string(),
-            fields: vec![field_id],
+            fields: vec![FieldId::from(field_id)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: None,
@@ -2769,8 +2770,8 @@ mod tests {
     fn test_index_matches_criteria_covered_index() {
         let mut btree_index = make_index_metadata("btree_index", 1, Some(IndexType::BTree));
         // Keyed on field 1, carrying field 2 -- a valid trailing subset.
-        btree_index.fields = vec![1, 2];
-        btree_index.covering_fields = vec![2];
+        btree_index.fields = vec![FieldId::from(1), FieldId::from(2)];
+        btree_index.covering_fields = vec![FieldId::from(2)];
 
         let criteria = IndexCriteria {
             must_support_fts: false,
@@ -2797,7 +2798,7 @@ mod tests {
         // A genuinely composite index -- two keyed fields, no declaration --
         // stays rejected: `for_column` means the index maps to a single column.
         let mut composite = make_index_metadata("composite", 1, Some(IndexType::BTree));
-        composite.fields = vec![1, 2];
+        composite.fields = vec![FieldId::from(1), FieldId::from(2)];
         composite.covering_fields = vec![];
         let result =
             index_matches_criteria(&composite, &criteria, &[&field], false, &schema).unwrap();
@@ -3290,7 +3291,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (id)"
         );
 
@@ -3364,7 +3365,7 @@ mod tests {
         assert_eq!(indices[0].name, "id_btree", "Index name should match");
         assert_eq!(
             indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (id)"
         );
 
@@ -3410,7 +3411,7 @@ mod tests {
         assert_eq!(indices[0].name, "id_btree", "Index name should match");
         assert_eq!(
             indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (id)"
         );
 
@@ -3509,7 +3510,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (category)"
         );
     }
@@ -3592,7 +3593,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (text)"
         );
 
@@ -3726,7 +3727,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (value)"
         );
 

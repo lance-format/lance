@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::datatypes::FieldId;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::pbold::{BTreeIndexDetails, InvertedIndexDetails, ZoneMapIndexDetails};
@@ -157,9 +158,9 @@ pub struct IndexScanStatistics {
     /// Logical index name.
     pub index_name: String,
     /// Field IDs the index searches on, in key order.
-    pub keyed_field_ids: Vec<i32>,
+    pub keyed_field_ids: Vec<FieldId>,
     /// Field IDs whose values the index carries.
-    pub covering_field_ids: Vec<i32>,
+    pub covering_field_ids: Vec<FieldId>,
     /// Persisted details type URL, when present and shared by every segment.
     pub type_url: Option<String>,
     /// Recorded index type, when known and shared by every segment.

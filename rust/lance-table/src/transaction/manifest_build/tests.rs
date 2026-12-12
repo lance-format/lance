@@ -159,7 +159,7 @@ fn manifest_with_file(path: &str) -> Manifest {
     let mut manifest = sample_manifest();
     manifest.fragments = Arc::new(vec![Fragment::new(0).with_file(
         path,
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         ConcreteFileVersion::V2_0,
         None,
@@ -189,7 +189,7 @@ fn user_bitmap(indices: &[IndexMetadata]) -> RoaringBitmap {
 }
 
 /// The three in-place column rewrites of field 0 on fragment 0.
-fn in_place_rewrite(kind: &str, manifest: &Manifest, fields: Vec<u32>) -> Operation {
+fn in_place_rewrite(kind: &str, manifest: &Manifest, fields: Vec<FieldId>) -> Operation {
     match kind {
         "update" => {
             let mut update = crate::transaction::test_support::update_txn(vec![]);
@@ -208,7 +208,7 @@ fn in_place_rewrite(kind: &str, manifest: &Manifest, fields: Vec<u32>) -> Operat
         "merge" => Operation::Merge {
             fragments: vec![Fragment::new(0).with_file(
                 "b.lance",
-                fields.iter().map(|f| *f as i32).collect(),
+                fields,
                 vec![0],
                 ConcreteFileVersion::V2_0,
                 None,
@@ -221,7 +221,7 @@ fn in_place_rewrite(kind: &str, manifest: &Manifest, fields: Vec<u32>) -> Operat
                 0,
                 DataFile::new(
                     "b.lance",
-                    fields.iter().map(|f| *f as i32).collect(),
+                    fields,
                     vec![0],
                     ConcreteFileVersion::V2_0,
                     None,
@@ -251,7 +251,7 @@ fn legacy_rewrite_rejects_unknown_index_coverage(
         manifest.reader_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
         manifest.writer_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
     }
-    let mut operation = in_place_rewrite(kind, &manifest, vec![0]);
+    let mut operation = in_place_rewrite(kind, &manifest, vec![FieldId::from(0)]);
     if let Operation::Update { update_mode, .. } = &mut operation {
         *update_mode = Some(UpdateMode::RewriteColumns);
     }
@@ -281,11 +281,11 @@ fn legacy_rewrite_rejects_unknown_nested_index_coverage(
     )]))
     .unwrap();
     let mut index = sample_index_metadata("nested_idx");
-    index.fields = vec![indexed];
+    index.fields = vec![FieldId::from(indexed)];
     index.fragment_bitmap = None;
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite("update", &manifest, vec![rewritten]),
+        in_place_rewrite("update", &manifest, vec![FieldId::from(rewritten as i32)]),
         None,
     );
     let error = transaction
@@ -294,6 +294,47 @@ fn legacy_rewrite_rejects_unknown_nested_index_coverage(
     assert!(matches!(error, Error::InvalidInput { .. }));
     assert!(error.to_string().contains("nested_idx"));
     assert!(error.to_string().contains("unknown fragment coverage"));
+}
+
+#[rstest]
+#[case::unsigned_alias("update", -1)]
+#[case::lineage_alias("update", -3)]
+#[case::replacement_lineage("data_replacement", -3)]
+#[case::replacement_tombstone("data_replacement", -2)]
+fn reserved_rewrites_preserve_unknown_index_coverage(
+    #[case] kind: &str,
+    #[case] raw_id: i32,
+    #[values(false, true)] tagged: bool,
+) {
+    let mut manifest = manifest_with_file("a.lance");
+    let mut index = sample_index_metadata("reserved_idx");
+    index.fields = vec![FieldId::from(raw_id)];
+    index.fragment_bitmap = None;
+    let uuid = index.uuid;
+    let mut indices = vec![index];
+    if tagged {
+        indices.push(tagged_entry(&[(&[5], &[0])]));
+    } else {
+        manifest.reader_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
+        manifest.writer_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
+    }
+    let mut operation = in_place_rewrite(kind, &manifest, vec![FieldId::from(raw_id)]);
+    if let Operation::Update { update_mode, .. } = &mut operation {
+        *update_mode = Some(UpdateMode::RewriteColumns);
+    }
+    let (_, prepared, _) = Transaction::new(manifest.version, operation, None)
+        .prepare_indices(
+            Some(&manifest),
+            indices,
+            &default_build_config(),
+            None,
+            FragReuseUpdate::None,
+        )
+        .unwrap()
+        .into_parts();
+    let index = prepared.iter().find(|index| index.uuid == uuid).unwrap();
+    assert_eq!(index.fragment_bitmap, None);
+    assert_eq!(index.fields, vec![FieldId::from(raw_id)]);
 }
 
 /// Only an operation that writes the opt-in key activates minor-version
@@ -420,7 +461,7 @@ fn tagged_history_withdraws_in_place_rewrite_covered_only_by_translation(#[case]
     let (segment, fri) = translating_segment_and_entry();
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite(kind, &manifest, vec![0]),
+        in_place_rewrite(kind, &manifest, vec![FieldId::from(0)]),
         None,
     );
     let (_, indices) = transaction
@@ -456,7 +497,7 @@ fn tagged_history_withdraws_mixed_provenance_whole(#[case] kind: &str) {
     segment.fragment_bitmap = Some([0u32, 5].into_iter().collect());
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite(kind, &manifest, vec![0]),
+        in_place_rewrite(kind, &manifest, vec![FieldId::from(0)]),
         None,
     );
     let (_, indices) = transaction
@@ -495,7 +536,7 @@ fn tagged_history_without_a_walkable_lineage_withdraws_every_retired_source() {
         &mut indices,
         Some(&unwalkable),
         &live,
-        &[(0, vec![0])],
+        &[(0, vec![FieldId::from(0)])],
     );
     assert_eq!(
         user_bitmap(&indices),
@@ -507,7 +548,12 @@ fn tagged_history_without_a_walkable_lineage_withdraws_every_retired_source() {
         .unwrap()
         .unwrap();
     let mut indices = vec![segment];
-    Transaction::withdraw_rewritten_coverage(&mut indices, Some(&walkable), &live, &[(0, vec![0])]);
+    Transaction::withdraw_rewritten_coverage(
+        &mut indices,
+        Some(&walkable),
+        &live,
+        &[(0, vec![FieldId::from(0)])],
+    );
     assert_eq!(
         user_bitmap(&indices),
         [6u32, 7].into_iter().collect::<RoaringBitmap>(),
@@ -524,12 +570,24 @@ fn tagged_history_without_a_walkable_lineage_withdraws_every_retired_source() {
 fn tagged_history_retires_an_emptied_segment_only_beside_a_serving_sibling() {
     let mut manifest = manifest_with_file("a.lance");
     let mut unrelated_field = manifest.schema.fields[0].clone();
-    unrelated_field.id = 1;
+    unrelated_field.id = FieldId::from(1);
     unrelated_field.name = "other".into();
     manifest.schema.fields.push(unrelated_field);
     manifest.fragments = Arc::new(vec![
-        Fragment::new(0).with_file("a.lance", vec![0], vec![0], ConcreteFileVersion::V2_0, None),
-        Fragment::new(1).with_file("c.lance", vec![0], vec![0], ConcreteFileVersion::V2_0, None),
+        Fragment::new(0).with_file(
+            "a.lance",
+            vec![FieldId::from(0)],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            None,
+        ),
+        Fragment::new(1).with_file(
+            "c.lance",
+            vec![FieldId::from(0)],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            None,
+        ),
     ]);
     let (translating, fri) = translating_segment_and_entry();
     let mut sibling = sample_index_metadata("id_idx");
@@ -537,11 +595,11 @@ fn tagged_history_retires_an_emptied_segment_only_beside_a_serving_sibling() {
     sibling.fragment_bitmap = Some([1u32].into_iter().collect());
     let mut unknown = sample_index_metadata("other_idx");
     unknown.uuid = Uuid::new_v4();
-    unknown.fields = vec![1];
+    unknown.fields = vec![FieldId::from(1)];
     unknown.fragment_bitmap = None;
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite("update", &manifest, vec![0]),
+        in_place_rewrite("update", &manifest, vec![FieldId::from(0)]),
         None,
     );
 
@@ -613,7 +671,7 @@ fn tagged_history_leaves_unrelated_lineage_alone() {
     segment.fragment_bitmap = Some([6u32].into_iter().collect());
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite("update", &manifest, vec![0]),
+        in_place_rewrite("update", &manifest, vec![FieldId::from(0)]),
         None,
     );
     let (_, indices) = transaction
@@ -636,7 +694,7 @@ fn tagged_history_without_readable_history_is_an_error() {
     fri.index_details = None;
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite("update", &manifest, vec![0]),
+        in_place_rewrite("update", &manifest, vec![FieldId::from(0)]),
         None,
     );
     let error = transaction
@@ -665,10 +723,10 @@ fn tagged_history_without_readable_history_is_an_error() {
 fn tagged_history_prunes_or_keeps_what_the_history_says(#[case] kind: &str, #[case] shape: &str) {
     let manifest = manifest_with_file("a.lance");
     let (mut segment, mut fri) = translating_segment_and_entry();
-    let mut fields = vec![0];
+    let mut fields = vec![FieldId::from(0)];
     match shape {
         "direct" => segment.fragment_bitmap = Some([0u32].into_iter().collect()),
-        "unindexed_field" => fields = vec![1],
+        "unindexed_field" => fields = vec![FieldId::from(1)],
         // Fragment 5 was rewritten into 7, not into the rewritten 0.
         "off_lineage" => fri = tagged_entry(&[(&[5], &[7])]),
         _ => unreachable!(),
@@ -1214,7 +1272,7 @@ fn prepare_indices_keeps_original_and_withdraws_prepared(#[case] kind: &str) {
     unrelated.fragment_bitmap = Some([6u32].into_iter().collect());
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite(kind, &manifest, vec![0]),
+        in_place_rewrite(kind, &manifest, vec![FieldId::from(0)]),
         None,
     );
     let config = default_build_config();
@@ -1267,7 +1325,7 @@ fn prepare_indices_prunes_by_id_on_an_untagged_table(#[case] kind: &str) {
     segment.fragment_bitmap = Some([0u32, 3].into_iter().collect());
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite(kind, &manifest, vec![0]),
+        in_place_rewrite(kind, &manifest, vec![FieldId::from(0)]),
         None,
     );
     let prepared = transaction
@@ -1295,7 +1353,7 @@ fn prepare_indices_keeps_coverage_for_moved_values() {
     manifest.writer_feature_flags &= !FLAG_FRAGMENT_REUSE_INDEX;
     let mut segment = sample_index_metadata("id_idx");
     segment.fragment_bitmap = Some([0u32, 3].into_iter().collect());
-    let mut operation = in_place_rewrite("data_replacement", &manifest, vec![0]);
+    let mut operation = in_place_rewrite("data_replacement", &manifest, vec![FieldId::from(0)]);
     let Operation::DataReplacement { data_change, .. } = &mut operation else {
         unreachable!()
     };
@@ -1359,7 +1417,7 @@ fn prepare_indices_external_history_needs_the_supplied_ledger() {
     external.index_details = None;
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite("update", &manifest, vec![0]),
+        in_place_rewrite("update", &manifest, vec![FieldId::from(0)]),
         None,
     );
     let error = transaction
@@ -1395,7 +1453,7 @@ fn prepare_indices_corrupt_inline_details_is_an_error() {
     fri.index_details = Some(Arc::new(details));
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite("update", &manifest, vec![0]),
+        in_place_rewrite("update", &manifest, vec![FieldId::from(0)]),
         None,
     );
     let error = transaction
@@ -1430,7 +1488,7 @@ fn build_manifest_prepared_refuses_a_result_prepared_against_another_manifest() 
     let (segment, fri) = translating_segment_and_entry();
     let transaction = Transaction::new(
         manifest.version,
-        in_place_rewrite("update", &manifest, vec![0]),
+        in_place_rewrite("update", &manifest, vec![FieldId::from(0)]),
         None,
     );
     let prepared = transaction
@@ -1775,7 +1833,11 @@ fn test_schema_change_prunes_irrelevant_overlays(#[case] is_merge: bool) {
     projected_schema.fields.retain(|field| field.name != "c");
 
     let overlay = |path: &str, fields: Vec<i32>| DataOverlayFile {
-        data_file: DataFile::new_legacy_from_fields(path, fields, None),
+        data_file: DataFile::new_legacy_from_fields(
+            path,
+            fields.into_iter().map(FieldId::from).collect(),
+            None,
+        ),
         coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
         committed_version: 1,
     };
@@ -2089,8 +2151,8 @@ fn zone_write_seeds_version_config_validates_and_activates_flag() {
 
 fn covered_index(name: &str, fields: Vec<i32>, covering_fields: Vec<i32>) -> IndexMetadata {
     IndexMetadata {
-        fields,
-        covering_fields,
+        fields: fields.into_iter().map(FieldId::from).collect(),
+        covering_fields: covering_fields.into_iter().map(FieldId::from).collect(),
         ..sample_index_metadata(name)
     }
 }
@@ -2320,7 +2382,7 @@ fn test_update_build_manifest_does_not_restore_projected_files(
     }
     let projected_file = DataFile::new(
         "projected.lance",
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         ConcreteFileVersion::V2_0,
         None,
@@ -2332,7 +2394,7 @@ fn test_update_build_manifest_does_not_restore_projected_files(
     let mut updated = manifest.fragments[1].clone();
     updated.files.push(DataFile::new(
         "dropped.lance",
-        vec![1],
+        vec![FieldId::from(1)],
         vec![0],
         ConcreteFileVersion::V2_0,
         None,
@@ -2341,7 +2403,7 @@ fn test_update_build_manifest_does_not_restore_projected_files(
     updated.physical_rows = Some(42);
     let inserted_projected_file = DataFile::new(
         "inserted-projected.lance",
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         ConcreteFileVersion::V2_0,
         None,
@@ -2353,7 +2415,7 @@ fn test_update_build_manifest_does_not_restore_projected_files(
         inserted_projected_file.clone(),
         DataFile::new(
             "inserted-dropped.lance",
-            vec![1],
+            vec![FieldId::from(1)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -2398,7 +2460,7 @@ fn test_update_build_manifest_does_not_restore_projected_files(
             removed_fragment_ids: vec![],
             updated_fragments: vec![updated],
             new_fragments: vec![inserted],
-            fields_modified: vec![1],
+            fields_modified: vec![FieldId::from(1)],
             mem_wal_dir_id: None,
             compacted_sstables: vec![],
             fields_for_preserving_frag_bitmap: vec![],
@@ -2417,7 +2479,7 @@ fn test_update_build_manifest_does_not_restore_projected_files(
     assert_eq!(fragment.files, expected_updated_files);
     assert_eq!(fragment.physical_rows, Some(42));
     assert_eq!(new_manifest.fragments[3].files, expected_inserted_files);
-    assert_eq!(new_manifest.max_field_id(), 0);
+    assert_eq!(new_manifest.max_field_id().get(), 0);
 }
 
 #[test]
@@ -2428,7 +2490,7 @@ fn test_remove_tombstoned_data_files() {
     // Add a normal data file with valid field IDs
     fragment.files.push(DataFile {
         path: "normal.lance".to_string(),
-        fields: Arc::from([1, 2, 3]),
+        fields: Arc::from([FieldId::from(1), FieldId::from(2), FieldId::from(3)]),
         column_indices: Arc::from([]),
         file_major_version: 2,
         file_minor_version: 0,
@@ -2440,7 +2502,7 @@ fn test_remove_tombstoned_data_files() {
     // Add a data file with all fields tombstoned
     fragment.files.push(DataFile {
         path: "all_tombstoned.lance".to_string(),
-        fields: Arc::from([-2, -2, -2]),
+        fields: Arc::from([FieldId::TOMBSTONE, FieldId::TOMBSTONE, FieldId::TOMBSTONE]),
         column_indices: Arc::from([]),
         file_major_version: 2,
         file_minor_version: 0,
@@ -2452,7 +2514,7 @@ fn test_remove_tombstoned_data_files() {
     // Add a data file with mixed tombstoned and valid fields
     fragment.files.push(DataFile {
         path: "mixed.lance".to_string(),
-        fields: Arc::from([4, -2, 5]),
+        fields: Arc::from([FieldId::from(4), FieldId::TOMBSTONE, FieldId::from(5)]),
         column_indices: Arc::from([]),
         file_major_version: 2,
         file_minor_version: 0,
@@ -2464,7 +2526,7 @@ fn test_remove_tombstoned_data_files() {
     // Add another fully tombstoned file
     fragment.files.push(DataFile {
         path: "another_tombstoned.lance".to_string(),
-        fields: Arc::from([-2_i32]),
+        fields: Arc::from([FieldId::TOMBSTONE]),
         column_indices: Arc::from([]),
         file_major_version: 2,
         file_minor_version: 0,
@@ -2584,7 +2646,7 @@ fn test_partial_rewrite_missing_current_version_meta(#[case] has_staged_stamp: b
 
     let data_file = DataFile::new(
         "data.lance",
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         LanceFileVersion::Stable.resolve(),
         None,
@@ -2656,7 +2718,7 @@ fn test_bitmap_cardinality_exceeds_physical_rows() {
 
     let data_file = DataFile::new(
         "data.lance",
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         LanceFileVersion::Stable.resolve(),
         None,
@@ -2716,7 +2778,7 @@ fn test_bitmap_max_offset_exceeds_physical_rows() {
 
     let data_file = DataFile::new(
         "data.lance",
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         LanceFileVersion::Stable.resolve(),
         None,
@@ -2776,7 +2838,7 @@ fn test_bitmap_at_exact_physical_rows_boundary_succeeds() {
 
     let data_file = DataFile::new(
         "data.lance",
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         LanceFileVersion::Stable.resolve(),
         None,
@@ -2836,7 +2898,7 @@ fn test_updated_fragment_offsets_key_not_in_updated_fragments_is_rejected() {
             id,
             files: vec![DataFile::new(
                 format!("{id}.lance"),
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 LanceFileVersion::Stable.resolve(),
                 None,
@@ -3031,7 +3093,7 @@ fn merge_build_manifest_refreshes_last_updated_when_data_files_change_stable_row
     let mk_file = |path: &str| {
         DataFile::new(
             path,
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             LanceFileVersion::Stable.resolve(),
             None,
@@ -3106,7 +3168,7 @@ fn merge_build_manifest_skips_refresh_when_carry_forward_stable_row_ids() {
 
     let data_file = DataFile::new(
         "same.lance",
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         LanceFileVersion::Stable.resolve(),
         None,
@@ -3184,7 +3246,7 @@ fn merge_build_manifest_skips_refresh_when_carry_forward_stable_row_ids() {
 fn merge_test_file(path: &str) -> DataFile {
     DataFile::new(
         path,
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         LanceFileVersion::Stable.resolve(),
         None,
@@ -3455,7 +3517,7 @@ fn merge_build_manifest_no_last_updated_refresh_without_stable_row_ids() {
     let mk_file = |path: &str| {
         DataFile::new(
             path,
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             LanceFileVersion::Stable.resolve(),
             None,
@@ -3524,7 +3586,7 @@ fn merge_build_manifest_sets_both_version_meta_for_new_fragment_id_stable_row_id
     let mk_file = |path: &str| {
         DataFile::new(
             path,
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             LanceFileVersion::Stable.resolve(),
             None,
@@ -3731,7 +3793,7 @@ fn test_data_overlay_build_manifest_updates_row_lineage() {
                         DataOverlayFile {
                             data_file: DataFile::new_legacy_from_fields(
                                 "dense.lance",
-                                vec![1],
+                                [1].map(FieldId::from).to_vec(),
                                 None,
                             ),
                             coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
@@ -3740,7 +3802,7 @@ fn test_data_overlay_build_manifest_updates_row_lineage() {
                         DataOverlayFile {
                             data_file: DataFile::new_legacy_from_fields(
                                 "sparse.lance",
-                                vec![1, 2],
+                                [1, 2].map(FieldId::from).to_vec(),
                                 None,
                             ),
                             coverage: OverlayCoverage::sparse(vec![
@@ -3756,7 +3818,7 @@ fn test_data_overlay_build_manifest_updates_row_lineage() {
                     overlays: vec![DataOverlayFile {
                         data_file: DataFile::new_legacy_from_fields(
                             "migrated.lance",
-                            vec![1],
+                            [1].map(FieldId::from).to_vec(),
                             None,
                         ),
                         coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([1u32])),
@@ -3812,12 +3874,16 @@ fn test_data_replacement_tombstones_overlaid_fields() {
     // version, which is what makes the replacement the newer value.
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
-        DataFile::new_legacy_from_fields("f3.lance", vec![3], None),
-        DataFile::new_legacy_from_fields("f5.lance", vec![5], None),
+        DataFile::new_legacy_from_fields("f3.lance", [3].map(FieldId::from).to_vec(), None),
+        DataFile::new_legacy_from_fields("f5.lance", [5].map(FieldId::from).to_vec(), None),
     ];
     fragment.overlays = vec![
         DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("o35.lance", vec![3, 5], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "o35.lance",
+                [3, 5].map(FieldId::from).to_vec(),
+                None,
+            ),
             coverage: OverlayCoverage::sparse(vec![
                 roaring::RoaringBitmap::from_iter([0u32]),
                 roaring::RoaringBitmap::from_iter([0u32]),
@@ -3825,7 +3891,11 @@ fn test_data_replacement_tombstones_overlaid_fields() {
             committed_version: 1,
         },
         DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("o5.lance", vec![5], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "o5.lance",
+                [5].map(FieldId::from).to_vec(),
+                None,
+            ),
             coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
             committed_version: 1,
         },
@@ -3844,7 +3914,11 @@ fn test_data_replacement_tombstones_overlaid_fields() {
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(
                 0,
-                DataFile::new_legacy_from_fields("f5-new.lance", vec![5], None),
+                DataFile::new_legacy_from_fields(
+                    "f5-new.lance",
+                    [5].map(FieldId::from).to_vec(),
+                    None,
+                ),
             )],
             data_change: true,
         },
@@ -3863,7 +3937,10 @@ fn test_data_replacement_tombstones_overlaid_fields() {
     // The [3, 5] overlay keeps field 3 and tombstones field 5; the [5]-only
     // overlay is dropped.
     assert_eq!(frag.overlays.len(), 1);
-    assert_eq!(frag.overlays[0].data_file.fields.as_ref(), &[3, -2]);
+    assert_eq!(
+        frag.overlays[0].data_file.fields.as_ref(),
+        &[FieldId::from(3), FieldId::TOMBSTONE]
+    );
 }
 
 #[test]
@@ -3872,11 +3949,15 @@ fn test_data_replacement_without_data_change_keeps_overlays() {
     // overlays keep shadowing the replaced field.
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
-        DataFile::new_legacy_from_fields("f3.lance", vec![3], None),
-        DataFile::new_legacy_from_fields("f5.lance", vec![5], None),
+        DataFile::new_legacy_from_fields("f3.lance", [3].map(FieldId::from).to_vec(), None),
+        DataFile::new_legacy_from_fields("f5.lance", [5].map(FieldId::from).to_vec(), None),
     ];
     let overlay = |path: &str, fields: Vec<i32>| DataOverlayFile {
-        data_file: DataFile::new_legacy_from_fields(path, fields, None),
+        data_file: DataFile::new_legacy_from_fields(
+            path,
+            fields.into_iter().map(FieldId::from).collect(),
+            None,
+        ),
         coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
         committed_version: 1,
     };
@@ -3895,7 +3976,11 @@ fn test_data_replacement_without_data_change_keeps_overlays() {
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(
                 0,
-                DataFile::new_legacy_from_fields("f5-new.lance", vec![5], None),
+                DataFile::new_legacy_from_fields(
+                    "f5-new.lance",
+                    [5].map(FieldId::from).to_vec(),
+                    None,
+                ),
             )],
             data_change: false,
         },
@@ -3922,10 +4007,21 @@ fn test_data_replacement_applies_several_groups_to_one_fragment() {
         ArrowField::new("y", DataType::Int32, true),
     ]);
     let lance_schema = LanceSchema::try_from(&schema).unwrap();
-    let ids: Vec<i32> = lance_schema.fields.iter().map(|field| field.id).collect();
+    let ids: Vec<i32> = lance_schema
+        .fields
+        .iter()
+        .map(|field| field.id.get())
+        .collect();
     let file = |path: &str, fields: Vec<i32>| {
         let indices = (0..fields.len() as i32).collect();
-        DataFile::new(path, fields, indices, ConcreteFileVersion::V2_0, None, None)
+        DataFile::new(
+            path,
+            fields.into_iter().map(FieldId::from).collect(),
+            indices,
+            ConcreteFileVersion::V2_0,
+            None,
+            None,
+        )
     };
     let mut fragment = Fragment::new(0).with_physical_rows(10);
     fragment.files = ids
@@ -3977,7 +4073,7 @@ fn test_data_replacement_applies_several_groups_to_one_fragment() {
             .contains(&format!("{overflow} physical_rows"))
     );
     assert_eq!(result.fragments.len(), 2, "the untouched fragment stays");
-    let layout: Vec<(&str, Vec<i32>)> = result.fragments[0]
+    let layout: Vec<(&str, Vec<FieldId>)> = result.fragments[0]
         .files
         .iter()
         .map(|file| (file.path.as_str(), file.fields.to_vec()))
@@ -3985,8 +4081,14 @@ fn test_data_replacement_applies_several_groups_to_one_fragment() {
     assert_eq!(
         layout,
         vec![
-            ("g0.lance", vec![ids[0], ids[1]]),
-            ("g1.lance", vec![ids[2], ids[3]]),
+            (
+                "g0.lance",
+                vec![FieldId::from(ids[0]), FieldId::from(ids[1])]
+            ),
+            (
+                "g1.lance",
+                vec![FieldId::from(ids[2]), FieldId::from(ids[3])]
+            ),
         ]
     );
 }
@@ -4000,7 +4102,7 @@ fn test_data_replacement_takes_metadata_size_hint_from_new_file(
     let data_file = |path: &str, hint: Option<NonZero<u64>>| {
         let mut file = DataFile::new(
             path,
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -4042,7 +4144,7 @@ fn test_data_replacement_takes_metadata_size_hint_from_new_file(
 /// 5 ("v") and 6 ("y").
 fn replace_fields(
     fragment: Fragment,
-    fields: Vec<i32>,
+    fields: Vec<FieldId>,
     manifest_version: u64,
     read_version: u64,
 ) -> Result<Fragment> {
@@ -4053,10 +4155,10 @@ fn replace_fields(
         ArrowField::new("y", DataType::Int32, true),
     ]);
     let mut lance_schema = LanceSchema::try_from(&schema).unwrap();
-    lance_schema.fields[0].id = 3;
-    lance_schema.fields[1].id = 4;
-    lance_schema.fields[2].id = 5;
-    lance_schema.fields[3].id = 6;
+    lance_schema.fields[0].id = FieldId::from(3);
+    lance_schema.fields[1].id = FieldId::from(4);
+    lance_schema.fields[2].id = FieldId::from(5);
+    lance_schema.fields[3].id = FieldId::from(6);
     let mut manifest = Manifest::new(
         lance_schema,
         Arc::new(vec![fragment]),
@@ -4095,7 +4197,12 @@ fn replace_field_5(
     manifest_version: u64,
     read_version: u64,
 ) -> Result<Fragment> {
-    replace_fields(fragment, vec![5], manifest_version, read_version)
+    replace_fields(
+        fragment,
+        vec![FieldId::from(5)],
+        manifest_version,
+        read_version,
+    )
 }
 
 #[test]
@@ -4107,7 +4214,7 @@ fn test_data_replacement_rejects_subset_of_legacy_file() {
     let mut fragment = Fragment::new(0);
     fragment.files = vec![DataFile::new_legacy_from_fields(
         "wide.lance",
-        vec![4, 5],
+        [4, 5].map(FieldId::from).to_vec(),
         None,
     )];
 
@@ -4128,7 +4235,7 @@ fn test_data_replacement_tombstones_fields_spanning_files() {
     fragment.files = vec![
         DataFile::new(
             "ab.lance",
-            vec![3, 4],
+            vec![FieldId::from(3), FieldId::from(4)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -4136,7 +4243,7 @@ fn test_data_replacement_tombstones_fields_spanning_files() {
         ),
         DataFile::new(
             "cd.lance",
-            vec![5, 6],
+            vec![FieldId::from(5), FieldId::from(6)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -4144,7 +4251,8 @@ fn test_data_replacement_tombstones_fields_spanning_files() {
         ),
     ];
 
-    let fragment = replace_fields(fragment, vec![4, 5], 1, 1).unwrap();
+    let fragment =
+        replace_fields(fragment, vec![FieldId::from(4), FieldId::from(5)], 1, 1).unwrap();
     let file = |path| {
         fragment
             .files
@@ -4152,8 +4260,14 @@ fn test_data_replacement_tombstones_fields_spanning_files() {
             .find(|file| file.path == path)
             .unwrap_or_else(|| panic!("{path} survives on its live field"))
     };
-    assert_eq!(file("ab.lance").fields.as_ref(), &[3, TOMBSTONE_FIELD_ID]);
-    assert_eq!(file("cd.lance").fields.as_ref(), &[TOMBSTONE_FIELD_ID, 6]);
+    assert_eq!(
+        file("ab.lance").fields.as_ref(),
+        &[FieldId::from(3), TOMBSTONE_FIELD_ID]
+    );
+    assert_eq!(
+        file("cd.lance").fields.as_ref(),
+        &[TOMBSTONE_FIELD_ID, FieldId::from(6)]
+    );
     assert!(fragment.files.iter().any(|file| file.path == "v-new.lance"));
 }
 
@@ -4166,16 +4280,16 @@ fn test_data_replacement_rejects_fields_spanning_a_legacy_file() {
     fragment.files = vec![
         DataFile::new(
             "ab.lance",
-            vec![3, 4],
+            vec![FieldId::from(3), FieldId::from(4)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
             None,
         ),
-        DataFile::new_legacy_from_fields("cd.lance", vec![5, 6], None),
+        DataFile::new_legacy_from_fields("cd.lance", [5, 6].map(FieldId::from).to_vec(), None),
     ];
 
-    let result = replace_fields(fragment, vec![4, 5], 1, 1);
+    let result = replace_fields(fragment, vec![FieldId::from(4), FieldId::from(5)], 1, 1);
     assert!(
         result.is_err(),
         "spanning a legacy file must be rejected, got: {:?}",
@@ -4191,14 +4305,14 @@ fn test_data_replacement_retombstones_wider_file() {
     let mut fragment = Fragment::new(0);
     fragment.files = vec![DataFile::new(
         "wide.lance",
-        vec![4, TOMBSTONE_FIELD_ID, 5],
+        vec![FieldId::from(4), TOMBSTONE_FIELD_ID, FieldId::from(5)],
         vec![0, 1, 2],
         ConcreteFileVersion::V2_0,
         None,
         None,
     )];
 
-    let fragment = replace_fields(fragment, vec![5], 1, 1).unwrap();
+    let fragment = replace_fields(fragment, vec![FieldId::from(5)], 1, 1).unwrap();
     let wide = fragment
         .files
         .iter()
@@ -4206,7 +4320,7 @@ fn test_data_replacement_retombstones_wider_file() {
         .expect("wider file survives on its live field");
     assert_eq!(
         wide.fields.as_ref(),
-        &[4, TOMBSTONE_FIELD_ID, TOMBSTONE_FIELD_ID]
+        &[FieldId::from(4), TOMBSTONE_FIELD_ID, TOMBSTONE_FIELD_ID]
     );
     assert!(fragment.files.iter().any(|file| file.path == "v-new.lance"));
 }
@@ -4221,7 +4335,7 @@ fn test_data_replacement_preserves_overlay_newer_than_snapshot() {
     // One wider file, so the replacement takes the tombstone-and-append path.
     fragment.files = vec![DataFile::new(
         "wide.lance",
-        vec![4, 5],
+        vec![FieldId::from(4), FieldId::from(5)],
         vec![0, 1],
         ConcreteFileVersion::V2_0,
         None,
@@ -4230,7 +4344,7 @@ fn test_data_replacement_preserves_overlay_newer_than_snapshot() {
     fragment.overlays = vec![DataOverlayFile {
         data_file: DataFile::new(
             "newer.lance",
-            vec![5],
+            vec![FieldId::from(5)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -4248,7 +4362,10 @@ fn test_data_replacement_preserves_overlay_newer_than_snapshot() {
         1,
         "overlay committed after the snapshot must survive"
     );
-    assert_eq!(fragment.overlays[0].data_file.fields.as_ref(), &[5]);
+    assert_eq!(
+        fragment.overlays[0].data_file.fields.as_ref(),
+        &[FieldId::from(5)]
+    );
 }
 
 /// A projection keeps only the data files that still share a field with
@@ -4263,7 +4380,7 @@ fn project_keeps_file_carrying_spilled_row_lineage() {
     fragment.files = vec![
         DataFile::new(
             "d.lance",
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -4295,7 +4412,7 @@ fn project_keeps_file_carrying_spilled_row_lineage() {
     let transaction = Transaction::new(
         manifest.version,
         Operation::Project {
-            schema: manifest.schema.project_by_ids(&[0], true),
+            schema: manifest.schema.project_by_ids(&[FieldId::from(0)], true),
             preserves_nullability: true,
         },
         None,
@@ -4331,18 +4448,51 @@ fn project_keeps_file_carrying_spilled_row_lineage() {
 /// it, or a file that also holds user columns, all of which are replaced.
 #[rstest::rstest]
 #[case::lineage_only_file(
-    vec![("v.lance", vec![3, 4, 5, 6]), ("l.lance", vec![ROW_ID_FIELD_ID])],
-    vec![3, 4],
     vec![
-        ("v.lance", vec![TOMBSTONE_FIELD_ID, TOMBSTONE_FIELD_ID, 5, 6]),
+        (
+            "v.lance",
+            vec![
+                FieldId::from(3),
+                FieldId::from(4),
+                FieldId::from(5),
+                FieldId::from(6),
+            ],
+        ),
         ("l.lance", vec![ROW_ID_FIELD_ID]),
-        ("v-new.lance", vec![3, 4]),
+    ],
+    vec![FieldId::from(3), FieldId::from(4)],
+    vec![
+        (
+            "v.lance",
+            vec![
+                TOMBSTONE_FIELD_ID,
+                TOMBSTONE_FIELD_ID,
+                FieldId::from(5),
+                FieldId::from(6),
+            ],
+        ),
+        ("l.lance", vec![ROW_ID_FIELD_ID]),
+        ("v-new.lance", vec![FieldId::from(3), FieldId::from(4)]),
     ],
     "l.lance"
 )]
 #[case::in_file_carrier(
-    vec![("v.lance", vec![3, 4, 5, 6, ROW_ID_FIELD_ID])],
-    vec![3, 4, 5, 6],
+    vec![(
+        "v.lance",
+        vec![
+            FieldId::from(3),
+            FieldId::from(4),
+            FieldId::from(5),
+            FieldId::from(6),
+            ROW_ID_FIELD_ID,
+        ],
+    )],
+    vec![
+        FieldId::from(3),
+        FieldId::from(4),
+        FieldId::from(5),
+        FieldId::from(6),
+    ],
     vec![
         (
             "v.lance",
@@ -4354,14 +4504,22 @@ fn project_keeps_file_carrying_spilled_row_lineage() {
                 ROW_ID_FIELD_ID,
             ],
         ),
-        ("v-new.lance", vec![3, 4, 5, 6]),
+        (
+            "v-new.lance",
+            vec![
+                FieldId::from(3),
+                FieldId::from(4),
+                FieldId::from(5),
+                FieldId::from(6),
+            ],
+        ),
     ],
     "v.lance"
 )]
 fn data_replacement_keeps_lineage_carrier(
-    #[case] files: Vec<(&str, Vec<i32>)>,
-    #[case] replaced_fields: Vec<i32>,
-    #[case] expected_files: Vec<(&str, Vec<i32>)>,
+    #[case] files: Vec<(&str, Vec<FieldId>)>,
+    #[case] replaced_fields: Vec<FieldId>,
+    #[case] expected_files: Vec<(&str, Vec<FieldId>)>,
     #[case] carrier: &str,
 ) {
     let mut fragment = Fragment::new(0);
@@ -4402,10 +4560,10 @@ fn data_replacement_keeps_lineage_carrier(
 /// attached it -- the commit refuses it rather than publish lineage that
 /// no reader can load.
 #[rstest::rstest]
-#[case::no_carrier(vec![0], ConcreteFileVersion::V2_0)]
-#[case::v1_carrier(vec![0, ROW_ID_FIELD_ID], ConcreteFileVersion::V1)]
+#[case::no_carrier(vec![FieldId::from(0)], ConcreteFileVersion::V2_0)]
+#[case::v1_carrier(vec![FieldId::from(0), ROW_ID_FIELD_ID], ConcreteFileVersion::V1)]
 fn build_manifest_rejects_spilled_arm_without_carrier(
-    #[case] fields: Vec<i32>,
+    #[case] fields: Vec<FieldId>,
     #[case] version: ConcreteFileVersion,
 ) {
     let manifest = sample_manifest();
@@ -4464,8 +4622,14 @@ fn test_data_overlay_build_manifest_merges_duplicate_groups() {
 
     let overlays = &result.fragments[0].overlays;
     assert_eq!(overlays.len(), 2);
-    assert_eq!(overlays[0].data_file.fields.as_ref(), [1i32].as_slice());
-    assert_eq!(overlays[1].data_file.fields.as_ref(), [2i32].as_slice());
+    assert_eq!(
+        overlays[0].data_file.fields.as_ref(),
+        [FieldId::from(1)].as_slice()
+    );
+    assert_eq!(
+        overlays[1].data_file.fields.as_ref(),
+        [FieldId::from(2)].as_slice()
+    );
 }
 
 #[test]
@@ -4539,7 +4703,7 @@ mod mem_wal_index_coverage {
         IndexMetadata {
             uuid,
             name: name.to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied())),
@@ -4653,7 +4817,7 @@ mod mem_wal_index_coverage {
             unreachable!()
         };
         *updated_fragments = vec![Fragment::new(0)];
-        *fields_modified = vec![0];
+        *fields_modified = vec![FieldId::from(0)];
         let transaction = Transaction::new(manifest.version, update.operation, None);
         let (_, after) = transaction
             .build_manifest_with_read_version(
@@ -5179,7 +5343,7 @@ fn manifest_with_object_metadata() -> (Manifest, HashMap<String, String>) {
     ]);
     manifest.clustering = vec![crate::format::ClusteringDefinition {
         id: 2,
-        columns: vec![0],
+        columns: vec![FieldId::from(0)],
         provider: "org.example.cluster".into(),
         version: 1,
     }];
@@ -5202,8 +5366,13 @@ fn manifest_with_object_metadata() -> (Manifest, HashMap<String, String>) {
 #[case::data_overlay("data_overlay")]
 fn same_object_operations_preserve_fragment_object_metadata(#[case] kind: &str) {
     let (manifest, metadata) = manifest_with_object_metadata();
-    let staged =
-        Fragment::new(0).with_file("b.lance", vec![0], vec![0], ConcreteFileVersion::V2_0, None);
+    let staged = Fragment::new(0).with_file(
+        "b.lance",
+        vec![FieldId::from(0)],
+        vec![0],
+        ConcreteFileVersion::V2_0,
+        None,
+    );
     let operation = match kind {
         "delete" => {
             let mut deleted = staged;
@@ -5226,7 +5395,7 @@ fn same_object_operations_preserve_fragment_object_metadata(#[case] kind: &str) 
             removed_fragment_ids: vec![],
             updated_fragments: vec![staged],
             new_fragments: vec![],
-            fields_modified: vec![0],
+            fields_modified: vec![FieldId::from(0)],
             mem_wal_dir_id: None,
             compacted_sstables: vec![],
             fields_for_preserving_frag_bitmap: vec![],
@@ -5244,7 +5413,7 @@ fn same_object_operations_preserve_fragment_object_metadata(#[case] kind: &str) 
                 0,
                 DataFile::new(
                     "b.lance",
-                    vec![0],
+                    vec![FieldId::from(0)],
                     vec![0],
                     ConcreteFileVersion::V2_0,
                     None,
@@ -5406,13 +5575,21 @@ fn data_replacement_does_no_per_object_clustering_work() {
     for untouched in [4u64, 2_000] {
         let mut current = sample_manifest_with_fragments(0..untouched);
         Arc::make_mut(&mut current.fragments)[0].files =
-            vec![DataFile::new_legacy_from_fields("f.lance", vec![0], None)];
+            vec![DataFile::new_legacy_from_fields(
+                "f.lance",
+                [0].map(FieldId::from).to_vec(),
+                None,
+            )];
         let transaction = Transaction::new(
             current.version,
             Operation::DataReplacement {
                 replacements: vec![DataReplacementGroup(
                     0,
-                    DataFile::new_legacy_from_fields("f-new.lance", vec![0], None),
+                    DataFile::new_legacy_from_fields(
+                        "f-new.lance",
+                        [0].map(FieldId::from).to_vec(),
+                        None,
+                    ),
                 )],
                 data_change: true,
             },
@@ -5527,7 +5704,7 @@ fn a_referenced_removal_is_refused_on_the_build_path() {
 fn a_definitions_update_walks_the_table_only_to_check_a_removal() {
     let definition = |id: u32| crate::format::ClusteringDefinition {
         id,
-        columns: vec![0],
+        columns: vec![FieldId::from(0)],
         provider: "org.example.cluster".into(),
         version: 1,
     };
@@ -5567,7 +5744,7 @@ fn a_definitions_update_walks_the_table_only_to_check_a_removal() {
 fn allocating_a_definition_activates_non_reusable_field_ids_in_the_same_candidate() {
     let definition = |id: u32| crate::format::ClusteringDefinition {
         id,
-        columns: vec![0],
+        columns: vec![FieldId::from(0)],
         provider: "org.example.cluster".into(),
         version: 1,
     };
@@ -5579,7 +5756,7 @@ fn allocating_a_definition_activates_non_reusable_field_ids_in_the_same_candidat
         .build_manifest(Some(&current), vec![], "txn", &config)
         .unwrap();
     assert_eq!(activated.clustering, vec![definition(1)]);
-    assert_eq!(activated.max_allocated_field_id, Some(0));
+    assert_eq!(activated.max_allocated_field_id, Some(FieldId::from(0)));
     assert_ne!(
         activated.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
         0
@@ -5591,13 +5768,13 @@ fn allocating_a_definition_activates_non_reusable_field_ids_in_the_same_candidat
 
     // A table already under the contract keeps its own mark.
     let mut active = sample_manifest();
-    active.max_allocated_field_id = Some(7);
+    active.max_allocated_field_id = Some(FieldId::from(7));
     active.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
     let (transaction, config) = definitions_update(&active, vec![definition(1)]);
     let (result, _) = transaction
         .build_manifest(Some(&active), vec![], "txn", &config)
         .unwrap();
-    assert_eq!(result.max_allocated_field_id, Some(7));
+    assert_eq!(result.max_allocated_field_id, Some(FieldId::from(7)));
 
     // Removing, or an empty target on an unconfigured table, activates nothing.
     let mut configured = sample_manifest();
@@ -5620,14 +5797,14 @@ fn allocating_a_definition_activates_non_reusable_field_ids_in_the_same_candidat
 fn allocation_is_refused_over_duplicate_file_field_ids() {
     let mut current = sample_manifest();
     Arc::make_mut(&mut current.fragments)[0].files = vec![
-        DataFile::new_legacy_from_fields("a.lance", vec![0], None),
-        DataFile::new_legacy_from_fields("b.lance", vec![0], None),
+        DataFile::new_legacy_from_fields("a.lance", [0].map(FieldId::from).to_vec(), None),
+        DataFile::new_legacy_from_fields("b.lance", [0].map(FieldId::from).to_vec(), None),
     ];
     let (transaction, config) = definitions_update(
         &current,
         vec![crate::format::ClusteringDefinition {
             id: 1,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         }],
@@ -5652,7 +5829,7 @@ fn allocation_is_refused_over_duplicate_file_field_ids() {
 fn a_rebased_submission_is_refused_only_when_an_allocated_key_changed_type() {
     let definition = crate::format::ClusteringDefinition {
         id: 1,
-        columns: vec![0],
+        columns: vec![FieldId::from(0)],
         provider: "org.example.cluster".into(),
         version: 1,
     };
@@ -5725,7 +5902,7 @@ fn a_rebased_submission_is_refused_only_when_an_allocated_key_changed_type() {
     landing.schema = two_fields(DataType::Int64);
     let on_amount = crate::format::ClusteringDefinition {
         id: 3,
-        columns: vec![1],
+        columns: vec![FieldId::from(1)],
         ..definition.clone()
     };
     let (transaction, config) = definitions_update(
@@ -5879,7 +6056,7 @@ fn sized_fragment(id: u64) -> Fragment {
     for field_id in 0..2 {
         fragment.add_file(
             format!("{id}-{field_id}.lance"),
-            vec![field_id],
+            vec![FieldId::from(field_id)],
             vec![field_id],
             ConcreteFileVersion::V2_0,
             std::num::NonZero::new(1000 + id),
@@ -6058,7 +6235,7 @@ async fn test_build_manifest_reuses_encoded_bytes_of_unchanged_fragments() {
     let mut unsized_fragment = Fragment::new(0).with_physical_rows(100);
     unsized_fragment.add_file(
         "unsized.lance",
-        vec![0, 1],
+        vec![FieldId::from(0), FieldId::from(1)],
         vec![0, 1],
         ConcreteFileVersion::V2_0,
         None,
@@ -6092,7 +6269,7 @@ async fn test_build_manifest_reuses_encoded_bytes_of_unchanged_fragments() {
 async fn test_build_manifest_reencodes_fragments_cleaned_of_tombstoned_files() {
     let mut manifest = manifest_with_sized_fragments(0..3);
     let mut fragments = manifest.fragments.as_ref().clone();
-    fragments[1].files[1].fields = vec![-2].into();
+    fragments[1].files[1].fields = vec![FieldId::TOMBSTONE].into();
     manifest.fragments = Arc::new(fragments);
     write_manifest_message(&mut manifest).await;
     assert_eq!(cached_fragment_ids(&manifest), vec![0, 1, 2]);
@@ -6115,7 +6292,7 @@ fn inline_row_id_fragment(id: u64, physical_rows: usize, ids: &RowIdSequence) ->
     let mut fragment = Fragment::new(id).with_physical_rows(physical_rows);
     fragment.add_file(
         format!("{id}.lance"),
-        vec![0],
+        vec![FieldId::from(0)],
         vec![0],
         ConcreteFileVersion::V2_0,
         std::num::NonZero::new(1000 + id),
@@ -6188,7 +6365,7 @@ fn test_update_rewrite_rows_only_registers_pure_update_fragments_in_indices() {
         let mut f = Fragment::new(id).with_physical_rows(rows);
         f.add_file(
             name,
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -6209,7 +6386,7 @@ fn test_update_rewrite_rows_only_registers_pure_update_fragments_in_indices() {
     manifest.schema = lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap();
 
     let mut idx = sample_index_metadata("b_idx");
-    idx.fields = vec![1];
+    idx.fields = vec![FieldId::from(1)];
     idx.index_version = 0;
     idx.index_details = Some(Arc::new(prost_types::Any {
         type_url: "type.googleapis.com/lance.table.BTreeIndexDetails".to_string(),
@@ -6228,8 +6405,8 @@ fn test_update_rewrite_rows_only_registers_pure_update_fragments_in_indices() {
             removed_fragment_ids: vec![0],
             updated_fragments: vec![],
             new_fragments: vec![pure_update, mixed, pure_insert],
-            fields_modified: vec![0],
-            fields_for_preserving_frag_bitmap: vec![0],
+            fields_modified: vec![FieldId::from(0)],
+            fields_for_preserving_frag_bitmap: vec![FieldId::from(0)],
             update_mode: Some(RewriteRows),
             inserted_rows_filter: None,
             updated_fragment_offsets: None,

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_core::datatypes::FieldId;
 use lance_table::format::IndexDetailsType;
 
 impl<'a> TransactionRebase<'a> {
@@ -223,7 +224,7 @@ impl<'a> TransactionRebase<'a> {
                     // a column that no longer exists; the build is redone
                     // against the new field, regardless of fragment reuse history.
                     if let Some(read_schema) = self.read_schema.as_ref() {
-                        let gone: HashSet<i32> = read_schema
+                        let gone: HashSet<FieldId> = read_schema
                             .fields_pre_order()
                             .filter(|field| {
                                 schema.field_by_id(field.id).is_none_or(|now| {
@@ -262,10 +263,10 @@ impl<'a> TransactionRebase<'a> {
                         );
                         let read_ids: HashSet<u64> =
                             read_fragments.iter().map(|fragment| fragment.id).collect();
-                        let every_dependency_field: Vec<u32> = new_indices
+                        let every_dependency_field: Vec<FieldId> = new_indices
                             .iter()
                             .flat_map(|index| index.dependency_fields().into_owned())
-                            .filter_map(|field| u32::try_from(field).ok())
+                            .filter(|field| field.get() >= 0)
                             .collect();
                         rewrites.extend(
                             fragments

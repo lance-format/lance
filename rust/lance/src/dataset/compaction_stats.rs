@@ -48,6 +48,7 @@ mod tests {
     use crate::dataset::{NewColumnTransform, WriteParams};
     use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use lance_core::datatypes::FieldId;
     use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
     use std::sync::Arc;
 
@@ -163,11 +164,11 @@ mod tests {
         let reader = RecordBatchIterator::new([Ok(batch)], schema);
         let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
 
-        let dropped_id = dataset.schema().max_field_id().unwrap() + 1;
+        let dropped_id = FieldId::from(dataset.schema().max_field_id().unwrap().get() + 1);
         let a_id = dataset.schema().field("a").unwrap().id;
         let mut manifest = dataset.manifest.as_ref().clone();
         let mut fragments = manifest.fragments.as_ref().clone();
-        let file = |fields: Vec<i32>| {
+        let file = |fields: Vec<FieldId>| {
             let indices = (0..fields.len() as i32).collect();
             DataFile::new(
                 "extra.lance",

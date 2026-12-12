@@ -6,6 +6,7 @@ use crate::index::tests::support::*;
 use std::collections::HashMap;
 
 use arrow::datatypes::{Float32Type, Int32Type};
+use lance_core::datatypes::FieldId;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_index::scalar::BuiltinIndexType;
@@ -256,13 +257,12 @@ async fn test_remap_index_rejects_malformed_covering_fields() {
     let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
     for idx in &mut indices {
         if idx.uuid == index_uuid {
-            idx.covering_fields = vec![999, 999];
+            idx.covering_fields = vec![FieldId::from(999), FieldId::from(999)];
         }
     }
     assert!(
-        indices
-            .iter()
-            .any(|idx| idx.uuid == index_uuid && idx.covering_fields == [999, 999]),
+        indices.iter().any(|idx| idx.uuid == index_uuid
+            && idx.covering_fields == [FieldId::from(999), FieldId::from(999)]),
         "test setup should have produced a malformed entry"
     );
     dataset.index_cache.clear().await;

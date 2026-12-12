@@ -33,6 +33,7 @@ use arrow_array::types::*;
 use arrow_array::{Array, RecordBatch, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 use lance_index::IndexType;
 use lance_index::scalar::btree::OrderableScalarValue;
@@ -1203,7 +1204,7 @@ fn collect_within(
 /// is empty (all reads return empty / `None`).
 pub struct BTreeMemIndex {
     backend: OnceLock<Backend>,
-    field_id: i32,
+    field_id: FieldId,
     column: String,
     nested: Option<Box<NestedBTree>>,
 }
@@ -1211,7 +1212,7 @@ pub struct BTreeMemIndex {
 impl std::fmt::Debug for BTreeMemIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BTreeMemIndex")
-            .field("field_id", &self.field_id)
+            .field("field_id", &self.field_id.get())
             .field("column", &self.column_name())
             .field("len", &self.len())
             .finish()
@@ -1220,10 +1221,10 @@ impl std::fmt::Debug for BTreeMemIndex {
 
 impl BTreeMemIndex {
     /// Create a new BTree index for the given field.
-    pub fn new(field_id: i32, column_name: String) -> Self {
+    pub fn new(field_id: impl Into<FieldId>, column_name: String) -> Self {
         Self {
+            field_id: field_id.into(),
             backend: OnceLock::new(),
-            field_id,
             column: column_name,
             nested: None,
         }
@@ -1244,7 +1245,7 @@ impl BTreeMemIndex {
     }
 
     /// Get the field ID this index is built on.
-    pub fn field_id(&self) -> i32 {
+    pub fn field_id(&self) -> FieldId {
         self.field_id
     }
 
@@ -1678,7 +1679,11 @@ impl MemIndexPlugin for BTreeMemIndexPlugin {
 
 impl MemIndexSpec {
     /// A B-tree over one column.
-    pub fn btree(name: impl Into<String>, field_id: i32, column: impl Into<String>) -> Self {
+    pub fn btree(
+        name: impl Into<String>,
+        field_id: impl Into<FieldId>,
+        column: impl Into<String>,
+    ) -> Self {
         Self::for_plugin(name, field_id, column, Arc::new(BTreeMemIndexPlugin))
     }
 }

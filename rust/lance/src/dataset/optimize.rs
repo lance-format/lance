@@ -257,7 +257,8 @@ pub async fn execute_compaction_plan_with_output_bases(
 /// ```
 /// # use lance::{Dataset, Result};
 /// # use lance::dataset::optimize::*;
-/// # async fn move_column(dataset: &mut Dataset, fragment_id: u64, field_id: i32, base_id: u32) -> Result<()> {
+/// # use lance_core::datatypes::FieldId;
+/// # async fn move_column(dataset: &mut Dataset, fragment_id: u64, field_id: FieldId, base_id: u32) -> Result<()> {
 /// let plan = plan_repack_columns_with_output_bases(dataset, vec![RepackFragmentRequest {
 ///     fragment_id,
 ///     files: vec![RepackFileSpec {

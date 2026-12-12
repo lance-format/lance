@@ -9,7 +9,11 @@ mod tests {
     use crate::Dataset;
     use arrow_array::{Array, RecordBatch, cast::AsArray};
     use arrow_schema::{DataType, Schema as ArrowSchema};
-    use lance_core::{Error, ROW_ADDR, datatypes::Schema, utils::address::RowAddress};
+    use lance_core::{
+        Error, ROW_ADDR,
+        datatypes::{FieldId, Schema},
+        utils::address::RowAddress,
+    };
     use lance_table::format::overlay::OverlayCoverage;
     use lance_table::transaction::DataOverlayGroup;
     use roaring::RoaringBitmap;
@@ -60,7 +64,7 @@ mod tests {
     }
 
     /// The overlay schema for `val` alone, or for `val` and `tag`.
-    fn overlay_schema(dataset: &Dataset, ids: &[i32]) -> Schema {
+    fn overlay_schema(dataset: &Dataset, ids: &[FieldId]) -> Schema {
         dataset.schema().project_by_ids(ids, true)
     }
 
@@ -100,7 +104,10 @@ mod tests {
         fragment_id: usize,
         ids: &[i32],
     ) -> OverlayWriter {
-        let schema = overlay_schema(dataset, ids);
+        let schema = overlay_schema(
+            dataset,
+            &ids.iter().map(|id| FieldId::from(*id)).collect::<Vec<_>>(),
+        );
         dataset
             .get_fragment(fragment_id)
             .unwrap()
@@ -177,7 +184,7 @@ mod tests {
             .data_file
             .fields
             .iter()
-            .position(|&id| id == field_id)
+            .position(|&id| id == FieldId::from(field_id))
             .unwrap_or_else(|| {
                 panic!(
                     "field {field_id} is not in the overlay's fields {:?}",
@@ -188,7 +195,7 @@ mod tests {
     }
 
     fn field_id(dataset: &Dataset, name: &str) -> i32 {
-        dataset.schema().field(name).unwrap().id
+        dataset.schema().field(name).unwrap().id.get()
     }
 
     /// Every V2 file version the dataset can be written at. 2.2 and 2.3 route
@@ -478,8 +485,8 @@ mod tests {
     #[tokio::test]
     async fn test_undeclared_field_id_is_rejected_at_open() {
         let (_test_dir, dataset) = test_dataset().await;
-        let mut schema = overlay_schema(&dataset, &[1]);
-        schema.fields[0].id = 99;
+        let mut schema = overlay_schema(&dataset, &[FieldId::from(1)]);
+        schema.fields[0].id = FieldId::from(99);
         let Err(error) = dataset
             .get_fragment(0)
             .unwrap()
@@ -500,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn test_legacy_file_format_is_rejected() {
         let (_test_dir, dataset) = test_dataset_with(Some(LanceFileVersion::Legacy)).await;
-        let schema = overlay_schema(&dataset, &[1]);
+        let schema = overlay_schema(&dataset, &[FieldId::from(1)]);
         let Err(error) = dataset
             .get_fragment(0)
             .unwrap()
@@ -1006,7 +1013,7 @@ mod tests {
         assert_eq!(coverage_of(&group, val_id), RoaringBitmap::from_iter([0]));
         for id in child_ids {
             assert_eq!(
-                coverage_of(&group, id),
+                coverage_of(&group, id.get()),
                 RoaringBitmap::from_iter([2]),
                 "field {id} should carry the struct's coverage"
             );
@@ -1192,7 +1199,7 @@ mod tests {
         };
         let dataset = Arc::new(Dataset::write(reader, &uri, Some(params)).await.unwrap());
 
-        let schema = overlay_schema(&dataset, &[field_id(&dataset, "blob")]);
+        let schema = overlay_schema(&dataset, &[FieldId::from(field_id(&dataset, "blob"))]);
         let Err(error) = dataset
             .get_fragment(0)
             .unwrap()

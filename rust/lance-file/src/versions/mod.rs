@@ -9,7 +9,10 @@
 //! root functions perform the single exhaustive dispatch for runtime versions.
 
 use bytes::Bytes;
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{
+    Error, Result,
+    datatypes::{FieldId, Schema},
+};
 use lance_encoding::{
     decoder::{ColumnInfo, DecoderPlugins, PageInfo},
     encoder::EncodedBatch,
@@ -151,7 +154,7 @@ pub(crate) fn validate_global_buffers(
 pub fn reader_projection_from_field_ids(
     version: ConcreteFileVersion,
     schema: &Schema,
-    field_id_to_column_index: &BTreeMap<u32, u32>,
+    field_id_to_column_index: &BTreeMap<FieldId, u32>,
 ) -> Result<ReaderProjection> {
     Ok(match version {
         ConcreteFileVersion::V1 => v1::projection_from_field_ids(schema, field_id_to_column_index),
@@ -212,7 +215,10 @@ pub fn physical_column_count(
 }
 
 /// Build persisted field-to-column entries for an exact grammar.
-pub fn data_file_columns(version: ConcreteFileVersion, schema: &Schema) -> (Vec<i32>, Vec<i32>) {
+pub fn data_file_columns(
+    version: ConcreteFileVersion,
+    schema: &Schema,
+) -> (Vec<FieldId>, Vec<i32>) {
     match version {
         ConcreteFileVersion::V1 => v1::data_file_columns(schema),
         ConcreteFileVersion::V2_0 => v2_0::data_file_columns(schema),

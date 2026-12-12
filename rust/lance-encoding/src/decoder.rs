@@ -229,7 +229,7 @@ use futures::{FutureExt, StreamExt};
 use lance_arrow::DataTypeExt;
 use lance_core::cache::{Context, DeepSizeOf, LanceCache};
 use lance_core::datatypes::{
-    BLOB_DESC_LANCE_FIELD, Field, Schema, validate_fixed_size_list_dimensions,
+    BLOB_DESC_LANCE_FIELD, Field, FieldId, Schema, validate_fixed_size_list_dimensions,
 };
 use lance_core::utils::futures::{FinallyStreamExt, StreamOnDropExt};
 use lance_core::utils::parse::parse_env_as_bool;
@@ -754,7 +754,7 @@ pub struct CoreFieldDecoderStrategy {
     pub decompressor_strategy: Arc<dyn DecompressionStrategy>,
     pub cache_repetition_index: bool,
     /// Structural properties requested for list field IDs.
-    pub list_structure: Arc<std::collections::BTreeMap<i32, ListReadMode>>,
+    pub list_structure: Arc<std::collections::BTreeMap<FieldId, ListReadMode>>,
 }
 
 impl Default for CoreFieldDecoderStrategy {
@@ -1660,8 +1660,8 @@ impl DecodeBatchScheduler {
         root_metadata.insert("__lance_decoder_root".to_string(), "true".to_string());
         let root_field = Field {
             name: "root".to_string(),
-            id: -1,
-            parent_id: -1,
+            id: FieldId::UNASSIGNED,
+            parent_id: FieldId::UNASSIGNED,
             logical_type: lance_core::datatypes::LogicalType::from("struct"),
             metadata: root_metadata,
             encoding: None,
@@ -2032,7 +2032,7 @@ pub(crate) struct ColumnContext {
     /// The name of the top-level column.
     pub(crate) name: String,
     /// The Lance field id of the top-level column.
-    pub(crate) id: i32,
+    pub(crate) id: FieldId,
 }
 
 /// An error wrapper that adds column context to decoding errors.
@@ -2051,7 +2051,7 @@ pub struct DecodeColumnError {
     /// The name of the column being decoded.
     pub field_name: String,
     /// The Lance field id of the column being decoded.
-    pub field_id: i32,
+    pub field_id: FieldId,
     /// The underlying decode error.
     pub source: Error,
 }
@@ -2083,7 +2083,7 @@ impl From<DecodeColumnError> for Error {
 #[derive(Debug)]
 struct ColumnContextError {
     field_name: String,
-    field_id: i32,
+    field_id: FieldId,
     source: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
 
@@ -2118,7 +2118,7 @@ fn has_column_context(err: &Error) -> bool {
 /// source, because callers match on that variant to identify corruption.
 /// Invalid-input and not-supported errors are left untouched so callers keep
 /// seeing those categories.
-pub(crate) fn with_column_context(field_name: &str, field_id: i32, source: Error) -> Error {
+pub(crate) fn with_column_context(field_name: &str, field_id: FieldId, source: Error) -> Error {
     if has_column_context(&source) {
         return source;
     }
@@ -3443,7 +3443,7 @@ pub struct DecoderConfig {
     ///
     /// This is a query-planning contract, not a hint: callers must not consume
     /// the placeholder element values. Unsupported encodings retain normal reads.
-    pub list_structure: Arc<std::collections::BTreeMap<i32, ListReadMode>>,
+    pub list_structure: Arc<std::collections::BTreeMap<FieldId, ListReadMode>>,
     /// Whether to cache repetition indices for better performance.
     ///
     /// This defaults to the `LANCE_READ_CACHE_REPETITION_INDEX` environment variable
@@ -3783,8 +3783,8 @@ impl ReusableStructuralScheduler {
         root_metadata.insert("__lance_decoder_root".to_string(), "true".to_string());
         let root_field = Field {
             name: "root".to_string(),
-            id: -1,
-            parent_id: -1,
+            id: FieldId::UNASSIGNED,
+            parent_id: FieldId::UNASSIGNED,
             logical_type: lance_core::datatypes::LogicalType::from("struct"),
             metadata: root_metadata,
             encoding: None,
@@ -6363,20 +6363,24 @@ mod tests {
 
     #[test]
     fn with_column_context_leaves_invalid_input_untouched() {
-        let err = with_column_context("age", 7, Error::invalid_input("bad value"));
+        let err = with_column_context("age", FieldId::from(7), Error::invalid_input("bad value"));
         assert!(matches!(err, Error::InvalidInput { .. }));
     }
 
     #[test]
     fn with_column_context_leaves_not_supported_untouched() {
-        let err = with_column_context("age", 7, Error::not_supported("unsupported page"));
+        let err = with_column_context(
+            "age",
+            FieldId::from(7),
+            Error::not_supported("unsupported page"),
+        );
         assert!(matches!(err, Error::NotSupported { .. }));
     }
 
     #[test]
     fn with_column_context_preserves_first_leaf_context() {
-        let inner = with_column_context("zip", 9, Error::internal("bad page"));
-        let outer = with_column_context("address", 2, inner);
+        let inner = with_column_context("zip", FieldId::from(9), Error::internal("bad page"));
+        let outer = with_column_context("address", FieldId::from(2), inner);
 
         assert!(
             outer
@@ -6404,7 +6408,7 @@ mod tests {
     fn with_column_context_preserves_corrupt_file_variant() {
         let err = with_column_context(
             "age",
-            7,
+            FieldId::from(7),
             Error::corrupt_file_named("some_file", "bad bytes"),
         );
         assert!(matches!(err, Error::CorruptFile { .. }));
@@ -6430,7 +6434,7 @@ mod tests {
     fn decode_column_error_reports_column_id_and_source_message() {
         let err = DecodeColumnError {
             field_name: "age".to_string(),
-            field_id: 7,
+            field_id: FieldId::from(7),
             source: Error::arrow("malformed page layout"),
         };
         let display = err.to_string();
@@ -6531,7 +6535,7 @@ mod tests {
         )
         .with_column_contexts(vec![ColumnContext {
             name: "age".to_string(),
-            id: 7,
+            id: FieldId::from(7),
         }])
     }
 

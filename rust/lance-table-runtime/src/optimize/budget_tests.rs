@@ -17,6 +17,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
+use lance_core::datatypes::FieldId;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_encoding::decoder::ColumnInfo;
 use lance_file::reader::FileReader as LanceFileReader;
@@ -982,7 +983,7 @@ async fn test_v2_0_skewed_repack_split_and_rewrite_sizing_parity() {
     // the 15 narrow 64 B rows before decoding, emitting >= 2 bounded batches directly without
     // overshooting into the post-decode splitter.
     let frag0 = table.manifest.fragments[0].clone();
-    let field_ids: Vec<i32> = table.schema().fields.iter().map(|f| f.id).collect();
+    let field_ids: Vec<FieldId> = table.schema().fields.iter().map(|f| f.id).collect();
     let repack_opts = CompactionOptions {
         batch_size: Some(16),
         ..Default::default()
@@ -1618,7 +1619,7 @@ async fn test_shared_dictionary_and_binary_split_read_budget_accounting() {
     // Subtest A1: Constrained V2.1 repack of a dictionary fragment must keep key-width
     // batching (1 decoded batch of 512 rows, 0 splits) rather than shrinking to 1-row batches.
     let frag0 = table.manifest.fragments[0].clone();
-    let field_ids: Vec<i32> = table.schema().fields.iter().map(|f| f.id).collect();
+    let field_ids: Vec<FieldId> = table.schema().fields.iter().map(|f| f.id).collect();
     let repack_opts = CompactionOptions::default();
     let (repack_res, repack_stats) = Box::pin(with_repack_split_stats(
         execute_repack_with_targets_and_policy(

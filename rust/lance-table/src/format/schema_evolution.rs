@@ -5,7 +5,7 @@
 
 use arrow_schema::DataType;
 use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, DataTypeExt};
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use std::collections::HashSet;
@@ -58,7 +58,7 @@ const EXTENSION_METADATA_KEYS: [&str; 2] = [ARROW_EXT_NAME_KEY, ARROW_EXT_META_K
 /// Extension types bind their logical meaning to the storage schema under them,
 /// so dropping or renaming a descendant would leave the surviving extension
 /// column with a mismatched storage layout.
-fn extension_ancestor(schema: &Schema, field_id: i32) -> Option<(&Field, &'static str)> {
+fn extension_ancestor(schema: &Schema, field_id: FieldId) -> Option<(&Field, &'static str)> {
     let ancestry = schema.field_ancestry_by_id(field_id)?;
     let (_, strict_ancestors) = ancestry.split_last()?;
     strict_ancestors.iter().find_map(|&ancestor| {
@@ -78,7 +78,7 @@ fn is_complete_map(field: &Field) -> bool {
 #[doc(hidden)]
 pub fn apply_column_metadata_alteration<'a>(
     new_schema: &'a mut Schema,
-    field_id: i32,
+    field_id: FieldId,
     alteration: &ColumnAlteration,
 ) -> Result<&'a mut Field> {
     if let Some(rename) = &alteration.rename
@@ -275,7 +275,7 @@ pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema
                 })
         })
         .collect::<Result<Vec<_>>>()?;
-    let ids: Vec<i32> = targets.iter().map(|&(_, id)| id).collect();
+    let ids: Vec<FieldId> = targets.iter().map(|&(_, id)| id).collect();
 
     // Selected by field id, not with `Schema::project`, which reads a whole map
     // for any path through it: dropping `m.entries.value.x` drops only `x`.
@@ -407,7 +407,7 @@ mod tests {
 
     fn manifest_with_files(
         schema: Schema,
-        files: Vec<(ConcreteFileVersion, Vec<i32>)>,
+        files: Vec<(ConcreteFileVersion, Vec<FieldId>)>,
     ) -> Manifest {
         let data_files: Vec<_> = files
             .into_iter()

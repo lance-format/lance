@@ -15,7 +15,7 @@ use crate::dataset::metadata::UpdateFieldMetadataBuilder;
 use crate::dataset::transaction::translate_schema_metadata_updates;
 use crate::session::index_caches::DSIndexCache;
 use itertools::Itertools;
-use lance_core::datatypes::{OnMissing, OnTypeMismatch, Projectable, Projection};
+use lance_core::datatypes::{FieldId, OnMissing, OnTypeMismatch, Projectable, Projection};
 use lance_core::traits::DatasetTakeRows;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tracing::{
@@ -4623,17 +4623,12 @@ impl Dataset {
     /// the update again.
     pub async fn replace_field_metadata(
         &mut self,
-        new_values: impl IntoIterator<Item = (u32, HashMap<String, String>)>,
+        new_values: impl IntoIterator<Item = (FieldId, HashMap<String, String>)>,
     ) -> Result<()> {
         let new_values = new_values.into_iter().collect::<HashMap<_, _>>();
         let field_metadata_updates = new_values
             .into_iter()
-            .map(|(field_id, metadata)| {
-                (
-                    field_id as i32,
-                    translate_schema_metadata_updates(&metadata),
-                )
-            })
+            .map(|(field_id, metadata)| (field_id, translate_schema_metadata_updates(&metadata)))
             .collect();
         metadata::execute_metadata_update(
             self,

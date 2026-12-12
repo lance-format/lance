@@ -7,6 +7,7 @@ use super::apply::{ApplyError, ApplyResult, TOMBSTONED_FIELD, WorkingManifest};
 use super::proto::required;
 use super::{FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -80,7 +81,7 @@ impl TombstoneFieldData {
             .iter()
             .map(|field| state.resolve_schema_field(*field, "TombstoneFieldData"))
             .collect::<ApplyResult<Vec<_>>>()?;
-        let schema_field_ids: HashSet<i32> = state
+        let schema_field_ids: HashSet<FieldId> = state
             .schema()
             .fields_pre_order()
             .map(|field| field.id)
@@ -88,7 +89,7 @@ impl TombstoneFieldData {
         let (read_version, new_version) = (state.read_version(), state.new_version());
         let fragment = state.fragment_mut(fragment_id, "TombstoneFieldData")?;
 
-        let mut found: HashSet<i32> = HashSet::with_capacity(field_ids.len());
+        let mut found: HashSet<FieldId> = HashSet::with_capacity(field_ids.len());
         for file in fragment.files.iter_mut() {
             if !file.fields.iter().any(|id| field_ids.contains(id)) {
                 continue;
@@ -105,9 +106,10 @@ impl TombstoneFieldData {
                     .find(|id| !field_ids.contains(id) && schema_field_ids.contains(id))
                 {
                     return Err(ApplyError::rejected(format!(
-                        "TombstoneFieldData for fragment {fragment_id} names fields \
-                         {field_ids:?} of legacy V1 file {}, which also backs live field {live}; \
-                         a V1 file's fields can only be tombstoned all together",
+                        "TombstoneFieldData for fragment {fragment_id} names fields {:?} of \
+                         legacy V1 file {}, which also backs live field {live}; a V1 file's \
+                         fields can only be tombstoned all together",
+                        field_ids.iter().map(|id| id.get()).collect::<Vec<_>>(),
                         file.path
                     )));
                 }
@@ -141,17 +143,13 @@ impl TombstoneFieldData {
             // than what this operation read and stays on top, as it does over a
             // legacy DataReplacement. The AddDataFile installing the new values
             // still tombstones it, so footprints keep the two from commuting.
-            let overlaid: Vec<u32> = field_ids
-                .iter()
-                .filter_map(|id| u32::try_from(*id).ok())
-                .collect();
             let mut overlays = Vec::with_capacity(fragment.overlays.len());
             for overlay in fragment.overlays.drain(..) {
                 let mut one = vec![overlay];
                 if one[0].committed_version <= read_version
                     || one[0].committed_version == new_version
                 {
-                    crate::format::overlay::tombstone_overlay_fields(&mut one, &overlaid);
+                    crate::format::overlay::tombstone_overlay_fields(&mut one, &field_ids);
                 }
                 overlays.extend(one);
             }
@@ -233,7 +231,7 @@ mod tests {
     fn tombstone_field_zero(data_change: bool) -> Action {
         Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
             Ref::Committed(0),
-            vec![FieldRef::Committed(0)],
+            vec![FieldRef::Committed(FieldId::from(0))],
             data_change,
         ))
     }
@@ -243,7 +241,7 @@ mod tests {
             AddDataFile::try_new_unchecked(
                 Ref::Committed(0),
                 one_column_file("data/reencoded.lance"),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 None,
                 data_change,
             )
@@ -265,28 +263,28 @@ mod tests {
     /// whole: its live fields are tombstoned together or not at all.
     #[rstest]
     #[case::v2(
-        DataFile::new("data/0.lance", vec![0, 1], vec![0, 1], ConcreteFileVersion::V2_0, None, None),
+        DataFile::new("data/0.lance", vec![FieldId::from(0), FieldId::from(1)], vec![0, 1], ConcreteFileVersion::V2_0, None, None),
         &[0],
-        Ok(Some(&[TOMBSTONED_FIELD, 1][..]))
+        Ok(Some(&[TOMBSTONED_FIELD, FieldId::from(1)][..]))
     )]
     #[case::v1_one_of_its_fields(
-        DataFile::new_legacy_from_fields("data/0.lance", vec![0, 1], None),
+        DataFile::new_legacy_from_fields("data/0.lance", [0, 1].map(FieldId::from).to_vec(), None),
         &[0],
         Err("legacy V1 file data/0.lance")
     )]
     #[case::v1_every_field(
-        DataFile::new_legacy_from_fields("data/0.lance", vec![0, 1], None),
+        DataFile::new_legacy_from_fields("data/0.lance", [0, 1].map(FieldId::from).to_vec(), None),
         &[0, 1],
         Ok(None)
     )]
     fn test_tombstone_field_data_keeps_a_file_with_a_live_field(
         #[case] file: DataFile,
         #[case] tombstoned: &[i32],
-        #[case] expected: std::result::Result<Option<&[i32]>, &str>,
+        #[case] expected: std::result::Result<Option<&[FieldId]>, &str>,
     ) {
         let mut manifest = backed_manifest();
         let mut schema_field = added_field("keep");
-        schema_field.id = 1;
+        schema_field.id = FieldId::from(1);
         manifest.schema.fields.push(schema_field);
         let mut fragment = manifest.fragments[0].clone();
         fragment.files[0] = file;
@@ -299,7 +297,7 @@ mod tests {
                 tombstoned
                     .iter()
                     .copied()
-                    .map(FieldRef::Committed)
+                    .map(|id| FieldRef::Committed(FieldId::from(id)))
                     .collect(),
             ))],
         );
@@ -307,7 +305,7 @@ mod tests {
         match expected {
             Ok(expected_fields) => {
                 let next = result.unwrap();
-                let fields: Option<Vec<i32>> = next.fragments[0]
+                let fields: Option<Vec<FieldId>> = next.fragments[0]
                     .files
                     .first()
                     .map(|file| file.fields.to_vec());
@@ -438,7 +436,7 @@ mod tests {
             &backed_manifest(),
             vec![Action::TombstoneFieldData(TombstoneFieldData::new(
                 Ref::Committed(0),
-                vec![FieldRef::Committed(7)],
+                vec![FieldRef::Committed(FieldId::from(7))],
             ))],
         )
         .unwrap_err();

@@ -41,7 +41,9 @@ use lance_arrow::{RecordBatchExt, SchemaExt, interleave_batches};
 use lance_core::utils::address::RowAddress;
 use lance_core::{
     Error, ROW_ADDR, ROW_ID, Result,
-    datatypes::{Field as LanceField, OnMissing, OnTypeMismatch, format_field_path_minimal},
+    datatypes::{
+        Field as LanceField, FieldId, OnMissing, OnTypeMismatch, format_field_path_minimal,
+    },
 };
 use lance_datafusion::{
     chunker::chunk_stream,
@@ -953,7 +955,7 @@ impl MergeInsertJob {
             else {
                 continue;
             };
-            all_fields_updated.extend(updated_fields.iter().map(|&f| f as u32));
+            all_fields_updated.extend(updated_fields.iter().copied());
             if let Some(fragment) = dataset.get_fragment(rewrite.fragment_id as usize) {
                 let mut tombstoned = HashSet::new();
                 for data_file in &fragment.metadata().files {
@@ -963,7 +965,7 @@ impl MergeInsertJob {
                         }
                     }
                 }
-                let mut tombstoned: Vec<i32> = tombstoned.into_iter().collect();
+                let mut tombstoned: Vec<FieldId> = tombstoned.into_iter().collect();
                 tombstoned.sort_unstable();
                 rewrite.tombstoned_fields = tombstoned;
             }
@@ -974,8 +976,8 @@ impl MergeInsertJob {
         // coverage is pruned for the complete logical column that was rewritten.
         let directly_updated_fields = all_fields_updated.iter().copied().collect::<Vec<_>>();
         for field_id in directly_updated_fields {
-            if let Some(ancestry) = dataset.schema().field_ancestry_by_id(field_id as i32) {
-                all_fields_updated.extend(ancestry.into_iter().map(|field| field.id as u32));
+            if let Some(ancestry) = dataset.schema().field_ancestry_by_id(field_id) {
+                all_fields_updated.extend(ancestry.into_iter().map(|field| field.id));
             }
         }
 

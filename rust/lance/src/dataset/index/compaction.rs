@@ -11,6 +11,7 @@ use crate::index::vector::ivf::compaction_model::{
 };
 use futures::{StreamExt, stream};
 use lance_core::cache::CacheKey;
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
@@ -61,7 +62,7 @@ impl CacheKey for CompactionMergeGroupsCacheKey {
 fn build_merge_groups_cache_key(
     dataset: &Dataset,
     column: &str,
-    fields: &[i32],
+    fields: &[FieldId],
     segments: &[&IndexMetadata],
     visible_indices: &[IndexMetadata],
     visible_eligible: &[(usize, usize)],
@@ -85,7 +86,7 @@ fn build_merge_groups_cache_key(
     hasher.update(column.as_bytes());
     hasher.update(&(fields.len() as u64).to_le_bytes());
     for field_id in fields {
-        hasher.update(&field_id.to_le_bytes());
+        hasher.update(&field_id.get().to_le_bytes());
     }
     hasher.update(&(sorted.len() as u64).to_le_bytes());
     for (uuid, orig_idx, vis_idx) in sorted {

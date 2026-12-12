@@ -14,7 +14,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use lance_core::{
     Error, Result,
-    datatypes::{Projection, Schema},
+    datatypes::{FieldId, Projection, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::Fragment;
@@ -371,7 +371,7 @@ pub fn take(
 pub async fn collect_data_stats(
     version: ConcreteFileVersion,
     dataset: &Arc<Dataset>,
-    field_stats: &mut HashMap<u32, FieldStatistics>,
+    field_stats: &mut HashMap<FieldId, FieldStatistics>,
 ) -> Result<()> {
     match version {
         ConcreteFileVersion::V1 => Ok(()),

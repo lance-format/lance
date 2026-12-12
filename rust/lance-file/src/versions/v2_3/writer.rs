@@ -5,7 +5,10 @@ use std::{collections::VecDeque, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::{BufMut, Bytes};
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{
+    Error, Result,
+    datatypes::{FieldId, Schema},
+};
 use lance_encoding::{
     compression_config::CompressionParams,
     encoder::{BatchEncoder, EncodedBatch},
@@ -431,7 +434,7 @@ impl Writer {
     }
 
     /// Return the field-id to physical-column mapping selected by v2.3.
-    pub fn field_id_to_column_indices(&self) -> &[(u32, u32)] {
+    pub fn field_id_to_column_indices(&self) -> &[(FieldId, u32)] {
         self.encoding.field_id_to_column_indices()
     }
 }

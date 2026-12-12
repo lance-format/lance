@@ -175,7 +175,7 @@ impl PrimitiveFieldEncoding {
 
         Ok(Some(self.create_at(
             field.clone(),
-            column_index.next_column_index(field.id as u32),
+            column_index.next_column_index(field.id),
             context,
         )?))
     }
@@ -213,7 +213,7 @@ pub fn try_create_binary_blob(
     if !is_binary_blob(field) {
         return Ok(None);
     }
-    let descriptor_column_index = column_index.next_column_index(field.id as u32);
+    let descriptor_column_index = column_index.next_column_index(field.id);
     Ok(Some(Box::new(BlobStructuralEncoder::new(
         field,
         |descriptor_field| primitive.create_at(descriptor_field, descriptor_column_index, context),
@@ -230,7 +230,7 @@ pub fn try_create_structural_blob(
     if !field.is_blob() || !matches!(field.data_type(), DataType::Struct(_)) {
         return Ok(None);
     }
-    let descriptor_column_index = column_index.next_column_index(field.id as u32);
+    let descriptor_column_index = column_index.next_column_index(field.id);
     Ok(Some(Box::new(BlobV2StructuralEncoder::new(
         field,
         |descriptor_field| primitive.create_at(descriptor_field, descriptor_column_index, context),

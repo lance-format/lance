@@ -13,7 +13,7 @@
 //! during manifest assembly (`Transaction::assemble_manifest` and
 //! `finalize_manifest`).
 
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 
@@ -53,7 +53,7 @@ pub struct ParentHeader<'a> {
     pub next_row_id: u64,
     /// Field-ID high-water mark used only when incoming 2.2+ files promote a
     /// legacy Blob v1 field to Blob v2.
-    pub field_high_water: i32,
+    pub field_high_water: FieldId,
     /// Whether the parent snapshot has stable row IDs enabled.
     pub uses_stable_row_ids: bool,
     /// Whether the parent snapshot carries `FLAG_FRAGMENT_REUSE_INDEX` on its

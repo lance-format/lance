@@ -22,7 +22,8 @@ use lance::{
     index::{DatasetIndexExt, DatasetIndexInternalExt, register_scalar_index_plugin},
 };
 use lance_core::{
-    Error, Result, cache::LanceCache, deepsize::DeepSizeOf, utils::row_addr_remap::RowAddrRemap,
+    Error, Result, cache::LanceCache, datatypes::FieldId, deepsize::DeepSizeOf,
+    utils::row_addr_remap::RowAddrRemap,
 };
 use lance_derive::async_trait;
 use lance_index::{
@@ -734,10 +735,7 @@ async fn multi_field_scope_preserves_order_on_reopen_rename_and_replace() {
     ];
     assert_eq!(before[0].fields, fields);
     let descriptions = dataset.describe_indices(None).await.unwrap();
-    assert_eq!(
-        descriptions[0].field_ids(),
-        fields.iter().map(|id| *id as u32).collect::<Vec<_>>()
-    );
+    assert_eq!(descriptions[0].field_ids(), fields);
     assert_eq!(descriptions[0].index_type(), "Example");
     let statistics: serde_json::Value =
         serde_json::from_str(&dataset.index_statistics("profile").await.unwrap()).unwrap();
@@ -819,13 +817,13 @@ async fn multi_field_scope_protects_every_dependency(#[case] column: &str) {
 }
 
 #[rstest]
-#[case::missing_field(vec![0, 99], false, "absent from dataset")]
-#[case::duplicate_field(vec![0, 0], false, "repeats field id")]
-#[case::wrong_first_field(vec![1, 0], false, "expected keyed field")]
-#[case::filtering_coverage(vec![0, 1], true, "expected keyed field")]
+#[case::missing_field(vec![FieldId::from(0), FieldId::from(99)], false, "absent from dataset")]
+#[case::duplicate_field(vec![FieldId::from(0), FieldId::from(0)], false, "repeats field id")]
+#[case::wrong_first_field(vec![FieldId::from(1), FieldId::from(0)], false, "expected keyed field")]
+#[case::filtering_coverage(vec![FieldId::from(0), FieldId::from(1)], true, "expected keyed field")]
 #[tokio::test]
 async fn multi_field_scope_rejects_invalid_declarations(
-    #[case] fields: Vec<i32>,
+    #[case] fields: Vec<FieldId>,
     #[case] has_coverage: bool,
     #[case] message: &str,
 ) {

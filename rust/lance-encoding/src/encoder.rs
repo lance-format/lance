@@ -16,7 +16,7 @@ use std::{collections::HashMap, sync::Arc};
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use lance_core::utils::bit::{is_pwr_two, pad_bytes_to};
 use lance_core::{Error, Result};
 
@@ -251,11 +251,11 @@ pub trait FieldEncoder: Send {
 #[derive(Debug, Default)]
 pub struct ColumnIndexSequence {
     current_index: u32,
-    mapping: Vec<(u32, u32)>,
+    mapping: Vec<(FieldId, u32)>,
 }
 
 impl ColumnIndexSequence {
-    pub fn next_column_index(&mut self, field_id: u32) -> u32 {
+    pub fn next_column_index(&mut self, field_id: FieldId) -> u32 {
         let idx = self.current_index;
         self.current_index += 1;
         self.mapping.push((field_id, idx));
@@ -341,7 +341,7 @@ pub struct FieldEncodingContext<'a> {
 /// to field encoders for each top-level field in the batch.
 pub struct BatchEncoder {
     pub field_encoders: Vec<Box<dyn FieldEncoder>>,
-    pub field_id_to_column_index: Vec<(u32, u32)>,
+    pub field_id_to_column_index: Vec<(FieldId, u32)>,
 }
 
 impl BatchEncoder {

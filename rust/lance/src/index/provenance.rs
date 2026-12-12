@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::datatypes::{Field, Schema as LanceSchema};
+use lance_core::datatypes::{Field, FieldId, Schema as LanceSchema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_index::frag_reuse::{
     CompactFragReuseIndex, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
@@ -274,7 +274,7 @@ async fn remap_and_verify_coverage<T: TableVersion>(
     })
 }
 
-fn collect_subtree_field_ids(field: &Field, field_ids: &mut HashSet<i32>) {
+fn collect_subtree_field_ids(field: &Field, field_ids: &mut HashSet<FieldId>) {
     field_ids.insert(field.id);
     for child in &field.children {
         collect_subtree_field_ids(child, field_ids);
@@ -352,8 +352,8 @@ fn row_id_column_identity<'a>(
 fn fragment_field_files<'a>(
     manifest: &'a Manifest,
     fragment: &'a Fragment,
-    indexed: &[i32],
-) -> Option<HashMap<i32, PhysicalDataFileIdentity<'a>>> {
+    indexed: &[FieldId],
+) -> Option<HashMap<FieldId, PhysicalDataFileIdentity<'a>>> {
     fragment
         .files
         .iter()
@@ -374,7 +374,7 @@ fn fragment_field_files<'a>(
 fn has_overlay_newer_than(
     fragment: &Fragment,
     version: u64,
-    indexed: &[i32],
+    indexed: &[FieldId],
     schema: &LanceSchema,
 ) -> bool {
     fragment
@@ -573,7 +573,7 @@ impl<'a, T: TableVersion> History<'a, T> {
     async fn retain_matching(
         &mut self,
         target: &Snapshot<T>,
-        indexed: &[i32],
+        indexed: &[FieldId],
         pinned: &HashSet<u64>,
         by_version: BTreeMap<u64, Vec<u32>>,
         candidates: &mut RoaringBitmap,
@@ -645,14 +645,14 @@ impl<'a, T: TableVersion> History<'a, T> {
 fn indexed_overlays<'a>(
     manifest: &'a Manifest,
     fragment: &'a Fragment,
-    fields: &'a [i32],
+    fields: &'a [FieldId],
 ) -> impl Iterator<Item = &'a DataOverlayFile> {
     fragment.overlays.iter().filter(move |overlay| {
         overlay
             .data_file
             .fields
             .iter()
-            .any(|&id| id >= 0 && field_affects_index(id, fields, &manifest.schema))
+            .any(|&id| id.is_schema() && field_affects_index(id, fields, &manifest.schema))
     })
 }
 
@@ -663,7 +663,7 @@ fn same_field_files(
     then: &Fragment,
     after: &Manifest,
     now: &Fragment,
-    fields: &[i32],
+    fields: &[FieldId],
 ) -> bool {
     if then.files == now.files && then.files.iter().all(|file| file.base_id.is_none()) {
         return true;
@@ -680,7 +680,7 @@ fn same_field_inputs(
     then: &Fragment,
     after: &Manifest,
     now: &Fragment,
-    fields: &[i32],
+    fields: &[FieldId],
     overlay_watermark: Option<u64>,
 ) -> Result<bool> {
     if then.row_id_meta != now.row_id_meta || then.physical_rows != now.physical_rows {
@@ -719,7 +719,7 @@ fn same_field_inputs(
 pub(super) async fn verified_field_fragments(
     built: &Dataset,
     current: &Dataset,
-    fields: &[i32],
+    fields: &[FieldId],
     overlay_watermark: Option<u64>,
 ) -> Result<RoaringBitmap> {
     let old_ids = built.fragment_bitmap();
@@ -835,7 +835,7 @@ async fn indexed_data_differs<T: TableVersion>(
     before: &Snapshot<T>,
     after: &Snapshot<T>,
     fragment: u32,
-    fields: &[i32],
+    fields: &[FieldId],
     overlay_watermark: Option<u64>,
 ) -> Result<bool> {
     let (Some(then), Some(now)) = (before.fragment(fragment), after.fragment(fragment)) else {
@@ -859,7 +859,7 @@ fn indexed_inputs_differ(
     then: &Fragment,
     after: &Manifest,
     now: &Fragment,
-    fields: &[i32],
+    fields: &[FieldId],
     overlay_watermark: Option<u64>,
 ) -> Result<bool> {
     if !same_field_inputs(before, then, after, now, fields, overlay_watermark)? {
@@ -1571,7 +1571,7 @@ async fn unverified_coverage(
         &coverage & built.fragment_bitmap().as_ref()
     });
     let mut seen = verified.clone();
-    let indexed: Vec<i32> =
+    let indexed: Vec<FieldId> =
         indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?
             .into_iter()
             .collect();
@@ -2131,7 +2131,7 @@ async fn fragments_with_freshness<T: TableVersion>(
             &segment.covering_fields,
         )?);
     }
-    let indexed_vec: Vec<i32> = indexed.iter().copied().collect();
+    let indexed_vec: Vec<FieldId> = indexed.iter().copied().collect();
 
     // Only walk committed transactions for row-id-domain moves when a
     // row-id-domain segment on a stable-row-id table has a fragment absent
@@ -2389,7 +2389,7 @@ struct FragmentClaimCandidates {
 async fn verify_fragment_claims<T: TableVersion>(
     history: &mut History<'_, T>,
     target: &Snapshot<T>,
-    indexed: &[i32],
+    indexed: &[FieldId],
     claims: &HashMap<u32, FragmentClaimCandidates>,
     candidates: &RoaringBitmap,
     merge_sources: Option<&[IndexMetadata]>,
@@ -2452,7 +2452,7 @@ async fn propagate_fragment_claims<T: TableVersion>(
     history: &mut History<'_, T>,
     versions: &[FragReuseVersion],
     order: &[usize],
-    indexed: &[i32],
+    indexed: &[FieldId],
     claims: &mut HashMap<u32, FragmentClaimCandidates>,
 ) -> Result<()> {
     for &position in order {
@@ -2630,9 +2630,9 @@ async fn merge_fragment_claims<T: TableVersion>(
 /// column was rewritten, and the segment would answer with the obsolete value.
 fn indexed_field_ids(
     schema: &LanceSchema,
-    fields: &[i32],
-    carried: &[i32],
-) -> Result<HashSet<i32>> {
+    fields: &[FieldId],
+    carried: &[FieldId],
+) -> Result<HashSet<FieldId>> {
     let mut indexed_field_ids = HashSet::new();
     for field_id in fields.iter().chain(carried) {
         let field = schema.field_by_id(*field_id).ok_or_else(|| {

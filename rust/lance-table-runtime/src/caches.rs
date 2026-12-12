@@ -12,6 +12,7 @@
 
 use std::{borrow::Cow, collections::HashMap, ops::Deref};
 
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache},
@@ -466,7 +467,7 @@ impl CacheKey for ResolvedRowIdSequenceKey<'_> {
 pub struct RowVersionSequenceKey<'a> {
     pub fragment_id: u64,
     /// Which sequence this is, by the reserved field id of its column.
-    pub field_id: i32,
+    pub field_id: FieldId,
     /// The data file carrying the column, named freshly per rewrite, so its
     /// path identifies the contents the way an inline sequence's digest does.
     pub data_file: &'a DataFile,
@@ -490,7 +491,7 @@ impl CacheKey for RowVersionSequenceKey<'_> {
 
     fn write_key(&self, builder: &mut KeyBuilder) {
         builder.write_u64(self.fragment_id);
-        builder.write_u64(self.field_id as u64);
+        builder.write_u64(self.field_id.get() as u64);
         builder.write_str(&self.data_file.path);
         builder.write_u64(self.data_file.base_id.map_or(u64::MAX, u64::from));
     }

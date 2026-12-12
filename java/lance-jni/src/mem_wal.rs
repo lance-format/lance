@@ -44,6 +44,7 @@ use lance::dataset::mem_wal::{
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::io::RecordBatchStream;
+use lance_core::datatypes::FieldId;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_io::ffi::to_ffi_arrow_array_stream;
@@ -1599,7 +1600,14 @@ fn sharding_spec_to_java<'a>(env: &mut JNIEnv<'a>, spec: &ShardingSpec) -> Resul
 
 fn sharding_field_to_java<'a>(env: &mut JNIEnv<'a>, field: &ShardingField) -> Result<JObject<'a>> {
     let field_id: JObject = env.new_string(&field.field_id)?.into();
-    let source_ids = int_list_to_java(env, &field.source_ids)?;
+    let source_ids = int_list_to_java(
+        env,
+        &field
+            .source_ids
+            .iter()
+            .map(|id| id.get())
+            .collect::<Vec<_>>(),
+    )?;
     let transform: JObject = match &field.transform {
         Some(t) => env.new_string(t)?.into(),
         None => JObject::null(),
@@ -1670,7 +1678,7 @@ fn sharding_field_from_java(env: &mut JNIEnv, field: &JObject) -> Result<Shardin
 
         Ok::<_, Error>(ShardingField {
             field_id,
-            source_ids,
+            source_ids: source_ids.into_iter().map(FieldId::from).collect(),
             transform,
             expression,
             result_type,
@@ -1679,14 +1687,17 @@ fn sharding_field_from_java(env: &mut JNIEnv, field: &JObject) -> Result<Shardin
     })
 }
 
-fn source_paths_from_java(env: &mut JNIEnv, map_obj: JObject) -> Result<HashMap<i32, Vec<String>>> {
+fn source_paths_from_java(
+    env: &mut JNIEnv,
+    map_obj: JObject,
+) -> Result<HashMap<FieldId, Vec<String>>> {
     env.with_local_frame(32, |env| {
         let jmap = JMap::from_env(env, &map_obj)?;
         let mut iter = jmap.iter(env)?;
         let mut map = HashMap::new();
         while let Some((key, value)) = iter.next(env)? {
             let key = env.call_method(&key, "intValue", "()I", &[])?.i()?;
-            map.insert(key, env.get_strings(&value)?);
+            map.insert(FieldId::from(key), env.get_strings(&value)?);
         }
         Ok::<_, Error>(map)
     })

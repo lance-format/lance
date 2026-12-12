@@ -285,6 +285,7 @@ impl CompressionStrategy for Strategy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_core::datatypes::FieldId;
 
     use arrow_schema::Field as ArrowField;
     use lance_encoding::buffer::LanceBuffer;
@@ -315,7 +316,7 @@ mod tests {
     fn decimal_field() -> Field {
         let arrow_field = ArrowField::new("decimal", DataType::Decimal128(38, 0), true);
         let mut field = Field::try_from(&arrow_field).unwrap();
-        field.id = -1;
+        field.id = FieldId::UNASSIGNED;
         field
     }
 
@@ -381,7 +382,7 @@ mod tests {
             .collect::<std::collections::HashMap<_, _>>();
         let arrow_field = ArrowField::new(name, data_type, false).with_metadata(metadata);
         let mut field = Field::try_from(&arrow_field).unwrap();
-        field.id = -1;
+        field.id = FieldId::UNASSIGNED;
         field
     }
 

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_core::datatypes::FieldId;
 
 #[tokio::test]
 async fn tagged_fri_rebase_returns_error_instead_of_panicking() {
@@ -374,7 +375,7 @@ async fn test_non_conflicting_rebase_delete_update() {
     let sample_file = Fragment::new(0)
         .with_file(
             "path1",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             LanceFileVersion::Stable.resolve(),
             NonZero::new(10),

@@ -12,7 +12,7 @@ use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheMetricsKind, InternalCacheKey,
     LanceCache, MokaCacheBackend, QuickCacheBackend,
 };
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
@@ -311,7 +311,7 @@ async fn write_table_with_index(
     let index = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "vec_idx".into(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -989,7 +989,7 @@ async fn test_opt_b_cache_zero_out_of_tail_precondition_propagates_conflict() {
     let new_idx = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "idx_new_gen".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,

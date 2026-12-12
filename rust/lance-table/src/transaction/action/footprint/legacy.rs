@@ -22,7 +22,7 @@ use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use crate::transaction::action::{AddOverlays, ConfigUpdate};
 use crate::transaction::{Operation, RewriteGroup, RewrittenIndex};
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use std::collections::HashSet;
 
 impl Footprint {
@@ -75,7 +75,7 @@ impl Footprint {
                         Ref::Committed(fragment.id),
                         fields_modified
                             .iter()
-                            .map(|field| FieldRef::Committed(*field as i32)),
+                            .map(|field| FieldRef::Committed(*field)),
                         true,
                     );
                 }
@@ -288,8 +288,8 @@ impl Footprint {
             installed.field_by_id(field.id).map(definition) != Some(definition(field))
         });
         self.did.redefines_fields |= redefines;
-        let read_ids: HashSet<i32> = read.fields_pre_order().map(|field| field.id).collect();
-        let installed_ids: HashSet<i32> =
+        let read_ids: HashSet<FieldId> = read.fields_pre_order().map(|field| field.id).collect();
+        let installed_ids: HashSet<FieldId> =
             installed.fields_pre_order().map(|field| field.id).collect();
         self.did
             .removed_fields
@@ -392,8 +392,8 @@ fn split_merged<'a>(
 
 /// The fields `schema` holds whose values a merge rewrote in a fragment it
 /// read: those of a file or overlay it added to or removed from the fragment.
-fn merged_values_written(merged: &[(&Fragment, &Fragment)], schema: &Schema) -> HashSet<i32> {
-    let mut fields: HashSet<i32> = merged
+fn merged_values_written(merged: &[(&Fragment, &Fragment)], schema: &Schema) -> HashSet<FieldId> {
+    let mut fields: HashSet<FieldId> = merged
         .iter()
         .flat_map(|(merged, was)| {
             let files = changed(&merged.files, &was.files);
@@ -403,7 +403,7 @@ fn merged_values_written(merged: &[(&Fragment, &Fragment)], schema: &Schema) -> 
         })
         .flat_map(|file| file.fields.iter().copied())
         .collect();
-    fields.retain(|field| *field >= 0 && schema.field_by_id(*field).is_some());
+    fields.retain(|field| field.is_schema() && schema.field_by_id(*field).is_some());
     fields
 }
 

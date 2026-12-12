@@ -4,6 +4,7 @@
 //! Compaction tests for the overlays contract area.
 
 use super::*;
+use lance_core::datatypes::FieldId;
 use lance_table_runtime::frag_reuse::normalize_source_fragments;
 
 #[rstest]
@@ -51,7 +52,7 @@ async fn test_compaction_target_preserves_overlays(
     let mut dataset = commit_overlay(
         dataset,
         1,
-        &[1],
+        &[FieldId::from(1)],
         OverlayCoverage::dense(bitmap([0, 1])),
         vec![i32_array([Some(999), None])],
     )
@@ -202,7 +203,7 @@ async fn test_overlay_compaction_reconciles_stale_index(#[case] defer_index_rema
         .await
         .unwrap()
         .iter()
-        .find(|i| i.fields == vec![1])
+        .find(|i| i.fields == vec![FieldId::from(1)])
         .expect("val index present")
         .clone();
     assert!(
@@ -226,7 +227,7 @@ async fn test_overlay_compaction_reconciles_stale_index(#[case] defer_index_rema
     let indices = dataset.load_indices().await.unwrap();
     let val_index = indices
         .iter()
-        .find(|i| i.fields == vec![1])
+        .find(|i| i.fields == vec![FieldId::from(1)])
         .expect("val index present");
     let compacted_id = dataset
         .get_fragments()

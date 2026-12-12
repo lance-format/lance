@@ -12,6 +12,7 @@ use futures::future::BoxFuture;
 use lance_core::{
     Result,
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
+    datatypes::FieldId,
     deepsize::{Context, DeepSizeOf},
 };
 use lance_derive::async_trait;
@@ -276,7 +277,7 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
     /// # Ok(())
     /// # }
     /// ```
-    fn additional_field_ids(&self, _index_details: &prost_types::Any) -> Result<Vec<i32>> {
+    fn additional_field_ids(&self, _index_details: &prost_types::Any) -> Result<Vec<FieldId>> {
         Ok(Vec::new())
     }
 

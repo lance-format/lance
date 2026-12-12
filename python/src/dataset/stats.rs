@@ -28,7 +28,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&FieldStatistics> {
             .and_then(|m| m.getattr("FieldStatistics"))
             .expect("FieldStatistics class not found");
 
-        let id = self.0.id;
+        let id = self.0.id.get() as u32;
         let bytes_on_disk = self.0.bytes_on_disk;
 
         // unwrap due to infallible

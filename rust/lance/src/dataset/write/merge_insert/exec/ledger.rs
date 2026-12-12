@@ -29,7 +29,7 @@ use arrow_array::{
 };
 use arrow_schema::Schema;
 use datafusion::common::{DataFusionError, Result as DFResult};
-use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
+use lance_core::{FieldId, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_table::format::RowDatasetVersionSequence;
 use roaring::RoaringTreemap;
 
@@ -333,7 +333,7 @@ impl MergeLedger {
 
     /// Records the keys of inserted rows in a filter over the fields
     /// `key_field_ids`, for conflict detection at commit.
-    pub fn with_inserted_rows_filter(mut self, key_field_ids: Vec<i32>) -> Self {
+    pub fn with_inserted_rows_filter(mut self, key_field_ids: Vec<FieldId>) -> Self {
         self.inserted_rows_filter = Some(KeyExistenceFilterBuilder::new(key_field_ids));
         self
     }
@@ -963,7 +963,7 @@ mod tests {
     fn inserted_rows_filter_holds_non_null_inserted_keys() {
         let mut ledger =
             MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false, metrics())
-                .with_inserted_rows_filter(vec![0]);
+                .with_inserted_rows_filter(vec![FieldId::from(0)]);
         let batch = record_batch!(
             ("key", Int32, [Some(1), Some(2), None, Some(4)]),
             (ROW_ADDR, UInt64, [None, Some(20), None, None]),
@@ -979,7 +979,7 @@ mod tests {
         let filter = outcome.inserted_rows_filter.unwrap();
         // The NULL key and the updated key are not recorded.
         assert_eq!(filter.len(), 2);
-        assert_eq!(filter.field_ids(), &[0]);
+        assert_eq!(filter.field_ids(), &[FieldId::from(0)]);
         assert!(filter.contains(&KeyValue::Int64(1)));
         assert!(filter.contains(&KeyValue::Int64(4)));
     }

@@ -11,6 +11,7 @@ use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::json::{
     arrow_json_to_lance_json, convert_json_columns, has_json_fields, is_json_field, json_field,
 };
+use lance_core::datatypes::FieldId;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_encoding::encoder::{ArrayFieldEncodingStrategy, FieldEncodingStrategy};
@@ -46,7 +47,7 @@ pub(super) fn same_index_set(current: &[MemIndexSpec], next: &[MemIndexSpec]) ->
 
 /// Pair each primary-key column name with its field id (both derived from the
 /// schema's primary key, in the same order) for [`IndexStore::enable_pk_index`].
-fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> Vec<(String, i32)> {
+fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[FieldId]) -> Vec<(String, FieldId)> {
     pk_columns
         .iter()
         .cloned()
@@ -343,7 +344,7 @@ pub(in crate::dataset::mem_wal) struct WriterSchema {
     /// `storage` as a Lance schema, for validating index specs and resolving
     /// FTS field ids.
     pub(super) lance_schema: Schema,
-    pub(super) pk_field_ids: Vec<i32>,
+    pub(super) pk_field_ids: Vec<FieldId>,
     /// Primary-key column names, for each memtable's PK-position index.
     pub(super) pk_columns: Vec<String>,
     pub(super) index_specs: Arc<[MemIndexSpec]>,
@@ -401,7 +402,7 @@ impl WriterSchema {
         let tombstoned = schema_with_tombstone(schema);
         let pk_fields = Schema::try_from(tombstoned.as_ref())?;
         let pk_fields = pk_fields.unenforced_primary_key();
-        let pk_field_ids: Vec<i32> = pk_fields.iter().map(|f| f.id).collect();
+        let pk_field_ids: Vec<FieldId> = pk_fields.iter().map(|f| f.id).collect();
         let pk_columns: Vec<String> = pk_fields.iter().map(|f| f.name.clone()).collect();
         // Widen only now that the primary key is known — a tombstone nulls
         // every non-PK column, and PK detection needs the strict schema.

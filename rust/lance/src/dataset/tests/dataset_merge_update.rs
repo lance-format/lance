@@ -20,6 +20,7 @@ use crate::dataset::{
 };
 use crate::index::DatasetIndexExt;
 use crate::{Dataset, Error};
+use lance_core::datatypes::FieldId;
 use lance_core::{ROW_ADDR, ROW_LAST_UPDATED_AT_VERSION};
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
@@ -505,7 +506,10 @@ async fn test_insert_subschema() {
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 1);
     assert_eq!(fragments[0].metadata().files.len(), 1);
-    assert_eq!(fragments[0].metadata().files[0].fields.as_ref(), &[0]);
+    assert_eq!(
+        fragments[0].metadata().files[0].fields.as_ref(),
+        &[FieldId::from(0)]
+    );
 
     // When reading back, columns that are missing are null
     let data = dataset.scan().try_into_batch().await.unwrap();
@@ -553,7 +557,10 @@ async fn test_insert_subschema() {
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 1);
     assert_eq!(fragments[0].metadata().files.len(), 1);
-    assert_eq!(fragments[0].metadata().files[0].fields.as_ref(), &[0, 1]);
+    assert_eq!(
+        fragments[0].metadata().files[0].fields.as_ref(),
+        &[FieldId::from(0), FieldId::from(1)]
+    );
 
     // Can scan and get expected data.
     let data = dataset.scan().try_into_batch().await.unwrap();
@@ -686,7 +693,10 @@ async fn test_insert_nested_subschemas() {
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 1);
     assert_eq!(fragments[0].metadata().files.len(), 1);
-    assert_eq!(fragments[0].metadata().files[0].fields.as_ref(), &[2, 1]);
+    assert_eq!(
+        fragments[0].metadata().files[0].fields.as_ref(),
+        &[FieldId::from(2), FieldId::from(1)]
+    );
     assert_eq!(
         fragments[0].metadata().files[0].column_indices.as_ref(),
         &[0, 1]
@@ -717,7 +727,10 @@ async fn test_insert_nested_subschemas() {
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 2);
     assert_eq!(fragments[1].metadata().files.len(), 1);
-    assert_eq!(fragments[1].metadata().files[0].fields.as_ref(), &[3, 2]);
+    assert_eq!(
+        fragments[1].metadata().files[0].fields.as_ref(),
+        &[FieldId::from(3), FieldId::from(2)]
+    );
     assert_eq!(
         fragments[1].metadata().files[0].column_indices.as_ref(),
         &[0, 1]
@@ -1005,7 +1018,10 @@ async fn test_insert_balanced_subschemas() {
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 1);
     assert_eq!(fragments[0].metadata().files.len(), 1);
-    assert_eq!(fragments[0].metadata().files[0].fields.as_ref(), &[0]);
+    assert_eq!(
+        fragments[0].metadata().files[0].fields.as_ref(),
+        &[FieldId::from(0)]
+    );
 
     // Insert right side
     let just_b = Arc::new(ArrowSchema::new(vec![field_b.clone()]));
@@ -1021,7 +1037,10 @@ async fn test_insert_balanced_subschemas() {
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 2);
     assert_eq!(fragments[1].metadata().files.len(), 1);
-    assert_eq!(fragments[1].metadata().files[0].fields.as_ref(), &[1]);
+    assert_eq!(
+        fragments[1].metadata().files[0].fields.as_ref(),
+        &[FieldId::from(1)]
+    );
 
     let data = dataset
         .take(
@@ -1145,7 +1164,7 @@ async fn test_datafile_replacement() {
 
     // find the datafile we want to replace
     let frag = dataset.get_fragment(0).unwrap();
-    let data_file = frag.data_file_for_field(0).unwrap();
+    let data_file = frag.data_file_for_field(FieldId::from(0)).unwrap();
     let mut new_data_file = data_file.clone();
     new_data_file.path = "test.lance".to_string();
 
@@ -1259,7 +1278,7 @@ async fn test_datafile_partial_replacement() {
     let new_data_file = DataFile {
         path: "test.lance".to_string(),
         // the second column in the dataset
-        fields: Arc::from([1]),
+        fields: Arc::from([FieldId::from(1)]),
         // is located in the first column of this datafile
         column_indices: Arc::from([0]),
         file_major_version: major,
@@ -1291,13 +1310,13 @@ async fn test_datafile_partial_replacement() {
         dataset.get_fragments()[0].metadata().files[0]
             .fields
             .as_ref(),
-        &[0]
+        &[FieldId::from(0)]
     );
     assert_eq!(
         dataset.get_fragments()[0].metadata().files[1]
             .fields
             .as_ref(),
-        &[1]
+        &[FieldId::from(1)]
     );
 
     let batch = dataset.scan().try_into_batch().await.unwrap();
@@ -1326,7 +1345,7 @@ async fn test_datafile_partial_replacement() {
     let new_data_file = DataFile {
         path: "test.lance".to_string(),
         // the first column in the dataset
-        fields: Arc::from([0]),
+        fields: Arc::from([FieldId::from(0)]),
         // is located in the first column of this datafile
         column_indices: Arc::from([0]),
         file_major_version: major,
@@ -3037,7 +3056,7 @@ async fn test_data_replacement_advances_row_lineage() {
     writer.finish().await.unwrap();
 
     let frag = dataset.get_fragment(0).unwrap();
-    let mut new_data_file = frag.data_file_for_field(0).unwrap().clone();
+    let mut new_data_file = frag.data_file_for_field(FieldId::from(0)).unwrap().clone();
     new_data_file.path = "lineage_replacement.lance".to_string();
 
     let read_version = dataset.version().version;
@@ -3231,12 +3250,18 @@ fn build_overlay_frag(prev: &Fragment, field_id: i32, new_file: &str) -> Fragmen
         .files
         .iter()
         .filter_map(|df| {
-            let masked: Vec<i32> = df
+            let masked: Vec<FieldId> = df
                 .fields
                 .iter()
-                .map(|&f| if f == field_id { -2 } else { f })
+                .map(|&f| {
+                    if f == FieldId::from(field_id) {
+                        FieldId::TOMBSTONE
+                    } else {
+                        f
+                    }
+                })
                 .collect();
-            if masked.iter().all(|&f| f == -2) {
+            if masked.iter().all(|f| f.is_tombstone()) {
                 return None; // file holds only the tombstoned field
             }
             let mut m = df.clone();
@@ -3246,7 +3271,7 @@ fn build_overlay_frag(prev: &Fragment, field_id: i32, new_file: &str) -> Fragmen
         .collect();
     overlay.add_file(
         new_file,
-        vec![field_id],
+        vec![FieldId::from(field_id)],
         vec![0],
         LanceFileVersion::default().resolve(),
         None,
@@ -3712,7 +3737,7 @@ async fn test_cross_column_fast_search_blocks_column_local_stale_postings() {
         LanceFileVersion::Stable.resolve().to_data_file_numbers();
     let replacement_file = DataFile {
         path: "body_replacement.lance".to_string(),
-        fields: Arc::from([2]),
+        fields: Arc::from([FieldId::from(2)]),
         column_indices: Arc::from([0]),
         file_major_version,
         file_minor_version,

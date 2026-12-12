@@ -451,7 +451,7 @@ async fn test_unregistered_external_blob_policy(#[case] size: u64, #[case] prefe
         .load()
         .await
         .unwrap();
-    let field_id = dataset.schema().field("blob").unwrap().id as u32;
+    let field_id = dataset.schema().field("blob").unwrap().id;
     let table = dataset.table_view().to_table();
     let mut locator = BlobLocator::new(&table, field_id);
     for uri in [
@@ -538,7 +538,7 @@ async fn test_unregistered_external_blob_denied_by_default_and_opt_in_works(
         .load()
         .await
         .unwrap();
-    let field_id = default_dataset.schema().field("blob").unwrap().id as u32;
+    let field_id = default_dataset.schema().field("blob").unwrap().id;
     let default_table = default_dataset.table_view().to_table();
     let err = BlobLocator::new(&default_table, field_id)
         .locate(
@@ -657,7 +657,7 @@ async fn test_external_preserves_runtime_base_store(#[values(false, true)] is_wr
         .put(&root.clone().join("payload"), b"old")
         .await
         .unwrap();
-    let field_id = dataset.schema().field("blob").unwrap().id as u32;
+    let field_id = dataset.schema().field("blob").unwrap().id;
     let table = dataset.table_view().to_table();
     let file = BlobLocator::new(&table, field_id)
         .locate(
@@ -732,7 +732,7 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
         builder = builder.with_allow_external_blob_outside_bases(true);
     }
     let dataset = builder.load().await.unwrap();
-    let field_id = dataset.schema().field("blob").unwrap().id as u32;
+    let field_id = dataset.schema().field("blob").unwrap().id;
     let external_uri = if is_registered {
         "payload"
     } else {
@@ -931,7 +931,7 @@ async fn test_remote_dataset_rejects_local_base_and_external_blob_unconditionall
         .load()
         .await
         .unwrap();
-    let field_id = opted_in.schema().field("blob").unwrap().id as u32;
+    let field_id = opted_in.schema().field("blob").unwrap().id;
     let table = opted_in.table_view().to_table();
     let err = BlobLocator::new(&table, field_id)
         .locate(

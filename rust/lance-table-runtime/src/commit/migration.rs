@@ -386,8 +386,9 @@ pub fn detect_overlapping_fragments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::field_ids;
     use arrow_schema::{DataType, Field as ArrowField};
-    use lance_core::datatypes::{Field, Schema};
+    use lance_core::datatypes::{Field, FieldId, Schema};
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
     use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -649,10 +650,10 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -682,7 +683,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -692,7 +693,7 @@ mod tests {
         // field ids: struct=0, leaf=1; give struct a real column_index (wrong)
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -717,7 +718,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        list_field.set_id(-1, &mut 0);
+        list_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![list_field],
@@ -727,7 +728,7 @@ mod tests {
         // field ids: list=0, item=1; give list a real column_index (wrong)
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -752,7 +753,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -762,7 +763,7 @@ mod tests {
         // struct=-1 (correct), leaf=0 (correct)
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![-1, 0],
             ConcreteFileVersion::V2_1,
             None,
@@ -781,7 +782,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
         struct_field
             .metadata
             .insert("lance-encoding:packed".to_string(), "true".to_string());
@@ -794,7 +795,7 @@ mod tests {
         // packed struct=0 (allowed), leaf=1
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -813,7 +814,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -822,7 +823,7 @@ mod tests {
 
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -836,7 +837,7 @@ mod tests {
     fn test_check_column_indices_rejects_mismatched_lengths() {
         // fields and column_indices must have the same length.
         let mut leaf_field = Field::try_from(ArrowField::new("x", DataType::Int32, false)).unwrap();
-        leaf_field.set_id(-1, &mut 0);
+        leaf_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![leaf_field],
@@ -846,7 +847,7 @@ mod tests {
         // 1 field id but 2 column indices
         let data_file = DataFile::new(
             "data.lance",
-            vec![0],
+            field_ids([0]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -863,7 +864,7 @@ mod tests {
     fn test_check_column_indices_skips_unknown_field_id() {
         // A field id not present in the schema is skipped (schema evolution).
         let mut leaf_field = Field::try_from(ArrowField::new("x", DataType::Int32, false)).unwrap();
-        leaf_field.set_id(-1, &mut 0);
+        leaf_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![leaf_field],
@@ -873,7 +874,7 @@ mod tests {
         // field id 99 does not exist in the schema — should be skipped
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 99],
+            field_ids([0, 99]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -892,7 +893,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -902,7 +903,7 @@ mod tests {
         // struct=-1 (correct), but leaf=-1 (wrong — leaf must have a real column)
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![-1, -1],
             ConcreteFileVersion::V2_1,
             None,
@@ -926,7 +927,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -936,7 +937,7 @@ mod tests {
         // struct=-1, leaf=0: valid layout; clones share the same Arcs.
         let shared_file = DataFile::new(
             "shared.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![-1, 0],
             ConcreteFileVersion::V2_1,
             None,
@@ -945,7 +946,7 @@ mod tests {
         // Wrongly gives the struct a real column index.
         let bad_file = DataFile::new(
             "bad.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,

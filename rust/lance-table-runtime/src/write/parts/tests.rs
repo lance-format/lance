@@ -13,6 +13,7 @@ use std::{
 use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::stream;
+use lance_core::datatypes::FieldId;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::storage::StorageParams;
 use lance_io::utils::testing::{
@@ -223,13 +224,13 @@ fn target_serialization_preserves_schema_and_rejects_invalid_identity() {
     schema
         .metadata
         .insert("owner".to_string(), "test".to_string());
-    schema.fields[0].id = 10;
-    schema.fields[0].children[0].id = 11;
-    schema.fields[0].children[0].parent_id = 10;
+    schema.fields[0].id = FieldId::from(10);
+    schema.fields[0].children[0].id = FieldId::from(11);
+    schema.fields[0].children[0].parent_id = FieldId::from(10);
     schema.fields[0].children[0]
         .metadata
         .insert("unit".to_string(), "count".to_string());
-    schema.fields[1].id = 20;
+    schema.fields[1].id = FieldId::from(20);
     schema.fields[1].dictionary = Some(lance_core::datatypes::Dictionary {
         offset: 12,
         length: 2,

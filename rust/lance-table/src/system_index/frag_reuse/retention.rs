@@ -315,6 +315,7 @@ mod tests {
     use crate::system_index::frag_reuse::impls::legacy::compute_v0_retention;
     use crate::system_index::frag_reuse::impls::tagged::tagged_retention;
     use crate::system_index::frag_reuse::{FragDigest, FragReuseGroup};
+    use lance_core::datatypes::FieldId;
     use uuid::Uuid;
 
     fn v0_retention(versions: &[FragReuseVersion], indices: &[IndexMetadata]) -> Vec<bool> {
@@ -345,7 +346,7 @@ mod tests {
     fn user_index(name: &str, dataset_version: u64, fragments: &[u32]) -> IndexMetadata {
         IndexMetadata {
             uuid: Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: Vec::new(),
             name: name.to_string(),
             dataset_version,
@@ -381,7 +382,7 @@ mod tests {
         IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
             name: name.to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version,
             fragment_bitmap: Some(frags.iter().copied().collect()),

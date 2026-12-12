@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use lance_core::Error;
 use lance_core::datatypes::{Field, LANCE_UNENFORCED_PRIMARY_KEY, Schema};
+use lance_core::{Error, FieldId};
 use rstest::rstest;
 
 use crate::format::{DataStorageFormat, IndexMetadata, Manifest};
@@ -86,14 +86,14 @@ fn field_mut(schema: &mut Schema, id: i32) -> &mut Field {
 }
 
 fn drop_field(schema: &mut Schema, id: i32) {
-    schema.fields.retain(|field| field.id != id);
+    schema.fields.retain(|field| field.id != FieldId::from(id));
 }
 
 /// `x` replaced by a new field of another type, named `name`.
 fn cast_x(schema: &mut Schema, name: &str) {
     drop_field(schema, X);
     let mut cast = Field::try_from(ArrowField::new(name, DataType::Int32, true)).unwrap();
-    cast.id = X + 1;
+    cast.id = FieldId::from(X + 1);
     schema.fields.push(cast);
 }
 
@@ -103,7 +103,7 @@ fn legacy_cast_x() -> Operation {
 
 fn action_cast_x() -> Operation {
     set(vec![
-        Action::DropField(DropField::new(FieldRef::Committed(X))),
+        Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(X)))),
         Action::AddField(AddField::new(
             0,
             Field::try_from(ArrowField::new("x", DataType::Int32, true)).unwrap(),
@@ -113,13 +113,13 @@ fn action_cast_x() -> Operation {
 
 fn alter(field: i32, alter: impl FnOnce(AlterField) -> AlterField) -> Operation {
     set(vec![Action::AlterField(alter(AlterField::new(
-        FieldRef::Committed(field),
+        FieldRef::Committed(FieldId::from(field)),
     )))])
 }
 
 fn action_drop(field: i32) -> Operation {
     set(vec![Action::DropField(DropField::new(
-        FieldRef::Committed(field),
+        FieldRef::Committed(FieldId::from(field)),
     ))])
 }
 
@@ -162,7 +162,7 @@ fn test_a_schema_change_a_mem_wal_cannot_take(#[case] change: Operation, #[case]
 #[case::an_action_rename(alter(X, |alter| alter.with_name("y")))]
 #[case::a_legacy_add(legacy(|schema| {
     let mut added = Field::try_from(ArrowField::new("y", DataType::Int32, true)).unwrap();
-    added.id = X + 1;
+    added.id = FieldId::from(X + 1);
     schema.fields.push(added);
 }))]
 #[case::an_action_add(set(vec![Action::AddField(AddField::new(
@@ -179,7 +179,7 @@ fn sharded_by_x(version: u64) -> IndexMetadata {
             spec_id: 1,
             fields: vec![ShardingField {
                 field_id: "shard".into(),
-                source_ids: vec![X],
+                source_ids: vec![FieldId::from(X)],
                 transform: Some("identity".into()),
                 expression: None,
                 result_type: "int64".into(),
@@ -221,7 +221,7 @@ fn test_rewriting_a_mem_wal_with_a_previously_dropped_source(
     replace(details.clone()).unwrap();
 
     // A replacement cannot introduce a different invalid spec.
-    details.sharding_specs[0].fields[0].source_ids = vec![X + 1];
+    details.sharding_specs[0].fields[0].source_ids = vec![FieldId::from(X + 1)];
     let error = replace(details).unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains("missing field id 2"), "{error}");
@@ -246,7 +246,7 @@ fn replay_error(operation: Operation, current: &Manifest, indices: Vec<IndexMeta
 }
 
 #[rstest]
-#[case::same_commit(table(), vec![Action::DropField(DropField::new(FieldRef::Committed(X)))])]
+#[case::same_commit(table(), vec![Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(X))))])]
 #[case::prior_commit(build(action_drop(X), vec![]).unwrap(), vec![])]
 fn test_adding_a_mem_wal_whose_source_was_dropped(
     #[case] current: Manifest,

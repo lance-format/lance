@@ -6,6 +6,7 @@ use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
 use crate::scalar::lance_format::{admitted_index_path_len, index_payload_budget};
+use lance_core::datatypes::FieldId;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index_core::metrics::{IndexTiming, LocalMetricsCollector};
@@ -1803,21 +1804,23 @@ impl InvertedIndex {
     /// The source and destination stores contain all the data this reads.
     ///
     /// ```
+    /// # use lance_core::datatypes::FieldId;
     /// # use lance_index::scalar::{IndexStore, RowAddrTranslatorRef, inverted::InvertedIndex};
     /// # async fn example(index: &InvertedIndex, map: RowAddrTranslatorRef<'_>, dest: &dyn IndexStore) -> lance_core::Result<()> {
-    /// index.remap_with_columns(map, dest, &[3]).await?;
+    /// index.remap_with_columns(map, dest, &[FieldId::from(3)]).await?;
     /// # Ok(()) }
     /// ```
     pub async fn remap_with_columns(
         &self,
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
-        fields: &[i32],
+        fields: &[FieldId],
     ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("FTS remap")?;
+        let fields = fields.iter().map(|id| id.get()).collect::<Vec<_>>();
         let mut builder = self.to_builder();
         let files = builder
-            .remap_with(mapping, self.store.clone(), dest_store, fields)
+            .remap_with(mapping, self.store.clone(), dest_store, &fields)
             .await?;
 
         builder.into_created_index(files, self.index_version())

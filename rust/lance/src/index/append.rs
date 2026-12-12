@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 use lance_file::reader::FileReaderOptions;
 use lance_file::versions::data_file_columns;
@@ -429,7 +430,7 @@ impl<'a> SeedHarvester<'a> {
     /// writes seeds only for top-level fields, and a nested leaf can share
     /// its name with a different, seeded top-level column, so any other
     /// field has no seeds to read.
-    pub fn for_field_id(dataset: &'a Dataset, field_id: i32) -> Option<Self> {
+    pub fn for_field_id(dataset: &'a Dataset, field_id: FieldId) -> Option<Self> {
         let field = dataset.schema().fields.iter().find(|f| f.id == field_id)?;
         Some(Self {
             dataset,
@@ -2763,7 +2764,7 @@ mod tests {
         let segment = IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "text_ngram".to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 5,
             fragment_bitmap: Some(RoaringBitmap::from_iter([1u32])),

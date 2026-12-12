@@ -10,6 +10,7 @@
 //! `statistics` reports persisted metadata, including the existing legacy
 //! auto-migration needed to recompute incomplete fragment statistics.
 
+use lance_core::datatypes::FieldId;
 use lance_index::{IndexType, scalar::registry::ScalarIndexPlugin};
 
 mod api;
@@ -65,6 +66,11 @@ pub use scan_statistics::{
 };
 pub use segment::{current_minor_version, segment_is_behind};
 pub use vector::hnsw_statistics::{IndexScanHnswPartitionStatistics, IndexScanHnswStatistics};
+
+/// Renders field IDs as the plain numbers error and log messages report.
+pub(crate) fn numeric_field_ids(ids: &[FieldId]) -> Vec<i32> {
+    ids.iter().map(|id| id.get()).collect()
+}
 
 /// Register a statically linked scalar index plugin before using any datasets.
 ///
