@@ -35,6 +35,18 @@ def test_kmeans():
     assert len(cnts) == 4  # all cluster has data
 
 
+def test_kmeans_fit_sliced_fixed_size_list():
+    data = np.array([[-10, 0], [0, 0], [0, 2], [8, 0], [10, 0], [20, 0]], dtype="f")
+    vectors = pa.FixedSizeListArray.from_arrays(data.ravel(), 2)
+    model = KMeans(
+        2, centroids=torch.from_numpy(data[[1, 3]]), device="cpu", max_iters=1
+    )
+
+    model.fit(vectors.slice(1, 4))
+
+    assert model.centroids.tolist() == [[0, 1], [9, 0]]
+
+
 def test_kmeans_dot_updates_centroids_for_large_norm_vectors():
     # For vectors with norm > 1 the dot distance (1 - x.y) sums to a negative
     # value, which must not be treated as converged before the first update.

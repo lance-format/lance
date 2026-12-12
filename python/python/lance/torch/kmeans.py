@@ -147,7 +147,17 @@ class KMeans:
         """
         start = time.time()
         if isinstance(data, pa.FixedSizeListArray):
-            data = np.stack(data.to_numpy(zero_copy_only=False))
+            # Copy a dense slice in bulk instead of stacking one array per row.
+            # Flattening a null list would drop a training row.
+            if (
+                len(data)
+                and not data.null_count
+                and pa.types.is_floating(data.type.value_type)
+            ):
+                values = data.flatten().to_numpy(zero_copy_only=False, writable=True)
+                data = values.reshape(len(data), data.type.list_size)
+            else:
+                data = np.stack(data.to_numpy(zero_copy_only=False))
         elif isinstance(data, pa.FixedShapeTensorArray):
             data = data.to_numpy_ndarray()
         if (_check_for_torch(data) and isinstance(data, torch.Tensor)) or (
