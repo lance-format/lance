@@ -219,6 +219,7 @@ fn register_builtin_functions(ctx: &SessionContext) {
     }
     // Predicates on the elements of a list<struct> column
     ctx.register_udf(element::any_element_udf());
+    ctx.register_udf(element::all_elements_udf());
     ctx.register_udf(element::filter_elements_udf());
     // GEO functions
     #[cfg(feature = "geo")]
