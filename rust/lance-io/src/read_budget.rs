@@ -741,6 +741,14 @@ pub struct Reservation {
     overdraft: bool,
 }
 
+impl std::fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reservation")
+            .field("bytes", &self.bytes())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Reservation {
     pub fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)

@@ -27,6 +27,30 @@ enum BaseBinding<'a> {
     External(Option<&'a ObjectStoreParams>),
 }
 
+pub(crate) fn deletion_base<'a>(
+    base_paths: &'a HashMap<u32, BasePath>,
+    deletion_file: &DeletionFile,
+) -> Result<Option<&'a BasePath>> {
+    match deletion_file.base_id {
+        Some(base_id) if deletion_file.inline.is_none() => {
+            let base_path = base_paths.get(&base_id).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "base_path id {} not found for deletion_file {:?}",
+                    base_id, deletion_file
+                ))
+            })?;
+            if !base_path.is_dataset_root {
+                return Err(Error::internal(format!(
+                    "base_path id {} is not a dataset root for deletion_file {:?}",
+                    base_id, deletion_file
+                )));
+            }
+            Ok(Some(base_path))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn matching_base_params<'a>(
     uri: &str,
     bindings: Option<&'a HashMap<String, ObjectStoreParams>>,
@@ -488,24 +512,8 @@ impl TableView<'_> {
     }
 
     pub fn dataset_dir_for_deletion(&self, deletion_file: &DeletionFile) -> Result<Path> {
-        match deletion_file.base_id.as_ref() {
-            Some(base_id) => {
-                let base_paths = &self.manifest.base_paths;
-                let base_path = base_paths.get(base_id).ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "base_path id {} not found for deletion_file {:?}",
-                        base_id, deletion_file
-                    ))
-                })?;
-
-                if !base_path.is_dataset_root {
-                    return Err(Error::internal(format!(
-                        "base_path id {} is not a dataset root for deletion_file {:?}",
-                        base_id, deletion_file
-                    )));
-                }
-                self.bound_base_path(base_path)
-            }
+        match deletion_base(&self.manifest.base_paths, deletion_file)? {
+            Some(base_path) => self.bound_base_path(base_path),
             None => Ok(self.state.base.clone()),
         }
     }

@@ -4230,6 +4230,14 @@ impl Dataset {
         Ok(changed)
     }
 
+    fn start_tracking_index_minor_versions(&mut self) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.start_tracking_index_minor_versions())?
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
     #[pyo3(signature = (values, *, replace = false))]
     fn update_config(
         &mut self,

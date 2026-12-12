@@ -655,6 +655,10 @@ impl DeletionFile {
         self.inline.is_some()
     }
 
+    pub fn uses_derived_path(&self) -> bool {
+        self.path.is_none() && !self.is_inline()
+    }
+
     pub fn validate_location(&self) -> Result<()> {
         self.check_location().map_err(Error::invalid_input)
     }
@@ -863,6 +867,13 @@ impl Fragment {
         files
             .iter()
             .chain(overlays.iter().map(|overlay| &overlay.data_file))
+    }
+
+    /// Gets the data file for a given field.
+    pub fn data_file_for_field(&self, field_id: u32) -> Option<&DataFile> {
+        self.files
+            .iter()
+            .find(|f| f.fields.contains(&(field_id as i32)))
     }
 
     /// Mutable counterpart of [`Self::referenced_lance_files`], for rewriting

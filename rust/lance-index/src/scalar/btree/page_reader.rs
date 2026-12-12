@@ -20,7 +20,7 @@ use super::{
     BTREE_IDS_COLUMN, BTREE_PAGES_NAME, BTreeLookup, Matches, PAGE_PREFETCH_CHUNK_SIZE, PageQuery,
     flat::PageMatches,
 };
-use crate::metrics::MetricsCollector;
+use crate::metrics::{MetricsCollector, reserve_index_load};
 use crate::scalar::{IndexReader, IndexStore};
 
 impl BTreeLookup {
@@ -82,6 +82,12 @@ impl BTreeLookup {
     }
 }
 
+/// The rows of page `page_number` in a pages file of `batch_size` rows per page.
+pub(super) fn page_rows(page_number: u32, batch_size: u64) -> std::ops::Range<usize> {
+    let start = page_number as usize * batch_size as usize;
+    start..start + batch_size as usize
+}
+
 /// Read `ids`-only projections for fully-matched (`Matches::All`) or
 /// all-unknown (`Matches::AllUnknown`) cold BTree pages in bounded chunks
 /// without decoding the `values` column, preserving each page's tag.
@@ -98,6 +104,19 @@ pub(super) async fn read_ids_only_pages(
     let reader = page_reader.get().await?;
     for chunk in pages.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
         let batch_numbers: Vec<u64> = chunk.iter().map(|m| m.page_id() as u64).collect();
+        let _reservation = reserve_index_load(metrics, || {
+            let pages: Vec<_> = chunk
+                .iter()
+                .map(|m| page_rows(m.page_id(), batch_size))
+                .collect();
+            let reader = reader.clone();
+            async move {
+                reader
+                    .estimate_read(&pages, Some(&[BTREE_IDS_COLUMN]))
+                    .await
+            }
+        })
+        .await;
         let batches = reader
             .read_record_batches_projected(&batch_numbers, batch_size, Some(&[BTREE_IDS_COLUMN]))
             .await?;

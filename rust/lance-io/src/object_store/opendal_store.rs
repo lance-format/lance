@@ -5,6 +5,7 @@ use std::fmt;
 use std::ops::Range;
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, future, stream::BoxStream};
 use lance_derive::async_trait;
 use object_store::path::Path;
@@ -33,6 +34,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone)]
 pub(super) struct OpendalStore {
     inner: InnerOpendalStore,
+    operator: Operator,
+    is_directory_view: bool,
     snapshot_reads: Option<InnerOpendalStore>,
     #[cfg(feature = "aws")]
     s3: Option<Operator>,
@@ -42,11 +45,93 @@ pub(super) struct OpendalStore {
 impl OpendalStore {
     pub(super) fn new(operator: Operator) -> Self {
         Self {
-            inner: InnerOpendalStore::new(operator),
+            inner: InnerOpendalStore::new(operator.clone()),
+            operator,
+            is_directory_view: false,
             snapshot_reads: None,
             is_huggingface: false,
             #[cfg(feature = "aws")]
             s3: None,
+        }
+    }
+
+    fn list_files(
+        &self,
+        prefix: Option<&Path>,
+        offset: Option<&Path>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let path = prefix.map_or_else(String::new, |prefix| {
+            format!("{}/", opendal::raw::percent_decode_path(prefix.as_ref()))
+        });
+        let operator = self.operator.clone();
+        let offset = offset.cloned();
+        let listed_offset = offset.clone();
+        let listed = futures::stream::once(async move {
+            let needs_stat =
+                listed_offset.is_some() && operator.info().capability().list_with_start_after;
+            let mut listing = operator.lister_with(&path).recursive(true);
+            if let Some(offset) = listed_offset
+                .as_ref()
+                .filter(|_| operator.info().capability().list_with_start_after)
+            {
+                listing = listing.start_after(offset.as_ref());
+            }
+            let listed = listing.await.map_err(|error| opendal_error(error, &path))?;
+            Ok::<_, object_store::Error>(
+                listed
+                    .try_filter_map(move |entry| {
+                        let operator = operator.clone();
+                        async move {
+                            let metadata = entry.metadata();
+                            if metadata.is_dir() {
+                                return Ok(None);
+                            }
+                            let stat = if needs_stat && metadata.last_modified().is_none() {
+                                Some(operator.stat(entry.path()).await?)
+                            } else {
+                                None
+                            };
+                            let metadata = stat.as_ref().unwrap_or(metadata);
+                            Ok(Some(ObjectMeta {
+                                location: Path::from(entry.path()),
+                                last_modified: metadata
+                                    .last_modified()
+                                    .and_then(|timestamp| {
+                                        let timestamp = timestamp.into_inner();
+                                        DateTime::<Utc>::from_timestamp(
+                                            timestamp.as_second(),
+                                            timestamp.subsec_nanosecond() as u32,
+                                        )
+                                    })
+                                    .unwrap_or_default(),
+                                size: metadata.content_length(),
+                                e_tag: metadata.etag().map(str::to_owned),
+                                version: metadata.version().map(str::to_owned),
+                            }))
+                        }
+                    })
+                    .map_err(|error| opendal_error(error, "")),
+            )
+        })
+        .try_flatten();
+        let prefix = prefix.and_then(RecursiveListingPrefix::new);
+        let is_huggingface = self.is_huggingface;
+        listed
+            .map(move |result| {
+                result
+                    .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
+                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
+            })
+            .try_filter(move |meta| {
+                future::ready(offset.as_ref().is_none_or(|offset| meta.location > *offset))
+            })
+            .boxed()
+    }
+
+    pub(super) fn directory_view(&self) -> Self {
+        Self {
+            is_directory_view: true,
+            ..self.clone()
         }
     }
 
@@ -65,6 +150,22 @@ impl OpendalStore {
     pub(super) fn with_huggingface_metadata(mut self) -> Self {
         self.is_huggingface = true;
         self
+    }
+}
+
+fn opendal_error(error: opendal::Error, path: &str) -> object_store::Error {
+    match error.kind() {
+        ErrorKind::NotFound => object_store::Error::NotFound {
+            path: path.to_owned(),
+            source: Box::new(error),
+        },
+        ErrorKind::Unsupported => object_store::Error::NotSupported {
+            source: Box::new(error),
+        },
+        _ => object_store::Error::Generic {
+            store: "OpendalStore",
+            source: Box::new(error),
+        },
     }
 }
 
@@ -272,20 +373,27 @@ impl OSObjectStore for OpendalStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
+        if !self.is_directory_view {
+            return self.inner.delete_stream(locations);
+        }
+        let operator = self.operator.clone();
+        locations
+            .and_then(move |location| {
+                let operator = operator.clone();
+                async move {
+                    let path = format!("{}/", opendal::raw::percent_decode_path(location.as_ref()));
+                    operator
+                        .delete(&path)
+                        .await
+                        .map_err(|error| opendal_error(error, &path))?;
+                    Ok(location)
+                }
+            })
+            .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let listed = self.inner.list(prefix);
-        let prefix = prefix.and_then(RecursiveListingPrefix::new);
-        let is_huggingface = self.is_huggingface;
-        listed
-            .map(move |result| {
-                result
-                    .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-                    .and_then(|meta| normalize_object_meta(meta, prefix.as_ref(), is_huggingface))
-            })
-            .boxed()
+        self.list_files(prefix, None)
     }
 
     fn list_with_offset(
@@ -293,27 +401,7 @@ impl OSObjectStore for OpendalStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        if self.inner.info().capability().list_with_start_after {
-            let listed = self.inner.list_with_offset(prefix, offset);
-            let prefix = prefix.and_then(RecursiveListingPrefix::new);
-            let is_huggingface = self.is_huggingface;
-            listed
-                .map(move |result| {
-                    result
-                        .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-                        .and_then(|meta| {
-                            normalize_object_meta(meta, prefix.as_ref(), is_huggingface)
-                        })
-                })
-                .boxed()
-        } else {
-            // The bridge's fallback compares its encoded output with the raw
-            // offset. Filter normalized locations so both sides use one form.
-            let offset = offset.clone();
-            self.list(prefix)
-                .try_filter(move |meta| future::ready(meta.location > offset))
-                .boxed()
-        }
+        self.list_files(prefix, Some(offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -338,8 +426,15 @@ impl OSObjectStore for OpendalStore {
                 normalize_huggingface_etag(object);
             }
         }
-        for common_prefix in &mut result.common_prefixes {
-            *common_prefix = normalize_delimited_location(common_prefix, prefix)?;
+        // Directory paths go directly to subsequent list/delete calls. Restore
+        // only the requested prefix so those calls do not decode literal escapes
+        // in descendants twice.
+        if let Some(prefix) = prefix.and_then(RecursiveListingPrefix::new) {
+            for common_prefix in &mut result.common_prefixes {
+                if let Some(location) = prefix.restore(common_prefix)? {
+                    *common_prefix = location;
+                }
+            }
         }
         Ok(result)
     }

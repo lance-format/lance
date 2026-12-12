@@ -13,6 +13,7 @@ pub mod key_existence;
 mod manifest;
 pub mod overlay;
 mod row_ids;
+mod schema_evolution;
 pub mod storage_contract;
 mod transaction;
 
@@ -39,6 +40,9 @@ pub use row_ids::{
     ExternalFile, InlineRowIds, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowIdMeta,
 };
+#[doc(hidden)]
+pub use schema_evolution::apply_column_metadata_alteration;
+pub use schema_evolution::{ColumnAlteration, plan_drop_columns, plan_metadata_alter_columns};
 pub use transaction::{Transaction, operation_may_change_schema};
 
 use lance_core::{Error, Result};

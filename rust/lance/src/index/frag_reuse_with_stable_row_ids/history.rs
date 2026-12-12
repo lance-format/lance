@@ -2488,14 +2488,13 @@ pub mod tests {
         Saved,
     }
 
-    /// A zone map segment built before a recorded compaction is committed from
-    /// a fresh handle after it. A staged segment covers the fragments the
-    /// compaction retired, so its rows are scanned whether a cleanup no index
-    /// holds back trimmed the record or not. A saved segment covers the
-    /// compaction's output and, while the record is kept, answers through the
-    /// index. Lookups always match a scan. A saved segment committed after the
-    /// record is trimmed is left out: validating that publication is deferred
-    /// with #9947.
+    /// A zone map segment built before a v0 compaction is committed from a
+    /// fresh handle after it. A staged segment keeps its source coverage and
+    /// can answer through the index while the reuse record is available. If
+    /// cleanup trimmed the record before publication, its rows are scanned.
+    /// A previously registered segment also answers through the index while
+    /// the record is retained. Lookups always match a scan. Validating a saved
+    /// segment committed after the record is trimmed is deferred with #9947.
     #[rstest]
     #[case::staged(Republished::Staged, false)]
     #[case::staged_after_a_trim(Republished::Staged, true)]
@@ -2509,6 +2508,7 @@ pub mod tests {
         let uri = dir.as_str();
         let mut dataset = zone_mapped_table(uri).await;
         let mut segment = stage_zone_map(&mut dataset, "i", "late").await;
+        let build_version = dataset.version_id();
         let saved = matches!(republished, Republished::Saved);
         if saved {
             dataset
@@ -2541,9 +2541,23 @@ pub mod tests {
             .await
             .unwrap();
         let coverage = coverage_of(&load_all_indices(&latest).await.unwrap(), "late");
-        if saved && !trimmed {
+        if !trimmed {
             assert_eq!(coverage, RoaringBitmap::from_iter([compacted]));
             assert_answers_through(&latest, "late", "i < 150").await;
+            if !saved {
+                let indices = latest
+                    .table_view()
+                    .to_table()
+                    .load_index_metadata()
+                    .await
+                    .unwrap();
+                let stored = indices.iter().find(|index| index.name == "late").unwrap();
+                assert_eq!(stored.dataset_version, build_version);
+                assert_eq!(
+                    stored.fragment_bitmap.as_ref(),
+                    Some(&RoaringBitmap::from_iter([0, 1, 2, 3]))
+                );
+            }
         } else {
             assert!(coverage.is_empty(), "{coverage:?}");
             assert_matches_a_scan(&latest, "i < 150").await;

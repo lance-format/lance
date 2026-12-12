@@ -11,7 +11,7 @@ use arrow::ffi_stream::FFI_ArrowArrayStream;
 use jni::JNIEnv;
 use jni::objects::{JObject, JValue};
 use jni::sys::jlong;
-use lance::dataset::delta::DatasetDelta as RustDatasetDelta;
+use lance::dataset::delta::{DatasetDelta as RustDatasetDelta, DeltaScanOptions};
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::transaction::Transaction;
 use lance_io::ffi::to_ffi_arrow_array_stream;
@@ -151,19 +151,40 @@ pub extern "system" fn Java_org_lance_delta_DatasetDelta_nativeGetInsertedRows<'
     mut env: JNIEnv<'local>,
     j_delta: JObject<'local>,
     stream_addr: jlong,
+    options: JObject<'local>,
 ) {
-    ok_or_throw_without_return!(env, inner_get_inserted_rows(&mut env, j_delta, stream_addr))
+    ok_or_throw_without_return!(
+        env,
+        inner_get_inserted_rows(&mut env, j_delta, stream_addr, options)
+    )
+}
+
+fn delta_scan_options_from_java(
+    env: &mut JNIEnv,
+    java_options: &JObject,
+) -> Result<DeltaScanOptions> {
+    let mut options = DeltaScanOptions::default();
+    if let Some(columns) =
+        env.get_optional_from_method(java_options, "getColumns", |env, list| {
+            env.get_strings(&list)
+        })?
+    {
+        options = options.with_columns(columns);
+    }
+    Ok(options)
 }
 
 fn inner_get_inserted_rows<'local>(
     env: &mut JNIEnv,
     j_delta: JObject<'local>,
     stream_addr: jlong,
+    java_options: JObject<'local>,
 ) -> Result<()> {
+    let options = delta_scan_options_from_java(env, &java_options)?;
     let delta_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
-    let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_inserted_rows())?;
+    let stream = block_on(delta_guard.inner.get_inserted_rows_with_options(&options))?;
     let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }

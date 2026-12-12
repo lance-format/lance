@@ -115,13 +115,31 @@ def cosine_distance(
 
 @torch.compile
 def argmin_l2(x: torch.Tensor, y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    x = x.reshape(1, x.shape[0], -1)
-    y = y.reshape(1, y.shape[0], -1)
-    dists = torch.cdist(x, y, p=2.0).reshape(-1, y.shape[1])
+    # With at most 25 rows on each side, cdist uses a direct CPU kernel
+    # without half precision support. CPU autocast already returns float32.
+    promote = (
+        x.device.type == "cpu"
+        and x.dtype == y.dtype
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and x.shape[0] <= 25
+        and y.shape[0] <= 25
+        and not (
+            torch.is_autocast_enabled("cpu")
+            if hasattr(torch, "get_autocast_dtype")
+            else torch.is_autocast_cpu_enabled()
+        )
+    )
+    if promote:
+        dists = torch.cdist(x.float(), y.float(), p=2.0)
+    else:
+        dists = torch.cdist(x, y, p=2.0)
     min_dists, idx = torch.min(dists, dim=1, keepdim=True)
     # We are using squared L2 distance today.
     # TODO: change this to L2 distance (which is a breaking change?)
-    return min_dists.pow(2), idx
+    squared = min_dists.pow(2)
+    if promote:
+        squared = squared.to(x.dtype)
+    return squared, idx
 
 
 @torch.compile

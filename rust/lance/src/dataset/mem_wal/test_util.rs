@@ -77,12 +77,25 @@ pub struct FailControls {
     fail_writes_under: StdMutex<Option<String>>,
     /// Hold only writes to the selected object path until released.
     hold_write_path: StdMutex<Option<Path>>,
+    held_put: StdMutex<Option<HeldPut>>,
     /// Fail the atomic rename to this exact shard manifest destination.
     manifest_rename_failure: StdMutex<Option<(Path, ShardManifestRenameFailure)>>,
     manifest_rename_failures: AtomicUsize,
 }
 
 impl FailControls {
+    /// Pause just the next PUT to a path, so a competing writer can publish first.
+    pub fn hold_next_put(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_put) = oneshot::channel();
+        let (release_put, release) = oneshot::channel();
+        *self.held_put.lock().unwrap() = Some(HeldPut {
+            path,
+            entered,
+            release,
+        });
+        (wait_for_put, release_put)
+    }
+
     pub fn fail_sstable_puts(&self, n: usize) {
         self.sstable_put_failures.store(n, Ordering::SeqCst);
     }
@@ -244,6 +257,13 @@ impl WrappingObjectStore for FailingWrapper {
     }
 }
 
+#[derive(Debug)]
+struct HeldPut {
+    path: Path,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
 /// Delegates everything to `inner`, failing WAL-entry PUTs per [`FailControls`].
 #[derive(Debug)]
 struct FailingObjectStore {
@@ -280,6 +300,18 @@ impl OSObjectStore for FailingObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> OSResult<PutResult> {
+        let held = {
+            let mut held = self.controls.held_put.lock().unwrap();
+            if held.as_ref().is_some_and(|hold| hold.path == *location) {
+                held.take()
+            } else {
+                None
+            }
+        };
+        if let Some(held) = held {
+            let _ = held.entered.send(());
+            let _ = held.release.await;
+        }
         self.controls
             .put_paths
             .lock()

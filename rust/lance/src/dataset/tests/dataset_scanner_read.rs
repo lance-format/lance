@@ -374,6 +374,165 @@ async fn test_list_structure_element_types(
     );
 }
 
+#[tokio::test]
+async fn test_list_transforms_skip_values() {
+    // list<int32>: [NULL, [], [1], [2, 1, 2], [3, 3]]. The transforms preserve
+    // null-ness (and array_sort the length), so the structural read can skip the
+    // values without changing the result.
+    let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 1, 2, 3, 3]));
+    let lists: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        OffsetBuffer::new(vec![0_i32, 0, 0, 1, 4, 6].into()),
+        values,
+        Some(NullBuffer::from(vec![false, true, true, true, true])),
+    ));
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "items",
+        lists.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![lists]).unwrap();
+    let expressions = [
+        ("sorted_null", "array_sort(items) IS NULL"),
+        ("distinct_null", "array_distinct(items) IS NULL"),
+        ("sorted_length", "array_length(array_sort(items))"),
+        ("outer_length", "array_length(array_sort(items), 1)"),
+        (
+            "descending_length",
+            "array_length(array_sort(items, 'DESC', 'NULLS LAST'))",
+        ),
+        (
+            "null_option",
+            "array_sort(items, CAST(NULL AS VARCHAR)) IS NULL",
+        ),
+    ];
+    let projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+        &expressions,
+    )
+    .unwrap();
+    let expected = projection.project_batch(batch.clone()).await.unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let actual = dataset
+        .scan()
+        .project_with_transform(&expressions)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[rstest]
+#[case::inner_dimension(true, "array_length(array_sort(items), 2)")]
+#[case::dynamic_dimension(true, "array_length(array_sort(items), dimension)")]
+#[case::sort_null(
+    false,
+    "array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END) IS NULL"
+)]
+#[case::sort_not_null(
+    false,
+    "array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END) IS NOT NULL"
+)]
+#[case::sort_length(
+    false,
+    "array_length(array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END))"
+)]
+#[case::sort_nonempty(
+    false,
+    "array_length(array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END)) > 0"
+)]
+#[case::nested_sort(
+    false,
+    "array_sort(array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END)) IS NULL"
+)]
+#[case::null_order(
+    false,
+    "array_length(array_sort(items, 'ASC', CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'NULLS FIRST' END))"
+)]
+#[tokio::test]
+async fn test_list_transforms_value_dependencies(#[case] nested: bool, #[case] expression: &str) {
+    let lists: ArrayRef = if nested {
+        // Sorting [[2], [1, 2]] puts the longer sublist first only with real values.
+        let inner: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(vec![0_i32, 1, 3].into()),
+            Arc::new(Int32Array::from(vec![2, 1, 2])),
+            None,
+        ));
+        Arc::new(ListArray::new(
+            Arc::new(ArrowField::new("item", inner.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0_i32, 2].into()),
+            inner,
+            None,
+        ))
+    } else {
+        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([Some(
+            vec![Some(1), Some(2)],
+        )]))
+    };
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("items", lists.data_type().clone(), true),
+        ArrowField::new("dimension", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![lists, Arc::new(Int64Array::from(vec![2]))],
+    )
+    .unwrap();
+    let expressions = [("result", expression)];
+    let projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+        &expressions,
+    )
+    .unwrap();
+    let expected = projection.project_batch(batch.clone()).await.unwrap();
+    let expected = concat_batches(&expected.schema(), [&expected, &expected]).unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone()), Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let ordinary = dataset
+        .scan()
+        .project_with_transform(&[("result", expression), ("raw", "items")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        ordinary["result"].as_ref(),
+        expected["result"].as_ref(),
+        "{expression}"
+    );
+    let actual = dataset
+        .scan()
+        .project_with_transform(&expressions)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual, expected, "{expression}");
+}
+
 #[rstest]
 #[case::list_binary_22(false, false, false, LanceFileVersion::V2_2, "fullzip")]
 #[case::list_binary_23(false, false, false, LanceFileVersion::V2_3, "fullzip")]

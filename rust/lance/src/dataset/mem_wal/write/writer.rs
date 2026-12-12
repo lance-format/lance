@@ -17,7 +17,7 @@ use arrow_schema::{DataType, Schema as ArrowSchema};
 use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
-use lance_core::{Error, Result};
+use lance_core::{Error, FenceReason, Result};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStore;
 use log::{debug, info, warn};
@@ -1304,9 +1304,11 @@ impl ShardWriter {
 
         // Fence the predecessor before replay (see `write_fence_sentinel`).
         // Epoch 1 is a fresh shard with no predecessor to fence.
-        if epoch >= 2 {
-            wal_appender.write_fence_sentinel().await?;
-        }
+        let fence_position = if epoch >= 2 {
+            Some(wal_appender.write_fence_sentinel().await?)
+        } else {
+            None
+        };
 
         // Create WAL flusher backed by the shared appender.
         // Build the cursors from *this writer's* config. `durable_write` is what
@@ -1337,6 +1339,7 @@ impl ShardWriter {
                 base_dataset,
                 shard_id,
                 epoch,
+                fence_position,
                 manifest_store.clone(),
                 stats.clone(),
                 &task_executor,
@@ -1381,6 +1384,7 @@ impl ShardWriter {
         base_dataset: Option<Dataset>,
         shard_id: Uuid,
         epoch: u64,
+        fence_position: Option<u64>,
         manifest_store: Arc<ShardManifestStore>,
         stats: SharedWriteStats,
         task_executor: &Arc<TaskExecutor>,
@@ -1433,6 +1437,7 @@ impl ShardWriter {
         let ReplayResult {
             active: memtable,
             next_wal_position,
+            used_prefetch,
         } = replay_memtable_from_wal(
             object_store.clone(),
             base_path.clone(),
@@ -1440,6 +1445,7 @@ impl ShardWriter {
             shard_id,
             epoch,
             manifest,
+            fence_position,
             manifest.current_generation,
             make_bound_memtable,
             &schema.pk_columns,
@@ -1452,28 +1458,24 @@ impl ShardWriter {
         )
         .await?;
 
+        // A ready read can predate a successor's claim and WAL cleanup.
+        if used_prefetch {
+            manifest_store.check_fenced(epoch).await?;
+        }
+
         // Publish the read cursor once, now that replay knows the tip. The
         // tailer used to write this per entry, but a tailer holds no claim;
         // here it rides the epoch holder's normal commit path. Best-effort:
         // it is a hint for other readers, and `position_hint_seed` already
         // tolerates it lagging behind `replay_after_wal_entry_position`.
-        let replayed_through = next_wal_position.saturating_sub(1);
-        if replayed_through > manifest.wal_entry_position_last_seen
-            && let Err(error) = manifest_store
-                .commit_update(epoch, |current| ShardManifest {
-                    version: current.next_version(),
-                    wal_entry_position_last_seen: current
-                        .wal_entry_position_last_seen
-                        .max(replayed_through),
-                    ..current.clone()
-                })
-                .await
-        {
-            warn!(
-                "failed to publish WAL read cursor {} for shard {}: {}",
-                replayed_through, shard_id, error
-            );
-        }
+        Self::publish_replay_cursor(
+            &manifest_store,
+            manifest,
+            epoch,
+            next_wal_position.saturating_sub(1),
+            used_prefetch,
+        )
+        .await?;
 
         // Mark the active memtable's replayed batches durable. They came *from*
         // the WAL, and replay has already re-derived its indexes over them.
@@ -1620,6 +1622,38 @@ impl ShardWriter {
             writer_state,
             backpressure,
         })
+    }
+
+    async fn publish_replay_cursor(
+        manifest_store: &ShardManifestStore,
+        manifest: &ShardManifest,
+        epoch: u64,
+        replayed_through: u64,
+        used_prefetch: bool,
+    ) -> Result<()> {
+        if replayed_through > manifest.wal_entry_position_last_seen
+            && let Err(error) = manifest_store
+                .commit_update(epoch, |current| ShardManifest {
+                    version: current.next_version(),
+                    wal_entry_position_last_seen: current
+                        .wal_entry_position_last_seen
+                        .max(replayed_through),
+                    ..current.clone()
+                })
+                .await
+        {
+            // A successor can claim the shard after the final replay check.
+            if used_prefetch && error.fence_reason() == Some(FenceReason::PeerClaimedEpoch) {
+                return Err(error);
+            }
+            warn!(
+                "failed to publish WAL read cursor {} for shard {}: {}",
+                replayed_through,
+                manifest_store.shard_id(),
+                error
+            );
+        }
+        Ok(())
     }
 
     fn open_wal_only_mode(

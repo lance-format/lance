@@ -382,6 +382,8 @@ async fn write_indexed_manifest(
         files: None,
         clustering_id: None,
         metadata: HashMap::new(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let manifest_path = ManifestNamingScheme::V2.manifest_path(base, 1);
     let write_res = write_manifest_file_to_path(
@@ -1041,6 +1043,8 @@ async fn test_opt_b_cache_zero_out_of_tail_precondition_propagates_conflict() {
         files: None,
         clustering_id: None,
         metadata: HashMap::new(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     write_manifest_file_to_path(
         &store,

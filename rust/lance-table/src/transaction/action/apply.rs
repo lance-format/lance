@@ -25,9 +25,10 @@
 
 use super::{CompositeOperation, FieldId, FieldRef, Ref, UserStep};
 use crate::feature_flags::{
-    FLAG_MANAGED_BLOBS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_object_metadata_flag,
-    apply_zone_write_seeds_version_config, inherit_sticky_feature_flags, managed_blobs_enabled,
-    settings_with_prefix, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    FLAG_MANAGED_BLOBS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_minor_versions,
+    apply_index_object_metadata_flag, apply_zone_write_seeds_version_config,
+    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
+    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
     validate_paired_feature_flags, validate_written_auto_cleanup_interval,
     validate_zone_write_seeds_config,
 };
@@ -333,6 +334,8 @@ pub struct WorkingManifest {
     /// [`ZONE_WRITE_SEEDS_VERSION_KEY`](crate::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY).
     /// An inherited value, even `"1"`, is not an opt-in.
     zone_write_seeds_version_written: bool,
+    /// Same for [`INDEX_MINOR_VERSIONS_KEY`](crate::feature_flags::INDEX_MINOR_VERSIONS_KEY).
+    index_minor_versions_written: bool,
 
     /// The highest id handed out so far in each space, by the version being
     /// committed on top of or by this operation. Kept as marks rather than
@@ -498,6 +501,7 @@ impl WorkingManifest {
             table_metadata: Arc::new(manifest.table_metadata.clone()),
             auto_cleanup_interval_written: false,
             zone_write_seeds_version_written: false,
+            index_minor_versions_written: false,
             fragment_high_water,
             field_high_water: manifest.max_field_id(),
             base_high_water: max_base_id(&manifest),
@@ -705,6 +709,7 @@ impl WorkingManifest {
             table_metadata,
             auto_cleanup_interval_written,
             zone_write_seeds_version_written,
+            index_minor_versions_written,
             updates_field_metadata,
             added_index_segments,
             mem_wal_segments_before,
@@ -822,6 +827,9 @@ impl WorkingManifest {
         inherit_sticky_feature_flags(&mut manifest, current_manifest)
             .map_err(ApplyError::Internal)?;
         apply_index_object_metadata_flag(&mut manifest, &indices);
+        // Before the minor versions: a ConfigUpdate here may opt in.
+        manifest.config = Arc::unwrap_or_clone(dataset_config);
+        apply_index_minor_versions(&mut manifest, &mut indices, index_minor_versions_written);
         if publishes_frag_reuse {
             frag_reuse_history::set_feature_flags(&mut manifest, &indices);
         }
@@ -830,7 +838,6 @@ impl WorkingManifest {
             manifest.base_paths.insert(base.id, base);
         }
 
-        manifest.config = Arc::unwrap_or_clone(dataset_config);
         manifest.table_metadata = Arc::unwrap_or_clone(table_metadata);
         // Only a change is validated: settings inherited as they were, even
         // invalid ones, must not block an unrelated commit.
@@ -1090,6 +1097,10 @@ impl WorkingManifest {
     /// version key, as opposed to inheriting it from the current manifest.
     pub(super) fn mark_zone_write_seeds_version_written(&mut self) {
         self.zone_write_seeds_version_written = true;
+    }
+
+    pub(super) fn mark_index_minor_versions_written(&mut self) {
+        self.index_minor_versions_written = true;
     }
 
     pub(super) fn table_metadata_mut(&mut self) -> &mut HashMap<String, String> {
@@ -2468,6 +2479,7 @@ mod tests {
                     created_at: None,
                     dataset_version: None,
                     data_change: false,
+                    minor_version: 0,
                 })
                 .unwrap(),
             ),
@@ -3489,6 +3501,7 @@ mod tests {
             created_at: None,
             dataset_version: None,
             data_change: false,
+            minor_version: 0,
         })
         .unwrap(),
     ))]
@@ -3837,6 +3850,7 @@ mod tests {
                         created_at: None,
                         dataset_version: None,
                         data_change: true,
+                        minor_version: 0,
                     })
                     .unwrap(),
                 ),
@@ -3890,6 +3904,7 @@ mod tests {
                             created_at: None,
                             dataset_version: None,
                             data_change: true,
+                            minor_version: 0,
                         })
                         .unwrap(),
                     ),
@@ -4411,6 +4426,7 @@ mod tests {
                             created_at: None,
                             dataset_version: None,
                             data_change: false,
+                            minor_version: 0,
                         })
                         .unwrap(),
                     ),
@@ -4651,6 +4667,7 @@ mod tests {
                 created_at: None,
                 dataset_version: None,
                 data_change: true,
+                minor_version: 0,
             })
             .unwrap(),
         )]

@@ -13,6 +13,9 @@ resolver.
 The full Python-to-Rust ``ObjectStoreProvider`` callable bridge is not exercised
 here — that is a follow-up. See the module docstring in
 ``python/src/object_store.rs``.
+
+Providers that implement the versioned C interface through
+``__lance_object_store_provider__()`` are covered at the end of this file.
 """
 
 import lance
@@ -165,3 +168,76 @@ def test_from_capsule_rejects_wrong_name():
 
     with pytest.raises(ValueError):
         _ObjectStoreProvider.from_capsule(capsule)
+
+
+class _LocalDirectoryProvider:
+    """A provider object as a separately built package hands it to Lance: any
+    object whose ``__lance_object_store_provider__()`` returns the interface
+    capsule. This one serves a local directory, read-only.
+    """
+
+    def __init__(self, root):
+        self.root = str(root)
+
+    def __lance_object_store_provider__(self):
+        return _ObjectStoreProvider._local_directory_capsule(self.root)
+
+
+def _versioned_session(root) -> _Session:
+    registry = _ObjectStoreRegistry()
+    registry.register_provider("test-ffi", _LocalDirectoryProvider(root))
+    return _Session(store_registry=registry)
+
+
+def test_versioned_provider_reads_a_dataset(tmp_path):
+    table = pa.table({"i": pa.array(range(10), type=pa.int64())})
+    lance.write_dataset(table, tmp_path / "table.lance", max_rows_per_file=4)
+
+    session = _versioned_session(tmp_path)
+    dataset = lance.dataset("test-ffi://bucket/table.lance", session=session)
+    assert len(dataset.get_fragments()) == 3
+    assert dataset.to_table().equals(table)
+    assert dataset.take([0, 9]).column("i").to_pylist() == [0, 9]
+    assert dataset.count_rows("i >= 5") == 5
+
+    native = lance.dataset(tmp_path / "table.lance", session=session)
+    assert native.to_table().equals(table)
+    native_uri = (tmp_path / "table.lance").as_uri()
+    assert lance.dataset(native_uri, session=session).to_table().equals(table)
+
+
+def test_versioned_provider_is_read_only(tmp_path):
+    table = pa.table({"i": pa.array([1, 2, 3], type=pa.int64())})
+    lance.write_dataset(table, tmp_path / "table.lance")
+
+    session = _versioned_session(tmp_path)
+    with pytest.raises(OSError, match="read-only"):
+        lance.write_dataset(
+            table, "test-ffi://bucket/table.lance", mode="append", session=session
+        )
+
+
+def test_register_provider_rejects_objects_without_the_protocol():
+    registry = _ObjectStoreRegistry()
+    with pytest.raises(TypeError, match="__lance_object_store_provider__"):
+        registry.register_provider("test-ffi", object())
+
+
+def test_register_provider_rejects_capsules_it_cannot_read():
+    """A capsule of another kind or interface major version is refused by name,
+    before its pointer is read.
+    """
+
+    class LockstepCapsule:
+        def __lance_object_store_provider__(self):
+            return _ObjectStoreProvider._memory_capsule()
+
+    class NotACapsule:
+        def __lance_object_store_provider__(self):
+            return "not a capsule"
+
+    registry = _ObjectStoreRegistry()
+    with pytest.raises(ValueError, match="lance_object_store_provider_abi_v1"):
+        registry.register_provider("test-ffi", LockstepCapsule())
+    with pytest.raises(TypeError, match="PyCapsule"):
+        registry.register_provider("test-ffi", NotACapsule())

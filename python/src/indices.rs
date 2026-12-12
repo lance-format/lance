@@ -594,7 +594,7 @@ async fn do_load_shuffled_vectors(
     let files = list_index_files_with_sizes(object_store.as_ref(), &index_dir)
         .await
         .infer_error()?;
-    let metadata = IndexMetadata {
+    let mut metadata = IndexMetadata {
         uuid: index_id,
         name: index_name.to_string(),
         fields: vec![ds.schema().field(column).unwrap().id],
@@ -610,7 +610,10 @@ async fn do_load_shuffled_vectors(
         files: Some(files),
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
+    metadata.minor_version = lance::index::current_minor_version(&metadata).unwrap_or_default();
     ds.commit_existing_index_segments(index_name, column, vec![metadata])
         .await
         .infer_error()?;
