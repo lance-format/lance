@@ -25,10 +25,12 @@ use arrow_schema::Field as ArrowField;
 use lance_core::datatypes::BLOB_V2_LOGICAL_TYPE;
 use lance_table_runtime::blob::locate;
 
+#[cfg(test)]
+pub use lance_table_runtime::blob::prepared_blob_ids;
 pub use lance_table_runtime::blob::{
     BlobFile, BlobPayloadInventory, BlobPreprocessor, BlobRangeRequest, BlobReadRange, ReadBlob,
     ReadBlobRange, ReadBlobRangesBuilder, ReadBlobRangesStream, ReadBlobsBuilder, ReadBlobsStream,
-    prepared_blob_batch_to_descriptors, prepared_blob_ids, prepared_sidecar_bytes,
+    prepared_blob_batch_to_descriptors, prepared_sidecar_bytes,
 };
 pub(super) use lance_table_runtime::blob::{
     ExternalBaseResolver, SidecarRewrite, field_contains_blob, live_list_items,

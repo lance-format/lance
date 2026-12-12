@@ -192,6 +192,63 @@ pub fn shard_manifest_path(base_path: &Path, dir_id: &str, shard_id: &Uuid) -> P
     shard_base_path(base_path, dir_id, shard_id).join("manifest")
 }
 
+/// Registered `base_paths` ID used by MemWAL SSTables for their generation's
+/// managed Blob v2 payload directory (`{shard}/blobs_{generation}`).
+///
+/// Distinct from `PRIMARY_BASE_ID` (0), which identifies the SSTable's own root.
+pub const MEM_WAL_BLOB_BASE_ID: u32 = 1;
+
+/// Path to a generation's managed Blob v2 base directory.
+///
+/// Payloads live under `{base_path}/{mem_wal_dir}/{shard_id}/blobs_{generation}/_blobs/`
+/// so every flush attempt can write to a fresh `{random_hash}_gen_{generation}`
+/// directory without colliding on or coupling to the generation's data file name.
+pub fn generation_blobs_path(
+    base_path: &Path,
+    dir_id: &str,
+    shard_id: &Uuid,
+    generation: u64,
+) -> Path {
+    shard_base_path(base_path, dir_id, shard_id).join(format!("blobs_{generation}"))
+}
+
+/// URI of a generation's managed Blob v2 base directory.
+///
+/// Returns: `{base_uri}/{mem_wal_dir}/{shard_id}/blobs_{generation}`
+pub fn generation_blobs_uri(
+    base_uri: &str,
+    dir_id: &str,
+    shard_id: &Uuid,
+    generation: u64,
+) -> String {
+    format!(
+        "{}/{}/{}/blobs_{}",
+        base_uri.trim_end_matches('/'),
+        mem_wal_dir_name(dir_id),
+        shard_id,
+        generation
+    )
+}
+
+/// Parent shard URI prefix for an SSTable URI (`{shard_uri}/{folder_name}` -> `{shard_uri}/`).
+///
+/// Used as the `base_store_params` prefix grant when opening an SSTable so
+/// managed Blob v2 payloads stored under `{shard_uri}/blobs_{generation}` are
+/// authorized outside the SSTable's own root.
+pub fn sstable_shard_uri_prefix(sstable_uri: &str) -> Option<String> {
+    let trimmed = sstable_uri.trim_end_matches('/');
+    let idx = trimmed.rfind('/')?;
+    let parent = &trimmed[..idx];
+    if parent.is_empty()
+        || parent.ends_with(':')
+        || parent.ends_with(":/")
+        || parent.ends_with("://")
+    {
+        return None;
+    }
+    Some(format!("{parent}/"))
+}
+
 /// Path to an SSTable directory.
 ///
 /// Returns: `{base_path}/{mem_wal_dir}/{shard_id}/{random_hash}_gen_{generation}/`
@@ -341,6 +398,32 @@ mod tests {
             sstable_path(&base_path, "", &shard_id, "a1b2c3d4", 5).as_ref(),
             "my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/a1b2c3d4_gen_5"
         );
+
+        assert_eq!(
+            generation_blobs_path(&base_path, "", &shard_id, 5).as_ref(),
+            "my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/blobs_5"
+        );
+
+        assert_eq!(
+            generation_blobs_uri("s3://bucket/my/dataset/", "abcd1234", &shard_id, 5),
+            "s3://bucket/my/dataset/_abcd1234_mem_wal/550e8400-e29b-41d4-a716-446655440000/blobs_5"
+        );
+
+        assert_eq!(
+            sstable_shard_uri_prefix(
+                "s3://bucket/my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/a1b2c3d4_gen_5"
+            ),
+            Some(
+                "s3://bucket/my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/".to_string()
+            )
+        );
+        assert_eq!(
+            sstable_shard_uri_prefix("file:///tmp/t/_mem_wal/shard/abc_gen_1/"),
+            Some("file:///tmp/t/_mem_wal/shard/".to_string())
+        );
+        assert_eq!(sstable_shard_uri_prefix("s3://bucket"), None);
+        assert_eq!(sstable_shard_uri_prefix("file:///only_one"), None);
+        assert_eq!(sstable_shard_uri_prefix("/only_one"), None);
 
         // Test with empty base path
         let empty_base = Path::from("");

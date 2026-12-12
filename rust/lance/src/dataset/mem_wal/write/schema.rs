@@ -11,9 +11,7 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 
 use super::super::reconcile::{Plan, without_field_ids};
-use super::super::{
-    MemTableDataTarget, TOMBSTONE, relax_non_pk_nullability, schema_with_tombstone,
-};
+use super::super::{TOMBSTONE, relax_non_pk_nullability, schema_with_tombstone};
 use crate::blob::logical_to_prepared_blob_schema;
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec, validate_index_specs};
 use crate::dataset::mem_wal::memtable::{CacheConfig, MemTable};
@@ -240,9 +238,9 @@ impl WriterSchema {
         })
     }
 
-    /// Whether memtables need a data target, so Blob v2 payloads can be
-    /// written before the WAL append.
-    fn preassigns_data_target(&self) -> bool {
+    /// Whether this schema contains any Blob v2 field (at any depth), so puts
+    /// prepare managed Blob v2 payloads before the WAL append.
+    pub(super) fn has_blob_v2(&self) -> bool {
         self.storage != self.prepared
     }
 
@@ -257,41 +255,27 @@ impl WriterSchema {
     ///
     /// Always binds an `IndexStore`, even with no indexes: readers use its
     /// `indexed_count` to avoid showing rows before they are durable.
-    /// `target` is the one a replayed entry recorded; `None` makes a new one if needed.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new_memtable(
         &self,
         generation: u64,
         global_offset: usize,
-        target: Option<MemTableDataTarget>,
-        epoch: u64,
         max_memtable_rows: usize,
         max_memtable_batches: usize,
         cursors: &Arc<WriterCursors>,
     ) -> Result<MemTable> {
-        let target = target.or_else(|| {
-            self.preassigns_data_target()
-                .then(|| MemTableDataTarget::new(generation, epoch, max_memtable_batches))
-        });
-        let batch_capacity = target
-            .as_ref()
-            .map(|target| target.batch_capacity)
-            .unwrap_or(max_memtable_batches)
-            .max(max_memtable_batches);
-        let mut memtable = MemTable::with_capacity_at_target(
+        let mut memtable = MemTable::with_capacity_at(
             self.prepared.clone(),
             generation,
             self.pk_field_ids.clone(),
             CacheConfig::default(),
-            batch_capacity,
+            max_memtable_batches,
             global_offset,
-            target,
         )?;
         let mut indexes = IndexStore::from_specs(
             &self.index_specs,
             &self.lance_schema,
             max_memtable_rows,
-            batch_capacity,
+            max_memtable_batches,
         )?;
         if !self.pk_columns.is_empty() {
             indexes.enable_pk_index(&pk_index_columns(&self.pk_columns, &self.pk_field_ids));

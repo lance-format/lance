@@ -26,8 +26,34 @@ use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::object_store::ObjectStoreParams;
 
+use crate::dataset::mem_wal::util::{derived_store_params, sstable_shard_uri_prefix};
 use crate::dataset::{Dataset, DatasetBuilder};
 use crate::session::Session;
+
+/// Build a [`DatasetBuilder`] configured to open an SSTable at `uri`.
+///
+/// Adapts `store_params` with [`derived_store_params`] and grants the SSTable's
+/// parent shard URI prefix via `base_store_params`, so managed Blob v2 payloads
+/// stored in `{shard_uri}/blobs_{generation}` are authorized and read with the
+/// same credentials, storage options, and object-store wrappers as the SSTable.
+pub fn sstable_dataset_builder(
+    uri: &str,
+    session: Option<Arc<Session>>,
+    store_params: Option<ObjectStoreParams>,
+) -> DatasetBuilder {
+    let derived = store_params.as_ref().map(derived_store_params);
+    let mut builder = DatasetBuilder::from_uri(uri);
+    if let Some(session) = session {
+        builder = builder.with_session(session);
+    }
+    if let Some(params) = derived.clone() {
+        builder = builder.with_store_params(params);
+    }
+    if let Some(shard_prefix) = sstable_shard_uri_prefix(uri) {
+        builder = builder.with_base_store_params(shard_prefix, derived.unwrap_or_default());
+    }
+    builder
+}
 
 /// Cache of opened SSTable datasets, keyed by resolved path.
 ///
@@ -87,14 +113,10 @@ impl SsTableCache {
     ) -> Result<Arc<Dataset>> {
         self.inner
             .try_get_with(path.to_string(), async move {
-                let mut builder = DatasetBuilder::from_uri(path);
-                if let Some(session) = session {
-                    builder = builder.with_session(session);
-                }
-                if let Some(store_params) = store_params {
-                    builder = builder.with_store_params(store_params);
-                }
-                builder.load().await.map(Arc::new)
+                sstable_dataset_builder(path, session, store_params)
+                    .load()
+                    .await
+                    .map(Arc::new)
             })
             .await
             // `try_get_with` hands losing racers an `Arc<Error>`; the original
@@ -210,16 +232,11 @@ pub async fn open_sstable(
                 .get_or_open(path, session.cloned(), store_params.cloned())
                 .await?
         }
-        None => {
-            let mut builder = DatasetBuilder::from_uri(path);
-            if let Some(session) = session {
-                builder = builder.with_session(session.clone());
-            }
-            if let Some(store_params) = store_params {
-                builder = builder.with_store_params(store_params.clone());
-            }
-            Arc::new(builder.load().await?)
-        }
+        None => Arc::new(
+            sstable_dataset_builder(path, session.cloned(), store_params.cloned())
+                .load()
+                .await?,
+        ),
     };
     if let Some(warmer) = warmer {
         let warmer = Arc::clone(warmer);
