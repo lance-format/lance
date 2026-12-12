@@ -552,7 +552,7 @@ mod tests {
 
         let requests = Arc::new(Mutex::new(Vec::new()));
         if backend == Pushdown {
-            store.paginated_lister = Some(Arc::new(FakeListStore {
+            store = store.with_paginated_lister(Arc::new(FakeListStore {
                 keys: keys.iter().map(|key| key.to_string()).collect(),
                 page_bound,
                 requests: requests.clone(),
@@ -607,6 +607,7 @@ mod tests {
     /// in is [`test_an_unordered_store_is_still_paged`].
     #[rstest]
     #[case::whole_directory(TABLES, "db", vec!["a.lance", "b.lance", "c.lance", "loose.txt"])]
+    #[case::nested_table_directory(TABLES, "db/a.lance", vec!["_versions", "data"])]
     #[case::empty_directory(TABLES, "nonexistent", vec![])]
     // A directory and the sibling that follows it: `foo/` and `foo0` are adjacent in key order
     // with nothing between them, so resuming past `foo`'s contents must not swallow `foo0`.

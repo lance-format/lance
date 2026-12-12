@@ -1871,6 +1871,29 @@ impl ObjectStore {
         Ok(self)
     }
 
+    /// Return this store with `lister` serving [`Self::read_dir_page`].
+    ///
+    /// `lister` must list the same objects as [`Self::inner`], through the backend's native
+    /// paging API. Directory pages are then pushed down to the backend instead of listing
+    /// the whole directory to page through it. [`Self::try_new`] cannot tell whether a
+    /// type-erased store can page natively, so providers outside this crate attach the lister
+    /// here. A wrapper the registry applies later wraps the lister along with `inner`.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use lance_io::object_store::ObjectStore;
+    /// use object_store::list::PaginatedListStore;
+    ///
+    /// fn with_native_paging(store: ObjectStore, lister: Arc<dyn PaginatedListStore>) -> ObjectStore {
+    ///     store.with_paginated_lister(lister)
+    /// }
+    /// ```
+    pub fn with_paginated_lister(mut self, lister: Arc<dyn PaginatedListStore>) -> Self {
+        self.paginated_lister = Some(lister);
+        self
+    }
+
     /// The amount of parallelism to use for I/O operations, always at least 1.
     ///
     /// The first call fixes the limit for this store and its clones. Without an
@@ -3823,11 +3846,11 @@ impl ObjectStore {
 
     /// Wrap an object store implementation and validate Lance storage options.
     ///
-    /// This is the fallible counterpart to [`Self::new`]. Custom object-store
-    /// providers may use it to reject an invalid `scheduler_error_mode` before
-    /// returning a store. A store returned through [`ObjectStoreRegistry`] is
-    /// validated by the registry independently of which constructor its provider
-    /// uses.
+    /// This is the fallible counterpart to [`Self::new`]. Implementations of
+    /// [`ObjectStoreProvider::new_store`] should use [`Self::try_new_for_provider`]
+    /// to leave instrumentation to the registry. A store returned through
+    /// [`ObjectStoreRegistry`] is validated by the registry independently of
+    /// which constructor its provider uses.
     /// Also rejects zero I/O parallelism and invalid `LANCE_IO_THREADS` values.
     ///
     /// # Examples
@@ -3886,6 +3909,121 @@ impl ObjectStore {
         )
     }
 
+    /// Like [`Self::try_new`], but labels the store with the given `store_prefix`.
+    ///
+    /// [`Self::try_new`] asks the provider the default [`ObjectStoreRegistry`] holds for
+    /// `location`'s scheme for the prefix, and logs a warning and guesses
+    /// `<scheme>$<authority>` when that registry has no such provider. A provider registered
+    /// under its own scheme in another registry computes the prefix itself and passes it here.
+    ///
+    /// `store_prefix` must be what that provider's
+    /// [`ObjectStoreProvider::calculate_object_store_prefix`] returns for `location` and
+    /// `storage_options`. It uniquely identifies the backing store, and wrappers and metrics
+    /// key on it, so it must agree with the prefix the registry computes for the same store.
+    /// It is used as given, without validation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use lance_io::object_store::ObjectStore;
+    /// use object_store::memory::InMemory;
+    /// use url::Url;
+    ///
+    /// # fn main() -> lance_core::Result<()> {
+    /// let store = ObjectStore::try_new_with_store_prefix(
+    ///     Arc::new(InMemory::new()),
+    ///     Url::parse("example://bucket/").expect("valid URL"),
+    ///     "example$bucket",
+    ///     None,
+    ///     None,
+    ///     false,
+    ///     true,
+    ///     64,
+    ///     3,
+    ///     None,
+    /// )?;
+    /// assert_eq!(store.store_prefix, "example$bucket");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_store_prefix(
+        store: Arc<DynObjectStore>,
+        location: Url,
+        store_prefix: impl Into<String>,
+        block_size: Option<usize>,
+        wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        use_constant_size_upload_parts: bool,
+        list_is_lexically_ordered: bool,
+        io_parallelism: usize,
+        download_retry_count: usize,
+        storage_options: Option<&HashMap<String, String>>,
+    ) -> Result<Self> {
+        let scheduler_error_mode = parse_scheduler_error_mode(storage_options)?;
+        Self::new_with_scheduler_error_mode(
+            store,
+            location,
+            block_size,
+            wrapper,
+            use_constant_size_upload_parts,
+            list_is_lexically_ordered,
+            io_parallelism,
+            download_retry_count,
+            scheduler_error_mode,
+            store_prefix.into(),
+        )
+    }
+
+    /// Construct the physical store returned by [`ObjectStoreProvider::new_store`].
+    ///
+    /// Validates storage options and I/O parallelism, but leaves tracing, metering,
+    /// wrappers and I/O tracking to [`ObjectStoreRegistry`]. For standalone use,
+    /// use [`Self::try_new_with_store_prefix`] instead. `store_prefix` must be the
+    /// value returned by [`ObjectStoreProvider::calculate_object_store_prefix`].
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance_io::object_store::ObjectStore;
+    /// use object_store::memory::InMemory;
+    /// use url::Url;
+    ///
+    /// # fn build_provider_store() -> lance_core::Result<()> {
+    /// let store = ObjectStore::try_new_for_provider(
+    ///     Arc::new(InMemory::new()),
+    ///     Url::parse("example://bucket/").expect("valid URL"),
+    ///     "example$bucket", None, false, true, 64, 3, None,
+    /// )?;
+    /// assert_eq!(store.store_prefix, "example$bucket");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_for_provider(
+        store: Arc<DynObjectStore>,
+        location: Url,
+        store_prefix: impl Into<String>,
+        block_size: Option<usize>,
+        use_constant_size_upload_parts: bool,
+        list_is_lexically_ordered: bool,
+        io_parallelism: usize,
+        download_retry_count: usize,
+        storage_options: Option<&HashMap<String, String>>,
+    ) -> Result<Self> {
+        Self::new_uninstrumented(
+            store,
+            location,
+            block_size,
+            use_constant_size_upload_parts,
+            list_is_lexically_ordered,
+            io_parallelism,
+            download_retry_count,
+            parse_scheduler_error_mode(storage_options)?,
+            store_prefix.into(),
+        )
+    }
+
     fn direct_store_prefix(
         location: &Url,
         storage_options: Option<&HashMap<String, String>>,
@@ -3905,10 +4043,51 @@ impl ObjectStore {
 
     #[allow(clippy::too_many_arguments)]
     fn new_with_scheduler_error_mode(
-        mut store: Arc<DynObjectStore>,
+        store: Arc<DynObjectStore>,
         location: Url,
         block_size: Option<usize>,
         wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        use_constant_size_upload_parts: bool,
+        list_is_lexically_ordered: bool,
+        io_parallelism: usize,
+        download_retry_count: usize,
+        scheduler_error_mode: SchedulerErrorMode,
+        store_prefix: String,
+    ) -> Result<Self> {
+        let metrics_base = metrics_base(&store_prefix, &location);
+        let mut store = Self::new_uninstrumented(
+            store,
+            location,
+            block_size,
+            use_constant_size_upload_parts,
+            list_is_lexically_ordered,
+            io_parallelism,
+            download_retry_count,
+            scheduler_error_mode,
+            store_prefix,
+        )?;
+        meter_store(&mut store.inner, &mut store.io_tracker, &metrics_base);
+
+        if let Some(wrapper) = wrapper {
+            let (inner, external) = wrapper.wrap_with_external_blobs(
+                &store.store_prefix,
+                store.inner.clone(),
+                store.inner,
+            );
+            store.inner = inner;
+            store.external_blob_inner =
+                Some(ExternalBlobStore::new(store.io_tracker.wrap("", external)));
+        }
+
+        store.inner = store.io_tracker.wrap("", store.inner);
+        Ok(store)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_uninstrumented(
+        store: Arc<DynObjectStore>,
+        location: Url,
+        block_size: Option<usize>,
         use_constant_size_upload_parts: bool,
         list_is_lexically_ordered: bool,
         io_parallelism: usize,
@@ -3922,31 +4101,10 @@ impl ObjectStore {
             ObjectStoreParams::default().resolved_io_parallelism(io_parallelism)?;
         let has_explicit_block_size = block_size.is_some();
         let block_size = block_size.unwrap_or_else(|| infer_block_size(scheme));
-        let mut io_tracker = IOTracker::default();
-        meter_store(
-            &mut store,
-            &mut io_tracker,
-            &metrics_base(&store_prefix, &location),
-        );
-
-        let (store, external_blob_inner) = match wrapper {
-            Some(wrapper) => {
-                let (store, external) =
-                    wrapper.wrap_with_external_blobs(&store_prefix, store.clone(), store);
-                (
-                    store,
-                    Some(ExternalBlobStore::new(io_tracker.wrap("", external))),
-                )
-            }
-            None => (store, None),
-        };
-
-        // Always wrap with IO tracking
-        let tracked_store = io_tracker.wrap("", store);
 
         Ok(Self {
-            inner: tracked_store,
-            external_blob_inner,
+            inner: store,
+            external_blob_inner: None,
             _external_blob_origin: None,
             mutation_backend: None,
             opendal_path_encoding: None,
@@ -3964,7 +4122,7 @@ impl ObjectStore {
             io_parallelism,
             download_retry_count,
             scheduler_error_mode,
-            io_tracker,
+            io_tracker: IOTracker::default(),
             store_prefix,
             // Type-erased on the way in, so there is no telling if it can paginate.
             paginated_lister: None,
@@ -4579,6 +4737,56 @@ mod tests {
         assert!(error.to_string().contains(
             "Invalid scheduler_error_mode value 'invalid'. Valid values are: best_effort, fail_fast"
         ));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_direct_constructors_instrument_once(
+        #[values(false, true)] explicit_prefix: bool,
+    ) {
+        let backend = Arc::new(InMemory::new());
+        let path = Path::from("item");
+        backend.put(&path, "hello".into()).await.unwrap();
+        let wrapper = Arc::new(IOTracker::default());
+        let store = if explicit_prefix {
+            ObjectStore::try_new_with_store_prefix(
+                backend,
+                Url::parse("example://bucket").unwrap(),
+                "example$bucket",
+                None,
+                Some(wrapper.clone()),
+                false,
+                true,
+                DEFAULT_CLOUD_IO_PARALLELISM,
+                DEFAULT_DOWNLOAD_RETRY_COUNT,
+                None,
+            )
+        } else {
+            ObjectStore::try_new(
+                backend,
+                Url::parse("memory:///").unwrap(),
+                None,
+                Some(wrapper.clone()),
+                false,
+                true,
+                DEFAULT_CLOUD_IO_PARALLELISM,
+                DEFAULT_DOWNLOAD_RETRY_COUNT,
+                None,
+            )
+        }
+        .unwrap();
+        let store = Arc::new(store);
+        for view in [store.clone(), store.for_external_blobs()] {
+            store.io_stats_incremental();
+            wrapper.incremental_stats();
+            let bytes = view.inner.get(&path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(bytes.as_ref(), b"hello");
+            let stats = store.io_stats_snapshot();
+            assert_eq!(stats.read_iops, 1);
+            assert_eq!(stats.read_bytes, 5);
+            assert_eq!(wrapper.stats().read_iops, 1);
+            assert_eq!(wrapper.stats().read_bytes, 5);
+        }
     }
 
     #[tokio::test]
