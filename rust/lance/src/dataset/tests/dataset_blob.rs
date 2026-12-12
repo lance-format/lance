@@ -1191,13 +1191,120 @@ async fn managed_clone_preserves_existing_retention_contract(
     }
 }
 
+#[rstest]
+#[case::deleted_external(false)]
+#[case::live_external(true)]
 #[tokio::test]
-async fn test_deep_clone_to_remote_materializes_local_managed_blob_base() {
+async fn test_deep_clone_to_remote_materializes_local_managed_blob_base(
+    #[case] has_live_external: bool,
+) {
     let source_dir = TempStrDir::default();
     let target = format!("shared-memory://managed-clone-{}/table", Uuid::new_v4());
+    let managed_base_id = 7;
+    let external = TrackedExternalBlob::new(8, "external", b"external payload");
     let payload = b"managed payload";
-    let mut blobs = BlobArrayBuilder::new(1);
+    let mut blobs = BlobArrayBuilder::new(2);
     blobs.push_bytes(payload).unwrap();
+    blobs.push_uri(&external.uri).unwrap();
+    let blob = blob_field("blob", false).with_metadata(HashMap::from([
+        (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+        (
+            BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+            "8".to_string(),
+        ),
+    ]));
+    let schema = Arc::new(managed_blob_schema(vec![
+        Field::new("id", DataType::Int32, false),
+        blob,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1])),
+            blobs.finish().unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &source_dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            initial_bases: Some(vec![
+                BasePath::new(managed_base_id, source_dir.to_string(), None, true),
+                external.base.clone(),
+            ]),
+            target_bases: Some(vec![managed_base_id]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(source.manifest.has_managed_blobs());
+    if !has_live_external {
+        source.delete("id = 1").await.unwrap();
+    }
+
+    let version = source.version_id();
+    let cloned = source.deep_clone(&target, version, None).await.unwrap();
+    assert!(!cloned.manifest.base_paths.contains_key(&managed_base_id));
+    if has_live_external {
+        assert_eq!(
+            cloned.manifest.base_paths.get(&external.base.id),
+            Some(&external.base)
+        );
+        let err = DatasetBuilder::from_uri(&target)
+            .with_base_store_params(&external.base.path, external.store_params())
+            .load()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(
+            err.to_string().contains("cannot read local storage base"),
+            "{err}"
+        );
+    } else {
+        drop(cloned);
+        drop(source);
+        drop(source_dir);
+        let clone = Arc::new(Dataset::open(&target).await.unwrap());
+        assert!(clone.manifest.base_paths.is_empty());
+        let values = clone.take_blobs_by_indices(&[0], "blob").await.unwrap();
+        let blob = values[0].as_ref().unwrap();
+        assert_eq!(blob.kind(), BlobKind::Managed);
+        assert_eq!(blob.read().await.unwrap().as_ref(), payload);
+    }
+}
+
+#[tokio::test]
+async fn test_deep_clone_managed_and_external_blobs_with_independent_base() {
+    let source_dir = TempStrDir::default();
+    let id = Uuid::new_v4();
+    let base_uri = format!("shared-memory://mixed-source-{id}/base");
+    let target_uri = format!("shared-memory://mixed-target-{id}/table");
+    let base_id = 7;
+    // Only the independent binding has the objects for this registered base.
+    #[allow(deprecated)]
+    let base_params = ObjectStoreParams {
+        object_store: Some((
+            Arc::new(object_store::memory::InMemory::new()),
+            url::Url::parse(&base_uri).unwrap(),
+        )),
+        ..Default::default()
+    };
+    let (base_store, base_root) =
+        ObjectStore::from_uri_and_params(Arc::default(), &base_uri, &base_params)
+            .await
+            .unwrap();
+    let external = b"external payload";
+    base_store
+        .put(&base_root.join("payload.bin"), external)
+        .await
+        .unwrap();
+    let managed = b"managed payload";
+    let mut blobs = BlobArrayBuilder::new(2);
+    blobs.push_bytes(managed).unwrap();
+    blobs.push_uri(format!("{base_uri}/payload.bin")).unwrap();
     let schema = Arc::new(managed_blob_schema(vec![
         blob_field("blob", false).with_metadata(HashMap::from([
             (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
@@ -1213,26 +1320,36 @@ async fn test_deep_clone_to_remote_materializes_local_managed_blob_base() {
         &source_dir,
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_3),
-            initial_bases: Some(vec![BasePath::new(7, source_dir.to_string(), None, true)]),
-            target_bases: Some(vec![7]),
+            initial_bases: Some(vec![BasePath::new(base_id, base_uri.clone(), None, false)]),
+            target_bases: Some(vec![base_id]),
+            base_store_params: Some(HashMap::from([(base_uri.clone(), base_params.clone())])),
             ..Default::default()
         }),
     )
     .await
     .unwrap();
     assert!(source.manifest.has_managed_blobs());
-
+    assert_eq!(source.manifest.fragments[0].files[0].base_id, Some(base_id));
     let version = source.version_id();
-    source.deep_clone(&target, version, None).await.unwrap();
-    drop(source);
-    drop(source_dir);
+    source.deep_clone(&target_uri, version, None).await.unwrap();
 
-    let clone = Arc::new(Dataset::open(&target).await.unwrap());
-    assert!(clone.manifest.base_paths.is_empty());
-    let values = clone.take_blobs_by_indices(&[0], "blob").await.unwrap();
-    let blob = values[0].as_ref().unwrap();
-    assert_eq!(blob.kind(), BlobKind::Managed);
-    assert_eq!(blob.read().await.unwrap().as_ref(), payload);
+    let reopened = DatasetBuilder::from_uri(&target_uri)
+        .with_base_store_params(&base_uri, base_params)
+        .load()
+        .await
+        .unwrap();
+    let values = Arc::new(reopened)
+        .take_blobs_by_indices(&[0, 1], "blob")
+        .await
+        .unwrap();
+    let managed_blob = values[0].as_ref().unwrap();
+    assert_eq!(managed_blob.kind(), BlobKind::Managed);
+    assert_eq!(managed_blob.base_id(), None);
+    assert_eq!(managed_blob.read().await.unwrap().as_ref(), managed);
+    let external_blob = values[1].as_ref().unwrap();
+    assert_eq!(external_blob.kind(), BlobKind::External);
+    assert_eq!(external_blob.base_id(), Some(base_id));
+    assert_eq!(external_blob.read().await.unwrap().as_ref(), external);
 }
 
 async fn stable_row_id_blob_dataset_with_deleted_row() -> (TempStrDir, Arc<Dataset>, Vec<u64>) {

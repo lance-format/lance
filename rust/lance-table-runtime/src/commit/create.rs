@@ -67,6 +67,7 @@ pub async fn commit_new_dataset(
         inherited_field_ids,
         hooks,
         None,
+        None,
     )
     .await
 }
@@ -75,7 +76,7 @@ pub async fn commit_new_dataset(
 /// store: a caller that wrote files before committing reclaims them only when
 /// this attempt's manifest is conclusively absent.
 #[allow(clippy::too_many_arguments)]
-pub async fn commit_new_dataset_with_publication(
+pub(crate) async fn commit_new_dataset_with_publication(
     object_store: &ObjectStore,
     source_store: Option<&ObjectStore>,
     commit_handler: &Arc<dyn CommitHandler>,
@@ -89,6 +90,7 @@ pub async fn commit_new_dataset_with_publication(
     inherited_field_ids: bool,
     hooks: CommitHooks<'_>,
     mut publication: Option<&mut ManifestPublication>,
+    managed_blob_source: Option<&Table>,
 ) -> Result<(Manifest, ManifestLocation)> {
     commit_handler.check_can_commit()?;
     super::transaction::ensure_prepared_on_published(transaction)?;
@@ -268,21 +270,25 @@ pub async fn commit_new_dataset_with_publication(
             new_manifest.fragments = Arc::new(new_frags);
 
             if source_manifest.has_managed_blobs() {
-                let source_store = source_store.unwrap_or(object_store);
-                let source = Table::checkout_manifest(
-                    Arc::new(source_store.clone()),
-                    ObjectStore::extract_path_from_uri(session.store_registry(), ref_path)?,
-                    ref_path.clone(),
-                    Arc::new(source_manifest.clone()),
-                    source_manifest_location.clone(),
-                    session.clone(),
-                    commit_handler.clone(),
-                    None,
-                    None,
-                    None,
-                    false,
-                )
-                .await?;
+                let source = if let Some(source) = managed_blob_source {
+                    source.clone()
+                } else {
+                    let source_store = source_store.unwrap_or(object_store);
+                    Table::checkout_manifest(
+                        Arc::new(source_store.clone()),
+                        ObjectStore::extract_path_from_uri(session.store_registry(), ref_path)?,
+                        ref_path.clone(),
+                        Arc::new(source_manifest.clone()),
+                        source_manifest_location.clone(),
+                        session.clone(),
+                        commit_handler.clone(),
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                    .await?
+                };
                 let lifecycle = hooks.lifecycle.ok_or_else(|| Error::not_supported(
                     "A deep clone with managed blobs requires copying their payloads and descriptors",
                 ))?;

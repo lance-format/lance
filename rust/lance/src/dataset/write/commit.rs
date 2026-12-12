@@ -11,7 +11,7 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::ClusteringDefinition;
 use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
-use lance_table_runtime::CommitBuilder as RuntimeCommitBuilder;
+use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
@@ -455,7 +455,7 @@ impl<'a> CommitBuilder<'a> {
     }
 
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
-        self.execute_with_initial_history_lock(transaction, None)
+        self.execute_with_initial_history_lock(transaction, None, None)
             .await
     }
 
@@ -463,13 +463,18 @@ impl<'a> CommitBuilder<'a> {
         self,
         transaction: Transaction,
         lock: Option<InitialHistoryLock>,
+        managed_blob_source: Option<&Table>,
     ) -> Result<Dataset> {
         if let Some(dataset) = &self.dataset {
             dataset.ensure_published()?;
         }
         let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), lock);
-        let table =
-            Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?;
+        let table = if let Some(source) = managed_blob_source {
+            Box::pin(inner.execute_with_managed_blob_source(transaction, hook.as_ref(), source))
+                .await?
+        } else {
+            Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?
+        };
         Ok(Dataset::from_committed_table(table, session))
     }
 

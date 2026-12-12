@@ -3732,8 +3732,16 @@ impl Dataset {
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
             .with_deep_clone_files_copied();
+        let managed_blob_source = src_ds
+            .manifest
+            .has_managed_blobs()
+            .then(|| src_ds.table_view().to_table());
         let mut new_ds = builder
-            .execute_with_initial_history_lock(txn, initial_history_lock)
+            .execute_with_initial_history_lock(
+                txn,
+                initial_history_lock,
+                managed_blob_source.as_ref(),
+            )
             .await?;
         if !new_ds.manifest.base_paths.is_empty() {
             new_ds.table_state.base_store_params = Some(Arc::new(

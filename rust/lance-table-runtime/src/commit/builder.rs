@@ -597,11 +597,35 @@ impl<'a> CommitBuilder<'a> {
             .await
     }
 
+    /// Copy Managed Blob payloads through the bound source of a Dataset deep clone.
+    /// `source` is the snapshot named by the clone transaction and used to copy its files.
+    #[doc(hidden)]
+    pub async fn execute_with_managed_blob_source(
+        self,
+        transaction: Transaction,
+        lifecycle: &dyn CommitLifecycleHook,
+        source: &Table,
+    ) -> Result<Table> {
+        self.execute_commit(transaction, Some(lifecycle), None, Some(source))
+            .await
+    }
+
     pub(crate) async fn execute_with_publication(
         self,
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
+        publication: Option<&mut ManifestPublication>,
+    ) -> Result<Table> {
+        self.execute_commit(transaction, lifecycle, publication, None)
+            .await
+    }
+
+    async fn execute_commit(
+        self,
+        transaction: Transaction,
+        lifecycle: Option<&dyn CommitLifecycleHook>,
         mut publication: Option<&mut ManifestPublication>,
+        managed_blob_source: Option<&Table>,
     ) -> Result<Table> {
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && !self.allow_composite_operations
@@ -634,7 +658,12 @@ impl<'a> CommitBuilder<'a> {
         // Box the inner future so wrapping it in `tokio::time::Timeout` does
         // not deepen the future type — downstream `async fn`s that await
         // `execute` otherwise hit the compiler's layout-query depth limit.
-        let fut = Box::pin(self.execute_inner(transaction, lifecycle, publication.as_deref_mut()));
+        let fut = Box::pin(self.execute_inner(
+            transaction,
+            lifecycle,
+            publication.as_deref_mut(),
+            managed_blob_source,
+        ));
         match timeout {
             Some(t) => match tokio::time::timeout(t, fut).await {
                 Ok(res) => res,
@@ -661,6 +690,7 @@ impl<'a> CommitBuilder<'a> {
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: Option<&mut ManifestPublication>,
+        managed_blob_source: Option<&Table>,
     ) -> Result<Table> {
         ensure_prepared_on_published(&transaction)?;
         let hooks = CommitHooks {
@@ -961,6 +991,7 @@ impl<'a> CommitBuilder<'a> {
                 self.inherited_field_ids,
                 hooks,
                 publication,
+                managed_blob_source,
             )
             .await?
         };
