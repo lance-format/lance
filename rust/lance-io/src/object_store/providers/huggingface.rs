@@ -297,41 +297,38 @@ impl HuggingfaceStoreProvider {
             base_options.insert(TEST_ENDPOINT_OPTION.to_string(), endpoint.to_string());
         }
 
-        let accessor = params
-            .get_accessor()
-            .filter(|accessor| accessor.has_provider());
-        let hf_revision_can_change =
-            accessor.is_some() && bound_revision.is_none() && repo_type != "bucket";
-        let inner: Arc<dyn OSObjectStore> = if let Some(accessor) = accessor {
-            let mut protected_keys = vec!["repo_type", "repo_id"];
-            if !hf_revision_can_change {
-                protected_keys.extend(["revision", "hf_revision"]);
-            }
-            #[cfg(any(test, feature = "test-util"))]
-            if endpoint.is_some() {
-                protected_keys.push(TEST_ENDPOINT_OPTION);
-            }
-            Arc::new(
-                DynamicOpenDalStore::new(
-                    format!("hf:{}", base_path),
-                    base_options,
-                    accessor,
-                    normalize_hf_config,
-                    build_hf_store,
+        let accessor = params.get_accessor();
+        let inner: Arc<dyn OSObjectStore> =
+            if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
+                let mut protected_keys = vec!["repo_type", "repo_id"];
+                if bound_revision.is_some() {
+                    protected_keys.extend(["revision", "hf_revision"]);
+                }
+                #[cfg(any(test, feature = "test-util"))]
+                if endpoint.is_some() {
+                    protected_keys.push(TEST_ENDPOINT_OPTION);
+                }
+                Arc::new(
+                    DynamicOpenDalStore::new(
+                        format!("hf:{}", base_path),
+                        base_options,
+                        accessor,
+                        normalize_hf_config,
+                        build_hf_store,
+                    )
+                    .with_protected_keys(protected_keys),
                 )
-                .with_protected_keys(protected_keys),
-            )
-        } else {
-            let config_map = normalize_hf_config(&base_options)?;
-            #[cfg(any(test, feature = "test-util"))]
-            let store = match endpoint {
-                Some(endpoint) => build_hf_store_with_endpoint(config_map, endpoint)?,
-                None => build_hf_store(config_map)?,
+            } else {
+                let config_map = normalize_hf_config(&base_options)?;
+                #[cfg(any(test, feature = "test-util"))]
+                let store = match endpoint {
+                    Some(endpoint) => build_hf_store_with_endpoint(config_map, endpoint)?,
+                    None => build_hf_store(config_map)?,
+                };
+                #[cfg(not(any(test, feature = "test-util")))]
+                let store = build_hf_store(config_map)?;
+                Arc::new(store)
             };
-            #[cfg(not(any(test, feature = "test-util")))]
-            let store = build_hf_store(config_map)?;
-            Arc::new(store)
-        };
 
         Ok(ObjectStore {
             scheme: "hf".to_string(),
@@ -342,8 +339,6 @@ impl HuggingfaceStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             directory_store: None,
-            table_scope: None,
-            hf_revision_can_change,
             local_fsync: false,
             block_size,
             has_explicit_block_size: params.block_size.is_some(),
@@ -1536,36 +1531,26 @@ mod tests {
         };
         let registry = Arc::new(crate::object_store::ObjectStoreRegistry::default());
         let uri = "hf://datasets/acme/repo/table";
-        let (unscoped, root) = ObjectStore::from_uri_and_params(registry.clone(), uri, &params)
+        let (unpinned, root) = ObjectStore::from_uri_and_params(registry.clone(), uri, &params)
             .await
             .unwrap();
-        let payload = root.clone().join("payload.bin");
-        let error = unscoped.clone().scoped_to(&root).unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(error.to_string().contains("revision can change"), "{error}");
-
-        let (scoped, _) =
-            ObjectStore::from_uri_and_params_for_table(registry.clone(), uri, &params)
+        let payload = root.join("payload.bin");
+        let (cached, _) =
+            ObjectStore::from_uri_and_params_for_authorized_read(registry.clone(), uri, &params)
                 .await
                 .unwrap();
         let (uncached, _) =
-            ObjectStore::from_uri_and_params_for_table_uncached(registry.clone(), uri, &params)
+            ObjectStore::from_uri_and_params_for_authorized_read_uncached(registry, uri, &params)
                 .await
                 .unwrap();
-        let (external, _) =
-            ObjectStore::from_uri_and_params_for_authorized_read(registry, uri, &params)
-                .await
-                .unwrap();
-        assert_eq!(scoped.table_root(), Some(&root));
-        assert_eq!(uncached.table_root(), Some(&root));
-        for store in [scoped, uncached, external] {
+        for store in [cached, uncached] {
             assert_eq!(
                 store.read_one_all(&payload).await.unwrap(),
                 Bytes::from_static(b"main")
             );
         }
         assert_eq!(
-            unscoped.read_one_all(&payload).await.unwrap(),
+            unpinned.read_one_all(&payload).await.unwrap(),
             Bytes::from_static(b"dynamic")
         );
     }
@@ -1613,10 +1598,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.store_prefix, "hf$datasets@acme/repo@pinned");
-        let payload = Path::from("payload.bin");
-        let store = Arc::new(store).scoped_to(&payload).unwrap();
         assert_eq!(
-            store.read_one_all(&payload).await.unwrap(),
+            store
+                .read_one_all(&Path::from("payload.bin"))
+                .await
+                .unwrap(),
             Bytes::from_static(b"pinned")
         );
         auth.assert_all_synthetic();

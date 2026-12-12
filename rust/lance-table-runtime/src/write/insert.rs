@@ -245,7 +245,6 @@ impl<'a> InsertBuilder<'a> {
             .enable_v2_manifest_paths(context.params.enable_v2_manifest_paths)
             .with_commit_handler(context.commit_handler.clone())
             .with_object_store(context.object_store.clone())
-            .with_base_store_params(context.params.base_store_params.clone())
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
@@ -262,6 +261,9 @@ impl<'a> InsertBuilder<'a> {
 
         if let Some(params) = context.params.store_params.as_ref() {
             commit_builder = commit_builder.with_store_params(params.clone());
+        }
+        if let Some(base_store_params) = context.params.base_store_params.as_ref() {
+            commit_builder = commit_builder.with_base_store_params(Some(base_store_params.clone()));
         }
 
         if let Some(session) = context.params.session.as_ref() {
@@ -524,12 +526,6 @@ impl<'a> InsertBuilder<'a> {
             _ => {}
         }
 
-        if let Some(dataset) = context.dest.table() {
-            // Commits require the registered branch generation. Do this before
-            // producing fragments for a handle opened at a physical branch URI.
-            dataset.refs.root()?;
-        }
-
         // Validate schema
         if matches!(context.params.mode, WriteMode::Append)
             && let CommitDestination::Table(dataset) = &context.dest
@@ -620,7 +616,7 @@ impl<'a> InsertBuilder<'a> {
                     .as_ref()
                     .map(|s| s.store_registry())
                     .unwrap_or_else(|| Arc::new(Default::default()));
-                let (object_store, base_path) = ObjectStore::from_uri_and_params_for_table(
+                let (object_store, base_path) = ObjectStore::from_uri_and_params(
                     registry,
                     uri,
                     &params.store_params.clone().unwrap_or_default(),
@@ -654,8 +650,10 @@ impl<'a> InsertBuilder<'a> {
                 if let Some(session) = &params.session {
                     builder = builder.with_session(session.clone());
                 }
-                for (prefix, store_params) in params.base_store_params.iter().flatten() {
-                    builder = builder.with_base_store_params(prefix, store_params.clone());
+                if let Some(base_store_params) = &params.base_store_params {
+                    for (base_path, store_params) in base_store_params {
+                        builder = builder.with_base_store_params(base_path, store_params.clone());
+                    }
                 }
                 let table_session = params
                     .session

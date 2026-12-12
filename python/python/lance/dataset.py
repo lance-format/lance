@@ -228,10 +228,8 @@ class LanceDataset(pa.dataset.Dataset):
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
-        _serialized_branch_root: Optional[Tuple[str, str]] = None,
     ):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
-        read_params = dict(read_params) if read_params is not None else None
         self._storage_options = storage_options
         self._base_store_params = base_store_params
         # operator.index raises TypeError for a non-integer, as the bindings do.
@@ -280,7 +278,6 @@ class LanceDataset(pa.dataset.Dataset):
             table_id=table_id,
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             base_store_params=base_store_params,
-            serialized_branch_root=_serialized_branch_root,
         )
         self._uri = self._ds.uri
         self._default_scan_options = _snapshot_scan_scope_defaults(default_scan_options)
@@ -299,7 +296,6 @@ class LanceDataset(pa.dataset.Dataset):
         namespace_client: Optional["LanceNamespace"] = None,
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
-        serialized_branch_root: Optional[Tuple[str, str]] = None,
     ):
         return cls(
             uri,
@@ -312,7 +308,6 @@ class LanceDataset(pa.dataset.Dataset):
             namespace_client=namespace_client,
             table_id=table_id,
             namespace_client_managed_versioning=namespace_client_managed_versioning,
-            _serialized_branch_root=serialized_branch_root,
         )
 
     @classmethod
@@ -375,23 +370,47 @@ class LanceDataset(pa.dataset.Dataset):
             self._ds.serialized_manifest(),
             self._default_scan_options,
             self._read_params,
-            self._ds._base_storage_options() or None,
+            self._base_store_params,
         )
-        branch_root = self._ds._serialized_branch_root()
-        if self._namespace_client is None and branch_root is None:
+        if self._namespace_client is None:
             return state
-        # Preserve both the namespace binding and the caller-supplied table root
-        # when reconstructing the native handle.
+        # The namespace client supplies credential refresh and, when it manages
+        # versioning, the commit handler. Dropping it would make a restored
+        # dataset commit straight to storage and bypass the namespace.
         return state + (
             self._namespace_client,
             self._table_id,
             self._namespace_client_managed_versioning,
-            branch_root,
         )
 
     def __setstate__(self, state):
-        restored = type(self).__deserialize__(*state)
-        self.__dict__.update(restored.__dict__)
+        # Handle backwards compatibility - state may not have read_params or
+        # base_store_params.
+        (
+            self._uri,
+            self._storage_options,
+            version,
+            manifest,
+            default_scan_options,
+            *rest,  # Capture optional read_params and base_store_params.
+        ) = state
+        read_params = rest[0] if rest else None
+        base_store_params = rest[1] if len(rest) > 1 else None
+        self._ds = _Dataset(
+            self._uri,
+            version,
+            storage_options=self._storage_options,
+            manifest=manifest,
+            default_scan_options=default_scan_options,
+            read_params=read_params,
+            base_store_params=base_store_params,
+        )
+        self._default_scan_options = default_scan_options
+        self._read_params = read_params
+        self._base_store_params = base_store_params
+        self._namespace_client = None
+        self._table_id = None
+        self._namespace_client_managed_versioning = False
 
     def __copy__(self):
         ds = LanceDataset.__new__(LanceDataset)
@@ -5545,7 +5564,6 @@ class LanceDataset(pa.dataset.Dataset):
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
-                base_store_params=base_store_params,
             )
         elif isinstance(operation, LanceOperation.BaseOperation):
             new_ds = _Dataset.commit(
@@ -5563,7 +5581,6 @@ class LanceDataset(pa.dataset.Dataset):
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 commit_timeout=commit_timeout,
-                base_store_params=base_store_params,
             )
         else:
             raise TypeError(
@@ -5679,7 +5696,6 @@ class LanceDataset(pa.dataset.Dataset):
             detached=detached,
             max_retries=max_retries,
             commit_timeout=commit_timeout,
-            base_store_params=base_store_params,
         )
         ds = LanceDataset.__new__(LanceDataset)
         ds._ds = new_ds
@@ -5764,9 +5780,7 @@ class LanceDataset(pa.dataset.Dataset):
         default_scan_options = _snapshot_scan_scope_defaults(
             kwargs.pop("default_scan_options", None)
         )
-        read_params = dict(self._read_params or {})
-        read_params.update(kwargs.pop("read_params", None) or {})
-        read_params = read_params or None
+        read_params = kwargs.pop("read_params", None)
 
         if storage_options is None:
             storage_options = self._storage_options
@@ -6953,11 +6967,9 @@ def write_dataset(
             raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
         params["commit_handler"] = commit_lock
 
-    read_params = None
     if isinstance(uri, Path):
         uri = os.fspath(uri)
     elif isinstance(uri, LanceDataset):
-        read_params = uri._read_params
         uri = uri._ds
     elif not isinstance(uri, str):
         raise TypeError(f"dest must be a str, Path, or LanceDataset. Got {type(uri)}")
@@ -6973,7 +6985,7 @@ def write_dataset(
     ds._ds = inner_ds
     ds._uri = inner_ds.uri
     ds._default_scan_options = None
-    ds._read_params = read_params
+    ds._read_params = None
     return ds
 
 

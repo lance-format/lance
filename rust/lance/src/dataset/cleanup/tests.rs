@@ -617,17 +617,10 @@ impl MockDatasetFixture {
         branch_name: &str,
         source_ref: V,
     ) -> Result<Dataset> {
-        let branch = from_dataset
+        let branch_ds = from_dataset
             .create_branch(branch_name, source_ref, Some(self.os_params()))
             .await?;
-        crate::utils::test::reopen_with_base_bindings(&branch)
-            .with_read_params(ReadParams {
-                store_options: Some(self.os_params()),
-                ..Default::default()
-            })
-            .with_branch(branch_name, Some(branch.version_id()))
-            .load()
-            .await
+        self.load_dataset(&branch_ds.table_state.uri).await
     }
 
     async fn count_files(&self) -> Result<FileCounts> {

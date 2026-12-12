@@ -221,7 +221,7 @@ async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &
     }
 
     // An overlay only shadows a base value on read; the base file keeps it.
-    if let Some(base) = overlaid_fragments_without_overlays(dataset)? {
+    if let Some(base) = overlaid_fragments_without_overlays(dataset) {
         let mut null_in_base = false;
         scan_with_deleted_rows(&base, path, |column, _| {
             null_in_base |= column.null_count() > 0;
@@ -270,7 +270,7 @@ async fn has_unmasked_null(dataset: &Dataset, field: &Field, path: &str) -> Resu
 
 /// A view of `dataset` holding only its fragments that carry overlays, with the
 /// overlays removed, or `None` when no fragment carries one.
-fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Result<Option<Dataset>> {
+fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Option<Dataset> {
     let fragments: Vec<Fragment> = dataset
         .manifest
         .fragments
@@ -282,11 +282,11 @@ fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Result<Option<Datas
         })
         .collect();
     if fragments.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut manifest = dataset.manifest.as_ref().clone();
     manifest.fragments = Arc::new(fragments);
-    dataset.with_manifest_view(Arc::new(manifest)).map(Some)
+    Some(dataset.with_manifest_view(Arc::new(manifest)))
 }
 
 /// Scan `path`, deleted rows included, and hand each batch's column and row ids to `f`.

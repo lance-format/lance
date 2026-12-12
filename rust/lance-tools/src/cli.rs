@@ -53,16 +53,9 @@ pub struct LanceDatasetSourceArgs {
     #[arg(short = 's', long, required = true)]
     pub(crate) source: String,
 
-    /// JSON object of string storage options for the dataset's own storage.
+    /// JSON object of string storage options, passed to the dataset's object stores.
     #[arg(long, value_name = "JSON")]
     pub(crate) storage_options: Option<String>,
-
-    /// JSON object mapping authorized base URI prefixes to independent string storage options.
-    ///
-    /// Use an empty object for a base to use its default storage options, as in
-    /// {"/path/to/source.lance":{}}. Bases outside the dataset require a matching grant.
-    #[arg(long, value_name = "JSON")]
-    pub(crate) base_storage_options: Option<String>,
 }
 
 /// Options for checking the files referenced by a dataset version.

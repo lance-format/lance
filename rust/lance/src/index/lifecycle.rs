@@ -1931,8 +1931,7 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
-        // A cached listing still belongs to the branch incarnation that
-        // supplied it. Validate the registration before serving a cache hit.
+        // Cached listings belong to the branch incarnation that supplied them.
         self.table_view()
             .ensure_branch_exists_for_index_read()
             .await?;

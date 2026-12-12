@@ -9381,21 +9381,13 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
         copied = dataset.create_branch("copy", snapshot)
     else:
         copied = getattr(dataset, copy_kind)(tmp_path / "copy", snapshot)
-
-    def reopen_copy():
-        if copy_kind == "branch":
-            return lance.dataset(uri).checkout_version(("copy", None))
-        if copy_kind == "shallow_clone":
-            return lance.dataset(copied.uri, base_store_params={str(uri): {}})
-        return lance.dataset(copied.uri)
-
-    _assert_mixed_version_reads(reopen_copy(), expected)
+    _assert_mixed_version_reads(lance.dataset(copied.uri), expected)
 
     copied.update({"value": "999"}, where="id = 3", data_storage_version="2.1")
     copy_rows = expected.to_pylist()
     copy_rows[3]["value"] = 999
     copy_expected = pa.Table.from_pylist(copy_rows, schema=expected.schema)
-    _assert_mixed_version_reads(reopen_copy(), copy_expected)
+    _assert_mixed_version_reads(lance.dataset(copied.uri), copy_expected)
     _assert_mixed_version_reads(lance.dataset(uri), expected)
 
     dataset.delete("id IN (0, 7)")
@@ -9404,7 +9396,7 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
     changed = expected.slice(1, 6)
     _assert_mixed_version_reads(lance.dataset(uri), changed)
     _assert_mixed_version_reads(lance.dataset(uri, version=snapshot), expected)
-    _assert_mixed_version_reads(reopen_copy(), copy_expected)
+    _assert_mixed_version_reads(lance.dataset(copied.uri), copy_expected)
 
     restored = dataset.checkout_version(snapshot)
     restored.restore()
@@ -9415,7 +9407,7 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
     _assert_mixed_version_reads(
         lance.dataset(uri), pa.concat_tables([expected, appended])
     )
-    _assert_mixed_version_reads(reopen_copy(), copy_expected)
+    _assert_mixed_version_reads(lance.dataset(copied.uri), copy_expected)
 
 
 @pytest.mark.parametrize("operation", ["update", "merge_insert", "compaction"])
@@ -13549,9 +13541,9 @@ def test_commit_message_and_get_properties(tmp_path):
 def test_get_transactions_on_branch(tmp_path):
     table = pa.table({"a": [1]})
     dataset = lance.write_dataset(table, tmp_path)
-    dataset.create_branch("dev")
-    branch = lance.dataset(tmp_path).checkout_version(("dev", None))
-    branch = lance.write_dataset(table, branch, mode="append")
+    branch = dataset.create_branch("dev")
+
+    branch = lance.write_dataset(table, branch.uri, mode="append")
     transactions = branch.get_transactions(2)
 
     assert len(transactions) == 2
@@ -14076,43 +14068,21 @@ def test_shallow_clone(tmp_path: Path):
     clone_v2_dir = tmp_path / "clone_v2"
     ds_clone_v2 = ds.shallow_clone(clone_v2_dir, 2)
     assert ds_clone_v2.to_table() == table_v2
-    with pytest.raises(ValueError, match="base_store_params"):
-        lance.dataset(clone_v2_dir)
-    assert (
-        lance.dataset(clone_v2_dir, base_store_params={str(src_dir): {}}).to_table()
-        == table_v2
-    )
-    assert (
-        lance.dataset(
-            clone_v2_dir, read_params={"allow_external_blob_outside_bases": True}
-        ).to_table()
-        == table_v2
-    )
+    assert lance.dataset(clone_v2_dir).to_table() == table_v2
 
     # Clone by tag (v1) and assert equality
     clone_v1_tag_dir = tmp_path / "clone_v1_tag"
     ds_clone_v1_tag = ds.shallow_clone(clone_v1_tag_dir, "v1")
     assert ds_clone_v1_tag.to_table() == table_v1
-    assert (
-        lance.dataset(
-            clone_v1_tag_dir, base_store_params={src_dir.as_uri(): {}}
-        ).to_table()
-        == table_v1
-    )
+    assert lance.dataset(clone_v1_tag_dir).to_table() == table_v1
 
     table_v3 = pa.table({"a": [7, 8, 9], "b": [40, 50, 60]})
-    ds.create_branch("branch", 2)
-    branch = lance.dataset(src_dir).checkout_version(("branch", 2))
-    branch = lance.write_dataset(table_v3, branch, mode="overwrite")
+    branch = ds.create_branch("branch", 2)
+    lance.write_dataset(table_v3, branch.uri, mode="overwrite")
     clone_branch_v3 = tmp_path / "clone_branch_v3"
     cloned_by_branch = branch.shallow_clone(clone_branch_v3, 3)
     assert cloned_by_branch.to_table() == table_v3
-    assert (
-        lance.dataset(
-            clone_branch_v3, base_store_params={src_dir.as_uri(): {}}
-        ).to_table()
-        == table_v3
-    )
+    assert lance.dataset(clone_branch_v3).to_table() == table_v3
 
 
 def test_shallow_clone_cross_store_returns_readable_dataset():
@@ -14497,20 +14467,6 @@ def test_branch_storage_options_survive_pickle(
     assert parent_mode == "best_effort"
 
 
-def test_restore_branch_pickle_without_table_root(tmp_path):
-    table = pa.table({"id": [1, 2]})
-    parent = lance.write_dataset(table, tmp_path)
-    branch = parent.create_branch("dev")
-    state = branch.__getstate__()
-    assert state[-1] == (parent.uri, "dev")
-    restored = pickle.loads(pickle.dumps(branch))
-    assert restored.to_table() == table
-    assert restored.checkout_version(("main", 1)).uri == parent.uri
-
-    with pytest.raises(ValueError, match="base_store_params"):
-        type(branch).__deserialize__(*state[:7])
-
-
 @pytest.mark.parametrize(
     "source_branch,target_branch,selection",
     [
@@ -14540,18 +14496,14 @@ def test_branch_snapshot_uri(tmp_path: Path, source_branch, target_branch, selec
         if selection == "tag":
             snapshot = source.checkout_version("snapshot")
         else:
-            snapshot = lance.dataset(main.uri, version="snapshot")
+            snapshot = lance.dataset(source.uri, version="snapshot")
 
     expected = target.to_table()
     assert snapshot.to_table() == expected
     assert snapshot.version == target.version
     assert snapshot._ds.uri == target.uri
     assert snapshot.uri == target.uri
-    if target_branch == "main":
-        assert lance.dataset(main.uri, version=snapshot.version).to_table() == expected
-    else:
-        with pytest.raises(ValueError, match="base_store_params"):
-            lance.dataset(snapshot.uri, version=snapshot.version)
+    assert lance.dataset(snapshot.uri, version=snapshot.version).to_table() == expected
     restored = pickle.loads(pickle.dumps(snapshot))
     assert restored.uri == target.uri
     assert restored.to_table() == expected

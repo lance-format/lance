@@ -2441,8 +2441,6 @@ public class DatasetTest {
     String srcPath = tempDir.resolve("shallow_clone_version_src").toString();
     String dstPathByVersion = tempDir.resolve("shallow_clone_version_dst").toString();
     String dstPathByTag = tempDir.resolve("shallow_clone_tag_dst").toString();
-    ReadOptions cloneReadOptions =
-        new ReadOptions.Builder().setBaseStoreParams(Map.of(srcPath, Map.of())).build();
 
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       // Prepare a simple source dataset with some rows
@@ -2465,14 +2463,9 @@ public class DatasetTest {
           assertEquals(srcRowCount, clone.countRows());
         }
 
-        IllegalArgumentException denied =
-            assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                    Dataset.open(allocator, dstPathByVersion, new ReadOptions.Builder().build())
-                        .close());
-        assertTrue(denied.getMessage().contains("base_store_params"));
-        try (Dataset opened = Dataset.open(allocator, dstPathByVersion, cloneReadOptions)) {
+        // Ensure the dataset at targetPath can be opened successfully
+        try (Dataset opened =
+            Dataset.open(allocator, dstPathByVersion, new ReadOptions.Builder().build())) {
           assertNotNull(opened);
           assertEquals(srcSchema.getFields(), opened.getSchema().getFields());
           assertEquals(srcRowCount, opened.countRows());
@@ -2488,7 +2481,9 @@ public class DatasetTest {
           assertEquals(srcRowCount, clone.countRows());
         }
 
-        try (Dataset opened = Dataset.open(allocator, dstPathByTag, cloneReadOptions)) {
+        // Ensure the dataset at targetPath can be opened successfully
+        try (Dataset opened =
+            Dataset.open(allocator, dstPathByTag, new ReadOptions.Builder().build())) {
           assertNotNull(opened);
           assertEquals(srcSchema.getFields(), opened.getSchema().getFields());
           assertEquals(srcRowCount, opened.countRows());

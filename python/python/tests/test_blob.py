@@ -112,7 +112,7 @@ def test_blob_v2_descriptor_subfield_queries(tmp_path, complete, nested, child, 
             deleted_ids
         )
         path = shutil.copytree(tmp_path / "dataset", tmp_path / f"delete_{index}")
-        deleted = lance.dataset(path, base_store_params={tmp_path.as_uri(): {}})
+        deleted = lance.dataset(path)
         deleted.delete(predicate)
         remaining_ids = [i for i in range(4) if i not in deleted_ids]
         result = deleted.to_table(columns=["id", parent])
@@ -507,41 +507,14 @@ def dataset_with_mixed_blob_v2(tmp_path):
         max_rows_per_group=2,
     )
     assert len(dataset.get_fragments()) == 3
-    with pytest.raises((ValueError, OSError), match="base_store_params"):
+    with pytest.raises(
+        (ValueError, OSError), match="allow_external_blob_outside_bases"
+    ):
         lance.dataset(dataset.uri).to_table(blob_handling="all_binary")
     dataset = lance.dataset(
         dataset.uri, read_params={"allow_external_blob_outside_bases": True}
     )
     return dataset, payloads
-
-
-@pytest.mark.parametrize("managed", [False, True])
-def test_all_binary_materializes_own_table_and_branch_blobs(tmp_path, managed):
-    uri = tmp_path / "dataset.lance"
-    field = lance.blob_field(
-        "blob", inline_size_threshold=0 if managed else 4, dedicated_size_threshold=12
-    )
-    payloads = [b"in", b"packed!!", b"dedicated payload"]
-    table = pa.table(
-        {"blob": lance.blob_array(payloads)},
-        schema=pa.schema(
-            [field], metadata={"lance.blob.managed": str(managed).lower()}
-        ),
-    )
-    lance.write_dataset(table, uri, data_storage_version="2.2", max_rows_per_file=2)
-    dataset = lance.dataset(uri)
-    assert dataset.to_table(blob_handling="all_descriptions")[
-        "blob"
-    ].combine_chunks().field("kind").to_pylist() == (
-        [4, 4, 4] if managed else [0, 1, 2]
-    )
-    assert dataset.to_table(blob_handling="all_binary")["blob"].to_pylist() == payloads
-
-    dataset.create_branch("review")
-    branch = dataset.checkout_version(("review", 1))
-    restored = pickle.loads(pickle.dumps(branch))
-    assert restored.uri == branch.uri
-    assert restored.to_table(blob_handling="all_binary")["blob"].to_pylist() == payloads
 
 
 @pytest.mark.parametrize("namespace", [False, True], ids=["uri", "namespace"])
@@ -553,7 +526,9 @@ def test_external_blob_read_opt_in_survives_reopen(tmp_path, namespace):
     written = lance.write_dataset(
         table, uri, data_storage_version="2.2", allow_external_blob_outside_bases=True
     )
-    with pytest.raises((ValueError, OSError), match="base_store_params"):
+    with pytest.raises(
+        (ValueError, OSError), match="allow_external_blob_outside_bases"
+    ):
         written.to_table(blob_handling="all_binary")
     read_params = {"allow_external_blob_outside_bases": True}
     if namespace:
@@ -2265,13 +2240,9 @@ def test_stats_blob_objects_across_fields_and_bases(tmp_path):
     stats = ds.stats.data_stats(include_blob_objects=True)
     assert stats.referenced_blob_object_bytes == len(b"primaryother")
     clone = ds.shallow_clone(tmp_path / "clone", ds.version)
-    reopened = lance.dataset(
-        clone.uri,
-        base_store_params={dataset_uri.as_uri(): {}, other_base.as_uri(): {}},
-    )
-    for snapshot in (clone, reopened):
-        stats = snapshot.stats.data_stats(include_blob_objects=True)
-        assert stats.referenced_blob_object_bytes == len(b"primaryother")
+    assert clone.stats.data_stats(
+        include_blob_objects=True
+    ).referenced_blob_object_bytes == len(b"primaryother")
 
 
 def test_blob_extension_write_external_ingest(tmp_path):

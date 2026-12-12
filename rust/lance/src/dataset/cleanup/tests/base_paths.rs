@@ -146,20 +146,7 @@ async fn cleanup_keeps_parent_objects_of_branch_across_a_link(
     };
     std::fs::create_dir(spelling("dataset")).unwrap();
     std::os::unix::fs::symlink(spelling("dataset"), spelling("link")).unwrap();
-    if recorded == "link" || cleaned == "link" {
-        let parent = fork_branch_holding_parent_objects(&spelling("dataset")).await;
-        assert!(Dataset::open(&spelling("link")).await.is_err());
-        clean_every_old_version_in(&parent).await;
-        let branch = Arc::new(parent.checkout_branch("branch").await.unwrap());
-        assert_eq!(branch.scan().try_into_batch().await.unwrap().num_rows(), 1);
-        let values = branch.take_blobs_by_indices(&[0], "blob").await.unwrap();
-        assert_eq!(
-            values[0].as_ref().unwrap().read().await.unwrap().as_ref(),
-            b"second"
-        );
-    } else {
-        assert_cleanup_keeps_branch_parent_objects(&spelling(recorded), &spelling(cleaned)).await;
-    }
+    assert_cleanup_keeps_branch_parent_objects(&spelling(recorded), &spelling(cleaned)).await;
 }
 
 async fn data_objects(dataset: &Dataset) -> Vec<Path> {
@@ -207,7 +194,11 @@ async fn cleanup_keeps_live_data_in_nested_base(
         nested.clone()
     };
     let base_uri = if local_alias {
-        format!("{}/archive-link", temp.as_str())
+        let alias = format!("{}/archive-link", temp.as_str());
+        std::fs::create_dir_all(&nested).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&nested, &alias).unwrap();
+        alias
     } else {
         nested.clone()
     };
@@ -217,25 +208,13 @@ async fn cleanup_keeps_live_data_in_nested_base(
         uri.as_str(),
         Some(
             WriteParams::default()
-                .with_initial_bases(vec![BasePath::new(
-                    7,
-                    base_uri.clone(),
-                    None,
-                    is_dataset_root,
-                )])
+                .with_initial_bases(vec![BasePath::new(7, base_uri, None, is_dataset_root)])
                 .with_target_bases(vec![7]),
         ),
     )
     .await
     .unwrap();
 
-    #[cfg(unix)]
-    if local_alias {
-        std::fs::create_dir_all(format!("{uri}/data")).unwrap();
-        std::fs::rename(&base_uri, &nested).unwrap();
-        std::os::unix::fs::symlink(&nested, &base_uri).unwrap();
-        assert!(dataset.scan().try_into_batch().await.is_err());
-    }
     let file = &dataset.fragments()[0].files[0];
     assert_eq!(file.base_id, Some(7));
     let live_path = format!("{data_dir}/{}", file.path);
@@ -249,15 +228,8 @@ async fn cleanup_keeps_live_data_in_nested_base(
     assert_eq!(stats.data_files_removed, 1);
     assert!(!std::path::Path::new(&orphan_path).exists());
     assert!(std::path::Path::new(&live_path).is_file());
-    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
-    if local_alias {
-        assert!(reopened.scan().try_into_batch().await.is_err());
-    } else {
-        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
-    }
+    let reopened = Dataset::open(uri.as_str()).await.unwrap();
+    assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
 
     dataset
         .create_branch("archive", dataset.version_id(), None)
@@ -276,14 +248,10 @@ async fn cleanup_keeps_live_data_in_nested_base(
     clean_every_old_version_in(&overwritten).await;
     assert!(std::path::Path::new(&live_path).is_file());
 
-    #[cfg(unix)]
-    if local_alias {
-        std::fs::remove_file(&base_uri).unwrap();
-        std::fs::rename(&nested, &base_uri).unwrap();
-    }
-    let branch = crate::utils::test::reopen_with_base_bindings(&overwritten)
-        .with_branch("archive", None)
-        .load()
+    let branch = Dataset::open(uri.as_str())
+        .await
+        .unwrap()
+        .checkout_branch("archive")
         .await
         .unwrap();
     assert_eq!(branch.scan().try_into_batch().await.unwrap(), batch);
@@ -309,11 +277,7 @@ async fn cleanup_keeps_compaction_output_listed_through_local_aliases(
     let link = format!("{uri}/data/archive-link");
     std::fs::create_dir_all(&real).unwrap();
     std::fs::create_dir_all(format!("{uri}/data")).unwrap();
-    if use_link {
-        std::fs::create_dir(&link).unwrap();
-    } else {
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-    }
+    std::os::unix::fs::symlink(&real, &link).unwrap();
 
     let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
     let mut dataset = Dataset::write(
@@ -323,7 +287,7 @@ async fn cleanup_keeps_compaction_output_listed_through_local_aliases(
             max_rows_per_file: 2,
             initial_bases: Some(vec![BasePath::new(
                 7,
-                if use_link { link.clone() } else { real.clone() },
+                if use_link { link } else { real.clone() },
                 None,
                 false,
             )]),
@@ -352,14 +316,7 @@ async fn cleanup_keeps_compaction_output_listed_through_local_aliases(
     assert_eq!(dataset.fragments().len(), 1);
     let file = &dataset.fragments()[0].files[0];
     assert_eq!(file.base_id, Some(7));
-    let file_name = file.path.clone();
-    let live = std::path::Path::new(&real).join(&file_name);
-    if use_link {
-        std::fs::rename(std::path::Path::new(&link).join(&file_name), &live).unwrap();
-        std::fs::remove_dir(&link).unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(dataset.scan().try_into_batch().await.is_err());
-    }
+    let live = std::path::Path::new(&real).join(&file.path);
     let orphan = format!("{uri}/data/orphan.lance");
     assert!(live.is_file());
     std::fs::write(&orphan, b"unreferenced").unwrap();
@@ -370,15 +327,7 @@ async fn cleanup_keeps_compaction_output_listed_through_local_aliases(
     assert_eq!(stats.data_files_removed, 3);
     assert!(!std::path::Path::new(&orphan).exists());
     assert!(live.is_file());
-    if use_link {
-        std::fs::remove_file(&link).unwrap();
-        std::fs::create_dir(&link).unwrap();
-        std::fs::rename(&live, std::path::Path::new(&link).join(&file_name)).unwrap();
-    }
-    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let reopened = Dataset::open(uri.as_str()).await.unwrap();
     assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
 }
 
@@ -447,10 +396,7 @@ async fn cleanup_keeps_then_reclaims_a_branch_blob_on_a_nested_base(
         payload
     );
 
-    let mut parent = crate::utils::test::reopen_with_base_bindings(&parent)
-        .load()
-        .await
-        .unwrap();
+    let mut parent = Dataset::open(uri.as_str()).await.unwrap();
     let receipt = parent
         .table_state
         .base
@@ -987,13 +933,10 @@ async fn same_path_on_another_azure_account_is_not_a_parent_base() {
         };
         let registry = dataset.session.store_registry();
         let owner_uri = "az://container@account-a.dfs.core.windows.net/orders";
-        let (owner, owner_base) = ObjectStore::from_uri_and_params_for_table(
-            registry,
-            owner_uri,
-            &params.scoped_to_base(None),
-        )
-        .await
-        .unwrap();
+        let (owner, owner_base) =
+            ObjectStore::from_uri_and_params(registry, owner_uri, &params.scoped_to_base(None))
+                .await
+                .unwrap();
         let mut dataset = dataset.with_object_store(owner.clone(), Some(params.clone()));
         dataset.table_state.base = owner_base.clone();
         dataset.table_state.uri = owner_uri.to_string();

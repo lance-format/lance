@@ -3134,16 +3134,6 @@ mod tests {
         .unwrap();
 
         let mut view_a = cold_dataset(ds_missing_del.clone(), 4 << 20, 4 << 20);
-        view_a.table_state.base_store_params = Some(Arc::new(std::collections::HashMap::from([
-            (
-                dir_a.path().to_str().unwrap().to_owned(),
-                Default::default(),
-            ),
-            (
-                dir_b.path().to_str().unwrap().to_owned(),
-                Default::default(),
-            ),
-        ])));
         let mut f_a = view_a.manifest.fragments[0].clone();
         f_a.deletion_file = Some(lance_table::format::DeletionFile {
             base_id: Some(1),
@@ -3399,16 +3389,6 @@ mod tests {
             fragments.push(frag);
         }
         let mut view_a = cold_dataset(ds, 16 << 20, 16 << 20);
-        view_a.table_state.base_store_params = Some(Arc::new(std::collections::HashMap::from([
-            (
-                dir_a.path().to_str().unwrap().to_owned(),
-                Default::default(),
-            ),
-            (
-                dir_b.path().to_str().unwrap().to_owned(),
-                Default::default(),
-            ),
-        ])));
         Arc::make_mut(&mut view_a.manifest).fragments = Arc::new(fragments);
         Arc::make_mut(&mut view_a.manifest).next_row_id = 200_000;
         Arc::make_mut(&mut view_a.manifest).base_paths.insert(

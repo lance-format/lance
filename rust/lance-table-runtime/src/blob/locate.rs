@@ -15,6 +15,7 @@ use lance_table::format::DataFile;
 use object_store::path::Path;
 
 use super::file::{BlobFile, BlobSource, BlobSourceKey, shared_blob_source};
+
 use crate::session::UnregisteredExternalBlobPolicy;
 use crate::{Table, TableView};
 use lance_core::datatypes::{BLOB_DESC_FIELDS, BlobKind, BlobV2Layout, BlobVersion};
@@ -324,17 +325,14 @@ impl<'a> BlobLocator<'a> {
         let mut pending = Vec::new();
         for idx in 0..descriptions.len() {
             let Some(StoredBlob::External {
-                base_id, uri, size, ..
+                base_id,
+                uri,
+                size: 0,
+                ..
             }) = StoredBlob::parse(descriptions, idx)?
             else {
                 continue;
             };
-            if base_id == 0 {
-                self.ensure_unregistered_external_allowed()?;
-            }
-            if size != 0 {
-                continue;
-            }
             let key = (base_id, uri.to_string());
             if self.external_sizes.contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
@@ -356,7 +354,7 @@ impl<'a> BlobLocator<'a> {
         Ok(())
     }
 
-    fn ensure_unregistered_external_allowed(&self) -> Result<()> {
+    fn ensure_unregistered_external_allowed(&self, uri: &str) -> Result<()> {
         if self.view.state.session.unregistered_external_blob_policy()
             == UnregisteredExternalBlobPolicy::Deny
         {
@@ -365,12 +363,14 @@ impl<'a> BlobLocator<'a> {
             ));
         }
         if !self.view.state.allow_external_blob_outside_bases {
-            return Err(Error::invalid_input(
-                "External blob with base_id=0 is not allowed by default starting in Lance v16. \
-                 Reference a registered storage base and authorize its prefix with base_store_params. \
-                 For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters.",
-            ));
+            return Err(Error::invalid_input(format!(
+                "External blob '{}' with base_id=0 is outside registered storage bases. \
+                 Register a storage base, or open trusted legacy tables with \
+                 `allow_external_blob_outside_bases=true`.",
+                uri
+            )));
         }
+
         Ok(())
     }
 
@@ -380,7 +380,7 @@ impl<'a> BlobLocator<'a> {
         uri: &str,
     ) -> Result<(Arc<ObjectStore>, Path)> {
         if base_id == 0 {
-            self.ensure_unregistered_external_allowed()?;
+            self.ensure_unregistered_external_allowed(uri)?;
             if let Some(target) = self.unregistered_targets.get(uri) {
                 return Ok(target.clone());
             }

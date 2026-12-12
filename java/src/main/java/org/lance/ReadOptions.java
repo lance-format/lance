@@ -244,9 +244,10 @@ public class ReadOptions {
      * Set storage options. Extra options that make sense for a particular storage connection. This
      * is used to store connection parameters like credentials, endpoint, etc.
      *
-     * <p>These options configure the primary store and the registered bases within its table root.
-     * Use {@link #setBaseStoreParams(Map)} to authorize and configure registered bases outside that
-     * root.
+     * <p>Unscoped options apply to the primary store and registered bases within the same storage
+     * authority. A {@code base_<id>.<key>} entry overrides {@code <key>} for the base with that
+     * manifest ID within that authority. Use {@link #setBaseStoreParams(Map)} to supply independent
+     * options for a base, including when it uses a different storage authority.
      *
      * @param storageOptions the storage options
      * @return this builder
@@ -257,13 +258,15 @@ public class ReadOptions {
     }
 
     /**
-     * Authorize registered base paths outside the table root.
+     * Set runtime-only object store parameters for registered base paths.
      *
-     * <p>Keys are storage URI prefixes. The most specific prefix matching the storage authority and
-     * whole path components supplies the base's independent storage options. An empty options map
-     * uses the backend defaults. The bindings apply to the open dataset handle.
+     * <p>Entries are keyed by a base path URI or URI prefix (within the same canonical scheme and
+     * storage authority). The most specific matching prefix supplies that base's independent
+     * storage options. These params are not persisted in the manifest. Registered bases in the same
+     * storage authority as the dataset reuse the primary store options by default; cross-store
+     * registered bases require an explicit entry here.
      *
-     * @param baseStoreParams object store parameters keyed by storage URI prefix
+     * @param baseStoreParams object store parameters keyed by base path URI or URI prefix
      * @return this builder
      */
     public Builder setBaseStoreParams(Map<String, Map<String, String>> baseStoreParams) {

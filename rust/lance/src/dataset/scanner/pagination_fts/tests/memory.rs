@@ -12,7 +12,7 @@ use datafusion::execution::memory_pool::{
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_io::object_store::WrappingObjectStore;
 use object_store::ObjectStore;
 use object_store::list::PaginatedListStore;
 
@@ -173,10 +173,11 @@ async fn mixed_fts_page_keeps_winners_reserved_during_blob_hydration() {
     )
     .await
     .unwrap();
-    // The wrapper below observes hydration of an unregistered external blob.
-    let dataset_builder =
-        DatasetBuilder::from_uri(dataset_uri).with_allow_external_blob_outside_bases(true);
-    let dataset = dataset_builder.clone().load().await.unwrap();
+    let dataset = DatasetBuilder::from_uri(dataset_uri)
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(
         dataset.unindexed_fragments("text_idx").await.unwrap().len(),
         1
@@ -236,20 +237,11 @@ async fn mixed_fts_page_keeps_winners_reserved_during_blob_hydration() {
         fts_bytes: AtomicUsize::new(0),
     });
     let observations = Arc::new(Mutex::new(Vec::new()));
-    let observed_dataset = dataset_builder
-        .with_base_store_params(
-            &payload_uri,
-            ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(ObserveBlobReads {
-                    pool: pool.clone(),
-                    observations: observations.clone(),
-                })),
-                ..Default::default()
-            },
-        )
-        .load()
-        .await
-        .unwrap();
+    let observed_dataset = dataset.with_object_store_wrappers([Arc::new(ObserveBlobReads {
+        pool: pool.clone(),
+        observations: observations.clone(),
+    })
+        as Arc<dyn WrappingObjectStore>]);
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(pool.clone())
         .build()

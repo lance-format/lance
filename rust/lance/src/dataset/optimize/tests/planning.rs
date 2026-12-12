@@ -536,10 +536,7 @@ async fn grouped_compaction_writes_to_registered_bases(
     })
     .unwrap();
     let metrics = if distributed {
-        let worker = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let worker = Dataset::open(primary_uri.as_str()).await.unwrap();
         let task = plan.compaction_tasks().next().unwrap();
         let mut invalid_task = serde_json::to_value(task).unwrap();
         invalid_task["compaction_task"]["task"]["kind"] = repack_kind;
@@ -590,10 +587,7 @@ async fn grouped_compaction_writes_to_registered_bases(
     assert_eq!(metrics.fragments_removed, 4);
     assert_eq!(metrics.fragments_added, 2);
     assert_eq!(initial.count_rows(None).await.unwrap(), 8);
-    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let reopened = Dataset::open(primary_uri.as_str()).await.unwrap();
     let second_dir = if second_base_id.is_some() {
         format!("{us}/data")
     } else {

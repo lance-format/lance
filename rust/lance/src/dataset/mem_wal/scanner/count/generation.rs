@@ -44,7 +44,7 @@ pub(super) async fn scoped_store(
     let (store, base) =
         ObjectStore::from_uri_and_params(session.store_registry(), uri, params.unwrap_or(&default))
             .await?;
-    Ok((store.scoped_to(&base)?, base))
+    Ok((store, base))
 }
 
 impl Generation {

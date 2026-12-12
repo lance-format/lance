@@ -25,8 +25,8 @@ use crate::dataset::{
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
-use crate::session::Session;
 use crate::session::caches::ManifestKey;
+use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use crate::utils::test::copy_test_data_to_tmp;
 use crate::{BlobArrayBuilder, BlobFieldOptions, Dataset, Error, Result, blob_field_with_options};
 use lance_table::format::{DataStorageFormat, ManifestBuildConfig};
@@ -383,28 +383,16 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
     let base = BasePath::new(1, base_uri, Some("base".to_string()), true);
     dataset.add_bases(vec![base.clone()], None).await.unwrap();
 
-    // External bases receive the caller's independently scoped options.
-    let scoped_params = ObjectStoreParams {
-        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-            HashMap::from([
-                ("shared_option".to_string(), "shared".to_string()),
-                (
-                    "base_1.scoped_option".to_string(),
-                    "base1-value".to_string(),
-                ),
-            ]),
-        ))),
-        ..Default::default()
-    };
+    // Reopen with a single flat storage options map carrying base-scoped
+    // entries (`base_<id>.<key>`) next to shared defaults.
     let dataset = DatasetBuilder::from_uri(uri)
-        .with_storage_options(HashMap::from([(
-            "shared_option".to_string(),
-            "shared".to_string(),
-        )]))
-        .with_base_store_params(
-            &base.path,
-            scoped_params.scoped_to_base(Some(1)).into_owned(),
-        )
+        .with_storage_options(HashMap::from([
+            ("shared_option".to_string(), "shared".to_string()),
+            (
+                "base_1.scoped_option".to_string(),
+                "base1-value".to_string(),
+            ),
+        ]))
         .load()
         .await
         .unwrap();
@@ -1247,7 +1235,6 @@ async fn test_shallow_clone_reuses_base_object_store() {
 
     let fresh = DatasetBuilder::from_uri(&clone_uri)
         .with_session(Arc::new(Session::default()))
-        .with_base_store_params(&source_uri, Default::default())
         .load()
         .await
         .unwrap();
@@ -1262,7 +1249,7 @@ async fn test_shallow_clone_reuses_base_object_store() {
     assert_eq!(
         registry_attempts(&fresh) - attempts_before,
         1,
-        "concurrent resolutions must resolve the scoped store exactly once"
+        "concurrent resolutions must resolve the store exactly once"
     );
 
     // A caller can derive wrapper-scoped datasets by applying the same shared
@@ -1366,7 +1353,7 @@ async fn test_base_files_share_one_scheduler_per_scan() {
 }
 
 #[rstest]
-#[case::legacy_opt_in(false)]
+#[case::dataset_defaults(false)]
 #[case::source_bindings(true)]
 #[tokio::test]
 async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: bool) {
@@ -1378,13 +1365,12 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
 
     let mut source = write_multi_fragment_source(&source_uri).await;
     let cloned = tag_and_shallow_clone(&mut source, &clone_uri).await;
-    // Compatibility reads without an explicit source binding use independent options.
+    // Reopening without runtime source bindings exercises dataset-level fallback params.
     let mut cloned = if has_source_bindings {
         cloned
     } else {
         DatasetBuilder::from_uri(&clone_uri)
             .with_session(cloned.session.clone())
-            .with_allow_external_blob_outside_bases(true)
             .load()
             .await
             .unwrap()
@@ -1404,9 +1390,21 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
     assert_eq!(
         registry_attempts(&rebound) - attempts_before,
         1,
-        "rebinding must revalidate and resolve the base store"
+        "changed store params must invalidate the dataset's base store cache"
     );
-    assert_eq!(rebound_store.block_size(), store.block_size());
+    assert_eq!(
+        Arc::ptr_eq(&store, &rebound_store),
+        has_source_bindings,
+        "explicit source bindings must take precedence over changed dataset defaults"
+    );
+    assert_eq!(
+        rebound_store.block_size(),
+        if has_source_bindings {
+            store.block_size()
+        } else {
+            32 * 1024
+        }
+    );
 
     cloned.delete("id = 0").await.unwrap();
     let attempts_before = registry_attempts(&cloned);
@@ -1438,7 +1436,7 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
     assert_eq!(
         registry_attempts(&with_extra) - attempts_before,
         1,
-        "base changes must re-resolve the store"
+        "base_paths changes must reset the cache and re-resolve the store"
     );
 }
 
@@ -2786,17 +2784,16 @@ async fn test_deep_clone(
     let branch_root = branch.table_state.base.clone();
     let dst_root = cloned_dataset.table_state.base.clone();
 
-    let destination_store = &cloned_dataset.table_state.object_store;
     let src_data = count_files(store, &src_root, "data").await;
-    let dst_data = count_files(destination_store, &dst_root, "data").await;
+    let dst_data = count_files(store, &dst_root, "data").await;
     assert_eq!(src_data, dst_data);
 
     let src_idx = count_files(store, &branch_root, "_indices").await;
-    let dst_idx = count_files(destination_store, &dst_root, "_indices").await;
+    let dst_idx = count_files(store, &dst_root, "_indices").await;
     assert_eq!(src_idx, dst_idx);
 
     let src_del = count_files(store, &branch_root, "_deletions").await;
-    let dst_del = count_files(destination_store, &dst_root, "_deletions").await;
+    let dst_del = count_files(store, &dst_root, "_deletions").await;
     assert_eq!(src_del, dst_del);
 
     // Validate index exists in cloned dataset
@@ -2838,7 +2835,7 @@ async fn test_deep_clone(
         )
         .await
         .unwrap();
-    let store = cloned_dataset.table_state.object_store.as_ref();
+    let store = branch.table_state.object_store.as_ref();
     let dst_root = cloned_dataset.table_state.base.clone();
 
     // Validate target dataset rows
@@ -3331,6 +3328,61 @@ async fn test_shallow_clone_cross_store(
     assert_eq!(chained.scan().try_into_batch().await.unwrap(), expected);
 }
 
+#[rstest]
+#[case::index_cache(Some(0), None, None)]
+#[case::metadata_cache(None, Some(0), None)]
+#[case::replacement_session(Some(0), Some(0), Some(UnregisteredExternalBlobPolicy::Allow))]
+#[tokio::test]
+async fn test_reconfigure_keeps_selected_session_blob_policy(
+    #[case] index_cache_size_bytes: Option<usize>,
+    #[case] metadata_cache_size_bytes: Option<usize>,
+    #[case] replacement_policy: Option<UnregisteredExternalBlobPolicy>,
+) {
+    let initial_policy = UnregisteredExternalBlobPolicy::Deny;
+    let initial_session =
+        Arc::new(Session::default().with_unregistered_external_blob_policy(initial_policy));
+    let dataset = Dataset::write(
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(1), BatchCount::from(1)),
+        "memory://",
+        Some(WriteParams {
+            session: Some(initial_session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let replacement_session = replacement_policy
+        .map(|policy| Arc::new(Session::default().with_unregistered_external_blob_policy(policy)));
+    let configured = dataset
+        .reconfigure(DatasetRuntimeConfig {
+            index_cache_size_bytes,
+            metadata_cache_size_bytes,
+            session: replacement_session.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let session = configured.session();
+    assert!(!Arc::ptr_eq(&session, &initial_session));
+    if let Some(replacement_session) = replacement_session {
+        assert!(Arc::ptr_eq(&session, &replacement_session));
+    }
+    let expected_policy = replacement_policy.unwrap_or(initial_policy);
+    assert_eq!(session.unregistered_external_blob_policy(), expected_policy);
+    assert_eq!(
+        configured
+            .table_view()
+            .to_table()
+            .session()
+            .unregistered_external_blob_policy(),
+        expected_policy
+    );
+}
+
 #[tokio::test]
 async fn test_reconfigure_preserves_clone_bindings_and_read_options() {
     let source_store: Arc<dyn object_store::ObjectStore> =
@@ -3729,7 +3781,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Reusable dataset writer with configurable mode
     async fn write_dataset(
-        dest: impl Into<WriteDestination<'_>>,
+        uri: &str,
         data_reader: impl RecordBatchReader + Send + 'static,
         mode: WriteMode,
         version: LanceFileVersion,
@@ -3741,7 +3793,7 @@ async fn test_shallow_clone_with_hybrid_paths(
             mode,
             ..Default::default()
         };
-        Dataset::write(data_reader, dest, Some(params))
+        Dataset::write(data_reader, uri, Some(params))
             .await
             .unwrap()
     }
@@ -3790,7 +3842,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Append data to cloned dataset
     let updated_cloned = write_dataset(
-        Arc::new(cloned_dataset),
+        cloned_uri,
         generate_data("cloned_new", 50, 30),
         WriteMode::Append,
         data_storage_version,
@@ -3818,11 +3870,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Final validations
     // Verify cloned dataset isolation
-    let final_cloned = DatasetBuilder::from_uri(cloned_uri)
-        .with_base_store_params(test_uri, Default::default())
-        .load()
-        .await
-        .unwrap();
+    let final_cloned = Dataset::open(cloned_uri).await.unwrap();
     let (final_cloned_rows, _) = collect_rows(&final_cloned).await;
 
     // Data integrity check

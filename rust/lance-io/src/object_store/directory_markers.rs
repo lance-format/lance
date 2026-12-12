@@ -373,7 +373,6 @@ mod tests {
         #[case] gcs: bool,
         #[values(false, true)] wrapped: bool,
         #[values(false, true)] use_opendal: bool,
-        #[values(false, true)] scoped: bool,
     ) {
         let prefix = if wrapped { "tenant/" } else { "" };
         let bucket = MarkerBucket {
@@ -437,11 +436,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let store = if scoped {
-            store.scoped_to(&Path::from("dataset")).unwrap()
-        } else {
-            store
-        };
         let files: Vec<_> = store
             .list(Some(Path::from("dataset")))
             .map_ok(|meta| meta.location)

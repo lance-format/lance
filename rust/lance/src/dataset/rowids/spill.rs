@@ -2311,14 +2311,8 @@ mod tests {
         }
         assert!(spilled_anything, "the scenario never spilled any lineage");
 
-        let reopened_spilled = crate::utils::test::reopen_with_base_bindings(&spilled.dataset)
-            .load()
-            .await
-            .unwrap();
-        let reopened_inline = crate::utils::test::reopen_with_base_bindings(&inline.dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened_spilled = Dataset::open(spilled.dataset.uri()).await.unwrap();
+        let reopened_inline = Dataset::open(inline.dataset.uri()).await.unwrap();
         assert_twins_agree(&reopened_spilled, &reopened_inline, "a cold reopen").await;
 
         let mut kept = Vec::with_capacity(2);

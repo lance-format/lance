@@ -15,7 +15,6 @@ mod stable_row_ids;
 mod storage;
 mod trim;
 
-pub(crate) use clone::relocate_tagged_entry_from_table;
 pub use clone::{
     CloneBaseRemap, collect_tagged_row_map_paths, collect_tagged_row_map_sources,
     relocate_tagged_entry_for_clone,

@@ -31,6 +31,8 @@ pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_fr
 #[cfg(test)]
 use lance_table::transaction::RewriteGroup;
 #[cfg(test)]
+use object_store::path::Path;
+#[cfg(test)]
 use prost::Message;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1356,7 +1358,6 @@ mod tests {
     use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
     use lance_table::system_index::frag_reuse::metadata::is_tagged;
     use lance_table::transaction::{Operation, Transaction};
-    use object_store::path::Path;
     use roaring::RoaringTreemap;
     use std::collections::HashSet;
 
@@ -3833,7 +3834,7 @@ mod tests {
             let map_dirs = list_fri_map_dirs(&parent).await;
             assert_eq!(map_dirs.len(), 1);
 
-            let child = if with_branch {
+            let child_uri = if with_branch {
                 let version = parent.manifest.version;
                 let child = parent.create_branch("child", version, None).await.unwrap();
                 // The branch's relocated entry reads the parent's row map in
@@ -3845,7 +3846,7 @@ mod tests {
                 assert_eq!(entry.base_id, None);
                 let ledger = decode_entry(&child, &entry).await;
                 assert_eq!(stable_partition_bases(&ledger), vec![Some(0)]);
-                Some(child)
+                Some(child.uri().to_string())
             } else {
                 None
             };
@@ -3884,14 +3885,11 @@ mod tests {
             .await
             .unwrap();
 
-            if let Some(child) = child {
+            if let Some(child_uri) = child_uri {
                 // The branch pins the row map, and the child (opened fresh,
                 // no warm caches) still translates through it.
                 assert_eq!(list_fri_map_dirs(&parent).await, map_dirs);
-                let child = crate::utils::test::reopen_with_base_bindings(&child)
-                    .load()
-                    .await
-                    .unwrap();
+                let child = Dataset::open(child_uri.as_str()).await.unwrap();
                 assert_eq!(sorted_values(&child).await, before);
                 assert_eq!(filtered_values(&child, "i = 3").await, vec![3]);
                 assert_eq!(filtered_values(&child, "i >= 4").await, vec![4, 5, 6, 7]);
@@ -4101,8 +4099,8 @@ mod tests {
                 None,
             );
             let error = crate::io::commit::commit_new_dataset(
-                &clone.table_state.object_store,
-                Some(&dataset.table_state.object_store),
+                &dataset.table_state.object_store,
+                None,
                 &dataset.table_state.commit_handler,
                 &clone.table_state.base,
                 clone.uri(),
@@ -4313,14 +4311,30 @@ mod tests {
         /// Test 2: deep clone of a shallow clone materializes the row maps
         /// living in ancestor bases into the deep clone's own tree and
         /// unsets every stable-partition base reference.
+        #[rstest::rstest]
+        #[case::local(false)]
+        #[case::distinct_authorities(true)]
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn deep_clone_of_shallow_clone_materializes_parent_row_maps() {
+        async fn deep_clone_of_shallow_clone_materializes_parent_row_maps(
+            #[case] has_distinct_stores: bool,
+        ) {
             let source_dir = lance_core::utils::tempfile::TempStrDir::default();
             let clone_dir = lance_core::utils::tempfile::TempStrDir::default();
-            let shallow_uri = format!("{}/shallow", clone_dir.as_str());
+            let (source_uri, shallow_uri) = if has_distinct_stores {
+                let id = Uuid::new_v4();
+                (
+                    format!("shared-memory://fri-source-{id}/table"),
+                    format!("shared-memory://fri-shallow-{id}/table"),
+                )
+            } else {
+                (
+                    source_dir.as_str().to_owned(),
+                    format!("{}/shallow", clone_dir.as_str()),
+                )
+            };
             let deep_uri = format!("{}/deep", clone_dir.as_str());
-            let mut dataset = disk_fixture(source_dir.as_str()).await;
+            let mut dataset = disk_fixture(&source_uri).await;
             reserve_fragments(&mut dataset, 40).await;
             let before = sorted_values(&dataset).await;
             let source_ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
@@ -4363,11 +4377,15 @@ mod tests {
             assert_eq!(stable_partition_bases(&ledger), vec![None, None]);
 
             // Fully independent of both ancestors.
-            drop(dataset);
-            drop(shallow);
+            for ancestor in [dataset, shallow] {
+                ancestor
+                    .table_state
+                    .object_store
+                    .remove_dir_all(ancestor.table_state.base.clone())
+                    .await
+                    .unwrap();
+            }
             drop(deep);
-            std::fs::remove_dir_all(source_dir.as_str()).unwrap();
-            std::fs::remove_dir_all(shallow_uri.as_str()).unwrap();
             let deep = Dataset::open(deep_uri.as_str()).await.unwrap();
             assert_eq!(sorted_values(&deep).await, before);
             assert_eq!(filtered_values(&deep, "i = 3").await, vec![3]);

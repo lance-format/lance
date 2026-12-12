@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    future::Future,
     sync::{
         Arc, Mutex, RwLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -74,9 +73,11 @@ pub enum CommitHandlerType {
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
 
-    /// Open the storage location selected when authorizing a read.
-    /// Providers with refreshable routing keep that location fixed.
-    #[doc(hidden)]
+    /// Build a store for an authorized table or base read.
+    ///
+    /// Providers whose resolved target can drift across credential refreshes
+    /// (such as unpinned Hugging Face stores) can override this to pin the
+    /// initial revision.
     async fn new_store_for_authorized_read(
         &self,
         base_path: Url,
@@ -158,11 +159,11 @@ pub const DEFAULT_MIN_PRUNE_THRESHOLD: usize = 64;
 /// Statistics for the object store registry cache.
 #[derive(Debug, Clone, Default)]
 pub struct ObjectStoreRegistryStats {
-    /// Number of lookups that reused a cached backing store.
+    /// Number of cache hits (store was already cached and reused).
     pub hits: u64,
-    /// Number of lookups that required building a backing store.
+    /// Number of cache misses (new store had to be created).
     pub misses: u64,
-    /// Number of currently active backing stores in the cache.
+    /// Number of currently active object stores in the cache.
     pub active_stores: usize,
 }
 
@@ -189,19 +190,6 @@ impl std::hash::Hash for ProviderIdentity {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct StoreOpenScope<'a> {
-    pub(super) root: Option<&'a Path>,
-    pub(super) pin_hf_revision: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum StoreCacheScope {
-    // Rooted local stores open their own backing with the read guard installed.
-    Backing(Option<Path>),
-    View(Path),
-}
-
 /// Identity of one cached object store.
 ///
 /// The storage options accessor is represented by its scoped `accessor_id()`
@@ -216,21 +204,19 @@ enum StoreCacheScope {
 struct ObjectStoreCacheKey {
     provider: ProviderIdentity,
     cache_path: String,
-    scope: StoreCacheScope,
-    // A fixed default HF revision shares its URI with a refreshable one.
-    pin_hf_revision: bool,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
     scheduler_error_mode: SchedulerErrorMode,
+    pin_default_revision: bool,
 }
 
 impl ObjectStoreCacheKey {
     fn new(
         provider: &Arc<dyn ObjectStoreProvider>,
         cache_path: String,
-        scope: StoreOpenScope<'_>,
         params: &ObjectStoreParams,
         scheduler_error_mode: SchedulerErrorMode,
+        pin_default_revision: bool,
     ) -> Self {
         let mut params = params.clone();
         let accessor_id = params
@@ -240,16 +226,11 @@ impl ObjectStoreCacheKey {
         Self {
             provider: ProviderIdentity(Arc::downgrade(provider)),
             cache_path,
-            scope: StoreCacheScope::Backing(scope.root.cloned()),
-            pin_hf_revision: scope.pin_hf_revision,
             params,
             accessor_id,
             scheduler_error_mode,
+            pin_default_revision,
         }
-    }
-
-    fn is_backing(&self) -> bool {
-        matches!(self.scope, StoreCacheScope::Backing(_))
     }
 }
 
@@ -370,20 +351,19 @@ impl ObjectStoreRegistry {
             .cloned()
     }
 
-    /// List the active backing stores in this registry.
+    /// Get a list of all active object stores.
     ///
-    /// Table views that share a backing store contribute to its I/O statistics.
-    /// This method also removes dead cache entries, including table views.
+    /// Calling this will also clean up any weak references to object stores that
+    /// are no longer valid.
     pub fn active_stores(&self) -> Vec<Arc<ObjectStore>> {
         let mut found_inactive = false;
         let output = self
             .active_stores
             .read()
             .expect("ObjectStoreRegistry lock poisoned")
-            .iter()
-            .filter_map(|(key, weak)| match weak.upgrade() {
-                Some(store) if key.is_backing() => Some(store),
-                Some(_) => None,
+            .values()
+            .filter_map(|weak| match weak.upgrade() {
+                Some(store) => Some(store),
                 None => {
                     found_inactive = true;
                     None
@@ -404,17 +384,14 @@ impl ObjectStoreRegistry {
 
     /// Get cache statistics for monitoring and debugging.
     ///
-    /// Returns backing store reuse, build attempts, and the active backing store count.
+    /// Returns the number of cache hits, misses, and currently active stores.
+    /// This is useful for detecting configuration issues that cause excessive
+    /// cache misses (e.g., storage options that vary per-request).
     pub fn stats(&self) -> ObjectStoreRegistryStats {
         let active_stores = self
             .active_stores
             .read()
-            .map(|stores| {
-                stores
-                    .iter()
-                    .filter(|(key, store)| key.is_backing() && store.strong_count() > 0)
-                    .count()
-            })
+            .map(|s| s.values().filter(|w| w.strong_count() > 0).count())
             .unwrap_or(0);
         ObjectStoreRegistryStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -423,7 +400,7 @@ impl ObjectStoreRegistry {
         }
     }
 
-    pub(super) fn scheme_not_found_error(&self, scheme: &str) -> Error {
+    fn scheme_not_found_error(&self, scheme: &str) -> Error {
         let mut message = format!("No object store provider found for scheme: '{}'", scheme);
         if let Ok(providers) = self.providers.read() {
             let valid_schemes = providers.keys().cloned().collect::<Vec<_>>().join(", ");
@@ -439,25 +416,15 @@ impl ObjectStoreRegistry {
         params: &ObjectStoreParams,
         metrics_base: &str,
         scheduler_error_mode: SchedulerErrorMode,
-        scope: StoreOpenScope<'_>,
+        authorized_read: bool,
     ) -> Result<Arc<ObjectStore>> {
-        let StoreOpenScope {
-            root,
-            pin_hf_revision,
-        } = scope;
-        // Native local scoping replaces the backend reads. Apply it before
-        // wrapping the backend so the wrappers still observe those reads.
-        let is_local = super::is_local_storage_scheme(base_path.scheme());
-        let mut store = if pin_hf_revision {
+        let mut store = if authorized_read {
             provider
                 .new_store_for_authorized_read(base_path, params)
                 .await?
         } else {
             provider.new_store(base_path, params).await?
         };
-        if let Some(root) = root.filter(|_| is_local) {
-            store.apply_table_scope(root, None)?;
-        }
         let mutation_backend = store.selected_mutation_backend();
         let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
         let native_s3_lister_backend = store.has_native_s3_lister();
@@ -519,11 +486,7 @@ impl ObjectStoreRegistry {
             store.mutation_backend = Some((kind, Arc::downgrade(&store.inner)));
         }
 
-        let store = Arc::new(store);
-        match root.filter(|_| !is_local) {
-            Some(root) => store.scoped_to(root),
-            None => Ok(store),
-        }
+        Ok(Arc::new(store))
     }
 
     /// Build a fresh object store without consulting or populating the cache.
@@ -536,15 +499,23 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
-        self.new_store_with_scope(base_path, params, StoreOpenScope::default())
-            .await
+        self.new_store_impl(base_path, params, false).await
     }
 
-    pub(super) async fn new_store_with_scope(
+    #[doc(hidden)]
+    pub async fn new_store_for_authorized_read(
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
-        scope: StoreOpenScope<'_>,
+    ) -> Result<Arc<ObjectStore>> {
+        self.new_store_impl(base_path, params, true).await
+    }
+
+    async fn new_store_impl(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        authorized_read: bool,
     ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building a
@@ -566,7 +537,7 @@ impl ObjectStoreRegistry {
             params,
             &metrics_base,
             scheduler_error_mode,
-            scope,
+            authorized_read,
         )
         .await
     }
@@ -592,15 +563,23 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
-        self.get_store_with_scope(base_path, params, StoreOpenScope::default())
-            .await
+        self.get_store_impl(base_path, params, false).await
     }
 
-    pub(super) async fn get_store_with_scope(
+    #[doc(hidden)]
+    pub async fn get_store_for_authorized_read(
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
-        scope: StoreOpenScope<'_>,
+    ) -> Result<Arc<ObjectStore>> {
+        self.get_store_impl(base_path, params, true).await
+    }
+
+    async fn get_store_impl(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        authorized_read: bool,
     ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building or
@@ -629,66 +608,19 @@ impl ObjectStoreRegistry {
         let store_prefix =
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let cache_path = crate::object_store::metrics_base(&store_prefix, &base_path);
-        // Legacy HF metric labels can be shared by different repositories.
-        // Use the full repository and revision for the physical store cache.
         #[cfg(feature = "huggingface")]
-        let cache_identity = if scheme == "hf" {
-            let parsed = super::parse_hf_url(&base_path)?;
-            let authority = super::hf_storage_authority(&parsed, params.storage_options())?;
-            format!("{cache_path}\0{authority}")
-        } else {
-            cache_path.clone()
-        };
+        let pin_default_revision =
+            authorized_read && huggingface::needs_default_revision_pin(&base_path, params)?;
         #[cfg(not(feature = "huggingface"))]
-        let cache_identity = cache_path.clone();
-        let local_root = scope
-            .root
-            .filter(|_| super::is_local_storage_scheme(scheme));
-        let backing_scope = StoreOpenScope {
-            root: local_root,
-            ..scope
-        };
-        let backing_key = ObjectStoreCacheKey::new(
+        let pin_default_revision = false;
+        let cache_key = ObjectStoreCacheKey::new(
             &provider,
-            cache_identity,
-            backing_scope,
+            cache_path.clone(),
             params,
             scheduler_error_mode,
+            pin_default_revision,
         );
-        let view = scope.root.filter(|_| local_root.is_none()).map(|root| {
-            let mut key = backing_key.clone();
-            key.scope = StoreCacheScope::View(root.clone());
-            (root, key)
-        });
-        let backing = || {
-            self.get_or_build_store(backing_key, || {
-                self.build_store(
-                    provider,
-                    base_path,
-                    params,
-                    &cache_path,
-                    scheduler_error_mode,
-                    backing_scope,
-                )
-            })
-        };
-        match view {
-            Some((root, key)) => {
-                self.get_or_build_store(key, || async { backing().await?.scoped_to(root) })
-                    .await
-            }
-            None => backing().await,
-        }
-    }
 
-    async fn get_or_build_store<F>(
-        &self,
-        cache_key: ObjectStoreCacheKey,
-        build: impl FnOnce() -> F,
-    ) -> Result<Arc<ObjectStore>>
-    where
-        F: Future<Output = Result<Arc<ObjectStore>>>,
-    {
         // Check if we have a cached store for this base path and params
         {
             let maybe_store = self
@@ -748,13 +680,18 @@ impl ObjectStoreRegistry {
             return Ok(store);
         }
 
-        // Building a table view resolves its backing store through this same
-        // cache. That lookup accounts for the hit or miss once.
-        if cache_key.is_backing() {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-        }
-        // Allocate the build state on a miss to keep the lookup future small.
-        let store = Box::pin(build()).await?;
+        self.misses.fetch_add(1, Ordering::Relaxed);
+
+        let store = self
+            .build_store(
+                provider,
+                base_path,
+                params,
+                &cache_path,
+                scheduler_error_mode,
+                authorized_read,
+            )
+            .await?;
 
         {
             // Insert the store into the cache

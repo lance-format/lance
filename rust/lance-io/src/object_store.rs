@@ -21,6 +21,7 @@ use chrono::{DateTime, Utc};
 use futures::{FutureExt, Stream};
 use futures::{StreamExt, TryStreamExt, future, stream::BoxStream};
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::error::LanceOptionExt;
 use lance_core::utils::parse::{parse_env_as_bool, str_is_truthy};
 use lance_derive::async_trait;
 use list_retry::ListRetryStream;
@@ -35,7 +36,6 @@ use object_store::{
     ListResult, ObjectMeta, ObjectStore as OSObjectStore, PutMode, PutOptions, PutPayload,
     path::Path,
 };
-use providers::StoreOpenScope;
 use providers::local::FileStoreProvider;
 use providers::memory::MemoryStoreProvider;
 use tokio::io::AsyncWriteExt;
@@ -84,11 +84,6 @@ pub mod metrics;
 pub(crate) mod opendal_store;
 pub mod providers;
 pub(crate) mod read_dir;
-pub(crate) mod rooted_local;
-mod scope;
-
-use rooted_local::RootedLocal;
-use scope::{ScopedStore, StoreScope};
 pub mod storage_options;
 #[cfg(all(
     test,
@@ -411,9 +406,6 @@ pub struct ObjectStore {
     // A delete-only view of marker keys, bound to the selected physical store.
     // It passes through the same wrappers as file operations.
     directory_store: Option<(Arc<dyn OSObjectStore>, std::sync::Weak<dyn OSObjectStore>)>,
-    table_scope: Option<Arc<StoreScope>>,
-    // An unpinned Hugging Face credential provider may change the revision.
-    hf_revision_can_change: bool,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
     scheme: String,
@@ -936,121 +928,6 @@ pub fn uri_to_url(uri: &str) -> Result<Url> {
     }
 }
 
-/// Identify local URI forms before looking up a provider or resolving a local path.
-#[doc(hidden)]
-pub fn is_local_storage_uri(uri: &str) -> bool {
-    match Url::parse(uri) {
-        Ok(url) => {
-            is_local_storage_scheme(url.scheme()) || (cfg!(windows) && url.scheme().len() == 1)
-        }
-        Err(_) => true,
-    }
-}
-
-fn is_local_storage_scheme(scheme: &str) -> bool {
-    scheme == "file" || scheme.starts_with("file+") || scheme.starts_with("file-")
-}
-
-/// Identify the storage authority and its key prefix without consulting a provider.
-#[doc(hidden)]
-pub fn normalized_storage_location(
-    uri: &str,
-    _options: Option<&HashMap<String, String>>,
-) -> Result<(String, String, Path)> {
-    normalized_url_location(&uri_to_url(uri)?, _options)
-}
-
-fn normalized_url_location(
-    url: &Url,
-    _options: Option<&HashMap<String, String>>,
-) -> Result<(String, String, Path)> {
-    #[cfg(feature = "huggingface")]
-    if url.scheme() == "hf" {
-        let parsed = parse_hf_url(url)?;
-        let authority = hf_storage_authority(&parsed, _options)?;
-        return Ok((
-            url.scheme().to_owned(),
-            authority,
-            Path::from_url_path(parsed.relative_path)?,
-        ));
-    }
-
-    let authority = if url.scheme() == "file" && url.host_str() == Some("localhost") {
-        String::new()
-    } else {
-        url.authority().to_owned()
-    };
-    Ok((
-        url.scheme().to_owned(),
-        authority,
-        Path::from_url_path(url.path())?,
-    ))
-}
-
-/// Match an authorized prefix and a target using their storage identity. A
-/// revision conflict is meaningful only for the same repository and key prefix.
-#[doc(hidden)]
-pub fn storage_prefix_match(
-    prefix: &str,
-    target: &str,
-    options: Option<&HashMap<String, String>>,
-) -> Result<Option<usize>> {
-    let prefix_url = uri_to_url(prefix)?;
-    let target_url = uri_to_url(target)?;
-    if prefix_url.scheme() != target_url.scheme() {
-        return Ok(None);
-    }
-    #[cfg(feature = "huggingface")]
-    if prefix_url.scheme() == "hf" {
-        let prefix = parse_hf_url(&prefix_url)?;
-        let target = parse_hf_url(&target_url)?;
-        if prefix.repo_type != target.repo_type || prefix.repo_id != target.repo_id {
-            return Ok(None);
-        }
-        if let (Some(prefix), Some(target)) = (&prefix.revision, &target.revision)
-            && prefix != target
-        {
-            return Ok(None);
-        }
-        let prefix_path = Path::from_url_path(&prefix.relative_path)?;
-        let target_path = Path::from_url_path(&target.relative_path)?;
-        if !target_path.prefix_matches(&prefix_path) {
-            return Ok(None);
-        }
-        let prefix_authority = hf_storage_authority(&prefix, options)?;
-        let target_authority = hf_storage_authority(&target, options)?;
-        return Ok((prefix_authority == target_authority).then(|| prefix_path.parts_count()));
-    }
-
-    let (_, prefix_authority, prefix_path) = normalized_url_location(&prefix_url, options)?;
-    let (_, target_authority, target_path) = normalized_url_location(&target_url, options)?;
-    Ok(
-        (prefix_authority == target_authority && target_path.prefix_matches(&prefix_path))
-            .then(|| prefix_path.parts_count()),
-    )
-}
-
-#[cfg(feature = "huggingface")]
-const HF_DEFAULT_REVISION: &str = "main";
-
-#[cfg(feature = "huggingface")]
-fn hf_storage_authority(
-    parsed: &ParsedHfUrl,
-    options: Option<&HashMap<String, String>>,
-) -> Result<String> {
-    let revision = if parsed.repo_type == "bucket" {
-        None
-    } else {
-        resolve_hf_revision(parsed.revision.as_deref(), options)?
-    };
-    Ok(format!(
-        "{}/{}/{}",
-        parsed.repo_type,
-        parsed.repo_id,
-        revision.as_deref().unwrap_or(HF_DEFAULT_REVISION)
-    ))
-}
-
 fn expand_path(str_path: impl AsRef<str>) -> Result<std::path::PathBuf> {
     let str_path = str_path.as_ref();
     let expanded = expand_tilde_path(str_path).unwrap_or_else(|| str_path.into());
@@ -1097,9 +974,11 @@ fn local_path_to_url(str_path: &str) -> Result<Url> {
     })
 }
 
+/// Default Hugging Face revision when neither the URL nor storage options specify one.
+pub(crate) const HF_DEFAULT_REVISION: &str = "main";
+
 /// Repository type prefixes accepted by Hugging Face URLs, mapped to the
 /// singular names OpenDAL expects.
-#[cfg(feature = "huggingface")]
 const HF_REPO_TYPE_PREFIXES: [(&str, &str); 8] = [
     ("datasets", "dataset"),
     ("dataset", "dataset"),
@@ -1126,7 +1005,6 @@ pub(crate) fn is_hf_repo_type_prefix(host: &str) -> bool {
 /// accepted. The legacy `hf://<owner>/<repo>/<path>` form is accepted and
 /// treated as a model repository. Only the repository segment is split on `@`,
 /// so an `@` in the path remains part of the path.
-#[cfg(feature = "huggingface")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedHfUrl {
     pub repo_type: String,
@@ -1135,7 +1013,6 @@ pub(crate) struct ParsedHfUrl {
     pub relative_path: String,
 }
 
-#[cfg(feature = "huggingface")]
 pub(crate) fn parse_hf_url(url: &Url) -> Result<ParsedHfUrl> {
     let host = url.host_str().ok_or_else(|| {
         Error::invalid_input("Huggingface URL must contain a repository type or owner")
@@ -1208,7 +1085,6 @@ pub(crate) fn parse_hf_url(url: &Url) -> Result<ParsedHfUrl> {
 /// Reject revisions that cannot be represented unambiguously in an `hf://`
 /// path. A revision that needs a slash or URL escaping can still be selected
 /// with the `hf_revision` or `revision` storage option.
-#[cfg(feature = "huggingface")]
 fn validate_hf_url_revision(revision: &str) -> Result<()> {
     if revision.is_empty() {
         return Err(Error::invalid_input(
@@ -1226,7 +1102,6 @@ fn validate_hf_url_revision(revision: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "huggingface")]
 pub(crate) fn validate_hf_revision_option(key: &str, revision: &str) -> Result<()> {
     if revision.is_empty() || revision.chars().all(char::is_whitespace) {
         return Err(Error::invalid_input(format!(
@@ -1243,7 +1118,6 @@ pub(crate) fn validate_hf_revision_option(key: &str, revision: &str) -> Result<(
 
 /// The revision selected for one `hf://` base, or the option that contradicts
 /// a revision in the URL.
-#[cfg(feature = "huggingface")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HfRevisionResolution {
     Selected(Option<String>),
@@ -1261,7 +1135,6 @@ pub(crate) enum HfRevisionResolution {
 /// reported as a conflict so a pin cannot silently change. Without a URL
 /// revision, `hf_revision` keeps precedence over `revision`, matching the
 /// documented option aliases.
-#[cfg(feature = "huggingface")]
 pub(crate) fn resolve_hf_revision_inner(
     url_revision: Option<&str>,
     storage_options: Option<&HashMap<String, String>>,
@@ -1298,7 +1171,6 @@ pub(crate) fn resolve_hf_revision_inner(
     ))
 }
 
-#[cfg(feature = "huggingface")]
 pub(crate) fn resolve_hf_revision(
     url_revision: Option<&str>,
     storage_options: Option<&HashMap<String, String>>,
@@ -1315,11 +1187,135 @@ pub(crate) fn resolve_hf_revision(
     }
 }
 
-#[derive(Clone, Copy)]
-enum StoreAccess {
-    Unscoped,
-    AuthorizedRead,
-    Table,
+/// Returns true if `uri` targets local filesystem storage.
+#[doc(hidden)]
+pub fn is_local_storage_uri(uri: &str) -> Result<bool> {
+    let url = uri_to_url(uri)?;
+    Ok(matches!(
+        url.scheme(),
+        "file" | "file-object-store" | "file+uring" | "file+direct"
+    ))
+}
+
+/// Map equivalent storage scheme aliases to one canonical scheme for authority comparison.
+#[doc(hidden)]
+pub fn canonical_storage_scheme(scheme: &str) -> &str {
+    match scheme {
+        "file" | "file-object-store" | "file+uring" | "file+direct" => "file",
+        "s3+ddb" => "s3",
+        "cosn" => "cos",
+        other => other,
+    }
+}
+
+/// Normalize a storage URI into `(canonical_scheme, authority, path)` for
+/// store-boundary and prefix-grant matching.
+#[doc(hidden)]
+pub fn normalized_storage_location(
+    uri: &str,
+    storage_options: Option<&HashMap<String, String>>,
+) -> Result<(String, String, Path)> {
+    storage_location_from_url(&uri_to_url(uri)?, storage_options)
+}
+
+fn storage_location_from_url(
+    url: &Url,
+    storage_options: Option<&HashMap<String, String>>,
+) -> Result<(String, String, Path)> {
+    let scheme = canonical_storage_scheme(url.scheme()).to_string();
+    match scheme.as_str() {
+        "file" => {
+            let path = Path::from_url_path(url.path()).map_err(|e| {
+                Error::invalid_input(format!("Invalid path in URL '{}': {}", url.path(), e))
+            })?;
+            Ok((scheme, String::new(), path))
+        }
+        "memory" => {
+            let mut output = String::new();
+            if let Some(domain) = url.domain() {
+                output.push_str(domain);
+            }
+            output.push_str(url.path());
+            Ok((scheme, String::new(), Path::from(output)))
+        }
+        "hf" => {
+            let parsed = parse_hf_url(url)?;
+            let authority = if parsed.repo_type == "bucket" {
+                format!("bucket/{}", parsed.repo_id)
+            } else {
+                let revision = resolve_hf_revision(parsed.revision.as_deref(), storage_options)?
+                    .unwrap_or_else(|| HF_DEFAULT_REVISION.to_string());
+                format!("{}/{}@{}", parsed.repo_type, parsed.repo_id, revision)
+            };
+            let path = Path::from_url_path(&parsed.relative_path).map_err(|_| {
+                Error::invalid_input(format!("Invalid path in Huggingface URL: {}", url.path()))
+            })?;
+            Ok((scheme, authority, path))
+        }
+        _ => {
+            let authority = url.authority().to_ascii_lowercase();
+            let path = Path::from_url_path(url.path()).map_err(|e| {
+                Error::invalid_input(format!("Invalid path in URL '{}': {}", url.path(), e))
+            })?;
+            Ok((scheme, authority, path))
+        }
+    }
+}
+
+/// Returns true if `target_uri` belongs to the same storage authority as
+/// `primary_uri` (same canonical scheme and normalized authority/bucket/repo+revision).
+#[doc(hidden)]
+pub fn is_same_storage_authority(
+    primary_uri: &str,
+    primary_options: Option<&HashMap<String, String>>,
+    target_uri: &str,
+) -> Result<bool> {
+    let (primary_scheme, primary_authority, _) =
+        normalized_storage_location(primary_uri, primary_options)?;
+    let (target_scheme, target_authority, _) = normalized_storage_location(target_uri, None)?;
+    Ok(primary_scheme == target_scheme && primary_authority == target_authority)
+}
+
+/// A registered read base can inherit an explicit primary revision option
+/// when its Hugging Face URI does not specify a revision. URI pins and
+/// independent prefix grants keep their own revision identity.
+#[doc(hidden)]
+pub fn is_same_registered_base_authority(
+    primary_uri: &str,
+    primary_options: Option<&HashMap<String, String>>,
+    base_uri: &str,
+) -> Result<bool> {
+    let base_url = uri_to_url(base_uri)?;
+    let base_options = if base_url.scheme() == "hf" && parse_hf_url(&base_url)?.revision.is_none() {
+        primary_options
+    } else {
+        None
+    };
+    let (primary_scheme, primary_authority, _) =
+        normalized_storage_location(primary_uri, primary_options)?;
+    let (base_scheme, base_authority, _) = storage_location_from_url(&base_url, base_options)?;
+    Ok(primary_scheme == base_scheme && primary_authority == base_authority)
+}
+
+/// If `grant_prefix` authorizes `target_uri` (same canonical scheme and
+/// authority, and `target_uri`'s path is under `grant_prefix`'s path), returns
+/// a specificity score (higher means a more specific prefix).
+#[doc(hidden)]
+pub fn storage_prefix_match(grant_prefix: &str, target_uri: &str) -> Result<Option<usize>> {
+    let (grant_scheme, grant_authority, grant_path) =
+        normalized_storage_location(grant_prefix, None)?;
+    let (target_scheme, target_authority, target_path) =
+        normalized_storage_location(target_uri, None)?;
+    if grant_scheme != target_scheme || grant_authority != target_authority {
+        return Ok(None);
+    }
+    if grant_path.as_ref().is_empty() {
+        return Ok(Some(1));
+    }
+    if target_path.prefix_matches(&grant_path) {
+        return Ok(Some(grant_path.parts().count() + 1));
+    }
+    Ok(None)
 }
 
 impl ObjectStore {
@@ -1344,18 +1340,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, true, StoreAccess::Unscoped).await
-    }
-
-    /// Open a store for a URI already checked against the caller's read authority.
-    #[doc(hidden)]
-    pub async fn from_uri_and_params_for_authorized_read(
-        registry: Arc<ObjectStoreRegistry>,
-        uri: &str,
-        params: &ObjectStoreParams,
-    ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, true, StoreAccess::AuthorizedRead)
-            .await
+        Self::from_uri_and_params_impl(registry, uri, params, true, false).await
     }
 
     /// Parse a URI and build a fresh object store outside the registry cache.
@@ -1368,27 +1353,28 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, false, StoreAccess::Unscoped).await
+        Self::from_uri_and_params_impl(registry, uri, params, false, false).await
     }
 
-    /// Open a store confined to the given table's root.
+    /// Parse a URI for an authorized table or base read, keeping mutable remote
+    /// revisions (such as unpinned Hugging Face stores) pinned across refreshes.
     #[doc(hidden)]
-    pub async fn from_uri_and_params_for_table(
+    pub async fn from_uri_and_params_for_authorized_read(
         registry: Arc<ObjectStoreRegistry>,
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, true, StoreAccess::Table).await
+        Self::from_uri_and_params_impl(registry, uri, params, true, true).await
     }
 
-    /// Open a confined store without sharing provider state through the registry.
+    /// Uncached variant of [`Self::from_uri_and_params_for_authorized_read`].
     #[doc(hidden)]
-    pub async fn from_uri_and_params_for_table_uncached(
+    pub async fn from_uri_and_params_for_authorized_read_uncached(
         registry: Arc<ObjectStoreRegistry>,
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, false, StoreAccess::Table).await
+        Self::from_uri_and_params_impl(registry, uri, params, false, true).await
     }
 
     async fn from_uri_and_params_impl(
@@ -1396,9 +1382,8 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
         use_registry_cache: bool,
-        access: StoreAccess,
+        authorized_read: bool,
     ) -> Result<(Arc<Self>, Path)> {
-        let confine_to_table = matches!(access, StoreAccess::Table);
         #[allow(deprecated)]
         if let Some((store, path)) = params.object_store.as_ref() {
             let mut inner = store.clone();
@@ -1435,8 +1420,6 @@ impl ObjectStore {
                 native_s3_lister_backend: None,
                 local_dir_operations: None,
                 directory_store: None,
-                table_scope: None,
-                hf_revision_can_change: false,
                 local_fsync: false,
                 scheme: path.scheme().to_string(),
                 block_size: resolved_block_size.unwrap_or(64 * 1024),
@@ -1453,153 +1436,29 @@ impl ObjectStore {
                 paginated_lister: None,
             };
             let path = Path::parse(path.path())?;
-            let store = Arc::new(store);
-            let store = if confine_to_table {
-                store.scoped_to(&path)?
-            } else {
-                store
-            };
-            return Ok((store, path));
+            return Ok((Arc::new(store), path));
         }
         let url = uri_to_url(uri)?;
-        let provider = registry
-            .get_provider(url.scheme())
-            .ok_or_else(|| registry.scheme_not_found_error(url.scheme()))?;
+
+        let store = match (use_registry_cache, authorized_read) {
+            (true, false) => registry.get_store(url.clone(), params).await?,
+            (false, false) => registry.new_store(url.clone(), params).await?,
+            (true, true) => {
+                registry
+                    .get_store_for_authorized_read(url.clone(), params)
+                    .await?
+            }
+            (false, true) => {
+                registry
+                    .new_store_for_authorized_read(url.clone(), params)
+                    .await?
+            }
+        };
+        // We know the scheme is valid if we got a store back.
+        let provider = registry.get_provider(url.scheme()).expect_ok()?;
         let path = provider.extract_path(&url)?;
 
-        #[cfg(feature = "huggingface")]
-        let pin_hf_revision = !matches!(access, StoreAccess::Unscoped)
-            && providers::huggingface::needs_default_revision_pin(&url, params)?;
-        #[cfg(not(feature = "huggingface"))]
-        let pin_hf_revision = false;
-        let scope = StoreOpenScope {
-            root: confine_to_table.then_some(&path),
-            pin_hf_revision,
-        };
-        let store = if use_registry_cache {
-            registry.get_store_with_scope(url, params, scope).await?
-        } else {
-            registry.new_store_with_scope(url, params, scope).await?
-        };
-        if matches!(access, StoreAccess::AuthorizedRead) {
-            store.require_fixed_hf_revision()?;
-        }
         Ok((store, path))
-    }
-
-    /// Bind a store to a table path without translating the backend's object keys.
-    /// A previously scoped store can be reused or narrowed to a descendant.
-    /// Hugging Face stores with refreshable revision selection require a fixed
-    /// revision before they can be bound to a table.
-    #[doc(hidden)]
-    pub fn scoped_to(self: Arc<Self>, root: &Path) -> Result<Arc<Self>> {
-        if let Some(scope) = self.table_scope.as_ref() {
-            scope.check(root)?;
-            if &scope.root == root {
-                return Ok(self);
-            }
-        }
-        let mut store = self.as_ref().clone();
-        store.apply_table_scope(root, Some(self))?;
-        Ok(Arc::new(store))
-    }
-
-    /// Path of the root supplied by the caller, if this store is table-scoped.
-    #[doc(hidden)]
-    pub fn table_root(&self) -> Option<&Path> {
-        self.table_scope.as_ref().map(|scope| &scope.root)
-    }
-
-    fn apply_table_scope(&mut self, root: &Path, origin: Option<Arc<Self>>) -> Result<()> {
-        self.require_fixed_hf_revision()?;
-        let mutation_backend = self.selected_mutation_backend();
-        let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
-        let commit_handler_type = self.commit_handler_type();
-        let native_s3_lister_backend = self.has_native_s3_lister();
-        // Providers may replace the native backend before the registry scopes it.
-        // In that case reads must go through the selected backend.
-        let local_directory = if mutation_backend.is_none() && !self.has_wrapper() {
-            self.local_dir_operations = None;
-            None
-        } else if let Some(operations) = &self.local_dir_operations {
-            Some(operations.directory_to_filesystem(root)?)
-        } else if self.has_absolute_local_mapping() {
-            Some(PathBuf::from(super::local::to_local_path(root)))
-        } else {
-            None
-        };
-        let parent = self.rooted_local();
-        let scope = Arc::new(StoreScope {
-            root: root.clone(),
-            local: local_directory
-                .map(|directory| Arc::new(RootedLocal::new(root.clone(), directory, parent))),
-            _origin: origin,
-        });
-        let scoped = |inner| {
-            Arc::new(ScopedStore {
-                inner,
-                scope: scope.clone(),
-            }) as Arc<dyn OSObjectStore>
-        };
-        let directory_store = self.selected_directory_store().map(scoped);
-        self.inner = scoped(self.inner.clone());
-        self.set_directory_store(directory_store);
-        if let Some(external) = self.external_blob_inner.take() {
-            self.external_blob_inner = Some(ExternalBlobStore::new(scoped(external.inner)));
-        }
-        self.mutation_backend = mutation_backend.map(|kind| (kind, Arc::downgrade(&self.inner)));
-        self.set_opendal_path_encoding(uses_opendal_path_encoding);
-        self.commit_handler_type =
-            commit_handler_type.map(|kind| (kind, Arc::downgrade(&self.inner)));
-        self.set_native_s3_lister(native_s3_lister_backend);
-        self.table_scope = Some(scope);
-        Ok(())
-    }
-
-    fn require_fixed_hf_revision(&self) -> Result<()> {
-        // A supplied backend may already be wrapped, so rebinding it here
-        // would discard the caller's store configuration.
-        if self.hf_revision_can_change {
-            return Err(Error::invalid_input(
-                "Cannot authorize Hugging Face reads with a store whose revision can change. \
-                 Specify a revision when constructing the store or open the table from its URI.",
-            ));
-        }
-        Ok(())
-    }
-
-    fn rooted_local(&self) -> Option<Arc<RootedLocal>> {
-        self.table_scope
-            .as_ref()
-            .and_then(|scope| scope.local.clone())
-    }
-
-    /// List candidate file names in an authorized native directory, without
-    /// opening every file. Callers must verify a selected file through the store.
-    #[doc(hidden)]
-    pub async fn scoped_local_file_names(&self, path: &Path) -> Result<Option<Vec<String>>> {
-        if self.has_wrapper() {
-            return Ok(None);
-        }
-        let Some(root) = self.rooted_local() else {
-            return Ok(None);
-        };
-        Ok(Some(root.file_names(path).await?))
-    }
-
-    fn has_native_local_reader(&self) -> bool {
-        self.has_direct_local_paths() || (self.rooted_local().is_some() && !self.has_wrapper())
-    }
-
-    /// Whether range readers can retain a local file handle, including under a table root.
-    #[doc(hidden)]
-    pub fn range_readers_may_pin_local_files(&self) -> bool {
-        match self.scheme.as_str() {
-            "file" => self.has_native_local_reader(),
-            #[cfg(target_os = "linux")]
-            "file+direct" | "file+uring" => self.has_native_local_reader(),
-            _ => false,
-        }
     }
 
     /// Extract the path component from a URI without initializing the object store.
@@ -1686,10 +1545,7 @@ impl ObjectStore {
     /// Local stores rooted below the filesystem root, such as UNC-backed stores, use
     /// their inner object-store implementation instead of direct filesystem access.
     pub fn has_direct_local_paths(&self) -> bool {
-        self.has_absolute_local_mapping()
-            && self.is_local()
-            && !self.has_wrapper()
-            && self.table_scope.is_none()
+        self.has_absolute_local_mapping() && self.is_local() && !self.has_wrapper()
     }
 
     /// File durability policy for an unwrapped native store with absolute paths.
@@ -1911,9 +1767,6 @@ impl ObjectStore {
     /// # }
     /// ```
     pub async fn canonicalize_local_path(&self, path: &Path) -> Result<Option<PathBuf>> {
-        if let Some(scope) = &self.table_scope {
-            scope.check(path)?;
-        }
         if let Some(local_dir_operations) = &self.local_dir_operations {
             return local_dir_operations.canonicalize(path).await;
         }
@@ -1944,7 +1797,7 @@ impl ObjectStore {
     /// The lite scheduler is designed for backends like io_uring where
     /// tasks should only be polled when the consumer polls them.
     pub fn prefers_lite_scheduler(&self) -> bool {
-        self.scheme == "file+uring" && self.has_native_local_reader()
+        self.scheme == "file+uring" && self.has_direct_local_paths()
     }
 
     pub fn scheme(&self) -> &str {
@@ -2126,7 +1979,7 @@ impl ObjectStore {
     /// Whether the backing adapter percent-decodes path parts for storage.
     ///
     /// This follows the selected OpenDAL implementation through Lance wrappers
-    /// and table scopes. It is independent of the store URI scheme.
+    /// and is independent of the store URI scheme.
     #[doc(hidden)]
     pub fn uses_opendal_path_encoding(&self) -> bool {
         self.opendal_path_encoding
@@ -2263,7 +2116,7 @@ impl ObjectStore {
     ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         match self.scheme.as_str() {
-            "file" if self.has_native_local_reader() => {
+            "file" if self.has_direct_local_paths() => {
                 LocalObjectReader::open_with_tracker(
                     path,
                     self.block_size,
@@ -2271,24 +2124,22 @@ impl ObjectStore {
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
                     None,
-                    self.rooted_local(),
                 )
                 .await
             }
             #[cfg(target_os = "linux")]
-            "file+direct" if self.has_native_local_reader() => {
+            "file+direct" if self.has_direct_local_paths() => {
                 DirectObjectReader::open_with_tracker(
                     path,
                     self.block_size,
                     known_size,
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
-                    self.rooted_local(),
                 )
                 .await
             }
             #[cfg(target_os = "linux")]
-            "file+uring" if self.has_native_local_reader() => {
+            "file+uring" if self.has_direct_local_paths() => {
                 // Check if current-thread mode enabled
                 let use_current_thread = std::env::var("LANCE_URING_CURRENT_THREAD")
                     .map(|v| str_is_truthy(&v))
@@ -2301,7 +2152,6 @@ impl ObjectStore {
                         known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
-                        self.rooted_local(),
                     )
                     .await
                 } else {
@@ -2311,7 +2161,6 @@ impl ObjectStore {
                         known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
-                        self.rooted_local(),
                     )
                     .await
                 }
@@ -2391,7 +2240,7 @@ impl ObjectStore {
         etag: &str,
     ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
-        if self.has_native_local_reader() && self.scheme != "file-object-store" {
+        if self.has_direct_local_paths() {
             return LocalObjectReader::open_with_tracker(
                 path,
                 self.block_size,
@@ -2399,7 +2248,6 @@ impl ObjectStore {
                 Arc::new(self.io_tracker.clone()),
                 io_parallelism,
                 Some(etag),
-                self.rooted_local(),
             )
             .await;
         }
@@ -2500,10 +2348,7 @@ impl ObjectStore {
         diagnostics: &CopyDiagnostics,
     ) -> Result<Box<dyn Writer>> {
         match self.scheme.as_str() {
-            "file" if self.has_absolute_local_mapping() && !self.has_wrapper() => {
-                if let Some(scope) = &self.table_scope {
-                    scope.check(path)?;
-                }
+            "file" if self.has_direct_local_paths() => {
                 let local_path = super::local::to_local_path(path);
                 let local_path = std::path::PathBuf::from(&local_path);
                 let parent = local_path
@@ -3323,10 +3168,6 @@ impl ObjectStore {
         observer: Option<&dyn CopyObserver>,
         diagnostics: &CopyDiagnostics,
     ) -> Result<()> {
-        if self.rooted_local().is_some() {
-            self.copy_via_stream(from, self, to).await?;
-            return Ok(());
-        }
         if self.has_direct_local_paths() {
             // Native filesystem copies bypass the writer's file and directory syncs.
             if self.local_fsync {
@@ -3431,9 +3272,6 @@ impl ObjectStore {
     /// Native directory deletion does not require a listing.
     #[doc(hidden)]
     pub async fn preflight_remove_dir_all(&self, path: &Path) -> Result<()> {
-        if let Some(scope) = &self.table_scope {
-            scope.check(path)?;
-        }
         if self.local_dir_operations.is_some()
             || (self.has_absolute_local_mapping() && self.is_local())
         {
@@ -3452,9 +3290,6 @@ impl ObjectStore {
     pub async fn remove_dir_all(&self, dir_path: impl Into<Path>) -> Result<()> {
         let path = dir_path.into();
         let path = Path::parse(&path)?;
-        if let Some(scope) = &self.table_scope {
-            scope.check(&path)?;
-        }
 
         if let Some(local_dir_operations) = &self.local_dir_operations {
             let metrics = self.io_tracker.begin_io("delete");
@@ -3549,9 +3384,6 @@ impl ObjectStore {
         }
 
         let path = Path::parse(root_path.into())?;
-        if let Some(scope) = &self.table_scope {
-            scope.check(&path)?;
-        }
         let metrics = self.io_tracker.begin_io("delete");
         let result = tokio::task::spawn_blocking(move || {
             super::local::remove_empty_dirs(&path, &retained_dirs, &verified_dirs, unmodified_since)
@@ -4280,8 +4112,6 @@ impl ObjectStore {
             native_s3_lister_backend: None,
             local_dir_operations: None,
             directory_store: None,
-            table_scope: None,
-            hf_revision_can_change: false,
             local_fsync: false,
             scheme: scheme.into(),
             block_size,
@@ -5694,7 +5524,6 @@ mod tests {
             store
         };
         assert!(!store.has_direct_local_paths());
-        assert!(!store.range_readers_may_pin_local_files());
         let source = base.clone().join("source");
         #[cfg(unix)]
         assert!(store.open_local_mutation(&source).await.unwrap().is_none());
@@ -6023,213 +5852,6 @@ mod tests {
         // hard to compare two trait pointers as the point to vtables
         // using the ref count as a proxy to make sure that the store is correctly kept
         assert_eq!(Arc::strong_count(&mock_inner_store), 2);
-    }
-
-    #[tokio::test]
-    async fn scoped_store_rejects_keys_outside_its_root() {
-        let registry = Arc::new(ObjectStoreRegistry::default());
-        let params = ObjectStoreParams::default();
-        let (scoped, root) =
-            ObjectStore::from_uri_and_params_for_table(registry.clone(), "memory://table", &params)
-                .await
-                .unwrap();
-        let (other, other_root) = ObjectStore::from_uri_and_params_for_table(
-            registry.clone(),
-            "memory://table-other",
-            &params,
-        )
-        .await
-        .unwrap();
-        let (reopened, _) =
-            ObjectStore::from_uri_and_params_for_table(registry.clone(), "memory://table", &params)
-                .await
-                .unwrap();
-        assert!(Arc::ptr_eq(&scoped, &reopened));
-        let stats = registry.stats();
-        assert_eq!((stats.hits, stats.misses, stats.active_stores), (2, 1, 1));
-        let (store, _) = ObjectStore::from_uri_and_params(registry, "memory://", &params)
-            .await
-            .unwrap();
-        let own = root.join("object");
-        let sibling = other_root.join("object");
-        store.put(&own, b"table").await.unwrap();
-        store.put(&sibling, b"other").await.unwrap();
-        assert_eq!(other.stat(&sibling).await.unwrap().size, 5);
-        assert_eq!(
-            reopened.read_range(&own, 0..5).await.unwrap().as_ref(),
-            b"table"
-        );
-        let before = store.io_stats_snapshot().read_iops;
-        let error = reopened.inner.head(&sibling).await.unwrap_err();
-        assert!(
-            matches!(error, object_store::Error::PermissionDenied { .. }),
-            "{error}"
-        );
-        assert_eq!(store.io_stats_snapshot().read_iops, before);
-        let objects = scoped
-            .inner
-            .list(None)
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(
-            objects
-                .into_iter()
-                .map(|meta| meta.location)
-                .collect::<Vec<_>>(),
-            [own]
-        );
-    }
-
-    #[rstest]
-    #[case::pread("file")]
-    #[case::object_store("file-object-store")]
-    #[cfg_attr(target_os = "linux", case::uring("file+uring"))]
-    #[tokio::test]
-    async fn scoped_local_read_uses_root_relative_no_follow_open(#[case] scheme: &str) {
-        let directory = tempfile::tempdir().unwrap();
-        let table = directory.path().join("table");
-        let nested = table.join("nested");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::write(table.join("own"), b"table").unwrap();
-        std::fs::write(nested.join("sample"), b"inside").unwrap();
-        #[cfg(unix)]
-        {
-            let fixture = directory.path().join("fixture");
-            std::fs::create_dir(&fixture).unwrap();
-            std::fs::write(fixture.join("sample"), b"sample").unwrap();
-            std::os::unix::fs::symlink(fixture.join("sample"), table.join("linked")).unwrap();
-            std::os::unix::fs::symlink(&fixture, table.join("directory")).unwrap();
-        }
-        let uri = format!(
-            "{scheme}://{}",
-            Url::from_directory_path(&table).unwrap().path()
-        );
-        let registry = Arc::new(ObjectStoreRegistry::default());
-        let (store, base) =
-            ObjectStore::from_uri_and_params_for_table(registry.clone(), &uri, &Default::default())
-                .await
-                .unwrap();
-        let backing_stores = registry.active_stores();
-        assert!(matches!(backing_stores.as_slice(), [backing] if Arc::ptr_eq(backing, &store)));
-        assert_eq!(registry.stats().active_stores, 1);
-        assert!(!store.has_direct_local_paths());
-        assert_eq!(
-            store.range_readers_may_pin_local_files(),
-            scheme != "file-object-store"
-        );
-        let mut wrapped = store.as_ref().clone();
-        wrapped.apply_wrapper(&IOTracker::default());
-        assert!(!wrapped.range_readers_may_pin_local_files());
-        let own = base.clone().join("own");
-        assert_eq!(store.open(&own).await.unwrap().size_u64().await.unwrap(), 5);
-        assert_eq!(
-            store.inner.get(&own).await.unwrap().bytes().await.unwrap(),
-            b"table".as_slice()
-        );
-        assert_eq!(
-            store.inner.get_ranges(&own, &[1..3, 5..5]).await.unwrap(),
-            [Bytes::from_static(b"ab"), Bytes::new()]
-        );
-        #[cfg(unix)]
-        for path in [
-            base.clone().join("linked"),
-            base.clone().join("directory").join("sample"),
-        ] {
-            assert!(store.inner.head(&path).await.is_err(), "listed {path}");
-            if scheme != "file-object-store" {
-                assert!(
-                    store.open_range_reader(&path, Some(6)).await.is_err(),
-                    "opened {path}"
-                );
-            }
-        }
-        let (first, second) =
-            tokio::try_join!(store.read_dir(base.clone()), store.read_dir(base.clone())).unwrap();
-        assert_eq!(first, ["nested", "own"]);
-        assert_eq!(second, first);
-        assert_eq!(
-            store.read_dir(base.join("nested")).await.unwrap(),
-            ["sample"]
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn scoped_local_reader_keeps_open_file_when_table_root_is_replaced() {
-        let directory = tempfile::tempdir().unwrap();
-        let table = directory.path().join("table");
-        let uri = Url::from_directory_path(&table).unwrap();
-        std::fs::create_dir(&table).unwrap();
-        std::fs::write(table.join("value"), b"old").unwrap();
-        let (store, root) = ObjectStore::from_uri_and_params_for_table(
-            Arc::new(ObjectStoreRegistry::default()),
-            uri.as_str(),
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        let path = root.join("value");
-        let old_reader = store.open_range_reader(&path, None).await.unwrap();
-        assert_eq!(
-            old_reader.get_range_u64(0..3).await.unwrap(),
-            b"old".as_slice()
-        );
-
-        std::fs::rename(&table, directory.path().join("prior-table")).unwrap();
-        std::fs::create_dir(&table).unwrap();
-        std::fs::write(table.join("value"), b"new").unwrap();
-        let new_reader = store.open_range_reader(&path, None).await.unwrap();
-        assert_eq!(
-            new_reader.get_range_u64(0..3).await.unwrap(),
-            b"new".as_slice()
-        );
-        assert_eq!(
-            old_reader.get_range_u64(0..3).await.unwrap(),
-            b"old".as_slice()
-        );
-    }
-
-    #[tokio::test]
-    async fn scoped_local_gets_match_native_eof_behavior() {
-        let directory = tempfile::tempdir().unwrap();
-        let uri = directory.path().to_str().unwrap();
-        let (native, base) = ObjectStore::from_uri(uri).await.unwrap();
-        let path = base.join("sample.bin");
-        native.put(&path, b"abcdef").await.unwrap();
-        let (scoped, _) = ObjectStore::from_uri_and_params_for_table(
-            Arc::new(ObjectStoreRegistry::default()),
-            uri,
-            &ObjectStoreParams::default(),
-        )
-        .await
-        .unwrap();
-
-        for store in [&native.inner, &scoped.inner] {
-            assert_eq!(store.get_range(&path, 4..9).await.unwrap().as_ref(), b"ef");
-            assert!(store.get_range(&path, 6..9).await.is_err());
-            let bytes = store.get_ranges(&path, &[1..3, 6..6]).await.unwrap();
-            assert_eq!(bytes, [Bytes::from_static(b"bc"), Bytes::new()]);
-            assert!(store.get_ranges(&path, &[1..3, 4..9]).await.is_err());
-            // The native store coalesces these adjacent ranges before reading.
-            assert!(store.get_ranges(&path, &[1..4, 4..9]).await.is_err());
-            assert!(store.get_ranges(&path, &[6..9]).await.is_err());
-        }
-    }
-
-    #[cfg(feature = "huggingface")]
-    #[test]
-    fn normalized_hf_authority_includes_repository_and_revision() {
-        let at = |uri, options| normalized_storage_location(uri, options).unwrap();
-        let primary = at("hf://datasets/owner/repo@rev/media", None);
-        assert_eq!(primary, at("hf://dataset/owner/repo@rev/media/", None));
-        assert_ne!(primary, at("hf://dataset/owner/other@rev/media", None));
-        assert_ne!(primary, at("hf://datasets/owner/repo@other/media", None));
-        let options = HashMap::from([("hf_revision".to_owned(), "rev".to_owned())]);
-        assert_eq!(
-            primary,
-            normalized_storage_location("hf://datasets/owner/repo/media", Some(&options)).unwrap()
-        );
     }
 
     #[tokio::test]
@@ -7536,5 +7158,100 @@ mod tests {
             ("access_key_id".to_string(), "AKID".to_string()),
         ]));
         opts.client_options().unwrap();
+    }
+
+    #[test]
+    fn test_storage_authority_and_prefix_matching() {
+        assert!(is_local_storage_uri("/tmp/table.lance").unwrap());
+        assert!(is_local_storage_uri("file:///tmp/table.lance").unwrap());
+        assert!(is_local_storage_uri("file-object-store:///tmp/table.lance").unwrap());
+        assert!(is_local_storage_uri("file+uring:///tmp/table.lance").unwrap());
+        assert!(!is_local_storage_uri("s3://bucket/table.lance").unwrap());
+        assert!(!is_local_storage_uri("memory://table.lance").unwrap());
+        assert!(!is_local_storage_uri("hf://datasets/acme/repo/table.lance").unwrap());
+
+        assert!(is_same_storage_authority("/tmp/a", None, "file-object-store:///var/b").unwrap());
+        assert!(
+            is_same_storage_authority("s3+ddb://bucket/a", None, "s3://bucket/other/b").unwrap()
+        );
+        assert!(!is_same_storage_authority("s3://bucket-a/a", None, "s3://bucket-b/a").unwrap());
+        assert!(is_same_storage_authority("cosn://bucket/a", None, "cos://bucket/b").unwrap());
+        assert!(is_same_storage_authority("memory://table-a", None, "memory://table-b").unwrap());
+        assert!(
+            is_same_storage_authority(
+                "hf://datasets/acme/repo/a",
+                None,
+                "hf://datasets/acme/repo@main/b",
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_same_storage_authority(
+                "hf://datasets/acme/repo@rev-a/a",
+                None,
+                "hf://datasets/acme/repo@rev-b/b",
+            )
+            .unwrap()
+        );
+        let pinned_opts = HashMap::from([("hf_revision".to_string(), "rev-a".to_string())]);
+        assert!(
+            is_same_storage_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo@rev-a/b",
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_same_storage_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo/b",
+            )
+            .unwrap()
+        );
+
+        assert!(
+            is_same_registered_base_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo/b",
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_same_registered_base_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo@rev-b/b",
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            storage_prefix_match("hf://datasets/acme/repo@rev-a", "hf://datasets/acme/repo/b",)
+                .unwrap(),
+            None
+        );
+
+        let bucket_score = storage_prefix_match("s3://bucket", "s3://bucket/dir/sub/file")
+            .unwrap()
+            .unwrap();
+        let dir_score = storage_prefix_match("s3://bucket/dir", "s3://bucket/dir/sub/file")
+            .unwrap()
+            .unwrap();
+        let sub_score = storage_prefix_match("s3://bucket/dir/sub", "s3://bucket/dir/sub/file")
+            .unwrap()
+            .unwrap();
+        assert!(bucket_score < dir_score && dir_score < sub_score);
+        assert!(
+            storage_prefix_match("s3://bucket/dir", "s3://bucket/dir2/file")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage_prefix_match("s3://bucket-a/dir", "s3://bucket-b/dir/file")
+                .unwrap()
+                .is_none()
+        );
     }
 }

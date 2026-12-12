@@ -18,6 +18,7 @@ mod s3 {
     use std::time::Duration;
 
     use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+    use futures::TryStreamExt;
     use lance_io::object_store::{
         ObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
         StorageOptionsAccessor,
@@ -26,7 +27,7 @@ mod s3 {
     use rstest::rstest;
     use serial_test::serial;
     use url::Url;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -58,7 +59,7 @@ mod s3 {
                 )),
                 ..Default::default()
             };
-            let (store, base) = ObjectStore::from_uri_and_params_for_table(
+            let (store, base) = ObjectStore::from_uri_and_params_for_authorized_read(
                 Arc::new(ObjectStoreRegistry::default()),
                 "s3://wal-prefetch-test/table",
                 &params,
@@ -184,7 +185,7 @@ mod s3 {
                     .map(|wal| wal.tailer.object_store.as_ref().clone()),
             )),
         );
-        let (store, base) = ObjectStore::from_uri_and_params_for_table(
+        let (store, base) = ObjectStore::from_uri_and_params_for_authorized_read(
             registry,
             "s3://wal-prefetch-test/table",
             &ObjectStoreParams::default(),
@@ -194,6 +195,11 @@ mod s3 {
         assert!(store.commit_handler_type().is_some());
         assert!(store.list_is_lexically_ordered);
         let tailer = WalTailer::new(store.clone(), base, "", Uuid::new_v4());
+        assert!(
+            store
+                .try_read_dir_all_with_first_page_limit(tailer.wal_dir.clone(), NonZeroUsize::MIN)
+                .is_none()
+        );
         for position in 1..=5 {
             let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
             let body = if position == 5 {
@@ -232,6 +238,61 @@ mod s3 {
             .map(|position| tailer.wal_dir.clone().join(wal_entry_filename(position)))
             .collect();
         assert_eq!(paths, expected);
+    }
+
+    #[tokio::test]
+    async fn authorized_native_s3_listing_limits_only_the_first_page() {
+        let wal = MockWal::new().await;
+        let dir = &wal.tailer.wal_dir;
+        let expected = [
+            dir.clone().join("first.arrow"),
+            dir.clone().join("second.arrow"),
+        ];
+        let list_request = || {
+            Mock::given(method("GET"))
+                .and(query_param("list-type", "2"))
+                .and(query_param("prefix", format!("{dir}/")))
+        };
+        let list_page = |key: &Path, truncated, next_token: &str| {
+            ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    "<ListBucketResult><IsTruncated>{truncated}</IsTruncated>{next_token}\
+                     <Contents><Key>{key}</Key><LastModified>2026-12-01T00:00:00Z</LastModified>\
+                     <ETag>{ETAG}</ETag><Size>1</Size></Contents></ListBucketResult>"
+                ),
+                "application/xml",
+            )
+        };
+        list_request()
+            .and(query_param("max-keys", "1"))
+            .respond_with(list_page(
+                &expected[0],
+                true,
+                "<NextContinuationToken>next-page</NextContinuationToken>",
+            ))
+            .expect(1)
+            .mount(&wal.server)
+            .await;
+        list_request()
+            .and(query_param("continuation-token", "next-page"))
+            .and(|request: &wiremock::Request| {
+                !request.url.query_pairs().any(|(key, _)| key == "max-keys")
+            })
+            .respond_with(list_page(&expected[1], false, ""))
+            .expect(1)
+            .mount(&wal.server)
+            .await;
+
+        let listed: Vec<_> = wal
+            .tailer
+            .object_store
+            .try_read_dir_all_with_first_page_limit(dir.clone(), NonZeroUsize::MIN)
+            .unwrap()
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(listed, expected);
     }
 
     #[tokio::test]

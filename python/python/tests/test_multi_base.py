@@ -128,14 +128,8 @@ class TestMultiBase:
         assert list(Path(self.path1_uri).glob("**/*.lance"))
         assert not list((Path(self.primary_uri) / "data").glob("*.lance"))
 
-        # A fresh open authorizes the external base with its own options.
-        with pytest.raises(ValueError, match="base_store_params"):
-            lance.dataset(self.primary_uri, storage_options=storage_options)
-        dataset = lance.dataset(
-            self.primary_uri,
-            storage_options=storage_options,
-            base_store_params={self.path1_uri: {"scoped_option": "base1-value"}},
-        )
+        # Reopen with the same flat options and read through the base store
+        dataset = lance.dataset(self.primary_uri, storage_options=storage_options)
         result = dataset.to_table().to_pandas()
         pd.testing.assert_frame_equal(
             result.sort_values("id").reset_index(drop=True),
@@ -208,7 +202,6 @@ class TestMultiBase:
             mode="overwrite",
             target_bases=["path2"],  # Reference existing base by name
             max_rows_per_file=75,
-            base_store_params={self.path1_uri: {}, self.path2_uri: {}},
         )
 
         # Verify overwritten data
@@ -252,7 +245,6 @@ class TestMultiBase:
             self.primary_uri,
             mode="overwrite",
             max_rows_per_file=25,
-            base_store_params={self.path1_uri: {}, self.path2_uri: {}},
         )
 
         # Verify overwritten data
@@ -602,7 +594,8 @@ class TestAddBases:
 
         assert len(dataset.to_table()) == 50
 
-        # Add a new base using the writer's existing binding.
+        # Add a new base using add_bases
+        dataset = lance.dataset(self.primary_uri)
         result = dataset.add_bases([DatasetBasePath(self.new_base1, name="new_base1")])
 
         # Verify it returns self
@@ -651,6 +644,7 @@ class TestAddBases:
         )
 
         # Add two bases at once
+        dataset = lance.dataset(self.primary_uri)
         dataset.add_bases(
             [
                 DatasetBasePath(self.new_base1, name="new_base1"),
@@ -700,6 +694,7 @@ class TestAddBases:
             target_bases=["initial_base"],
         )
 
+        dataset = lance.dataset(self.primary_uri)
         dataset.add_bases([DatasetBasePath(self.new_base1, name="new_base1")])
 
         # Write to new base
@@ -708,12 +703,9 @@ class TestAddBases:
             new_data, dataset, mode="append", target_bases=["new_base1"]
         )
 
-        # Reload dataset from scratch with grants for both bases.
+        # Reload dataset from scratch
         del dataset
-        reloaded = lance.dataset(
-            self.primary_uri,
-            base_store_params={self.initial_base: {}, self.new_base1: {}},
-        )
+        reloaded = lance.dataset(self.primary_uri)
 
         # Should still be able to write to new_base1 without re-adding
         more_data = pd.DataFrame({"id": range(35, 45), "value": range(35, 45)})
@@ -739,6 +731,7 @@ class TestAddBases:
         )
 
         # Try to add another base with the same name
+        dataset = lance.dataset(self.primary_uri)
         with pytest.raises(Exception) as excinfo:
             dataset.add_bases(
                 [
@@ -768,6 +761,7 @@ class TestAddBases:
         )
 
         # Round 1: Add new_base1
+        dataset = lance.dataset(self.primary_uri)
         dataset.add_bases([DatasetBasePath(self.new_base1, name="new_base1")])
 
         data1 = pd.DataFrame({"id": range(10, 20), "round": ["round1"] * 10})
@@ -775,11 +769,8 @@ class TestAddBases:
             data1, dataset, mode="append", target_bases=["new_base1"]
         )
 
-        # Round 2: Add new_base2 from a freshly opened handle.
-        dataset = lance.dataset(
-            self.primary_uri,
-            base_store_params={self.initial_base: {}, self.new_base1: {}},
-        )
+        # Round 2: Add new_base2
+        dataset = lance.dataset(self.primary_uri)
         dataset.add_bases([DatasetBasePath(self.new_base2, name="new_base2")])
 
         data2 = pd.DataFrame({"id": range(20, 30), "round": ["round2"] * 10})
@@ -807,6 +798,7 @@ class TestAddBases:
         )
 
         # Add empty list - should not error
+        dataset = lance.dataset(self.primary_uri)
         result = dataset.add_bases([])
 
         # Should return self
@@ -827,6 +819,7 @@ class TestAddBases:
             target_bases=["initial_base"],
         )
 
+        dataset = lance.dataset(self.primary_uri)
         dataset.add_bases([DatasetBasePath(self.new_base1, name="new_base1")])
 
         data2 = pd.DataFrame({"id": range(50, 100), "value": range(50, 100)})
@@ -919,18 +912,15 @@ class TestAddBases:
     def test_base_paths_uses_current_snapshot(self):
         """Base enumeration does not implicitly refresh an open dataset."""
         data = pd.DataFrame({"id": range(10)})
-        latest_dataset = lance.write_dataset(
+        stale_dataset = lance.write_dataset(
             data,
             self.primary_uri,
             mode="create",
             initial_bases=[DatasetBasePath(self.initial_base, name="initial_base")],
         )
-        stale_dataset = lance.dataset(
-            self.primary_uri,
-            base_store_params={self.initial_base: {}, self.new_base1: {}},
-        )
         old_base_paths = stale_dataset.base_paths()
 
+        latest_dataset = lance.dataset(self.primary_uri)
         latest_dataset.add_bases([DatasetBasePath(self.new_base1, name="new_base1")])
 
         assert {base.name for base in old_base_paths.values()} == {"initial_base"}
@@ -970,6 +960,7 @@ class TestAddBases:
         )
 
         # Add multiple bases
+        dataset = lance.dataset(self.primary_uri)
         dataset.add_bases(
             [
                 DatasetBasePath(self.new_base1, name="new_base1"),
@@ -1052,6 +1043,7 @@ class TestAddBases:
         )
 
         # Add new base with transaction properties
+        dataset = lance.dataset(self.primary_uri)
         properties = {
             "user": "alice@example.com",
             "timestamp": datetime.now().isoformat(),
@@ -1165,13 +1157,10 @@ class TestWriteFragmentsWithTargetBases:
         # Fragments should be created
         assert len(fragments) > 0
 
-        # Commit the fragments by URI with grants for the registered bases.
+        # Commit the fragments using dataset.commit
         operation = lance.LanceOperation.Append(fragments)
         dataset = lance.LanceDataset.commit(
-            dataset.uri,
-            operation,
-            read_version=dataset.version,
-            base_store_params={self.base1_uri: {}, self.base2_uri: {}},
+            dataset.uri, operation, read_version=dataset.version
         )
 
         # Verify all data is present
@@ -1221,8 +1210,7 @@ class TestWriteFragmentsWithTargetBases:
         assert set(result["id"]) == set(range(20))
         assert list(Path(self.base2_uri).glob("**/*.lance"))
 
-    @pytest.mark.parametrize("batch", [False, True], ids=["transaction", "batch"])
-    def test_write_fragments_transaction_with_target_bases(self, batch):
+    def test_write_fragments_transaction_with_target_bases(self):
         """Test write_fragments with return_transaction and target_bases."""
         # Create initial dataset
         initial_data = pd.DataFrame({"id": range(30), "value": range(30)})
@@ -1251,16 +1239,10 @@ class TestWriteFragmentsWithTargetBases:
             max_rows_per_file=10,
         )
 
-        base_store_params = {self.base1_uri: {}, self.base2_uri: {}}
-        if batch:
-            result = lance.LanceDataset.commit_batch(
-                dataset.uri, [transaction], base_store_params=base_store_params
-            )
-            dataset = result["dataset"]
-        else:
-            dataset = lance.LanceDataset.commit(
-                dataset.uri, transaction, base_store_params=base_store_params
-            )
+        # Commit the transaction
+        dataset = lance.LanceDataset.commit(
+            dataset.uri, transaction, read_version=dataset.version
+        )
 
         # Verify data
         result = dataset.to_table().to_pandas()
@@ -1319,10 +1301,7 @@ class TestWriteFragmentsWithTargetBases:
             pa.Table.from_pandas(overwrite_data).schema, fragments
         )
         dataset = lance.LanceDataset.commit(
-            dataset.uri,
-            operation,
-            read_version=dataset.version,
-            base_store_params={self.base1_uri: {}, self.base2_uri: {}},
+            dataset.uri, operation, read_version=dataset.version
         )
 
         # Verify data was overwritten (only new data should exist)
@@ -1419,7 +1398,7 @@ class TestDataReplacementWithBases:
         ds.add_bases([DatasetBasePath(self.base1_uri, name="b1", is_dataset_root=True)])
         return lance.write_dataset(
             pa.table({"a": list(range(8, 16))}),
-            ds,
+            self.primary_uri,
             mode="append",
             max_rows_per_file=8,
             target_bases=["b1"],
@@ -1452,6 +1431,7 @@ class TestDataReplacementWithBases:
         base fragment is written into that base and must keep its base_id."""
         ds = self._make_two_base_dataset()
         ds.add_columns(pa.field("b", pa.int32()))
+        ds = lance.dataset(self.primary_uri)
 
         root_name = self._write_bare_file(
             f"{self.primary_uri}/data",
@@ -1472,7 +1452,7 @@ class TestDataReplacementWithBases:
                 ),
             ]
         )
-        ds = lance.LanceDataset.commit(ds, op, read_version=ds.version)
+        ds = lance.LanceDataset.commit(self.primary_uri, op, read_version=ds.version)
 
         frags = ds.get_fragments()
         root_files = {f.path: f.base_id for f in frags[0].data_files()}
@@ -1487,6 +1467,7 @@ class TestDataReplacementWithBases:
         """The replace-existing-file branch must take the new file's base_id."""
         ds = self._make_two_base_dataset()
         ds.add_columns(pa.field("b", pa.int32()))
+        ds = lance.dataset(self.primary_uri)
 
         first = self._write_bare_file(
             f"{self.base1_uri}/data",
@@ -1495,7 +1476,7 @@ class TestDataReplacementWithBases:
         op = lance.LanceOperation.DataReplacement(
             [lance.LanceOperation.DataReplacementGroup(1, self._b_data_file(first, 1))]
         )
-        ds = lance.LanceDataset.commit(ds, op, read_version=ds.version)
+        ds = lance.LanceDataset.commit(self.primary_uri, op, read_version=ds.version)
 
         # Replace the same column file again, still in base1.
         second = self._write_bare_file(
@@ -1505,7 +1486,7 @@ class TestDataReplacementWithBases:
         op = lance.LanceOperation.DataReplacement(
             [lance.LanceOperation.DataReplacementGroup(1, self._b_data_file(second, 1))]
         )
-        ds = lance.LanceDataset.commit(ds, op, read_version=ds.version)
+        ds = lance.LanceDataset.commit(self.primary_uri, op, read_version=ds.version)
 
         base_files = {f.path: f.base_id for f in ds.get_fragments()[1].data_files()}
         assert base_files[second] == 1
@@ -1627,10 +1608,8 @@ class TestMergeInsertMultiBase:
         assert list(Path(self.base2_uri).glob("**/*.lance"))
 
         # The routed dataset stays readable from a fresh instance.
-        reloaded = lance.dataset(
-            self.primary_uri, base_store_params={self.base1_uri: {}, self.base2_uri: {}}
-        )
-        assert reloaded.to_table().num_rows == 150
+        reloaded = lance.dataset(self.primary_uri)
+        assert reloaded.count_rows() == 150
 
     def test_merge_insert_with_unknown_target_base(self):
         """Merge insert referencing an unregistered base fails."""

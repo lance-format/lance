@@ -193,7 +193,7 @@ impl<'a> CleanupTask<'a> {
         let snapshot = self
             .dataset
             .table_view()
-            .try_with_manifest_view(Arc::clone(manifest))?;
+            .with_manifest_view(Arc::clone(manifest));
         let mut external_local_dirs = HashMap::new();
         for (&id, base) in &manifest.base_paths {
             if local_owner && !used_bases.contains(id) {
