@@ -614,6 +614,15 @@ mod tests {
                 ..Default::default()
             },
         )]);
+        // The registry holds weak references, so keep the in-memory base alive
+        // across the write and reopen.
+        let (_base_store, _) = ObjectStore::from_uri_and_params(
+            session.store_registry(),
+            base_uri,
+            &base_store_params[base_uri],
+        )
+        .await
+        .unwrap();
         let batch = record_batch!(("id", Int32, [1])).unwrap();
         let dataset = InsertBuilder::new(uri.as_str())
             .with_params(&WriteParams {
