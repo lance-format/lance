@@ -394,7 +394,18 @@ impl<'a> InsertBuilder<'a> {
             reject_staged_non_reusable_create(&context)?;
         }
 
-        let existing_base_paths = context.dest.table().map(|ds| &ds.manifest.base_paths);
+        let destination = context.dest.table();
+        let existing_base_paths = destination.map(|ds| &ds.manifest.base_paths);
+        // Resolve targets in the destination's registry when the writer did
+        // not supply a session. A fresh registry owns different memory files.
+        if let Some(table) = destination
+            && context.params.session.is_none()
+            && (context.params.target_bases.is_some()
+                || context.params.target_base_names_or_paths.is_some()
+                || context.params.target_all_bases.is_some())
+        {
+            context.params.session = Some(table.session());
+        }
         let mut target_base_info = validate_and_resolve_target_bases_with_primary(
             &mut context.params,
             existing_base_paths,
@@ -405,20 +416,12 @@ impl<'a> InsertBuilder<'a> {
         .await?;
 
         if let Some(targets) = &mut target_base_info {
-            // Resolve memory targets against the same grants as the committed
-            // snapshot. A writer can replace an inherited grant for a base.
-            if let CommitDestination::Table(table) = &mut context.dest
-                && let Some(bindings) = &context.params.base_store_params
-                && targets
-                    .iter()
-                    .any(|target| target.object_store.is_ephemeral_memory())
-            {
-                Arc::make_mut(table)
-                    .state
-                    .merge_base_store_params(bindings.clone());
-            }
-            TargetBaseInfo::bind_memory_stores(targets, context.dest.table().map(Table::view))
-                .await?;
+            TargetBaseInfo::bind_memory_stores(
+                targets,
+                destination.map(Table::view),
+                Some(&context.params),
+            )
+            .await?;
         }
 
         if self.preassigned_data_file_name.is_some() && target_base_info.is_some() {

@@ -19,6 +19,7 @@ use futures::TryStreamExt;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datafusion::utils::reader_to_stream;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
+use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_table::format::BasePath;
 
 #[tokio::test]
@@ -262,6 +263,147 @@ async fn test_add_bases() {
     );
 }
 
+const MEMORY_BASE: &str = "memory:///secondary";
+
+fn static_params(options: HashMap<String, String>) -> ObjectStoreParams {
+    ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            options,
+        ))),
+        ..Default::default()
+    }
+}
+
+async fn with_registered_memory_base(
+    options: Option<HashMap<String, String>>,
+    target_bases: Option<Vec<u32>>,
+) -> (Dataset, RecordBatch) {
+    let data = record_batch!(("id", Int32, [1, 2])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory:///primary",
+        Some(WriteParams {
+            session: Some(Arc::default()),
+            store_params: options.map(static_params),
+            initial_bases: Some(vec![BasePath::new(1, MEMORY_BASE.into(), None, true)]),
+            target_bases,
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.base_grant_origins()[MEMORY_BASE], Some(1));
+    assert!(dataset.base_storage_options()[MEMORY_BASE].is_empty());
+    (dataset, data)
+}
+
+#[rstest::rstest]
+#[case::default(None)]
+#[case::empty(Some(HashMap::new()))]
+#[case::primary_only(Some(HashMap::from([("primary_option".into(), "value".into())])))]
+#[tokio::test]
+async fn registered_base_first_write_reopens(
+    #[case] options: Option<HashMap<String, String>>,
+    #[values(
+        "append",
+        "staged",
+        "merge",
+        "override_append",
+        "override_staged",
+        "scoped_staged",
+        "default_staged",
+        "exact_over_scoped"
+    )]
+    write: &str,
+) {
+    let (dataset, _) = with_registered_memory_base(options, None).await;
+    let dataset = Arc::new(dataset);
+    let session = dataset.session();
+    let primary = dataset.store_params().cloned().unwrap_or_default();
+    let next = record_batch!(("id", Int32, [3, 4])).unwrap();
+    let explicit = !matches!(write, "append" | "staged" | "merge");
+    let bindings = explicit.then(|| HashMap::from([(MEMORY_BASE.into(), primary.clone())]));
+    let mut params = WriteParams {
+        mode: WriteMode::Append,
+        target_bases: Some(vec![1]),
+        session: Some(session.clone()),
+        ..Default::default()
+    };
+    match write {
+        "default_staged" => params.store_params = Some(primary.clone()),
+        "scoped_staged" => {
+            let scoped = primary
+                .storage_options()
+                .into_iter()
+                .flatten()
+                .map(|(key, value)| (format!("base_1.{key}"), value.clone()))
+                .collect();
+            params.store_params = Some(static_params(scoped));
+        }
+        "exact_over_scoped" => {
+            params.store_params = Some(static_params(HashMap::from([(
+                "base_1.primary_option".into(),
+                "other".into(),
+            )])));
+            params.base_store_params = bindings.clone();
+            // Inherit the destination session when the caller supplies none.
+            params.session = None;
+        }
+        _ => params.base_store_params = bindings.clone(),
+    }
+    let insert = InsertBuilder::new(dataset.clone()).with_params(&params);
+    let committed = match write {
+        "append" | "override_append" => Arc::new(insert.execute(vec![next]).await.unwrap()),
+        "merge" => {
+            let schema = next.schema();
+            let reader = RecordBatchIterator::new([Ok(next)], schema);
+            let (result, _) = MergeInsertBuilder::try_new(dataset, vec!["id".into()])
+                .unwrap()
+                .when_not_matched(WhenNotMatched::InsertAll)
+                .target_bases(vec![1])
+                .try_build()
+                .unwrap()
+                .execute(reader_to_stream(Box::new(reader)))
+                .await
+                .unwrap();
+            result
+        }
+        _ => {
+            let txn = insert.execute_uncommitted(vec![next]).await.unwrap();
+            Arc::new(
+                CommitBuilder::new(dataset)
+                    .with_base_store_params(bindings)
+                    .execute(txn)
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+    // The first scan must not depend on the writer's cached store or files.
+    let reopened = DatasetBuilder::from_uri("memory:///primary")
+        .with_session(session)
+        .with_store_params(primary.clone())
+        .with_base_store_params(
+            MEMORY_BASE,
+            if explicit {
+                primary
+            } else {
+                ObjectStoreParams::default()
+            },
+        )
+        .load()
+        .await
+        .unwrap();
+    let expected = record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+    assert_eq!(
+        committed.base_grant_origins().contains_key(MEMORY_BASE),
+        !explicit
+    );
+    assert_eq!(reopened.scan().try_into_batch().await.unwrap(), expected);
+    assert_eq!(committed.scan().try_into_batch().await.unwrap(), expected);
+}
+
 #[rstest::rstest]
 #[case::default(None)]
 #[case::empty(Some(HashMap::new()))]
@@ -271,11 +413,6 @@ async fn registered_base_reads_from_the_writer_store(
     #[case] options: Option<HashMap<String, String>>,
     #[values(
         "append",
-        "first_append",
-        "staged",
-        "override_append",
-        "override_staged",
-        "merge",
         "block_size",
         "add_base",
         "policy",
@@ -285,95 +422,7 @@ async fn registered_base_reads_from_the_writer_store(
     )]
     change: &str,
 ) {
-    use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
-
-    let data = record_batch!(("id", Int32, [1, 2])).unwrap();
-    let base = "memory:///secondary";
-    let session = Arc::new(crate::session::Session::default());
-    let explicit = matches!(change, "override_append" | "override_staged");
-    let first_use = explicit || matches!(change, "first_append" | "staged" | "merge");
-    let mut dataset = Dataset::write(
-        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
-        "memory:///primary",
-        Some(WriteParams {
-            session: Some(session.clone()),
-            store_params: options.map(|options| ObjectStoreParams {
-                storage_options_accessor: Some(Arc::new(
-                    StorageOptionsAccessor::with_static_options(options),
-                )),
-                ..Default::default()
-            }),
-            initial_bases: Some(vec![BasePath::new(1, base.into(), None, true)]),
-            target_bases: (!first_use).then(|| vec![1]),
-            max_rows_per_file: 1,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(dataset.base_grant_origins()[base], Some(1));
-    assert!(dataset.base_storage_options()[base].is_empty());
-    if first_use {
-        // The first write must be readable without the writer's store map.
-        let dataset = Arc::new(dataset);
-        let next = record_batch!(("id", Int32, [3, 4])).unwrap();
-        let primary = dataset.store_params().cloned().unwrap_or_default();
-        let bindings = explicit.then(|| HashMap::from([(base.into(), primary.clone())]));
-        let params = WriteParams {
-            mode: WriteMode::Append,
-            target_bases: Some(vec![1]),
-            session: Some(session.clone()),
-            base_store_params: bindings.clone(),
-            ..Default::default()
-        };
-        let insert = InsertBuilder::new(dataset.clone()).with_params(&params);
-        let committed = match change {
-            "staged" | "override_staged" => {
-                let txn = insert.execute_uncommitted(vec![next]).await.unwrap();
-                Arc::new(
-                    CommitBuilder::new(dataset)
-                        .with_base_store_params(bindings)
-                        .execute(txn)
-                        .await
-                        .unwrap(),
-                )
-            }
-            "merge" => {
-                let reader = RecordBatchIterator::new([Ok(next)], data.schema());
-                let (result, _) = MergeInsertBuilder::try_new(dataset, vec!["id".into()])
-                    .unwrap()
-                    .when_not_matched(WhenNotMatched::InsertAll)
-                    .target_bases(vec![1])
-                    .try_build()
-                    .unwrap()
-                    .execute(reader_to_stream(Box::new(reader)))
-                    .await
-                    .unwrap();
-                result
-            }
-            _ => Arc::new(insert.execute(vec![next]).await.unwrap()),
-        };
-        let reopened = DatasetBuilder::from_uri("memory:///primary")
-            .with_session(session)
-            .with_store_params(primary.clone())
-            .with_base_store_params(
-                base,
-                if explicit {
-                    primary
-                } else {
-                    ObjectStoreParams::default()
-                },
-            )
-            .load()
-            .await
-            .unwrap();
-        let expected = record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
-        assert_eq!(committed.base_grant_origins().contains_key(base), !explicit);
-        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), expected);
-        assert_eq!(committed.scan().try_into_batch().await.unwrap(), expected);
-        return;
-    }
+    let (mut dataset, data) = with_registered_memory_base(options, Some(vec![1])).await;
     let expected = record_batch!(("id", Int32, [1, 2, 1, 2])).unwrap();
     dataset
         .append(

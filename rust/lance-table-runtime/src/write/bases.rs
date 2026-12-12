@@ -483,22 +483,42 @@ pub struct TargetBaseInfo {
 }
 
 impl TargetBaseInfo {
-    /// Keep a registered memory base alive on the destination before writing.
-    /// Staged writes return only a transaction and may never run the writer's
-    /// commit hook. The destination's store also owns any earlier fragments.
+    /// Reuse the destination's live memory files only for implicit targets.
+    /// An explicit writer has already selected its backend using the exact,
+    /// base-scoped or shared options. A staged commit may supply its own grant.
     #[doc(hidden)]
     pub async fn bind_memory_stores(
         targets: &mut [Self],
         destination: Option<TableView<'_>>,
+        writer: Option<&WriteParams>,
     ) -> Result<()> {
         for target in targets {
             if target.base_id == PRIMARY_BASE_ID || !target.object_store.is_ephemeral_memory() {
                 continue;
             }
-            let store = match &destination {
-                Some(table) => table.object_store(Some(target.base_id)).await?,
-                None => target.object_store.clone(),
-            };
+            let mut store = target.object_store.clone();
+            if let Some(table) = &destination {
+                let base = table
+                    .manifest
+                    .base_paths
+                    .get(&target.base_id)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Target base ID {} not found in destination",
+                            target.base_id
+                        ))
+                    })?;
+                let explicit = writer.is_some_and(|params| {
+                    params.store_params.is_some()
+                        || params
+                            .base_store_params
+                            .as_ref()
+                            .is_some_and(|bindings| bindings.contains_key(&base.path))
+                });
+                if !explicit {
+                    store = table.object_store(Some(target.base_id)).await?;
+                }
+            }
             target.object_store = store.scoped_to(&target.base_dir)?;
         }
         Ok(())
