@@ -176,6 +176,13 @@ def test_kmeans_transform_sliced_fixed_size_list():
     assert torch.equal(kmeans.transform(fsl.slice(4, 3)), expected)
 
 
+def test_kmeans_rejects_unsupported_initialization():
+    data = torch.tensor([[0.0], [1.0]])
+    model = KMeans(2, init="kmeans++", max_iters=1, device="cpu")
+    with pytest.raises(ValueError, match=r"kmeans\+\+.*random"):
+        model.fit(data)
+
+
 def test_kmeans_random_init_is_seeded():
     data = torch.arange(64 * 4, dtype=torch.float32).reshape(64, 4)
 
