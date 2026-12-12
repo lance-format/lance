@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::future::Abortable;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt, future};
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
@@ -278,8 +279,23 @@ struct StoreState {
 struct StreamState {
     // Taken out while a `next` runs, which is how a second concurrent `next` is detected.
     stream: Mutex<Option<BoxStream<'static, object_store::Result<Bytes>>>>,
+    // Aborts the latest `next`. A running `next` owns the stream, so releasing the stream has to
+    // abort it to cancel the rest of the body.
+    next_abort: Mutex<Option<future::AbortHandle>>,
     handle: Handle,
     _runtime: Arc<RuntimeHolder>,
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        let next_abort = self
+            .next_abort
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(abort) = next_abort.take() {
+            abort.abort();
+        }
+    }
 }
 
 /// Clone the `Arc` that `data` came from, leaving the reference `data` holds in place.
@@ -808,7 +824,21 @@ async fn get_object(
     runtime: Weak<RuntimeHolder>,
 ) -> Result<GetValue, ExportError> {
     let is_head = options.head;
+    let version = options.version.clone();
     let result = store.get_opts(&path, options).await?;
+    // Some stores, such as the local file system and memory, ignore the version. Return only
+    // what the store reports it read, rather than silently serving the latest version.
+    if let Some(version) = version
+        && result.meta.version.as_deref() != Some(version.as_str())
+    {
+        return Err(ExportError::new(
+            ErrorKind::NotSupported,
+            format!(
+                "reading version '{version}' of '{path}': the store read version {:?}",
+                result.meta.version
+            ),
+        ));
+    }
     let meta = result.meta.clone();
     let range = result.range.clone();
     if is_head {
@@ -844,6 +874,7 @@ fn stream_to_ffi(
 ) -> FfiByteStream {
     let state = Arc::new(StreamState {
         stream: Mutex::new(Some(stream)),
+        next_abort: Mutex::new(None),
         handle,
         _runtime: runtime,
     });
@@ -900,7 +931,14 @@ extern "C" fn stream_next(data: *mut c_void, done: FfiChunkCompletion) -> FfiOpe
         };
         let handle = state.handle.clone();
         let weak_state = Arc::downgrade(&state);
-        let operation = async move {
+        // Registered before the task exists, so a `next` started from this one's completion
+        // cannot be overtaken by it.
+        let (abort, registration) = future::AbortHandle::new_pair();
+        *state
+            .next_abort
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(abort);
+        let read = async move {
             let outcome: Result<Option<Bytes>, ExportError> = match stream.next().await {
                 Some(Ok(chunk)) => {
                     // A released stream needs no next chunk; the body is dropped with it.
@@ -917,6 +955,14 @@ extern "C" fn stream_next(data: *mut c_void, done: FfiChunkCompletion) -> FfiOpe
             };
             outcome
         };
+        let operation = Abortable::new(read, registration).map(|outcome| {
+            outcome.unwrap_or_else(|_| {
+                Err(ExportError::new(
+                    ErrorKind::Cancelled,
+                    "the body stream was released",
+                ))
+            })
+        });
         Ok((handle, operation))
     })
 }
@@ -1187,36 +1233,46 @@ async fn list_directory_page(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Poll;
     use std::time::{Duration, Instant};
 
+    use futures::stream;
+    use object_store::local::LocalFileSystem;
     use object_store::memory::InMemory;
     use object_store::{
-        CopyOptions, GetResult, ListResult, MultipartUpload, ObjectStoreExt, PutMultipartOptions,
-        PutOptions, PutPayload, PutResult,
+        CopyOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectStoreExt,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
     use rstest::rstest;
 
     use super::*;
     use crate::abi::{ABI_MAJOR, FfiRange};
 
-    /// A store whose reads delegate to memory, except at `panic`, which panics, and at
-    /// `pending`, which never finishes.
+    /// A store whose reads delegate to memory, except at `panic`, which panics, at `pending`,
+    /// which never finishes, at `pending-body`, whose body streams but never yields a chunk,
+    /// and at `versioned`, which reads any requested version.
     #[derive(Debug, Default)]
     struct ScriptedStore {
         inner: InMemory,
         pending_started: AtomicBool,
         pending_dropped: Arc<AtomicBool>,
+        body_polled: Arc<AtomicBool>,
+        body_dropped: Arc<AtomicBool>,
+    }
+
+    fn wait_until(flag: &AtomicBool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !flag.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "{what} never happened");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     impl ScriptedStore {
         /// Wait until the runtime has started reading `pending`; until then, dropping the
         /// operation would not reach the store at all.
         fn wait_for_pending(&self) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !self.pending_started.load(Ordering::SeqCst) {
-                assert!(Instant::now() < deadline, "the pending read never started");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            wait_until(&self.pending_started, "the pending read");
         }
     }
 
@@ -1265,6 +1321,36 @@ mod tests {
                     self.pending_started.store(true, Ordering::SeqCst);
                     future::pending().await
                 }
+                "pending-body" => {
+                    let dropped = SetOnDrop(self.body_dropped.clone());
+                    let polled = self.body_polled.clone();
+                    let body = stream::poll_fn(move |_| {
+                        let _owned_by_the_body = &dropped;
+                        polled.store(true, Ordering::SeqCst);
+                        Poll::<Option<object_store::Result<Bytes>>>::Pending
+                    });
+                    // Larger than an inline body, so the host receives it as a stream.
+                    let size = INLINE_BODY_LIMIT + 1;
+                    Ok(GetResult {
+                        payload: GetResultPayload::Stream(body.boxed()),
+                        meta: ObjectMeta {
+                            location: location.clone(),
+                            last_modified: Utc::now(),
+                            size,
+                            e_tag: None,
+                            version: None,
+                        },
+                        range: 0..size,
+                        attributes: Default::default(),
+                        extensions: Default::default(),
+                    })
+                }
+                "versioned" => {
+                    let version = options.version.clone();
+                    let mut result = self.inner.get_opts(location, options).await?;
+                    result.meta.version = version;
+                    Ok(result)
+                }
                 _ => self.inner.get_opts(location, options).await,
             }
         }
@@ -1301,7 +1387,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct ScriptedProvider(Arc<ScriptedStore>);
+    struct ScriptedProvider(Arc<dyn ObjectStore>);
 
     #[async_trait]
     impl ExportProvider for ScriptedProvider {
@@ -1319,10 +1405,11 @@ mod tests {
         calls: AtomicUsize,
         store: Mutex<Option<FfiStore>>,
         body: Mutex<Vec<u8>>,
+        rest: Mutex<Option<FfiByteStream>>,
         error: Mutex<Option<(ErrorKind, String)>>,
     }
 
-    // SAFETY: the recorded store is only used by the test thread.
+    // SAFETY: the recorded store and body stream are only used by the test thread.
     unsafe impl Send for Recorder {}
     // SAFETY: as above.
     unsafe impl Sync for Recorder {}
@@ -1389,7 +1476,27 @@ mod tests {
             for index in 0..result.body_len {
                 body.extend(take_buffer(result.body.add(index).read()));
             }
+            if !result.body_rest.data.is_null() {
+                *recorder.rest.lock().unwrap() = Some(result.body_rest);
+            }
             (result.release.unwrap())(result.owner);
+        }
+        record_error(recorder, error);
+    }
+
+    unsafe extern "C" fn record_chunk(
+        ctx: *mut c_void,
+        chunk: *mut FfiBuffer,
+        error: *mut FfiError,
+    ) {
+        let recorder = &*ctx.cast_const().cast::<Recorder>();
+        recorder.calls.fetch_add(1, Ordering::SeqCst);
+        if !chunk.is_null() {
+            recorder
+                .body
+                .lock()
+                .unwrap()
+                .extend(take_buffer(chunk.read()));
         }
         record_error(recorder, error);
     }
@@ -1407,31 +1514,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let backend = Arc::new(ScriptedStore::default());
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .unwrap();
-            let provider =
-                ExportedProvider::new("scripted", ScriptedProvider(backend.clone()), runtime)
-                    .unwrap();
-            let recorder = Arc::new(Recorder::default());
-            let url = "scripted://bucket";
-            let request = FfiOpenStoreRequest {
-                header: FfiHeader::of::<FfiOpenStoreRequest>(),
-                url: FfiStr::new(url),
-                storage_options: ptr::null(),
-                storage_options_len: 0,
-            };
-            let done = FfiOpenStoreCompletion {
-                ctx: ctx(&recorder),
-                complete: Some(record_store),
-            };
-            let ffi = provider.as_ffi();
-            let operation = unsafe { (ffi.open_store.unwrap())(ffi.data, &request, done) };
-            recorder.wait_for(1);
-            release_operation(operation);
-            let store = recorder.store.lock().unwrap().take().unwrap();
+            let (provider, store) = serve(backend.clone());
             Self {
                 provider,
                 store,
@@ -1445,16 +1528,54 @@ mod tests {
             options: &FfiGetOptions,
             recorder: &Arc<Recorder>,
         ) -> FfiOperation {
-            let path = FfiStr {
-                ptr: path.as_ptr(),
-                len: path.len(),
-            };
-            let done = FfiGetCompletion {
-                ctx: ctx(recorder),
-                complete: Some(record_get),
-            };
-            unsafe { (self.store.get.unwrap())(self.store.data, path, options, done) }
+            get(&self.store, path, options, recorder)
         }
+    }
+
+    /// Export `backend` and open a store of it through the interface.
+    fn serve(backend: Arc<dyn ObjectStore>) -> (ExportedProvider, FfiStore) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let provider =
+            ExportedProvider::new("scripted", ScriptedProvider(backend), runtime).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let url = "scripted://bucket";
+        let request = FfiOpenStoreRequest {
+            header: FfiHeader::of::<FfiOpenStoreRequest>(),
+            url: FfiStr::new(url),
+            storage_options: ptr::null(),
+            storage_options_len: 0,
+        };
+        let done = FfiOpenStoreCompletion {
+            ctx: ctx(&recorder),
+            complete: Some(record_store),
+        };
+        let ffi = provider.as_ffi();
+        let operation = unsafe { (ffi.open_store.unwrap())(ffi.data, &request, done) };
+        recorder.wait_for(1);
+        release_operation(operation);
+        let store = recorder.store.lock().unwrap().take().unwrap();
+        (provider, store)
+    }
+
+    fn get(
+        store: &FfiStore,
+        path: &[u8],
+        options: &FfiGetOptions,
+        recorder: &Arc<Recorder>,
+    ) -> FfiOperation {
+        let path = FfiStr {
+            ptr: path.as_ptr(),
+            len: path.len(),
+        };
+        let done = FfiGetCompletion {
+            ctx: ctx(recorder),
+            complete: Some(record_get),
+        };
+        unsafe { (store.get.unwrap())(store.data, path, options, done) }
     }
 
     fn release_operation(operation: FfiOperation) {
@@ -1601,6 +1722,108 @@ mod tests {
         recorder.wait_for(1);
         assert_eq!(recorder.error().unwrap().0, ErrorKind::Cancelled);
         assert!(backend.pending_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_release_cancels_a_pending_next() {
+        let fixture = Fixture::new();
+        let recorder = Arc::new(Recorder::default());
+        let operation = fixture.get(
+            b"pending-body",
+            &get_options(FfiRange::default(), false),
+            &recorder,
+        );
+        recorder.wait_for(1);
+        release_operation(operation);
+        assert_eq!(recorder.error(), None);
+        let rest = recorder.rest.lock().unwrap().take().unwrap();
+
+        let chunks = Arc::new(Recorder::default());
+        let done = FfiChunkCompletion {
+            ctx: ctx(&chunks),
+            complete: Some(record_chunk),
+        };
+        let next = unsafe { (rest.next.unwrap())(rest.data, done) };
+        wait_until(&fixture.backend.body_polled, "polling the body");
+        assert_eq!(chunks.calls.load(Ordering::SeqCst), 0);
+
+        // Release the stream without cancelling the `next`. The provider, store and runtime
+        // stay alive, so only the release can end the read.
+        unsafe { (rest.release.unwrap())(rest.data) };
+        chunks.wait_for(1);
+        assert_eq!(chunks.error().unwrap().0, ErrorKind::Cancelled);
+        assert!(chunks.body.lock().unwrap().is_empty());
+        assert!(fixture.backend.body_dropped.load(Ordering::SeqCst));
+        release_operation(next);
+        unsafe { (fixture.store.release.unwrap())(fixture.store.data) };
+    }
+
+    #[rstest]
+    #[case::memory(false)]
+    #[case::local_file_system(true)]
+    fn test_version_the_store_ignores_is_not_supported(
+        #[case] local: bool,
+        #[values(false, true)] head: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let backend: Arc<dyn ObjectStore> = if local {
+            Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap())
+        } else {
+            Arc::new(InMemory::new())
+        };
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(backend.put(&Path::from("a"), "hello".into()))
+            .unwrap();
+        let (_provider, store) = serve(backend);
+
+        let recorder = Arc::new(Recorder::default());
+        let mut options = get_options(FfiRange::default(), head);
+        options.version = FfiStr::new("1");
+        let operation = get(&store, b"a", &options, &recorder);
+        recorder.wait_for(1);
+        release_operation(operation);
+        let (kind, message) = recorder.error().unwrap();
+        assert_eq!(kind, ErrorKind::NotSupported, "{message}");
+        assert!(message.contains("version '1'"), "{message}");
+        assert!(recorder.body.lock().unwrap().is_empty());
+
+        // The same read without a version succeeds.
+        let recorder = Arc::new(Recorder::default());
+        let operation = get(
+            &store,
+            b"a",
+            &get_options(FfiRange::default(), head),
+            &recorder,
+        );
+        recorder.wait_for(1);
+        release_operation(operation);
+        assert_eq!(recorder.error(), None);
+        let expected: &[u8] = if head { b"" } else { b"hello" };
+        assert_eq!(recorder.body.lock().unwrap().as_slice(), expected);
+        unsafe { (store.release.unwrap())(store.data) };
+    }
+
+    #[test]
+    fn test_version_the_store_reads_succeeds() {
+        let fixture = Fixture::new();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(
+                fixture
+                    .backend
+                    .put(&Path::from("versioned"), "hello".into()),
+            )
+            .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let mut options = get_options(FfiRange::default(), false);
+        options.version = FfiStr::new("7");
+        let operation = fixture.get(b"versioned", &options, &recorder);
+        recorder.wait_for(1);
+        release_operation(operation);
+        assert_eq!(recorder.error(), None);
+        assert_eq!(recorder.body.lock().unwrap().as_slice(), b"hello");
+        unsafe { (fixture.store.release.unwrap())(fixture.store.data) };
     }
 
     #[rstest]

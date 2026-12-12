@@ -117,6 +117,15 @@ impl ForeignProvider {
     ///
     /// `provider` is null or points to an [`FfiProvider`] that follows the interface contract
     /// and stays valid for the duration of this call.
+    ///
+    /// The code of the library the provider comes from must stay loaded for as long as anything
+    /// derived from it can still call into it, which outlives this value: stores opened through
+    /// it, body streams, running operations and their completions, every [`bytes::Bytes`] read
+    /// through it (each frees its memory with the provider's code when dropped), and the
+    /// provider's own background work, such as a runtime still shutting down after its last
+    /// reference is released. The interface does not signal when all of that has finished, so
+    /// unless the loader can prove it by other means, it should keep the library loaded until
+    /// the process exits.
     pub unsafe fn import(provider: *const FfiProvider) -> Result<Self> {
         let ffi = read_versioned(provider).map_err(|error| {
             Error::invalid_input(format!("cannot import object store provider: {error}"))

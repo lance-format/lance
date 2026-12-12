@@ -515,7 +515,9 @@ pub struct FfiGetOptions {
     pub if_modified_since: FfiOptionalTimestamp,
     /// Succeed only if not modified after this time.
     pub if_unmodified_since: FfiOptionalTimestamp,
-    /// Read this version instead of the latest.
+    /// Read this version instead of the latest. The result's `meta.version` must name it: a
+    /// store that cannot confirm it read this version fails with [`ErrorKind::NotSupported`]
+    /// rather than return another version.
     pub version: FfiStr,
     /// Nonzero: return metadata only, with no body.
     pub head: u8,
@@ -525,7 +527,8 @@ pub struct FfiGetOptions {
 ///
 /// `data == null` means there is no stream. Otherwise the host calls `next` at most once at a
 /// time until it receives end of stream or an error, and calls `release` exactly once, which
-/// cancels the rest of the body if it has not been read.
+/// cancels the rest of the body if it has not been read. A `next` still running when the stream
+/// is released completes with [`ErrorKind::Cancelled`] unless its chunk is already on its way.
 #[repr(C)]
 #[derive(Debug)]
 pub struct FfiByteStream {
