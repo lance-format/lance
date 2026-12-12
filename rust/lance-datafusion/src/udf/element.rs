@@ -40,6 +40,9 @@
 //! `count_elements(list, 'predicate')` returns how many elements satisfy the
 //! predicate (0 for the empty list, NULL for a NULL list).
 //!
+//! `find_element(list, 'predicate')` returns the first element whose predicate
+//! is TRUE, or NULL when the list is NULL or no element matches.
+//!
 //! `filter_elements(list, 'predicate')` uses the same predicate rules, returning
 //! only elements for which it is TRUE, in their original order. NULL lists stay
 //! NULL; empty lists stay empty. List and LargeList preserve their item field;
@@ -52,8 +55,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use arrow::compute::{cast, filter, is_null, nullif};
-use arrow_array::builder::{BooleanBuilder, Int64Builder};
+use arrow::compute::{cast, filter, is_null, nullif, take};
+use arrow_array::builder::{BooleanBuilder, Int64Builder, UInt64Builder};
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, GenericListArray, Int64Array, OffsetSizeTrait, RecordBatch,
@@ -85,6 +88,8 @@ const FILTER_ELEMENTS: &str = "filter_elements";
 const ALL_ELEMENTS: &str = "all_elements";
 
 const COUNT_ELEMENTS: &str = "count_elements";
+
+const FIND_ELEMENT: &str = "find_element";
 
 /// Compiled predicates kept per process; the cache is cleared when it is full.
 const MAX_COMPILED: usize = 1024;
@@ -669,6 +674,148 @@ pub(super) fn count_elements_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(CountElements::default())
 }
 
+/// Return the first element of `list` whose predicate is TRUE, per list.
+fn find_element<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> DFResult<ArrayRef> {
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let mut elements = list.values().slice(start, end - start);
+    // NULL lists may retain values on which a fallible predicate would fail.
+    let has_hidden_values = list.null_count() > 0
+        && (0..list.len()).any(|row| list.is_null(row) && offsets[row] != offsets[row + 1]);
+    if has_hidden_values {
+        let mut visible = BooleanBuilder::with_capacity(end - start);
+        for row in 0..list.len() {
+            visible.append_n(
+                offsets[row + 1].as_usize() - offsets[row].as_usize(),
+                list.is_valid(row),
+            );
+        }
+        elements = filter(&elements, &visible.finish())?;
+    }
+    let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
+    // One index per row: the first TRUE element's position within `elements`,
+    // or NULL when the list is NULL or no element matches.
+    let mut indices = UInt64Builder::with_capacity(list.len());
+    let mut position = 0;
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            indices.append_null();
+            continue;
+        }
+        let length = offsets[row + 1].as_usize() - offsets[row].as_usize();
+        let last = position + length;
+        let mut found = None;
+        for element in position..last {
+            if matched.is_valid(element) && matched.value(element) {
+                found = Some(element as u64);
+                break;
+            }
+        }
+        match found {
+            Some(index) => indices.append_value(index),
+            None => indices.append_null(),
+        }
+        position = last;
+    }
+    // A NULL struct can match TRUE or IS NULL. Preserve first-match order,
+    // but mask its children (including nested structs) before field access.
+    with_nulls_pushed_down(&take(&elements, &indices.finish(), None)?, None)
+}
+
+/// `find_element(list, predicate)`; the first element whose predicate is TRUE,
+/// or NULL when the list is NULL or no element matches.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FindElement {
+    signature: Signature,
+}
+
+impl Default for FindElement {
+    fn default() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for FindElement {
+    fn name(&self) -> &str {
+        FIND_ELEMENT
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        let [list, predicate] = arg_types else {
+            return plan_err!("{FIND_ELEMENT} takes (list<struct>, predicate string)");
+        };
+        if let Err(err) = element_schema(list, FIND_ELEMENT) {
+            return plan_err!("{err}");
+        }
+        if !matches!(
+            predicate,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return plan_err!(
+                "{FIND_ELEMENT}: the predicate must be a string literal, got {predicate}"
+            );
+        }
+        match list {
+            DataType::List(item) | DataType::LargeList(item) => Ok(item.data_type().clone()),
+            other => plan_err!("{FIND_ELEMENT}: needs a list<struct> column, got {other}"),
+        }
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        let [list, predicate] = args.arg_fields else {
+            return plan_err!("{FIND_ELEMENT} takes (list<struct>, predicate string)");
+        };
+        let return_type =
+            self.return_type(&[list.data_type().clone(), predicate.data_type().clone()])?;
+        if let Some(Some(literal)) = args.scalar_arguments.get(1) {
+            let Some(predicate) = predicate_str(literal) else {
+                return plan_err!(
+                    "{FIND_ELEMENT}: the predicate must be a non-null string literal"
+                );
+            };
+            compile(predicate, list.data_type(), FIND_ELEMENT).map_err(DataFusionError::from)?;
+        }
+        Ok(Arc::new(Field::new(FIND_ELEMENT, return_type, true)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let [list, predicate] = args.args.as_slice() else {
+            return exec_err!("{FIND_ELEMENT} takes (list<struct>, predicate string)");
+        };
+        let ColumnarValue::Scalar(predicate) = predicate else {
+            return exec_err!("{FIND_ELEMENT}: the predicate must be a non-null string literal");
+        };
+        let Some(predicate) = predicate_str(predicate) else {
+            return exec_err!("{FIND_ELEMENT}: the predicate must be a non-null string literal");
+        };
+        let list = list.to_array(args.number_rows)?;
+        let (schema, physical) =
+            compile(predicate, list.data_type(), FIND_ELEMENT).map_err(DataFusionError::from)?;
+        let result = match list.data_type() {
+            DataType::List(_) => find_element(list.as_list::<i32>(), &schema, &physical)?,
+            DataType::LargeList(_) => find_element(list.as_list::<i64>(), &schema, &physical)?,
+            other => return exec_err!("{FIND_ELEMENT} needs a list<struct> column, got {other}"),
+        };
+        Ok(ColumnarValue::Array(result))
+    }
+}
+
+/// The `find_element` function, registered by [`super::register_functions`].
+pub(super) fn find_element_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(FindElement::default())
+}
+
 /// Filtering changes the length of each row, so fixed-size lists return List.
 fn filtered_list_type(list: &DataType) -> DataType {
     match list {
@@ -825,7 +972,7 @@ mod tests {
 
     use arrow::compute::cast;
     use arrow_array::{Float32Array, Int32Array, ListArray, StringArray};
-    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer};
     use arrow_schema::Fields;
     use rstest::rstest;
 
@@ -1281,11 +1428,12 @@ mod tests {
     #[case::empty_batch(2, 0, true)]
     #[case::visible_only(3, 1, true)]
     #[case::visible_invalid(1, 1, false)]
-    fn test_count_elements_hidden_values(
+    fn test_count_and_find_elements_hidden_values(
         #[case] offset: usize,
         #[case] length: usize,
         #[case] is_hidden: bool,
         #[values(false, true)] is_large: bool,
+        #[values(false, true)] is_find: bool,
     ) {
         let elements = Arc::new(StructArray::from(vec![(
             Arc::new(Field::new("value", DataType::Utf8, false)),
@@ -1313,9 +1461,21 @@ mod tests {
         let input = RecordBatch::try_from_iter(vec![("items", list)])
             .unwrap()
             .slice(offset, length);
-        let expected =
-            Int64Array::from(vec![Some(1), None, Some(0), Some(2)]).slice(offset, length);
-        let result = evaluate_projection(&input, "count_elements(items, 'CAST(value AS INT) > 0')");
+        let (sql, baseline, expected): (&str, &str, ArrayRef) = if is_find {
+            (
+                "get_field(find_element(items, 'CAST(value AS INT) > 0'), 'value')",
+                "get_field(array_element(filter_elements(items, 'CAST(value AS INT) > 0'), 1), 'value')",
+                Arc::new(StringArray::from(vec![Some("1"), None, None, Some("2")])),
+            )
+        } else {
+            (
+                "count_elements(items, 'CAST(value AS INT) > 0')",
+                "CAST(array_length(filter_elements(items, 'CAST(value AS INT) > 0')) AS BIGINT)",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(0), Some(2)])),
+            )
+        };
+        let expected = expected.slice(offset, length);
+        let result = evaluate_projection(&input, sql);
         if !is_hidden {
             let error = result.unwrap_err();
             assert!(matches!(error, Error::Arrow { .. }), "{error:?}");
@@ -1326,13 +1486,136 @@ mod tests {
             return;
         }
         let result = result.unwrap();
-        assert_eq!(result.as_ref(), &expected);
-        let filtered = evaluate_projection(
+        assert_eq!(result.as_ref(), expected.as_ref());
+        let filtered = evaluate_projection(&input, baseline).unwrap();
+        assert_eq!(result.as_ref(), filtered.as_ref());
+    }
+
+    const Q_FIND: &str = "find_element(detections, 'label = ''car'' AND confidence > 0.9')";
+
+    #[rstest]
+    #[case::constant("TRUE")]
+    #[case::null_field("label IS NULL")]
+    fn test_find_element_null_first_match(
+        #[case] predicate: &str,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] sliced: bool,
+    ) {
+        let input = batch(
+            &[
+                (1, Some(vec![person(0.9, 1.0)])),
+                (1, Some(vec![None, car(0.9, 2.0)])),
+                (1, Some(vec![None, Some((None, Some(0.9), Some(3.0)))])),
+            ],
+            is_large,
+        );
+        let input = if sliced { input.slice(1, 2) } else { input };
+        let found =
+            evaluate_projection(&input, &format!("find_element(detections, '{predicate}')"))
+                .unwrap();
+        // A matching NULL must stop the search, even if a later element matches.
+        for row in input.num_rows() - 2..input.num_rows() {
+            assert!(found.is_null(row));
+        }
+        let labels = evaluate_projection(
             &input,
-            "CAST(array_length(filter_elements(items, 'CAST(value AS INT) > 0')) AS BIGINT)",
+            &format!("get_field(find_element(detections, '{predicate}'), 'label')"),
         )
         .unwrap();
-        assert_eq!(result.as_ref(), filtered.as_ref());
+        let expected = if sliced {
+            vec![None, None]
+        } else {
+            vec![(predicate == "TRUE").then_some("person"), None, None]
+        };
+        assert_eq!(labels.as_ref(), &StringArray::from(expected));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_find_element_large_list_wide_indices() {
+        let boundary = 1_usize << 32;
+        // Packed booleans exercise a real position beyond u32 without wide values.
+        let mut bits = BooleanBufferBuilder::new(boundary + 1);
+        bits.append_n(boundary, false);
+        bits.append(true);
+        let values = StructArray::from(vec![(
+            Arc::new(Field::new("flag", DataType::Boolean, false)),
+            Arc::new(BooleanArray::new(bits.finish(), None)) as ArrayRef,
+        )]);
+        let item = Arc::new(Field::new("item", values.data_type().clone(), false));
+        let list = GenericListArray::<i64>::new(
+            item,
+            OffsetBuffer::new(vec![0, boundary as i64, boundary as i64 + 1].into()),
+            Arc::new(values),
+            None,
+        );
+        let input =
+            RecordBatch::try_from_iter(vec![("items", Arc::new(list) as ArrayRef)]).unwrap();
+        let result =
+            evaluate_projection(&input, "get_field(find_element(items, 'TRUE'), 'flag')").unwrap();
+        assert_eq!(result.as_ref(), &BooleanArray::from(vec![false, true]));
+    }
+
+    #[rstest]
+    #[case::list(false)]
+    #[case::large_list(true)]
+    fn test_find_element_semantics(#[case] is_large: bool) {
+        let input = batch(&rows(), is_large);
+        let expected: ArrayRef = Arc::new(
+            StructArray::try_new(
+                fields(),
+                vec![
+                    Arc::new(StringArray::from(vec![
+                        None,
+                        Some("car"),
+                        None,
+                        None,
+                        Some("car"),
+                        None,
+                        None,
+                        None,
+                        Some("car"),
+                    ])) as ArrayRef,
+                    Arc::new(Float32Array::from(vec![
+                        None,
+                        Some(0.95),
+                        None,
+                        None,
+                        Some(0.95),
+                        None,
+                        None,
+                        None,
+                        Some(0.95),
+                    ])),
+                    Arc::new(Float32Array::from(vec![
+                        None,
+                        Some(500.0),
+                        None,
+                        None,
+                        Some(20000.0),
+                        None,
+                        None,
+                        None,
+                        Some(9999.0),
+                    ])),
+                ],
+                Some(NullBuffer::from(vec![
+                    false, true, false, false, true, false, false, false, true,
+                ])),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            evaluate_projection(&input, Q_FIND).unwrap().as_ref(),
+            expected.as_ref()
+        );
+        // Sliced input offsets need not start at zero.
+        assert_eq!(
+            evaluate_projection(&input.slice(1, 6), Q_FIND)
+                .unwrap()
+                .as_ref(),
+            expected.slice(1, 6).as_ref()
+        );
     }
 
     /// The lambda form plans to the same `any_element` call, so it gets the
@@ -1500,6 +1783,15 @@ mod tests {
         assert_eq!(
             eval("array_any_match(detections, d -> d.details.label = 'car')"),
             BooleanArray::from(vec![N, N, T, F])
+        );
+        let found_labels = evaluate_projection(
+            &batch,
+            "get_field(get_field(find_element(detections, 'TRUE'), 'details'), 'label')",
+        )
+        .unwrap();
+        assert_eq!(
+            found_labels.as_ref(),
+            &StringArray::from(vec![None, None, Some("car"), Some("truck")])
         );
         let filtered = evaluate_projection(
             &batch,
