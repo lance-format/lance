@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::DateTime;
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, strong_etag};
 use lance_select::RowAddrTreeMap;
 use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
 use lance_table::format::{
@@ -797,6 +797,39 @@ pub(super) fn ensure_prepared_on_published(transaction: &Transaction) -> Result<
     Ok(())
 }
 
+/// Refuse to publish on a read version whose manifest was replaced at its
+/// path: the dataset was deleted and recreated at this URI since the read, and
+/// the next version would land in the new one. A write-once handler never
+/// rewrites a manifest, so a changed generation at the same path is another
+/// dataset.
+///
+/// A manifest no longer at its path (pruned, or renamed by a naming-scheme
+/// migration) has nothing to compare against and is not refused.
+async fn ensure_read_manifest_unchanged(read: &Table) -> Result<()> {
+    let location = &read.state.manifest_location;
+    let Some(observed) = location.e_tag.as_deref().filter(|etag| strong_etag(etag)) else {
+        return Ok(());
+    };
+    let current = match object_store::ObjectStoreExt::head(
+        read.state.object_store.inner.as_ref(),
+        &location.path,
+    )
+    .await
+    {
+        Ok(meta) => meta.e_tag,
+        Err(object_store::Error::NotFound { .. }) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    match current.as_deref().filter(|etag| strong_etag(etag)) {
+        Some(current) if current != observed => Err(Error::prerequisite_failed(format!(
+            "the manifest of version {} was replaced since this transaction read it: the \
+             dataset was recreated at this location",
+            location.version
+        ))),
+        _ => Ok(()),
+    }
+}
+
 async fn commit_transaction_inner(
     dataset: &Table,
     object_store: &ObjectStore,
@@ -1210,6 +1243,13 @@ async fn commit_transaction_inner(
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;
+        if reuse_read_location
+            && commit_handler.is_manifest_write_once()
+            && read_version != 0
+            && !matches!(transaction.operation, Operation::Overwrite { .. })
+        {
+            ensure_read_manifest_unchanged(&read_version_dataset).await?;
+        }
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
         let mut submitted = false;
