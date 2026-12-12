@@ -16,6 +16,12 @@ Pages are designed so readers can fetch contiguous row ranges with a small and p
 
 The file layer does not bundle table-level statistics or query-side indices into the base file structure. Those capabilities are defined as separate index formats so they can evolve independently of the core file container.
 
+The file layer is also not involved in computation. Bringing a compute engine into the file reader would introduce significant complexity and be a poor separation of concerns.  However, applying compute to compressed (or partially decoded) data is often desired.
+
+For example, we may be able to look at a dictionary encoded page (or portion of a page), given a filter, and realize quickly (by looking at the dictionary) that the region cannot possibly satisfy the filter. This would allow us to skip the decode entirely.
+
+This can be achieved through various hooks in the decoding process. Compute engines can wire into these hooks to examine data before it is decoded and provide hints to the decoded (such as "you can skip this section"). For example, a pre-filtering hook in dictionary decoding allows for the optimization described in the previous paragraph. Since callers provide these hooks this allows the caller to continue to own computation of the data, while still allowing for efficient decoding.
+
 ### Encodings as Extensions, Not Built-Ins
 
 Most columnar file formats bundle a fixed catalog of encodings directly into the format specification. Adding a new one means changing the spec and updating every reader implementation, which is slow and tends to fragment the ecosystem as readers fall in and out of sync with which encodings they support.

@@ -19,6 +19,7 @@ use lance_core::{
     Error, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD,
     ROW_LAST_UPDATED_AT_VERSION_FIELD, Result,
 };
+use lance_encoding::decoder::ValuePredicate;
 use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
@@ -871,6 +872,37 @@ impl FragmentReader {
             reader.read_all_tasks(batch_size, reader.projection().clone())
         })
         .await
+    }
+
+    /// Returns the row ranges of the pages overlapping `ranges` that may contain a value of
+    /// field `field_id` matching `predicate`. See
+    /// [`lance_file::reader::ProjectedFileReader::rows_that_may_match`].
+    pub async fn rows_that_may_match(
+        &self,
+        field_id: i32,
+        ranges: &[Range<u64>],
+        predicate: &dyn ValuePredicate,
+    ) -> Result<Option<Vec<Range<u64>>>> {
+        // Page values don't include values replaced by overlays.
+        if self
+            .fragment
+            .metadata
+            .overlays
+            .iter()
+            .any(|overlay| overlay.data_file.fields.contains(&field_id))
+        {
+            return Ok(None);
+        }
+        let Some(reader) = self
+            .readers
+            .iter()
+            .find(|reader| reader.projection().field_by_id(field_id).is_some())
+        else {
+            return Ok(None);
+        };
+        reader
+            .rows_that_may_match(field_id, ranges, predicate)
+            .await
     }
 
     // This method is a clone of new_read_impl but returns tasks instead of batches

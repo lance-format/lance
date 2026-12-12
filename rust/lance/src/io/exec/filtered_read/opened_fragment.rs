@@ -50,6 +50,14 @@ impl FragmentOpener {
         // The reader expects sorted ranges and it may be possible to get non-sorted ranges if
         // the row ids are not contiguous
         fragment_read_task.ranges.sort_by_key(|r| r.start);
+        if !fragment_read_task.column_predicates.is_empty() {
+            fragment_read_task.ranges = FilteredReadStream::prune_ranges_by_page_values(
+                &reader,
+                &fragment_read_task.column_predicates,
+                fragment_read_task.ranges,
+            )
+            .await?;
+        }
         if selected_offsets.is_none() {
             reader.observe_widths_for_full_read(&fragment_read_task.ranges);
         }
@@ -125,6 +133,10 @@ impl OpenedFragmentRead {
     }
 
     pub(super) async fn plan_units(&self, scan: &ScanBudget) -> Result<Vec<ReadUnit>> {
+        // Page pruning can leave nothing to read.
+        if self.ranges.is_empty() {
+            return Ok(Vec::new());
+        }
         read_budget::plan_units(&self.reader, &self.ranges, self.batch_size, scan).await
     }
 
@@ -161,6 +173,10 @@ impl OpenedFragmentRead {
         ranges: Vec<Range<u64>>,
         unit_reservation: Option<Arc<UnitReservation>>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
+        // Page pruning can leave nothing to read.
+        if ranges.is_empty() {
+            return Ok(futures::stream::empty().boxed());
+        }
         let dataset = self.dataset.clone();
         let global_metrics = self.global_metrics.clone();
         let fragment_counted = self.fragment_counted.clone();
