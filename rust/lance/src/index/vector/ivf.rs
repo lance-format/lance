@@ -1861,9 +1861,7 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
 ) -> Result<IvfModel> {
     // Checked before supplied centroids skip training, so the request is
     // rejected either way.
-    params
-        .kmeans_algorithm
-        .validate_metric(metric_type, "IVF")?;
+    params.resolve_kmeans_algorithm(metric_type)?;
     let num_partitions = params.num_partitions.unwrap();
     let centroids = params.centroids.clone();
     if let (Some(centroids), false) = (centroids.as_deref(), params.retrain) {
@@ -2044,9 +2042,7 @@ async fn train_ivf_model_from_sample_with_loss(
             metric_type
         )));
     }
-    params
-        .kmeans_algorithm
-        .validate_metric(metric_type, "IVF")?;
+    params.resolve_kmeans_algorithm(metric_type)?;
     if let Some(centroids) = &params.centroids {
         if !params.retrain {
             return Err(Error::invalid_input(
@@ -3616,7 +3612,7 @@ where
     };
     let kmeans_params = KMeansParams::new(centroids, params.max_iters as u32, REDOS, metric_type)
         .with_balance_factor(1.0)
-        .with_hierarchical_node_algorithm(params.kmeans_algorithm.clone())
+        .with_hierarchical_node_algorithm(params.resolve_kmeans_algorithm(metric_type)?)
         .with_on_progress(on_progress);
     let kmeans = lance_index::vector::kmeans::train_kmeans::<T>(
         data,
@@ -7520,7 +7516,7 @@ mod tests {
             .await
             .unwrap();
         let params = IvfBuildParams {
-            kmeans_algorithm: KMeansAlgorithm::EMeans(Default::default()),
+            kmeans_algorithm: Some(KMeansAlgorithm::EMeans(Default::default())),
             ..lloyd
         };
         let error = train_ivf_model_from_sample(sample, MetricType::Dot, &params, noop_progress())
@@ -7568,11 +7564,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::lloyd(KMeansAlgorithm::Lloyd)]
-    #[case::emeans(KMeansAlgorithm::EMeans(Default::default()))]
+    #[case::default(None)]
+    #[case::lloyd(Some(KMeansAlgorithm::Lloyd))]
+    #[case::emeans(Some(KMeansAlgorithm::EMeans(Default::default())))]
     #[tokio::test]
     async fn train_ivf_from_sample_retrains_many_initial_centroids(
-        #[case] kmeans_algorithm: KMeansAlgorithm,
+        #[case] kmeans_algorithm: Option<KMeansAlgorithm>,
     ) {
         // Above 256 partitions, training without seeds would build a hierarchy;
         // supplied seeds must still get exactly one Lloyd update.

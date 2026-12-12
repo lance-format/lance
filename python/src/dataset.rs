@@ -5409,7 +5409,7 @@ fn prepare_vector_index_params(
                     )));
                 }
             };
-            ivf_params.kmeans_algorithm = kmeans_algorithm.clone();
+            ivf_params.kmeans_algorithm = Some(kmeans_algorithm.clone());
             pq_params.kmeans_algorithm = kmeans_algorithm;
         }
 
