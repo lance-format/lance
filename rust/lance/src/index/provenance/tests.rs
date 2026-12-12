@@ -1886,6 +1886,11 @@ async fn test_row_id_move_scan_and_replay_bound_snapshots_across_long_move_chain
         1,
         "replay must evict temporary snapshots and keep only pinned ones"
     );
+    assert!(
+        history.peak_snapshots <= 3,
+        "expected bounded peak snapshot retention across 199-hop chain, got {}",
+        history.peak_snapshots
+    );
 
     // Reusing `history` for a second segment avoids rescanning move operations.
     let op_calls_after_first = table.history.move_op_calls.load(Ordering::Relaxed);
@@ -1995,5 +2000,155 @@ async fn test_prune_stale_segment_coverage_shared_history_isolates_multiple_segm
         segments[1].fragment_bitmap(),
         &live_fragments,
         "vec_b segment must keep fragment 2 when sharing History with vec_a"
+    );
+}
+
+#[tokio::test]
+async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_and_appends() {
+    let arrow_schema = Schema::new(vec![Field::new("val", DataType::Int32, false)]);
+    let lance_schema = LanceSchema::try_from(&arrow_schema).unwrap();
+    let val_field_id = lance_schema.field("val").unwrap().id;
+
+    let initial_count: u64 = 100;
+    let mut manifests = BTreeMap::new();
+    let mut operations = HashMap::new();
+
+    let mut live_frags: BTreeMap<u64, Fragment> = (0..initial_count)
+        .map(|id| {
+            (
+                id,
+                Fragment::with_file_legacy(id, &format!("frag_{id}.lance"), &lance_schema, Some(1)),
+            )
+        })
+        .collect();
+
+    let make_manifest = |version: u64, frags: &BTreeMap<u64, Fragment>| {
+        let mut manifest = Manifest::new(
+            lance_schema.clone(),
+            Arc::new(frags.values().cloned().collect()),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        manifest.version = version;
+        manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+        manifest.reader_feature_flags |= FLAG_STABLE_ROW_IDS;
+        manifest
+    };
+
+    manifests.insert(1, make_manifest(1, &live_frags));
+    let mut next_frag_id = initial_count;
+    let mut version = 1_u64;
+    let mut rewritten_ids = Vec::with_capacity(initial_count as usize);
+
+    // Alternate independent rewrites (each moving one initial fragment into a
+    // surviving output fragment at a distinct version) with appends (non-move
+    // commits), so final validation must check 100 distinct output versions.
+    for old_id in 0..initial_count {
+        // Rewrite commit
+        version += 1;
+        let old_frag = live_frags.remove(&old_id).unwrap();
+        let new_id = next_frag_id;
+        next_frag_id += 1;
+        let new_frag = Fragment::with_file_legacy(
+            new_id,
+            &format!("frag_{new_id}.lance"),
+            &lance_schema,
+            Some(1),
+        );
+        let provisional_new =
+            Fragment::with_file_legacy(0, &format!("frag_{new_id}.lance"), &lance_schema, Some(1));
+        live_frags.insert(new_id, new_frag);
+        rewritten_ids.push(new_id as u32);
+        manifests.insert(version, make_manifest(version, &live_frags));
+        operations.insert(
+            version,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: vec![old_frag],
+                    new_fragments: vec![provisional_new],
+                }],
+                rewritten_indices: Vec::new(),
+                frag_reuse_index: None,
+            },
+        );
+
+        // Interleaved append commit (not in `operations`)
+        version += 1;
+        let append_id = next_frag_id;
+        next_frag_id += 1;
+        live_frags.insert(
+            append_id,
+            Fragment::with_file_legacy(
+                append_id,
+                &format!("frag_{append_id}.lance"),
+                &lance_schema,
+                Some(1),
+            ),
+        );
+        manifests.insert(version, make_manifest(version, &live_frags));
+    }
+
+    // Mutate one surviving rewritten fragment in place at the final version so
+    // grouped final validation also proves per-fragment staleness detection.
+    version += 1;
+    let mutated_id = rewritten_ids[50] as u64;
+    live_frags.insert(
+        mutated_id,
+        Fragment::with_file_legacy(
+            mutated_id,
+            "frag_mutated_in_place.lance",
+            &lance_schema,
+            Some(1),
+        ),
+    );
+    manifests.insert(version, make_manifest(version, &live_frags));
+
+    let table = MemoryTable {
+        history: Arc::new(MemoryHistory {
+            manifests,
+            operations,
+            ..Default::default()
+        }),
+        version,
+    };
+    let mut history = History::new(&table).await.unwrap();
+
+    let segment = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: "row_id_idx".to_string(),
+        fields: vec![val_field_id],
+        dataset_version: 1,
+        fragment_bitmap: Some(RoaringBitmap::from_iter(rewritten_ids.iter().copied())),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        covering_fields: Vec::new(),
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+
+    let fresh = fresh_fragments_in_history(
+        &mut history,
+        &empty_frag_reuse_index(),
+        std::slice::from_ref(&segment),
+    )
+    .await
+    .unwrap();
+
+    let mut expected = RoaringBitmap::from_iter(rewritten_ids);
+    expected.remove(mutated_id as u32);
+    assert_eq!(fresh, expected);
+    assert_eq!(history.snapshots.len(), 1);
+    // Peak snapshots stay bounded during both replay AND grouped final
+    // validation (at most current + build + one active validation/before
+    // snapshot), rather than accumulating all 100 distinct output versions.
+    assert!(
+        history.peak_snapshots <= 3,
+        "expected bounded peak snapshots during replay and final validation, got {}",
+        history.peak_snapshots
     );
 }
