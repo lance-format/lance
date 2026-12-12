@@ -5334,8 +5334,14 @@ async fn test_delete_preserves_sibling_created_during_cleanup() {
     let tree = dataset.table_state.base.clone().join("tree");
     let unlinked = AtomicBool::new(false);
     let done_rx = Mutex::new(done_rx);
-    let has_created_sibling = AtomicBool::new(false);
+    let has_created_sibling = Arc::new(AtomicBool::new(false));
+    let paused = has_created_sibling.clone();
     let mut policy = ProxyObjectStorePolicy::new();
+    // The pause point assumes that `delete` unlinks the ref, lists the
+    // surviving branches, and only then cleans up storage, and that cleanup
+    // starts with a `list` or `delete` under `tree/`. `list_with_delimiter`
+    // does not reach this hook. The assertion after the delete catches a
+    // cleanup that never pauses here.
     policy.set_before_policy(
         "create_during_cleanup",
         Arc::new(move |method, path| {
@@ -5343,12 +5349,10 @@ async fn test_delete_preserves_sibling_created_during_cleanup() {
                 unlinked.store(true, AtomicOrdering::SeqCst);
                 return Ok(());
             }
-            // The first branch storage access after the unlink is cleanup,
-            // which runs after the delete lists the surviving branches.
             if unlinked.load(AtomicOrdering::SeqCst)
                 && matches!(method, "list" | "delete")
                 && path.prefix_matches(&tree)
-                && !has_created_sibling.swap(true, AtomicOrdering::SeqCst)
+                && !paused.swap(true, AtomicOrdering::SeqCst)
             {
                 start_tx.send(()).unwrap();
                 done_rx
@@ -5372,6 +5376,10 @@ async fn test_delete_preserves_sibling_created_during_cleanup() {
     );
 
     dataset.delete_branch("a/b").await.unwrap();
+    assert!(
+        has_created_sibling.load(AtomicOrdering::SeqCst),
+        "cleanup never paused: no `list` or `delete` under tree/ after the ref was unlinked"
+    );
     creator_thread.join().unwrap();
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.keys().collect::<Vec<_>>(), vec!["a/c"]);
