@@ -1295,6 +1295,22 @@ async fn test_batch_knn_indexed_shares_unindexed_vector_reads(#[case] index: Ind
     let mut fixture = single_partition_fixture(index, true).await;
     fixture.append_data_with_range(400, 912).await.unwrap();
     let ds = &fixture.dataset;
+    // RQ can share a fixed probe only when the indexed hits need no exact merge.
+    let (keys, _) = batch_knn_two_queries();
+    let mut scan = ds.scan();
+    scan.nearest("vec", &keys, 4).unwrap().nprobes(1);
+    let mixed = scan.create_plan().await.unwrap();
+    let indexed = scan.fast_search().create_plan().await.unwrap();
+    let shared = matches!(
+        index,
+        IndexType::IvfFlat | IndexType::IvfPq | IndexType::IvfSq
+    );
+    assert_eq!(find_ann_ivf_batch_exec(mixed.as_ref()).is_some(), shared);
+    assert_eq!(
+        find_ann_ivf_batch_exec(indexed.as_ref()).is_some(),
+        shared || index == IndexType::IvfRq
+    );
+
     let file = &ds.fragments().last().unwrap().files[0];
     let file_size = file.file_size_bytes.get().unwrap().get();
     let store = &ds.table_state.object_store;
