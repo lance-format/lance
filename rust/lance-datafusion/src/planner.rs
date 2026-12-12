@@ -79,7 +79,7 @@ fn encode_jsonb(json_str: &str) -> Result<Expr> {
 /// decimal holding exactly its digits. `None` when its digits, counting the
 /// zeros after the decimal point, are more than a 256-bit decimal holds, or
 /// its exponent puts the scale outside `i8`; such a number stays a float.
-fn parse_decimal(number: &str, negative: bool) -> Option<ScalarValue> {
+pub(crate) fn parse_decimal(number: &str, negative: bool) -> Option<ScalarValue> {
     let (mantissa, exponent) = match number.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
         None => (number, 0),
