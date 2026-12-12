@@ -66,6 +66,21 @@ def test_ground_truth(tmp_path: Path):
     np.testing.assert_array_equal(np.stack(expected), gt.cpu().numpy())
 
 
+def test_ground_truth_scans_all_fragments_on_distributed_rank(tmp_path, monkeypatch):
+    data = np.eye(4, dtype=np.float32)
+    vec = pa.FixedSizeListArray.from_arrays(data.ravel(), 4)
+    ds = lance.write_dataset(pa.table({"vec": vec}), tmp_path, max_rows_per_file=2)
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist()
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+
+    # Each query's nearest neighbor is itself, including those on the other shard.
+    ids = ground_truth(ds, "vec", data, k=1, device="cpu")
+    assert ids.flatten().tolist() == row_ids
+
+
 @pytest.mark.gpu
 def test_ground_truth_float64_on_accelerator(tmp_path: Path):
     data = np.random.default_rng(0).standard_normal((256, 8))
