@@ -16,7 +16,9 @@ use lance_namespace::models::{
     ListTableTagsRequest, ListTableVersionsRequest, TableVersion,
 };
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
-use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, VersionTag};
+use lance_table::io::commit::{
+    ManifestLocation, ManifestNamingScheme, VersionTag, VersionTagResolver,
+};
 use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use object_store::{ObjectStore as OSObjectStore, ObjectStoreExt};
@@ -218,7 +220,15 @@ impl LanceNamespaceExternalManifestStore {
 }
 
 #[async_trait]
-impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
+impl VersionTagResolver for LanceNamespaceExternalManifestStore {
+    fn table_identity(&self) -> (String, &[String], &Path) {
+        (
+            self.namespace_client.namespace_id(),
+            &self.table_id,
+            &self.table_root,
+        )
+    }
+
     async fn resolve_version_tags(
         &self,
         table_uri: &str,
@@ -286,7 +296,21 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
                     page_token,
                     ..Default::default()
                 })
-                .await?;
+                .await
+                .map_err(|err| {
+                    let context = || {
+                        format!(
+                            "list_table_tags (listTableTags in Java) failed for table {:?}: {err}",
+                            self.table_id
+                        )
+                    };
+                    match err {
+                        Error::NotSupported { .. } => Error::not_supported(context()),
+                        Error::IO { .. } => Error::io(context()),
+                        // Keep typed namespace errors available for downcasting.
+                        other => other,
+                    }
+                })?;
             for (name, tag) in page.tags {
                 let branch = tag
                     .branch
@@ -344,6 +368,13 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
             }));
         }
         Ok(tags)
+    }
+}
+
+#[async_trait]
+impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        Some(self)
     }
 
     async fn get(&self, base_uri: &str, version: u64) -> Result<String> {

@@ -1247,7 +1247,7 @@ def test_incomplete_managed_tag_inventory(
 
     def catalog_tags(request):
         if failure == "unsupported":
-            raise NotImplementedError("list_table_tags unsupported")
+            raise NotImplementedError("unsupported")
         if request.page_token is None or failure == "cycle":
             return {"tags": {}, "page_token": "more"}
         if failure == "unavailable":
@@ -1256,8 +1256,11 @@ def test_incomplete_managed_tag_inventory(
         return {"tags": {"pin": {"version": version, "manifestSize": 0}}}
 
     monkeypatch.setattr(namespace, "list_table_tags", catalog_tags)
-    with pytest.raises(OSError, match=message):
+    with pytest.raises(OSError, match=message) as exc:
         dataset.cleanup_old_versions(versions=[1], error_if_tagged_old_versions=False)
+    if failure in ("unsupported", "unavailable"):
+        assert "list_table_tags" in str(exc.value)
+        assert "history" in str(exc.value)
     assert lance.dataset(**table, version=1).to_table()["id"].to_pylist() == [1]
 
     monkeypatch.setattr(namespace, "list_table_tags", lambda _: {"tags": {}})

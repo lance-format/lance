@@ -157,6 +157,26 @@ impl TableState {
         }
     }
 
+    /// An override must publish through the same catalog that protects tagged versions.
+    #[doc(hidden)]
+    pub fn resolve_commit_handler(
+        &self,
+        handler: Option<&Arc<dyn CommitHandler>>,
+    ) -> Result<Arc<dyn CommitHandler>> {
+        let handler = handler.unwrap_or(&self.commit_handler);
+        if !Arc::ptr_eq(handler, &self.commit_handler)
+            && let Some(current) = self.commit_handler.version_tag_resolver()
+            && handler
+                .version_tag_resolver()
+                .is_none_or(|other| other.table_identity() != current.table_identity())
+        {
+            return Err(Error::invalid_input(
+                "commit_handler must preserve the managed table's namespace and table identity",
+            ));
+        }
+        Ok(handler.clone())
+    }
+
     /// Replace the session associated with the runtime bindings.
     pub fn set_session(&mut self, session: Arc<TableSession>) {
         self.index_cache = session.index_cache().with_key_prefix(&self.uri);

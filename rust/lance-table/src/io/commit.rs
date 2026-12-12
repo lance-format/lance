@@ -985,6 +985,23 @@ pub enum InitialManifestPublication {
     Published,
 }
 
+/// Catalog responsible for protecting a table's tagged snapshots.
+#[lance_derive::async_trait]
+pub trait VersionTagResolver: Send + Sync {
+    /// Namespace identity, table identifier and storage root used for commits.
+    fn table_identity(&self) -> (String, &[String], &Path);
+
+    /// Combine storage and catalog tags. An incomplete inventory must fail maintenance.
+    async fn resolve_version_tags(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        storage_tags: Vec<VersionTag>,
+    ) -> Result<Vec<VersionTag>>;
+}
+
 /// Handle commits that prevent conflicting writes.
 ///
 /// Commit implementations ensure that if there are multiple concurrent writers
@@ -996,29 +1013,15 @@ pub enum InitialManifestPublication {
 #[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
-    /// Resolve storage and catalog tags to all snapshots a reader can reach on this table.
-    /// A handler with an external authority must fail if it cannot obtain the inventory.
+    /// Catalog that manages tagged versions, if any. Commit decorators must
+    /// forward this method so a write cannot bypass the table's catalog.
     ///
     /// ```
-    /// # use lance_core::Result;
     /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
-    /// # async fn example() -> Result<()> {
-    /// let store = lance_io::object_store::ObjectStore::memory();
-    /// let registry = lance_io::object_store::ObjectStoreRegistry::default();
-    /// let tags = ConditionalPutCommitHandler.resolve_version_tags("memory://table", &store, &registry, None, vec![]).await?;
-    /// assert!(tags.is_empty());
-    /// # Ok(())
-    /// # }
+    /// assert!(ConditionalPutCommitHandler.version_tag_resolver().is_none());
     /// ```
-    async fn resolve_version_tags(
-        &self,
-        _table_uri: &str,
-        _object_store: &ObjectStore,
-        _registry: &ObjectStoreRegistry,
-        _store_params: Option<&ObjectStoreParams>,
-        storage_tags: Vec<VersionTag>,
-    ) -> Result<Vec<VersionTag>> {
-        Ok(storage_tags)
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        None
     }
 
     /// A successful commit returns the generation from the final-path write.

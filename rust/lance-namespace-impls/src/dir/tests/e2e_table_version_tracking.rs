@@ -235,10 +235,14 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
+    use futures::TryStreamExt;
     use lance::Dataset;
     use lance::dataset::builder::DatasetBuilder;
-    use lance::dataset::{WriteMode, WriteParams};
+    use lance::dataset::transaction::Operation;
+    use lance::dataset::{DatasetRuntimeConfig, WriteMode, WriteParams};
     use lance_namespace::models::CreateNamespaceRequest;
+    use lance_table::io::commit::RenameCommitHandler;
+    use std::collections::BTreeSet;
 
     let temp_dir = TempStdDir::default();
     let temp_path = temp_dir.to_str().unwrap();
@@ -294,6 +298,70 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
         1,
         "create_table_version should have been called once during initial write_into_namespace"
     );
+
+    // A storage-only handler would publish v2 without registering it in the catalog.
+    let store = dataset.object_store(None).await.unwrap();
+    let root = dataset.branch_location().path;
+    let files = || {
+        store
+            .inner
+            .list(Some(&root))
+            .map_ok(|file| file.location)
+            .try_collect::<BTreeSet<_>>()
+    };
+    let before = files().await.unwrap();
+    let storage: Option<Arc<dyn CommitHandler>> = Some(Arc::new(RenameCommitHandler));
+    let direct = Dataset::commit(
+        Arc::new(dataset.clone()),
+        Operation::Append { fragments: vec![] },
+        Some(1),
+        None,
+        storage.clone(),
+        dataset.session(),
+        true,
+    )
+    .await;
+    let insert = dataset
+        .append(
+            RecordBatchIterator::new([Ok(batch)], arrow_schema.clone()),
+            Some(WriteParams {
+                commit_handler: storage.clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let reconfigure = |commit_handler| {
+        dataset.reconfigure(DatasetRuntimeConfig {
+            commit_handler,
+            ..Default::default()
+        })
+    };
+    let managed = |id| -> Option<Arc<dyn CommitHandler>> {
+        Some(Arc::new(ExternalManifestCommitHandler {
+            external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
+                ns.clone(),
+                id,
+                root.clone(),
+            )),
+        }))
+    };
+    for error in [
+        direct.unwrap_err(),
+        insert.unwrap_err(),
+        reconfigure(storage).await.unwrap_err(),
+        reconfigure(managed(vec!["other".into()]))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("commit_handler"), "{error}");
+    }
+    assert_eq!(files().await.unwrap(), before);
+    assert_eq!(tracking_ns.create_table_version_calls(), 1);
+    dataset = reconfigure(managed(table_id.clone())).await.unwrap();
 
     // Append data - this should call create_table_version again
     let append_batch = RecordBatch::try_new(
@@ -763,6 +831,7 @@ async fn managed_cleanup_reads_tags_before_cascading() {
     tag.branch = Some("dev".into());
     let page = ListTableTagsResponse::new(HashMap::from([("pin".into(), tag)]));
     *catalog.tag_responses.lock().unwrap() = Some(VecDeque::from([
+        Err(lance_core::Error::not_supported("not implemented")),
         Err(NamespaceError::Internal {
             message: "tag inventory unavailable".into(),
         }
@@ -777,6 +846,13 @@ async fn managed_cleanup_reads_tags_before_cascading() {
             .error_if_tagged_old_versions(false)
             .build(),
     );
+    let unsupported = cleanup.execute().await.unwrap_err();
+    assert!(matches!(
+        unsupported,
+        lance_core::Error::NotSupported { .. }
+    ));
+    assert!(unsupported.to_string().contains("list_table_tags"));
+    assert!(unsupported.to_string().contains(r#"["t"]"#));
     let error = cleanup.execute().await.unwrap_err();
     assert!(
         matches!(error, lance_core::Error::Namespace { .. }),

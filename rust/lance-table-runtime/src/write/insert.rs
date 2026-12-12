@@ -609,10 +609,9 @@ impl<'a> InsertBuilder<'a> {
             CommitDestination::Table(dataset) => (
                 dataset.state.object_store.clone(),
                 dataset.state.base.clone(),
-                params
-                    .commit_handler
-                    .clone()
-                    .unwrap_or_else(|| dataset.state.commit_handler.clone()),
+                dataset
+                    .state
+                    .resolve_commit_handler(params.commit_handler.as_ref())?,
             ),
             CommitDestination::Uri(uri) => {
                 let registry = params

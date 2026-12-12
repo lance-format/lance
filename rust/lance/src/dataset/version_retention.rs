@@ -53,7 +53,6 @@ pub(super) struct RetentionTags {
 
 impl RetentionTags {
     pub(super) async fn resolve(dataset: &Dataset) -> Result<Self> {
-        let root = dataset.branch_location().find_main()?;
         let storage = dataset
             .tags()
             .fetch_tags()
@@ -66,18 +65,22 @@ impl RetentionTags {
                 manifest: None,
             })
             .collect();
-        let resolved = dataset
-            .table_state
-            .commit_handler
-            .resolve_version_tags(
-                &root.uri,
-                &dataset.table_state.object_store,
-                &dataset.session().store_registry(),
-                dataset.table_state.store_params.as_deref(),
-                storage,
-            )
-            .await?;
-        Self::from_tags(&dataset.table_state.object_store, resolved).await
+        let state = &dataset.table_state;
+        let resolved = match state.commit_handler.version_tag_resolver() {
+            Some(catalog) => {
+                catalog
+                    .resolve_version_tags(
+                        &dataset.branch_location().find_main()?.uri,
+                        &state.object_store,
+                        &dataset.session().store_registry(),
+                        state.store_params.as_deref(),
+                        storage,
+                    )
+                    .await?
+            }
+            None => storage,
+        };
+        Self::from_tags(&state.object_store, resolved).await
     }
 
     async fn from_tags(store: &ObjectStore, resolved: Vec<VersionTag>) -> Result<Self> {
