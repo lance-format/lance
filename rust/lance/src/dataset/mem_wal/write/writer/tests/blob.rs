@@ -401,7 +401,7 @@ async fn test_blob_v2_keeps_field_ids_through_put_and_flush(
     }
     writer.close().await.unwrap();
 
-    let manifest = ShardManifestStore::new(store.clone(), &base_path, "", config.shard_id, 2)
+    let manifest = ShardManifestStore::new_adaptive(store.clone(), &base_path, "", config.shard_id)
         .latest()
         .await
         .unwrap()
@@ -646,7 +646,7 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
     );
 
     writer.close().await.unwrap();
-    let manifest = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 10)
+    let manifest = ShardManifestStore::new_adaptive(store.clone(), &base_path, "", shard_id)
         .latest()
         .await
         .unwrap()

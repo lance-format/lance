@@ -1133,6 +1133,7 @@ async fn build_scalar_index(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::dataset::WriteParams;

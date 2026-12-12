@@ -28,7 +28,6 @@ async fn test_memtable_stats_frozen_count_outlives_frozen_bytes() {
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 1024, // small enough to freeze within the loop below
         frozen_memtable_grace: Duration::from_secs(600),
-        manifest_scan_batch_size: 2,
         ..Default::default()
     };
 
