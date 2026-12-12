@@ -721,7 +721,7 @@ impl InvertedIndexPlugin {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
-        let index_version = Self::ascii_folding_policy_index_version(&params)
+        let index_version = Self::preserving_folding_index_version(&params)
             .unwrap_or(INVERTED_ROW_ADDR_DOMAIN_VERSION);
         Self::train_inverted_index_at_version(
             data,
@@ -735,18 +735,19 @@ impl InvertedIndexPlugin {
     }
 
     /// The version a segment trained with `params` must be committed at
-    /// because of its ASCII folding policy, or `None` when the policy is the
-    /// historical one and the usual version rules apply.
+    /// because it folds with the preserving algorithm, or `None` when it
+    /// folds with the historical one and the usual version rules apply.
     ///
-    /// A segment that records a non-historical policy is committed at
-    /// [`INVERTED_ASCII_FOLDING_POLICY_VERSION`], which readers that do not
-    /// know the policy do not support, so they skip it rather than fold query
-    /// text differently from the indexed text. It is always in the
+    /// The format version is the only record of the algorithm: a segment that
+    /// folds with [`AsciiFoldingPolicy::PreserveNonAscii`] is committed at
+    /// [`INVERTED_PRESERVING_FOLDING_VERSION`], which readers that do not
+    /// know the algorithm do not support, so they skip it rather than fold
+    /// query text differently from the indexed text. It is always in the
     /// row-address domain.
-    pub fn ascii_folding_policy_index_version(params: &InvertedIndexParams) -> Option<u32> {
+    pub fn preserving_folding_index_version(params: &InvertedIndexParams) -> Option<u32> {
         params
-            .records_ascii_folding_policy()
-            .map(|_| INVERTED_ASCII_FOLDING_POLICY_VERSION)
+            .writes_preserving_folding()
+            .then_some(INVERTED_PRESERVING_FOLDING_VERSION)
     }
 
     /// Like [`Self::train_inverted_index`], committing the finished segment at
@@ -779,7 +780,7 @@ impl InvertedIndexPlugin {
         });
 
         params.validate_format_version()?;
-        if let Some(required) = Self::ascii_folding_policy_index_version(&params) {
+        if let Some(required) = Self::preserving_folding_index_version(&params) {
             if index_version != required {
                 return Err(Error::invalid_input(format!(
                     "cannot train an FTS segment at index_version {index_version}: a segment \
@@ -869,7 +870,7 @@ struct InvertedIndexTrainingRequest {
 impl InvertedIndexTrainingRequest {
     pub fn new(parameters: InvertedIndexParams) -> Self {
         Self {
-            index_version: InvertedIndexPlugin::ascii_folding_policy_index_version(&parameters)
+            index_version: InvertedIndexPlugin::preserving_folding_index_version(&parameters)
                 .unwrap_or(INVERTED_ROW_ADDR_DOMAIN_VERSION),
             parameters,
             criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
@@ -885,10 +886,11 @@ impl TrainingRequest for InvertedIndexTrainingRequest {
         // naming the version here, before training, is what makes it write
         // that format's `ROW_ID` column too.
         self.index_version = if let Some(version) =
-            InvertedIndexPlugin::ascii_folding_policy_index_version(&self.parameters)
+            InvertedIndexPlugin::preserving_folding_index_version(&self.parameters)
         {
-            // The folding policy gates the segment from readers that predate
-            // it, whatever the row-id layout.
+            // The version selects the preserving algorithm and gates the
+            // segment from readers that predate it, whatever the row-id
+            // layout.
             version
         } else if stable_row_ids {
             INVERTED_ROW_ADDR_DOMAIN_VERSION
@@ -985,7 +987,7 @@ impl InvertedIndexPlugin {
         segment_cache: &LanceCache,
     ) -> Result<Arc<InvertedIndex>> {
         let details = decode_inverted_details(index_details)?;
-        let policy = checked_ascii_folding_policy(&details, index_version)?;
+        let policy = ascii_folding_policy_for_version(index_version);
         let index = match batch_remapping {
             Some(remapping) => {
                 InvertedIndex::load_with_remapping(index_store, Some(remapping), segment_cache)
@@ -1059,7 +1061,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
     }
 
     fn version(&self) -> u32 {
-        INVERTED_ASCII_FOLDING_POLICY_VERSION
+        INVERTED_PRESERVING_FOLDING_VERSION
     }
 
     fn new_query_parser(
@@ -1095,7 +1097,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let details = decode_inverted_details(index_details)?;
-        let policy = checked_ascii_folding_policy(&details, index_version)?;
+        let policy = ascii_folding_policy_for_version(index_version);
         let index = InvertedIndex::load(index_store, frag_reuse_index, cache)
             .in_domain_of_version(index_version)
             .with_ascii_folding_policy(policy)
@@ -1123,7 +1125,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let details = decode_inverted_details(index_details)?;
-        let policy = checked_ascii_folding_policy(&details, index_version)?;
+        let policy = ascii_folding_policy_for_version(index_version);
         let index = InvertedIndex::load_with_remapping(index_store, frag_reuse_index, cache)
             .in_domain_of_version(index_version)
             .with_ascii_folding_policy(policy)
@@ -1270,26 +1272,6 @@ pub fn is_inverted_details_type(type_url: &str) -> bool {
     IndexDetailsType::from_url(type_url) == Some(IndexDetailsType::Inverted)
 }
 
-/// The ASCII folding policy a segment's details record, checked against the
-/// version gate: a non-historical policy must be committed at
-/// [`INVERTED_ASCII_FOLDING_POLICY_VERSION`] or later.
-pub fn checked_ascii_folding_policy(
-    details: &pbold::InvertedIndexDetails,
-    index_version: u32,
-) -> Result<AsciiFoldingPolicy> {
-    let policy = ascii_folding_policy_of_details(details)?;
-    if policy != AsciiFoldingPolicy::Historical
-        && index_version < INVERTED_ASCII_FOLDING_POLICY_VERSION
-    {
-        return Err(Error::index(format!(
-            "FTS segment records ASCII folding policy {policy:?} at index_version \
-             {index_version}; a non-historical policy requires index_version \
-             {INVERTED_ASCII_FOLDING_POLICY_VERSION} or later"
-        )));
-    }
-    Ok(policy)
-}
-
 fn decode_inverted_details(details: &prost_types::Any) -> Result<pbold::InvertedIndexDetails> {
     if !is_inverted_details_type(&details.type_url) {
         return Err(Error::invalid_input(format!(
@@ -1387,9 +1369,9 @@ mod tests {
     }
 
     #[test]
-    fn test_plugin_version_tracks_ascii_folding_policy_gate() {
+    fn test_plugin_version_tracks_preserving_folding_version() {
         let plugin = InvertedIndexPlugin;
-        assert_eq!(plugin.version(), INVERTED_ASCII_FOLDING_POLICY_VERSION);
+        assert_eq!(plugin.version(), INVERTED_PRESERVING_FOLDING_VERSION);
     }
 
     fn list_documents<Offset: OffsetSizeTrait>(values: ArrayRef) -> ArrayRef {
@@ -1600,26 +1582,27 @@ mod tests {
         rows
     }
 
-    /// A new FTS index records the preserving policy at the version that gates
-    /// it; parameters naming the historical policy, which an existing segment
-    /// derives, build what every older writer built. Each folds query text the
-    /// way it folded the documents.
+    /// A new FTS index is written at the version that selects the preserving
+    /// algorithm; parameters naming the historical algorithm, which an
+    /// existing segment derives, build what every older writer built. The
+    /// details are the same either way. Each folds query text the way it
+    /// folded the documents.
     #[rstest]
     // Folding runs on each token after splitting, so "½" stays one token, "1/2",
     // and no longer matches the "12" of the third document.
-    #[case::new_index("{}", INVERTED_ASCII_FOLDING_POLICY_VERSION, Some(1), &["1/2"], &[0])]
+    #[case::new_index("{}", INVERTED_PRESERVING_FOLDING_VERSION, "preserve_non_ascii", &["1/2"], &[0])]
     #[case::historical(
         r#"{"ascii_folding_policy":"historical"}"#,
         INVERTED_ROW_ADDR_DOMAIN_VERSION,
-        None,
+        "historical",
         &["12"],
         &[0, 2]
     )]
     #[tokio::test]
-    async fn test_fts_ascii_folding_policy_round_trip(
+    async fn test_fts_ascii_folding_round_trip(
         #[case] params: &str,
         #[case] expected_version: u32,
-        #[case] expected_policy: Option<i32>,
+        #[case] expected_name: &str,
         #[case] expected_tokens: &[&str],
         #[case] expected_rows: &[u64],
     ) {
@@ -1627,7 +1610,13 @@ mod tests {
             train_fts_through_plugin(params, &["\u{bd} cup", "1/2 cup", "12 cup"]).await;
         assert_eq!(created.index_version, expected_version);
         let details = decode_inverted_details(&created.index_details).unwrap();
-        assert_eq!(details.ascii_folding_policy, expected_policy);
+        assert_eq!(
+            details,
+            pbold::InvertedIndexDetails::try_from(
+                &InvertedIndexParams::from_training_json("{}").unwrap()
+            )
+            .unwrap()
+        );
 
         let index = load_fts_through_plugin(store, &created.index_details, created.index_version)
             .await
@@ -1636,37 +1625,80 @@ mod tests {
         assert_eq!(query_tokens(index, "\u{bd}"), expected_tokens);
         assert_eq!(fts_rows(index, "\u{bd}").await, expected_rows);
 
-        // Segments derived from this one name its policy.
+        // Segments derived from this one name the algorithm its version
+        // selects, so they are written at the same version.
         let derived = index.derive_index_params().unwrap();
         let derived: serde_json::Value =
             serde_json::from_str(derived.params.as_deref().unwrap()).unwrap();
-        let expected_name = if expected_policy.is_some() {
-            "preserve_non_ascii"
-        } else {
-            "historical"
-        };
         assert_eq!(derived["ascii_folding_policy"], expected_name);
     }
 
-    /// A reader refuses a policy it does not know, and a non-historical policy
-    /// below the version that gates it.
+    /// "㈜" (U+321C) folds to "(주)" with the preserving algorithm, and to
+    /// "()" with the historical one, which then matches a document that spells
+    /// "()".
     #[rstest]
-    #[case::ungated_policy(Some(1), INVERTED_ROW_ADDR_DOMAIN_VERSION)]
-    #[case::unknown_policy(Some(7), INVERTED_ASCII_FOLDING_POLICY_VERSION)]
+    #[case::new_index(
+        r#"{"base_tokenizer":"whitespace"}"#,
+        INVERTED_PRESERVING_FOLDING_VERSION,
+        "(\u{c8fc})\u{d55c}\u{ad6d}",
+        &[0]
+    )]
+    #[case::historical(
+        r#"{"base_tokenizer":"whitespace","ascii_folding_policy":"historical"}"#,
+        INVERTED_ROW_ADDR_DOMAIN_VERSION,
+        "()\u{d55c}\u{ad6d}",
+        &[0, 1]
+    )]
     #[tokio::test]
-    async fn test_fts_load_refuses_bad_policy(
-        #[case] policy: Option<i32>,
-        #[case] index_version: u32,
+    async fn test_fts_folds_parenthesized_hangul(
+        #[case] params: &str,
+        #[case] expected_version: u32,
+        #[case] expected_token: &str,
+        #[case] expected_rows: &[u64],
     ) {
         let (created, store, _directory) =
-            train_fts_through_plugin(r#"{"ascii_folding_policy":"historical"}"#, &["alpha"]).await;
-        let mut details = decode_inverted_details(&created.index_details).unwrap();
-        details.ascii_folding_policy = policy;
-        let details = prost_types::Any::from_msg(&details).unwrap();
-        assert!(
-            load_fts_through_plugin(store, &details, index_version)
-                .await
-                .is_err()
-        );
+            train_fts_through_plugin(params, &["\u{321c}\u{d55c}\u{ad6d}", "()\u{d55c}\u{ad6d}"])
+                .await;
+        assert_eq!(created.index_version, expected_version);
+        let index = load_fts_through_plugin(store, &created.index_details, created.index_version)
+            .await
+            .unwrap();
+        let index = index.as_any().downcast_ref::<InvertedIndex>().unwrap();
+        let query = "\u{321c}\u{d55c}\u{ad6d}";
+        assert_eq!(query_tokens(index, query), [expected_token]);
+        assert_eq!(fts_rows(index, query).await, expected_rows);
+    }
+
+    /// The version a segment is opened at alone selects how query text is
+    /// folded: versions 4 and 5 share a layout, so the same files open at
+    /// either.
+    #[rstest]
+    #[case::historical_at_v5(
+        r#"{"ascii_folding_policy":"historical"}"#,
+        INVERTED_PRESERVING_FOLDING_VERSION,
+        "1/2"
+    )]
+    #[case::preserving_at_v4("{}", INVERTED_ROW_ADDR_DOMAIN_VERSION, "12")]
+    #[tokio::test]
+    async fn test_fts_version_selects_query_folding(
+        #[case] params: &str,
+        #[case] index_version: u32,
+        #[case] expected: &str,
+    ) {
+        let (created, store, _directory) = train_fts_through_plugin(params, &["alpha"]).await;
+        let index = load_fts_through_plugin(store, &created.index_details, index_version)
+            .await
+            .unwrap();
+        let index = index.as_any().downcast_ref::<InvertedIndex>().unwrap();
+        assert_eq!(query_tokens(index, "\u{bd}"), [expected]);
+    }
+
+    /// Without folding the algorithm changes no token, so a new index keeps
+    /// the version written before the preserving algorithm existed.
+    #[tokio::test]
+    async fn test_fts_without_folding_keeps_row_addr_version() {
+        let (created, _store, _directory) =
+            train_fts_through_plugin(r#"{"ascii_folding":false}"#, &["\u{bd} cup"]).await;
+        assert_eq!(created.index_version, INVERTED_ROW_ADDR_DOMAIN_VERSION);
     }
 }

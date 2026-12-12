@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! The ASCII folding policy of FTS and NGram segments: a new index records the
-//! corrected policy at the version that gates it, and every segment derived
-//! from an existing index (by an append, an optimize or a merge) keeps that
-//! index's policy and format version.
+//! The ASCII folding algorithm of FTS and NGram segments, which each segment's
+//! format version selects: a new index is written at the version that selects
+//! the preserving algorithm, and every segment derived from an existing index
+//! (by an append, an optimize or a merge) keeps that index's format version
+//! and so its algorithm.
 
 use std::sync::Arc;
 
@@ -22,12 +23,12 @@ use lance_core::utils::tempfile::TempStrDir;
 use lance_index::{
     IndexType,
     optimize::OptimizeOptions,
-    pbold::{InvertedIndexDetails, NGramIndexDetails},
+    pbold::NGramIndexDetails,
     scalar::{
         BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
-        inverted::{INVERTED_ASCII_FOLDING_POLICY_VERSION, INVERTED_ROW_ADDR_DOMAIN_VERSION},
+        inverted::{INVERTED_PRESERVING_FOLDING_VERSION, INVERTED_ROW_ADDR_DOMAIN_VERSION},
         ngram::{
-            NGRAM_ASCII_FOLDING_POLICY_VERSION, NGRAM_ROW_ADDR_DOMAIN_VERSION,
+            NGRAM_PRESERVING_FOLDING_VERSION, NGRAM_ROW_ADDR_DOMAIN_VERSION,
             NGRAM_ROW_ID_DOMAIN_VERSION,
         },
     },
@@ -37,8 +38,6 @@ use lance_tokenizer::AsciiFoldingPolicy;
 use prost::Message;
 use rstest::rstest;
 use uuid::Uuid;
-
-const PRESERVE: i32 = lance_index::pbold::AsciiFoldingPolicy::PreserveNonAscii as i32;
 
 async fn write_text(dir: &TempStrDir, values: &[&str], stable_row_ids: bool) -> Dataset {
     let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
@@ -119,33 +118,34 @@ async fn contains_texts(dataset: &Dataset, needle: &str) -> Vec<String> {
     texts
 }
 
-/// Each segment's format version and recorded policy.
-async fn fts_segments(dataset: &Dataset) -> Vec<(i32, Option<i32>)> {
+/// Each segment's format version, which selects its folding algorithm.
+async fn fts_segments(dataset: &Dataset) -> Vec<i32> {
     fts_segments_named(dataset, "text_idx").await
 }
 
-async fn fts_segments_named(dataset: &Dataset, name: &str) -> Vec<(i32, Option<i32>)> {
+async fn fts_segments_named(dataset: &Dataset, name: &str) -> Vec<i32> {
     let segments = dataset.load_indices_by_name(name).await.unwrap();
     assert!(!segments.is_empty());
     segments
         .iter()
-        .map(|segment| {
-            let details = segment.index_details.as_ref().unwrap();
-            let details = InvertedIndexDetails::decode(details.value.as_slice()).unwrap();
-            (segment.index_version, details.ascii_folding_policy)
-        })
+        .map(|segment| segment.index_version)
         .collect()
 }
 
-async fn ngram_segments(dataset: &Dataset) -> Vec<(i32, Option<i32>)> {
+/// Each NGram segment's format version. Its details are always empty: the
+/// version alone selects the folding algorithm.
+async fn ngram_segments(dataset: &Dataset) -> Vec<i32> {
     let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
     assert!(!segments.is_empty());
     segments
         .iter()
         .map(|segment| {
             let details = segment.index_details.as_ref().unwrap();
-            let details = NGramIndexDetails::decode(details.value.as_slice()).unwrap();
-            (segment.index_version, details.ascii_folding_policy)
+            assert_eq!(
+                NGramIndexDetails::decode(details.value.as_slice()).unwrap(),
+                NGramIndexDetails::default()
+            );
+            segment.index_version
         })
         .collect()
 }
@@ -154,8 +154,9 @@ fn half() -> &'static str {
     "\u{bd}"
 }
 
-/// A new FTS index folds "½" to "1/2" and records that at the gating version;
-/// segments added by appends and optimization keep it.
+/// A new FTS index folds "½" to "1/2" and is written at the version that
+/// selects that algorithm; segments added by appends and optimization keep the
+/// version.
 #[rstest]
 #[tokio::test]
 async fn test_new_fts_index_preserves_non_ascii(#[values(false, true)] stable_row_ids: bool) {
@@ -171,7 +172,7 @@ async fn test_new_fts_index_preserves_non_ascii(#[values(false, true)] stable_ro
         )
         .await
         .unwrap();
-    let expected = vec![(INVERTED_ASCII_FOLDING_POLICY_VERSION as i32, Some(PRESERVE))];
+    let expected = vec![INVERTED_PRESERVING_FOLDING_VERSION as i32];
     assert_eq!(fts_segments(&dataset).await, expected);
     assert_eq!(fts_texts(&dataset, half()).await, ["\u{bd} cup"]);
 
@@ -204,9 +205,9 @@ async fn test_new_fts_index_preserves_non_ascii(#[values(false, true)] stable_ro
     );
 }
 
-/// An FTS index with the historical policy -- what every older writer built --
-/// stays at a version older readers understand, records no policy, and keeps
-/// folding "½" to "12" through appends, optimization and merges.
+/// An FTS index with the historical algorithm -- what every older writer built
+/// -- stays at a version older readers understand, and keeps folding "½" to
+/// "12" through appends, optimization and merges.
 #[rstest]
 #[tokio::test]
 async fn test_historical_fts_index_keeps_its_policy(#[values(false, true)] stable_row_ids: bool) {
@@ -222,13 +223,12 @@ async fn test_historical_fts_index_keeps_its_policy(#[values(false, true)] stabl
         )
         .await
         .unwrap();
-    let check = |segments: Vec<(i32, Option<i32>)>| {
-        for (version, policy) in segments {
+    let check = |segments: Vec<i32>| {
+        for version in segments {
             assert!(
                 version <= INVERTED_ROW_ADDR_DOMAIN_VERSION as i32,
                 "{version}"
             );
-            assert_eq!(policy, None);
         }
     };
     check(fts_segments(&dataset).await);
@@ -261,9 +261,9 @@ async fn test_historical_fts_index_keeps_its_policy(#[values(false, true)] stabl
     );
 }
 
-/// A new NGram index records the corrected policy at the gating version, even
-/// without stable row ids, where the other new segments keep the row-id-domain
-/// version; appends and optimization keep it.
+/// A new NGram index is written at the version that selects the preserving
+/// algorithm, even without stable row ids, where the other new segments keep
+/// the row-id-domain version; appends and optimization keep it.
 #[rstest]
 #[tokio::test]
 async fn test_new_ngram_index_preserves_non_ascii(#[values(false, true)] stable_row_ids: bool) {
@@ -279,7 +279,7 @@ async fn test_new_ngram_index_preserves_non_ascii(#[values(false, true)] stable_
         )
         .await
         .unwrap();
-    let expected = (NGRAM_ASCII_FOLDING_POLICY_VERSION as i32, Some(PRESERVE));
+    let expected = NGRAM_PRESERVING_FOLDING_VERSION as i32;
     assert_eq!(ngram_segments(&dataset).await, [expected]);
     assert_eq!(contains_texts(&dataset, "a\u{bd}b").await, ["xa\u{bd}by"]);
     assert_eq!(contains_texts(&dataset, "a12b").await, ["xa12by"]);
@@ -304,8 +304,8 @@ async fn test_new_ngram_index_preserves_non_ascii(#[values(false, true)] stable_
     assert_eq!(contains_texts(&dataset, "a12b").await, ["xa12by", "ya12bz"]);
 }
 
-/// An NGram index with the historical policy keeps the format every older
-/// writer used through appends and optimization.
+/// An NGram index with the historical algorithm keeps the format version every
+/// older writer used through appends and optimization.
 #[rstest]
 #[tokio::test]
 async fn test_historical_ngram_index_keeps_its_policy(#[values(false, true)] stable_row_ids: bool) {
@@ -328,24 +328,22 @@ async fn test_historical_ngram_index_keeps_its_policy(#[values(false, true)] sta
     } else {
         NGRAM_ROW_ID_DOMAIN_VERSION
     } as i32;
-    assert_eq!(ngram_segments(&dataset).await, [(expected_version, None)]);
+    assert_eq!(ngram_segments(&dataset).await, [expected_version]);
 
     append_text(&mut dataset, &["ya\u{bd}bz", "ya12bz"]).await;
     dataset
         .optimize_indices(&OptimizeOptions::append())
         .await
         .unwrap();
-    for (version, policy) in ngram_segments(&dataset).await {
+    for version in ngram_segments(&dataset).await {
         assert!(version <= NGRAM_ROW_ADDR_DOMAIN_VERSION as i32, "{version}");
-        assert_eq!(policy, None);
     }
     dataset
         .optimize_indices(&OptimizeOptions::merge(10))
         .await
         .unwrap();
-    for (version, policy) in ngram_segments(&dataset).await {
+    for version in ngram_segments(&dataset).await {
         assert!(version <= NGRAM_ROW_ADDR_DOMAIN_VERSION as i32, "{version}");
-        assert_eq!(policy, None);
     }
     assert_eq!(
         contains_texts(&dataset, "a\u{bd}b").await,
@@ -353,8 +351,8 @@ async fn test_historical_ngram_index_keeps_its_policy(#[values(false, true)] sta
     );
 }
 
-/// A MemWAL that maintains a new FTS index flushes segments with the index's
-/// policy, at the version that gates it.
+/// A MemWAL that maintains a new FTS index flushes segments at the index's
+/// version, so they fold with the index's algorithm.
 #[tokio::test]
 async fn test_mem_wal_flush_keeps_new_fts_policy() {
     let dir = TempStrDir::default();
@@ -439,7 +437,7 @@ async fn test_mem_wal_flush_keeps_new_fts_policy() {
     .unwrap();
     assert_eq!(
         fts_segments_named(&sstable, "text_fts").await,
-        [(INVERTED_ASCII_FOLDING_POLICY_VERSION as i32, Some(PRESERVE))]
+        [INVERTED_PRESERVING_FOLDING_VERSION as i32]
     );
     assert_eq!(fts_texts(&sstable, half()).await, ["\u{bd} cup"]);
 }

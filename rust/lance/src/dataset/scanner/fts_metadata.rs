@@ -27,7 +27,7 @@ use roaring::RoaringBitmap;
 use super::{MetadataExecutionError, Scanner, TotalHits, TrackTotalHits};
 use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::scalar::inverted::load_segment_details;
+use crate::index::scalar::inverted::{load_segment_details, segment_ascii_folding_policy};
 use crate::io::exec::fts::{default_text_tokenizer, segments::open_fts_segments_without_coverage};
 use crate::{Error, Result};
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
@@ -101,7 +101,11 @@ impl Scanner {
             default_text_tokenizer()
         } else {
             let details = load_segment_details(&self.dataset, column, &segments).await?;
-            InvertedIndexParams::try_from(&details)?.build()?
+            // `load_segment_details` checked that every segment folds with the
+            // algorithm the first one's format version selects.
+            InvertedIndexParams::try_from(&details)?
+                .ascii_folding_policy(segment_ascii_folding_policy(&segments[0]))
+                .build()?
         };
         if !matches!(tokenizer.doc_type(), DocType::Text) {
             return Err(unsupported(

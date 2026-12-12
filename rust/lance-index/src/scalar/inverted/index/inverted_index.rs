@@ -73,10 +73,11 @@ pub struct InvertedIndexLoad<'a> {
 }
 
 impl InvertedIndexLoad<'_> {
-    /// Fold query text with `policy`, the policy the segment's details
-    /// record. A load that does not name one folds with the historical
-    /// policy, the folding of every segment written before the policy was
-    /// recorded.
+    /// Fold query text with `policy`, the algorithm the segment's format
+    /// version selects (see [`ascii_folding_policy_for_version`]). A load
+    /// that does not name one folds with the historical algorithm, the
+    /// algorithm of every segment written before version
+    /// [`INVERTED_PRESERVING_FOLDING_VERSION`].
     pub fn with_ascii_folding_policy(mut self, policy: AsciiFoldingPolicy) -> Self {
         self.ascii_folding_policy = policy;
         self
@@ -212,8 +213,7 @@ impl InvertedIndex {
     }
 
     pub(super) fn index_version(&self) -> u32 {
-        if let Some(version) = InvertedIndexPlugin::ascii_folding_policy_index_version(&self.params)
-        {
+        if let Some(version) = InvertedIndexPlugin::preserving_folding_index_version(&self.params) {
             return version;
         }
         if self.results_are_row_addresses {
@@ -634,7 +634,7 @@ impl InvertedIndex {
         });
 
         let (mut tokenizer_config, tokens) = tokens_fut.await??;
-        // A legacy segment predates the folding policy.
+        // A legacy segment predates the preserving algorithm.
         tokenizer_config.ascii_folding_policy = Some(AsciiFoldingPolicy::Historical);
         let inverted_list = invert_list_fut.await??;
         let docs = docs_fut.await??;
@@ -706,7 +706,7 @@ impl InvertedIndex {
         });
 
         let (mut tokenizer_config, tokens) = tokens_fut.await??;
-        // A legacy segment predates the folding policy.
+        // A legacy segment predates the preserving algorithm.
         tokenizer_config.ascii_folding_policy = Some(AsciiFoldingPolicy::Historical);
         let inverted_list = invert_list_fut.await??;
         let docs = docs_fut.await??;
@@ -765,9 +765,10 @@ impl InvertedIndex {
     /// Recover training parameters without opening the index's partitions.
     ///
     /// Reads the tokenizer parameters and physical posting format from the
-    /// index files. `document_granularity` and `ascii_folding_policy` must come
-    /// from the segment's manifest details, since neither is stored in the
-    /// tokenizer parameters. Build-time
+    /// index files. `document_granularity` must come from the segment's
+    /// manifest details, and `ascii_folding_policy` from its format version
+    /// (see [`ascii_folding_policy_for_version`]), since neither is stored in
+    /// the tokenizer parameters. Build-time
     /// resource settings such as worker counts and memory limits are not retained.
     ///
     /// ```
@@ -966,13 +967,10 @@ impl InvertedIndex {
                     .get("params")
                     .ok_or(Error::index("params not found in metadata".to_owned()))?;
                 let mut params = serde_json::from_str::<InvertedIndexParams>(params)?;
-                // The tokenizer params inside the index do not carry the
-                // folding policy; the segment's details do.
-                params.ascii_folding_policy = Some(if params.ascii_folding {
-                    ascii_folding_policy
-                } else {
-                    AsciiFoldingPolicy::Historical
-                });
+                // The segment's format version selects the folding
+                // algorithm; a value in the stored tokenizer params is
+                // ignored.
+                params.ascii_folding_policy = Some(ascii_folding_policy);
                 let partitions = reader
                     .schema()
                     .metadata
@@ -1117,13 +1115,10 @@ impl InvertedIndex {
                     .get("params")
                     .ok_or(Error::index("params not found in metadata".to_owned()))?;
                 let mut params = serde_json::from_str::<InvertedIndexParams>(params)?;
-                // The tokenizer params inside the index do not carry the
-                // folding policy; the segment's details do.
-                params.ascii_folding_policy = Some(if params.ascii_folding {
-                    ascii_folding_policy
-                } else {
-                    AsciiFoldingPolicy::Historical
-                });
+                // The segment's format version selects the folding
+                // algorithm; a value in the stored tokenizer params is
+                // ignored.
+                params.ascii_folding_policy = Some(ascii_folding_policy);
                 let partitions = reader
                     .schema()
                     .metadata

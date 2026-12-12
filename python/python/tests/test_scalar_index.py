@@ -3722,7 +3722,8 @@ def _segment_versions(dataset, name):
 )
 def test_fts_ascii_folding_policy(tmp_path: Path, policy, half_matches):
     """The preserving policy keeps the non-ASCII part of a decomposition, so
-    U+00BD folds to "1/2" instead of "12", and it gates the index version."""
+    U+00BD folds to "1/2" instead of "12". The index version alone selects it:
+    a preserving index is written at version 5, a historical one below."""
     tbl = pa.table({"text": ["\u00bd cup", "12 cup", "a cup"]})
     dataset = lance.write_dataset(tbl, tmp_path / "dataset")
     kwargs = {} if policy is None else {"ascii_folding_policy": policy}
@@ -3742,7 +3743,8 @@ def test_fts_ascii_folding_policy(tmp_path: Path, policy, half_matches):
 
     assert matches("\u00bd") == half_matches
 
-    # Appended rows are tokenized with the index's own policy.
+    # Appended rows are tokenized the way the index's version selects, and the
+    # new segments keep that version.
     dataset.insert(pa.table({"text": ["\u00bd jar", "12 jar"]}))
     dataset.optimize.optimize_indices()
     assert set(_segment_versions(dataset, "text_idx")) == set(versions)
@@ -3770,9 +3772,10 @@ def test_ngram_ascii_folding_policy(tmp_path: Path, policy, expected_version):
 
 
 def test_fts_ascii_folding_policy_distributed_builds(tmp_path: Path):
-    """A segment committed after merge_index_metadata carries no index details,
-    so fragment builds on that path stay historical, while segments staged with
-    create_index_uncommitted record the policy they were built with."""
+    """A segment committed after merge_index_metadata carries no index details
+    or version, so fragment builds on that path stay historical, while segments
+    staged with create_index_uncommitted are written at the version that selects
+    the policy they were built with."""
     tbl = pa.table({"text": ["\u00bd cup", "12 cup", "a cup", "b cup"]})
     dataset = lance.write_dataset(tbl, tmp_path / "dataset", max_rows_per_file=2)
     legacy = build_distributed_fts_index(dataset, "text", index_name="legacy_idx")
@@ -3795,6 +3798,31 @@ def test_fts_ascii_folding_policy_distributed_builds(tmp_path: Path):
         columns=["text"], full_text_query={"query": "\u00bd", "columns": ["text"]}
     )
     assert hits.column("text").to_pylist() == ["\u00bd cup"]
+
+
+def test_fts_ascii_folding_mixed_segment_versions_are_rejected(tmp_path: Path):
+    """Each segment's version selects its folding algorithm, so segments built
+    with different policies cannot be committed as one index."""
+    tbl = pa.table({"text": ["\u00bd cup", "12 cup", "a cup", "b cup"]})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset", max_rows_per_file=2)
+    fragments = dataset.get_fragments()
+    staged = [
+        dataset.create_index_uncommitted(
+            "text",
+            "INVERTED",
+            name="mixed_idx",
+            fragment_ids=[fragments[0].fragment_id],
+            ascii_folding_policy="historical",
+        ),
+        dataset.create_index_uncommitted(
+            "text",
+            "INVERTED",
+            name="mixed_idx",
+            fragment_ids=[fragments[1].fragment_id],
+        ),
+    ]
+    with pytest.raises(Exception, match="different ASCII folding algorithms"):
+        dataset.commit_existing_index_segments("mixed_idx", "text", staged)
 
 
 def test_fts_legacy_fragment_build_rejects_a_preserving_policy(tmp_path: Path):
@@ -8330,7 +8358,7 @@ def test_describe_indices(tmp_path, format_version, expected_format_version):
     # BTree only stores row addresses (bumping its on-disk format version to
     # 1) on a dataset with stable row ids; this dataset doesn't enable them,
     # so BTree stays at version 0. A new NGram index folds with the
-    # preserving ASCII policy, which version 2 gates. New ZoneMap segments are
+    # preserving ASCII policy, which version 2 selects. New ZoneMap segments are
     # written as version 1 (ordinary bounds plus the NaN sign split).
     index_versions = [0, 0, 0, 0, 2, 1]
 

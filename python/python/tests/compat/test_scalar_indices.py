@@ -1904,20 +1904,22 @@ class _AsciiFoldingPolicyIndex(UpgradeDowngradeTest):
     """Shared body of the ASCII folding policy compatibility tests.
 
     The current build writes a new INVERTED or NGRAM index with the preserving
-    ASCII folding policy, at the index version that gates it (INVERTED 5,
-    NGRAM 2); released builds only fold historically and do not support those
-    versions. The dataset does not use stable row ids, so no writer feature flag
-    keeps released writers away from the index. The tests check that:
+    ASCII folding policy, at the index version that selects it (INVERTED 5,
+    NGRAM 2); the index stores nothing else about the policy. Released builds
+    only fold historically and do not support those versions. The dataset does
+    not use stable row ids, so no writer feature flag keeps released writers
+    away from the index. The tests check that:
 
-    - the current build reads either policy and keeps a segment's policy and
-      version when it adds data to the index;
+    - the current build folds the way each segment's version selects, and
+      keeps a segment's version, and so its policy, when it adds data to the
+      index;
     - a released reader ignores a preserving index and answers by scanning;
     - a released writer can append and compact, and afterwards the current
       build still answers correctly and every remaining segment keeps its
       preserving version (`test_ascii_folding_policy_after_older_writer`).
 
     Which build created the index is recorded beside the dataset, because a
-    released build cannot describe the policy and an update keeps it.
+    released build cannot report the policy and an update keeps it.
     """
 
     index_type = ""

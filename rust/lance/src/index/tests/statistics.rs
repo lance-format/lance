@@ -3394,7 +3394,7 @@ async fn test_index_scan_statistics_unsupported_scalar_version() {
             ..prototype.clone()
         };
     let supported = segment("future_fts", 0, 3, 3, 123);
-    // 5 is `INVERTED_ASCII_FOLDING_POLICY_VERSION`, which this build supports,
+    // 5 is `INVERTED_PRESERVING_FOLDING_VERSION`, which this build supports,
     // so a segment from the future has to claim 6.
     let future = segment("future_fts", 1, 6, 4, 456);
     let future_decodable = segment("future_decodable", 1, 6, 3, 456);

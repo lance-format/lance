@@ -4152,18 +4152,21 @@ class LanceDataset(pa.dataset.Dataset):
         ascii_folding_policy: str, optional
             This is for the ``INVERTED`` and ``NGRAM`` indices. Selects how
             ASCII folding treats a character whose decomposition mixes ASCII and
-            non-ASCII parts. ``"preserve_non_ascii"`` (the default for a new
-            index) keeps the non-ASCII parts, so "½" folds to "1/2".
-            ``"historical"`` drops them, as indices written before this option
-            existed do, so "½" folds to "12". A new index that uses
-            ``"preserve_non_ascii"`` is written in a format version that older
-            Lance releases do not read: they ignore it and scan the column
-            instead. Updating or optimizing an index keeps its policy; changing
-            the policy means rebuilding the index with ``replace=True``.
+            non-ASCII parts, by selecting the index format version written.
+            ``"preserve_non_ascii"`` (the default for a new index) keeps the
+            non-ASCII parts, so "½" folds to "1/2"; it writes ``INVERTED``
+            format version 5 or ``NGRAM`` format version 2, which older Lance
+            releases do not read: they ignore the index and scan the column
+            instead. ``"historical"`` drops them, as indices written before
+            this option existed do, so "½" folds to "12", and writes the
+            version written before. The choice itself is not stored: an
+            existing index folds the way its format version selects, and
+            updating or optimizing it keeps that version; changing the
+            folding means rebuilding the index with ``replace=True``.
             An ``INVERTED`` index built here with ``fragment_ids`` uses
             ``"historical"``, because the commit that follows
-            :meth:`merge_index_metadata` records no index details, and naming
-            another policy there raises ``ValueError``; use
+            :meth:`merge_index_metadata` records no index details or version,
+            and naming another policy there raises ``ValueError``; use
             :meth:`create_index_uncommitted` for distributed builds that
             keep the new default.
         analyzer: str, optional

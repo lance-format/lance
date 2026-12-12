@@ -19,37 +19,32 @@ The N-gram index stores tokenized text as trigrams with their posting lists:
 From format version 1 (`NGRAM_INDEX_VERSION`) onward, a segment stores physical
 row addresses in `posting_list` instead of the dataset's logical row id.
 
-Format version 2 has the same layout as format version 1. It is the outer
-version gate for the ASCII folding policy: a segment whose
-`NGramIndexDetails.ascii_folding_policy` is present and is not
-`ASCII_FOLDING_POLICY_HISTORICAL` must be committed at format version 2 or
-later, so that a reader that supports at most version 1 skips it as an
-unsupported version.
+Format version 2 has the same layout as format version 1. It changes only the
+ASCII folding algorithm: a segment at format version 2 or later folds with the
+preserving algorithm, and a segment at an earlier version folds with the
+historical algorithm. A reader that supports at most version 1 skips a version
+2 segment as an unsupported version. Format version 2 is specified here but is
+not yet implemented.
 
 ## ASCII Folding
 
 After lowercasing and before splitting into trigrams, the indexed text and the
-query text are folded with the algorithm in
-[Full Text Search Index: ASCII Folding](fts.md#ascii-folding), using the
-segment's `ascii_folding_policy`. N-gram segments always fold, so the policy
-always applies. An absent value selects `ASCII_FOLDING_POLICY_HISTORICAL`, the
-folding of every segment written before the field existed; readers treat a
-present `ASCII_FOLDING_POLICY_HISTORICAL` the same way, and writers leave the
-field absent for it.
+query text are folded with the algorithms in
+[Full Text Search Index: ASCII Folding](fts.md#ascii-folding). N-gram segments
+always fold. Segments at format version 1 or earlier use the historical
+algorithm, and segments at format version 2 or later use the preserving
+algorithm.
 
-- A reader must not use a segment whose policy value it does not recognize; it
-  falls back to scanning the fragments the segment covers.
+- A reader folds query text searched against a segment with the algorithm that
+  the segment's format version selects.
 - A writer that adds, merges, optimizes or remaps segments of an existing index
-  tokenizes the new or rewritten data with the policy of the segments it
-  extends, and keeps that policy and its format version on the result.
-  Segments with different policies are never merged by combining their posting
-  lists; changing the policy of an index means rebuilding it from the column
-  data.
+  writes the new or rewritten segments at the format version of the segments it
+  extends, and so folds them with the same algorithm. Segments at format
+  versions that select different algorithms are never merged by combining
+  their posting lists; moving an index to the preserving algorithm means
+  rebuilding it from the column data at format version 2 or later.
 - A writer that does not support format version 2 does not rewrite, merge or
   remap a version 2 segment.
-- An N-gram index inside a JSON index always uses historical folding. A reader
-  checks only the JSON segment's format version before it loads the N-gram
-  index inside it, so no version would gate another policy there.
 
 ### File Schema
 

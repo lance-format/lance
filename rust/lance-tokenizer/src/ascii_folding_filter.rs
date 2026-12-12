@@ -12,11 +12,13 @@ use crate::{Token, TokenFilter, TokenStream, Tokenizer};
 /// form.
 ///
 /// The policy is part of an index's format: query text must be folded with the
-/// policy its index was built with, so a persisted index records it.
+/// policy its index was built with. A persisted index does not store the
+/// policy; its format version selects one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AsciiFoldingPolicy {
-    /// The folding used before the policy was recorded. The non-ASCII parts of
-    /// a decomposition are dropped, so `㈜` folds to `()` and `½` to `12`.
+    /// The folding of every index written before the policy existed. The
+    /// non-ASCII parts of a decomposition are dropped, so `㈜` folds to `()`
+    /// and `½` to `12`.
     #[default]
     Historical,
     /// Keep the non-ASCII parts of a decomposition and recompose them, so `㈜`

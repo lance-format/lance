@@ -9,7 +9,9 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
 use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::ngram::{NGramIndex, NGramIndexParams, ngram_ascii_folding_policy};
+use lance_index::scalar::ngram::{
+    NGramIndex, NGramIndexParams, ngram_ascii_folding_policy_for_version,
+};
 use lance_index::scalar::{
     BuiltinIndexType, CreatedIndex, IndexStore, OldIndexDataFilter, RowIdRemapper,
     ScalarIndexParams,
@@ -37,29 +39,27 @@ async fn collect_ngram_segment_stores(
     Ok(stores)
 }
 
-/// The ASCII folding policy an NGram segment, or the NGram target of a JSON
-/// segment, was built with.
+/// The ASCII folding algorithm an NGram segment, or the NGram target of a
+/// JSON segment, folds with: the one its format version selects (for a JSON
+/// segment, its target's version).
 fn segment_ascii_folding_policy(segment: &IndexMetadata) -> Result<AsciiFoldingPolicy> {
-    let Some(details) = segment.index_details.as_deref() else {
-        return Ok(AsciiFoldingPolicy::Historical);
-    };
-    if IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json) {
+    if let Some(details) = segment.index_details.as_deref()
+        && IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
+    {
         let json = JsonIndexDetails::decode(details.value.as_slice())?;
-        return match json.target_details.as_ref() {
-            Some(target) => ngram_ascii_folding_policy(
-                target,
-                json.target_index_version
-                    .unwrap_or(lance_index::scalar::ngram::NGRAM_ROW_ID_DOMAIN_VERSION),
-            ),
-            None => Ok(AsciiFoldingPolicy::Historical),
-        };
+        return Ok(ngram_ascii_folding_policy_for_version(
+            json.target_index_version
+                .unwrap_or(lance_index::scalar::ngram::NGRAM_ROW_ID_DOMAIN_VERSION),
+        ));
     }
-    ngram_ascii_folding_policy(details, segment.index_version as u32)
+    Ok(ngram_ascii_folding_policy_for_version(
+        u32::try_from(segment.index_version).unwrap_or(0),
+    ))
 }
 
-/// The ASCII folding policy every one of `segments` shares. Segments with
-/// different policies hold different trigrams for the same text, so a merge
-/// of them is refused rather than mixing the two.
+/// The ASCII folding algorithm every one of `segments` shares. Segments at
+/// versions that select different algorithms hold different trigrams for the
+/// same text, so a merge of them is refused rather than mixing the two.
 fn shared_segment_ascii_folding_policy(segments: &[&IndexMetadata]) -> Result<AsciiFoldingPolicy> {
     let mut shared = None;
     for segment in segments {
@@ -68,8 +68,8 @@ fn shared_segment_ascii_folding_policy(segments: &[&IndexMetadata]) -> Result<As
             None => shared = Some((policy, segment)),
             Some((first, first_segment)) if first != policy => {
                 return Err(Error::invalid_input(format!(
-                    "NGram segments {} and {} were built with different ASCII folding policies \
-                     and cannot be merged",
+                    "NGram segments {} and {} fold with different ASCII folding algorithms \
+                     (their format versions differ) and cannot be merged",
                     first_segment.uuid, segment.uuid,
                 )));
             }
@@ -122,8 +122,8 @@ pub(in crate::index) async fn merge_segments(
         let new_uuid = Uuid::new_v4();
         let params = if let Some(details) = json_details {
             let details = JsonIndexDetails::decode(details.value.as_slice())?;
-            // NGram's only persisted training parameter is its folding
-            // policy, which a JSON target keeps historical. JSON strings
+            // NGram has no persisted training parameters; a JSON target
+            // keeps the historical folding algorithm. JSON strings
             // train it as Utf8, including wrappers that predate the type field.
             if !matches!(
                 JsonTargetDataType::try_from(details.target_data_type),
@@ -140,7 +140,8 @@ pub(in crate::index) async fn merge_segments(
                 "target_data_type": "Utf8",
             }))
         } else {
-            // The rebuilt segment keeps the policy of the segments it replaces.
+            // The rebuilt segment is written at a version that selects the
+            // folding algorithm of the segments it replaces.
             ScalarIndexParams::for_builtin(BuiltinIndexType::NGram).with_params(&NGramIndexParams {
                 ascii_folding_policy: Some(ascii_folding_policy),
             })

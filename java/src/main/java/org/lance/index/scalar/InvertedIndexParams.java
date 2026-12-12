@@ -248,10 +248,13 @@ public final class InvertedIndexParams {
     /**
      * Configure how ASCII folding treats characters that have no ASCII form.
      *
-     * <p>{@code "preserve_non_ascii"} keeps those characters, and is the default for new indexes.
-     * {@code "historical"} reproduces the folding of earlier releases; pass it when rebuilding an
-     * index whose queries rely on the old tokens. Appends, optimize and merge keep each existing
-     * segment's policy whatever is set here.
+     * <p>The policy selects the index format version written, and is not stored otherwise. {@code
+     * "preserve_non_ascii"} keeps those characters and writes format version 5, which earlier
+     * releases do not read; it is the default for new indexes. {@code "historical"} reproduces the
+     * folding of earlier releases and writes the version they read; pass it when rebuilding an
+     * index whose queries rely on the old tokens. An existing segment folds the way its format
+     * version selects: appends, optimize and merge keep each segment's version whatever is set
+     * here.
      *
      * @param asciiFoldingPolicy {@code "historical"} or {@code "preserve_non_ascii"}
      * @return this builder

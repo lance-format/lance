@@ -25,8 +25,8 @@
 //! everything"). Concretely:
 //!
 //! * Every trigram requirement is produced by [`trigrams_of_string`], which runs
-//!   the *same* tokenizer the index was built with, with the segment's own ASCII
-//!   folding policy, so a string shorter than a
+//!   the *same* tokenizer the index was built with, with the ASCII folding
+//!   algorithm the segment's version selects, so a string shorter than a
 //!   trigram (or with no alphanumeric run) contributes no requirement.
 //! * A character class (which is also how a case-insensitive letter arrives) is
 //!   enumerated only when it is small and the index spells every member as one
@@ -514,9 +514,9 @@ fn analyze_alternation(subs: &[Hir], policy: AsciiFoldingPolicy) -> RegexInfo {
 /// unparsable pattern, or one with no trigram-able literal structure such as
 /// `a.b` or `.*`); callers must treat that as "recheck everything".
 ///
-/// `policy` is the ASCII folding policy of the segment the condition is
-/// evaluated against: a trigram derived with another policy may be one that
-/// segment never stored for the matching text.
+/// `policy` is the ASCII folding algorithm that the version of the segment
+/// the condition is evaluated against selects: a trigram derived with another
+/// algorithm may be one that segment never stored for the matching text.
 pub fn regex_to_trigram_query(pattern: &str, policy: AsciiFoldingPolicy) -> TrigramQuery {
     // An unparsable pattern cannot be accelerated; rechecking is still safe.
     let Ok(hir) = regex_syntax::parse(pattern) else {

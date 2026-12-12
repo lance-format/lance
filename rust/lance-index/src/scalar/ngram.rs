@@ -84,26 +84,27 @@ pub const NGRAM_ROW_ID_DOMAIN_VERSION: u32 = 0;
 /// NGram index format version 1: the posting lists hold physical row
 /// addresses (`_rowaddr`).
 pub const NGRAM_ROW_ADDR_DOMAIN_VERSION: u32 = 1;
-/// NGram index format version 2: the posting lists hold physical row
-/// addresses, as in version 1, and the details record an ASCII folding policy
-/// other than [`AsciiFoldingPolicy::Historical`]. A reader that predates the
-/// policy ignores the field, so the policy is gated by this version: such a
-/// reader skips the segment instead of folding query text the historical way.
-pub const NGRAM_ASCII_FOLDING_POLICY_VERSION: u32 = 2;
+/// NGram index format version 2: the layout of version 1 (the posting lists
+/// hold physical row addresses); text is folded with
+/// [`AsciiFoldingPolicy::PreserveNonAscii`] instead of
+/// [`AsciiFoldingPolicy::Historical`]. A reader that supports at most version
+/// 1 skips such a segment as an unsupported version instead of folding query
+/// text the historical way.
+pub const NGRAM_PRESERVING_FOLDING_VERSION: u32 = 2;
 /// The latest index format version
-const NGRAM_INDEX_VERSION: u32 = NGRAM_ASCII_FOLDING_POLICY_VERSION;
+const NGRAM_INDEX_VERSION: u32 = NGRAM_PRESERVING_FOLDING_VERSION;
 
-/// The format version that records `results_are_row_addresses` and the
-/// segment's ASCII folding policy.
+/// The format version that records `results_are_row_addresses` and selects
+/// the segment's ASCII folding algorithm.
 ///
-/// A non-historical policy is only ever written in the row-address domain:
-/// every segment that has one was trained after both changes.
+/// The preserving algorithm is only ever written in the row-address domain:
+/// every segment that uses it was trained after both changes.
 fn ngram_index_version(
     results_are_row_addresses: bool,
     ascii_folding_policy: AsciiFoldingPolicy,
 ) -> u32 {
     if ascii_folding_policy != AsciiFoldingPolicy::Historical {
-        NGRAM_ASCII_FOLDING_POLICY_VERSION
+        NGRAM_PRESERVING_FOLDING_VERSION
     } else if results_are_row_addresses {
         NGRAM_ROW_ADDR_DOMAIN_VERSION
     } else {
@@ -148,8 +149,8 @@ pub static POSTINGS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
         POSTINGS_FIELD.clone(),
     ]))
 });
-/// Lower-cases and ASCII-folds text the way every segment written before the
-/// folding policy existed did ([`AsciiFoldingPolicy::Historical`]).
+/// Lower-cases and ASCII-folds text the way every segment before
+/// [`NGRAM_PRESERVING_FOLDING_VERSION`] does ([`AsciiFoldingPolicy::Historical`]).
 pub static TEXT_PREPPER: LazyLock<TextAnalyzer> = LazyLock::new(|| {
     TextAnalyzer::builder(RawTokenizer::default())
         .filter(LowerCaser)
@@ -353,9 +354,10 @@ fn token_to_ngram(token: u32, ngram_length: usize) -> String {
 /// The trigram condition a regex is answered with, as a plan shows it.
 ///
 /// A plan is formatted without the segments it runs on, so this shows the
-/// condition of a segment with [`AsciiFoldingPolicy::PreserveNonAscii`], the
-/// policy of every newly built index. A segment with the historical policy
-/// derives its own condition from the same pattern.
+/// condition of a segment that folds with
+/// [`AsciiFoldingPolicy::PreserveNonAscii`], the algorithm of every newly built
+/// index. A segment that folds with the historical algorithm derives its own
+/// condition from the same pattern.
 pub(crate) fn regex_trigrams(pattern: &str) -> String {
     const MAX_LEN: usize = 256;
     let mut trigrams =
@@ -550,8 +552,9 @@ pub struct NGramIndex {
     /// [`NGRAM_ROW_ADDR_DOMAIN_VERSION`]). See
     /// [`ScalarIndex::results_are_row_addresses`].
     results_are_row_addresses: bool,
-    /// The ASCII folding policy the segment was built with. Query text is
-    /// folded the same way, and every segment derived from this one keeps it.
+    /// The ASCII folding algorithm the segment's format version selects.
+    /// Query text is folded the same way, and every segment derived from this
+    /// one is written at a version that selects it too.
     ascii_folding_policy: AsciiFoldingPolicy,
 }
 
@@ -720,10 +723,11 @@ impl NGramIndex {
     /// `new_data`) shares; the caller must not mix domains, since the posting
     /// lists are unioned as-is. The merged segment is written in that domain.
     ///
-    /// `ascii_folding_policy` is likewise the policy every source segment
-    /// shares: segments with different policies hold different trigrams for
-    /// the same text and must never be merged. `new_data` is tokenized with it
-    /// and the merged segment records it.
+    /// `ascii_folding_policy` is likewise the folding algorithm every source
+    /// segment's version selects: segments with different algorithms hold
+    /// different trigrams for the same text and must never be merged.
+    /// `new_data` is tokenized with it and the merged segment is written at a
+    /// version that selects it.
     pub async fn merge_segments(
         segment_stores: &[Arc<dyn IndexStore>],
         new_data: Option<SendableRecordBatchStream>,
@@ -776,7 +780,7 @@ impl NGramIndex {
             )
             .await?;
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&ngram_index_details(ascii_folding_policy))?,
+            index_details: prost_types::Any::from_msg(&pbold::NGramIndexDetails::default())?,
             index_version: ngram_index_version(results_are_row_addresses, ascii_folding_policy),
             files: vec![file],
         })
@@ -878,13 +882,11 @@ impl NGramIndex {
         let file = writer.finish().await?;
 
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&ngram_index_details(
-                self.ascii_folding_policy,
-            ))?,
+            index_details: prost_types::Any::from_msg(&pbold::NGramIndexDetails::default())?,
             // Preserve this segment's own domain: remapping a row-id-domain
             // segment (valid without stable row ids, where a row id already
             // is a row address) must not silently flip it to address domain.
-            // Its folding policy is kept the same way.
+            // Its version, and so its folding algorithm, is kept the same way.
             index_version: ngram_index_version(
                 self.results_are_row_addresses,
                 self.ascii_folding_policy,
@@ -1052,9 +1054,7 @@ impl ScalarIndex for NGramIndex {
             .await?;
 
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&ngram_index_details(
-                self.ascii_folding_policy,
-            ))?,
+            index_details: prost_types::Any::from_msg(&pbold::NGramIndexDetails::default())?,
             // New data is always scanned as row addresses, which only matches a
             // row-id-domain segment where the two coincide (no stable row
             // ids); the caller rebuilds such a segment otherwise. Either way
@@ -1076,9 +1076,9 @@ impl ScalarIndex for NGramIndex {
     }
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
-        // Name the policy explicitly: parameters without one select the
-        // policy of a new index, and a segment derived from this one must
-        // keep this segment's policy.
+        // Name the algorithm explicitly: parameters without one select the
+        // algorithm of a new index, and a segment derived from this one must
+        // be written at a version that selects this segment's algorithm.
         Ok(
             ScalarIndexParams::for_builtin(BuiltinIndexType::NGram).with_params(
                 &NGramIndexParams {
@@ -1089,12 +1089,16 @@ impl ScalarIndex for NGramIndex {
     }
 }
 
-/// The training parameters of an NGram index.
+/// The training parameters of an NGram index. They are build-time options:
+/// none of them is persisted with the index.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct NGramIndexParams {
-    /// The ASCII folding policy to build with. Absent selects
-    /// [`AsciiFoldingPolicy::PreserveNonAscii`], the policy of a new index;
-    /// parameters derived from an existing segment always name its policy.
+    /// The ASCII folding algorithm to build with, which selects the format
+    /// version written: [`AsciiFoldingPolicy::PreserveNonAscii`] writes
+    /// [`NGRAM_PRESERVING_FOLDING_VERSION`], [`AsciiFoldingPolicy::Historical`]
+    /// the version written before it existed. Absent selects the preserving
+    /// algorithm, that of a new index; parameters derived from an existing
+    /// segment always name the algorithm its version selects.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1115,7 +1119,7 @@ impl NGramIndexParams {
             .map_err(|err| Error::invalid_input(format!("invalid NGram index parameters: {err}")))
     }
 
-    /// The policy a segment built with these parameters records.
+    /// The algorithm a segment built with these parameters folds with.
     pub fn effective_ascii_folding_policy(&self) -> AsciiFoldingPolicy {
         self.ascii_folding_policy
             .unwrap_or(AsciiFoldingPolicy::PreserveNonAscii)
@@ -1134,42 +1138,16 @@ fn serialize_ascii_folding_policy<S: serde::Serializer>(
     }
 }
 
-/// The details of an NGram segment built with `policy`. The historical policy
-/// is recorded by leaving the field absent, as every older writer did.
-fn ngram_index_details(policy: AsciiFoldingPolicy) -> pbold::NGramIndexDetails {
-    pbold::NGramIndexDetails {
-        ascii_folding_policy: (policy != AsciiFoldingPolicy::Historical)
-            .then(|| pbold::AsciiFoldingPolicy::from(policy) as i32),
-    }
-}
-
-/// The ASCII folding policy of an NGram segment persisted with `details` at
-/// `index_version`.
-///
-/// Refuses a policy this build does not know, and a non-historical policy
-/// below [`NGRAM_ASCII_FOLDING_POLICY_VERSION`]: only a writer that gated it
-/// may record one, so such a segment is corrupt.
-pub fn ngram_ascii_folding_policy(
-    details: &prost_types::Any,
-    index_version: u32,
-) -> Result<AsciiFoldingPolicy> {
-    let details = if details.value.is_empty() {
-        pbold::NGramIndexDetails::default()
+/// The ASCII folding algorithm an NGram segment at `index_version` folds
+/// with. The format version is the only record of it: segments at
+/// [`NGRAM_PRESERVING_FOLDING_VERSION`] or later use the preserving
+/// algorithm, earlier segments the historical one.
+pub fn ngram_ascii_folding_policy_for_version(index_version: u32) -> AsciiFoldingPolicy {
+    if index_version >= NGRAM_PRESERVING_FOLDING_VERSION {
+        AsciiFoldingPolicy::PreserveNonAscii
     } else {
-        details.to_msg::<pbold::NGramIndexDetails>()?
-    };
-    let policy =
-        super::inverted::tokenizer::ascii_folding_policy_from_proto(details.ascii_folding_policy)?;
-    if policy != AsciiFoldingPolicy::Historical
-        && index_version < NGRAM_ASCII_FOLDING_POLICY_VERSION
-    {
-        return Err(Error::invalid_input(format!(
-            "NGram segment at index_version {index_version} records ASCII folding policy \
-             '{}', which requires index_version {NGRAM_ASCII_FOLDING_POLICY_VERSION} or later",
-            super::inverted::tokenizer::ascii_folding_policy_name(policy)
-        )));
+        AsciiFoldingPolicy::Historical
     }
-    Ok(policy)
 }
 
 #[derive(Debug, Clone)]
@@ -1178,7 +1156,7 @@ pub struct NGramIndexBuilderOptions {
     /// How many partitions the token space is sharded across. Spilling is tracked
     /// per worker, so tests pin this to keep the spill/merge schedule deterministic.
     num_workers: usize,
-    /// The ASCII folding policy text is tokenized with.
+    /// The ASCII folding algorithm text is tokenized with.
     ascii_folding_policy: AsciiFoldingPolicy,
 }
 
@@ -2381,8 +2359,10 @@ impl CacheKey for NGramIndexStateKey {
 pub struct NGramIndexPlugin;
 
 impl NGramIndexPlugin {
-    /// Train a segment with the historical folding policy, as every older
-    /// writer did. Plugin training picks the policy from the parameters.
+    /// Train a segment with the historical folding algorithm, as every older
+    /// writer did; commit it at a version below
+    /// [`NGRAM_PRESERVING_FOLDING_VERSION`]. Plugin training picks the
+    /// algorithm, and so the version, from the parameters.
     pub async fn train_ngram_index(
         batches_source: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
@@ -2465,7 +2445,7 @@ impl BasicTrainer for NGramIndexPlugin {
         )
         .await?;
         Ok(CreatedIndex {
-            index_details: prost_types::Any::from_msg(&ngram_index_details(ascii_folding_policy))?,
+            index_details: prost_types::Any::from_msg(&pbold::NGramIndexDetails::default())?,
             index_version: ngram_index_version(true, ascii_folding_policy),
             files: vec![file],
         })
@@ -2580,13 +2560,13 @@ impl ScalarIndexPlugin for NGramIndexPlugin {
     async fn load_index(
         &self,
         index_store: Arc<dyn IndexStore>,
-        index_details: &prost_types::Any,
+        _index_details: &prost_types::Any,
         index_version: u32,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let results_are_row_addresses = index_version >= NGRAM_ROW_ADDR_DOMAIN_VERSION;
-        let ascii_folding_policy = ngram_ascii_folding_policy(index_details, index_version)?;
+        let ascii_folding_policy = ngram_ascii_folding_policy_for_version(index_version);
         Ok(NGramIndex::load(
             index_store,
             frag_reuse_index,
@@ -2603,13 +2583,13 @@ impl ScalarIndexPlugin for NGramIndexPlugin {
     async fn load_index_with_remapping(
         &self,
         index_store: Arc<dyn IndexStore>,
-        index_details: &prost_types::Any,
+        _index_details: &prost_types::Any,
         index_version: u32,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let results_are_row_addresses = index_version >= NGRAM_ROW_ADDR_DOMAIN_VERSION;
-        let ascii_folding_policy = ngram_ascii_folding_policy(index_details, index_version)?;
+        let ascii_folding_policy = ngram_ascii_folding_policy_for_version(index_version);
         Ok(NGramIndex::load_with_remapping(
             index_store,
             remapping,
@@ -3134,12 +3114,16 @@ mod tests {
             .await
     }
 
-    fn recorded_policy(created: &crate::scalar::CreatedIndex) -> Option<i32> {
-        created
-            .index_details
-            .to_msg::<crate::pbold::NGramIndexDetails>()
-            .unwrap()
-            .ascii_folding_policy
+    /// The details of every NGram segment are empty: the version alone
+    /// selects the folding algorithm.
+    fn assert_empty_details(created: &crate::scalar::CreatedIndex) {
+        assert_eq!(
+            created
+                .index_details
+                .to_msg::<crate::pbold::NGramIndexDetails>()
+                .unwrap(),
+            crate::pbold::NGramIndexDetails::default()
+        );
     }
 
     async fn contains(index: &dyn ScalarIndex, needle: &str) -> SearchResult {
@@ -3183,20 +3167,17 @@ mod tests {
         );
     }
 
-    /// A new index records the preserving policy at the version that gates it,
-    /// and folds query text the way it folded the indexed text.
+    /// A new index is written at the version that selects the preserving
+    /// algorithm, and folds query text the way it folded the indexed text.
     #[tokio::test]
     async fn test_new_index_preserves_non_ascii() {
         let (created, store, _tmpdir) =
             plugin_train("{}", &["xa\u{bd}by", "xa1/2by", "xa12by"]).await;
         assert_eq!(
             created.index_version,
-            crate::scalar::ngram::NGRAM_ASCII_FOLDING_POLICY_VERSION
+            crate::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION
         );
-        assert_eq!(
-            recorded_policy(&created),
-            Some(crate::pbold::AsciiFoldingPolicy::PreserveNonAscii as i32)
-        );
+        assert_empty_details(&created);
         let index = plugin_load(store, &created).await.unwrap();
         assert_eq!(
             index.derive_index_params().unwrap().params.as_deref(),
@@ -3220,9 +3201,9 @@ mod tests {
         );
     }
 
-    /// Parameters naming the historical policy (what an existing segment
-    /// derives) build what every older writer built: no recorded policy, at a
-    /// version an older reader understands.
+    /// Parameters naming the historical algorithm (what an existing segment
+    /// derives) build what every older writer built, at a version an older
+    /// reader understands.
     #[tokio::test]
     async fn test_historical_params_build_old_format() {
         let (created, store, _tmpdir) = plugin_train(
@@ -3234,7 +3215,7 @@ mod tests {
             created.index_version,
             crate::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION
         );
-        assert_eq!(recorded_policy(&created), None);
+        assert_empty_details(&created);
         let index = plugin_load(store, &created).await.unwrap();
         // The historical folding: "½" reads as "12".
         assert_eq!(
@@ -3247,8 +3228,8 @@ mod tests {
         );
     }
 
-    /// Updating and remapping a segment keep its policy and version, whichever
-    /// policy it has.
+    /// Updating and remapping a segment keep its version, and so its folding
+    /// algorithm, whichever algorithm it has.
     #[rstest]
     #[case::historical("{\"ascii_folding_policy\":\"historical\"}")]
     #[case::preserve_non_ascii("{}")]
@@ -3269,14 +3250,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.index_version, created.index_version);
-        assert_eq!(recorded_policy(&updated), recorded_policy(&created));
+        assert_empty_details(&updated);
         let updated_index = plugin_load(update_store, &updated).await.unwrap();
         // New rows were tokenized with the segment's own policy.
-        let expected = if recorded_policy(&created).is_some() {
-            [0, 2].as_slice()
-        } else {
-            [0].as_slice()
-        };
+        let expected =
+            if created.index_version == crate::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION {
+                [0, 2].as_slice()
+            } else {
+                [0].as_slice()
+            };
         assert_eq!(
             contains(updated_index.as_ref(), "xa\u{bd}by").await,
             SearchResult::at_most(RowAddrTreeMap::from_iter(expected.iter().copied()))
@@ -3296,24 +3278,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remapped.index_version, created.index_version);
-        assert_eq!(recorded_policy(&remapped), recorded_policy(&created));
+        assert_empty_details(&remapped);
     }
 
-    /// A reader refuses a policy it does not know, and a non-historical policy
-    /// below the version that gates it.
+    /// The version a segment is opened at alone selects how query text is
+    /// folded. Versions 1 and 2 share a layout, and all-ASCII text indexes the
+    /// same under either algorithm, so the same files open at either version.
     #[rstest]
-    #[case::ungated_policy(Some(1), crate::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION)]
-    #[case::unknown_policy(Some(7), crate::scalar::ngram::NGRAM_ASCII_FOLDING_POLICY_VERSION)]
+    // "½" folds to "1/2": the trigrams "xa1" and "2by" match rows 0 and 1.
+    #[case::preserving(crate::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION, &[0, 1])]
+    // "½" folds to "12": only row 0 holds "a12" and "12b".
+    #[case::historical(crate::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION, &[0])]
     #[tokio::test]
-    async fn test_load_refuses_bad_policy(#[case] policy: Option<i32>, #[case] version: u32) {
+    async fn test_version_selects_query_folding(
+        #[case] index_version: u32,
+        #[case] expected: &[u64],
+    ) {
         let (mut created, store, _tmpdir) =
-            plugin_train(r#"{"ascii_folding_policy":"historical"}"#, &["cat"]).await;
-        created.index_details = prost_types::Any::from_msg(&crate::pbold::NGramIndexDetails {
-            ascii_folding_policy: policy,
-        })
-        .unwrap();
-        created.index_version = version;
-        assert!(plugin_load(store, &created).await.is_err());
+            plugin_train("{}", &["xa12by", "xa1/2by", "other"]).await;
+        created.index_version = index_version;
+        let index = plugin_load(store, &created).await.unwrap();
+        assert_eq!(
+            contains(index.as_ref(), "xa\u{bd}by").await,
+            SearchResult::at_most(RowAddrTreeMap::from_iter(expected.iter().copied()))
+        );
     }
 
     /// Counts the posting lists a search loads from storage.

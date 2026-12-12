@@ -936,7 +936,7 @@ async fn test_optimize_empty_code_fts_index_preserves_params(#[case] block_size:
     assert_eq!(indices.len(), 1);
     assert_eq!(
         indices[0].index_version,
-        INVERTED_ASCII_FOLDING_POLICY_VERSION as i32
+        INVERTED_PRESERVING_FOLDING_VERSION as i32
     );
 
     dataset.optimize_indices(&Default::default()).await.unwrap();
@@ -945,7 +945,7 @@ async fn test_optimize_empty_code_fts_index_preserves_params(#[case] block_size:
     assert_eq!(indices.len(), 1);
     assert_eq!(
         indices[0].index_version,
-        INVERTED_ASCII_FOLDING_POLICY_VERSION as i32
+        INVERTED_PRESERVING_FOLDING_VERSION as i32
     );
     let details = indices[0]
         .index_details

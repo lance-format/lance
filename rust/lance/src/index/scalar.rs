@@ -783,13 +783,14 @@ pub(super) async fn build_scalar_index(
     // diverge -- needs the address-domain version these plugins actually
     // trained.
     //
-    // An NGram segment that records a non-historical ASCII folding policy
-    // keeps its version, which is what gates the policy for older readers.
+    // An NGram segment that folds with the preserving algorithm keeps its
+    // version: the version is what selects the algorithm, and it gates the
+    // segment from older readers.
     let ngram_gates_policy = params
         .index_type
         .eq_ignore_ascii_case(BuiltinIndexType::NGram.as_str())
         && created_index.index_version
-            >= lance_index::scalar::ngram::NGRAM_ASCII_FOLDING_POLICY_VERSION;
+            >= lance_index::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION;
     if !dataset.manifest.uses_stable_row_ids() && !ngram_gates_policy {
         if let Some(version) = row_id_domain_version(&params.index_type) {
             created_index.index_version = version;
@@ -915,10 +916,7 @@ pub async fn load_scalar_segment_params(
         let params = InvertedIndex::load_training_params(
             &store,
             inverted_details.document_granularity.try_into()?,
-            lance_index::scalar::inverted::checked_ascii_folding_policy(
-                &inverted_details,
-                u32::try_from(segment.index_version).unwrap_or(0),
-            )?,
+            inverted::segment_ascii_folding_policy(segment),
         )
         .await?;
         return inverted::covering_training_params(dataset, params, &segment.covering_fields);

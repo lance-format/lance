@@ -501,11 +501,13 @@ impl ScalarIndex for JsonIndex {
 /// The parameters a JSON index trains its target with.
 ///
 /// A JSON segment's own version gates nothing about its target's ASCII
-/// folding policy: a build that predates the policy reads a JSON segment it
-/// understands and loads the NGram target inside it without looking at the
-/// policy, so it would fold query text the historical way. A JSON-wrapped
-/// NGram target therefore keeps the historical policy, and asking for another
-/// is refused.
+/// folding algorithm: a build that predates the preserving algorithm reads a
+/// JSON segment it understands and loads the NGram target inside it without
+/// refusing a target version it does not support, so it would fold query text
+/// the historical way. A JSON-wrapped NGram target therefore keeps the
+/// historical algorithm, and so a version below
+/// [`crate::scalar::ngram::NGRAM_PRESERVING_FOLDING_VERSION`]; asking for the
+/// preserving algorithm is refused.
 fn target_training_params(
     params: &JsonIndexParameters,
     target_plugin_name: &str,

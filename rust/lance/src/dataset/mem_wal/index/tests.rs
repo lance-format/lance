@@ -779,7 +779,7 @@ fn fts_from_metadata_preserves_format_version() {
 
     // From INVERTED_ROW_ADDR_DOMAIN_VERSION the two axes are independent, so
     // the posting format is read from the details and any of them can pair
-    // with version 4, or with version 5 (the folding-policy gate).
+    // with version 4, or with version 5 (the preserving-folding version).
     for index_version in [4, 5] {
         for expected_format_version in [
             InvertedListFormatVersion::V1,
@@ -826,7 +826,8 @@ fn fts_from_metadata_rejects_unsupported_format_version() {
     let arrow_schema = create_test_schema();
     let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
-    // Versions up to 5 (the folding-policy gate) are supported; 6 is not.
+    // 5 (INVERTED_PRESERVING_FOLDING_VERSION) is the newest supported
+    // version; 6 is not.
     let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(6))
         .unwrap_err();
     assert!(
@@ -835,29 +836,31 @@ fn fts_from_metadata_rejects_unsupported_format_version() {
     );
 }
 
-/// A version 5 segment records a non-historical ASCII folding policy, and the
-/// resolved params fold with it.
-#[test]
-fn fts_from_metadata_resolves_the_ascii_folding_policy_of_a_v5_segment() {
+/// The resolved params fold with the algorithm the segment's format version
+/// selects: the preserving one at version 5, the historical one before. The
+/// details are the same either way.
+#[rstest::rstest]
+#[case::v5(5, lance_tokenizer::AsciiFoldingPolicy::PreserveNonAscii)]
+#[case::v4(4, lance_tokenizer::AsciiFoldingPolicy::Historical)]
+fn fts_from_metadata_resolves_the_ascii_folding_policy_from_the_version(
+    #[case] index_version: i32,
+    #[case] expected: lance_tokenizer::AsciiFoldingPolicy,
+) {
     let arrow_schema = create_test_schema();
     let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
     let details = pbold::InvertedIndexDetails {
         posting_format_version: Some(InvertedListFormatVersion::V3.index_version()),
         ascii_folding: true,
-        ascii_folding_policy: Some(pbold::AsciiFoldingPolicy::PreserveNonAscii as i32),
         ..Default::default()
     };
     let config = FtsMemIndexPlugin::resolve_from_metadata(
         "fts_idx",
         &schema,
-        &fts_index_metadata_with_details(5, Some(details)),
+        &fts_index_metadata_with_details(index_version, Some(details)),
     )
     .unwrap();
     let config = fts_params(&config);
-    assert_eq!(
-        config.params.effective_ascii_folding_policy(),
-        lance_tokenizer::AsciiFoldingPolicy::PreserveNonAscii
-    );
+    assert_eq!(config.params.effective_ascii_folding_policy(), expected);
 }
 
 #[test]

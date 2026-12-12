@@ -241,14 +241,21 @@ pub struct InvertedIndexParams {
     pub(crate) ascii_folding: bool,
 
     /// How ASCII folding treats characters whose decomposition mixes ASCII
-    /// and non-ASCII parts. Only meaningful when `ascii_folding` is true.
+    /// and non-ASCII parts. Only changes tokens when `ascii_folding` is true.
     ///
-    /// This is persisted in `InvertedIndexDetails.ascii_folding_policy`, not
-    /// in the tokenizer params stored inside the physical index; a loaded
-    /// index takes it from its details. `None` means the caller did not pick
-    /// one: tokenizers then fold with the historical policy, and a request to
-    /// train a new index through [`Self::from_training_json`] picks
-    /// [`AsciiFoldingPolicy::PreserveNonAscii`].
+    /// Nothing persists this value: a segment's format version selects its
+    /// algorithm (see [`super::ascii_folding_policy_for_version`]). When
+    /// building, it selects the version written:
+    /// [`AsciiFoldingPolicy::PreserveNonAscii`] writes
+    /// [`super::INVERTED_PRESERVING_FOLDING_VERSION`], and
+    /// [`AsciiFoldingPolicy::Historical`] the version written before it
+    /// existed. A loaded index sets it from its segment's version, and ignores
+    /// any value in the tokenizer params stored inside the index. `None` means
+    /// the caller did not pick one: tokenizers then fold with the historical
+    /// algorithm, and a request to train a new index through
+    /// [`Self::from_training_json`] picks the preserving algorithm. Without
+    /// folding no algorithm changes a token, so the version written is the
+    /// one written before the preserving algorithm existed.
     #[serde(skip_serializing)]
     pub(crate) ascii_folding_policy: Option<AsciiFoldingPolicy>,
 
@@ -514,13 +521,15 @@ impl TryFrom<&InvertedIndexParams> for pbold::InvertedIndexDetails {
             ),
             document_granularity: PbDocumentGranularity::from(params.document_granularity) as i32,
             posting_format_version: Some(params.resolved_format_version().index_version()),
-            ascii_folding_policy: params
-                .records_ascii_folding_policy()
-                .map(|policy| pbold::AsciiFoldingPolicy::from(policy) as i32),
         })
     }
 }
 
+/// The details do not say which ASCII folding algorithm the segment uses: its
+/// format version does. The returned params name none, so they fold with the
+/// historical algorithm; a caller that knows the segment's version sets it
+/// with [`InvertedIndexParams::ascii_folding_policy`] and
+/// [`super::ascii_folding_policy_for_version`].
 impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
     type Error = Error;
 
@@ -543,7 +552,6 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
                 .posting_format_version
                 .map(|version| resolve_fts_format_version(Some(&version.to_string())))
                 .transpose()?;
-            params.ascii_folding_policy = Some(ascii_folding_policy_of_details(details)?);
             return Ok(params);
         }
 
@@ -589,45 +597,8 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
             .posting_format_version
             .map(|version| resolve_fts_format_version(Some(&version.to_string())))
             .transpose()?;
-        params.ascii_folding_policy = Some(ascii_folding_policy_of_details(details)?);
         params.validate(None)?;
         Ok(params)
-    }
-}
-
-impl From<AsciiFoldingPolicy> for pbold::AsciiFoldingPolicy {
-    fn from(policy: AsciiFoldingPolicy) -> Self {
-        match policy {
-            AsciiFoldingPolicy::Historical => Self::Historical,
-            AsciiFoldingPolicy::PreserveNonAscii => Self::PreserveNonAscii,
-        }
-    }
-}
-
-/// The folding policy an FTS segment's details record.
-///
-/// An absent value selects the historical folding of every segment written
-/// before the field existed. A value this build does not know is an error: a
-/// reader must not fold query text with a policy other than the segment's.
-pub fn ascii_folding_policy_of_details(
-    details: &pbold::InvertedIndexDetails,
-) -> Result<AsciiFoldingPolicy> {
-    ascii_folding_policy_from_proto(details.ascii_folding_policy)
-}
-
-pub(crate) fn ascii_folding_policy_from_proto(value: Option<i32>) -> Result<AsciiFoldingPolicy> {
-    match value.map(pbold::AsciiFoldingPolicy::try_from) {
-        None | Some(Ok(pbold::AsciiFoldingPolicy::Historical)) => {
-            Ok(AsciiFoldingPolicy::Historical)
-        }
-        Some(Ok(pbold::AsciiFoldingPolicy::PreserveNonAscii)) => {
-            Ok(AsciiFoldingPolicy::PreserveNonAscii)
-        }
-        Some(Err(_)) => Err(Error::invalid_input(format!(
-            "unknown ASCII folding policy {}; this build cannot fold query text the way \
-             the index was built",
-            value.unwrap_or_default()
-        ))),
     }
 }
 
@@ -1063,15 +1034,19 @@ impl InvertedIndexParams {
 
     /// Fold with `policy` when `ascii_folding` is true.
     ///
-    /// A new index created through the dataset API folds with
-    /// [`AsciiFoldingPolicy::PreserveNonAscii`] unless a policy is set here.
-    /// Existing indexes keep the policy recorded in their details.
+    /// When building, this selects the format version written:
+    /// [`AsciiFoldingPolicy::PreserveNonAscii`] writes
+    /// [`super::INVERTED_PRESERVING_FOLDING_VERSION`], which only readers that
+    /// know the preserving algorithm open. A new index created through the
+    /// dataset API folds with it unless a policy is set here. Existing indexes
+    /// keep the algorithm their format version selects, whatever is set here.
     pub fn ascii_folding_policy(mut self, policy: AsciiFoldingPolicy) -> Self {
         self.ascii_folding_policy = Some(policy);
         self
     }
 
-    /// The policy that was set or loaded, if any.
+    /// The policy that was set, or that a loaded index's format version
+    /// selects, if any.
     pub fn get_ascii_folding_policy(&self) -> Option<AsciiFoldingPolicy> {
         self.ascii_folding_policy
     }
@@ -1082,12 +1057,14 @@ impl InvertedIndexParams {
         self.ascii_folding_policy.unwrap_or_default()
     }
 
-    /// The policy an index built from these params records in its details:
-    /// `None` for the historical folding, or when folding is off and the
-    /// policy has no meaning.
-    pub(crate) fn records_ascii_folding_policy(&self) -> Option<AsciiFoldingPolicy> {
-        let policy = self.effective_ascii_folding_policy();
-        (self.ascii_folding && policy != AsciiFoldingPolicy::Historical).then_some(policy)
+    /// Whether a segment built from these params is written at
+    /// [`super::INVERTED_PRESERVING_FOLDING_VERSION`], the version that
+    /// selects the preserving algorithm. Without folding the algorithm
+    /// changes no token, so such a segment keeps the version written before
+    /// the preserving algorithm existed, which more readers open.
+    pub(crate) fn writes_preserving_folding(&self) -> bool {
+        self.ascii_folding
+            && self.effective_ascii_folding_policy() == AsciiFoldingPolicy::PreserveNonAscii
     }
 
     /// Set whether code identifiers are split into subwords.
@@ -1285,8 +1262,10 @@ impl InvertedIndexParams {
 
         let mut params: Self = serde_json::from_value(supplied)?;
         // A request that names no policy creates a new index, which folds
-        // with the corrected policy. Requests derived from an existing index
-        // name its policy, so the segments they add keep it.
+        // with the preserving algorithm and so is written at the version that
+        // selects it. Requests derived from an existing index name the
+        // algorithm its version selects, so the segments they add keep that
+        // version.
         if params.ascii_folding_policy.is_none() {
             params.ascii_folding_policy = Some(AsciiFoldingPolicy::PreserveNonAscii);
         }
@@ -1937,12 +1916,7 @@ mod tests {
         assert_eq!(code_config.split_on_numerics, Some(true));
         assert_eq!(code_config.preserve_original, Some(false));
         let round_tripped = InvertedIndexParams::try_from(&details).unwrap();
-        // Details always name the policy they were read with: an absent field
-        // is the historical policy.
-        assert_eq!(
-            round_tripped,
-            params.ascii_folding_policy(super::AsciiFoldingPolicy::Historical)
-        );
+        assert_eq!(round_tripped, params);
     }
 
     #[test]
@@ -2106,7 +2080,6 @@ mod tests {
             code_config: None,
             document_granularity: PbDocumentGranularity::Row as i32,
             posting_format_version: None,
-            ascii_folding_policy: None,
         };
         let params = InvertedIndexParams::try_from(&old_details).unwrap();
         assert_eq!(params.block_size, 128);
