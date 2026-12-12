@@ -15,6 +15,7 @@ package org.lance;
 
 import org.lance.delta.DatasetDelta;
 import org.lance.delta.DatasetDeltaBuilder;
+import org.lance.delta.DeltaScanOptions;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
@@ -146,7 +147,8 @@ public class DeltaTest {
 
           List<String> system =
               List.of("_rowid", "_row_created_at_version", "_row_last_updated_at_version");
-          try (ArrowReader projected = delta.getInsertedRows(List.of("id"))) {
+          DeltaScanOptions ids = DeltaScanOptions.builder().columns(List.of("id")).build();
+          try (ArrowReader projected = delta.getInsertedRows(ids)) {
             Assertions.assertTrue(projected.loadNextBatch());
             VectorSchemaRoot batch = projected.getVectorSchemaRoot();
             List<String> names =
@@ -158,7 +160,8 @@ public class DeltaTest {
             Assertions.assertEquals(3, ((IntVector) batch.getVector("id")).get(0));
             Assertions.assertFalse(projected.loadNextBatch());
           }
-          try (ArrowReader metadata = delta.getInsertedRows(List.of())) {
+          DeltaScanOptions metadataOnly = DeltaScanOptions.builder().columns(List.of()).build();
+          try (ArrowReader metadata = delta.getInsertedRows(metadataOnly)) {
             Assertions.assertTrue(metadata.loadNextBatch());
             Assertions.assertEquals(
                 system,
@@ -166,9 +169,10 @@ public class DeltaTest {
                     .map(Field::getName)
                     .collect(Collectors.toList()));
           }
+          DeltaScanOptions unknown = DeltaScanOptions.builder().columns(List.of("missing")).build();
           IllegalArgumentException error =
               Assertions.assertThrows(
-                  IllegalArgumentException.class, () -> delta.getInsertedRows(List.of("missing")));
+                  IllegalArgumentException.class, () -> delta.getInsertedRows(unknown));
           Assertions.assertTrue(error.getMessage().contains("missing"));
         }
       }

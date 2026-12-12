@@ -4,6 +4,7 @@
 //! Python dataset delta bindings.
 
 use chrono::{DateTime, Utc};
+use lance::dataset::delta::DeltaScanOptions;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 
@@ -40,13 +41,12 @@ impl DatasetDelta {
     ) -> PyResult<Bound<'py, PyAny>> {
         use arrow::pyarrow::IntoPyArrow;
         use arrow_array::RecordBatchReader;
+        let mut options = DeltaScanOptions::default();
+        if let Some(columns) = columns {
+            options = options.with_columns(columns);
+        }
         let stream = rt()
-            .block_on(None, async {
-                match columns {
-                    Some(columns) => self.inner.get_inserted_rows_with_columns(&columns).await,
-                    None => self.inner.get_inserted_rows().await,
-                }
-            })?
+            .block_on(None, self.inner.get_inserted_rows_with_options(&options))?
             .infer_error()?;
         let reader: Box<dyn RecordBatchReader + Send> = Box::new(LanceReader::from_stream(stream));
         reader.into_pyarrow(py)

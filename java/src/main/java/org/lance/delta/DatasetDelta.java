@@ -27,7 +27,6 @@ import org.apache.arrow.vector.ipc.ArrowReader;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
-import java.util.Optional;
 
 /**
  * A view of differences between two versions of a dataset.
@@ -64,37 +63,43 @@ public class DatasetDelta implements Closeable {
 
   private native List<Transaction> nativeListTransactions();
 
-  /** Stream inserted rows with all user columns. See {@link #getInsertedRows(List)}. */
+  /** Stream inserted rows with all user columns. See {@link #getInsertedRows(DeltaScanOptions)}. */
   public ArrowReader getInsertedRows() throws IOException {
-    return getInsertedRows(null);
+    return getInsertedRows(DeltaScanOptions.builder().build());
   }
 
   /**
    * Stream rows inserted in the range and still present at the end version.
    *
-   * <p>For example, {@code delta.getInsertedRows(List.of("id"))} reads only {@code id} and the
-   * three system columns {@code _rowid}, {@code _row_created_at_version}, and {@code
-   * _row_last_updated_at_version}. Values come from the end snapshot.
+   * <p>Values come from the end snapshot. The reader always includes {@code _rowid}, {@code
+   * _row_created_at_version}, and {@code _row_last_updated_at_version}.
    *
-   * @param columns user columns to read, or {@code null} for all user columns. An empty list
-   *     returns only the system columns.
+   * <pre>{@code
+   * DeltaScanOptions options = DeltaScanOptions.builder().columns(List.of("id")).build();
+   * try (ArrowReader reader = delta.getInsertedRows(options)) {
+   *   // Read the selected columns.
+   * }
+   * }</pre>
+   *
+   * @param options scan options for this read only
    * @return a reader that the caller must close
    * @throws IllegalArgumentException if a column is unknown or either nonzero endpoint lacks stable
    *     row IDs
    * @throws IOException if the stream cannot be opened
    */
-  public ArrowReader getInsertedRows(List<String> columns) throws IOException {
+  public ArrowReader getInsertedRows(DeltaScanOptions options) throws IOException {
+    Preconditions.checkNotNull(options);
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDeltaHandle != 0, "DatasetDelta is closed");
       BufferAllocator allocator = dataset.allocator();
       try (ArrowArrayStream s = ArrowArrayStream.allocateNew(allocator)) {
-        nativeGetInsertedRows(s.memoryAddress(), Optional.ofNullable(columns));
+        nativeGetInsertedRows(s.memoryAddress(), options);
         return Data.importArrayStream(allocator, s);
       }
     }
   }
 
-  private native void nativeGetInsertedRows(long streamAddress, Optional<List<String>> columns)
+  private native void nativeGetInsertedRows(long streamAddress, DeltaScanOptions options)
       throws IOException;
 
   /** Return a streaming ArrowReader for updated rows. */
