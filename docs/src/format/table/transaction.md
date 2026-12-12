@@ -689,6 +689,11 @@ for an unrelated object in the meantime.
 The full action vocabulary and the reasoning behind its shape are defined in
 `protos/transaction/actions.proto`.
 
+Fragment and index-segment additions carrying object metadata use distinct
+action variants, so older transaction decoders reject them instead of skipping
+the metadata. `FLAG_OBJECT_METADATA` alone does not guard transaction replay:
+some writers support that manifest flag but not these action variants.
+
 Actions apply in order, with one exception: `ReserveFragmentIds` and
 `ReserveRowIds` are summed and taken after the operation's own mints, wherever
 they appear. A reservation creates nothing another action can reference, so

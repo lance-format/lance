@@ -151,6 +151,12 @@ macro_rules! define_action_proto {
                     Some(pb_actions::action::Action::AddClustering(_)) => Err(Error::not_supported(
                         "AddClustering actions are not supported by this version of Lance",
                     )),
+                    Some(pb_actions::action::Action::AddFragmentWithMetadata(_)) => Err(Error::not_supported(
+                        "AddFragmentWithMetadata actions are not supported by this version of Lance",
+                    )),
+                    Some(pb_actions::action::Action::AddIndexSegmentWithMetadata(_)) => Err(Error::not_supported(
+                        "AddIndexSegmentWithMetadata actions are not supported by this version of Lance",
+                    )),
                     // An action written by a newer Lance decodes to no known
                     // variant, because protobuf drops the field it does not
                     // know. Reject rather than skip: silently dropping an
@@ -411,21 +417,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_clustering_action_is_rejected_until_implemented() {
+    #[rstest]
+    #[case::clustering(
+        pb_actions::action::Action::AddClustering(pb_actions::AddClustering::default()),
+        "AddClustering"
+    )]
+    #[case::fragment(
+        pb_actions::action::Action::AddFragmentWithMetadata(pb_actions::AddFragment::default()),
+        "AddFragmentWithMetadata"
+    )]
+    #[case::index_segment(
+        pb_actions::action::Action::AddIndexSegmentWithMetadata(
+            pb_actions::AddIndexSegment::default()
+        ),
+        "AddIndexSegmentWithMetadata"
+    )]
+    fn test_object_metadata_actions_are_rejected_until_implemented(
+        #[case] action: pb_actions::action::Action,
+        #[case] name: &str,
+    ) {
         let message = pb_actions::Action {
-            action: Some(pb_actions::action::Action::AddClustering(
-                pb_actions::AddClustering {
-                    local: 0,
-                    columns: vec![FieldRef::Committed(0).into()],
-                    provider: "org.example.cluster".into(),
-                    version: 1,
-                },
-            )),
+            action: Some(action),
         };
         let error = Action::try_from(message).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
-        assert!(error.to_string().contains("AddClustering"), "{error}");
+        assert!(error.to_string().contains(name), "{error}");
     }
 
     #[rstest]

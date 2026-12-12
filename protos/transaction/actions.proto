@@ -141,11 +141,20 @@ message UserStep {
 /*
  * A single granular change (a delta) or assertion. Legacy operations decompose
  * into an ordered list of these.
+ *
+ * Additions with clustering_id present or non-empty metadata must use
+ * add_fragment_with_metadata or add_index_segment_with_metadata, respectively.
+ * Without either field, writers use add_fragment or add_index_segment. Readers
+ * supporting object-metadata actions must reject these fields under the
+ * original variants: older readers recognize those variants and silently skip
+ * the fields. The distinct variants instead make older readers reject the
+ * action, including metadata-only additions without AddClustering.
  */
 message Action {
   oneof action {
     // -- Minting actions (allocate a new counter-based id via a Local token) --
     AddFragment add_fragment = 1;
+    AddFragment add_fragment_with_metadata = 26;
     AddField add_field = 3;
     AddBase add_base = 4;
     AddClustering add_clustering = 25;
@@ -167,6 +176,7 @@ message Action {
     AlterField alter_field = 13;
     // -- Index segments --
     AddIndexSegment add_index_segment = 14;
+    AddIndexSegment add_index_segment_with_metadata = 27;
     RemoveIndexSegment remove_index_segment = 15;
     AdjustIndexCoverage adjust_index_coverage = 16;
     DropIndex drop_index = 22;

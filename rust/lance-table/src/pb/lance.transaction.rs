@@ -270,11 +270,19 @@ impl ::prost::Name for UserStep {
 ///
 /// A single granular change (a delta) or assertion. Legacy operations decompose
 /// into an ordered list of these.
+///
+/// Additions with clustering_id present or non-empty metadata must use
+/// add_fragment_with_metadata or add_index_segment_with_metadata, respectively.
+/// Without either field, writers use add_fragment or add_index_segment. Readers
+/// supporting object-metadata actions must reject these fields under the
+/// original variants: older readers recognize those variants and silently skip
+/// the fields. The distinct variants instead make older readers reject the
+/// action, including metadata-only additions without AddClustering.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Action {
     #[prost(
         oneof = "action::Action",
-        tags = "1, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
+        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
     )]
     pub action: ::core::option::Option<action::Action>,
 }
@@ -285,6 +293,8 @@ pub mod action {
         /// -- Minting actions (allocate a new counter-based id via a Local token) --
         #[prost(message, tag = "1")]
         AddFragment(super::AddFragment),
+        #[prost(message, tag = "26")]
+        AddFragmentWithMetadata(super::AddFragment),
         #[prost(message, tag = "3")]
         AddField(super::AddField),
         #[prost(message, tag = "4")]
@@ -319,6 +329,8 @@ pub mod action {
         /// -- Index segments --
         #[prost(message, tag = "14")]
         AddIndexSegment(super::AddIndexSegment),
+        #[prost(message, tag = "27")]
+        AddIndexSegmentWithMetadata(super::AddIndexSegment),
         #[prost(message, tag = "15")]
         RemoveIndexSegment(super::RemoveIndexSegment),
         #[prost(message, tag = "16")]
