@@ -824,11 +824,11 @@ fn fts_from_metadata_rejects_unsupported_format_version() {
     let arrow_schema = create_test_schema();
     let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
-    // 4 (INVERTED_ROW_ADDR_DOMAIN_VERSION) is supported now; 5 is not.
-    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(5))
+    // Versions up to 5 (the folding-policy gate) are supported; 6 is not.
+    let err = FtsMemIndexPlugin::resolve_from_metadata("fts_idx", &schema, &fts_index_metadata(6))
         .unwrap_err();
     assert!(
-        err.to_string().contains("unsupported index_version 5"),
+        err.to_string().contains("unsupported index_version 6"),
         "{err}"
     );
 }

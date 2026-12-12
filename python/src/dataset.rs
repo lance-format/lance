@@ -5581,6 +5581,26 @@ fn prepare_vector_index_params(
     Ok(params)
 }
 
+/// Parse the `ascii_folding_policy` keyword of an INVERTED or NGRAM index.
+fn parse_ascii_folding_policy(value: &Bound<'_, PyAny>) -> PyResult<AsciiFoldingPolicy> {
+    let name: String = value.extract()?;
+    match name.as_str() {
+        "historical" => Ok(AsciiFoldingPolicy::Historical),
+        "preserve_non_ascii" => Ok(AsciiFoldingPolicy::PreserveNonAscii),
+        other => Err(PyValueError::new_err(format!(
+            "unknown ascii_folding_policy '{other}', expected 'historical' or \
+             'preserve_non_ascii'"
+        ))),
+    }
+}
+
+fn ascii_folding_policy_name(policy: AsciiFoldingPolicy) -> &'static str {
+    match policy {
+        AsciiFoldingPolicy::Historical => "historical",
+        AsciiFoldingPolicy::PreserveNonAscii => "preserve_non_ascii",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5851,25 +5871,5 @@ mod tests {
 
         assert!(!options.decoder_config.cache_repetition_index);
         assert!(options.decoder_config.validate_on_decode);
-    }
-}
-
-/// Parse the `ascii_folding_policy` keyword of an INVERTED or NGRAM index.
-fn parse_ascii_folding_policy(value: &Bound<'_, PyAny>) -> PyResult<AsciiFoldingPolicy> {
-    let name: String = value.extract()?;
-    match name.as_str() {
-        "historical" => Ok(AsciiFoldingPolicy::Historical),
-        "preserve_non_ascii" => Ok(AsciiFoldingPolicy::PreserveNonAscii),
-        other => Err(PyValueError::new_err(format!(
-            "unknown ascii_folding_policy '{other}', expected 'historical' or \
-             'preserve_non_ascii'"
-        ))),
-    }
-}
-
-fn ascii_folding_policy_name(policy: AsciiFoldingPolicy) -> &'static str {
-    match policy {
-        AsciiFoldingPolicy::Historical => "historical",
-        AsciiFoldingPolicy::PreserveNonAscii => "preserve_non_ascii",
     }
 }
