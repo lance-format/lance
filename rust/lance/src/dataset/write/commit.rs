@@ -188,7 +188,8 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
-    /// Pass explicit per-base store parameters to retain on the committed handle.
+    /// Supply explicit per-base store parameters when opening a URI destination
+    /// and retain them on the committed handle.
     pub fn with_base_store_params(
         mut self,
         base_store_params: Option<HashMap<String, ObjectStoreParams>>,
@@ -544,13 +545,12 @@ mod tests {
     use lance_io::{assert_io_eq, assert_io_gt};
     use lance_table::format::is_detached_version;
     use lance_table::format::{
-        DataFile, Fragment, IndexMetadata, Manifest, Transaction as TableTransaction,
+        BasePath, DataFile, Fragment, IndexMetadata, Manifest, Transaction as TableTransaction,
     };
     use lance_table::io::commit::{
         CommitError, ManifestLocation, ManifestNamingScheme, ManifestWriter,
     };
-    use lance_table::transaction::Operation;
-    use lance_table::transaction::resolve_arrow_field_ids;
+    use lance_table::transaction::{Operation, UpdateMap, resolve_arrow_field_ids};
     use std::time::Duration;
 
     use object_store::throttle::ThrottleConfig;
@@ -594,6 +594,81 @@ mod tests {
         };
         assert_eq!(schema.field("a").unwrap().id, 42);
         assert_eq!(schema.metadata, metadata);
+    }
+
+    #[rstest::rstest]
+    #[case::append(false, 2)]
+    #[case::raw_commit(true, 1)]
+    #[tokio::test]
+    async fn test_uri_write_reopens_with_independent_base_params(
+        #[case] is_raw_commit: bool,
+        #[case] expected_rows: usize,
+    ) {
+        let uri = TempStrDir::default();
+        let base_uri = "memory:///independent-base";
+        let session = Arc::new(Session::default());
+        let base_store_params = HashMap::from([(
+            base_uri.to_owned(),
+            ObjectStoreParams {
+                block_size: Some(8192),
+                ..Default::default()
+            },
+        )]);
+        let batch = record_batch!(("id", Int32, [1])).unwrap();
+        let dataset = InsertBuilder::new(uri.as_str())
+            .with_params(&WriteParams {
+                session: Some(session.clone()),
+                initial_bases: Some(vec![BasePath::new(1, base_uri.to_owned(), None, false)]),
+                target_bases: Some(vec![1]),
+                base_store_params: Some(base_store_params.clone()),
+                ..Default::default()
+            })
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+
+        let committed = if is_raw_commit {
+            let transaction = Transaction::new(
+                version,
+                Operation::UpdateConfig {
+                    config_updates: Some(UpdateMap {
+                        update_entries: vec![("test.config", "updated").into()],
+                        replace: false,
+                    }),
+                    table_metadata_updates: None,
+                    schema_metadata_updates: None,
+                    field_metadata_updates: HashMap::new(),
+                },
+                None,
+            );
+            CommitBuilder::new(uri.as_str())
+                .with_session(session)
+                .with_base_store_params(Some(base_store_params))
+                .execute(transaction)
+                .await
+                .unwrap()
+        } else {
+            InsertBuilder::new(uri.as_str())
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    session: Some(session),
+                    base_store_params: Some(base_store_params),
+                    ..Default::default()
+                })
+                .execute(vec![batch])
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(committed.version().version, version + 1);
+        let base = &committed.manifest.base_paths[&1];
+        let store_params = committed.store_params_for_base(Some(base)).unwrap();
+        assert_eq!(store_params.block_size, Some(8192));
+        assert_eq!(
+            committed.scan().try_into_batch().await.unwrap().num_rows(),
+            expected_rows
+        );
     }
 
     #[rstest::rstest]

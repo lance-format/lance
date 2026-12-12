@@ -650,6 +650,11 @@ impl<'a> InsertBuilder<'a> {
                 if let Some(session) = &params.session {
                     builder = builder.with_session(session.clone());
                 }
+                if let Some(base_store_params) = &params.base_store_params {
+                    for (base_path, store_params) in base_store_params {
+                        builder = builder.with_base_store_params(base_path, store_params.clone());
+                    }
+                }
                 let table_session = params
                     .session
                     .clone()

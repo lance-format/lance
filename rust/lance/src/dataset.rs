@@ -2193,10 +2193,10 @@ impl Dataset {
     /// Apply runtime configuration to this dataset handle.
     ///
     /// The returned handle keeps the loaded manifest and every store binding that
-    /// `config` does not replace. An explicit session wins over cache sizes, and
-    /// cache sizes create a new session on the same store registry so custom
-    /// object-store providers keep resolving. When `block_size` is set, the
-    /// primary store keeps its existing backend and only changes its read hint.
+    /// `config` does not replace. An explicit session wins over cache sizes.
+    /// Cache sizes create a new session with the same store registry and policy
+    /// for unregistered external blobs. When `block_size` is set, the primary
+    /// store keeps its existing backend and only changes its read hint.
     /// Replacing `storage_options_accessor` rebuilds the primary store through
     /// the session's registry, because the accessor is consumed when the store is
     /// constructed and must reach the backend that serves primary I/O.
@@ -2208,7 +2208,7 @@ impl Dataset {
             None if config.index_cache_size_bytes.is_some()
                 || config.metadata_cache_size_bytes.is_some() =>
             {
-                Some(Arc::new(Session::new(
+                let session = Session::new(
                     config
                         .index_cache_size_bytes
                         .unwrap_or(DEFAULT_INDEX_CACHE_SIZE),
@@ -2216,7 +2216,11 @@ impl Dataset {
                         .metadata_cache_size_bytes
                         .unwrap_or(DEFAULT_METADATA_CACHE_SIZE),
                     ds.session.store_registry(),
-                )))
+                )
+                .with_unregistered_external_blob_policy(
+                    ds.session.unregistered_external_blob_policy(),
+                );
+                Some(Arc::new(session))
             }
             None => None,
         };

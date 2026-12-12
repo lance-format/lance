@@ -302,7 +302,8 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
-    /// Pass explicit per-base store parameters to retain on the committed handle.
+    /// Supply explicit per-base store parameters when opening a URI destination
+    /// and retain them on the committed handle.
     pub fn with_base_store_params(
         mut self,
         base_store_params: Option<HashMap<String, ObjectStoreParams>>,
@@ -794,6 +795,11 @@ impl<'a> CommitBuilder<'a> {
                     .with_session(session.clone());
                 if let Some(handler) = &self.commit_handler {
                     builder = builder.with_commit_handler(handler.clone());
+                }
+                if let Some(base_store_params) = &self.base_store_params {
+                    for (base_path, store_params) in base_store_params.iter() {
+                        builder = builder.with_base_store_params(base_path, store_params.clone());
+                    }
                 }
 
                 // If we are using a detached version, we need to load the dataset.

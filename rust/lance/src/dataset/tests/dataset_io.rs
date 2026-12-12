@@ -25,8 +25,8 @@ use crate::dataset::{
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
-use crate::session::Session;
 use crate::session::caches::ManifestKey;
+use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use crate::utils::test::copy_test_data_to_tmp;
 use crate::{BlobArrayBuilder, BlobFieldOptions, Dataset, Error, Result, blob_field_with_options};
 use lance_table::format::{DataStorageFormat, ManifestBuildConfig};
@@ -3326,6 +3326,61 @@ async fn test_shallow_clone_cross_store(
         .await
         .unwrap();
     assert_eq!(chained.scan().try_into_batch().await.unwrap(), expected);
+}
+
+#[rstest]
+#[case::index_cache(Some(0), None, None)]
+#[case::metadata_cache(None, Some(0), None)]
+#[case::replacement_session(Some(0), Some(0), Some(UnregisteredExternalBlobPolicy::Allow))]
+#[tokio::test]
+async fn test_reconfigure_keeps_selected_session_blob_policy(
+    #[case] index_cache_size_bytes: Option<usize>,
+    #[case] metadata_cache_size_bytes: Option<usize>,
+    #[case] replacement_policy: Option<UnregisteredExternalBlobPolicy>,
+) {
+    let initial_policy = UnregisteredExternalBlobPolicy::Deny;
+    let initial_session =
+        Arc::new(Session::default().with_unregistered_external_blob_policy(initial_policy));
+    let dataset = Dataset::write(
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(1), BatchCount::from(1)),
+        "memory://",
+        Some(WriteParams {
+            session: Some(initial_session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let replacement_session = replacement_policy
+        .map(|policy| Arc::new(Session::default().with_unregistered_external_blob_policy(policy)));
+    let configured = dataset
+        .reconfigure(DatasetRuntimeConfig {
+            index_cache_size_bytes,
+            metadata_cache_size_bytes,
+            session: replacement_session.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let session = configured.session();
+    assert!(!Arc::ptr_eq(&session, &initial_session));
+    if let Some(replacement_session) = replacement_session {
+        assert!(Arc::ptr_eq(&session, &replacement_session));
+    }
+    let expected_policy = replacement_policy.unwrap_or(initial_policy);
+    assert_eq!(session.unregistered_external_blob_policy(), expected_policy);
+    assert_eq!(
+        configured
+            .table_view()
+            .to_table()
+            .session()
+            .unregistered_external_blob_policy(),
+        expected_policy
+    );
 }
 
 #[tokio::test]
