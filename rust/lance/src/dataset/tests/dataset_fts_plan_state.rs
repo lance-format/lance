@@ -1646,12 +1646,13 @@ async fn fts_recovers_coverage_after_legacy_row_update(
     }
 }
 
-async fn fts_after_unrelated_update(path: &str, predicate: &str) -> (Dataset, u64) {
-    let batch = record_batch!(
-        ("text", Utf8, ["needle", "needle"]),
-        ("other", Int32, [0, 1])
-    )
-    .unwrap();
+async fn fts_after_unrelated_update(
+    path: &str,
+    texts: &[Option<&str>],
+    predicate: &str,
+) -> (Dataset, u64) {
+    let values: Vec<_> = (0..texts.len() as i32).collect();
+    let batch = record_batch!(("text", Utf8, texts.to_vec()), ("other", Int32, values)).unwrap();
     let schema = batch.schema();
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch)], schema),
@@ -1719,20 +1720,18 @@ async fn fts_optimize_keeps_verified_current_writer_rows(
     #[case] expected: [(u64, i32); 2],
 ) {
     let dir = TempStrDir::default();
-    let (mut dataset, _) = fts_after_unrelated_update(dir.as_str(), predicate).await;
+    let (mut dataset, _) =
+        fts_after_unrelated_update(dir.as_str(), &[Some("needle"); 2], predicate).await;
     let options = if append_first {
+        let before = dataset.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(before.len(), 1);
         dataset
             .optimize_indices(&OptimizeOptions::append())
             .await
             .unwrap();
-        assert_eq!(
-            dataset
-                .load_indices_by_name("text_idx")
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
+        let after = dataset.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().any(|segment| segment.uuid == before[0].uuid));
         assert_eq!(needle_matches(&dataset, true).await, expected);
         OptimizeOptions::merge(2)
     } else {
@@ -1748,20 +1747,41 @@ async fn fts_optimize_keeps_verified_current_writer_rows(
     assert_eq!(needle_matches(&reopened, true).await, expected);
 }
 
+#[rstest]
+#[case::complete(Some("needle"), vec![(0, 0), (1, 8), (2, 8)], vec![(0, 0), (1, 8), (2, 8)])]
+#[case::missing_document(None, vec![(0, 0), (1, 8)], vec![(0, 0)])]
 #[tokio::test]
-async fn fts_reopens_healthy_merge_with_an_old_watermark() {
+async fn fts_reopens_merge_with_an_old_watermark(
+    #[case] last_text: Option<&str>,
+    #[case] expected: Vec<(u64, i32)>,
+    #[case] indexed: Vec<(u64, i32)>,
+) {
     let dir = TempStrDir::default();
-    let (mut dataset, build_version) = fts_after_unrelated_update(dir.as_str(), "other = 1").await;
+    let (mut dataset, build_version) = fts_after_unrelated_update(
+        dir.as_str(),
+        &[Some("needle"), Some("needle"), last_text],
+        "other > 0",
+    )
+    .await;
+    let updated_fragment = dataset
+        .fragments()
+        .iter()
+        .find(|fragment| fragment.physical_rows == Some(2))
+        .expect("the two updated rows should share one fragment")
+        .clone();
     dataset
         .optimize_indices(&OptimizeOptions::append())
         .await
         .unwrap();
     let sources = dataset.load_indices_by_name("text_idx").await.unwrap();
     assert_eq!(sources.len(), 2);
+    assert_eq!(needle_matches(&dataset, true).await, expected);
+    let source_uuids: Vec<_> = sources.iter().map(|source| source.uuid).collect();
     let merged = dataset
         .merge_existing_index_segments(sources)
         .await
         .unwrap();
+    assert!(!source_uuids.contains(&merged.uuid));
     assert_eq!(merged.dataset_version, build_version);
     dataset
         .commit_existing_index_segments("text_idx", "text", vec![merged])
@@ -1776,13 +1796,26 @@ async fn fts_reopens_healthy_merge_with_an_old_watermark() {
         .collect();
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0].dataset_version, build_version);
-    assert_eq!(needle_matches(&reopened, true).await, [(0, 0), (1, 8)]);
+    assert_eq!(
+        reopened.find_fragment(updated_fragment.id),
+        Some(&updated_fragment)
+    );
+    assert!(
+        segments[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .contains(updated_fragment.id as u32)
+    );
+    assert_eq!(needle_matches(&reopened, false).await, expected);
+    assert_eq!(needle_matches(&reopened, true).await, indexed);
 }
 
 #[tokio::test]
 async fn fts_optimize_rebase_leaves_later_row_move_uncovered() {
     let dir = TempStrDir::default();
-    let (dataset, _) = fts_after_unrelated_update(dir.as_str(), "other = 1").await;
+    let (dataset, _) =
+        fts_after_unrelated_update(dir.as_str(), &[Some("needle"); 2], "other = 1").await;
     let options = OptimizeOptions::default();
     let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
     let [task] = plan.tasks.as_slice() else {
@@ -1791,14 +1824,7 @@ async fn fts_optimize_rebase_leaves_later_row_move_uncovered() {
     let [merge] = plan.merges.as_slice() else {
         panic!("expected one FTS merge");
     };
-    let task_result = task.execute(&dataset).await.unwrap().unwrap();
-    let result = merge
-        .execute(&dataset, &[task_result])
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(result.segment.dataset_version, plan.read_version);
-
+    let planned_fragments = dataset.fragment_bitmap().clone();
     let mut newer = UpdateBuilder::new(Arc::new(dataset))
         .update_where("other = 0")
         .unwrap()
@@ -1812,6 +1838,21 @@ async fn fts_optimize_rebase_leaves_later_row_move_uncovered() {
         .new_dataset
         .as_ref()
         .clone();
+    let task_result = task.execute(&newer).await.unwrap().unwrap();
+    assert_eq!(task_result.read_version, plan.read_version);
+    assert_eq!(task_result.segment.dataset_version, plan.read_version);
+    assert_eq!(
+        task_result.segment.fragment_bitmap.as_ref(),
+        Some(planned_fragments.as_ref())
+    );
+    let task_uuid = task_result.segment.uuid;
+    let result = merge
+        .execute(&newer, &[task_result])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.segment.uuid, task_uuid);
+    assert_eq!(result.read_version, plan.read_version);
     commit_optimize_indices(&mut newer, vec![result], &options)
         .await
         .unwrap();

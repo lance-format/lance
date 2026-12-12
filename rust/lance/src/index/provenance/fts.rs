@@ -46,6 +46,7 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
         return Ok(None);
     };
     if !dataset.manifest.uses_stable_row_ids()
+        || dataset.staged_indices.is_some()
         || segments
             .iter()
             .any(|index| index.name != reference.name || !is_plain_address_fts(index))

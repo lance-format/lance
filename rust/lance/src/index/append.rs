@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
@@ -2052,10 +2052,52 @@ async fn merge_indices_impl<'a>(
         }
     }
 
-    let mut base_unindexed_bitmap = RoaringBitmap::new();
-    unindexed.iter().for_each(|frag| {
-        base_unindexed_bitmap.insert(frag.id as u32);
-    });
+    let upgrade = options.max_rows_to_upgrade.is_some();
+    let verified_fts_coverage = if !first_is_vector_index && !upgrade && resolved_fts.is_some() {
+        plain_fts_merge_source_coverage(&dataset, old_indices).await?
+    } else {
+        None
+    };
+    let (unindexed_rows, base_unindexed_bitmap) = if let Some(verified) = &verified_fts_coverage {
+        // Use the execution snapshot's proof for both paths. A distributed
+        // worker may have access to less history than the planner did.
+        let mut missing = dataset.fragment_bitmap().as_ref().clone();
+        for covered in verified.values() {
+            missing -= covered;
+        }
+        let fragments = dataset
+            .fragments()
+            .iter()
+            .filter(|fragment| missing.contains(fragment.id as u32))
+            .cloned()
+            .collect::<Vec<_>>();
+        (Cow::Owned(fragments), missing)
+    } else {
+        (
+            Cow::Borrowed(unindexed),
+            unindexed
+                .iter()
+                .map(|fragment| fragment.id as u32)
+                .collect(),
+        )
+    };
+    let unindexed = unindexed_rows.as_ref();
+    // Even append must replace an old segment that still claims a fragment
+    // being rebuilt. Otherwise the two claims overlap in the commit.
+    let mut fts_segments_to_replace: HashSet<_> = if verified_fts_coverage.is_some() {
+        old_indices
+            .iter()
+            .filter(|index| {
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_disjoint(&base_unindexed_bitmap))
+            })
+            .map(|index| index.uuid)
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     let mut built_from_rows = false;
     let (new_uuid, removed_indices, new_fragment_bitmap, created_index, new_dataset_version) =
@@ -2429,6 +2471,7 @@ async fn merge_indices_impl<'a>(
                 ))
             }
         } else if options.num_indices_to_merge == Some(0)
+            && fts_segments_to_replace.is_empty()
             && let Some(resolved) = &resolved_fts
             && old_indices
                 .iter()
@@ -2465,7 +2508,7 @@ async fn merge_indices_impl<'a>(
                 &dataset,
                 resolved,
                 &criteria,
-                Some(unindexed.to_vec()),
+                Some(unindexed_rows.into_owned()),
                 true,
                 None,
                 &fts_params,
@@ -2531,30 +2574,6 @@ async fn merge_indices_impl<'a>(
             };
             match index_type {
                 IndexType::Inverted => {
-                    let upgrade = options.max_rows_to_upgrade.is_some();
-                    let verified_coverage = if upgrade {
-                        None
-                    } else {
-                        plain_fts_merge_source_coverage(&dataset, old_indices).await?
-                    };
-                    let (unindexed, base_unindexed_bitmap) =
-                        if let Some(verified) = &verified_coverage {
-                            // Use one proof for the copy and the scan. A worker can
-                            // have less history available than the planner did.
-                            let mut missing = dataset.fragment_bitmap().as_ref().clone();
-                            for covered in verified.values() {
-                                missing -= covered;
-                            }
-                            let fragments = dataset
-                                .fragments()
-                                .iter()
-                                .filter(|fragment| missing.contains(fragment.id as u32))
-                                .cloned()
-                                .collect::<Vec<_>>();
-                            (Cow::Owned(fragments), missing)
-                        } else {
-                            (Cow::Borrowed(unindexed), base_unindexed_bitmap)
-                        };
                     let selected = if upgrade {
                         Some(select_segments_to_merge(
                             dataset.as_ref(),
@@ -2565,28 +2584,20 @@ async fn merge_indices_impl<'a>(
                         select_scalar_segments_to_optimize(
                             &dataset,
                             old_indices,
-                            &unindexed,
+                            unindexed,
                             options,
                         )
                     };
                     let Some(mut selected_old_indices) = selected else {
                         return Ok(None);
                     };
-                    if verified_coverage.is_some() && !base_unindexed_bitmap.is_empty() {
-                        // A repaired fragment can still be claimed by an old segment.
-                        // Replace that segment even on append, so its raw claim cannot
-                        // overlap the newly indexed fragment at publication.
+                    if !fts_segments_to_replace.is_empty() {
+                        fts_segments_to_replace
+                            .extend(selected_old_indices.iter().map(|index| index.uuid));
                         selected_old_indices = old_indices
                             .iter()
                             .copied()
-                            .filter(|index| {
-                                selected_old_indices
-                                    .iter()
-                                    .any(|old| old.uuid == index.uuid)
-                                    || index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                                        !bitmap.is_disjoint(&base_unindexed_bitmap)
-                                    })
-                            })
+                            .filter(|index| fts_segments_to_replace.contains(&index.uuid))
                             .collect();
                     }
                     let reference_idx = selected_old_indices
@@ -2763,7 +2774,7 @@ async fn merge_indices_impl<'a>(
                         )?;
                     }
 
-                    let fragments = Some(unindexed.into_owned());
+                    let fragments = Some(unindexed_rows.into_owned());
                     let resolved = resolved_fts.as_ref().ok_or_else(|| {
                         Error::internal(
                             "Inverted index metadata did not resolve an FTS field".to_string(),
@@ -2800,7 +2811,7 @@ async fn merge_indices_impl<'a>(
                         frag_bitmap |= claim;
                     }
                     for idx in &selected_old_indices {
-                        let effective_old_frags = if let Some(verified) = &verified_coverage {
+                        let effective_old_frags = if let Some(verified) = &verified_fts_coverage {
                             let copy = &verified[&idx.uuid] - &base_unindexed_bitmap;
                             if copy.is_empty() {
                                 continue;
@@ -2881,7 +2892,7 @@ async fn merge_indices_impl<'a>(
                         .await?;
                         // The verified copy filters and the fresh scan together
                         // describe these files at the optimize snapshot.
-                        let dataset_version = if verified_coverage.is_some() {
+                        let dataset_version = if verified_fts_coverage.is_some() {
                             dataset.manifest.version
                         } else {
                             selected_old_indices
