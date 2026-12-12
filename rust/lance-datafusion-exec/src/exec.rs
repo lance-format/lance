@@ -293,7 +293,8 @@ pub fn execute_plan_with_diagnostics(
     callback: ExecutionDiagnosticsCallback,
 ) -> Result<SendableRecordBatchStream> {
     let started = Instant::now();
-    let stream = execute_plan_with_context(plan.clone(), options, context)?;
+    let plan = prepare_plan_for_execution(plan, &options)?;
+    let stream = execute_prepared_plan_with_context(plan.clone(), options, context)?;
     let schema = stream.schema();
     Ok(Box::pin(RecordBatchStreamAdapter::new(
         schema,
@@ -975,12 +976,24 @@ pub fn into_single_partition(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionP
     }
 }
 
-/// Executes a plan under `task_context`, reporting its metrics through `options`
-/// once the stream finishes. The report has the peak memory reservation of the
-/// execution when [`track_execution_memory`] prepared `task_context`.
-///
-/// A plan with more than one partition is merged into one.
-pub fn execute_plan_with_context(
+fn prepare_plan_for_execution(
+    plan: Arc<dyn ExecutionPlan>,
+    options: &LanceExecutionOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let plan = into_single_partition(plan);
+    if options.use_spilling()
+        && options.mem_pool_size() < crate::byte_bounded_sort::CONSTRAINED_SORT_POOL_THRESHOLD_BYTES
+    {
+        Ok(crate::byte_bounded_sort::rewrite_constrained_sorts(
+            plan,
+            options.mem_pool_size() as usize,
+        )?)
+    } else {
+        Ok(plan)
+    }
+}
+
+fn execute_prepared_plan_with_context(
     plan: Arc<dyn ExecutionPlan>,
     options: LanceExecutionOptions,
     task_context: Arc<TaskContext>,
@@ -991,8 +1004,6 @@ pub fn execute_plan_with_context(
             DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
         );
     }
-
-    let plan = into_single_partition(plan);
 
     let memory_pool = Arc::clone(task_context.memory_pool());
     let stream = plan.execute(0, task_context)?;
@@ -1006,6 +1017,20 @@ pub fn execute_plan_with_context(
         }
     });
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+}
+
+/// Executes a plan under `task_context`, reporting its metrics through `options`
+/// once the stream finishes. The report has the peak memory reservation of the
+/// execution when [`track_execution_memory`] prepared `task_context`.
+///
+/// A plan with more than one partition is merged into one.
+pub fn execute_plan_with_context(
+    plan: Arc<dyn ExecutionPlan>,
+    options: LanceExecutionOptions,
+    task_context: Arc<TaskContext>,
+) -> Result<SendableRecordBatchStream> {
+    let plan = prepare_plan_for_execution(plan, &options)?;
+    execute_prepared_plan_with_context(plan, options, task_context)
 }
 
 #[derive(Clone, Debug)]
@@ -1131,6 +1156,10 @@ pub struct HardCapBatchSizeExec {
 impl HardCapBatchSizeExec {
     pub fn new(input: Arc<dyn ExecutionPlan>, max_bytes: usize) -> Self {
         Self { input, max_bytes }
+    }
+
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 }
 
@@ -1975,5 +2004,94 @@ mod tests {
                 b.get_array_memory_size()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_with_diagnostics_reports_rewritten_byte_bounded_sort_metrics() {
+        use arrow_array::{StringArray, UInt64Array};
+        use arrow_schema::{DataType, Field, SortOptions};
+        use datafusion_physical_expr::{PhysicalSortExpr, expressions::Column};
+        use datafusion_physical_plan::sorts::sort::SortExec;
+        use futures::TryStreamExt;
+        use std::sync::Mutex;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("value", DataType::Utf8, false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let mut batches = Vec::new();
+        for i in (0..6u64).rev() {
+            let mut s = format!("diag_{i:02}_");
+            s.push_str(&"z".repeat(4 * 1024 * 1024 - s.len()));
+            batches.push(Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![s.as_str()])),
+                    Arc::new(UInt64Array::from(vec![i])),
+                ],
+            )
+            .unwrap()));
+        }
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            futures::stream::iter(batches),
+        ));
+        let capped = Arc::new(HardCapBatchSizeExec::new(
+            Arc::new(OneShotExec::new(stream)),
+            4 * 1024 * 1024,
+        ));
+        let sort_expr = PhysicalSortExpr {
+            expr: Arc::new(Column::new("value", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        };
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), capped));
+
+        let options = LanceExecutionOptions {
+            mem_pool_size: Some(20 * 1024 * 1024),
+            use_spilling: true,
+            ..Default::default()
+        };
+        let ctx = new_task_context(&options).unwrap();
+        let captured: Arc<Mutex<Option<ExecutionDiagnostics>>> = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured);
+        let out_stream = execute_plan_with_diagnostics(
+            plan,
+            options,
+            ctx,
+            Arc::new(move |diag| {
+                *captured_clone.lock().unwrap() = Some(diag.clone());
+            }),
+        )
+        .unwrap();
+        let out: Vec<RecordBatch> = out_stream.try_collect().await.unwrap();
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
+
+        let diag = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("diagnostics callback must fire");
+        assert_eq!(diag.outcome, ExecutionOutcome::Complete);
+        assert!(
+            diag.summary.spill_count().unwrap_or(0) > 0,
+            "diagnostics summary must report spills from rewritten ByteBoundedSortExec"
+        );
+        let sort_op = diag
+            .operators
+            .iter()
+            .find(|op| op.name == "ByteBoundedSortExec")
+            .expect("diagnostics operators must include rewritten ByteBoundedSortExec");
+        let has_intermediate = sort_op.metrics.iter().any(|m| {
+            m.name == "intermediate_merge_runs_written"
+                && matches!(m.value, ExecutionMetricValue::Count(n) if n > 0)
+        });
+        assert!(
+            has_intermediate,
+            "ByteBoundedSortExec diagnostics must report positive intermediate_merge_runs_written: {:?}",
+            sort_op.metrics
+        );
     }
 }

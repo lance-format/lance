@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::types::{BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, Utf8Type};
+use arrow_array::{Array, GenericByteArray, RecordBatch};
+use arrow_buffer::ArrowNativeType;
 use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion::common::Result as DFResult;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -277,6 +279,60 @@ impl ExecutionPlan for CoalesceSortInputExec {
     }
 }
 
+const MIN_SPARSE_SLICE_EXCESS_BYTES: usize = 64 * 1024;
+
+fn byte_array_backing_and_logical<T: ByteArrayType>(array: &GenericByteArray<T>) -> (usize, usize) {
+    let backing = array.value_data().len();
+    let logical = if array.is_empty() {
+        0
+    } else {
+        let offsets = array.value_offsets();
+        offsets[array.len()]
+            .as_usize()
+            .saturating_sub(offsets[0].as_usize())
+    };
+    (backing, logical)
+}
+
+/// Returns true iff byte-array columns (`Utf8`/`LargeUtf8`/`Binary`/`LargeBinary`)
+/// retain demonstrable excess backing (`>= 64 KiB` and `> 2x` their logical slice
+/// payload), e.g., a 1-row `4 KiB` remainder sliced zero-copy out of a `2 MiB` batch.
+///
+/// Strictly compares byte-array backing against byte-array logical payload so dense
+/// numeric columns or short strings alongside `_rowaddr` never trigger a copy.
+fn has_excess_byte_array_backing(batch: &RecordBatch) -> bool {
+    let mut total_logical = 0usize;
+    let mut total_excess = 0usize;
+    for col in batch.columns() {
+        let (backing, logical) = match col.data_type() {
+            DataType::Utf8 => byte_array_backing_and_logical(
+                col.as_any()
+                    .downcast_ref::<GenericByteArray<Utf8Type>>()
+                    .expect("Utf8 column"),
+            ),
+            DataType::LargeUtf8 => byte_array_backing_and_logical(
+                col.as_any()
+                    .downcast_ref::<GenericByteArray<LargeUtf8Type>>()
+                    .expect("LargeUtf8 column"),
+            ),
+            DataType::Binary => byte_array_backing_and_logical(
+                col.as_any()
+                    .downcast_ref::<GenericByteArray<BinaryType>>()
+                    .expect("Binary column"),
+            ),
+            DataType::LargeBinary => byte_array_backing_and_logical(
+                col.as_any()
+                    .downcast_ref::<GenericByteArray<LargeBinaryType>>()
+                    .expect("LargeBinary column"),
+            ),
+            _ => continue,
+        };
+        total_logical = total_logical.saturating_add(logical);
+        total_excess = total_excess.saturating_add(backing.saturating_sub(logical));
+    }
+    total_excess >= MIN_SPARSE_SLICE_EXCESS_BYTES && total_excess > total_logical
+}
+
 fn coalesce_small_batches<S>(
     input: S,
     schema: Arc<Schema>,
@@ -337,11 +393,17 @@ where
                 }
 
                 match state.input.next().await {
-                    Some(Ok(batch)) => {
+                    Some(Ok(mut batch)) => {
                         if batch.num_rows() == 0 {
                             continue;
                         }
-                        let batch_bytes = batch.get_array_memory_size();
+                        let mut batch_bytes = batch.get_array_memory_size();
+                        if batch_bytes >= MIN_SPARSE_SLICE_EXCESS_BYTES
+                            && has_excess_byte_array_backing(&batch)
+                        {
+                            batch = lance_arrow::deepcopy::deep_copy_batch_sliced(&batch)?;
+                            batch_bytes = batch.get_array_memory_size();
+                        }
                         if batch_bytes >= state.min_bytes {
                             if state.pending.is_empty() {
                                 return Ok(Some((batch, state)));
@@ -457,5 +519,124 @@ mod tests {
             .unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].column(0).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_compacts_sparse_byte_slice_and_preserves_dense_zero_copy() {
+        use arrow_array::{Int64Array, UInt64Array};
+
+        // 1) 1-row 4 KiB remainder (and a null row) sliced zero-copy out of a 2 MiB
+        // StringArray must release the 2 MiB backing via `deep_copy_batch_sliced`,
+        // preserve values, nulls, and `_rowaddr`, and coalesce cleanly.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let wide_val = "w".repeat(4096);
+        let values: Vec<Option<&str>> = (0..514)
+            .map(|i| {
+                if i == 512 {
+                    None
+                } else {
+                    Some(wide_val.as_str())
+                }
+            })
+            .collect();
+        let big_str = Arc::new(StringArray::from(values));
+        let addrs = Arc::new(UInt64Array::from((0..514u64).collect::<Vec<_>>()));
+        let full = RecordBatch::try_new(schema.clone(), vec![big_str, addrs]).unwrap();
+        let remainder = full.slice(512, 2); // [None, Some(4 KiB)] retaining ~2 MiB backing!
+        assert!(remainder.get_array_memory_size() > 2 * 1024 * 1024);
+
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema.clone(),
+            stream::iter(vec![Ok(remainder)]),
+        ));
+        let plan = bound_sort_input(Arc::new(OneShotExec::new(stream)), 4 * 1024 * 1024);
+        let out: Vec<RecordBatch> = execute_plan(plan, LanceExecutionOptions::default())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].num_rows(), 2);
+        assert!(
+            out[0].get_array_memory_size() < 16 * 1024,
+            "sparse slice backing was not released: {} bytes",
+            out[0].get_array_memory_size()
+        );
+        let out_str = out[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert!(out_str.is_null(0));
+        assert_eq!(out_str.value(1), wide_val);
+        let out_addrs = out[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(out_addrs.values().as_ref(), &[512u64, 513u64]);
+
+        // 2) Dense Int64 + _rowaddr (>= min_bytes) passes through zero-copy (same buffer ptr).
+        let num_schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let n_arr = Arc::new(Int64Array::from((0..16384i64).collect::<Vec<_>>()));
+        let r_arr = Arc::new(UInt64Array::from((0..16384u64).collect::<Vec<_>>()));
+        let orig_ptr = n_arr.values().as_ptr();
+        let num_batch = RecordBatch::try_new(num_schema.clone(), vec![n_arr, r_arr]).unwrap();
+        let num_stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            num_schema,
+            stream::iter(vec![Ok(num_batch)]),
+        ));
+        // max_bytes = 512 KiB -> min_bytes = 128 KiB; num_batch is 256 KiB -> bypasses coalesce zero-copy.
+        let plan = bound_sort_input(Arc::new(OneShotExec::new(num_stream)), 512 * 1024);
+        let out: Vec<RecordBatch> = execute_plan(plan, LanceExecutionOptions::default())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        let out_n = out[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(
+            out_n.values().as_ptr(),
+            orig_ptr,
+            "dense numeric batch must pass through without copying"
+        );
+
+        // 3) Dense un-sliced short Utf8 + _rowaddr (>= min_bytes) also passes through zero-copy.
+        let dense_str = Arc::new(StringArray::from(vec!["short_key"; 10000]));
+        let dense_ptr = dense_str.value_data().as_ptr();
+        let dense_addrs = Arc::new(UInt64Array::from((0..10000u64).collect::<Vec<_>>()));
+        let dense_batch =
+            RecordBatch::try_new(schema.clone(), vec![dense_str, dense_addrs]).unwrap();
+        let dense_stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(vec![Ok(dense_batch)]),
+        ));
+        let plan = bound_sort_input(Arc::new(OneShotExec::new(dense_stream)), 512 * 1024);
+        let out: Vec<RecordBatch> = execute_plan(plan, LanceExecutionOptions::default())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        let out_s = out[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(
+            out_s.value_data().as_ptr(),
+            dense_ptr,
+            "dense un-sliced Utf8 batch must pass through without copying"
+        );
     }
 }

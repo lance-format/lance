@@ -4315,7 +4315,9 @@ version = "16.0.0-beta.14"
 dependencies = [
  "arrow",
  "arrow-array",
+ "arrow-ord",
  "arrow-schema",
+ "arrow-select",
  "async-trait",
  "datafusion-common",
  "datafusion-execution",

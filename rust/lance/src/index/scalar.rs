@@ -159,6 +159,8 @@ impl TrainingRequest {
 tokio::task_local! {
     /// Overrides the scalar training scan's I/O budget without mutating process-wide state.
     pub(crate) static TEST_TRAINING_IO_BUFFER_SIZE: u64;
+    /// Overrides the cgroup memory limit for constrained training tests without mutating env vars.
+    pub(crate) static TEST_TRAINING_MEMORY_LIMIT: u64;
 }
 
 /// Which rows [`scan_training_data`] reads.
@@ -225,13 +227,12 @@ fn resolve_value_sorted_training_bounds(
         .is_some();
     let mem_pool_size = match (memory_limit, explicit_pool_override) {
         (Some(limit), None) => {
-            // Under constrained cgroups (< 2 GiB), DataFusion's external sort
-            // spill phase (in-memory batches + sorted take + streaming merge +
-            // IPC buffers) plus scanner/runtime/allocator overhead peaks at
-            // ~2.5x the pool reservation, so cap the pool at limit / 8. Larger
+            // Under constrained cgroups (< 2 GiB), cap the sort pool at limit / 5
+            // (~51.2 MiB at 256 MiB) so single and multi-run 12 MiB keys fit cleanly
+            // under ByteBoundedSortExec while keeping total RSS bounded. Larger
             // production pods (>= 2 GiB) keep limit / 4 headroom.
             let pool_cap = if is_constrained {
-                (limit / 8).max(1)
+                (limit / 5).max(1)
             } else {
                 (limit / 4).max(1)
             };
@@ -257,7 +258,7 @@ fn resolve_value_sorted_training_bounds(
         };
     };
 
-    let target_batch_bytes = (effective_pool / 16).clamp(1 << 20, AUTOMATIC_BATCH_TARGET_BYTES);
+    let target_batch_bytes = (limit / 128).clamp(1 << 20, AUTOMATIC_BATCH_TARGET_BYTES);
     // Keep wide-row (e.g. 4 KiB) spilled IPC batches small enough that
     // DataFusion's merge reservation (~pool / 3) merges many runs in a single
     // pass instead of thrashing multi-level merges.
@@ -324,6 +325,12 @@ pub(crate) async fn scan_training_data(
     // Fragment filtering is now handled in load_training_data function
     // This function just processes the fragments passed to it
 
+    #[cfg(test)]
+    let memory_limit = TEST_TRAINING_MEMORY_LIMIT
+        .try_with(|limit| *limit)
+        .ok()
+        .or_else(cgroup_memory_limit_bytes);
+    #[cfg(not(test))]
     let memory_limit = cgroup_memory_limit_bytes();
     let explicit_pool_override = std::env::var("LANCE_MEM_POOL_SIZE")
         .ok()
@@ -3822,13 +3829,23 @@ mod tests {
             None,
             32 * MIB,
         );
-        assert_eq!(b256.mem_pool_size, Some(32 * MIB));
-        assert_eq!(b256.sort_batch_size, Some(128));
+        assert_eq!(b256.mem_pool_size, Some(256 * MIB / 5));
+        assert_eq!(
+            b256.sort_batch_size,
+            Some((256 * MIB / 5 / (256 * 1024)) as usize)
+        );
         assert_eq!(b256.batch_size_bytes, Some(2 * MIB));
         assert_eq!(b256.batch_readahead, Some(2));
         assert_eq!(b256.fragment_readahead, Some(1));
         assert_eq!(b256.io_buffer_size, Some(8 * MIB));
-        assert_eq!(b256.sort_input_batch_bytes, Some((32 * MIB / 6) as usize));
+        assert_eq!(
+            b256.sort_input_batch_bytes,
+            Some((256 * MIB / 5 / 6) as usize)
+        );
+        // Verify 256 MiB pool headroom after sort_spill_reservation_bytes (pool / 3)
+        // comfortably exceeds 2 * 12 MiB for Xuanwo's 12 MiB Utf8 key.
+        let p256 = b256.mem_pool_size.unwrap();
+        assert!(p256 - p256 / 3 >= 2 * 12 * MIB);
 
         // 2. Tighter explicit ReadParams batch_size_bytes (1 MiB) must NEVER be enlarged.
         let b256_tight_caller = super::resolve_value_sorted_training_bounds(
@@ -3855,6 +3872,7 @@ mod tests {
         assert_eq!(b4g_2cpu.mem_pool_size, Some(300 * MIB));
         assert_eq!(b4g_2cpu.sort_batch_size, None);
         assert_eq!(b4g_2cpu.batch_size_bytes, None);
+        assert_eq!(b4g_2cpu.sort_input_batch_bytes, Some((16 * MIB) as usize));
         assert_eq!(b4g_2cpu.batch_readahead, None);
         assert_eq!(b4g_2cpu.fragment_readahead, None);
         assert_eq!(b4g_2cpu.io_buffer_size, None);
@@ -4109,6 +4127,170 @@ mod tests {
                 a, b,
                 "JSON bitmap exact _rowaddr mismatch for bucket {bucket}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_12mib_key_constrained_e2e_single_and_multi_fragment_spill_merge() {
+        use crate::dataset::WriteParams;
+        use arrow_array::{RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
+        use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
+        use datafusion::logical_expr::{col, lit};
+
+        const LIMIT_256M: u64 = 256 * 1024 * 1024;
+        const KEY_12M: usize = 12 * 1024 * 1024;
+
+        async fn scan_addrs_expr(
+            ds: &Dataset,
+            expr: datafusion::logical_expr::Expr,
+            use_index: bool,
+            require_index_plan: bool,
+        ) -> Vec<u64> {
+            let mut scan = ds.scan();
+            scan.project::<&str>(&[])
+                .unwrap()
+                .with_row_address()
+                .use_scalar_index(use_index)
+                .filter_expr(expr);
+            if require_index_plan {
+                let plan = scan.explain_plan(false).await.unwrap();
+                assert!(
+                    plan.contains("ScalarIndex") || plan.contains("IndexSearch"),
+                    "expected indexed scan plan, got: {plan}"
+                );
+            }
+            let batch = scan.try_into_batch().await.unwrap();
+            let mut addrs = if batch.num_rows() == 0 {
+                Vec::new()
+            } else {
+                batch
+                    .column_by_name(ROW_ADDR)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            };
+            addrs.sort_unstable();
+            addrs
+        }
+
+        // 1. Small E2E fixture: 12 MiB key (with duplicate!) + smaller keys + NULLs,
+        // verifying indexed execution and exact _rowaddr parity for EVERY key and IS NULL.
+        let mut big_key = String::with_capacity(KEY_12M);
+        big_key.push_str("huge_12m_");
+        big_key.extend(std::iter::repeat_n('m', KEY_12M - big_key.len()));
+        let small_a = "alpha_key".to_string();
+        let small_b = "omega_key".to_string();
+
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "col",
+            DataType::Utf8,
+            true,
+        )]));
+        let rows: Vec<Option<&str>> = vec![
+            Some(small_b.as_str()),
+            None,
+            Some(big_key.as_str()),
+            Some(small_a.as_str()),
+            None,
+            Some(big_key.as_str()),
+            Some(small_a.as_str()),
+        ];
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(rows))]).unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+            "memory://bitmap_12m_small_e2e",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap);
+        super::TEST_TRAINING_MEMORY_LIMIT
+            .scope(LIMIT_256M, async {
+                ds.create_index(
+                    &["col"],
+                    IndexType::Bitmap,
+                    Some("col_idx".into()),
+                    &params,
+                    true,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
+        for key in [&big_key, &small_a, &small_b] {
+            let idx = scan_addrs_expr(&ds, col("col").eq(lit(key.clone())), true, true).await;
+            let raw = scan_addrs_expr(&ds, col("col").eq(lit(key.clone())), false, false).await;
+            assert!(!idx.is_empty());
+            assert_eq!(
+                idx,
+                raw,
+                "exact _rowaddr mismatch for key len={}",
+                key.len()
+            );
+        }
+        let idx_null = scan_addrs_expr(&ds, col("col").is_null(), true, false).await;
+        let raw_null = scan_addrs_expr(&ds, col("col").is_null(), false, false).await;
+        assert_eq!(idx_null.len(), 2);
+        assert_eq!(idx_null, raw_null, "exact _rowaddr mismatch for IS NULL");
+
+        // 2. Multi-fragment 8 distinct 12 MiB keys under 256 MiB constrained bounds
+        // (51.2 MiB sort pool): forces spill + intermediate merge across fragments!
+        let mut keys_8 = Vec::with_capacity(8);
+        let mut batches_8 = Vec::with_capacity(8);
+        for i in (0..8usize).rev() {
+            let mut k = format!("k{i:02}_");
+            k.extend(std::iter::repeat_n(
+                (b'a' + i as u8) as char,
+                KEY_12M - k.len(),
+            ));
+            let b = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(StringArray::from(vec![Some(k.as_str())]))],
+            )
+            .unwrap();
+            keys_8.push(k);
+            batches_8.push(Ok(b));
+        }
+        let mut ds8 = Dataset::write(
+            RecordBatchIterator::new(batches_8, schema.clone()),
+            "memory://bitmap_12m_8x_spill_merge",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds8.get_fragments().len(), 4);
+
+        super::TEST_TRAINING_MEMORY_LIMIT
+            .scope(LIMIT_256M, async {
+                ds8.create_index(
+                    &["col"],
+                    IndexType::Bitmap,
+                    Some("col_idx".into()),
+                    &params,
+                    true,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+
+        for key in &keys_8 {
+            let idx = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), true, true).await;
+            let raw = scan_addrs_expr(&ds8, col("col").eq(lit(key.clone())), false, false).await;
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx, raw, "8x12MiB exact _rowaddr mismatch");
         }
     }
 }

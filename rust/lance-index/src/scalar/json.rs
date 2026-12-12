@@ -92,6 +92,12 @@ const JSON_INDEX_VERSION: u32 = JSON_ROW_ADDR_DOMAIN_VERSION;
 /// The current batch and the spill I/O buffers are additional.
 const JSON_TYPE_INFERENCE_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Overrides cgroup memory limit for JSON training sort tests without mutating env vars.
+    static TEST_JSON_SORT_MEMORY_LIMIT: u64;
+}
+
 /// The version a build predating `JsonIndexDetails::target_index_version` used
 /// when loading the target, for the targets whose format has changed since.
 ///
@@ -1496,16 +1502,23 @@ impl JsonIndexPlugin {
                 .collect::<Vec<_>>(),
         ));
         let stream_schema = output_schema.clone();
+        let is_constrained_cgroup =
+            lance_core::memory::constrained_cgroup_limit_bytes(cgroup_memory_limit_bytes())
+                .is_some();
         let converted = data.map(move |batch_result| {
             let batch = batch_result?;
-            Self::convert_batch_by_type(
+            let out = Self::convert_batch_by_type(
                 batch,
                 output_schema.clone(),
                 &passthrough_indices,
                 &target_type,
                 &path,
             )
-            .map_err(DataFusionError::from)
+            .map_err(DataFusionError::from)?;
+            if is_constrained_cgroup && out.get_array_memory_size() >= 1024 * 1024 {
+                lance_core::memory::trim_glibc_heap();
+            }
+            Ok(out)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             stream_schema,
@@ -1523,6 +1536,12 @@ impl JsonIndexPlugin {
     async fn sort_stream_by_value(
         data: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
+        #[cfg(test)]
+        let memory_limit = TEST_JSON_SORT_MEMORY_LIMIT
+            .try_with(|limit| *limit)
+            .ok()
+            .or_else(cgroup_memory_limit_bytes);
+        #[cfg(not(test))]
         let memory_limit = cgroup_memory_limit_bytes();
         let has_explicit_pool =
             std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok());
@@ -1538,7 +1557,7 @@ impl JsonIndexPlugin {
             && options.use_spilling()
         {
             let pool_cap = if is_constrained {
-                (limit / 8).max(1)
+                (limit / 5).max(1)
             } else {
                 (limit / 4).max(1)
             };
@@ -1546,7 +1565,7 @@ impl JsonIndexPlugin {
         }
         let mut input: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
             Arc::new(OneShotExec::new(data));
-        if options.use_spilling() && (memory_limit.is_some() || has_explicit_pool) {
+        if options.use_spilling() && (is_constrained || has_explicit_pool) {
             let effective_pool = options.mem_pool_size();
             let max_input_bytes =
                 usize::try_from((effective_pool / 6).clamp(1, 16 << 20)).unwrap_or(16 << 20);
@@ -4655,5 +4674,56 @@ mod tests {
             result,
             SearchResult::at_most(RowAddrTreeMap::from_iter([1u64 << 32])),
         );
+    }
+
+    #[tokio::test]
+    async fn test_json_sort_stream_by_value_8x12mib_constrained_intermediate_merge() {
+        use arrow_array::{StringArray, UInt64Array};
+        use futures::stream;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
+            Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let key_len = 12 * 1024 * 1024;
+        let mut batches = Vec::with_capacity(8);
+        for i in (0..8u64).rev() {
+            let mut k = format!("jk{i:02}_");
+            k.extend(std::iter::repeat_n(
+                (b'a' + i as u8) as char,
+                key_len - k.len(),
+            ));
+            batches.push(Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some(k)])),
+                    Arc::new(UInt64Array::from(vec![5000 + i])),
+                ],
+            )
+            .unwrap()));
+        }
+        let input: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
+        let sorted = TEST_JSON_SORT_MEMORY_LIMIT
+            .scope(
+                256 * 1024 * 1024,
+                JsonIndexPlugin::sort_stream_by_value(input),
+            )
+            .await
+            .unwrap();
+        let out: Vec<RecordBatch> = sorted.try_collect().await.unwrap();
+        let got_addrs: Vec<u64> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(got_addrs, (5000..5008u64).collect::<Vec<_>>());
     }
 }

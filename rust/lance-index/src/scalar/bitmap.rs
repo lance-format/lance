@@ -1587,13 +1587,44 @@ impl BitmapKeyBuffer {
     }
 
     fn push(&mut self, key: ScalarValue) -> Result<()> {
+        const EXACT_RESERVE_THRESHOLD: usize = 1024 * 1024;
         match (self, key) {
-            (Self::Utf8(b), ScalarValue::Utf8(opt)) => b.append_option(opt.as_deref()),
-            (Self::LargeUtf8(b), ScalarValue::LargeUtf8(opt)) => b.append_option(opt.as_deref()),
+            (Self::Utf8(b), ScalarValue::Utf8(opt)) => {
+                if b.is_empty()
+                    && let Some(s) = opt.as_deref()
+                    && s.len() >= EXACT_RESERVE_THRESHOLD
+                {
+                    *b = StringBuilder::with_capacity(1, s.len());
+                }
+                b.append_option(opt.as_deref());
+            }
+            (Self::LargeUtf8(b), ScalarValue::LargeUtf8(opt)) => {
+                if b.is_empty()
+                    && let Some(s) = opt.as_deref()
+                    && s.len() >= EXACT_RESERVE_THRESHOLD
+                {
+                    *b = LargeStringBuilder::with_capacity(1, s.len());
+                }
+                b.append_option(opt.as_deref());
+            }
             (Self::Utf8View(b), ScalarValue::Utf8View(opt)) => b.append_option(opt.as_deref()),
-            (Self::Binary(b), ScalarValue::Binary(opt)) => b.append_option(opt.as_deref()),
+            (Self::Binary(b), ScalarValue::Binary(opt)) => {
+                if b.is_empty()
+                    && let Some(v) = opt.as_deref()
+                    && v.len() >= EXACT_RESERVE_THRESHOLD
+                {
+                    *b = BinaryBuilder::with_capacity(1, v.len());
+                }
+                b.append_option(opt.as_deref());
+            }
             (Self::LargeBinary(b), ScalarValue::LargeBinary(opt)) => {
-                b.append_option(opt.as_deref())
+                if b.is_empty()
+                    && let Some(v) = opt.as_deref()
+                    && v.len() >= EXACT_RESERVE_THRESHOLD
+                {
+                    *b = LargeBinaryBuilder::with_capacity(1, v.len());
+                }
+                b.append_option(opt.as_deref());
             }
             (Self::BinaryView(b), ScalarValue::BinaryView(opt)) => b.append_option(opt.as_deref()),
             (Self::Generic(v), key) => v.push(key),
@@ -1630,6 +1661,7 @@ pub(crate) struct BitmapBatchWriter {
     bytes: usize,
     num_bitmaps: usize,
     max_buffered_bytes: usize,
+    trim_on_flush: bool,
     /// Record batches handed to `file` so far, so tests can assert the writer
     /// actually flushed rather than buffering everything.
     #[cfg(test)]
@@ -1648,6 +1680,7 @@ impl BitmapBatchWriter {
             bytes: 0,
             num_bitmaps: 0,
             max_buffered_bytes: MAX_BUFFERED_BYTES,
+            trim_on_flush: false,
             #[cfg(test)]
             batches_written: 0,
             buffer_indices: HashMap::new(),
@@ -1656,6 +1689,11 @@ impl BitmapBatchWriter {
 
     pub(super) fn with_max_buffered_bytes(mut self, bytes: usize) -> Self {
         self.max_buffered_bytes = bytes.min(MAX_BUFFERED_BYTES);
+        self
+    }
+
+    pub(super) fn with_trim_on_flush(mut self, trim: bool) -> Self {
+        self.trim_on_flush = trim;
         self
     }
 
@@ -1726,6 +1764,12 @@ impl BitmapBatchWriter {
         self.keys.push(key)?;
         self.bytes = self.bytes.saturating_add(entry_bytes);
         self.num_bitmaps += 1;
+        // Flush immediately once a batch reaches the buffer threshold (e.g. an
+        // oversized key larger than `max_buffered_bytes`) so its builder storage
+        // is released before the next key is materialized.
+        if self.bytes >= self.max_buffered_bytes {
+            self.flush().await?;
+        }
         Ok(())
     }
 
@@ -1739,6 +1783,9 @@ impl BitmapBatchWriter {
         let batch = BitmapIndexPlugin::get_batch_from_arrays(keys_array, bitmaps_array)?;
         self.file.write_record_batch(batch).await?;
         self.bytes = 0;
+        if self.trim_on_flush {
+            lance_core::memory::trim_glibc_heap();
+        }
         #[cfg(test)]
         {
             self.batches_written += 1;
@@ -1809,6 +1856,9 @@ pub(super) async fn new_bounded_bitmap_batch_writer(
     let mut writer = new_bitmap_batch_writer(store, file_name, value_type).await?;
     if let Some(bytes) = bitmap_buffer {
         writer = writer.with_max_buffered_bytes(usize::try_from(bytes).unwrap_or(usize::MAX));
+    }
+    if lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some() {
+        writer = writer.with_trim_on_flush(true);
     }
     Ok(writer)
 }
@@ -1931,6 +1981,10 @@ impl<'a> OldSegments<'a> {
 
     fn consumed(&self) -> u64 {
         self.consumed
+    }
+
+    fn has_pending_keys(&self) -> bool {
+        !self.heap.is_empty()
     }
 
     /// Union every source's filtered posting for the smallest pending key, if
@@ -2068,7 +2122,7 @@ impl BitmapIndexPlugin {
                 *bitmap |= &null_bitmap;
             }
             *emitted_null = true;
-        } else {
+        } else if old.has_pending_keys() {
             let orderable = OrderableScalarValue(key.clone());
 
             // Emit old-only entries that sort before this key.
@@ -2265,7 +2319,19 @@ async fn emit_sorted_runs(
                 _ => {
                     // Value changed — flush the previous run.
                     if let Some(prev_key) = current_key.take() {
-                        check_run_order(last_non_null_key.as_ref(), &key, *emitted_null)?;
+                        // When `prev_key` is non-null it is the most recent non-null key,
+                        // avoiding a duplicate full-key clone on every run boundary.
+                        let prev_non_null = if prev_key.is_null() {
+                            last_non_null_key.as_ref()
+                        } else {
+                            Some(&prev_key)
+                        };
+                        check_run_order(prev_non_null, &key, *emitted_null)?;
+                        if key.is_null() && !prev_key.is_null() {
+                            last_non_null_key = Some(prev_key.clone());
+                        } else if !key.is_null() {
+                            last_non_null_key = None;
+                        }
                         let mut prev_bitmap = std::mem::take(&mut current_bitmap);
                         BitmapIndexPlugin::finish_run(
                             prev_key,
@@ -2275,9 +2341,6 @@ async fn emit_sorted_runs(
                             writer,
                         )
                         .await?;
-                    }
-                    if !key.is_null() {
-                        last_non_null_key = Some(key.clone());
                     }
                     current_key = Some(key);
                     current_bitmap = RowAddrTreeMap::default();
@@ -6406,7 +6469,7 @@ mod tests {
         }
 
         // 2. Oversized single entry larger than max_buffered_bytes flushes prior entries
-        //    and still writes cleanly in its own batch.
+        //    and flushes itself immediately so it does not linger in builder memory.
         let (_tmpdir, store) = test_util::index_store();
         let mut writer =
             new_bitmap_batch_writer(store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Utf8)
@@ -6423,7 +6486,7 @@ mod tests {
             .emit(ScalarValue::Utf8(Some("b".repeat(1024))), &bm1)
             .await
             .unwrap();
-        assert_eq!(writer.batches_written(), 1);
+        assert_eq!(writer.batches_written(), 2);
         writer.finish().await.unwrap();
         let loaded = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
             .await
