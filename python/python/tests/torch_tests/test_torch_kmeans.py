@@ -178,14 +178,29 @@ def test_torch_kmeans_nans(tmp_path: Path):
             assert part_ids[idx] != -1
 
 
-def test_kmeans_transform_sliced_fixed_size_list():
+@pytest.mark.parametrize("as_tensor", [False, True])
+def test_kmeans_transform_sliced_arrow_vectors(as_tensor):
     data = np.arange(80, dtype=np.float32).reshape(10, 8)
-    fsl = pa.FixedSizeListArray.from_arrays(pa.array(data.reshape(-1)), 8)
+    if as_tensor:
+        vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(data)
+    else:
+        vectors = pa.FixedSizeListArray.from_arrays(pa.array(data.reshape(-1)), 8)
     kmeans = KMeans(3, centroids=torch.from_numpy(data[[0, 4, 8]]), device="cpu")
 
     expected = kmeans.transform(torch.from_numpy(data[4:7]))
     assert len(expected) == 3
-    assert torch.equal(kmeans.transform(fsl.slice(4, 3)), expected)
+    assert torch.equal(kmeans.transform(vectors.slice(4, 3)), expected)
+
+
+@pytest.mark.parametrize("shape, values", [([2, 2], [[1, 2, 3, 4]]), ([2], [None])])
+def test_kmeans_transform_rejects_matrix_or_null_tensor(shape, values):
+    dtype = pa.fixed_shape_tensor(pa.float32(), shape)
+    vectors = pa.FixedShapeTensorArray.from_storage(
+        dtype, pa.array(values, type=dtype.storage_type)
+    )
+    model = KMeans(2, centroids=torch.eye(2), device="cpu")
+    with pytest.raises(ValueError, match="non-null vectors"):
+        model.transform(vectors)
 
 
 def test_kmeans_rejects_unsupported_initialization():

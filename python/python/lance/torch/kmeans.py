@@ -89,8 +89,15 @@ class KMeans:
         return f"KMeans(k={self.k}, metric={self.metric}, device={self.device})"
 
     def _to_tensor(
-        self, data: Union[pa.FixedSizeListArray, np.ndarray, torch.Tensor]
+        self, data: Union[pa.Array, np.ndarray, torch.Tensor]
     ) -> torch.Tensor:
+        if isinstance(data, pa.FixedShapeTensorArray):
+            if len(data.type.shape) != 1 or data.null_count:
+                raise ValueError(
+                    "KMeans.transform requires non-null vectors, "
+                    f"got shape={data.type.shape}, null_count={data.null_count}"
+                )
+            data = data.storage
         if isinstance(data, pa.FixedSizeListArray):
             # ``values`` ignores the array offset and length, so slice explicitly.
             dim = data.type.list_size
