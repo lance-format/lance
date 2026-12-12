@@ -32,7 +32,7 @@ const NAMED_STEPS: usize = 3;
 /// from `read_schema`, the schema `ours` was written against.
 pub fn window_conflict_message(
     conflict: &Conflict,
-    ours: &CompositeOperation,
+    ours: &Operation,
     read_schema: &Schema,
     committed: &[(u64, &Transaction)],
 ) -> String {
@@ -52,16 +52,20 @@ pub fn window_conflict_message(
         1 => " 1 other step also conflicts.".to_string(),
         count => format!(" {count} other steps also conflict."),
     };
+    let ours = match ours {
+        Operation::CompositeOperation(ours) => steps(ours, &conflict.steps),
+        named => format!("this {}", named.name()),
+    };
     format!(
-        "Commit conflict with {theirs} in {}: {}.{others} Retry the operation.",
-        steps(ours, &conflict.steps),
+        "Commit conflict with {theirs} in {ours}: {}.{others} Retry the operation.",
         cause_clause(&conflict.cause, read_schema)
     )
 }
 
 /// The message for a named operation, `ours`, that conflicts with
-/// `theirs`, an action set committed as `version`. What the named operation
-/// touched cannot be stated, so there is no cause to give.
+/// `theirs`, an action set committed as `version`, without a cause to give:
+/// what the named operation touches cannot be stated, or the pair was
+/// checked without the window that would say what changed.
 pub fn named_conflict_message(ours: &Operation, theirs: &Transaction, version: u64) -> String {
     format!(
         "Commit conflict with a concurrent {} (version {version}) in this {}. Retry the \
@@ -226,6 +230,9 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
                     .join(", ")
             ),
             Collision::RowsMoved(fragment) => format!("rows were moved out of fragment {fragment}"),
+            Collision::IndexCoverageAdded => {
+                "an index was written that may cover the moved rows".to_string()
+            }
             Collision::RowIdsReused => "rows were added with some of the same row ids".to_string(),
             Collision::IndexWritten(name) => format!("index '{name}' was changed"),
             Collision::IndexSegmentEdited(_) => "the same index segment was changed".to_string(),
