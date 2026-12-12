@@ -382,7 +382,7 @@ impl Table {
         let cache = location.e_tag.as_ref().map(|_| {
             session
                 .metadata_cache()
-                .for_dataset(uri)
+                .for_dataset(&object_store.dataset_cache_key(uri))
                 .with_key_prefix("tagged-manifest")
                 .with_key_prefix(&object_store.store_prefix)
                 .with_key_prefix(location.path.as_ref())
@@ -430,7 +430,10 @@ impl Table {
                 e_tag: location.e_tag.as_deref(),
             };
             cache.insert_with_key(&key, manifest.clone()).await;
-            session.record_cached_manifest_version(uri, location.version);
+            session.record_cached_manifest_version(
+                &object_store.dataset_cache_key(uri),
+                location.version,
+            );
         }
         Ok((manifest, sections.tagged))
     }
@@ -946,7 +949,9 @@ impl Table {
             } else if let (Some(_), Some(etag)) = (&tagged_manifest, &manifest_location.e_tag) {
                 session.observe_index_metadata(&manifest, &indices);
                 TaggedManifest::index_cache(
-                    &session.index_cache().with_key_prefix(uri),
+                    &session
+                        .index_cache()
+                        .with_key_prefix(&object_store.dataset_cache_key(uri)),
                     object_store,
                     manifest_location,
                     etag,
@@ -955,7 +960,12 @@ impl Table {
                 .await;
             } else {
                 session
-                    .cache_index_metadata(uri, &metadata_key, &manifest, indices.clone())
+                    .cache_index_metadata(
+                        &object_store.dataset_cache_key(uri),
+                        &metadata_key,
+                        &manifest,
+                        indices.clone(),
+                    )
                     .await;
                 prefetched_indices = Some(indices);
             }
@@ -979,7 +989,9 @@ impl Table {
             }
         }
         if !catch_up && let Some(transaction) = transaction.take() {
-            let metadata_cache = session.metadata_cache().for_dataset(uri);
+            let metadata_cache = session
+                .metadata_cache()
+                .for_dataset(&object_store.dataset_cache_key(uri));
             if let Some(snapshot) = &tagged_manifest {
                 let key = TransactionKey {
                     version: manifest_location.version,
@@ -1066,7 +1078,9 @@ impl Table {
                     .await?;
             return Ok((Arc::new(sections.manifest), sections.indices));
         }
-        let metadata_cache = session.metadata_cache().for_dataset(uri);
+        let metadata_cache = session
+            .metadata_cache()
+            .for_dataset(&object_store.dataset_cache_key(uri));
         if !has_prefetched_tail {
             let manifest_key = ManifestKey {
                 version: manifest_location.version,
@@ -1091,7 +1105,10 @@ impl Table {
             metadata_cache
                 .insert_with_key(&manifest_key, loaded.clone())
                 .await;
-            session.record_cached_manifest_version(uri, manifest_location.version);
+            session.record_cached_manifest_version(
+                &object_store.dataset_cache_key(uri),
+                manifest_location.version,
+            );
         }
         Ok((loaded, sections.indices))
     }
@@ -1339,7 +1356,9 @@ impl TableState {
                 &self.manifest_location,
             );
             if let Some(value) = previous.get_with_key(&key).await {
-                let next = session.metadata_cache().for_dataset(&self.uri);
+                let next = session
+                    .metadata_cache()
+                    .for_dataset(&self.object_store.dataset_cache_key(&self.uri));
                 snapshot
                     .transaction_cache(&next, &self.object_store, &self.manifest_location)
                     .insert_with_key(&key, value)

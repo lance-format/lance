@@ -16,6 +16,8 @@ use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manif
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
 use object_store::path::Path;
 
+use lance_io::object_store::storage_options::{BaseGrantOrigin, registered_base_storage_options};
+
 use crate::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use crate::refs::Refs;
 use crate::{Table, TableState, TableView};
@@ -79,18 +81,15 @@ pub(crate) fn read_params_for_registered_write_base(
     store_params: Option<&ObjectStoreParams>,
     base_id: u32,
 ) -> ObjectStoreParams {
-    let options: HashMap<_, _> = store_params
+    let options = store_params
         .and_then(ObjectStoreParams::storage_options)
-        .into_iter()
-        .flatten()
-        .filter_map(|(key, value)| {
-            let (id, name) = parse_base_scoped_key(key)?;
-            (id == base_id).then(|| (name.to_owned(), value.clone()))
-        })
-        .collect();
+        .map(|options| registered_base_storage_options(options, base_id))
+        .unwrap_or_default();
     ObjectStoreParams {
-        storage_options_accessor: (!options.is_empty())
-            .then(|| Arc::new(StorageOptionsAccessor::with_static_options(options))),
+        storage_options_accessor: Some(Arc::new(
+            StorageOptionsAccessor::with_static_options(options)
+                .with_base_grant_origin(BaseGrantOrigin::Registered(base_id)),
+        )),
         ..Default::default()
     }
 }
@@ -239,8 +238,7 @@ impl TableState {
         store_params: Option<ObjectStoreParams>,
     ) {
         self.object_store = object_store;
-        self.clear_base_object_stores();
-        self.clear_loaded_index_metadata();
+        self.set_session(self.session.clone());
         if let Some(store_params) = store_params {
             self.store_params = Some(Box::new(store_params));
         }
@@ -274,18 +272,47 @@ impl TableView<'_> {
         }
     }
 
+    /// Identify the grant a retained snapshot will use to read this base.
+    #[doc(hidden)]
+    pub fn retention_base_grant(&self, base: &BasePath) -> Result<BaseGrantOrigin> {
+        Ok(match self.state.base_binding(self.refs, &base.path)? {
+            BaseBinding::Primary(_) | BaseBinding::External(None) => BaseGrantOrigin::Explicit,
+            BaseBinding::External(Some(params)) => params
+                .storage_options_accessor
+                .as_ref()
+                .map_or(BaseGrantOrigin::Explicit, |a| a.base_grant_origin()),
+        })
+    }
+
+    /// Parameters of the store selected by the base reader, including prefix grants.
+    #[doc(hidden)]
+    pub fn bound_base_store_params(&self, base: &BasePath) -> Result<Option<&ObjectStoreParams>> {
+        Ok(match self.state.base_binding(self.refs, &base.path)? {
+            BaseBinding::Primary(_) => self.state.store_params.as_deref(),
+            BaseBinding::External(params) => params,
+        })
+    }
+
     /// Store parameters for files shared by a caller-requested clone.
     #[doc(hidden)]
     pub fn clone_base_store_params(&self, base: &BasePath) -> Result<ObjectStoreParams> {
-        match self.state.base_binding(self.refs, &base.path)? {
-            BaseBinding::Primary(_) => Ok(self
-                .state
-                .store_params
-                .as_deref()
+        let mut params = self
+            .bound_base_store_params(base)?
+            .cloned()
+            .unwrap_or_default();
+        if let Some(accessor) = params.storage_options_accessor.as_ref()
+            && accessor.base_grant_origin() != BaseGrantOrigin::Explicit
+        {
+            // A copied source grant is independent of the target namespace.
+            let options = accessor
+                .initial_storage_options()
                 .cloned()
-                .unwrap_or_default()),
-            BaseBinding::External(params) => Ok(params.cloned().unwrap_or_default()),
+                .unwrap_or_default();
+            params.storage_options_accessor = Some(Arc::new(
+                StorageOptionsAccessor::with_static_options(options),
+            ));
         }
+        Ok(params)
     }
 
     fn bound_base_path(&self, base: &BasePath) -> Result<Path> {

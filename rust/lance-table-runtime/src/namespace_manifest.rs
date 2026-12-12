@@ -283,6 +283,7 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
     ) -> Result<RetentionInventory> {
         let table_uri = storage.table_uri;
         let object_store = storage.store;
+        object_store.require_fixed_route()?;
         let registry = storage.registry;
         // Reject a visible relocation before consulting the catalog for retention roots.
         let vend_credentials = !matches!(self.storage_options, NamespaceStorageOptions::Ignored);
@@ -332,18 +333,22 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
         let storage_changes = if opened_options.map_or(!effective_options.is_empty(), |opts| {
             opts != &effective_options
         }) {
-            let changes = Arc::new(RetentionStorageChanges::new(
+            let changes = RetentionStorageChanges::new(
                 opened_options.cloned().unwrap_or_default(),
                 effective_options,
-            ));
+            );
             changes.verify(registry, &location, None)?;
-            for base in storage.bases.values() {
-                changes.verify(registry, &base.path, Some(base.id))?;
-            }
-            Some(changes)
+            changes
+                .for_registered_bases(provider.as_ref())
+                .map(Arc::new)
         } else {
             None
         };
+        if let Some(changes) = &storage_changes {
+            for base in storage.bases.values() {
+                changes.verify_base(registry, base, (storage.base_grant)(base)?)?;
+            }
+        }
         let mut targets = HashMap::<_, (HashSet<String>, bool)>::new();
         for tag in storage_tags {
             let branch = tag.branch.filter(|b| b != crate::refs::MAIN_BRANCH);
@@ -706,6 +711,28 @@ mod tests {
         .await;
     }
 
+    #[cfg(all(feature = "aws", feature = "azure"))]
+    #[tokio::test]
+    async fn retention_checks_mixed_provider_credentials_in_their_own_scope() {
+        check_namespace_route(
+            "az://tables/history",
+            &[
+                ("account_name", "first"),
+                ("base_1.aws_endpoint", "https://first.example"),
+            ],
+            &[("azure_storage_sas_token", "sig=old")],
+            Some("s3://secondary/history"),
+            ("azure_storage_sas_token", "sig=new"),
+            "base_1.aws_endpoint",
+            [
+                (None, true),
+                (Some("https://first.example"), true),
+                (Some("https://second.example"), false),
+            ],
+        )
+        .await;
+    }
+
     #[cfg(feature = "azure")]
     #[test]
     fn retention_checks_historical_bases_that_reuse_an_id() {
@@ -810,6 +837,7 @@ mod tests {
             registry: &registry,
             params: Some(&params),
             bases: &bases,
+            base_grant: &|_| Ok(lance_io::object_store::storage_options::BaseGrantOrigin::Unknown),
         };
         for (route, can_list_tags) in updates {
             let mut options = HashMap::from([

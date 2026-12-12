@@ -725,7 +725,7 @@ impl Dataset {
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[new]
-    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None, serialized_branch_root=None, namespace_override_keys=None))]
+    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None, serialized_branch_root=None, namespace_override_keys=None, base_grant_origins=None))]
     fn new(
         py: Python,
         uri: String,
@@ -746,6 +746,7 @@ impl Dataset {
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
         serialized_branch_root: Option<(String, String)>,
         namespace_override_keys: Option<Vec<String>>,
+        base_grant_origins: Option<HashMap<String, Option<u32>>>,
     ) -> PyResult<Self> {
         let mut params = ReadParams::default();
         if let Some(metadata_cache_size_bytes) = metadata_cache_size_bytes {
@@ -869,7 +870,17 @@ impl Dataset {
         }
 
         if let Some(base_store_params) = base_store_params {
-            for (prefix, params) in base_store_params_from_options(base_store_params) {
+            use lance_io::object_store::storage_options::BaseGrantOrigin;
+            for (prefix, options) in base_store_params {
+                let origin = match base_grant_origins
+                    .as_ref()
+                    .and_then(|origins| origins.get(&prefix))
+                {
+                    Some(Some(id)) => BaseGrantOrigin::Registered(*id),
+                    Some(None) => BaseGrantOrigin::Unknown,
+                    None => BaseGrantOrigin::Explicit,
+                };
+                let params = crate::storage_options::base_store_params(options, origin);
                 builder = builder.with_base_store_params(prefix, params);
             }
         }
@@ -921,6 +932,10 @@ impl Dataset {
 
     fn _base_storage_options(&self) -> HashMap<String, HashMap<String, String>> {
         self.ds.base_storage_options()
+    }
+
+    fn _base_grant_origins(&self) -> HashMap<String, Option<u32>> {
+        self.ds.base_grant_origins()
     }
 
     fn _serialized_branch_root(&self) -> Option<(String, String)> {

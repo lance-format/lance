@@ -916,7 +916,11 @@ impl<'a> CommitBuilder<'a> {
 
         let metadata_cache = match &dest {
             CommitDestination::Table(table) => table.state.metadata_cache.clone(),
-            CommitDestination::Uri(uri) => Arc::new(session.metadata_cache().for_dataset(uri)),
+            CommitDestination::Uri(uri) => Arc::new(
+                session
+                    .metadata_cache()
+                    .for_dataset(&object_store.dataset_cache_key(uri)),
+            ),
         };
 
         let manifest_naming_scheme = if let Some(ds) = dest.table() {

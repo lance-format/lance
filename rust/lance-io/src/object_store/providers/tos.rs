@@ -112,6 +112,10 @@ impl TosStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for TosStoreProvider {
+    fn bound_credential_filter(&self) -> Option<fn(&str) -> bool> {
+        Some(|key| Self.is_credential_option(key))
+    }
+
     fn is_credential_option(&self, key: &str) -> bool {
         matches!(
             key,
@@ -131,6 +135,10 @@ impl ObjectStoreProvider for TosStoreProvider {
 
         let base_options = Self::base_tos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
+        let unbound_route = accessor
+            .as_ref()
+            .filter(|a| a.has_provider() && a.credential_filter.is_none())
+            .map(|_| "endpoint");
 
         let inner: Arc<dyn OSObjectStore> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
@@ -164,7 +172,8 @@ impl ObjectStoreProvider for TosStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
-            hf_revision_can_change: false,
+            cache_binding: None,
+            unbound_route,
             local_fsync: false,
             block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,

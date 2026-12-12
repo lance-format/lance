@@ -819,7 +819,10 @@ impl TableBuilder {
         } else {
             let should_fetch_tail = |version: u64| {
                 !session.require_manifest_etag
-                    && session.should_fuse_manifest_tail(&table_uri, version)
+                    && session.should_fuse_manifest_tail(
+                        &object_store.dataset_cache_key(&table_uri),
+                        version,
+                    )
             };
             let (mut manifest_location, prefetched_tail) = match version_number {
                 Some(version) => {

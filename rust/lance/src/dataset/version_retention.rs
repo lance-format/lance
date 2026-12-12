@@ -79,6 +79,7 @@ impl RetentionTags {
                     registry: &dataset.session().store_registry(),
                     params: dataset.table_state.store_params.as_deref(),
                     bases: &dataset.manifest.base_paths,
+                    base_grant: &|base| dataset.table_view().retention_base_grant(base),
                 },
                 storage,
             )

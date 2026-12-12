@@ -1201,6 +1201,21 @@ def test_managed_storage_options_on_maintenance(
         legacy.explain_cleanup_old_versions(versions=[1])
 
 
+def test_managed_base_grant_pickle_preserves_origin(managed_tag_history):
+    _, table, _ = managed_tag_history
+    prefix = "memory://secondary/base"
+    handle = lance.dataset(**table, base_store_params={prefix: {}})
+    state = handle.__getstate__()
+    assert state[-1] == {}
+    restore = type(handle).__deserialize__
+    assert restore(*state)._ds._base_grant_origins() == {}
+    legacy = restore(*state[:-1])
+    assert legacy._ds._base_grant_origins() == {prefix: None}
+    assert restore(*legacy.__getstate__())._ds._base_grant_origins() == {prefix: None}
+    writer = restore(*state[:-1], {prefix: 7})
+    assert restore(*writer.__getstate__())._ds._base_grant_origins() == {prefix: 7}
+
+
 @pytest.mark.parametrize("operation", ["cleanup_old_versions", "expire_versions"])
 def test_managed_tag_retention(managed_tag_history, monkeypatch, operation):
     namespace, table, dataset = managed_tag_history

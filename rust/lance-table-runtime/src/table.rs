@@ -131,7 +131,9 @@ impl TableState {
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Self {
-        let index_cache = session.index_cache().with_key_prefix(&uri);
+        let index_cache = session
+            .index_cache()
+            .with_key_prefix(&object_store.dataset_cache_key(&uri));
         Self {
             object_store,
             base,
@@ -157,10 +159,17 @@ impl TableState {
         }
     }
 
+    /// Index cache bound to this store and dataset URI.
+    #[doc(hidden)]
+    pub fn index_cache(&self) -> &LanceCache {
+        &self.index_cache
+    }
+
     /// Replace the session associated with the runtime bindings.
     pub fn set_session(&mut self, session: Arc<TableSession>) {
-        self.index_cache = session.index_cache().with_key_prefix(&self.uri);
-        self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
+        let cache_key = self.object_store.dataset_cache_key(&self.uri);
+        self.index_cache = session.index_cache().with_key_prefix(&cache_key);
+        self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&cache_key));
         self.session = session;
         self.clear_base_object_stores();
         self.clear_loaded_index_metadata();
@@ -1306,7 +1315,11 @@ impl Table {
         refs.rebind(object_store.clone(), commit_handler.clone());
         let branch_identifier =
             Arc::new(refs.identifier_for_read(manifest.branch.as_deref()).await?);
-        let metadata_cache = Arc::new(session.metadata_cache().for_dataset(&uri));
+        let metadata_cache = Arc::new(
+            session
+                .metadata_cache()
+                .for_dataset(&object_store.dataset_cache_key(&uri)),
+        );
         let mut state = TableState::new(
             object_store,
             base_path,

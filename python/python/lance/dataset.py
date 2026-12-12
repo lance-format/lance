@@ -243,6 +243,7 @@ class LanceDataset(pa.dataset.Dataset):
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         _serialized_branch_root: Optional[Tuple[str, str]] = None,
         _namespace_override_keys: Optional[Sequence[str]] = (),
+        _base_grant_origins: Optional[Dict[str, Optional[int]]] = None,
     ):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
         read_params = dict(read_params) if read_params is not None else None
@@ -301,6 +302,7 @@ class LanceDataset(pa.dataset.Dataset):
             base_store_params=base_store_params,
             serialized_branch_root=_serialized_branch_root,
             namespace_override_keys=_namespace_override_keys,
+            base_grant_origins=_base_grant_origins,
         )
         self._uri = self._ds.uri
         self._default_scan_options = _snapshot_scan_scope_defaults(default_scan_options)
@@ -321,7 +323,15 @@ class LanceDataset(pa.dataset.Dataset):
         namespace_client_managed_versioning: bool = False,
         serialized_branch_root: Optional[Tuple[str, str]] = None,
         namespace_override_keys: Optional[List[str]] = None,
+        base_grant_origins: Optional[Dict[str, Optional[int]]] = None,
     ):
+        if (
+            namespace_client is not None
+            and base_store_params
+            and base_grant_origins is None
+        ):
+            # Older handles only recorded each grant's options.
+            base_grant_origins = dict.fromkeys(base_store_params)
         return cls(
             uri,
             version,
@@ -335,6 +345,7 @@ class LanceDataset(pa.dataset.Dataset):
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             _serialized_branch_root=serialized_branch_root,
             _namespace_override_keys=namespace_override_keys,
+            _base_grant_origins=base_grant_origins,
         )
 
     @classmethod
@@ -390,6 +401,7 @@ class LanceDataset(pa.dataset.Dataset):
         return type(self).__deserialize__, self.__getstate__()
 
     def __getstate__(self):
+        base_store_params = self._ds._base_storage_options() or None
         state = (
             self.uri,
             self._storage_options,
@@ -397,7 +409,7 @@ class LanceDataset(pa.dataset.Dataset):
             self._ds.serialized_manifest(),
             self._default_scan_options,
             self._read_params,
-            self._ds._base_storage_options() or None,
+            base_store_params,
         )
         branch_root = self._ds._serialized_branch_root()
         if self._namespace_client is None and branch_root is None:
@@ -410,11 +422,11 @@ class LanceDataset(pa.dataset.Dataset):
             self._namespace_client_managed_versioning,
             branch_root,
         )
-        return (
-            state
-            if self._namespace_client is None
-            else (*state, self._namespace_override_keys)
-        )
+        if self._namespace_client is not None:
+            state += (self._namespace_override_keys,)
+            if base_store_params:
+                state += (self._ds._base_grant_origins(),)
+        return state
 
     def __setstate__(self, state):
         restored = type(self).__deserialize__(*state)

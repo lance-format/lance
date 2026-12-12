@@ -296,7 +296,63 @@ async fn write_table_with_index(
 ) -> (Path, u64, IndexMetadata) {
     let builder = TableBuilder::from_uri(uri);
     let (store, base, _) = builder.build_object_store().await.unwrap();
-    let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+    write_indexed_manifest(&store, &base, extra_config_bytes, "id").await
+}
+
+#[tokio::test]
+async fn maintenance_checks_the_selected_base_grant() {
+    use crate::base::read_params_for_registered_write_base;
+    use lance_io::object_store::{ObjectStoreRegistry, storage_options::BaseGrantOrigin};
+    use lance_table::format::BasePath;
+    use lance_table::io::commit::RetentionStorageChanges;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    write_table_with_index(uri, 0).await;
+    let table = TableBuilder::from_uri(uri)
+        .with_base_store_params(
+            "memory://secondary/",
+            read_params_for_registered_write_base(None, 1),
+        )
+        .with_base_store_params(
+            "memory://secondary/independent",
+            ObjectStoreParams::default(),
+        )
+        .load()
+        .await
+        .unwrap();
+    let changes = RetentionStorageChanges::new(
+        HashMap::new(),
+        HashMap::from([("base_1.test_route".into(), "changed".into())]),
+    );
+    let registry = ObjectStoreRegistry::default();
+    for (path, origin) in [
+        (format!("{uri}/nested"), BaseGrantOrigin::Explicit),
+        (
+            "memory://secondary/independent/data".into(),
+            BaseGrantOrigin::Explicit,
+        ),
+        (
+            "memory://secondary/writer/data".into(),
+            BaseGrantOrigin::Registered(1),
+        ),
+    ] {
+        let base = BasePath::new(7, path, None, false);
+        let selected = table.view().retention_base_grant(&base).unwrap();
+        assert_eq!(selected, origin);
+        assert_eq!(
+            changes.verify_base(&registry, &base, selected).is_ok(),
+            origin == BaseGrantOrigin::Explicit
+        );
+    }
+}
+
+async fn write_indexed_manifest(
+    store: &lance_io::object_store::ObjectStore,
+    base: &Path,
+    extra_config_bytes: usize,
+    column: &str,
+) -> (Path, u64, IndexMetadata) {
+    let batch = record_batch!((column, Int32, [1, 2, 3])).unwrap();
     let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
     let mut manifest = Manifest::new(
         schema,
@@ -327,9 +383,9 @@ async fn write_table_with_index(
         clustering_id: None,
         metadata: HashMap::new(),
     };
-    let manifest_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
+    let manifest_path = ManifestNamingScheme::V2.manifest_path(base, 1);
     let write_res = write_manifest_file_to_path(
-        &store,
+        store,
         &mut manifest,
         Some(vec![index.clone()]),
         &manifest_path,
@@ -338,6 +394,39 @@ async fn write_table_with_index(
     .await
     .unwrap();
     (manifest_path, write_res.size as u64, index)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn shared_session_reads_the_manifest_and_indices_of_each_route(
+    #[values(false, true)] strip_etag: bool,
+) {
+    let uri = "memory:///tables/one";
+    let counters = Arc::new(RequestCounters::default());
+    counters.strip_etag.store(strip_etag, Ordering::SeqCst);
+    let session = private_session(1 << 20, 1 << 20);
+    let builder = builder_with_counter(uri, &counters, session, None).with_version(1);
+    let mut fixtures = Vec::new();
+    for route in ["aa", "bb"] {
+        let builder = builder
+            .clone()
+            .with_storage_options(HashMap::from([("route".into(), route.into())]));
+        let (store, base, _) = builder.clone().build_object_store().await.unwrap();
+        let (_, _, index) = write_indexed_manifest(&store, &base, 0, route).await;
+        fixtures.push((builder, store, route, index));
+    }
+    for i in [0, 1, 0] {
+        let (builder, _, route, index) = &fixtures[i];
+        let table = builder.clone().load().await.unwrap();
+        assert_eq!(&table.schema().fields[0].name, route);
+        assert_eq!(
+            table.load_index_metadata().await.unwrap().as_slice(),
+            std::slice::from_ref(index)
+        );
+        counters.reset();
+    }
+    fixtures[0].0.clone().load().await.unwrap();
+    assert_eq!(counters.manifest_bytes(), 0);
 }
 
 fn builder_with_counter(

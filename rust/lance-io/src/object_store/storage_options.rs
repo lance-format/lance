@@ -198,6 +198,20 @@ pub fn has_base_scoped_options(options: &HashMap<String, String>) -> bool {
         .any(|key| parse_base_scoped_key(key).is_some())
 }
 
+/// Options a writer explicitly addressed to a registered base, without primary credentials.
+pub fn registered_base_storage_options(
+    options: &HashMap<String, String>,
+    base_id: u32,
+) -> HashMap<String, String> {
+    options
+        .iter()
+        .filter_map(|(key, value)| {
+            let (id, name) = parse_base_scoped_key(key)?;
+            (id == base_id).then(|| (name.to_owned(), value.clone()))
+        })
+        .collect()
+}
+
 /// Resolve the effective storage options for one base path scope.
 ///
 /// All base-scoped keys are removed from the result. When `base_id` is
@@ -269,6 +283,18 @@ impl StorageOptionsProvider for BaseScopedStorageOptionsProvider {
     }
 }
 
+/// Where an external read grant obtained its storage options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BaseGrantOrigin {
+    /// The caller authorized the location independently of the table namespace.
+    #[default]
+    Explicit,
+    /// The writer copied options addressed to this registered base.
+    Registered(u32),
+    /// A serialized handle predates grant provenance.
+    Unknown,
+}
+
 /// Unified access to storage options with automatic caching and refresh
 ///
 /// This struct bundles static storage options with an optional dynamic provider,
@@ -309,6 +335,8 @@ pub struct StorageOptionsAccessor {
 
     /// Dynamic scopes use their parent's cache and freshness, never a resolved snapshot.
     scoped_provider: Option<Arc<BaseScopedStorageOptionsProvider>>,
+    pub(super) credential_filter: Option<fn(&str) -> bool>,
+    base_grant_origin: BaseGrantOrigin,
 }
 
 impl fmt::Debug for StorageOptionsAccessor {
@@ -414,6 +442,8 @@ impl StorageOptionsAccessor {
             refresh_offset,
             scope_resolved: false,
             scoped_provider: None,
+            credential_filter: None,
+            base_grant_origin: BaseGrantOrigin::Explicit,
         }
     }
 
@@ -434,6 +464,8 @@ impl StorageOptionsAccessor {
             refresh_offset: Duration::from_millis(DEFAULT_REFRESH_OFFSET_MILLIS),
             scope_resolved: false,
             scoped_provider: None,
+            credential_filter: None,
+            base_grant_origin: BaseGrantOrigin::Explicit,
         }
     }
 
@@ -460,6 +492,8 @@ impl StorageOptionsAccessor {
             refresh_offset,
             scope_resolved: false,
             scoped_provider: None,
+            credential_filter: None,
+            base_grant_origin: BaseGrantOrigin::Explicit,
         }
     }
 
@@ -495,10 +529,21 @@ impl StorageOptionsAccessor {
         force: bool,
     ) -> Result<super::StorageOptions> {
         if let Some(scoped) = &self.scoped_provider {
-            let options = scoped
+            let mut options = scoped
                 .inner
                 .read_cached_options(StorageOptionsScope::Base(scoped.base_id), force)
                 .await?;
+            if let Some(filter) = self.credential_filter {
+                let mut bound = self.initial_storage_options().cloned().unwrap_or_default();
+                bound.extend(options.0.into_iter().filter(|(key, _)| {
+                    filter(key)
+                        || matches!(
+                            key.as_str(),
+                            EXPIRES_AT_MILLIS_KEY | REFRESH_OFFSET_MILLIS_KEY
+                        )
+                }));
+                options = super::StorageOptions(bound);
+            }
             return Ok(match scope {
                 StorageOptionsScope::Raw => options,
                 StorageOptionsScope::Base(base_id) => {
@@ -728,6 +773,42 @@ impl StorageOptionsAccessor {
                 _ => self.clone(),
             }
         }
+    }
+
+    // A fixed store retains the parent's refresh cache while taking its routing
+    // configuration from the scope selected at open.
+    pub(super) async fn bind_route(
+        self: &Arc<Self>,
+        filter: fn(&str) -> bool,
+        resolve_initial: bool,
+    ) -> Result<Arc<Self>> {
+        let scoped = self.scoped_to_base(None);
+        let initial = match scoped.initial_storage_options() {
+            Some(options) => options.clone(),
+            None if resolve_initial => scoped.get_storage_options().await?.0,
+            None => HashMap::new(),
+        };
+        let provider = scoped.scoped_provider.as_ref().ok_or_else(|| {
+            Error::internal("A fixed storage route requires a scoped refresh provider")
+        })?;
+        let mut bound = Self::with_initial_and_provider(initial, provider.clone());
+        bound.scoped_provider = Some(provider.clone());
+        bound.scope_resolved = true;
+        bound.credential_filter = Some(filter);
+        Ok(Arc::new(bound))
+    }
+
+    /// Record the origin of a static read grant when a writer or binding reconstructs it.
+    #[doc(hidden)]
+    pub fn with_base_grant_origin(mut self, origin: BaseGrantOrigin) -> Self {
+        self.base_grant_origin = origin;
+        self
+    }
+
+    /// Return the source of this read grant's options.
+    #[doc(hidden)]
+    pub fn base_grant_origin(&self) -> BaseGrantOrigin {
+        self.base_grant_origin
     }
 
     /// Check if this accessor has a dynamic provider
@@ -1355,6 +1436,8 @@ mod tests {
                 .unwrap()
                 .as_millis() as u64;
             Ok(Some(HashMap::from([
+                ("endpoint".into(), format!("shared-{count}")),
+                ("base_1.endpoint".into(), format!("base-{count}")),
                 ("account_key".to_string(), format!("SHARED_{}", count)),
                 ("base_1.account_key".to_string(), format!("BASE1_{}", count)),
                 (
@@ -1367,6 +1450,42 @@ mod tests {
         fn provider_id(&self) -> String {
             "MockBaseScopedVendingProvider".to_string()
         }
+    }
+
+    #[rstest::rstest]
+    #[case::primary(None, "SHARED_1")]
+    #[case::base(Some(1), "BASE1_1")]
+    #[tokio::test]
+    async fn fixed_route_refreshes_only_the_selected_credentials(
+        #[case] base: Option<u32>,
+        #[case] expected: &str,
+    ) {
+        let parent = Arc::new(StorageOptionsAccessor::with_initial_and_provider(
+            HashMap::from([
+                ("endpoint".into(), "original".into()),
+                ("base_1.endpoint".into(), "secondary".into()),
+                ("account_key".into(), "initial".into()),
+            ]),
+            Arc::new(MockBaseScopedVendingProvider {
+                call_count: Arc::new(RwLock::new(0)),
+                expires_in_millis: 600_000,
+            }),
+        ));
+        let accessor = parent.scoped_to_base(base);
+        let bound = accessor
+            .bind_route(|key| key == "account_key", true)
+            .await
+            .unwrap();
+        let refreshed = bound.refresh_storage_options().await.unwrap().0;
+        assert_eq!(refreshed["account_key"], expected);
+        assert_eq!(
+            refreshed["endpoint"],
+            if base.is_some() {
+                "secondary"
+            } else {
+                "original"
+            }
+        );
     }
 
     #[tokio::test]

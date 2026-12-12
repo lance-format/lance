@@ -14,9 +14,9 @@ use object_store::path::Path;
 use url::Url;
 
 use crate::object_store::WrappingObjectStore;
-use crate::object_store::storage_options::{EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY};
 use crate::object_store::uri_to_url;
 use crate::scheduler::SchedulerErrorMode;
+use lance_core::cache::{CacheKeySchema, CacheNamespace, InternalCacheKey, KeyBuilder};
 
 use super::{ObjectStore, ObjectStoreParams, StorageOptions, tracing::ObjectStoreTracingExt};
 use lance_core::error::{Error, LanceOptionExt, Result};
@@ -151,6 +151,14 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
             .map(Some)
     }
 
+    /// Options allowed to refresh after binding a table or an external read to
+    /// its physical location. Only providers that rebuild their entire backend
+    /// from refreshed options need to supply a filter.
+    #[doc(hidden)]
+    fn bound_credential_filter(&self) -> Option<fn(&str) -> bool> {
+        None
+    }
+
     /// Credentials can rotate on a bound store without changing its physical location.
     #[doc(hidden)]
     fn is_credential_option(&self, _key: &str) -> bool {
@@ -242,8 +250,9 @@ struct ObjectStoreCacheKey {
     pin_hf_revision: bool,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
+    fixed_storage_route: bool,
     // A refresh provider can vend a different endpoint on a subsequent open.
-    initial_config: BTreeMap<String, String>,
+    initial_config: Option<InternalCacheKey>,
     scheduler_error_mode: SchedulerErrorMode,
 }
 
@@ -265,24 +274,33 @@ impl ObjectStoreCacheKey {
         scheduler_error_mode: SchedulerErrorMode,
     ) -> Self {
         let mut params = params.clone();
-        let mut initial_config = BTreeMap::new();
+        let fixed_storage_route = params
+            .storage_options_accessor
+            .as_ref()
+            .is_some_and(|a| a.credential_filter.is_some());
+        let mut initial_config = None;
         let accessor_id = params.storage_options_accessor.take().map(|accessor| {
             if accessor.has_provider()
                 && let Some(options) = accessor.initial_storage_options()
             {
-                for (key, value) in options {
-                    if !matches!(
-                        key.as_str(),
-                        EXPIRES_AT_MILLIS_KEY
-                            | REFRESH_OFFSET_MILLIS_KEY
-                            | super::OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION
-                    ) && !key
-                        .eq_ignore_ascii_case(crate::scheduler::SCHEDULER_ERROR_MODE_STORAGE_OPTION)
-                        && !provider.is_credential_option(key)
+                // A cached store retains its first accessor. Even a dynamic provider
+                // may serve its nonexpiring initial credentials indefinitely.
+                let mut key = KeyBuilder::new(
+                    CacheNamespace::root(),
+                    "lance.storage",
+                    CacheKeySchema::new("initial-options", 1),
+                );
+                for (name, value) in options.iter().collect::<BTreeMap<_, _>>() {
+                    if name != super::OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION
+                        && !name.eq_ignore_ascii_case(
+                            crate::scheduler::SCHEDULER_ERROR_MODE_STORAGE_OPTION,
+                        )
                     {
-                        initial_config.insert(key.clone(), value.clone());
+                        key.write_str(name);
+                        key.write_str(value);
                     }
                 }
+                initial_config = Some(key.finish());
             }
             accessor.accessor_id()
         });
@@ -293,6 +311,7 @@ impl ObjectStoreCacheKey {
             pin_hf_revision: scope.pin_hf_revision,
             params,
             accessor_id,
+            fixed_storage_route,
             initial_config,
             scheduler_error_mode,
         }
@@ -505,6 +524,37 @@ impl ObjectStoreRegistry {
         } else {
             provider.new_store(base_path, params).await?
         };
+        if let Some(accessor) = params.storage_options_accessor.as_ref()
+            && (accessor.has_provider()
+                || params
+                    .storage_options()
+                    .is_some_and(|opts| !opts.is_empty()))
+        {
+            let mut key = KeyBuilder::new(
+                CacheNamespace::root(),
+                "lance.storage",
+                CacheKeySchema::new("dataset-route", 1),
+            );
+            key.write_str(&store.store_prefix);
+            if let Some(source) = accessor.provider() {
+                key.write_str(&source.provider_id());
+            }
+            if let Some(options) = params.storage_options() {
+                for (name, value) in options.iter().collect::<BTreeMap<_, _>>() {
+                    if !provider.is_credential_option(name)
+                        && !matches!(
+                            name.as_str(),
+                            super::storage_options::EXPIRES_AT_MILLIS_KEY
+                                | super::storage_options::REFRESH_OFFSET_MILLIS_KEY
+                        )
+                    {
+                        key.write_str(name);
+                        key.write_str(value);
+                    }
+                }
+            }
+            store.cache_binding = Some(uuid::Uuid::from_bytes(key.finish().into_bytes()));
+        }
         if let Some(root) = root.filter(|_| is_local) {
             store.apply_table_scope(root, None)?;
         }
@@ -1171,8 +1221,28 @@ mod tests {
     }
 
     #[cfg(feature = "aws")]
+    #[rstest::rstest]
     #[tokio::test]
-    async fn refreshable_s3_stores_share_credentials_only_on_the_same_route() {
+    async fn refreshable_s3_stores_require_the_same_route_and_initial_credentials(
+        #[values(false, true)] use_opendal: bool,
+    ) {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method},
+        };
+        let endpoint = MockServer::start().await;
+        let backend = use_opendal.to_string();
+        Mock::given(method("HEAD"))
+            .and(header("x-amz-security-token", "new"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"object\"")
+                    .insert_header("last-modified", "Tue, 15 Nov 1994 12:45:26 GMT")
+                    .insert_header("content-length", "0"),
+            )
+            .expect(1)
+            .mount(&endpoint)
+            .await;
         let registry = ObjectStoreRegistry::default();
         let url = Url::parse("s3://tables/history").unwrap();
         let params = |endpoint: &str, token: &str| ObjectStoreParams {
@@ -1180,6 +1250,8 @@ mod tests {
                 StorageOptionsAccessor::with_initial_and_provider(
                     [
                         ("aws_endpoint", endpoint),
+                        ("use_opendal", &backend),
+                        ("allow_http", "true"),
                         ("aws_session_token", token),
                         ("aws_region", "us-east-1"),
                         ("aws_access_key_id", "id"),
@@ -1194,18 +1266,26 @@ mod tests {
             ..Default::default()
         };
         let first = registry
-            .get_store(url.clone(), &params("https://one.example", "old"))
+            .get_store(url.clone(), &params(&endpoint.uri(), "old"))
+            .await
+            .unwrap();
+        let same = registry
+            .get_store(url.clone(), &params(&endpoint.uri(), "old"))
             .await
             .unwrap();
         let rotated = registry
-            .get_store(url.clone(), &params("https://one.example", "new"))
+            .get_store(url.clone(), &params(&endpoint.uri(), "new"))
             .await
             .unwrap();
         let other = registry
             .get_store(url, &params("https://two.example", "new"))
             .await
             .unwrap();
-        assert!(Arc::ptr_eq(&first, &rotated));
+        object_store::ObjectStoreExt::head(rotated.inner.as_ref(), &Path::from("test"))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(!Arc::ptr_eq(&first, &rotated));
         assert!(!Arc::ptr_eq(&first, &other));
     }
 

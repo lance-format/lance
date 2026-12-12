@@ -538,8 +538,7 @@ impl From<Schema> for ProjectionRequest {
 
 impl Dataset {
     pub(crate) fn from_table(table: Table, session: Arc<Session>) -> Self {
-        let index_cache = Arc::new(session.index_cache.for_dataset(table.uri()));
-        Self::from_table_with_index_cache(table, session, index_cache)
+        Self::from_committed_table(table, session)
     }
 
     pub(crate) fn from_committed_table(table: Table, session: Arc<Session>) -> Self {
@@ -2198,6 +2197,8 @@ impl Dataset {
         cloned
             .table_state
             .set_object_store(object_store, store_params);
+        cloned.index_cache = Arc::new(DSIndexCache(cloned.table_state.index_cache().clone()));
+        cloned.opened_vector_indices = Arc::default();
         cloned
     }
 
@@ -2237,10 +2238,10 @@ impl Dataset {
             None => None,
         };
         if let Some(session) = session {
-            ds.index_cache = Arc::new(session.index_cache.for_dataset(&ds.table_state.uri));
             ds.table_state
                 .reconfigure_session(&ds.manifest, session.table_session.clone())
                 .await;
+            ds.index_cache = Arc::new(DSIndexCache(ds.table_state.index_cache().clone()));
             ds.session = session;
         }
 
@@ -2340,11 +2341,27 @@ impl Dataset {
             .collect()
     }
 
-    pub(crate) fn store_params_for_base(
-        &self,
-        base_path: Option<&lance_table::format::BasePath>,
-    ) -> ObjectStoreParams {
-        self.table_state.store_params_for_base(base_path)
+    /// Writer-derived or unknown grant sources to preserve when serializing a managed handle.
+    #[doc(hidden)]
+    pub fn base_grant_origins(&self) -> HashMap<String, Option<u32>> {
+        use lance_io::object_store::storage_options::BaseGrantOrigin;
+        self.table_state
+            .base_store_params
+            .iter()
+            .flat_map(|bindings| bindings.iter())
+            .filter_map(|(uri, params)| {
+                let id = match params
+                    .storage_options_accessor
+                    .as_ref()?
+                    .base_grant_origin()
+                {
+                    BaseGrantOrigin::Explicit => return None,
+                    BaseGrantOrigin::Registered(id) => Some(id),
+                    BaseGrantOrigin::Unknown => None,
+                };
+                Some((uri.clone(), id))
+            })
+            .collect()
     }
 
     /// Returns the initial storage options used when opening this dataset, if any.

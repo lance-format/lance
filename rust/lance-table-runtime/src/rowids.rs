@@ -213,12 +213,8 @@ async fn load_fragment_spilled_lineage(
 
 /// Load the stable row id index for this snapshot, if it uses stable row ids.
 pub async fn get_row_id_index(table: &Table) -> Result<Option<Arc<RowIdIndex>>> {
-    let cache = table
-        .state
-        .session
-        .index_cache()
-        .with_key_prefix(table.uri());
-    get_row_id_index_with_cache(table, true, &cache).await
+    let cache = table.index_cache();
+    get_row_id_index_with_cache(table, true, cache).await
 }
 
 /// The row id index, built with or without the deletion vectors.

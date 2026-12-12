@@ -123,6 +123,10 @@ impl TencentStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for TencentStoreProvider {
+    fn bound_credential_filter(&self) -> Option<fn(&str) -> bool> {
+        Some(|key| Self.is_credential_option(key))
+    }
+
     fn is_credential_option(&self, key: &str) -> bool {
         matches!(
             key,
@@ -155,6 +159,10 @@ impl ObjectStoreProvider for TencentStoreProvider {
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
         let base_options = Self::base_cos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
+        let unbound_route = accessor
+            .as_ref()
+            .filter(|a| a.has_provider() && a.credential_filter.is_none())
+            .map(|_| "endpoint");
         let inner: Arc<dyn OSObjectStore> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
                 Arc::new(
@@ -188,7 +196,8 @@ impl ObjectStoreProvider for TencentStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
-            hf_revision_can_change: false,
+            cache_binding: None,
+            unbound_route,
             local_fsync: false,
             block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,

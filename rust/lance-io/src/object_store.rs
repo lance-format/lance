@@ -404,8 +404,10 @@ pub struct ObjectStore {
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     table_scope: Option<Arc<StoreScope>>,
-    // An unpinned Hugging Face credential provider may change the revision.
-    hf_revision_can_change: bool,
+    // Distinguishes routes that the same logical dataset URI can address.
+    cache_binding: Option<uuid::Uuid>,
+    // Route component a raw refreshable store can still change.
+    unbound_route: Option<&'static str>,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
     scheme: String,
@@ -1394,7 +1396,8 @@ impl ObjectStore {
                 commit_handler_type: None,
                 local_dir_operations: None,
                 table_scope: None,
-                hf_revision_can_change: false,
+                cache_binding: Some(uuid::Uuid::new_v4()),
+                unbound_route: None,
                 local_fsync: false,
                 scheme: path.scheme().to_string(),
                 block_size: params.resolved_block_size()?.unwrap_or(64 * 1024),
@@ -1433,21 +1436,36 @@ impl ObjectStore {
             root: confine_to_table.then_some(&path),
             pin_hf_revision,
         };
+        let bound_params;
+        let params = if !matches!(access, StoreAccess::Unscoped)
+            && let Some(filter) = provider.bound_credential_filter()
+            && let Some(accessor) = params.get_accessor().filter(|a| a.has_provider())
+        {
+            // Hugging Face binds the URI's default revision even when a later
+            // credential response also selects a different revision.
+            let bound = accessor.bind_route(filter, url.scheme() != "hf").await?;
+            bound_params = ObjectStoreParams {
+                storage_options_accessor: Some(bound),
+                ..params.clone()
+            };
+            &bound_params
+        } else {
+            params
+        };
         let store = if use_registry_cache {
             registry.get_store_with_scope(url, params, scope).await?
         } else {
             registry.new_store_with_scope(url, params, scope).await?
         };
         if matches!(access, StoreAccess::AuthorizedRead) {
-            store.require_fixed_hf_revision()?;
+            store.require_fixed_route()?;
         }
         Ok((store, path))
     }
 
     /// Bind a store to a table path without translating the backend's object keys.
     /// A previously scoped store can be reused or narrowed to a descendant.
-    /// Hugging Face stores with refreshable revision selection require a fixed
-    /// revision before they can be bound to a table.
+    /// A refreshable store must bind its routing options before it can serve a table.
     #[doc(hidden)]
     pub fn scoped_to(self: Arc<Self>, root: &Path) -> Result<Arc<Self>> {
         if let Some(scope) = self.table_scope.as_ref() {
@@ -1461,6 +1479,15 @@ impl ObjectStore {
         Ok(Arc::new(store))
     }
 
+    /// Namespace for cached data read through this store at the given dataset URI.
+    #[doc(hidden)]
+    pub fn dataset_cache_key<'a>(&self, uri: &'a str) -> Cow<'a, str> {
+        match self.cache_binding {
+            Some(binding) => Cow::Owned(format!("{uri}\0{binding}")),
+            None => Cow::Borrowed(uri),
+        }
+    }
+
     /// Path of the root supplied by the caller, if this store is table-scoped.
     #[doc(hidden)]
     pub fn table_root(&self) -> Option<&Path> {
@@ -1468,7 +1495,7 @@ impl ObjectStore {
     }
 
     fn apply_table_scope(&mut self, root: &Path, origin: Option<Arc<Self>>) -> Result<()> {
-        self.require_fixed_hf_revision()?;
+        self.require_fixed_route()?;
         let mutation_backend = self.selected_mutation_backend();
         let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
@@ -1509,14 +1536,15 @@ impl ObjectStore {
         Ok(())
     }
 
-    fn require_fixed_hf_revision(&self) -> Result<()> {
+    /// Check that a refreshed credential cannot move this existing store.
+    #[doc(hidden)]
+    pub fn require_fixed_route(&self) -> Result<()> {
         // A supplied backend may already be wrapped, so rebinding it here
         // would discard the caller's store configuration.
-        if self.hf_revision_can_change {
-            return Err(Error::invalid_input(
-                "Cannot authorize Hugging Face reads with a store whose revision can change. \
-                 Specify a revision when constructing the store or open the table from its URI.",
-            ));
+        if let Some(component) = self.unbound_route {
+            return Err(Error::invalid_input(format!(
+                "Cannot authorize reads with a store whose {component} can change. Open the table from its URI to bind the location."
+            )));
         }
         Ok(())
     }
@@ -4055,7 +4083,9 @@ impl ObjectStore {
             commit_handler_type: None,
             local_dir_operations: None,
             table_scope: None,
-            hf_revision_can_change: false,
+            // The caller owns the opaque store. Its URI alone cannot identify its contents.
+            cache_binding: Some(uuid::Uuid::new_v4()),
+            unbound_route: None,
             local_fsync: false,
             scheme: scheme.into(),
             block_size,

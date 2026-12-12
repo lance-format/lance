@@ -58,6 +58,7 @@ mod local_initial;
 pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
+use lance_io::object_store::storage_options::BaseGrantOrigin;
 use lance_io::object_store::{
     CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams, ObjectStoreRegistry,
 };
@@ -275,6 +276,8 @@ pub struct RetentionStorage<'a> {
     pub params: Option<&'a ObjectStoreParams>,
     /// Registered bases in the open manifest.
     pub bases: &'a HashMap<u32, BasePath>,
+    /// Select the same grant used to read this base, including its prefix precedence.
+    pub base_grant: &'a (dyn Fn(&BasePath) -> Result<BaseGrantOrigin> + Send + Sync),
 }
 
 /// Complete tag inventory and any storage checks needed for historical base paths.
@@ -291,7 +294,7 @@ pub struct RetentionInventory {
 pub struct RetentionStorageChanges {
     opened: HashMap<String, String>,
     fresh: HashMap<String, String>,
-    verified_bases: Mutex<HashSet<(u32, String)>>,
+    verified_bases: Mutex<HashSet<(u32, String, bool)>>,
 }
 
 impl Debug for RetentionStorageChanges {
@@ -311,6 +314,45 @@ impl RetentionStorageChanges {
         }
     }
 
+    /// After verifying the primary, keep the options that can affect other bases.
+    pub fn for_registered_bases(
+        mut self,
+        primary: &dyn lance_io::object_store::ObjectStoreProvider,
+    ) -> Option<Self> {
+        use lance_io::object_store::storage_options::{
+            EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY, parse_base_scoped_key,
+        };
+        // Nested reads use the bound primary store. External read grants use their
+        // own credentials, and a writer-created grant copies only base_<id> options.
+        let keep = |key: &String, _: &mut String| {
+            parse_base_scoped_key(key).is_some()
+                || (!primary.is_credential_option(key)
+                    && !matches!(
+                        key.as_str(),
+                        EXPIRES_AT_MILLIS_KEY | REFRESH_OFFSET_MILLIS_KEY
+                    ))
+        };
+        self.opened.retain(keep);
+        self.fresh.retain(keep);
+        (self.opened != self.fresh).then_some(self)
+    }
+
+    /// Recheck namespace-derived base options at the scope used by the opened grant.
+    pub fn verify_base(
+        &self,
+        registry: &ObjectStoreRegistry,
+        base: &BasePath,
+        origin: BaseGrantOrigin,
+    ) -> Result<()> {
+        match origin {
+            BaseGrantOrigin::Explicit => Ok(()),
+            BaseGrantOrigin::Registered(id) => {
+                self.verify_scope(registry, &base.path, Some(id), true)
+            }
+            BaseGrantOrigin::Unknown => self.verify(registry, &base.path, Some(base.id)),
+        }
+    }
+
     /// Verify a primary or registered base against the same freshly described registration.
     pub fn verify(
         &self,
@@ -318,18 +360,36 @@ impl RetentionStorageChanges {
         uri: &str,
         base_id: Option<u32>,
     ) -> Result<()> {
+        self.verify_scope(registry, uri, base_id, false)
+    }
+
+    fn verify_scope(
+        &self,
+        registry: &ObjectStoreRegistry,
+        uri: &str,
+        base_id: Option<u32>,
+        scoped_only: bool,
+    ) -> Result<()> {
         use lance_io::object_store::storage_options::{
-            EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY, resolve_base_scoped_options,
+            EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY, registered_base_storage_options,
+            resolve_base_scoped_options,
         };
-        let base = base_id.map(|id| (id, uri.to_owned()));
+        let base = base_id.map(|id| (id, uri.to_owned(), scoped_only));
         if base
             .as_ref()
             .is_some_and(|key| self.verified_bases.lock().unwrap().contains(key))
         {
             return Ok(());
         }
-        let opened = resolve_base_scoped_options(&self.opened, base_id);
-        let fresh = resolve_base_scoped_options(&self.fresh, base_id);
+        let options_for_grant = |options: &HashMap<String, String>| {
+            if let Some(id) = base_id.filter(|_| scoped_only) {
+                registered_base_storage_options(options, id)
+            } else {
+                resolve_base_scoped_options(options, base_id)
+            }
+        };
+        let opened = options_for_grant(&self.opened);
+        let fresh = options_for_grant(&self.fresh);
         if opened != fresh {
             let url = lance_io::object_store::uri_to_url(uri)?;
             let provider = registry.get_provider(url.scheme()).ok_or_else(|| {
@@ -1110,7 +1170,7 @@ pub trait CommitHandler: Debug + Send + Sync {
     /// let store = lance_io::object_store::ObjectStore::memory();
     /// let registry = lance_io::object_store::ObjectStoreRegistry::default();
     /// let bases = Default::default();
-    /// let storage = RetentionStorage { table_uri: "memory://table", store: &store, registry: &registry, params: None, bases: &bases };
+    /// let storage = RetentionStorage { table_uri: "memory://table", store: &store, registry: &registry, params: None, bases: &bases, base_grant: &|_| Ok(Default::default()) };
     /// let tags = ConditionalPutCommitHandler.resolve_version_tags(&storage, vec![]).await?;
     /// assert!(tags.tags.is_empty());
     /// # Ok(())

@@ -302,6 +302,16 @@ impl HuggingfaceStoreProvider {
             .filter(|accessor| accessor.has_provider());
         let hf_revision_can_change =
             accessor.is_some() && bound_revision.is_none() && repo_type != "bucket";
+        let unbound_route = accessor
+            .as_ref()
+            .filter(|a| a.credential_filter.is_none())
+            .map(|_| {
+                if hf_revision_can_change {
+                    "revision"
+                } else {
+                    "root"
+                }
+            });
         let inner: Arc<dyn OSObjectStore> = if let Some(accessor) = accessor {
             let mut protected_keys = vec!["repo_type", "repo_id"];
             if !hf_revision_can_change {
@@ -342,7 +352,8 @@ impl HuggingfaceStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
-            hf_revision_can_change,
+            cache_binding: None,
+            unbound_route,
             local_fsync: false,
             block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
@@ -389,6 +400,10 @@ impl HuggingfaceStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for HuggingfaceStoreProvider {
+    fn bound_credential_filter(&self) -> Option<fn(&str) -> bool> {
+        Some(|key| Self.is_credential_option(key))
+    }
+
     fn is_credential_option(&self, key: &str) -> bool {
         matches!(key, "hf_token" | "token")
     }
@@ -1615,7 +1630,9 @@ mod tests {
 
         assert_eq!(store.store_prefix, "hf$datasets@acme/repo@pinned");
         let payload = Path::from("payload.bin");
-        let store = Arc::new(store).scoped_to(&payload).unwrap();
+        let store = Arc::new(store);
+        let error = store.clone().scoped_to(&payload).unwrap_err();
+        assert!(error.to_string().contains("root can change"), "{error}");
         assert_eq!(
             store.read_one_all(&payload).await.unwrap(),
             Bytes::from_static(b"pinned")

@@ -293,12 +293,8 @@ pub async fn try_resolve_point_take_row_id(
     row_id: u64,
     with_deletions: bool,
 ) -> Result<Option<Option<RowAddress>>> {
-    let cache = table
-        .state
-        .session
-        .index_cache()
-        .with_key_prefix(table.uri());
-    let (scoped_cache, e_tag) = table.state.row_visibility_cache(&table.manifest, &cache);
+    let cache = table.index_cache();
+    let (scoped_cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
     if let Some(index) = scoped_cache
         .get_with_key(&RowIdIndexKey {
             version: table.manifest.version,
@@ -309,7 +305,7 @@ pub async fn try_resolve_point_take_row_id(
     {
         return Ok(Some(index.get(row_id)?));
     }
-    lookup_inline_row_id(table, row_id, with_deletions, &cache).await
+    lookup_inline_row_id(table, row_id, with_deletions, cache).await
 }
 
 pub async fn resolve_take_row_ids(
@@ -325,12 +321,8 @@ pub async fn resolve_take_row_ids(
     {
         return Ok(Some(vec![address]));
     }
-    let cache = table
-        .state
-        .session
-        .index_cache()
-        .with_key_prefix(table.uri());
-    get_row_id_index_with_cache(table, with_deletions, &cache)
+    let cache = table.index_cache();
+    get_row_id_index_with_cache(table, with_deletions, cache)
         .await?
         .map(|index| index.get_many(row_ids))
         .transpose()
