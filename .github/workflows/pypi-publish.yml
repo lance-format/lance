@@ -35,7 +35,7 @@ jobs:
     name: Python Linux 3.${{ matrix.config.free_threaded && '15t' || matrix.python-minor-version }} ${{ matrix.config.platform }} manylinux${{ matrix.config.manylinux }}
     strategy:
       matrix:
-        python-minor-version: ["10"]
+        python-minor-version: ["11"]
         config:
           - platform: x86_64
             manylinux: "2_17"
@@ -116,7 +116,7 @@ jobs:
     runs-on: ${{ matrix.config.runner }}
     strategy:
       matrix:
-        python-minor-version: ["10"]
+        python-minor-version: ["11"]
         config:
           - target: aarch64-apple-darwin
             runner: warp-macos-14-arm64-6x
