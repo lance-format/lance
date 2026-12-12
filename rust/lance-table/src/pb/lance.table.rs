@@ -1303,8 +1303,7 @@ pub struct IndexMetadata {
     ///
     /// Requires flag 1 << 20 (FLAG_LOCAL_FRAGMENT_ALIASES) in both reader and
     /// writer feature flags while nonempty. Both bits are cleared when no
-    /// retained segment has a nonempty map. Reserved until readers and index
-    /// maintenance support aliases.
+    /// retained segment has a nonempty map.
     #[prost(map = "uint32, uint32", tag = "14")]
     pub local_fragment_aliases: ::std::collections::HashMap<u32, u32>,
     /// Capabilities a client must implement to use this index segment, as a
