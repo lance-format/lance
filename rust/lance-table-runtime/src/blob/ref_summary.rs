@@ -7,13 +7,13 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, StructArray};
 use lance_core::datatypes::BlobKind;
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 use lance_file::blob_ref_summary::{ManagedBlobExtent, ManagedBlobObject, ManagedBlobRefSummary};
 
 /// One collector per data file. Only observed leaves can prove absence.
 /// None permanently disables a field after overflow, even across batches.
 pub(super) struct RefSummaryBuilder {
-    fields: BTreeMap<i32, Option<BTreeMap<ManagedBlobObject, ManagedBlobExtent>>>,
+    fields: BTreeMap<FieldId, Option<BTreeMap<ManagedBlobObject, ManagedBlobExtent>>>,
     // A pack may span several fields, including a field that exceeds the cap.
     created_sizes: BTreeMap<ManagedBlobObject, u64>,
     limit: usize,
@@ -32,7 +32,7 @@ impl RefSummaryBuilder {
     /// prepared descriptors that will actually reach the file encoder.
     pub(super) fn observe(
         &mut self,
-        id: i32,
+        id: FieldId,
         input: Option<&StructArray>,
         output: &StructArray,
     ) -> Result<()> {

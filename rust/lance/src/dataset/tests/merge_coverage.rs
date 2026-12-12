@@ -519,7 +519,7 @@ async fn rtree_staged(
     let geometry = dataset.schema().field("geometry").unwrap().id;
     let sources = fragment_ids(&dataset);
     let staged = geo::stage_rtree_segments(&mut dataset, &params, sources).await;
-    (dataset, staged, geometry)
+    (dataset, staged, geometry.get())
 }
 
 /// When an overlay on the indexed column lands, relative to the compactions.
@@ -610,7 +610,7 @@ async fn test_rtree_merge_keeps_coverage_when_a_materialized_overlay_is_on_anoth
     let staged = geo::stage_rtree_segments(&mut dataset, &params, ours).await;
 
     let overlaid = fragment_ids(&dataset)[0] as u64;
-    let mut dataset = rtree_overlay_geometry(dataset, geometry, overlaid).await;
+    let mut dataset = rtree_overlay_geometry(dataset, geometry.get(), overlaid).await;
     rtree_compact(&mut dataset, 2).await;
     assert_eq!(dataset.get_fragments().len(), 2);
 
@@ -923,7 +923,7 @@ async fn test_rtree_merge_drops_a_group_overlaid_while_another_was_compacted() {
 
     // Overlay the second group before either compaction.
     let held_back = [sources[2], sources[3]];
-    let mut dataset = rtree_overlay_geometry(dataset, geometry, held_back[0] as u64).await;
+    let mut dataset = rtree_overlay_geometry(dataset, geometry.get(), held_back[0] as u64).await;
 
     let pair = CompactionOptions {
         target_rows_per_fragment: (RTREE_ROWS_PER_FRAGMENT * 2) as usize,
@@ -1202,7 +1202,7 @@ impl Workload {
                         dataset,
                         &format!("overlay_{value}"),
                         fragment as u64,
-                        &[val],
+                        &[val.get()],
                         OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                         vec![Arc::new(Int32Array::from(vec![Some(value)]))],
                     )
@@ -1448,7 +1448,7 @@ async fn test_btree_merge_leaves_out_only_an_overlaid_fragment() {
         dataset,
         "overlay",
         2,
-        &[val],
+        &[val.get()],
         OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
         vec![i32_array([Some(999)])],
     )
@@ -1924,7 +1924,7 @@ async fn test_merge_does_not_cover_a_chain_whose_data_changed_between_compaction
         dataset,
         "overlay",
         first as u64,
-        &[val],
+        &[val.get()],
         OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
         vec![i32_array([Some(999)])],
     )

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
+use lance_core::datatypes::FieldId;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_index::scalar::InvertedIndexParams;
@@ -277,7 +278,7 @@ impl IndexStore {
 
     /// Add a B-tree over one column. Filters do not reach it; build with
     /// [`Self::from_specs`] for that.
-    pub fn add_btree(&mut self, name: String, field_id: i32, column: String) {
+    pub fn add_btree(&mut self, name: String, field_id: impl Into<FieldId>, column: String) {
         self.add_index(name, Arc::new(BTreeMemIndex::new(field_id, column)));
     }
 
@@ -285,7 +286,7 @@ impl IndexStore {
     pub fn add_hnsw(
         &mut self,
         name: String,
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column: String,
         distance_type: DistanceType,
         capacity: usize,
@@ -305,7 +306,7 @@ impl IndexStore {
     }
 
     /// Add a full-text index over one column, with default parameters.
-    pub fn add_fts(&mut self, name: String, field_id: i32, column: String) {
+    pub fn add_fts(&mut self, name: String, field_id: impl Into<FieldId>, column: String) {
         self.add_index(name, Arc::new(FtsMemIndex::new(field_id, column)));
     }
 
@@ -313,7 +314,7 @@ impl IndexStore {
     pub fn add_fts_with_params(
         &mut self,
         name: String,
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column: String,
         params: InvertedIndexParams,
     ) -> Result<()> {

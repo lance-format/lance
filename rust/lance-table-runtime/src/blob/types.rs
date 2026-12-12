@@ -1570,7 +1570,7 @@ mod tests {
     use arrow_schema::{Fields, Schema as ArrowSchema};
     use futures::task::noop_waker;
     use lance_core::datatypes::BLOB_V2_PREPARED_FIELDS;
-    use lance_core::datatypes::{BLOB_V2_DESC_FIELDS, BLOB_V2_LOGICAL_FIELDS};
+    use lance_core::datatypes::{BLOB_V2_DESC_FIELDS, BLOB_V2_LOGICAL_FIELDS, FieldId};
     use lance_core::utils::tempfile::TempDir;
     use lance_derive::async_trait;
     use lance_io::object_writer::WriteResult;
@@ -1977,15 +1977,15 @@ mod tests {
         );
         let mut schema =
             LanceSchema::try_from(&ArrowSchema::new(vec![dict_field, prepared_field])).unwrap();
-        schema.fields[0].id = 42;
-        schema.fields[1].id = 7;
+        schema.fields[0].id = FieldId::from(42);
+        schema.fields[1].id = FieldId::from(7);
 
         let dictionary_values = Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef;
         schema.fields[0].set_dictionary_values(&dictionary_values);
 
         let normalized = prepared_to_logical_blob_schema(&schema).unwrap();
 
-        assert_eq!(normalized.fields[0].id, 42);
+        assert_eq!(normalized.fields[0].id.get(), 42);
         assert_eq!(
             normalized.fields[0]
                 .dictionary
@@ -1994,12 +1994,12 @@ mod tests {
                 .map(|values| values.len()),
             Some(2)
         );
-        assert_eq!(normalized.fields[1].id, 7);
+        assert_eq!(normalized.fields[1].id.get(), 7);
         assert_eq!(normalized.fields[1].children.len(), 2);
         assert_eq!(normalized.fields[1].children[0].name, "data");
         assert_eq!(normalized.fields[1].children[1].name, "uri");
-        assert!(normalized.fields[1].children[0].id >= 0);
-        assert!(normalized.fields[1].children[1].id >= 0);
+        assert!(normalized.fields[1].children[0].id.get() >= 0);
+        assert!(normalized.fields[1].children[1].id.get() >= 0);
     }
 
     #[test]
@@ -2013,24 +2013,24 @@ mod tests {
         // representation details. Normalization retains IDs only for the
         // persistent logical identities (`blob`, `data`, and `uri`).
         let logical = prepared_to_logical_blob_schema(&prepared).unwrap();
-        assert_eq!(logical.fields[0].id, 0);
-        assert_eq!(logical.fields[0].children[0].id, 2);
-        assert_eq!(logical.fields[0].children[1].id, 3);
-        assert_eq!(logical.max_field_id(), Some(3));
+        assert_eq!(logical.fields[0].id.get(), 0);
+        assert_eq!(logical.fields[0].children[0].id.get(), 2);
+        assert_eq!(logical.fields[0].children[1].id.get(), 3);
+        assert_eq!(logical.max_field_id(), Some(FieldId::from(3)));
 
         // Descriptor projection creates a file/read-local representation. Its
         // children deliberately remain synthetic and cannot advance a manifest
         // field-ID high-water mark.
         let mut descriptor = logical;
         descriptor.fields[0].unload();
-        assert_eq!(descriptor.fields[0].id, 0);
+        assert_eq!(descriptor.fields[0].id.get(), 0);
         assert!(
             descriptor.fields[0]
                 .children
                 .iter()
-                .all(|child| child.id == -1)
+                .all(|child| child.id.get() == -1)
         );
-        assert_eq!(descriptor.max_field_id(), Some(0));
+        assert_eq!(descriptor.max_field_id(), Some(FieldId::from(0)));
     }
 
     #[test]
@@ -2045,11 +2045,11 @@ mod tests {
             true,
         );
         let mut schema = lance_schema_with_metadata(vec![dict_field, prepared_field]);
-        schema.fields[0].id = 42;
-        schema.fields[1].id = 7;
+        schema.fields[0].id = FieldId::from(42);
+        schema.fields[1].id = FieldId::from(7);
         for (child, id) in schema.fields[1].children.iter_mut().zip(70..76) {
-            child.id = id;
-            child.parent_id = 7;
+            child.id = FieldId::from(id);
+            child.parent_id = FieldId::from(7);
         }
 
         let dictionary_values = Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef;
@@ -2059,16 +2059,16 @@ mod tests {
 
         assert_eq!(normalized.metadata, schema.metadata);
         assert_eq!(normalized.fields[0], schema.fields[0]);
-        assert_eq!(normalized.fields[1].id, 7);
+        assert_eq!(normalized.fields[1].id.get(), 7);
         assert!(!normalized.fields[1].nullable);
         assert_eq!(normalized.fields[1].metadata, schema.fields[1].metadata);
         assert_eq!(normalized.fields[1].children.len(), 2);
         assert_eq!(normalized.fields[1].children[0].name, "data");
-        assert_eq!(normalized.fields[1].children[0].id, 71);
-        assert_eq!(normalized.fields[1].children[0].parent_id, 7);
+        assert_eq!(normalized.fields[1].children[0].id.get(), 71);
+        assert_eq!(normalized.fields[1].children[0].parent_id.get(), 7);
         assert_eq!(normalized.fields[1].children[1].name, "uri");
-        assert_eq!(normalized.fields[1].children[1].id, 72);
-        assert_eq!(normalized.fields[1].children[1].parent_id, 7);
+        assert_eq!(normalized.fields[1].children[1].id.get(), 72);
+        assert_eq!(normalized.fields[1].children[1].parent_id.get(), 7);
     }
 
     #[rstest]

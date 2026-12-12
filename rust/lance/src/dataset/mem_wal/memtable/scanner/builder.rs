@@ -1527,6 +1527,7 @@ impl MemTableScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_core::datatypes::FieldId;
 
     use arrow_array::cast::AsArray;
     use datafusion::common::{DFSchema, stats::Precision};
@@ -1631,10 +1632,13 @@ mod tests {
                 64,
             )
             .unwrap();
-            let pk: Vec<(String, i32)> = if composite {
-                vec![("a".to_string(), 0), ("b".to_string(), 1)]
+            let pk: Vec<(String, FieldId)> = if composite {
+                vec![
+                    ("a".to_string(), FieldId::from(0)),
+                    ("b".to_string(), FieldId::from(1)),
+                ]
             } else {
-                vec![("a".to_string(), 0)]
+                vec![("a".to_string(), FieldId::from(0))]
             };
             indexes.enable_pk_index(&pk);
             let cursors = Arc::new(WriterCursors::new(true));
@@ -1748,7 +1752,7 @@ mod tests {
             Deviation::IgnoresMatchBudget,
         );
         let mut indexes = IndexStore::from_specs(&[spec], &lance_schema, 1024, 16).unwrap();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         for position in 0..10 {
             let batch = create_test_batch(&schema, position as i32 * 10, 10);
@@ -2514,7 +2518,7 @@ mod tests {
         )
         .unwrap();
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         batch_store.append(batch.clone()).unwrap();
         indexes
@@ -2569,7 +2573,7 @@ mod tests {
         )
         .unwrap();
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         batch_store.append(batch.clone()).unwrap();
         indexes
@@ -2621,7 +2625,7 @@ mod tests {
         )
         .unwrap();
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         batch_store.append(batch.clone()).unwrap();
         indexes
@@ -3345,7 +3349,7 @@ mod tests {
         let schema = create_test_schema();
         let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
         let mut indexes = IndexStore::from_specs(&[], &lance_schema, 100, 4).unwrap();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let batch = create_test_batch(&schema, 0, 10);
         let batch_store = Arc::new(BatchStore::with_capacity(4));
         let (position, offset, _) = batch_store.append(batch.clone()).unwrap();
@@ -3804,7 +3808,7 @@ mod tests {
             .iter()
             .map(|column| {
                 let field_id = lance_schema.field(column).unwrap().id;
-                let spec = MemIndexSpec::btree(format!("{column}_idx"), field_id, *column);
+                let spec = MemIndexSpec::btree(format!("{column}_idx"), field_id.get(), *column);
                 if declining.contains(column) {
                     wrapped(spec, Deviation::AcceptsThenDeclines)
                 } else {
@@ -4055,7 +4059,7 @@ mod tests {
             batches,
         )
         .unwrap();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let cursors = Arc::new(WriterCursors::new(true));
         indexes.set_durability(cursors.clone(), 0);
         let batch_store = Arc::new(BatchStore::with_capacity(batches));
@@ -4262,7 +4266,10 @@ mod tests {
             4,
         )
         .unwrap();
-        indexes.enable_pk_index(&[("a".to_string(), 0), ("b".to_string(), 1)]);
+        indexes.enable_pk_index(&[
+            ("a".to_string(), FieldId::from(0)),
+            ("b".to_string(), FieldId::from(1)),
+        ]);
         let batch_store = Arc::new(BatchStore::with_capacity(4));
         let batch = |a: Vec<i32>, category: &str| {
             let rows = a.len();

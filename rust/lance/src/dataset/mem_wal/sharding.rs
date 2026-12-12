@@ -19,7 +19,10 @@ use arrow_array::{
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use arrow_select::nullif::nullif;
-use lance_core::{Error, Result, datatypes::Schema as LanceSchema};
+use lance_core::{
+    Error, Result,
+    datatypes::{FieldId, Schema as LanceSchema},
+};
 use lance_index::mem_wal::{ShardingField, ShardingSpec};
 
 const BUCKET_TRANSFORM: &str = "bucket";
@@ -63,7 +66,7 @@ pub fn evaluate_sharding_spec_with_embedded_columns(
 pub fn evaluate_sharding_spec_with_source_columns(
     batch: &RecordBatch,
     spec: &ShardingSpec,
-    source_id_to_column: &HashMap<i32, String>,
+    source_id_to_column: &HashMap<FieldId, String>,
 ) -> Result<RecordBatch> {
     evaluate_with_sources(batch, spec, Sources::Columns(source_id_to_column))
 }
@@ -77,24 +80,25 @@ pub fn evaluate_sharding_spec_with_source_columns(
 /// # use std::collections::HashMap;
 /// # use arrow_array::RecordBatch;
 /// # use lance::dataset::mem_wal::evaluate_sharding_spec_with_source_paths;
+/// # use lance_core::FieldId;
 /// # use lance_index::mem_wal::ShardingSpec;
 /// # fn example(batch: &RecordBatch, spec: &ShardingSpec) -> lance::Result<RecordBatch> {
-/// let paths = HashMap::from([(7, vec!["user".into(), "region".into()])]);
+/// let paths = HashMap::from([(FieldId::from(7), vec!["user".into(), "region".into()])]);
 /// evaluate_sharding_spec_with_source_paths(batch, spec, &paths)
 /// # }
 /// ```
 pub fn evaluate_sharding_spec_with_source_paths(
     batch: &RecordBatch,
     spec: &ShardingSpec,
-    paths: &HashMap<i32, Vec<String>>,
+    paths: &HashMap<FieldId, Vec<String>>,
 ) -> Result<RecordBatch> {
     evaluate_with_sources(batch, spec, Sources::Paths(paths))
 }
 
 enum Sources<'a> {
     Schema(&'a LanceSchema),
-    Columns(&'a HashMap<i32, String>),
-    Paths(&'a HashMap<i32, Vec<String>>),
+    Columns(&'a HashMap<FieldId, String>),
+    Paths(&'a HashMap<FieldId, Vec<String>>),
 }
 
 fn evaluate_with_sources(
@@ -186,7 +190,7 @@ fn top_level_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ArrayR
 
 fn column_by_path<'a>(
     batch: &RecordBatch,
-    source_id: i32,
+    source_id: FieldId,
     mut path: impl Iterator<Item = &'a str>,
 ) -> Result<ArrayRef> {
     let root = path.next().ok_or_else(|| {
@@ -438,7 +442,7 @@ mod tests {
     fn bucket_field(num_buckets: i32) -> ShardingField {
         ShardingField {
             field_id: "bucket".to_string(),
-            source_ids: vec![0],
+            source_ids: vec![FieldId::from(0)],
             transform: Some(BUCKET_TRANSFORM.to_string()),
             expression: None,
             result_type: "int32".to_string(),
@@ -450,9 +454,9 @@ mod tests {
         LanceSchema::try_from(batch.schema().as_ref()).unwrap()
     }
 
-    fn bucket_field_for_source(source_id: i32, num_buckets: i32) -> ShardingField {
+    fn bucket_field_for_source(source_id: impl Into<FieldId>, num_buckets: i32) -> ShardingField {
         ShardingField {
-            source_ids: vec![source_id],
+            source_ids: vec![source_id.into()],
             ..bucket_field(num_buckets)
         }
     }
@@ -560,7 +564,7 @@ mod tests {
         .unwrap();
         let spec = single_field_spec(ShardingField {
             field_id: "identity".to_string(),
-            source_ids: vec![0],
+            source_ids: vec![FieldId::from(0)],
             transform: Some(IDENTITY_TRANSFORM.to_string()),
             expression: None,
             result_type: "utf8".to_string(),

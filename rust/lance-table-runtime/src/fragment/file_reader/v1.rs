@@ -9,7 +9,7 @@ use arrow_schema::Schema as ArrowSchema;
 use futures::future::{BoxFuture, try_join_all};
 use futures::{FutureExt, StreamExt, TryFutureExt, join, stream};
 use lance_arrow::{RecordBatchExt, SchemaExt};
-use lance_core::datatypes::{OnMissing, OnTypeMismatch, Schema};
+use lance_core::datatypes::{FieldId, OnMissing, OnTypeMismatch, Schema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -94,8 +94,12 @@ impl FragmentReadContext {
         Ok(reader)
     }
 
-    fn get_field_id_offset(data_file: &DataFile) -> u32 {
-        data_file.fields.first().copied().unwrap_or(0) as u32
+    fn get_field_id_offset(data_file: &DataFile) -> FieldId {
+        data_file
+            .fields
+            .first()
+            .copied()
+            .unwrap_or(FieldId::from(0))
     }
 
     pub(super) async fn open_v1_reader(
@@ -129,7 +133,7 @@ impl FragmentReadContext {
             &path,
             full_schema.clone(),
             fragment_id,
-            field_id_offset as i32,
+            field_id_offset,
             *max_field_id,
             Some(&self.storage().metadata_cache.file_metadata_cache(&path)),
         )
@@ -325,7 +329,7 @@ impl GenericFileReader for V1Reader {
         self.reader.len() as u64
     }
 
-    fn storage_stats(&self) -> Result<Vec<(u32, u64)>> {
+    fn storage_stats(&self) -> Result<Vec<(FieldId, u64)>> {
         // No-op for v1 files
         Ok(Vec::new())
     }

@@ -72,7 +72,7 @@ fn table() -> Manifest {
 fn field_file(name: &str, field: i32) -> DataFile {
     DataFile::new(
         format!("data/{name}.lance"),
-        vec![field],
+        vec![FieldId::from(field)],
         vec![0],
         ConcreteFileVersion::V2_0,
         None,
@@ -133,7 +133,10 @@ fn append_actions() -> Vec<Action> {
                     column_indices: vec![0, 1].into(),
                     ..unbound(field_file("new", A))
                 },
-                vec![FieldRef::Committed(A), FieldRef::Committed(C)],
+                vec![
+                    FieldRef::Committed(FieldId::from(A)),
+                    FieldRef::Committed(FieldId::from(C)),
+                ],
                 None,
                 true,
             )
@@ -151,14 +154,14 @@ fn reencode_c(fragment: u64) -> Operation {
     set(vec![
         Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
             Ref::Committed(fragment),
-            vec![FieldRef::Committed(C)],
+            vec![FieldRef::Committed(FieldId::from(C))],
             false,
         )),
         Action::AddDataFile(
             AddDataFile::try_new_unchecked(
                 Ref::Committed(fragment),
                 unbound(field_file(&format!("c-reencoded-{fragment}"), C)),
-                vec![FieldRef::Committed(C)],
+                vec![FieldRef::Committed(FieldId::from(C))],
                 None,
                 false,
             )
@@ -176,13 +179,13 @@ fn replace(field: i32, fragment: u64) -> Operation {
     set(vec![
         Action::TombstoneFieldData(TombstoneFieldData::new(
             Ref::Committed(fragment),
-            vec![FieldRef::Committed(field)],
+            vec![FieldRef::Committed(FieldId::from(field))],
         )),
         Action::AddDataFile(
             AddDataFile::try_new_unchecked(
                 Ref::Committed(fragment),
                 unbound(field_file(&format!("{field}-new-{fragment}"), field)),
-                vec![FieldRef::Committed(field)],
+                vec![FieldRef::Committed(FieldId::from(field))],
                 None,
                 true,
             )
@@ -195,7 +198,7 @@ fn replace(field: i32, fragment: u64) -> Operation {
 fn merge_rewriting_c() -> Operation {
     let mut fragments = table().fragments.as_ref().clone();
     for file in &mut fragments[0].files {
-        if file.fields.as_ref() == [C] {
+        if file.fields.as_ref() == [FieldId::from(C)] {
             *file = field_file("c-merged-0", C);
         }
     }
@@ -212,7 +215,7 @@ fn merge_unbinding_c() -> Operation {
     let mut fragments = table().fragments.as_ref().clone();
     fragments[0]
         .files
-        .retain(|file| file.fields.as_ref() != [C]);
+        .retain(|file| file.fields.as_ref() != [FieldId::from(C)]);
     Operation::Merge {
         fragments,
         schema: table().schema,
@@ -286,15 +289,18 @@ fn merge_insert(hashes: &[u64]) -> Operation {
 
 fn key_filter(hashes: &[u64]) -> KeyExistenceFilter {
     KeyExistenceFilter {
-        field_ids: vec![A],
+        field_ids: vec![FieldId::from(A)],
         filter: FilterType::ExactSet(hashes.iter().copied().collect()),
     }
 }
 
 fn key_assertion(hashes: &[u64]) -> Action {
     Action::AssertUniqueKeys(
-        AssertUniqueKeys::try_new_unchecked(vec![FieldRef::Committed(A)], key_filter(hashes))
-            .unwrap(),
+        AssertUniqueKeys::try_new_unchecked(
+            vec![FieldRef::Committed(FieldId::from(A))],
+            key_filter(hashes),
+        )
+        .unwrap(),
     )
 }
 
@@ -307,21 +313,21 @@ fn overlay(fragment: u64) -> Operation {
 
 fn alter_c(alter: impl FnOnce(AlterField) -> AlterField) -> Operation {
     set(vec![Action::AlterField(alter(AlterField::new(
-        FieldRef::Committed(C),
+        FieldRef::Committed(FieldId::from(C)),
     )))])
 }
 
 fn drop_c() -> Operation {
     set(vec![Action::DropField(DropField::new(
-        FieldRef::Committed(C),
+        FieldRef::Committed(FieldId::from(C)),
     ))])
 }
 
 /// Drops `s`, children first.
 fn drop_s() -> Operation {
     set(vec![
-        Action::DropField(DropField::new(FieldRef::Committed(S + 1))),
-        Action::DropField(DropField::new(FieldRef::Committed(S))),
+        Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(S + 1)))),
+        Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(S)))),
     ])
 }
 
@@ -352,7 +358,7 @@ fn add_column(nullable: bool) -> Operation {
 
 fn add_child_under_s() -> Operation {
     set(vec![Action::AddField(
-        AddField::new(0, added_field("y", true)).with_parent(FieldRef::Committed(S)),
+        AddField::new(0, added_field("y", true)).with_parent(FieldRef::Committed(FieldId::from(S))),
     )])
 }
 
@@ -361,7 +367,7 @@ fn index_over(fragments: &[u64]) -> Operation {
         AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             uuid: Uuid::new_v4(),
             name: "idx".into(),
-            fields: vec![FieldRef::Committed(A)],
+            fields: vec![FieldRef::Committed(FieldId::from(A))],
             covering_fields: vec![],
             index_details: None,
             index_version: 1,
@@ -398,7 +404,7 @@ fn add_base(name: &str, path: &str) -> Operation {
 fn assert_unchanged_in(field: i32, fragment: u32) -> Operation {
     set(vec![Action::AssertCellsUnchanged(
         AssertCellsUnchanged::try_new(
-            vec![FieldRef::Committed(field)],
+            vec![FieldRef::Committed(FieldId::from(field))],
             vec![RowSelection {
                 fragment_id: fragment,
                 rows: SelectedRows::Full,
@@ -697,14 +703,14 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 )]
 #[case::alterations_of_different_fields(
     alter_c(|alter| alter.with_name("d")),
-    set(vec![Action::AlterField(AlterField::new(FieldRef::Committed(A)).with_name("b"))]),
+    set(vec![Action::AlterField(AlterField::new(FieldRef::Committed(FieldId::from(A))).with_name("b"))]),
     Lands,
     Lands
 )]
 // Keys: an assertion is a precondition on its own commit.
 #[case::an_assertion_and_an_append(merge_insert(&[1]), append(), Conflicts, Lands)]
 #[case::an_assertion_and_a_rewrite_of_the_key(merge_insert(&[1]), set(vec![
-    Action::TombstoneFieldData(TombstoneFieldData::new(Ref::Committed(0), vec![FieldRef::Committed(A)])),
+    Action::TombstoneFieldData(TombstoneFieldData::new(Ref::Committed(0), vec![FieldRef::Committed(FieldId::from(A))])),
 ]), Conflicts, Lands)]
 #[case::disjoint_assertions(merge_insert(&[1]), merge_insert(&[2]), Lands, Lands)]
 #[case::colliding_assertions(merge_insert(&[1]), merge_insert(&[1]), Conflicts, Conflicts)]
@@ -759,7 +765,7 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     index_over(&[0]),
     set(vec![
         Action::RemoveFragment(RemoveFragment::new(Ref::Committed(1))),
-        Action::TombstoneFieldData(TombstoneFieldData::new(Ref::Committed(0), vec![FieldRef::Committed(A)])),
+        Action::TombstoneFieldData(TombstoneFieldData::new(Ref::Committed(0), vec![FieldRef::Committed(FieldId::from(A))])),
     ]),
     Conflicts,
     Lands
@@ -772,7 +778,7 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 )]
 #[case::a_segment_and_a_drop_of_its_column(
     index_over(&[0]),
-    set(vec![Action::DropField(DropField::new(FieldRef::Committed(A)))]),
+    set(vec![Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(A))))]),
     Conflicts,
     Lands
 )]
@@ -811,7 +817,7 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 #[case::a_field_metadata_edit_and_a_drop(field_metadata(C), drop_c(), Conflicts, Lands)]
 #[case::a_field_metadata_edit_and_a_drop_of_another_field(
     field_metadata(C),
-    set(vec![Action::DropField(DropField::new(FieldRef::Committed(A)))]),
+    set(vec![Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(A))))]),
     Lands,
     Lands
 )]
@@ -938,7 +944,10 @@ fn test_a_new_v1_file_conflicts_with_a_drop_of_a_field_it_backs() {
             AddDataFile::try_new_unchecked(
                 Ref::Local(0),
                 DataFile::new_unstarted("data/x.lance", ConcreteFileVersion::V1),
-                vec![FieldRef::Committed(A), FieldRef::Committed(C)],
+                vec![
+                    FieldRef::Committed(FieldId::from(A)),
+                    FieldRef::Committed(FieldId::from(C)),
+                ],
                 None,
                 true,
             )
@@ -1036,7 +1045,7 @@ fn verdict_over(
 fn legacy_add_d(at: &Manifest) -> Operation {
     let mut schema = at.schema.clone();
     let mut added = added_field("d", true);
-    added.id = at.max_field_id() + 1;
+    added.id = FieldId::from(at.max_field_id().get() + 1);
     schema.fields.push(added);
     Operation::Merge {
         fragments: at.fragments.as_ref().clone(),
@@ -1091,7 +1100,7 @@ fn test_a_compatible_verdict_names_a_dropped_field_whose_id_was_reused() {
     let add_reusing_c = |at: &Manifest| {
         let mut schema = at.schema.clone();
         let mut added = added_field("y", true);
-        added.id = C;
+        added.id = FieldId::from(C);
         schema.fields.push(added);
         Operation::Merge {
             fragments: at.fragments.as_ref().clone(),
@@ -1103,7 +1112,7 @@ fn test_a_compatible_verdict_names_a_dropped_field_whose_id_was_reused() {
     let Verdict::Compatible(rebase) = verdict else {
         panic!("{verdict:?}");
     };
-    assert_eq!(rebase.dropped_fields, HashSet::from([C]));
+    assert_eq!(rebase.dropped_fields, HashSet::from([FieldId::from(C)]));
 }
 
 /// Row ids a named operation's new fragments arrive carrying are claimed as
@@ -1319,9 +1328,9 @@ fn test_the_check_follows_what_is_touched_not_the_table(#[case] pending: Operati
         let mut actions = append_actions();
         actions.push(Action::AssertUniqueKeys(
             AssertUniqueKeys::try_new_unchecked(
-                vec![FieldRef::Committed(C)],
+                vec![FieldRef::Committed(FieldId::from(C))],
                 KeyExistenceFilter {
-                    field_ids: vec![C],
+                    field_ids: vec![FieldId::from(C)],
                     filter: FilterType::ExactSet([2].into_iter().collect()),
                 },
             )
@@ -1392,27 +1401,27 @@ fn test_the_check_follows_what_is_touched_not_the_table(#[case] pending: Operati
 )]
 // Each assertion is matched by its key columns.
 #[case::assertions_disjoint_on_each_key(
-    keyed_insert(&[(FieldRef::Committed(A), &[1]), (FieldRef::Committed(C), &[5])]),
-    keyed_insert(&[(FieldRef::Committed(A), &[2]), (FieldRef::Committed(C), &[6])]),
+    keyed_insert(&[(FieldRef::Committed(FieldId::from(A)), &[1]), (FieldRef::Committed(FieldId::from(C)), &[5])]),
+    keyed_insert(&[(FieldRef::Committed(FieldId::from(A)), &[2]), (FieldRef::Committed(FieldId::from(C)), &[6])]),
     false
 )]
 #[case::assertions_overlapping_on_the_second_key(
-    keyed_insert(&[(FieldRef::Committed(A), &[1]), (FieldRef::Committed(C), &[5])]),
-    keyed_insert(&[(FieldRef::Committed(A), &[2]), (FieldRef::Committed(C), &[5])]),
+    keyed_insert(&[(FieldRef::Committed(FieldId::from(A)), &[1]), (FieldRef::Committed(FieldId::from(C)), &[5])]),
+    keyed_insert(&[(FieldRef::Committed(FieldId::from(A)), &[2]), (FieldRef::Committed(FieldId::from(C)), &[5])]),
     true
 )]
 #[case::an_insert_silent_on_the_second_key(
-    keyed_insert(&[(FieldRef::Committed(A), &[1]), (FieldRef::Committed(C), &[5])]),
-    keyed_insert(&[(FieldRef::Committed(A), &[2])]),
+    keyed_insert(&[(FieldRef::Committed(FieldId::from(A)), &[1]), (FieldRef::Committed(FieldId::from(C)), &[5])]),
+    keyed_insert(&[(FieldRef::Committed(FieldId::from(A)), &[2])]),
     true
 )]
 #[case::an_assertion_and_an_overlay_of_its_key_column(
-    keyed_insert(&[(FieldRef::Committed(A), &[1])]),
+    keyed_insert(&[(FieldRef::Committed(FieldId::from(A)), &[1])]),
     vec![Action::AddOverlays(AddOverlays::new_unchecked(Ref::Committed(0), vec![overlay_with_field(A, 0)]))],
     true
 )]
 #[case::an_assertion_and_an_overlay_of_another_column(
-    keyed_insert(&[(FieldRef::Committed(A), &[1])]),
+    keyed_insert(&[(FieldRef::Committed(FieldId::from(A)), &[1])]),
     vec![Action::AddOverlays(AddOverlays::new_unchecked(Ref::Committed(0), vec![overlay_with_field(C, 0)]))],
     false
 )]
@@ -1485,13 +1494,13 @@ fn test_a_compaction_over_index_writes(#[case] theirs: Vec<Action>, #[case] conf
 #[case::an_unrelated_field_written(A, Lands)]
 fn test_a_struct_tightening_over_a_write(#[case] written: i32, #[case] expected: Outcome) {
     let tighten_s = set(vec![Action::AlterField(
-        AlterField::new(FieldRef::Committed(S)).with_nullable(false),
+        AlterField::new(FieldRef::Committed(FieldId::from(S))).with_nullable(false),
     )]);
     let write = set(vec![Action::AddDataFile(
         AddDataFile::try_new_unchecked(
             Ref::Committed(1),
             unbound(field_file("written-1", written)),
-            vec![FieldRef::Committed(written)],
+            vec![FieldRef::Committed(FieldId::from(written))],
             None,
             true,
         )
@@ -1564,14 +1573,16 @@ fn legacy_cast_c_to(name: &str) -> Operation {
     let read = table();
     let mut schema = read.schema.clone();
     let field = schema.mut_field_by_id(C).unwrap();
-    field.id = read.schema.max_field_id().unwrap() + 1;
+    field.id = FieldId::from(read.schema.max_field_id().unwrap().get() + 1);
     field.name = name.to_string();
     let fragments = read
         .fragments
         .iter()
         .map(|fragment| {
             let mut fragment = fragment.clone();
-            fragment.files.retain(|file| file.fields.as_ref() != [C]);
+            fragment
+                .files
+                .retain(|file| file.fields.as_ref() != [FieldId::from(C)]);
             fragment
         })
         .collect();
@@ -1584,7 +1595,7 @@ fn legacy_cast_c_to(name: &str) -> Operation {
 
 fn action_cast_c() -> Operation {
     set(vec![
-        Action::DropField(DropField::new(FieldRef::Committed(C))),
+        Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(C)))),
         Action::AddField(AddField::new(0, added_field("c", true))),
     ])
 }
@@ -1664,7 +1675,7 @@ fn test_a_widening_over_a_change_to_what_it_covers(
 #[test]
 fn test_a_child_tightening_over_a_write_of_its_struct() {
     let tighten_x = set(vec![Action::AlterField(
-        AlterField::new(FieldRef::Committed(S + 1)).with_nullable(false),
+        AlterField::new(FieldRef::Committed(FieldId::from(S + 1))).with_nullable(false),
     )]);
     assert_eq!(by_footprints(&tighten_x, &write_into(1, S)), Conflicts);
 }
@@ -1708,7 +1719,7 @@ fn test_a_compaction_over_a_drop_of_an_overlaid_field() {
     let mut read = table();
     let mut fragments = read.fragments.as_ref().clone();
     let mut overlay = overlay_with_field(A, 1);
-    overlay.data_file.fields = vec![A, C].into();
+    overlay.data_file.fields = vec![FieldId::from(A), FieldId::from(C)].into();
     overlay.data_file.column_indices = vec![0, 1].into();
     fragments[0].overlays = vec![overlay];
     read.fragments = Arc::new(fragments);
@@ -1769,7 +1780,7 @@ fn replace_config(key: &str) -> Operation {
 fn field_metadata(field: i32) -> Operation {
     set(vec![Action::ConfigUpdate(
         ConfigUpdate::default().with_field_metadata(
-            FieldRef::Committed(field),
+            FieldRef::Committed(FieldId::from(field)),
             UpdateMap {
                 update_entries: vec![UpdateMapEntry::from(("comment", Some("v")))],
                 replace: false,
@@ -1796,7 +1807,11 @@ fn append_of(fields: &[i32]) -> Operation {
                     column_indices: (0..).take(fields.len()).collect(),
                     ..unbound(field_file("new", A))
                 },
-                fields.iter().copied().map(FieldRef::Committed).collect(),
+                fields
+                    .iter()
+                    .copied()
+                    .map(|id| FieldRef::Committed(FieldId::from(id)))
+                    .collect(),
                 None,
                 true,
             )
@@ -1811,7 +1826,7 @@ fn write_into(fragment: u64, field: i32) -> Operation {
         AddDataFile::try_new_unchecked(
             Ref::Committed(fragment),
             unbound(field_file(&format!("written-{fragment}"), field)),
-            vec![FieldRef::Committed(field)],
+            vec![FieldRef::Committed(FieldId::from(field))],
             None,
             true,
         )
@@ -1824,14 +1839,14 @@ fn reencode(field: i32, fragment: u64) -> Operation {
     set(vec![
         Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
             Ref::Committed(fragment),
-            vec![FieldRef::Committed(field)],
+            vec![FieldRef::Committed(FieldId::from(field))],
             false,
         )),
         Action::AddDataFile(
             AddDataFile::try_new_unchecked(
                 Ref::Committed(fragment),
                 unbound(field_file(&format!("{field}-reencoded-{fragment}"), field)),
-                vec![FieldRef::Committed(field)],
+                vec![FieldRef::Committed(FieldId::from(field))],
                 None,
                 false,
             )
@@ -1849,7 +1864,7 @@ fn set_from(written: i32, read: i32) -> Operation {
     let mut actions: Vec<Action> = rewrite.iter_actions().cloned().collect();
     actions.push(Action::AssertCellsUnchanged(
         AssertCellsUnchanged::try_new(
-            vec![FieldRef::Committed(read)],
+            vec![FieldRef::Committed(FieldId::from(read))],
             vec![RowSelection {
                 fragment_id: 0,
                 rows: SelectedRows::Full,
@@ -1877,7 +1892,7 @@ fn materialize_c(fragment: u64) -> Operation {
 /// sees.
 fn partly_tombstoned_overlay(fragment: u64) -> Operation {
     let mut overlay = overlay_with_field(C, 0);
-    overlay.data_file.fields = vec![-1, C].into();
+    overlay.data_file.fields = vec![FieldId::from(-1), FieldId::from(C)].into();
     overlay.data_file.column_indices = vec![0, 1].into();
     set(vec![Action::AddOverlays(AddOverlays::new_unchecked(
         Ref::Committed(fragment),
@@ -1907,7 +1922,10 @@ fn rows_moved_in() -> Operation {
                     column_indices: vec![0, 1].into(),
                     ..unbound(field_file("moved", A))
                 },
-                vec![FieldRef::Committed(A), FieldRef::Committed(C)],
+                vec![
+                    FieldRef::Committed(FieldId::from(A)),
+                    FieldRef::Committed(FieldId::from(C)),
+                ],
                 None,
                 false,
             )
@@ -1938,11 +1956,15 @@ fn segment_parts(
     AddIndexSegmentParts {
         uuid: Uuid::new_v4(),
         name: name.into(),
-        fields: fields.iter().copied().map(FieldRef::Committed).collect(),
+        fields: fields
+            .iter()
+            .copied()
+            .map(|id| FieldRef::Committed(FieldId::from(id)))
+            .collect(),
         covering_fields: covering_fields
             .iter()
             .copied()
-            .map(FieldRef::Committed)
+            .map(|id| FieldRef::Committed(FieldId::from(id)))
             .collect(),
         index_details: None,
         index_version: 1,
@@ -1971,11 +1993,15 @@ fn widening(fields: &[i32], covering_fields: &[i32], fragment: u64) -> Action {
             name: "idx".into(),
             add_fragments: vec![Ref::Committed(fragment)],
             remove_fragments: vec![],
-            fields: fields.iter().copied().map(FieldRef::Committed).collect(),
+            fields: fields
+                .iter()
+                .copied()
+                .map(|id| FieldRef::Committed(FieldId::from(id)))
+                .collect(),
             covering_fields: covering_fields
                 .iter()
                 .copied()
-                .map(FieldRef::Committed)
+                .map(|id| FieldRef::Committed(FieldId::from(id)))
                 .collect(),
         })
         .unwrap(),
@@ -1989,7 +2015,7 @@ fn adjust(uuid: Uuid, name: &str, add: &[u64], remove: &[u64]) -> Action {
             name: name.into(),
             add_fragments: add.iter().copied().map(Ref::Committed).collect(),
             remove_fragments: remove.to_vec(),
-            fields: vec![FieldRef::Committed(A)],
+            fields: vec![FieldRef::Committed(FieldId::from(A))],
             covering_fields: vec![],
         })
         .unwrap(),
@@ -2051,7 +2077,7 @@ fn bloom_insert(number_of_items: u64) -> Vec<Action> {
     let mut actions = append_actions();
     actions.push(Action::AssertUniqueKeys(
         AssertUniqueKeys::try_new_unchecked(
-            vec![FieldRef::Committed(A)],
+            vec![FieldRef::Committed(FieldId::from(A))],
             KeyExistenceFilter {
                 field_ids: Vec::new(),
                 filter: FilterType::Bloom {
@@ -2163,7 +2189,7 @@ fn test_a_collision_names_the_commit_that_tripped_it(#[case] committed: Vec<Oper
         UserStep::new(
             "require c",
             vec![Action::AlterField(
-                AlterField::new(FieldRef::Committed(C)).with_nullable(false),
+                AlterField::new(FieldRef::Committed(FieldId::from(C))).with_nullable(false),
             )],
         ),
     ]));
@@ -2172,10 +2198,8 @@ fn test_a_collision_names_the_commit_that_tripped_it(#[case] committed: Vec<Oper
 
     assert_eq!(found.steps, vec![1]);
     assert!(
-        matches!(
-            found.cause,
-            ConflictCause::Collision(Collision::ValuesWritten(C) | Collision::RowsInserted)
-        ),
+        found.cause == ConflictCause::Collision(Collision::ValuesWritten(FieldId::from(C)))
+            || found.cause == ConflictCause::Collision(Collision::RowsInserted),
         "{:?}",
         found.cause
     );
@@ -2203,7 +2227,7 @@ fn test_an_uncertain_commit_is_not_named(#[case] committed: Vec<Operation>) {
         UserStep::new(
             "require c",
             vec![Action::AlterField(
-                AlterField::new(FieldRef::Committed(C)).with_nullable(false),
+                AlterField::new(FieldRef::Committed(FieldId::from(C))).with_nullable(false),
             )],
         ),
     ]));
@@ -2289,8 +2313,8 @@ fn test_a_conflict_names_only_the_steps_its_cause_explains() {
 }
 
 #[rstest]
-#[case::independent_definition(set(vec![Action::AddClustering(crate::transaction::action::AddClustering::try_new(0, vec![FieldRef::Committed(A)], "other".into(), 1).unwrap())]), Lands, Lands)]
-#[case::rename(set(vec![Action::AlterField(AlterField::new(FieldRef::Committed(S)).with_name("renamed"))]), Conflicts, Lands)]
+#[case::independent_definition(set(vec![Action::AddClustering(crate::transaction::action::AddClustering::try_new(0, vec![FieldRef::Committed(FieldId::from(A))], "other".into(), 1).unwrap())]), Lands, Lands)]
+#[case::rename(set(vec![Action::AlterField(AlterField::new(FieldRef::Committed(FieldId::from(S))).with_name("renamed"))]), Conflicts, Lands)]
 #[case::new_child(add_child_under_s(), Conflicts, Conflicts)]
 #[case::drop_key(drop_s(), Conflicts, Conflicts)]
 fn test_clustering_definition_depends_on_key_identity(
@@ -2306,7 +2330,7 @@ fn test_clustering_definition_depends_on_key_identity(
     let clustering = set(vec![Action::AddClustering(
         crate::transaction::action::AddClustering::try_new(
             0,
-            vec![FieldRef::Committed(S)],
+            vec![FieldRef::Committed(FieldId::from(S))],
             "provider".into(),
             1,
         )
@@ -2336,8 +2360,8 @@ fn test_clustering_key_identity_includes_ancestors_and_descendants(
 ) {
     let mut read = table();
     let mut grandchild = added_field("nested", true);
-    grandchild.id = 4;
-    grandchild.parent_id = 3;
+    grandchild.id = FieldId::from(4);
+    grandchild.parent_id = FieldId::from(3);
     let child = read.schema.field_by_id_mut(3).unwrap();
     child.logical_type = "struct".into();
     child.children = vec![grandchild];
@@ -2349,7 +2373,7 @@ fn test_clustering_key_identity_includes_ancestors_and_descendants(
         vec![Action::AddClustering(
             crate::transaction::action::AddClustering::try_new(
                 0,
-                vec![FieldRef::Committed(key)],
+                vec![FieldRef::Committed(FieldId::from(key))],
                 "provider".into(),
                 1,
             )
@@ -2372,7 +2396,7 @@ fn test_missing_clustering_key_is_invalid_input_not_a_concurrent_change() {
     let invalid = set(vec![Action::AddClustering(
         crate::transaction::action::AddClustering::try_new(
             0,
-            vec![FieldRef::Committed(999)],
+            vec![FieldRef::Committed(FieldId::from(999))],
             "provider".into(),
             1,
         )
@@ -2428,7 +2452,10 @@ fn test_composite_key_assertions_across_steps() {
                         column_indices: vec![0, 1].into(),
                         ..unbound(field_file(&format!("new-{token}"), A))
                     },
-                    vec![FieldRef::Committed(A), FieldRef::Committed(C)],
+                    vec![
+                        FieldRef::Committed(FieldId::from(A)),
+                        FieldRef::Committed(FieldId::from(C)),
+                    ],
                     None,
                     true,
                 )
@@ -2494,16 +2521,16 @@ fn test_empty_key_assertion_and_key_schema_evolution_conflicts() {
     ));
 
     let alter_key_a = set(vec![Action::AlterField(
-        AlterField::new(FieldRef::Committed(A)).with_nullable(false),
+        AlterField::new(FieldRef::Committed(FieldId::from(A))).with_nullable(false),
     )]);
     let found = conflict(&set(vec![key_assertion(&[1])]), &[alter_key_a]);
     assert_eq!(
         found.cause,
-        ConflictCause::Changed(Part::FieldDefinition(A))
+        ConflictCause::Changed(Part::FieldDefinition(FieldId::from(A)))
     );
 
     let drop_and_add_a = set(vec![
-        Action::DropField(DropField::new(FieldRef::Committed(A))),
+        Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(A)))),
         Action::AddField(AddField::new(
             0,
             Field::try_from(&ArrowField::new("a", DataType::Int32, true)).unwrap(),
@@ -2512,7 +2539,7 @@ fn test_empty_key_assertion_and_key_schema_evolution_conflicts() {
     let found = conflict(&set(vec![key_assertion(&[1])]), &[drop_and_add_a]);
     assert_eq!(
         found.cause,
-        ConflictCause::Changed(Part::FieldDefinition(A))
+        ConflictCause::Changed(Part::FieldDefinition(FieldId::from(A)))
     );
 }
 
@@ -2587,7 +2614,7 @@ fn test_aba_deletion_cycle_conflicts() {
             update_mode: Some(UpdateMode::RewriteColumns),
             inserted_rows_filter: None,
             compacted_sstables: vec![],
-            fields_modified: vec![C as u32],
+            fields_modified: vec![FieldId::from(C)],
             mem_wal_dir_id: None,
             updated_fragment_offsets: None,
         }

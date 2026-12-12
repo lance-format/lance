@@ -13,6 +13,7 @@ use lance::dataset::Version;
 use lance::table::format::BasePath;
 use lance::table::format::ClusteringDefinition;
 use lance::table::format::WriterVersion;
+use lance_core::datatypes::FieldId;
 use lance_namespace::LanceNamespace;
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
 use std::sync::Arc;
@@ -71,7 +72,11 @@ impl FromJObjectWithEnv<ClusteringDefinition> for JObject<'_> {
         let columns_obj = env
             .call_method(self, "getColumns", "()Ljava/util/List;", &[])?
             .l()?;
-        let columns = env.get_integers(&columns_obj)?;
+        let columns = env
+            .get_integers(&columns_obj)?
+            .into_iter()
+            .map(FieldId::from)
+            .collect();
         let provider = env.get_string_from_method(self, "getProvider")?;
         let version = env.get_u64_bits_from_method(self, "getVersion")?;
         Ok(ClusteringDefinition {
@@ -85,7 +90,7 @@ impl FromJObjectWithEnv<ClusteringDefinition> for JObject<'_> {
 
 impl IntoJava for &ClusteringDefinition {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let columns = crate::index::int_list(env, self.columns.iter().copied())?;
+        let columns = crate::index::int_list(env, self.columns.iter().map(|id| id.get()))?;
         let provider = env.new_string(&self.provider)?;
         Ok(env.new_object(
             "org/lance/ClusteringDefinition",

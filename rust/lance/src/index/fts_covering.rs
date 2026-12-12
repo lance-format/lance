@@ -27,7 +27,7 @@ use datafusion_physical_plan::{
     stream::RecordBatchStreamAdapter,
 };
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::datatypes::Projection;
+use lance_core::datatypes::{FieldId, Projection};
 use lance_core::{
     ROW_ADDR,
     cache::{CacheKey, CacheTier, LanceCache},
@@ -71,7 +71,7 @@ fn supports_covering_field(field: &lance_core::datatypes::Field) -> bool {
             ))
 }
 
-pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
+pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<FieldId>> {
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
         let field = dataset
@@ -108,14 +108,14 @@ pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
     Ok(ids)
 }
 
-pub fn stored_fields(segment: &IndexMetadata) -> Option<&[i32]> {
+pub fn stored_fields(segment: &IndexMetadata) -> Option<&[FieldId]> {
     stored_fields_parts(&segment.covering_fields, segment.index_details.as_deref())
 }
 
 fn stored_fields_parts<'a>(
-    covering_fields: &'a [i32],
+    covering_fields: &'a [FieldId],
     index_details: Option<&prost_types::Any>,
-) -> Option<&'a [i32]> {
+) -> Option<&'a [FieldId]> {
     let details = index_details?;
     (!covering_fields.is_empty()
         && lance_index::scalar::inverted::is_inverted_details_type(&details.type_url))
@@ -527,7 +527,7 @@ impl std::error::Error for FillDeclined {}
 struct Payload {
     dataset: Arc<Dataset>,
     field: Field,
-    id: i32,
+    id: FieldId,
     files: PayloadFiles,
 }
 

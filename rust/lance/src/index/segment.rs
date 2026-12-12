@@ -312,7 +312,7 @@ pub(crate) fn index_has_supported_field_dependencies(index: &IndexMetadata) -> b
             .fields
             .iter()
             .chain(&index.covering_fields)
-            .all(|field_id| *field_id >= 0)
+            .all(|field_id| field_id.is_schema())
 }
 
 /// Whether this build may expose an index through the usable-index view.
@@ -487,6 +487,7 @@ pub(crate) mod test_minor_version {
 mod tests {
     use super::*;
     use crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY;
+    use lance_core::datatypes::FieldId;
     use lance_index::pb::RTreeIndexDetails;
 
     #[test]
@@ -537,7 +538,7 @@ mod tests {
     fn test_only_segments_this_build_writes_can_be_behind() {
         let mut segment = lance_table::format::IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "idx".to_string(),
             dataset_version: 1,

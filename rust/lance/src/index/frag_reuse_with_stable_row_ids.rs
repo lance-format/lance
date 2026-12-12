@@ -249,6 +249,7 @@ pub fn ensure_frag_reuse_applies(
 
 #[cfg(test)]
 mod tests {
+    use lance_core::datatypes::FieldId;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -293,7 +294,7 @@ mod tests {
         IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
             name: name.to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: Some(RoaringBitmap::from_iter([0])),
@@ -549,7 +550,9 @@ mod tests {
         // Field dependencies are maintained by ordinary schema commits. The
         // recording gate only needs to establish row-address compatibility.
         let mut list_index = index_with("detections_idx", list_element_details(), 0);
-        list_index.fields.extend([2, 3]);
+        list_index
+            .fields
+            .extend([FieldId::from(2), FieldId::from(3)]);
         assert!(address_index_incompatibility(&list_index).is_none());
         ensure_frag_reuse_recording_allowed(&manifest, std::slice::from_ref(&list_index)).unwrap();
     }

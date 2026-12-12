@@ -9,6 +9,7 @@
 //! that the data file now serving the column carries a seed identical to one
 //! built from the column's current values.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::compute::concat_batches;
@@ -22,7 +23,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use bytes::Bytes;
 use futures::{TryStreamExt, stream};
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, LANCE_FIELD_ID_KEY, Schema as LanceSchema};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datafusion::utils::reader_to_stream;
 use lance_encoding::decoder::FilterExpression;
@@ -40,6 +41,7 @@ use lance_table::feature_flags::{
     FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_VERSION_KEY, write_v1_zone_write_seeds,
 };
 use lance_table::format::{DataFile, Fragment};
+use lance_table_runtime::WriteSeedHook;
 
 use crate::Dataset;
 use crate::blob::{BlobArrayBuilder, blob_field};
@@ -48,7 +50,7 @@ use crate::dataset::schema_evolution::{ColumnAlteration, NewColumnTransform};
 use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
 use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
 use crate::dataset::write::seeds::{
-    ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+    LanceWriteSeedHook, ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
     ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY,
 };
 use crate::dataset::{
@@ -184,7 +186,10 @@ async fn test_zone_map_seed_harvest_respects_field_identity(#[case] top_level_na
         Arc::new(Int32Array::from(vec![100, 100])) as ArrayRef,
     )]);
     let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new(top_level_name, DataType::Int32, false),
+        ArrowField::new(top_level_name, DataType::Int32, false).with_metadata(HashMap::from([(
+            LANCE_FIELD_ID_KEY.to_string(),
+            "7".to_string(),
+        )])),
         ArrowField::new("st", nested.data_type().clone(), false),
     ]));
     let batch = RecordBatch::try_new(
@@ -211,6 +216,13 @@ async fn test_zone_map_seed_harvest_respects_field_identity(#[case] top_level_na
             .await
             .unwrap();
     }
+    let hook = LanceWriteSeedHook::new(dataset.session());
+    assert_eq!(
+        hook.index_rows_per_zone(&dataset.table_view().to_table())
+            .await
+            .unwrap(),
+        HashMap::from([(FieldId::from(7), ROWS_PER_ZONE)]),
+    );
     dataset
         .append(RecordBatchIterator::new([Ok(batch)], schema), None)
         .await
@@ -643,12 +655,12 @@ async fn dataset_with_val_index(uri: &str, use_seeds: bool) -> Dataset {
     dataset
 }
 
-fn field_id(dataset: &Dataset, column: &str) -> i32 {
+fn field_id(dataset: &Dataset, column: &str) -> FieldId {
     dataset.schema().field(column).unwrap().id
 }
 
 /// The newest data file that stores `field_id`.
-fn serving_file(fragment: &Fragment, field_id: i32) -> &DataFile {
+fn serving_file(fragment: &Fragment, field_id: FieldId) -> &DataFile {
     fragment
         .files
         .iter()
@@ -2750,8 +2762,8 @@ async fn test_binary_copy_translates_remapped_seed_fields() {
     .await
     .unwrap();
     source.drop_columns(&["discarded"]).await.unwrap();
-    assert_eq!(field_id(&source, "id"), 1);
-    assert_eq!(field_id(&source, "val"), 2);
+    assert_eq!(field_id(&source, "id"), FieldId::from(1));
+    assert_eq!(field_id(&source, "val"), FieldId::from(2));
     activate_v1_seeds(&mut source).await;
     for column in ["id", "val"] {
         source
@@ -2805,7 +2817,7 @@ async fn test_binary_copy_translates_remapped_seed_fields() {
             file.fields = file
                 .fields
                 .iter()
-                .map(|id| id - 1)
+                .map(|id| FieldId::from(id.get() - 1))
                 .collect::<Vec<_>>()
                 .into();
         }

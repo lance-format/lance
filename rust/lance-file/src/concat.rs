@@ -269,7 +269,7 @@ async fn validate_blob_descriptors(
     if unique_blob_field_ids.len() != blob_field_ids.len()
         || unique_blob_field_ids
             .first()
-            .is_some_and(|field_id| *field_id < 0)
+            .is_some_and(|field_id| field_id.get() < 0)
     {
         return Err(Error::corrupt_file(
             input.path().clone(),
@@ -283,7 +283,7 @@ async fn validate_blob_descriptors(
         .into_iter()
         .zip(column_indices)
         .filter_map(|(field_id, column_index)| {
-            (field_id >= 0 && column_index >= 0).then_some((field_id as u32, column_index as u32))
+            (field_id.get() >= 0 && column_index >= 0).then_some((field_id, column_index as u32))
         })
         .collect::<BTreeMap<_, _>>();
     let projection = versions::reader_projection_from_field_ids(
@@ -1268,6 +1268,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use lance_core::FieldId;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use arrow_array::RecordBatch;
@@ -1689,7 +1690,9 @@ mod tests {
             .unwrap();
             writer.write_batch(&batch).await.unwrap();
             writer
-                .finish_with_managed_blob_ref_summary(&[(0, Default::default())].into())
+                .finish_with_managed_blob_ref_summary(
+                    &[(FieldId::from(0), Default::default())].into(),
+                )
                 .await
                 .unwrap();
             inputs.push(input(store.clone(), &path, 1).await);

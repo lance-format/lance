@@ -25,6 +25,7 @@ use geo_types::line_string;
 use geoarrow_array::{GeoArrowArray, builder::LineStringBuilder};
 #[cfg(feature = "geo")]
 use geoarrow_schema::{Dimension, LineStringType};
+use lance_core::datatypes::FieldId;
 use lance_index::IndexType;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BYTES;
@@ -2121,7 +2122,7 @@ async fn tagged_coverage_filtering_bypasses_system_indexes() {
     indices.push(IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "uncovered_idx".into(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: dataset.manifest.version,
         fragment_bitmap: None,

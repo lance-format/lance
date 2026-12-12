@@ -69,7 +69,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion_expr::ExprSchemable;
 use futures::stream::{Stream, StreamExt};
-use lance_core::datatypes::BlobHandling;
+use lance_core::datatypes::{BlobHandling, FieldId};
 use lance_datafusion::aggregate::Aggregate;
 use lance_datafusion::projection::{
     ProjectionPlan, inline_derived_columns, parse_schema_with_derived_columns,
@@ -202,17 +202,12 @@ pub enum MaterializationStyle {
     /// All columns will be fetched with early materialization where possible
     AllEarly,
     /// All columns will be fetched with late materialization except for the specified columns
-    AllEarlyExcept(Vec<u32>),
+    AllEarlyExcept(Vec<FieldId>),
 }
 
 impl MaterializationStyle {
     pub fn all_early_except(columns: &[impl AsRef<str>], schema: &Schema) -> Result<Self> {
-        let field_ids = schema
-            .project(columns)?
-            .field_ids()
-            .into_iter()
-            .map(|id| id as u32)
-            .collect();
+        let field_ids = schema.project(columns)?.field_ids();
         Ok(Self::AllEarlyExcept(field_ids))
     }
 }

@@ -397,7 +397,12 @@ impl PyCompactionTask {
     pub fn repack_files(&self) -> Option<Vec<Vec<i32>>> {
         match &self.0.task.kind {
             CompactionTaskKind::RewriteFragments => None,
-            CompactionTaskKind::RepackColumns { files } => Some(files.clone()),
+            CompactionTaskKind::RepackColumns { files } => Some(
+                files
+                    .iter()
+                    .map(|ids| ids.iter().map(|id| id.get()).collect())
+                    .collect(),
+            ),
         }
     }
 

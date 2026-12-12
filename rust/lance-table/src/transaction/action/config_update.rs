@@ -14,7 +14,7 @@ use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
 use crate::transaction::update_map::apply_update_map;
 use lance_core::datatypes::{
-    Field, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, LANCE_UNENFORCED_PRIMARY_KEY,
+    Field, FieldId, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, LANCE_UNENFORCED_PRIMARY_KEY,
     LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
 };
 use lance_core::deepsize::DeepSizeOf;
@@ -35,6 +35,7 @@ use lance_core::{Error, Result};
 /// [`ConfigUpdate::default`], which changes nothing, and add the maps to edit.
 ///
 /// ```
+/// # use lance_core::FieldId;
 /// # use lance_table::transaction::UpdateMap;
 /// # use lance_table::transaction::action::{ConfigUpdate, FieldRef};
 /// let set_interval = UpdateMap {
@@ -47,7 +48,7 @@ use lance_core::{Error, Result};
 /// };
 /// let update = ConfigUpdate::default()
 ///     .with_config(set_interval)
-///     .with_field_metadata(FieldRef::Committed(0), drop_comment);
+///     .with_field_metadata(FieldRef::Committed(FieldId::from(0)), drop_comment);
 /// assert!(update.table_metadata().is_none());
 /// ```
 #[derive(Debug, Clone, PartialEq, DeepSizeOf, Default)]
@@ -256,7 +257,7 @@ impl ConfigUpdate {
     }
 }
 
-fn unenforced_primary_key(state: &WorkingManifest) -> Vec<i32> {
+fn unenforced_primary_key(state: &WorkingManifest) -> Vec<FieldId> {
     state
         .schema()
         .unenforced_primary_key()
@@ -265,7 +266,7 @@ fn unenforced_primary_key(state: &WorkingManifest) -> Vec<i32> {
         .collect()
 }
 
-fn unenforced_clustering_key(state: &WorkingManifest) -> Vec<i32> {
+fn unenforced_clustering_key(state: &WorkingManifest) -> Vec<FieldId> {
     state
         .schema()
         .unenforced_clustering_key()
@@ -296,8 +297,8 @@ pub(in crate::transaction) fn refresh_reserved_key_positions(field: &mut Field) 
 
 fn reject_reserved_key_change(
     which: &str,
-    before: &[i32],
-    after: &[i32],
+    before: &[FieldId],
+    after: &[FieldId],
     writes_reserved_key: bool,
 ) -> ApplyResult<()> {
     if !before.is_empty() {
@@ -450,7 +451,7 @@ mod tests {
                 ConfigUpdate::default()
                     .with_schema_metadata(merge(&[("schema", Some("yes"))]))
                     .with_field_metadata(
-                        FieldRef::Committed(0),
+                        FieldRef::Committed(FieldId::from(0)),
                         merge(&[("comment", Some("the id"))]),
                     ),
             )],
@@ -485,7 +486,7 @@ mod tests {
 
     /// `attrs: Map<Utf8, Binary>` with no fragments, and the id of its value
     /// field.
-    fn map_manifest() -> (Manifest, i32) {
+    fn map_manifest() -> (Manifest, FieldId) {
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
         let entries = ArrowField::new(
             "entries",
@@ -506,7 +507,7 @@ mod tests {
         (manifest, value)
     }
 
-    fn promote_to_blob_v2(field: i32) -> Action {
+    fn promote_to_blob_v2(field: FieldId) -> Action {
         Action::ConfigUpdate(ConfigUpdate::default().with_field_metadata(
             FieldRef::Committed(field),
             merge(&[(ARROW_EXT_NAME_KEY, Some(BLOB_V2_EXT_NAME))]),
@@ -556,7 +557,7 @@ mod tests {
             &backed_manifest(),
             vec![Action::ConfigUpdate(
                 ConfigUpdate::default().with_field_metadata(
-                    FieldRef::Committed(7),
+                    FieldRef::Committed(FieldId::from(7)),
                     merge(&[("comment", Some("nope"))]),
                 ),
             )],
@@ -569,7 +570,7 @@ mod tests {
 
     fn declare_primary_key(field: i32) -> Action {
         Action::ConfigUpdate(ConfigUpdate::default().with_field_metadata(
-            FieldRef::Committed(field),
+            FieldRef::Committed(FieldId::from(field)),
             merge(&[(LANCE_UNENFORCED_PRIMARY_KEY, Some("true"))]),
         ))
     }
@@ -588,7 +589,7 @@ mod tests {
             next.schema
                 .unenforced_primary_key()
                 .iter()
-                .map(|field| field.id)
+                .map(|field| field.id.get())
                 .collect::<Vec<_>>(),
             vec![0]
         );
@@ -637,7 +638,7 @@ mod tests {
             &backed_manifest(),
             vec![Action::ConfigUpdate(
                 ConfigUpdate::default().with_field_metadata(
-                    FieldRef::Committed(0),
+                    FieldRef::Committed(FieldId::from(0)),
                     merge(&[(LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Some("not a number"))]),
                 ),
             )],
@@ -917,7 +918,11 @@ mod tests {
     #[test]
     fn test_config_update_rejects_a_decoding_change_to_an_existing_field() {
         for manifest in [backed_manifest(), unbacked_manifest()] {
-            let error = apply(&manifest, vec![mark_blob(FieldRef::Committed(0))]).unwrap_err();
+            let error = apply(
+                &manifest,
+                vec![mark_blob(FieldRef::Committed(FieldId::from(0)))],
+            )
+            .unwrap_err();
 
             assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
             assert!(error.to_string().contains(BLOB_META_KEY), "{error}");
@@ -939,14 +944,14 @@ mod tests {
         [
             Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
                 Ref::Committed(fragment),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 false,
             )),
             Action::AddDataFile(
                 AddDataFile::try_new_unchecked(
                     Ref::Committed(fragment),
                     one_column_file(&format!("data/reencoded-{fragment}.lance")),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     false,
                 )
@@ -964,7 +969,7 @@ mod tests {
         let mut actions = Vec::new();
         actions.extend(reencode_field_zero(0));
         actions.extend(reencode_field_zero(1));
-        actions.push(mark_blob(FieldRef::Committed(0)));
+        actions.push(mark_blob(FieldRef::Committed(FieldId::from(0))));
 
         let error = apply(&manifest, actions).unwrap_err();
 
@@ -982,7 +987,7 @@ mod tests {
         actions.extend(reencode_field_zero(1));
         actions.push(Action::ConfigUpdate(
             ConfigUpdate::default().with_field_metadata(
-                FieldRef::Committed(0),
+                FieldRef::Committed(FieldId::from(0)),
                 merge(&[("description", Some("re-encoded"))]),
             ),
         ));
@@ -1019,7 +1024,7 @@ mod tests {
 
     /// A table whose only column is the packed struct `s`, with the children
     /// `children`, and the id of `s`.
-    fn packed_struct_manifest(children: Vec<arrow_schema::Field>) -> (Manifest, i32) {
+    fn packed_struct_manifest(children: Vec<arrow_schema::Field>) -> (Manifest, FieldId) {
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
         let s = ArrowField::new("s", DataType::Struct(children.into()), true).with_metadata(
             std::collections::HashMap::from([("packed".to_string(), "true".to_string())]),

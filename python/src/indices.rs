@@ -866,7 +866,7 @@ impl PyIndexSegmentDescription {
             created_at: segment.created_at,
             size_bytes,
             base_id: segment.base_id.map(|id| id as i64),
-            covering_fields: segment.covering_fields.clone(),
+            covering_fields: segment.covering_fields.iter().map(|id| id.get()).collect(),
         }
     }
 
@@ -917,7 +917,7 @@ impl PyIndexDescription {
             .map(|field| {
                 dataset
                     .schema()
-                    .field_path_minimal(*field as i32)
+                    .field_path_minimal(*field)
                     .unwrap_or_else(|_| "<unknown>".to_string())
             })
             .collect();
@@ -932,7 +932,7 @@ impl PyIndexDescription {
 
         Self {
             name: index.name().to_string(),
-            fields: index.field_ids().to_vec(),
+            fields: index.field_ids().iter().map(|id| id.get() as u32).collect(),
             field_names,
             index_type: index.index_type().to_string(),
             segments,
@@ -999,8 +999,8 @@ impl From<IndexScanStatistics> for PyIndexScanStatistics {
             deleted_rows: stats.deleted_rows,
             total_data_bytes: stats.total_data_bytes,
             index_name: stats.index_name,
-            keyed_field_ids: stats.keyed_field_ids,
-            covering_field_ids: stats.covering_field_ids,
+            keyed_field_ids: stats.keyed_field_ids.iter().map(|id| id.get()).collect(),
+            covering_field_ids: stats.covering_field_ids.iter().map(|id| id.get()).collect(),
             type_url: stats.type_url,
             index_type: stats.index_type,
             metric_type: stats.metric_type.map(|metric| metric.to_string()),

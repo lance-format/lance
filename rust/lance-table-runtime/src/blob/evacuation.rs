@@ -10,7 +10,7 @@ use std::{
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{
     Error, Result,
-    datatypes::{BlobHandling, Schema},
+    datatypes::{BlobHandling, FieldId, Schema},
     utils::deletion::DeletionVector,
 };
 use lance_file::version::ConcreteFileVersion;
@@ -112,7 +112,7 @@ struct Request {
     path: Path,
 }
 
-type Column = (u64, i32);
+type Column = (u64, FieldId);
 
 #[derive(Default)]
 struct Bases {
@@ -375,7 +375,7 @@ struct RetainedColumn {
     store: usize,
     path: String,
     base_id: Option<u32>,
-    field: i32,
+    field: FieldId,
     column: Option<i32>,
 }
 
@@ -413,7 +413,7 @@ async fn physical_references(
     bases: &mut Bases,
     fragment: &FileFragment,
     file: &DataFile,
-    field: i32,
+    field: FieldId,
 ) -> Result<Vec<ObjectKey>> {
     let references = super::managed::managed_column_references(fragment, file, field).await?;
     let mut keys = Vec::with_capacity(references.len());
@@ -624,7 +624,7 @@ pub async fn stage(
 struct Plan {
     objects: BTreeMap<ObjectKey, Candidate>,
     bases: Bases,
-    coverage: HashMap<i32, Vec<i32>>,
+    coverage: HashMap<FieldId, Vec<FieldId>>,
     unchanged: PinnedObjects,
     columns: BTreeSet<Column>,
     producers: BTreeMap<ObjectKey, HashSet<Column>>,
@@ -714,7 +714,7 @@ async fn candidates(table: &Table, options: &PackEvacuationOptions) -> Result<Pl
                 .last()
                 .ok_or_else(|| Error::internal("Missing Blob leaf"))?;
             let limit = blob_pack_file_threshold_from_metadata(&leaf.metadata, &leaf.name)? as u64;
-            let mut locator = BlobLocator::new(table, *field as u32);
+            let mut locator = BlobLocator::new(table, *field);
             let projection = table.schema().project_by_ids(&[*field], true);
             let mut batches = descriptors(&fragment, &projection).await?;
             while let Some(batch) = batches.try_next().await? {
@@ -1036,7 +1036,7 @@ mod tests {
     ) -> Vec<String> {
         let store = Arc::new(ObjectStore::memory());
         let mut plan = Plan {
-            coverage: HashMap::from([(1, vec![1]), (2, vec![2]), (3, vec![3])]),
+            coverage: HashMap::from([1, 2, 3].map(FieldId::from).map(|id| (id, vec![id]))),
             ..Default::default()
         };
         for (dir, required) in producers {
@@ -1081,20 +1081,21 @@ mod tests {
         #[case] expected: Vec<&str>,
     ) {
         // Both producers contain fields a and b. Only p1 stores b inline.
+        let [a, b] = [1, 2].map(FieldId::from);
         let mut objects = vec![
-            ("data/p1/a.blob", vec![(1, 1)]),
-            ("data/p2/b.blob", vec![(2, 1)]),
-            ("data/p2/c.blob", vec![(2, 2)]),
+            ("data/p1/a.blob", vec![(1, a)]),
+            ("data/p2/b.blob", vec![(2, a)]),
+            ("data/p2/c.blob", vec![(2, b)]),
         ];
         if include_pack {
-            objects.push(("packs/d.blob", vec![(3, 1)]));
+            objects.push(("packs/d.blob", vec![(3, a)]));
         }
         let selected = budget_selection(
             budget,
             objects,
             &[
-                ("data/p1", &[(1, 1), (1, 2)]),
-                ("data/p2", &[(2, 1), (2, 2)]),
+                ("data/p1", &[(1, a), (1, b)]),
+                ("data/p2", &[(2, a), (2, b)]),
             ],
         )
         .await;
@@ -1105,15 +1106,16 @@ mod tests {
     async fn shared_sidecar_links_producers_across_an_independent_pack() {
         // The shared sidecar covers two fields of p1 and one of p2.
         // Retiring p2 also requires the last sidecar.
+        let [a, b, c] = [1, 2, 3].map(FieldId::from);
         let selected = budget_selection(
             6,
             vec![
-                ("a/1", vec![(1, 1)]),
-                ("b/pack", vec![(3, 1)]),
-                ("c/1", vec![(1, 2), (1, 3), (2, 1)]),
-                ("c/2", vec![(2, 2)]),
+                ("a/1", vec![(1, a)]),
+                ("b/pack", vec![(3, a)]),
+                ("c/1", vec![(1, b), (1, c), (2, a)]),
+                ("c/2", vec![(2, b)]),
             ],
-            &[("a", &[(1, 1), (1, 2), (1, 3)]), ("c", &[(2, 1), (2, 2)])],
+            &[("a", &[(1, a), (1, b), (1, c)]), ("c", &[(2, a), (2, b)])],
         )
         .await;
         assert_eq!(selected, ["a/1", "c/1", "c/2"]);

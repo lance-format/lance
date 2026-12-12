@@ -26,6 +26,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use lance_core::datatypes::FieldId;
 use std::sync::Arc;
 
 use arrow_array::{
@@ -205,9 +206,14 @@ async fn setup_memtable(
     );
 
     let batch_capacity = ((num_batches as f64) * 1.1) as usize;
-    let mut memtable =
-        MemTable::with_capacity(schema, 1, vec![0], CacheConfig::default(), batch_capacity)
-            .unwrap();
+    let mut memtable = MemTable::with_capacity(
+        schema,
+        1,
+        vec![FieldId::from(0)],
+        CacheConfig::default(),
+        batch_capacity,
+    )
+    .unwrap();
     memtable.set_indexes(index_store);
 
     for batch in batches.into_iter() {

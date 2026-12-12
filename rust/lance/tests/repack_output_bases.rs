@@ -24,6 +24,7 @@ use lance::dataset::optimize::{
 use lance::dataset::{WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_core::Error as LanceError;
+use lance_core::datatypes::FieldId;
 use lance_derive::async_trait;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 use lance_io::object_store::{
@@ -298,7 +299,7 @@ fn count_lance_files(base_dir: &Path) -> usize {
         .count()
 }
 
-fn split_columns(ds: &Dataset) -> (Vec<i32>, Vec<i32>) {
+fn split_columns(ds: &Dataset) -> (Vec<FieldId>, Vec<FieldId>) {
     let hot_cols = vec![
         ds.schema().field("document_id").unwrap().id,
         ds.schema().field("collection").unwrap().id,

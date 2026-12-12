@@ -18,7 +18,7 @@ use super::file::{BlobFile, BlobSource, BlobSourceKey, shared_blob_source};
 
 use crate::session::UnregisteredExternalBlobPolicy;
 use crate::{Table, TableView};
-use lance_core::datatypes::{BLOB_DESC_FIELDS, BlobKind, BlobV2Layout, BlobVersion};
+use lance_core::datatypes::{BLOB_DESC_FIELDS, BlobKind, BlobV2Layout, BlobVersion, FieldId};
 use lance_core::utils::blob::{blob_path, validate_managed_reference};
 use lance_core::{Error, Result, utils::address::RowAddress};
 
@@ -176,7 +176,7 @@ impl<'a> StoredBlob<'a> {
 /// Resolve blob v1 descriptors without dropping null selection slots.
 pub(super) async fn collect_blob_files_v1(
     view: TableView<'_>,
-    blob_field_id: u32,
+    blob_field_id: FieldId,
     descriptions: &StructArray,
     row_addrs: &UInt64Array,
 ) -> Result<Vec<Option<BlobFile>>> {
@@ -241,7 +241,7 @@ pub(super) async fn collect_blob_files_v1(
 /// Resolve blob v2 descriptors to lazy handles without materializing their payloads.
 pub async fn collect_blob_v2_descriptor_files(
     table: &Table,
-    blob_field_id: u32,
+    blob_field_id: FieldId,
     descriptions: &StructArray,
     row_addrs: &[u64],
 ) -> Result<Vec<Option<BlobFile>>> {
@@ -287,7 +287,7 @@ struct BlobReadLocation {
 /// batch.
 pub struct BlobLocator<'a> {
     view: TableView<'a>,
-    field_id: u32,
+    field_id: FieldId,
     locations: HashMap<(u32, Option<usize>), BlobReadLocation>,
     base_roots: HashMap<u32, Path>,
     stores: HashMap<u32, Arc<ObjectStore>>,
@@ -298,7 +298,7 @@ pub struct BlobLocator<'a> {
 }
 
 impl<'a> BlobLocator<'a> {
-    pub fn new(view: impl Into<TableView<'a>>, field_id: u32) -> Self {
+    pub fn new(view: impl Into<TableView<'a>>, field_id: FieldId) -> Self {
         Self {
             view: view.into(),
             field_id,
@@ -546,7 +546,7 @@ impl<'a> BlobLocator<'a> {
                 .data_file
                 .fields
                 .iter()
-                .position(|&id| id == self.field_id as i32)
+                .position(|&id| id == self.field_id)
                 && overlay
                     .coverage_for_field(slot)?
                     .contains(address.row_offset())

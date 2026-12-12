@@ -114,7 +114,7 @@ async fn main() -> Result<()> {
                     index.name,
                     index.uuid,
                     index.index_version,
-                    index.fields,
+                    index.fields.iter().map(|id| id.get()).collect::<Vec<_>>(),
                     index
                         .fragment_bitmap
                         .as_ref()

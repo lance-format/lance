@@ -16,6 +16,7 @@ use super::scenarios::{OVERLAY_VALUE, Placement, Scenario, Staged, fixture};
 use super::{Isolation, Outcome};
 use crate::dataset::DeleteBuilder;
 use crate::{Dataset, Error};
+use lance_core::datatypes::FieldId;
 
 /// What each ordered pair does today, observed rather than derived, stated
 /// under [`Isolation::Legacy`].
@@ -633,7 +634,7 @@ async fn update_must_not_reinstate_a_pruned_data_file() {
     );
 
     let committed = staged.commit(&base).await.unwrap();
-    let live: Vec<i32> = committed
+    let live: Vec<FieldId> = committed
         .manifest
         .schema
         .fields_pre_order()
@@ -688,7 +689,7 @@ async fn project_must_drop_the_overlays_of_dropped_columns() {
         .commit(&after_overlay)
         .await
         .unwrap();
-    let live: Vec<i32> = committed
+    let live: Vec<FieldId> = committed
         .manifest
         .schema
         .fields_pre_order()
@@ -731,7 +732,7 @@ async fn overlay_must_not_keep_a_concurrently_dropped_column() {
         Err(Error::RetryableCommitConflict { .. }) => return,
         result => result.unwrap(),
     };
-    let live: Vec<i32> = committed
+    let live: Vec<FieldId> = committed
         .manifest
         .schema
         .fields_pre_order()

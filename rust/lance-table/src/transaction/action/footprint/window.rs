@@ -10,7 +10,7 @@ use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
 use crate::transaction::action::apply::TOMBSTONED_FIELD;
-use lance_core::datatypes::{Field, LogicalType};
+use lance_core::datatypes::{Field, FieldId, LogicalType};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -28,7 +28,7 @@ pub struct Window<'a> {
     committed: Vec<Footprint>,
     /// Committed fields any commit in the window removed. One may be back in
     /// the latest schema under the same id, reused by a field added since.
-    removed_fields: HashSet<i32>,
+    removed_fields: HashSet<FieldId>,
     /// Committed fragments whose deletion file changed in the window.
     modified_deletions: OnceLock<HashSet<u64>>,
     /// How many fragments the check looked up, so a test can pin that the
@@ -159,7 +159,7 @@ impl<'a> Window<'a> {
                 _ => true,
             },
             Part::NewRowSchema => {
-                let was: HashMap<i32, &Field> = since
+                let was: HashMap<FieldId, &Field> = since
                     .schema
                     .fields_pre_order()
                     .map(|field| (field.id, field))
@@ -209,8 +209,8 @@ impl<'a> Window<'a> {
     /// the drop does not count as a write of the fragment.
     fn live(&self, fragment: &Fragment) -> Fragment {
         let schema = &self.latest.schema;
-        let is_live = |field: &i32| *field >= 0 && schema.field_by_id(*field).is_some();
-        let tombstone_dead = |fields: &[i32]| -> Vec<i32> {
+        let is_live = |field: &FieldId| field.get() >= 0 && schema.field_by_id(*field).is_some();
+        let tombstone_dead = |fields: &[FieldId]| -> Vec<FieldId> {
             fields
                 .iter()
                 .map(|field| {
@@ -419,7 +419,7 @@ impl Footprint {
 /// Which file, in which base, and which column in it, backs `field` in
 /// `fragment`. A path is relative to its base, so the same path in another
 /// base is other bytes.
-fn backing(fragment: &Fragment, field: i32) -> Option<(Option<u32>, &str, Option<i32>)> {
+fn backing(fragment: &Fragment, field: FieldId) -> Option<(Option<u32>, &str, Option<i32>)> {
     fragment.files.iter().find_map(|file| {
         let position = file
             .fields
@@ -434,7 +434,7 @@ fn backing(fragment: &Fragment, field: i32) -> Option<(Option<u32>, &str, Option
 }
 
 /// The overlays over `field` in `fragment`, by path and version.
-fn overlays_over(fragment: &Fragment, field: i32) -> Vec<(&str, u64)> {
+fn overlays_over(fragment: &Fragment, field: FieldId) -> Vec<(&str, u64)> {
     fragment
         .overlays
         .iter()
@@ -444,7 +444,7 @@ fn overlays_over(fragment: &Fragment, field: i32) -> Vec<(&str, u64)> {
 }
 
 /// What a field's definition is, as [`Part::FieldDefinition`] compares it.
-pub(super) fn definition(field: &Field) -> (&str, bool, &LogicalType, Vec<i32>) {
+pub(super) fn definition(field: &Field) -> (&str, bool, &LogicalType, Vec<FieldId>) {
     (
         field.name.as_str(),
         field.nullable,

@@ -386,6 +386,7 @@ mod tests {
         overlay_with_field, sample_index_metadata, sample_manifest,
     };
     use crate::transaction::{DataOverlayGroup, DataReplacementGroup, RewriteGroup};
+    use lance_core::datatypes::FieldId;
     use lance_file::version::ConcreteFileVersion;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -407,7 +408,7 @@ mod tests {
         let mut manifest = sample_manifest();
         manifest.fragments = Arc::new(vec![Fragment::new(0).with_file(
             "a.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -433,7 +434,7 @@ mod tests {
         (manifest, indices)
     }
 
-    fn update(fields_modified: Vec<u32>) -> Operation {
+    fn update(fields_modified: Vec<i32>) -> Operation {
         let mut update = crate::transaction::test_support::update_txn(vec![]);
         let Operation::Update {
             updated_fragments,
@@ -444,7 +445,7 @@ mod tests {
             unreachable!()
         };
         *updated_fragments = vec![Fragment::new(0)];
-        *modified = fields_modified;
+        *modified = fields_modified.into_iter().map(FieldId::from).collect();
         update.operation
     }
 
@@ -531,7 +532,7 @@ mod tests {
                     0,
                     DataFile::new(
                         "b.lance",
-                        vec![0],
+                        vec![FieldId::from(0)],
                         vec![0],
                         ConcreteFileVersion::V2_0,
                         None,
@@ -554,7 +555,7 @@ mod tests {
             "merge_rewrites_column" => Operation::Merge {
                 fragments: vec![Fragment::new(0).with_file(
                     "b.lance",
-                    vec![0],
+                    vec![FieldId::from(0)],
                     vec![0],
                     ConcreteFileVersion::V2_0,
                     None,

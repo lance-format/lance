@@ -2966,7 +2966,11 @@ async fn test_compressing_buffer() {
             .insert("lance:compression".to_string(), "zstd".to_string());
     }
     let projection = ReaderProjection {
-        column_indices: projection.fields.iter().map(|f| f.id as u32).collect(),
+        column_indices: projection
+            .fields
+            .iter()
+            .map(|f| f.id.get() as u32)
+            .collect(),
         schema: Arc::new(projection),
     };
 

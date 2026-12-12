@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryFutureExt};
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::{
-    BLOB_DESC_LANCE_FIELD, BLOB_V2_DESC_FIELDS, BlobKind, Field as LanceField, Schema,
+    BLOB_DESC_LANCE_FIELD, BLOB_V2_DESC_FIELDS, BlobKind, Field as LanceField, FieldId, Schema,
 };
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
@@ -39,9 +39,9 @@ use crate::read_budget::DecodedColumnWidths;
 /// retain their original behavior.
 pub(super) fn legacy_blob_read_schema<'a>(
     schema: &'a Schema,
-    legacy_blobs: &HashSet<i32>,
+    legacy_blobs: &HashSet<FieldId>,
 ) -> Cow<'a, Schema> {
-    fn adapt(field: &mut LanceField, legacy_blobs: &HashSet<i32>) {
+    fn adapt(field: &mut LanceField, legacy_blobs: &HashSet<FieldId>) {
         if field.is_blob_v2() && legacy_blobs.contains(&field.id) {
             // Drop the Blob v2 packing marker along with its descriptor children.
             field.metadata.clone_from(&BLOB_DESC_LANCE_FIELD.metadata);
@@ -74,12 +74,12 @@ pub(super) fn legacy_blob_read_schema<'a>(
 fn normalize_legacy_blob_batch(
     batch: RecordBatch,
     schema: &Schema,
-    legacy_blobs: &HashSet<i32>,
+    legacy_blobs: &HashSet<FieldId>,
 ) -> Result<RecordBatch> {
     fn adapt(
         array: &ArrayRef,
         field: &LanceField,
-        legacy_blobs: &HashSet<i32>,
+        legacy_blobs: &HashSet<FieldId>,
     ) -> Result<ArrayRef> {
         if field.is_blob_v2() {
             if !legacy_blobs.contains(&field.id) {
@@ -142,7 +142,7 @@ fn normalize_legacy_blob_batch(
     fn adapt_list<O: OffsetSizeTrait>(
         array: &ArrayRef,
         field: &LanceField,
-        legacy_blobs: &HashSet<i32>,
+        legacy_blobs: &HashSet<FieldId>,
     ) -> Result<ArrayRef> {
         let list = array.as_list::<O>();
         let child = &field.children[0];
@@ -173,15 +173,15 @@ fn normalize_legacy_blob_batch(
 /// writes blob page layouts, and the decoder dispatches on the same signal.
 pub(super) fn legacy_blob_fields<'a>(
     projection: &Schema,
-    field_id_to_column_idx: &BTreeMap<u32, u32>,
+    field_id_to_column_idx: &BTreeMap<FieldId, u32>,
     column_at_physical_index: impl Fn(u32) -> Option<&'a ColumnInfo>,
-) -> HashSet<i32> {
+) -> HashSet<FieldId> {
     projection
         .fields_pre_order()
         .filter(|field| {
             field.is_blob_v2()
                 && field_id_to_column_idx
-                    .get(&(field.id as u32))
+                    .get(&field.id)
                     .and_then(|&column_index| column_at_physical_index(column_index))
                     .is_some_and(|column| {
                         column.page_infos.iter().any(|page| {
@@ -201,7 +201,7 @@ pub(super) fn legacy_blob_fields<'a>(
 pub(super) struct Reader {
     reader: Arc<ProjectedFileReader>,
     projection: Arc<Schema>,
-    field_id_to_column_idx: Arc<BTreeMap<u32, u32>>,
+    field_id_to_column_idx: Arc<BTreeMap<FieldId, u32>>,
     /// Manifest `(field_id, column_index)` slots for byte attribution.
     ///
     /// `None` on an ordinary projected open. Repeated tombstones share a field
@@ -209,7 +209,7 @@ pub(super) struct Reader {
     /// only storage statistics need them.
     stats_field_slots: Option<Arc<[(i32, i32)]>>,
     /// The blob fields this file stores in the legacy layout.
-    legacy_blobs: Arc<HashSet<i32>>,
+    legacy_blobs: Arc<HashSet<FieldId>>,
     default_priority: u32,
     file_scheduler: FileScheduler,
     decoded_widths: Option<Arc<FileWidths>>,
@@ -221,9 +221,9 @@ impl Reader {
     pub(super) fn new(
         reader: Arc<ProjectedFileReader>,
         projection: Arc<Schema>,
-        mut field_id_to_column_idx: Arc<BTreeMap<u32, u32>>,
+        mut field_id_to_column_idx: Arc<BTreeMap<FieldId, u32>>,
         stats_field_slots: Option<Arc<[(i32, i32)]>>,
-        legacy_blobs: Arc<HashSet<i32>>,
+        legacy_blobs: Arc<HashSet<FieldId>>,
         default_priority: u32,
         file_scheduler: FileScheduler,
     ) -> Self {
@@ -237,7 +237,7 @@ impl Reader {
                     field.logical_type.is_struct()
                         && !field.is_packed_struct()
                         && !field.is_blob()
-                        && !field_id_to_column_idx.contains_key(&(field.id as u32))
+                        && !field_id_to_column_idx.contains_key(&field.id)
                 })
                 .map(|field| field.id)
                 .collect::<HashSet<_>>();
@@ -249,7 +249,7 @@ impl Reader {
                         .into_iter()
                         .zip(column_indices)
                         .filter(|(field_id, _)| missing_headers.contains(field_id))
-                        .map(|(field_id, column_index)| (field_id as u32, column_index as u32)),
+                        .map(|(field_id, column_index)| (field_id, column_index as u32)),
                 );
             }
         }
@@ -348,16 +348,16 @@ impl Reader {
 /// tombstone stays a boundary.
 fn column_byte_owners(
     slots: &[(i32, i32)],
-    field_id_to_column_idx: &BTreeMap<u32, u32>,
-) -> BTreeMap<u32, u32> {
+    field_id_to_column_idx: &BTreeMap<FieldId, u32>,
+) -> BTreeMap<u32, FieldId> {
     let mut owners = BTreeMap::new();
     let mut slotted_field_ids = HashSet::new();
     for &(field_id, column_index) in slots {
         if column_index < 0 {
             continue;
         }
-        owners.insert(column_index as u32, field_id as u32);
-        slotted_field_ids.insert(field_id as u32);
+        owners.insert(column_index as u32, FieldId::from(field_id));
+        slotted_field_ids.insert(FieldId::from(field_id));
     }
     for (&field_id, &column_idx) in field_id_to_column_idx {
         if !slotted_field_ids.contains(&field_id) {
@@ -370,9 +370,12 @@ fn column_byte_owners(
 /// Bytes of a column with no boundary extend the field that owns the previous
 /// column. Columns before the first boundary stay on field 0, matching the
 /// historical default.
-fn attribute_column_bytes(owners: &BTreeMap<u32, u32>, column_sizes: &[u64]) -> Vec<(u32, u64)> {
+fn attribute_column_bytes(
+    owners: &BTreeMap<u32, FieldId>,
+    column_sizes: &[u64],
+) -> Vec<(FieldId, u64)> {
     let mut stats = Vec::with_capacity(column_sizes.len());
-    let mut current_field_id = 0;
+    let mut current_field_id = FieldId::from(0);
     for (column_idx, size_bytes) in column_sizes.iter().copied().enumerate() {
         if let Some(field_id) = owners.get(&(column_idx as u32)) {
             current_field_id = *field_id;
@@ -383,7 +386,7 @@ fn attribute_column_bytes(owners: &BTreeMap<u32, u32>, column_sizes: &[u64]) -> 
 }
 
 impl GenericFileReader for Reader {
-    fn is_legacy_blob(&self, field_id: i32) -> bool {
+    fn is_legacy_blob(&self, field_id: FieldId) -> bool {
         self.legacy_blobs.contains(&field_id)
     }
 
@@ -461,7 +464,7 @@ impl GenericFileReader for Reader {
         .boxed()
     }
 
-    fn storage_stats(&self) -> Result<Vec<(u32, u64)>> {
+    fn storage_stats(&self) -> Result<Vec<(FieldId, u64)>> {
         let file_statistics = self.reader.file_statistics().ok_or_else(|| {
             Error::internal("storage_stats requires full file metadata".to_string())
         })?;
@@ -564,18 +567,27 @@ impl GenericFileReader for Reader {
 mod tests {
     use super::*;
 
-    const TOMBSTONE: u32 = -2i32 as u32;
-
-    #[test]
-    fn repeated_tombstone_slots_do_not_extend_the_previous_field() {
-        // Aligned replacement of two columns leaves field ids [0, -2, -2].
+    #[rstest::rstest]
+    #[case::zero(0)]
+    #[case::maximum(i32::MAX)]
+    #[case::row_id(-3)]
+    #[case::unknown_reserved(-6)]
+    fn repeated_tombstone_slots_do_not_extend_the_previous_field(#[case] field_id: i32) {
+        // Aligned replacement of two columns leaves two tombstoned slots.
         // A field-id map keeps only the last -2, so sizes [10, 20, 30] would
-        // bill field 0 for 30 bytes. Each tombstone is its own column.
-        let slots = [(0, 0), (-2, 1), (-2, 2)];
-        let owners = column_byte_owners(&slots, &BTreeMap::from([(0, 0), (TOMBSTONE, 2)]));
+        // bill the first field for 30 bytes. Each tombstone is its own column.
+        let slots = [(field_id, 0), (-2, 1), (-2, 2)];
+        let owners = column_byte_owners(
+            &slots,
+            &BTreeMap::from([(FieldId::from(field_id), 0), (FieldId::TOMBSTONE, 2)]),
+        );
         assert_eq!(
             attribute_column_bytes(&owners, &[10, 20, 30]),
-            vec![(0, 10), (TOMBSTONE, 20), (TOMBSTONE, 30)]
+            vec![
+                (FieldId::from(field_id), 10),
+                (FieldId::TOMBSTONE, 20),
+                (FieldId::TOMBSTONE, 30),
+            ]
         );
     }
 
@@ -584,10 +596,22 @@ mod tests {
         // A list can occupy two columns while only the first has a field slot.
         // Children stored with column index -1 are not boundaries.
         let slots = [(0, 0), (1, -1), (2, -1), (3, 1), (4, 3)];
-        let owners = column_byte_owners(&slots, &BTreeMap::from([(0, 0), (3, 1), (4, 3)]));
+        let owners = column_byte_owners(
+            &slots,
+            &BTreeMap::from([
+                (FieldId::from(0), 0),
+                (FieldId::from(3), 1),
+                (FieldId::from(4), 3),
+            ]),
+        );
         assert_eq!(
             attribute_column_bytes(&owners, &[10, 20, 30, 40]),
-            vec![(0, 10), (3, 20), (3, 30), (4, 40)]
+            vec![
+                (FieldId::from(0), 10),
+                (FieldId::from(3), 20),
+                (FieldId::from(3), 30),
+                (FieldId::from(4), 40),
+            ]
         );
     }
 
@@ -596,10 +620,21 @@ mod tests {
         // V2.0 puts a tombstoned struct header back on its column. The other
         // tombstone is a replaced value column and must not join field 0.
         let slots = [(0, 0), (-2, 1), (-2, 2)];
-        let owners = column_byte_owners(&slots, &BTreeMap::from([(0, 0), (7, 1), (TOMBSTONE, 2)]));
+        let owners = column_byte_owners(
+            &slots,
+            &BTreeMap::from([
+                (FieldId::from(0), 0),
+                (FieldId::from(7), 1),
+                (FieldId::TOMBSTONE, 2),
+            ]),
+        );
         assert_eq!(
             attribute_column_bytes(&owners, &[10, 20, 30]),
-            vec![(0, 10), (7, 20), (TOMBSTONE, 30)]
+            vec![
+                (FieldId::from(0), 10),
+                (FieldId::from(7), 20),
+                (FieldId::TOMBSTONE, 30),
+            ]
         );
     }
 }

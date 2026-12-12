@@ -1318,7 +1318,7 @@ async fn test_overlaid_fragment_is_scanned_instead_of_reused() {
         dataset,
         "val_overlay",
         1,
-        &[val_field],
+        &[val_field.get()],
         OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
         vec![Arc::new(Int64Array::from(vec![Some(10_000_000)]))],
     )
@@ -1328,7 +1328,7 @@ async fn test_overlaid_fragment_is_scanned_instead_of_reused() {
         dataset,
         "name_overlay",
         2,
-        &[name_field],
+        &[name_field.get()],
         OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
         vec![Arc::new(StringArray::from(vec![Some("overlaid")]))],
     )

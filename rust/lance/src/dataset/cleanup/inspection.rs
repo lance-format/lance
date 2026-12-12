@@ -967,7 +967,7 @@ impl<'a> CleanupTask<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lance_core::datatypes::Schema;
+    use lance_core::datatypes::{FieldId, Schema};
     use lance_table::format::{
         DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment,
     };
@@ -1012,7 +1012,7 @@ mod tests {
         let mut fragment = Fragment::new(0);
         fragment.files.push(DataFile::new_legacy_from_fields(
             "nested/a.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             None,
         ));
         let deletion = DeletionFile {

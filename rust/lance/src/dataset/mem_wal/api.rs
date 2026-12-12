@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_index::mem_wal::{
@@ -1275,7 +1275,7 @@ fn skip_or_fail(on_unsupported: OnUnsupportedIndex, index_name: &str, error: Err
 
 /// The path a query uses for field `field_id`: its name at the top level, and
 /// its full path from the root when nested.
-fn column_path(schema: &LanceSchema, index_name: &str, field_id: i32) -> Result<String> {
+fn column_path(schema: &LanceSchema, index_name: &str, field_id: FieldId) -> Result<String> {
     let ancestry = schema.field_ancestry_by_id(field_id).ok_or_else(|| {
         Error::invalid_input(format!(
             "index '{index_name}' names field {field_id}, which is not in the dataset schema"

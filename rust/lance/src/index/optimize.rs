@@ -113,6 +113,7 @@ use arrow_schema::DataType;
 use chrono::Utc;
 use futures::FutureExt;
 use itertools::Itertools;
+use lance_core::datatypes::FieldId;
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -144,6 +145,7 @@ use super::frag_reuse::{
 use super::frag_reuse_reader::FragmentReuseIndex;
 use super::loading::{DatasetIndexInternalExt, load_all_indices};
 use super::memory_progress::observing_progress;
+use super::numeric_field_ids;
 use super::provenance::{
     plain_fts_coverage_requires_verification, plain_fts_merge_source_coverage,
 };
@@ -250,7 +252,7 @@ pub(crate) fn optimizable_indices<'a>(
                     "Skipping index '{}': it declares covering fields {:?}, \
                      which no index builder writes or preserves yet.",
                     covered.name,
-                    covered.covering_fields,
+                    numeric_field_ids(&covered.covering_fields),
                 );
                 continue;
             }
@@ -258,7 +260,8 @@ pub(crate) fn optimizable_indices<'a>(
                 "Optimizing index '{}' is not supported: it declares \
                  covering fields {:?}, which no index builder writes or \
                  preserves yet",
-                covered.name, covered.covering_fields,
+                covered.name,
+                numeric_field_ids(&covered.covering_fields),
             )));
         }
 
@@ -1805,7 +1808,7 @@ impl OptimizeIndexMerge {
 /// metadata, so uncommitted task output merges like a committed segment.
 async fn merge_vector_segments(
     dataset: &Dataset,
-    field_id: i32,
+    field_id: FieldId,
     inputs: Vec<IndexMetadata>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {

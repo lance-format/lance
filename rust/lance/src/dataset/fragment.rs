@@ -17,7 +17,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::scalar::ScalarValue;
 use futures::future::try_join_all;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
-use lance_core::datatypes::{BlobHandling, Schema, SchemaCompareOptions};
+use lance_core::datatypes::{BlobHandling, FieldId, Schema, SchemaCompareOptions};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, Result};
@@ -52,7 +52,7 @@ use crate::dataset::{Dataset, UpdateJoinOptions};
 #[derive(Debug, Clone)]
 pub struct FragmentUpdateColumnsResult {
     pub fragment: Fragment,
-    pub fields_modified: Vec<u32>,
+    pub fields_modified: Vec<FieldId>,
     /// Physical row offsets (0-based within this fragment) whose columns were rewritten from the right-hand stream.
     pub matched_offsets: RoaringBitmap,
 }
@@ -296,7 +296,7 @@ impl FileFragment {
     ///
     /// V1 datasets do not record per-field sizes. This returns the initialized
     /// zeros and does not open data files, the same as dataset statistics.
-    pub async fn storage_stats(&self) -> Result<Vec<(u32, u64)>> {
+    pub async fn storage_stats(&self) -> Result<Vec<(FieldId, u64)>> {
         // V1 files have no per-field byte statistics. Dataset statistics leave
         // the initialized zeros in place and skip the data files.
         if self
@@ -306,14 +306,14 @@ impl FileFragment {
             .lance_file_format()
             == ConcreteFileVersion::V1
         {
-            let mut totals: Vec<(u32, u64)> = self
+            let mut totals: Vec<(FieldId, u64)> = self
                 .dataset
                 .schema()
                 .field_ids()
                 .into_iter()
-                .map(|id| (id as u32, 0))
+                .map(|id| (id, 0))
                 .collect();
-            totals.sort_unstable_by_key(|(field_id, _)| *field_id);
+            totals.sort_unstable_by_key(|(field_id, _)| field_id.get() as u32);
             return Ok(totals);
         }
         let scan_scheduler = ScanScheduler::new(
@@ -323,20 +323,20 @@ impl FileFragment {
         let pairs = self
             .storage_stats_with(self.dataset.schema(), scan_scheduler)
             .await?;
-        let mut totals = HashMap::<u32, u64>::from_iter(
+        let mut totals = HashMap::<FieldId, u64>::from_iter(
             self.dataset
                 .schema()
                 .field_ids()
                 .into_iter()
-                .map(|id| (id as u32, 0)),
+                .map(|id| (id, 0)),
         );
         for (field_id, bytes) in pairs {
             if let Some(total) = totals.get_mut(&field_id) {
                 *total += bytes;
             }
         }
-        let mut totals: Vec<(u32, u64)> = totals.into_iter().collect();
-        totals.sort_unstable_by_key(|(field_id, _)| *field_id);
+        let mut totals: Vec<(FieldId, u64)> = totals.into_iter().collect();
+        totals.sort_unstable_by_key(|(field_id, _)| field_id.get() as u32);
         Ok(totals)
     }
 
@@ -348,7 +348,7 @@ impl FileFragment {
         &self,
         dataset_schema: &Schema,
         scan_scheduler: Arc<ScanScheduler>,
-    ) -> Result<Vec<(u32, u64)>> {
+    ) -> Result<Vec<(FieldId, u64)>> {
         let read_config = FragReadConfig::default().with_scan_scheduler(scan_scheduler);
         let mut stats = Vec::new();
         for reader in self
@@ -402,7 +402,7 @@ impl FileFragment {
     }
 
     /// Gets the data file for a given field.
-    pub fn data_file_for_field(&self, field_id: u32) -> Option<&DataFile> {
+    pub fn data_file_for_field(&self, field_id: FieldId) -> Option<&DataFile> {
         self.core.data_file_for_field(field_id)
     }
 
@@ -800,7 +800,7 @@ impl FileFragment {
                                 && *name != lance_core::ROW_OFFSET
                         })
                         .collect();
-                    let field_ids: std::collections::HashSet<i32> = self
+                    let field_ids: std::collections::HashSet<FieldId> = self
                         .schema()
                         .project(&non_sys)
                         .map(|s| s.field_ids().into_iter().collect())
@@ -963,7 +963,7 @@ impl FileFragment {
         right_stream: impl RecordBatchReader + Send + 'static,
         left_on: &str,
         right_on: &str,
-    ) -> Result<(Fragment, Vec<u32>)> {
+    ) -> Result<(Fragment, Vec<FieldId>)> {
         let r = self
             .update_columns_with_offsets(right_stream, left_on, right_on)
             .await?;
@@ -1290,11 +1290,11 @@ impl FileFragment {
     /// # use lance::Dataset;
     /// # use lance::dataset::transaction::Operation;
     /// # use lance::dataset::WriteDestination;
-    /// # use lance_core::Result;
+    /// # use lance_core::{FieldId, Result};
     /// # async fn backfill(
     /// #     dataset: Arc<Dataset>,
     /// #     mut values: impl futures::TryStream<Ok = RecordBatch, Error = lance_core::Error> + Unpin,
-    /// #     field_id: i32,
+    /// #     field_id: FieldId,
     /// # ) -> Result<()> {
     /// let read_version = dataset.version().version;
     /// let fragment = dataset.get_fragment(0).expect("fragment 0 exists");
@@ -1442,6 +1442,7 @@ pub(crate) mod tests {
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_arrow::RecordBatchExt;
+    use lance_core::datatypes::FieldId;
     use lance_core::utils::address::RowAddress;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_ID, ROW_ID_FIELD};
@@ -1552,7 +1553,7 @@ pub(crate) mod tests {
         use arrow_buffer::NullBuffer;
         use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
         use futures::{StreamExt, TryStreamExt};
-        use lance_core::datatypes::Schema;
+        use lance_core::datatypes::{FieldId, Schema};
         use lance_core::utils::tempfile::TempStrDir;
         use lance_file::version::LanceFileVersion;
         use lance_file::writer::FileWriterOptions;
@@ -1629,7 +1630,13 @@ pub(crate) mod tests {
         ) -> Dataset {
             let read_version = dataset.version().version;
             let session = dataset.session();
-            let overlay_schema = dataset.schema().project_by_ids(fields, true);
+            let overlay_schema = dataset.schema().project_by_ids(
+                &fields
+                    .iter()
+                    .map(|id| FieldId::from(*id))
+                    .collect::<Vec<_>>(),
+                true,
+            );
 
             let filename = format!("{name}.lance");
             // The manifest records the bare filename; only the physical write is
@@ -1658,7 +1665,7 @@ pub(crate) mod tests {
             data_file.fields = writer
                 .field_id_to_column_indices()
                 .iter()
-                .map(|(field_id, _)| *field_id as i32)
+                .map(|(field_id, _)| *field_id)
                 .collect::<Vec<_>>()
                 .into();
             data_file.column_indices = writer
@@ -2218,7 +2225,7 @@ pub(crate) mod tests {
                 dataset,
                 "hinted",
                 0,
-                &[field_id],
+                &[field_id.get()],
                 OverlayCoverage::dense(bitmap([1, 2])),
                 vec![Arc::new(StringArray::from(vec!["overlay1", "overlay2"]))],
                 version,
@@ -2289,7 +2296,7 @@ pub(crate) mod tests {
                 .load()
                 .await
                 .unwrap();
-            let projection = dataset.schema().project_by_ids(&[1], true);
+            let projection = dataset.schema().project_by_ids(&[FieldId::from(1)], true);
             let reader = dataset
                 .get_fragment(0)
                 .unwrap()
@@ -2424,7 +2431,7 @@ pub(crate) mod tests {
             .await;
 
             let frag = dataset.get_fragment(0).unwrap();
-            let val_only = dataset.schema().project_by_ids(&[1], true);
+            let val_only = dataset.schema().project_by_ids(&[FieldId::from(1)], true);
 
             // Measure only the reads that resolve the take.
             dataset.table_state.object_store.io_stats_incremental();
@@ -2556,7 +2563,7 @@ pub(crate) mod tests {
                     .collect()
             };
             let store = dataset.table_state.object_store.clone();
-            let emb_only = dataset.schema().project_by_ids(&[1], true);
+            let emb_only = dataset.schema().project_by_ids(&[FieldId::from(1)], true);
             let reader = frag
                 .open(&emb_only, FragReadConfig::default())
                 .await
@@ -2643,7 +2650,7 @@ pub(crate) mod tests {
                 .unwrap();
 
             let frag = dataset.get_fragment(0).unwrap();
-            let val_only = dataset.schema().project_by_ids(&[1], true);
+            let val_only = dataset.schema().project_by_ids(&[FieldId::from(1)], true);
 
             // A take that misses the overlay's coverage must not open it, so it
             // succeeds and returns base values (val = offset * 10).
@@ -3108,8 +3115,8 @@ pub(crate) mod tests {
                 .unwrap();
 
             let frag = dataset.get_fragment(0).unwrap();
-            let id_only = dataset.schema().project_by_ids(&[0], true);
-            let val_only = dataset.schema().project_by_ids(&[1], true);
+            let id_only = dataset.schema().project_by_ids(&[FieldId::from(0)], true);
+            let val_only = dataset.schema().project_by_ids(&[FieldId::from(1)], true);
 
             // Projecting only `id` must not open the `val` overlay file, so it
             // succeeds and returns untouched base values.
@@ -3541,7 +3548,7 @@ pub(crate) mod tests {
             .await;
 
             let frag = dataset.get_fragment(0).unwrap();
-            let a_only = dataset.schema().project_by_ids(&[2], true);
+            let a_only = dataset.schema().project_by_ids(&[FieldId::from(2)], true);
             let batch = frag.take(&[1, 2], &a_only).await.unwrap();
             let s = struct_col(&batch, "s");
             // Only `a` is projected, so the sibling value remains absent and `a`
@@ -3659,7 +3666,7 @@ pub(crate) mod tests {
 
             // Projecting only the older `b` value must still consult the newer
             // `a` overlay for their shared parent validity.
-            let b_only = dataset.schema().project_by_ids(&[3], true);
+            let b_only = dataset.schema().project_by_ids(&[FieldId::from(3)], true);
             let batch = frag.take(&[2], &b_only).await.unwrap();
             let s = struct_col(&batch, "s");
             assert!(s.is_valid(0));
@@ -3761,7 +3768,7 @@ pub(crate) mod tests {
             // overlay's leaf id falls inside the projected subtree, so it maps to a
             // projected atomic field. (This is the case wjones127/westonpace flagged where a
             // top-level-only mapping would miss the overlay.)
-            let middle_only = dataset.schema().project_by_ids(&[2], true);
+            let middle_only = dataset.schema().project_by_ids(&[FieldId::from(2)], true);
             let batch = frag.take(&[2], &middle_only).await.unwrap();
             let middle = struct_col(&batch, "outer")
                 .column(0)
@@ -3929,7 +3936,13 @@ pub(crate) mod tests {
             .iter()
             .map(|file| file.fields.as_ref().to_vec())
             .collect::<Vec<_>>();
-        assert_eq!(layout, vec![vec![0, -2], vec![1]]);
+        assert_eq!(
+            layout,
+            vec![
+                vec![FieldId::from(0), FieldId::from(-2)],
+                vec![FieldId::from(1)]
+            ]
+        );
         FileFragment::new(dataset, updated)
             .validate()
             .await
@@ -5864,7 +5877,10 @@ pub(crate) mod tests {
             let stream = RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone());
             let (new_frag, new_schema) = frag.merge_columns(stream, "i", "i").await.unwrap();
             let new_field_id = new_schema.field("double_i").unwrap().id;
-            assert_eq!(new_field_id, dataset.manifest.max_field_id() + 1);
+            assert_eq!(
+                new_field_id,
+                FieldId::from(dataset.manifest.max_field_id().get() + 1)
+            );
             assert_eq!(
                 new_frag.files.last().unwrap().fields.as_ref(),
                 &[new_field_id]
@@ -5951,8 +5967,8 @@ pub(crate) mod tests {
                 .join(fragment.files[0].path.as_str()),
             schema.as_ref().try_into().unwrap(),
             10,
-            0,
-            1,
+            FieldId::from(0),
+            FieldId::from(1),
             None,
         )
         .await
@@ -6690,11 +6706,11 @@ pub(crate) mod tests {
         let test_dir = TempStrDir::default();
         let test_uri = &test_dir;
         let dataset = create_dataset(test_uri, LanceFileVersion::Legacy).await;
-        let mut expected: Vec<(u32, u64)> = dataset
+        let mut expected: Vec<(FieldId, u64)> = dataset
             .schema()
             .field_ids()
             .into_iter()
-            .map(|id| (id as u32, 0))
+            .map(|id| (id, 0))
             .collect();
         expected.sort_unstable_by_key(|(field_id, _)| *field_id);
 
@@ -6722,7 +6738,7 @@ pub(crate) mod tests {
         assert_eq!(stats, expected);
 
         let data_stats = Arc::new(dataset).calculate_data_stats().await.unwrap();
-        let data_pairs: Vec<(u32, u64)> = data_stats
+        let data_pairs: Vec<(FieldId, u64)> = data_stats
             .fields
             .iter()
             .map(|field| (field.id, field.bytes_on_disk))
@@ -6751,7 +6767,14 @@ pub(crate) mod tests {
         .unwrap();
         let data_file = DataFile {
             path: "wide.lance".to_string(),
-            fields: Arc::from([0, 1, 2, 3, 4, 5]),
+            fields: Arc::from([
+                FieldId::from(0),
+                FieldId::from(1),
+                FieldId::from(2),
+                FieldId::from(3),
+                FieldId::from(4),
+                FieldId::from(5),
+            ]),
             column_indices: Arc::from([-1, 0, 1, 2, 3, 4]),
             file_major_version: 2,
             file_minor_version: 1,
@@ -6825,9 +6848,20 @@ pub(crate) mod tests {
         }
 
         // Measure IOPS needed to scan all data first time.
-        let projection = Schema::try_from(schema.as_ref())
-            .unwrap()
-            .project_by_ids(&[0, 1, 2, 3, 4, 6, 7, 8, 9], true);
+        let projection = Schema::try_from(schema.as_ref()).unwrap().project_by_ids(
+            &[
+                FieldId::from(0),
+                FieldId::from(1),
+                FieldId::from(2),
+                FieldId::from(3),
+                FieldId::from(4),
+                FieldId::from(6),
+                FieldId::from(7),
+                FieldId::from(8),
+                FieldId::from(9),
+            ],
+            true,
+        );
         let reader = fragment
             .open(&projection, Default::default())
             .await

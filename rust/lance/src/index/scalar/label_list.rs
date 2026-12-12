@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use datafusion::execution::SendableRecordBatchStream;
+use lance_core::datatypes::FieldId;
 use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::label_list::{
     BITMAP_LOOKUP_NAME, LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_NULLS_MIN_VERSION, LabelListIndex,
@@ -17,7 +18,7 @@ use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
 
 async fn validate_nullable_segment_for_merge(
     dataset: &Dataset,
-    field_id: i32,
+    field_id: FieldId,
     segment: &IndexMetadata,
 ) -> Result<()> {
     let field = dataset.schema().field_by_id(field_id).ok_or_else(|| {

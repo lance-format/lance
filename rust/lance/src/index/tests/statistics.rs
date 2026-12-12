@@ -628,7 +628,7 @@ async fn test_index_description_reports_only_keyed_fields() {
     let mut metadata = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        vector_field_id,
+        vector_field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"segment",
@@ -643,7 +643,7 @@ async fn test_index_description_reports_only_keyed_fields() {
 
     assert_eq!(
         description.field_ids(),
-        &[vector_field_id as u32],
+        &[vector_field_id],
         "a covered index must advertise only its keyed column"
     );
 }
@@ -905,7 +905,7 @@ async fn test_describe_indices_rows_indexed_stale_bitmap_fragment() {
     let stale_segment = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         [0_u32, 1_u32, 999_u32],
         b"stale-bitmap-segment",
@@ -1960,7 +1960,7 @@ async fn test_index_description_reads_segments_in_either_layout(
         );
         return;
     }
-    assert_eq!(description.unwrap().field_ids(), [a as u32]);
+    assert_eq!(description.unwrap().field_ids(), [a]);
 }
 
 #[tokio::test]

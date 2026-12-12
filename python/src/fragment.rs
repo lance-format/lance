@@ -29,7 +29,7 @@ use lance::dataset::{
     InsertBuilder, NewColumnTransform, OverlayWriter as LanceOverlayWriter, UpdateJoinOptions,
     UpdateJoinStrategy, WriteParams,
 };
-use lance_core::datatypes::BlobHandling;
+use lance_core::datatypes::{BlobHandling, FieldId};
 use lance_core::is_system_column;
 use lance_io::utils::CachedFileSize;
 use lance_table::format::overlay::DataOverlayFile;
@@ -70,7 +70,11 @@ fn update_columns_result(
     };
     Ok((
         PyLance(result.fragment),
-        result.fields_modified,
+        result
+            .fields_modified
+            .iter()
+            .map(|id| id.get() as u32)
+            .collect(),
         matched_offsets,
     ))
 }
@@ -255,6 +259,12 @@ impl FileFragment {
         // credentials on a worker via `Python::attach`; holding the GIL here
         // deadlocks that refresh and the call never returns.
         rt().block_on(None, self.fragment.storage_stats())?
+            .map(|stats| {
+                stats
+                    .into_iter()
+                    .map(|(field_id, bytes)| (field_id.get() as u32, bytes))
+                    .collect()
+            })
             .infer_error()
     }
 
@@ -1303,7 +1313,11 @@ impl FromPyObject<'_, '_> for PyLance<DataFile> {
         let column_indices: Vec<i32> = ob.getattr("column_indices")?.extract()?;
         Ok(Self(DataFile {
             path: ob.getattr("path")?.extract()?,
-            fields: fields.into(),
+            fields: fields
+                .into_iter()
+                .map(FieldId::from)
+                .collect::<Vec<_>>()
+                .into(),
             column_indices: column_indices.into(),
             file_major_version: ob.getattr("file_major_version")?.extract()?,
             file_minor_version: ob.getattr("file_minor_version")?.extract()?,
@@ -1328,7 +1342,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&DataFile> {
         let file_size_bytes = self.0.file_size_bytes.get().map(u64::from);
         cls.call1((
             &self.0.path,
-            self.0.fields.to_vec(),
+            self.0.fields.iter().map(|id| id.get()).collect::<Vec<_>>(),
             self.0.column_indices.to_vec(),
             self.0.file_major_version,
             self.0.file_minor_version,

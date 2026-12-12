@@ -17,6 +17,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::DateTime;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::address::RowAddress;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -130,7 +131,13 @@ pub(super) async fn commit_overlay(
     columns: Vec<ArrayRef>,
 ) -> Dataset {
     let read_version = dataset.version().version;
-    let overlay_schema = dataset.schema().project_by_ids(fields, true);
+    let overlay_schema = dataset.schema().project_by_ids(
+        &fields
+            .iter()
+            .map(|id| FieldId::from(*id))
+            .collect::<Vec<_>>(),
+        true,
+    );
 
     let filename = format!("{name}.lance");
     // Use dataset.base so the path is absolute for file:// stores.
@@ -168,7 +175,7 @@ pub(super) async fn commit_overlay(
     data_file.fields = writer
         .field_id_to_column_indices()
         .iter()
-        .map(|(field_id, _)| *field_id as i32)
+        .map(|(field_id, _)| *field_id)
         .collect::<Vec<_>>()
         .into();
     data_file.column_indices = writer
@@ -1626,7 +1633,7 @@ async fn test_vector_overlay_fragment_search(
     let metadata = dataset.load_indices().await.unwrap();
     let index = metadata
         .iter()
-        .find(|index| index.fields == vec![1])
+        .find(|index| index.fields == vec![FieldId::from(1)])
         .unwrap();
     for fragment in dataset.fragments().iter().filter(|f| f.id < 2) {
         assert!(
@@ -1658,7 +1665,7 @@ async fn test_vector_overlay_fragment_search(
         assert!(
             indices
                 .iter()
-                .filter(|index| index.fields == vec![1])
+                .filter(|index| index.fields == vec![FieldId::from(1)])
                 .all(|index| !index
                     .fragment_bitmap
                     .as_ref()
@@ -1700,7 +1707,7 @@ async fn test_vector_overlay_fragment_search(
         .await
         .unwrap()
         .iter()
-        .filter(|index| index.fields == vec![1])
+        .filter(|index| index.fields == vec![FieldId::from(1)])
         .map(|index| index.uuid)
         .collect();
     scan.with_index_segments(index_ids).unwrap();
@@ -2263,7 +2270,7 @@ async fn fts_covering_staged_values_after_restore(
             dataset,
             "original_value",
             0,
-            &[id],
+            &[id.get()],
             OverlayCoverage::dense([0].into_iter().collect()),
             vec![Arc::new(Int32Array::from(vec![42]))],
         )
@@ -2644,7 +2651,7 @@ async fn test_remapping_merge_rescans_overlay_on_tagged_compaction_destination(
     // as a fixture to exercise maintenance without changing that admission rule.
     let fragment = dataset.get_fragment(destination_id as usize).unwrap();
     let mut writer = fragment
-        .write_overlay(&dataset.schema().project_by_ids(&[1], true))
+        .write_overlay(&dataset.schema().project_by_ids(&[FieldId::from(1)], true))
         .await
         .unwrap();
     let batch = arrow_array::record_batch!(
@@ -5117,7 +5124,7 @@ async fn bench_index_query_overlay_overhead() {
                 dataset,
                 "text_ol0",
                 0,
-                &[text_field_id],
+                &[text_field_id.get()],
                 OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                 vec![Arc::new(StringArray::from(vec![Some("updated")]))],
             )
@@ -5700,7 +5707,7 @@ async fn test_fts_overlay_append_round_trips_optimize_task() {
     let mut overlay = dataset
         .get_fragment(0)
         .unwrap()
-        .write_overlay(&dataset.schema().project_by_ids(&[1], true))
+        .write_overlay(&dataset.schema().project_by_ids(&[FieldId::from(1)], true))
         .await
         .unwrap();
     let batch = record_batch!(

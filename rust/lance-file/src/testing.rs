@@ -6,7 +6,11 @@ use std::sync::Arc;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::ArrowError;
 use futures::TryStreamExt;
-use lance_core::{cache::LanceCache, datatypes::Schema, utils::tempfile::TempObjFile};
+use lance_core::{
+    cache::LanceCache,
+    datatypes::{FieldId, Schema},
+    utils::tempfile::TempObjFile,
+};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_io::{
     ReadBatchParams,
@@ -42,7 +46,7 @@ impl Default for FsFixture {
 pub struct WrittenFile {
     pub schema: Arc<Schema>,
     pub data: Vec<RecordBatch>,
-    pub field_id_mapping: Vec<(u32, u32)>,
+    pub field_id_mapping: Vec<(FieldId, u32)>,
 }
 
 pub async fn write_lance_file(

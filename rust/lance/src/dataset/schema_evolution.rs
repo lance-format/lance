@@ -870,7 +870,7 @@ fn checkpoint_context(
         "transaction_file": dataset.manifest.transaction_file,
         "base_paths": base_paths,
         "schemas": schemas,
-        "max_field_id": dataset.manifest.max_field_id(),
+        "max_field_id": dataset.manifest.max_field_id().get(),
         "fragment": source,
         "read_columns": read_columns,
         "batch_size": batch_size,
@@ -1213,7 +1213,7 @@ pub(super) async fn alter_columns(
         // Validate referenced columns exist and enforce NOT NULL when tightening
         // a column from nullable to non-nullable.
         let mut new_schema = dataset.schema().clone();
-        let mut next_field_id = i64::from(dataset.manifest.max_field_id()) + 1;
+        let mut next_field_id = i64::from(dataset.manifest.max_field_id().get()) + 1;
         let fallback_version = dataset.manifest.data_storage_format.lance_file_format();
 
         for alteration in alterations {
@@ -1578,6 +1578,7 @@ mod test {
     use std::{collections::HashMap, fs, num::NonZero, path::Path as StdPath, sync::Mutex};
 
     use crate::dataset::transaction::Transaction;
+    use lance_core::datatypes::FieldId;
 
     use crate::index::DatasetIndexExt;
     use crate::session::index_caches::IndexMetadataKey;
@@ -3807,7 +3808,7 @@ mod test {
         let mut checkpointed_fragment = original_fragments[0].metadata().clone();
         checkpointed_fragment.files.push(DataFile::new(
             "checkpointed.lance",
-            vec![dataset.manifest.max_field_id() + 1],
+            vec![FieldId::from(dataset.manifest.max_field_id().get() + 1)],
             vec![0],
             ConcreteFileVersion::V2_2,
             NonZero::new(17),
@@ -8057,7 +8058,7 @@ mod test {
         .await?;
         dataset.migrate_to_non_reusable_field_ids().await?;
         assert!(dataset.manifest.uses_non_reusable_field_ids());
-        assert_eq!(dataset.manifest.max_field_id(), 0);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(0));
 
         // Test we can add 1 column, drop it, then add another column. Validate
         // the field ids are as expected.
@@ -8068,10 +8069,10 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 1);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(1));
 
         dataset.drop_columns(&["x"]).await?;
-        assert_eq!(dataset.manifest.max_field_id(), 1);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(1));
 
         dataset
             .add_columns(
@@ -8080,7 +8081,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 2);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(2));
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_data = RecordBatch::try_new(
@@ -8092,7 +8093,7 @@ mod test {
         )?;
         assert_eq!(data, expected_data);
         dataset.drop_columns(&["y"]).await?;
-        assert_eq!(dataset.manifest.max_field_id(), 2);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(2));
 
         // Test we can add 2 columns, drop 1, then add another column. Validate
         // the field ids are as expected.
@@ -8106,12 +8107,12 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 4);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(4));
 
         dataset.drop_columns(&["b"]).await?;
         // Even though we dropped a column, we still have the fragment with a and
         // b. So it should still act as if that field id is still in play.
-        assert_eq!(dataset.manifest.max_field_id(), 4);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(4));
 
         dataset
             .add_columns(
@@ -8120,7 +8121,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 5);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(5));
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_schema = Arc::new(ArrowSchema::new(vec![

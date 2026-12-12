@@ -963,7 +963,7 @@ mod tests {
 
     use arrow_array::record_batch;
     use lance_core::cache::LanceCache;
-    use lance_core::datatypes::Schema;
+    use lance_core::datatypes::{FieldId, Schema};
     use lance_file::{version::ConcreteFileVersion, versions::v2_1::Writer};
     use lance_table::format::{DataFile, DataStorageFormat, Fragment, IndexMetadata};
     use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
@@ -1061,7 +1061,7 @@ mod tests {
         let index = IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "opaque_index".into(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 2,
             fragment_bitmap: None,

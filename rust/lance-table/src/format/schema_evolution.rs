@@ -5,7 +5,7 @@
 
 use arrow_schema::DataType;
 use lance_arrow::DataTypeExt;
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use std::collections::HashSet;
@@ -53,7 +53,7 @@ impl ColumnAlteration {
 #[doc(hidden)]
 pub fn apply_column_metadata_alteration<'a>(
     new_schema: &'a mut Schema,
-    field_id: i32,
+    field_id: FieldId,
     alteration: &ColumnAlteration,
 ) -> Result<&'a mut Field> {
     let field_dest = new_schema.mut_field_by_id(field_id).ok_or_else(|| {
@@ -322,7 +322,7 @@ mod tests {
 
     fn manifest_with_files(
         schema: Schema,
-        files: Vec<(ConcreteFileVersion, Vec<i32>)>,
+        files: Vec<(ConcreteFileVersion, Vec<FieldId>)>,
     ) -> Manifest {
         let data_files: Vec<_> = files
             .into_iter()

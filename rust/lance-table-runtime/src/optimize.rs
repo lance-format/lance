@@ -31,6 +31,7 @@ mod column_layout;
 pub mod commit;
 #[doc(hidden)]
 pub mod execution;
+mod field_id_serde;
 mod hooks;
 #[doc(hidden)]
 pub mod planning;
@@ -38,7 +39,6 @@ mod reader;
 pub mod remapping;
 #[doc(hidden)]
 pub mod repack;
-
 pub use column_layout::{FragmentColumnLayoutStats, column_layout_stats};
 pub use commit::{
     CompactionCommitError, CompactionPhaseOutcome, commit_compaction, commit_compaction_with_hooks,

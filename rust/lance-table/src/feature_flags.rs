@@ -262,6 +262,7 @@ pub(crate) const COVERING_FLAGS: u64 =
 /// The same entry reads differently under each:
 ///
 /// ```
+/// use lance_core::datatypes::FieldId;
 /// use lance_table::feature_flags::CoveringContract;
 /// use lance_table::format::{IndexMetadata, pb};
 ///
@@ -272,9 +273,12 @@ pub(crate) const COVERING_FLAGS: u64 =
 ///     ..Default::default()
 /// };
 /// let suffix = IndexMetadata::from_manifest_proto(entry.clone(), CoveringContract::Suffix)?;
-/// assert_eq!(suffix.keyed_fields(), &[7]);
+/// assert_eq!(suffix.keyed_fields(), &[FieldId::from(7)]);
 /// let independent = IndexMetadata::from_manifest_proto(entry, CoveringContract::Independent)?;
-/// assert_eq!(independent.keyed_fields(), &[7, 11]);
+/// assert_eq!(
+///     independent.keyed_fields(),
+///     &[FieldId::from(7), FieldId::from(11)]
+/// );
 /// # Ok::<(), lance_core::Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1202,6 +1206,7 @@ mod tests {
     use super::*;
     use crate::format::{BasePath, DataStorageFormat, DeletionFile, DeletionFileType, Fragment};
     use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
+    use lance_core::datatypes::FieldId;
     use std::collections::HashMap;
     use std::sync::Arc;
     use uuid::Uuid;
@@ -1558,7 +1563,7 @@ mod tests {
         let mut manifest = empty_manifest();
         manifest.clustering = vec![crate::format::ClusteringDefinition {
             id: 1,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         }];
@@ -1596,7 +1601,7 @@ mod tests {
         let mut manifest = empty_manifest();
         apply_index_object_metadata_flag(&mut manifest, std::slice::from_ref(&index));
         assert_eq!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
-        index.covering_fields.push(1);
+        index.covering_fields.push(FieldId::from(1));
         apply_index_object_metadata_flag(&mut manifest, &[index]);
         assert_ne!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
     }
@@ -2203,7 +2208,7 @@ mod tests {
         let schema = Schema::try_from(&arrow_schema).unwrap();
         let mut fragment = Fragment::new(0);
         fragment.overlays = vec![DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+            data_file: DataFile::new_legacy_from_fields("o.lance", vec![FieldId::from(0)], None),
             coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
             committed_version: 1,
         }];
@@ -2592,7 +2597,7 @@ mod tests {
         assert_eq!(FLAG_INDEX_MINOR_VERSIONS, 1 << 25);
         let segment = || crate::format::IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "idx".to_string(),
             dataset_version: 1,

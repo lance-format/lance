@@ -3,7 +3,10 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{
+    Error, Result,
+    datatypes::{FieldId, Schema},
+};
 use lance_encoding::{
     decoder::{ColumnInfo, PageEncoding},
     format::pb21,
@@ -231,7 +234,7 @@ pub fn decode_column_metadata(
 
 pub fn projection_from_field_ids(
     schema: &Schema,
-    field_id_to_column_index: &BTreeMap<u32, u32>,
+    field_id_to_column_index: &BTreeMap<FieldId, u32>,
 ) -> ReaderProjection {
     structural::projection_from_field_ids(schema, field_id_to_column_index)
 }

@@ -25,7 +25,7 @@ use lance_arrow::{
 };
 
 use super::{
-    Dictionary, LogicalType, Projection,
+    Dictionary, FieldId, LogicalType, Projection,
     schema::{compare_fields, explain_fields_difference},
 };
 use crate::{
@@ -67,11 +67,11 @@ pub const LANCE_FIELD_ID_KEY: &str = "lance:field_id";
 ///
 /// ```
 /// use arrow_schema::{DataType, Field as ArrowField};
-/// use lance_core::datatypes::{Field, LANCE_FIELD_ID_KEY, stamp_field_id};
+/// use lance_core::datatypes::{Field, FieldId, LANCE_FIELD_ID_KEY, stamp_field_id};
 ///
 /// let arrow = ArrowField::new("value", DataType::Int64, false);
 /// let mut field = Field::try_from(&arrow)?;
-/// field.id = 7;
+/// field.id = FieldId::from(7);
 /// let stamped = stamp_field_id(&arrow, &[field]);
 /// assert_eq!(stamped.metadata()[LANCE_FIELD_ID_KEY], "7");
 /// # Ok::<(), lance_core::Error>(())
@@ -81,9 +81,9 @@ pub fn stamp_field_id(field: &ArrowField, among: &[Field]) -> ArrowField {
         return field.clone();
     };
     let field = match source.id {
-        id if id >= 0 => {
+        id if id.get() >= 0 => {
             let mut metadata = field.metadata().clone();
-            metadata.insert(LANCE_FIELD_ID_KEY.to_string(), id.to_string());
+            metadata.insert(LANCE_FIELD_ID_KEY.to_string(), id.get().to_string());
             field.clone().with_metadata(metadata)
         }
         _ => field.clone(),
@@ -198,9 +198,9 @@ pub enum OnTypeMismatch {
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct Field {
     pub name: String,
-    pub id: i32,
+    pub id: FieldId,
     // TODO: Find way to move these next three fields to private
-    pub parent_id: i32,
+    pub parent_id: FieldId,
     pub logical_type: LogicalType,
     pub metadata: HashMap<String, String>,
     pub encoding: Option<Encoding>,
@@ -899,7 +899,11 @@ impl Field {
     ///
     /// If the ids are `[2]`, then this will include the parent `0` and the
     /// child `3`.
-    pub(crate) fn project_by_ids(&self, ids: &[i32], include_all_children: bool) -> Option<Self> {
+    pub(crate) fn project_by_ids(
+        &self,
+        ids: &[FieldId],
+        include_all_children: bool,
+    ) -> Option<Self> {
         let children = self
             .children
             .iter()
@@ -1054,7 +1058,7 @@ impl Field {
 
         if self.is_blob() != other.is_blob() {
             if ignore_types {
-                return Ok(if self.id >= 0 {
+                return Ok(if self.id.get() >= 0 {
                     self.clone()
                 } else {
                     other.clone()
@@ -1067,7 +1071,7 @@ impl Field {
         }
 
         if self.is_compatible_blob_projection(other) {
-            return Ok(if self.id >= 0 {
+            return Ok(if self.id.get() >= 0 {
                 self.clone()
             } else {
                 other.clone()
@@ -1121,7 +1125,11 @@ impl Field {
             }
             let f = Self {
                 name: self.name.clone(),
-                id: if self.id >= 0 { self.id } else { other.id },
+                id: if self.id.get() >= 0 {
+                    self.id
+                } else {
+                    other.id
+                },
                 parent_id: self.parent_id,
                 logical_type: self.logical_type.clone(),
                 metadata: self.metadata.clone(),
@@ -1142,7 +1150,7 @@ impl Field {
             )));
         }
 
-        Ok(if self.id >= 0 {
+        Ok(if self.id.get() >= 0 {
             self.clone()
         } else {
             other.clone()
@@ -1236,10 +1244,14 @@ impl Field {
     }
 
     // Get the max field id of itself and all children.
-    pub(super) fn max_id(&self) -> i32 {
+    pub(super) fn max_id(&self) -> FieldId {
         max(
             self.id,
-            self.children.iter().map(|c| c.max_id()).max().unwrap_or(-1),
+            self.children
+                .iter()
+                .map(|c| c.max_id())
+                .max()
+                .unwrap_or(FieldId::UNASSIGNED),
         )
     }
 
@@ -1250,10 +1262,10 @@ impl Field {
     /// Panics when the next candidate ID does not fit into `i32` (i.e. the ID
     /// space is exhausted). Callers that persist the result should prefer
     /// [`Self::try_set_id`], which reports the same condition as an error.
-    pub fn set_id(&mut self, parent_id: i32, id_seed: &mut i32) {
+    pub fn set_id(&mut self, parent_id: FieldId, id_seed: &mut i32) {
         self.parent_id = parent_id;
-        if self.id < 0 {
-            self.id = *id_seed;
+        if self.id.get() < 0 {
+            self.id = FieldId::from(*id_seed);
             *id_seed = id_seed
                 .checked_add(1)
                 .expect("field ID space is exhausted while assigning IDs");
@@ -1268,14 +1280,14 @@ impl Field {
     /// Callers that persist the result should prefer this method over [`Self::set_id`].
     /// The `i64` seed represents the next candidate ID so `i32::MAX + 1` can be
     /// reported as an error instead of wrapping.
-    pub fn try_set_id(&mut self, parent_id: i32, id_seed: &mut i64) -> Result<()> {
+    pub fn try_set_id(&mut self, parent_id: FieldId, id_seed: &mut i64) -> Result<()> {
         self.parent_id = parent_id;
-        if self.id < 0 {
-            self.id = i32::try_from(*id_seed).map_err(|_| {
+        if self.id.get() < 0 {
+            self.id = FieldId::from(i32::try_from(*id_seed).map_err(|_| {
                 Error::invalid_input(
                     "No further field ID can be allocated because IDs are exhausted",
                 )
-            })?;
+            })?);
             *id_seed += 1;
         }
         for child in &mut self.children {
@@ -1286,11 +1298,11 @@ impl Field {
 
     /// Recursively reset field ID for this field and all its children.
     pub(super) fn reset_id(&mut self) {
-        self.id = -1;
+        self.id = FieldId::UNASSIGNED;
         self.children.iter_mut().for_each(Self::reset_id);
     }
 
-    pub fn field_by_id_mut(&mut self, id: impl Into<i32>) -> Option<&mut Self> {
+    pub fn field_by_id_mut(&mut self, id: impl Into<FieldId>) -> Option<&mut Self> {
         let id = id.into();
         for child in self.children.as_mut_slice() {
             if child.id == id {
@@ -1303,7 +1315,7 @@ impl Field {
         None
     }
 
-    pub fn field_by_id(&self, id: impl Into<i32>) -> Option<&Self> {
+    pub fn field_by_id(&self, id: impl Into<FieldId>) -> Option<&Self> {
         let id = id.into();
         for child in self.children.as_slice() {
             if child.id == id {
@@ -1317,7 +1329,7 @@ impl Field {
     }
 
     // Find any nested child with a specific field id
-    pub(super) fn mut_field_by_id(&mut self, id: impl Into<i32>) -> Option<&mut Self> {
+    pub(super) fn mut_field_by_id(&mut self, id: impl Into<FieldId>) -> Option<&mut Self> {
         let id = id.into();
         for child in self.children.as_mut_slice() {
             if child.id == id {
@@ -1474,8 +1486,8 @@ impl TryFrom<&ArrowField> for Field {
         };
 
         Ok(Self {
-            id,
-            parent_id: -1,
+            id: FieldId::from(id),
+            parent_id: FieldId::UNASSIGNED,
             name: field.name().clone(),
             logical_type,
             encoding: match field.data_type() {
@@ -1644,7 +1656,7 @@ mod tests {
             ArrowField::new("a", DataType::Int32, false).with_metadata(metadata.clone());
         let field = Field::try_from(&arrow_field).unwrap();
 
-        assert_eq!(field.id, 42);
+        assert_eq!(field.id, FieldId::from(42));
         assert!(!field.metadata.contains_key(LANCE_FIELD_ID_KEY));
         assert_eq!(
             field.metadata.get("custom").map(String::as_str),
@@ -1657,8 +1669,8 @@ mod tests {
         let value = ArrowField::new("value", DataType::Int32, false);
         let source = ArrowField::new_struct("parent", vec![value.clone()], false);
         let mut source = Field::try_from(&source).unwrap();
-        source.id = 7;
-        source.children[0].id = 9;
+        source.id = FieldId::from(7);
+        source.children[0].id = FieldId::from(9);
 
         let extra = ArrowField::new("extra", DataType::Utf8, true);
         let mut metadata = HashMap::from([("custom".to_string(), "kept".to_string())]);
@@ -2130,7 +2142,7 @@ mod tests {
             .try_into()
             .unwrap();
         let mut seed = 0;
-        expected.set_id(-1, &mut seed);
+        expected.set_id(FieldId::UNASSIGNED, &mut seed);
 
         let no_id: Field = ArrowField::new("a", DataType::UInt32, true)
             .try_into()
@@ -2304,7 +2316,7 @@ mod tests {
             .try_into()
             .unwrap();
         let mut seed = 0;
-        expected.set_id(-1, &mut seed);
+        expected.set_id(FieldId::UNASSIGNED, &mut seed);
 
         let no_id: Field = ArrowField::new("a", DataType::UInt32, true)
             .try_into()
@@ -2502,7 +2514,7 @@ mod tests {
         .try_into()
         .unwrap();
         let mut next_id = 0;
-        blob.set_id(-1, &mut next_id);
+        blob.set_id(FieldId::UNASSIGNED, &mut next_id);
 
         let schema = Arc::new(crate::datatypes::Schema {
             fields: vec![blob],
@@ -2515,7 +2527,7 @@ mod tests {
             descriptor_schema.fields[0]
                 .children
                 .iter()
-                .all(|child| child.id == -1)
+                .all(|child| child.id == FieldId::UNASSIGNED)
         );
 
         let projected = Projection::full(Arc::new(descriptor_schema)).to_bare_schema();
@@ -2529,6 +2541,6 @@ mod tests {
             .try_into()
             .unwrap();
         let mut seed = i32::MAX;
-        field.set_id(-1, &mut seed);
+        field.set_id(FieldId::UNASSIGNED, &mut seed);
     }
 }

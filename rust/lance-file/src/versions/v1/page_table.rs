@@ -8,7 +8,7 @@ use lance_core::deepsize::DeepSizeOf;
 use std::collections::BTreeMap;
 use tokio::io::AsyncWriteExt;
 
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 use lance_io::traits::{Reader, Writer};
 
 use super::encoding::plain::PlainDecoder;
@@ -53,10 +53,12 @@ impl PageTable {
     pub async fn load(
         reader: &dyn Reader,
         position: usize,
-        min_field_id: i32,
-        max_field_id: i32,
+        min_field_id: FieldId,
+        max_field_id: FieldId,
         num_batches: i32,
     ) -> Result<Self> {
+        let min_field_id = min_field_id.get();
+        let max_field_id = max_field_id.get();
         if max_field_id < min_field_id {
             return Err(Error::internal(format!(
                 "max_field_id {} is less than min_field_id {}",
@@ -113,7 +115,8 @@ impl PageTable {
     /// Any (field_id, batch_id) combinations that are not present in the page table
     /// will be written as (0, 0) to indicate an empty page. This includes any
     /// holes in the field ids as well as struct fields which have no data pages.
-    pub async fn write(&self, writer: &mut dyn Writer, min_field_id: i32) -> Result<usize> {
+    pub async fn write(&self, writer: &mut dyn Writer, min_field_id: FieldId) -> Result<usize> {
+        let min_field_id = min_field_id.get();
         if self.pages.is_empty() {
             return Err(Error::invalid_input_source("empty page table".into()));
         }
@@ -141,7 +144,7 @@ impl PageTable {
             Int64Builder::with_capacity(field_ids.clone().count() * num_batches as usize);
         for field_id in field_ids {
             for batch in 0..num_batches {
-                if let Some(page_info) = self.get(field_id, batch) {
+                if let Some(page_info) = self.get(FieldId::from(field_id), batch) {
                     builder.append_value(page_info.position as i64);
                     builder.append_value(page_info.length as i64);
                 } else {
@@ -158,16 +161,16 @@ impl PageTable {
     }
 
     /// Set page lookup info for a page identified by `(column, batch)` pair.
-    pub fn set(&mut self, field_id: i32, batch: i32, page_info: PageInfo) {
+    pub fn set(&mut self, field_id: FieldId, batch: i32, page_info: PageInfo) {
         self.pages
-            .entry(field_id)
+            .entry(field_id.get())
             .or_default()
             .insert(batch, page_info);
     }
 
-    pub fn get(&self, field_id: i32, batch: i32) -> Option<&PageInfo> {
+    pub fn get(&self, field_id: FieldId, batch: i32) -> Option<&PageInfo> {
         self.pages
-            .get(&field_id)
+            .get(&field_id.get())
             .and_then(|c_map| c_map.get(&batch))
     }
 }
@@ -185,9 +188,9 @@ mod tests {
     fn test_set_page_info() {
         let mut page_table = PageTable::default();
         let page_info = PageInfo::new(1, 2);
-        page_table.set(10, 20, page_info.clone());
+        page_table.set(FieldId::from(10), 20, page_info.clone());
 
-        let actual = page_table.get(10, 20).unwrap();
+        let actual = page_table.get(FieldId::from(10), 20).unwrap();
         assert_eq!(actual, &page_info);
     }
 
@@ -197,20 +200,20 @@ mod tests {
         let page_info = PageInfo::new(1, 2);
 
         // Add fields 10..14, 4 batches with some missing
-        page_table.set(10, 2, page_info.clone());
-        page_table.set(11, 1, page_info.clone());
+        page_table.set(FieldId::from(10), 2, page_info.clone());
+        page_table.set(FieldId::from(11), 1, page_info.clone());
         // A hole at 12
-        page_table.set(13, 0, page_info.clone());
-        page_table.set(13, 1, page_info.clone());
-        page_table.set(13, 2, page_info.clone());
-        page_table.set(13, 3, page_info.clone());
+        page_table.set(FieldId::from(13), 0, page_info.clone());
+        page_table.set(FieldId::from(13), 1, page_info.clone());
+        page_table.set(FieldId::from(13), 2, page_info.clone());
+        page_table.set(FieldId::from(13), 3, page_info.clone());
 
         let path = TempStdFile::default();
 
         // The first field_id with entries is 10, but if it's inside of a struct
         // the struct itself needs to be included in the page table. We use 9
         // here to represent the struct.
-        let starting_field_id = 9;
+        let starting_field_id = FieldId::from(9);
 
         let mut writer = tokio::fs::File::create(&path).await.unwrap();
         let pos = page_table
@@ -226,7 +229,7 @@ mod tests {
             reader.as_ref(),
             pos,
             starting_field_id, // First field id is 10, but we want to start at 9
-            13,                // Last field id is 13
+            FieldId::from(13), // Last field id is 13
             4,                 // 4 batches
         )
         .await
@@ -252,7 +255,7 @@ mod tests {
             (12, 3),
         ];
         for (field_id, batch) in expected_default_pages.iter() {
-            expected.set(*field_id, *batch, default_page_info.clone());
+            expected.set(FieldId::from(*field_id), *batch, default_page_info.clone());
         }
 
         assert_eq!(expected, actual);
@@ -266,18 +269,18 @@ mod tests {
 
         // Returns an error if the page table is empty
         let mut writer = tokio::fs::File::create(&path).await.unwrap();
-        let res = page_table.write(&mut writer, 1).await;
+        let res = page_table.write(&mut writer, FieldId::from(1)).await;
         assert!(res.is_err());
         assert!(
             matches!(res.unwrap_err(), Error::InvalidInput { source, .. } if source.to_string().contains("empty page table"))
         );
 
         let page_info = PageInfo::new(1, 2);
-        page_table.set(0, 0, page_info.clone());
+        page_table.set(FieldId::from(0), 0, page_info.clone());
 
         // Returns an error if passing a min_field_id higher than the lowest field_id
         let mut writer = tokio::fs::File::create(&path).await.unwrap();
-        let res = page_table.write(&mut writer, 1).await;
+        let res = page_table.write(&mut writer, FieldId::from(1)).await;
         assert!(res.is_err());
         assert!(
             matches!(res.unwrap_err(), Error::InvalidInput { source, .. } 
@@ -285,21 +288,26 @@ mod tests {
         );
 
         let mut writer = tokio::fs::File::create(&path).await.unwrap();
-        let pos = page_table.write(&mut writer, 0).await.unwrap();
+        let pos = page_table
+            .write(&mut writer, FieldId::from(0))
+            .await
+            .unwrap();
 
         let reader = LocalObjectReader::open_local_path(&path, 1024, None)
             .await
             .unwrap();
 
         // Returns an error if max_field_id is less than min_field_id
-        let res = PageTable::load(reader.as_ref(), pos, 1, 0, 1).await;
+        let res =
+            PageTable::load(reader.as_ref(), pos, FieldId::from(1), FieldId::from(0), 1).await;
         assert!(res.is_err());
         assert!(matches!(res.unwrap_err(), Error::Internal { message, .. }
                 if message.contains("max_field_id 0 is less than min_field_id 1")));
 
         // Returns an error if num_batches is negative instead of treating it as
         // a huge allocation.
-        let res = PageTable::load(reader.as_ref(), pos, 0, 0, -1).await;
+        let res =
+            PageTable::load(reader.as_ref(), pos, FieldId::from(0), FieldId::from(0), -1).await;
         assert!(res.is_err());
         assert!(
             matches!(res.unwrap_err(), Error::InvalidInput { source, .. }

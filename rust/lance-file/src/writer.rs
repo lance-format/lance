@@ -5,7 +5,10 @@ use std::{num::NonZero, sync::Arc};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{
+    Error, Result,
+    datatypes::{FieldId, Schema},
+};
 use lance_encoding::decoder::{ColumnInfo, PageEncoding};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -540,7 +543,7 @@ impl FileWriter {
     }
 
     /// Return the field-id to physical-column mapping.
-    pub fn field_id_to_column_indices(&self) -> &[(u32, u32)] {
+    pub fn field_id_to_column_indices(&self) -> &[(FieldId, u32)] {
         match self {
             Self::V2_0(writer) => writer.field_id_to_column_indices(),
             Self::V2_1(writer) => writer.field_id_to_column_indices(),

@@ -26,7 +26,7 @@ use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
-use lance_core::datatypes::{Projectable, Schema};
+use lance_core::datatypes::{FieldId, Projectable, Schema};
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
 use lance_io::utils::read_struct;
@@ -84,7 +84,7 @@ pub struct Manifest {
 
     /// The highest field ID allocated since non-reusable field identity was activated.
     /// `None` means the dataset still uses the legacy live-reference allocator.
-    pub max_allocated_field_id: Option<i32>,
+    pub max_allocated_field_id: Option<FieldId>,
 
     /// The path to the transaction file, relative to the root of the dataset
     pub transaction_file: Option<String>,
@@ -444,7 +444,10 @@ impl Manifest {
     /// Get a mutable reference to the field metadata for a specific field id
     ///
     /// Returns None if the field does not exist in the schema.
-    pub fn field_metadata_mut(&mut self, field_id: i32) -> Option<&mut HashMap<String, String>> {
+    pub fn field_metadata_mut(
+        &mut self,
+        field_id: FieldId,
+    ) -> Option<&mut HashMap<String, String>> {
         self.schema
             .field_by_id_mut(field_id)
             .map(|field| &mut field.metadata)
@@ -477,7 +480,7 @@ impl Manifest {
     )]
     pub fn replace_field_metadata(
         &mut self,
-        field_id: i32,
+        field_id: FieldId,
         new_metadata: HashMap<String, String>,
     ) -> Result<()> {
         if let Some(field) = self.schema.field_by_id_mut(field_id) {
@@ -595,13 +598,13 @@ impl Manifest {
     /// This is different than [Schema::max_field_id] because it also considers
     /// the field ids in the data files that have been dropped from the schema,
     /// including overlay files referenced by fragments.
-    pub fn max_field_id(&self) -> i32 {
+    pub fn max_field_id(&self) -> FieldId {
         self.max_allocated_field_id
             .unwrap_or_else(|| self.max_referenced_field_id())
     }
 
-    pub(crate) fn max_referenced_field_id(&self) -> i32 {
-        let schema_max_id = self.schema.max_field_id().unwrap_or(-1);
+    pub(crate) fn max_referenced_field_id(&self) -> FieldId {
+        let schema_max_id = self.schema.max_field_id().unwrap_or(FieldId::UNASSIGNED);
         let fragment_max_id = self
             .fragments
             .iter()
@@ -612,7 +615,7 @@ impl Manifest {
             })
             .copied()
             .max()
-            .unwrap_or(-1);
+            .unwrap_or(FieldId::UNASSIGNED);
         schema_max_id.max(fragment_max_id)
     }
 
@@ -1452,7 +1455,7 @@ impl TryFrom<pb::Manifest> for Manifest {
             reader_feature_flags: p.reader_feature_flags,
             writer_feature_flags: p.writer_feature_flags,
             max_fragment_id: p.max_fragment_id,
-            max_allocated_field_id: p.max_allocated_field_id,
+            max_allocated_field_id: p.max_allocated_field_id.map(FieldId::from),
             fragments,
             transaction_file: if p.transaction_file.is_empty() {
                 None
@@ -1539,7 +1542,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
         reader_feature_flags: m.reader_feature_flags,
         writer_feature_flags: m.writer_feature_flags,
         max_fragment_id: m.max_fragment_id,
-        max_allocated_field_id: m.max_allocated_field_id,
+        max_allocated_field_id: m.max_allocated_field_id.map(|id| id.get()),
         transaction_file: m.transaction_file.clone().unwrap_or_default(),
         next_row_id: m.next_row_id,
         data_format: Some(pb::manifest::DataStorageFormat {
@@ -1609,14 +1612,14 @@ impl SelfDescribingFileReader for V1FileReader {
         let mut manifest: Manifest = read_struct(reader.as_ref(), manifest_position).await?;
         populate_manifest_schema_dictionaries(&mut manifest, reader.as_ref()).await?;
         let schema = manifest.schema;
-        let max_field_id = schema.max_field_id().unwrap_or_default();
+        let max_field_id = schema.max_field_id().unwrap_or(FieldId::from(0));
         Self::try_new_from_reader(
             reader.path(),
             reader.clone(),
             Some(metadata),
             schema,
             0,
-            0,
+            FieldId::from(0),
             max_field_id,
             cache,
         )
@@ -1732,13 +1735,13 @@ mod tests {
             vec![
                 ClusteringDefinition {
                     id: 1,
-                    columns: vec![0, 1],
+                    columns: [0, 1].map(FieldId::from).to_vec(),
                     provider: "org.example.cluster".into(),
                     version: 8,
                 },
                 ClusteringDefinition {
                     id: 5,
-                    columns: vec![1],
+                    columns: vec![FieldId::from(1)],
                     provider: "org.example.other".into(),
                     version: 9,
                 },
@@ -1796,7 +1799,7 @@ mod tests {
         );
         previous.clustering = vec![ClusteringDefinition {
             id: 2,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         }];
@@ -1822,7 +1825,11 @@ mod tests {
 
         let mut fragment = Fragment::with_file_legacy(0, "base.lance", &schema, Some(10));
         fragment.overlays = vec![DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "overlay.lance",
+                [0].map(FieldId::from).to_vec(),
+                None,
+            ),
             coverage: OverlayCoverage::Shared(Arc::new(RoaringBitmap::from_iter([0_u32]))),
             committed_version: 1,
         }];
@@ -1903,7 +1910,7 @@ mod tests {
     fn missing_format_infers_exact_version_and_rejects_mixed_files() {
         let v2_0 = Fragment::new(0).with_file(
             "v2_0.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -1924,7 +1931,7 @@ mod tests {
 
         let v2_1 = Fragment::new(1).with_file(
             "v2_1.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_1,
             None,
@@ -2211,10 +2218,10 @@ mod tests {
         // Validate that max field id handles varying field ids by fragment.
         let mut field0 =
             Field::try_from(ArrowField::new("a", arrow_schema::DataType::Int64, false)).unwrap();
-        field0.set_id(-1, &mut 0);
+        field0.set_id(FieldId::UNASSIGNED, &mut 0);
         let mut field2 =
             Field::try_from(ArrowField::new("b", arrow_schema::DataType::Int64, false)).unwrap();
-        field2.set_id(-1, &mut 2);
+        field2.set_id(FieldId::UNASSIGNED, &mut 2);
 
         let schema = Schema {
             fields: vec![field0, field2],
@@ -2225,7 +2232,7 @@ mod tests {
                 id: 0,
                 files: vec![DataFile::new_legacy_from_fields(
                     "path1",
-                    vec![0, 1, 2],
+                    [0, 1, 2].map(FieldId::from).to_vec(),
                     None,
                 )],
                 overlays: vec![],
@@ -2240,8 +2247,16 @@ mod tests {
             Fragment {
                 id: 1,
                 files: vec![
-                    DataFile::new_legacy_from_fields("path2", vec![0, 1, 43], None),
-                    DataFile::new_legacy_from_fields("path3", vec![2], None),
+                    DataFile::new_legacy_from_fields(
+                        "path2",
+                        [0, 1, 43].map(FieldId::from).to_vec(),
+                        None,
+                    ),
+                    DataFile::new_legacy_from_fields(
+                        "path3",
+                        [2].map(FieldId::from).to_vec(),
+                        None,
+                    ),
                 ],
                 overlays: vec![],
                 deletion_file: None,
@@ -2261,14 +2276,14 @@ mod tests {
             HashMap::new(),
         );
 
-        assert_eq!(manifest.max_field_id(), 43);
+        assert_eq!(manifest.max_field_id(), FieldId::from(43));
     }
 
     #[test]
     fn test_max_field_id_includes_overlay_files() {
         let mut field0 =
             Field::try_from(ArrowField::new("a", arrow_schema::DataType::Int64, false)).unwrap();
-        field0.set_id(-1, &mut 0);
+        field0.set_id(FieldId::UNASSIGNED, &mut 0);
         let schema = Schema {
             fields: vec![field0],
             metadata: Default::default(),
@@ -2276,7 +2291,11 @@ mod tests {
 
         let mut fragment = Fragment {
             id: 0,
-            files: vec![DataFile::new_legacy_from_fields("path1", vec![0], None)],
+            files: vec![DataFile::new_legacy_from_fields(
+                "path1",
+                [0].map(FieldId::from).to_vec(),
+                None,
+            )],
             overlays: vec![],
             deletion_file: None,
             row_id_meta: None,
@@ -2287,7 +2306,11 @@ mod tests {
             metadata: Default::default(),
         };
         fragment.overlays = vec![DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![43], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "overlay.lance",
+                [43].map(FieldId::from).to_vec(),
+                None,
+            ),
             coverage: OverlayCoverage::Shared(Arc::new(RoaringBitmap::from_iter([0_u32]))),
             committed_version: 1,
         }];
@@ -2299,7 +2322,7 @@ mod tests {
             HashMap::new(),
         );
 
-        assert_eq!(manifest.max_field_id(), 43);
+        assert_eq!(manifest.max_field_id(), FieldId::from(43));
     }
 
     #[test]
@@ -2312,7 +2335,7 @@ mod tests {
         let mut fragment = Fragment::new(0);
         fragment.files.push(DataFile::new(
             "ab.lance",
-            vec![0, 1],
+            [0, 1].map(FieldId::from).to_vec(),
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -2326,24 +2349,24 @@ mod tests {
         );
         manifest.activate_non_reusable_field_ids();
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
-        assert_eq!(manifest.max_allocated_field_id, Some(1));
+        assert_eq!(manifest.max_allocated_field_id, Some(FieldId::from(1)));
 
         manifest.schema.fields.pop();
         let file = &mut Arc::make_mut(&mut manifest.fragments)[0].files[0];
         Arc::make_mut(&mut file.fields)[1] = TOMBSTONE_FIELD_ID;
         manifest.update_max_field_id();
 
-        assert_eq!(manifest.max_referenced_field_id(), 0);
-        assert_eq!(manifest.max_field_id(), 1);
+        assert_eq!(manifest.max_referenced_field_id(), FieldId::from(0));
+        assert_eq!(manifest.max_field_id(), FieldId::from(1));
 
         let encoded = manifest.serialized();
         let mut recovered =
             Manifest::try_from(pb::Manifest::decode(encoded.as_slice()).unwrap()).unwrap();
-        assert_eq!(recovered.max_allocated_field_id, Some(1));
-        assert_eq!(recovered.max_field_id(), 1);
+        assert_eq!(recovered.max_allocated_field_id, Some(FieldId::from(1)));
+        assert_eq!(recovered.max_field_id(), FieldId::from(1));
         assert_eq!(
             recovered.fragments[0].files[0].fields.as_ref(),
-            &[0, TOMBSTONE_FIELD_ID]
+            &[FieldId::from(0), TOMBSTONE_FIELD_ID]
         );
         assert_eq!(
             recovered.fragments[0].files[0].column_indices.as_ref(),
@@ -2366,9 +2389,9 @@ mod tests {
             .schema
             .try_set_field_id(Some(max_field_id))
             .unwrap();
-        assert_eq!(recovered.schema.field("c").unwrap().id, 2);
+        assert_eq!(recovered.schema.field("c").unwrap().id, FieldId::from(2));
         recovered.update_max_field_id();
-        assert_eq!(recovered.max_allocated_field_id, Some(2));
+        assert_eq!(recovered.max_allocated_field_id, Some(FieldId::from(2)));
     }
 
     #[test]
@@ -2385,7 +2408,7 @@ mod tests {
             DataStorageFormat::default(),
             HashMap::new(),
         );
-        manifest.max_allocated_field_id = Some(41);
+        manifest.max_allocated_field_id = Some(FieldId::from(41));
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
 
         let cloned = manifest.shallow_clone(
@@ -2396,7 +2419,7 @@ mod tests {
             String::new(),
         );
 
-        assert_eq!(cloned.max_allocated_field_id, Some(41));
+        assert_eq!(cloned.max_allocated_field_id, Some(FieldId::from(41)));
         assert_eq!(cloned.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS, 0);
         assert_ne!(cloned.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS, 0);
     }
@@ -2573,7 +2596,7 @@ mod tests {
         let mut fragment_with_deletion = Fragment::new(0)
             .with_file(
                 "data_with_deletion.lance",
-                vec![0, 1],
+                [0, 1].map(FieldId::from).to_vec(),
                 vec![0, 1],
                 stable_file_version(),
                 NonZero::new(1000),

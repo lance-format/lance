@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 use super::plugin::{FlushContext, FlushOutcome, MemIndex, MemIndexBuildContext, MemIndexPlugin};
 use super::query::{MemMatches, MemQuery, SearchContext};
+use lance_core::datatypes::FieldId;
 use lance_index::IndexType;
 use lance_index::pbold;
 use lance_index::scalar::InvertedIndexParams;
@@ -429,7 +430,7 @@ fn fts_index_metadata_with_details(
 
     IndexMetadata {
         uuid: Uuid::new_v4(),
-        fields: vec![2],
+        fields: vec![FieldId::from(2)],
         covering_fields: vec![],
         name: "desc_idx".to_string(),
         dataset_version: 1,
@@ -522,7 +523,7 @@ fn id_name_vector_batch(rows: &[(i32, &str)]) -> RecordBatch {
 #[test]
 fn pk_newest_visible_single_column() {
     let mut store = IndexStore::new();
-    store.enable_pk_index(&[("id".to_string(), 0)]);
+    store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
     // id=1 at positions 0 and 2 (an update), id=2 at position 1.
     store.insert(&id_batch(&[1, 2]), 0).unwrap();
     store.insert(&id_batch(&[1]), 2).unwrap();
@@ -547,7 +548,7 @@ fn pk_vector_store() -> IndexStore {
         64,
         8,
     );
-    store.enable_pk_index(&[("id".to_string(), 0)]);
+    store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
     store
 }
 
@@ -577,14 +578,14 @@ fn enable_pk_index_after_search_rows_panics() {
     );
     store.insert(&id_vector_batch(&[1, 2]), 0).unwrap();
 
-    store.enable_pk_index(&[("id".to_string(), 0)]);
+    store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
 }
 
 /// Rewrites are recorded with no search index present.
 #[test]
 fn pk_has_overrides_tracks_rewrites_without_a_search_index() {
     let mut store = IndexStore::new();
-    store.enable_pk_index(&[("id".to_string(), 0)]);
+    store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
 
     store.insert(&id_batch(&[1, 2]), 0).unwrap();
     assert!(!store.pk_has_overrides());
@@ -595,7 +596,7 @@ fn pk_has_overrides_tracks_rewrites_without_a_search_index() {
 #[test]
 fn pk_has_overrides_tracks_fts_rewrites() {
     let mut store = IndexStore::new();
-    store.enable_pk_index(&[("id".to_string(), 0)]);
+    store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
     store.add_fts("text_fts".to_string(), 1, "text".to_string());
 
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -620,7 +621,10 @@ fn pk_has_overrides_tracks_fts_rewrites() {
 #[test]
 fn pk_newest_visible_composite_seeks_encoded_tuple() {
     let mut store = IndexStore::new();
-    store.enable_pk_index(&[("id".to_string(), 0), ("name".to_string(), 1)]);
+    store.enable_pk_index(&[
+        ("id".to_string(), FieldId::from(0)),
+        ("name".to_string(), FieldId::from(1)),
+    ]);
     // Rows: (1,"a")@0, (1,"b")@1, (1,"a")@2 — an update of (1,"a").
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("id", DataType::Int32, false),
@@ -664,7 +668,10 @@ fn pk_has_overrides_tracks_composite_rewrites() {
         64,
         8,
     );
-    store.enable_pk_index(&[("id".to_string(), 0), ("name".to_string(), 1)]);
+    store.enable_pk_index(&[
+        ("id".to_string(), FieldId::from(0)),
+        ("name".to_string(), FieldId::from(1)),
+    ]);
     let first = id_name_vector_batch(&[(1, "a"), (1, "b")]);
     store.insert(&first, 0).unwrap();
     assert!(!store.pk_has_overrides());
@@ -1087,7 +1094,7 @@ fn test_validate_nested_fts_index_config() {
         .document_granularity(lance_index::scalar::inverted::DocumentGranularity::ListElement);
     let config = MemIndexSpec::fts_with_params(
         "idx",
-        resolved.final_field_id,
+        resolved.final_field_id.get(),
         "groups.docs.content",
         params.clone(),
     );
@@ -1095,7 +1102,7 @@ fn test_validate_nested_fts_index_config() {
 
     let wrong_field_id = MemIndexSpec::fts_with_params(
         "idx",
-        resolved.final_field_id + 1,
+        resolved.final_field_id.get() + 1,
         "groups.docs.content",
         params,
     );
@@ -1271,7 +1278,7 @@ fn a_stand_in_search_index_still_tracks_primary_key_rewrites() {
         lance_linalg::distance::DistanceType::L2,
     ));
     let mut store = IndexStore::from_specs(&[spec], &schema, 64, 8).unwrap();
-    store.enable_pk_index(&[("id".to_string(), 0)]);
+    store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
 
     store.insert(&id_vector_batch(&[1, 2]), 0).unwrap();
     assert!(!store.pk_has_overrides());
@@ -1360,7 +1367,7 @@ fn validate_index_specs_refuses_a_name_used_twice() {
 #[test]
 fn a_spec_whose_columns_and_field_ids_differ_in_count_is_refused() {
     let mut spec = MemIndexSpec::for_plugin("idx", 0, "id", Arc::new(StubPlugin("StubDetails")));
-    spec.field_ids.push(1);
+    spec.field_ids.push(FieldId::from(1));
     let schema = test_lance_schema();
     for error in [
         spec.validate(&schema).unwrap_err(),
@@ -1379,7 +1386,10 @@ fn a_spec_whose_columns_and_field_ids_differ_in_count_is_refused() {
 #[test]
 fn a_composite_key_column_missing_from_a_batch_fails_the_insert() {
     let mut store = IndexStore::new();
-    store.enable_pk_index(&[("id".to_string(), 0), ("name".to_string(), 1)]);
+    store.enable_pk_index(&[
+        ("id".to_string(), FieldId::from(0)),
+        ("name".to_string(), FieldId::from(1)),
+    ]);
     let error = store.insert(&id_batch(&[1]), 0).unwrap_err();
     assert!(
         error
@@ -1415,7 +1425,7 @@ fn a_shared_key_index_tracks_rewrites_through_a_fresh_capability() {
         8,
     )
     .unwrap();
-    store.enable_pk_index(&[("id".to_string(), 0)]);
+    store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
     store.insert(&id_batch(&[1, 2]), 0).unwrap();
     store.insert(&id_batch(&[2]), 2).unwrap();
     assert_eq!(
@@ -1434,7 +1444,7 @@ fn the_key_index_is_shared_or_owned() {
     let mut shared = IndexStore::new();
     shared.add_btree("id_idx".to_string(), 0, "id".to_string());
     shared.add_btree("name_idx".to_string(), 1, "name".to_string());
-    shared.enable_pk_index(&[("id".to_string(), 0)]);
+    shared.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
     shared
         .insert(&id_name_vector_batch(&[(1, "a"), (2, "b"), (3, "c")]), 0)
         .unwrap();
@@ -1447,7 +1457,7 @@ fn the_key_index_is_shared_or_owned() {
     assert_eq!(shared.get_btree("name_idx").unwrap().len(), 3);
 
     let mut owned = IndexStore::new();
-    owned.enable_pk_index(&[("id".to_string(), 0)]);
+    owned.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
     owned.insert(&id_batch(&[1, 2, 3]), 0).unwrap();
     assert!(owned.is_empty());
     assert!(owned.resident_bytes() > 0, "the owned key index is counted");
@@ -1474,7 +1484,7 @@ fn the_key_index_is_shared_or_owned() {
         8,
     )
     .unwrap();
-    beside.enable_pk_index(&[("id".to_string(), 0)]);
+    beside.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
     beside.insert(&id_batch(&[1, 2, 2]), 0).unwrap();
     assert!(beside.pk_has_overrides());
     assert!(beside.resident_bytes() > beside.get_index("id_idx").unwrap().resident_bytes());
@@ -1491,7 +1501,10 @@ fn a_key_lookup_of_the_wrong_arity_finds_nothing(
     #[case] arity: usize,
 ) {
     let mut store = IndexStore::new();
-    let key: Vec<(String, i32)> = key.iter().map(|(c, id)| (c.to_string(), *id)).collect();
+    let key: Vec<(String, FieldId)> = key
+        .iter()
+        .map(|(c, id)| (c.to_string(), FieldId::from(*id)))
+        .collect();
     store.enable_pk_index(&key);
     store.insert(&id_name_vector_batch(&[(1, "a")]), 0).unwrap();
     let values = vec![ScalarValue::Int32(Some(1)); arity];
@@ -1624,7 +1637,10 @@ fn a_panicking_index_fails_the_write() {
 fn an_owned_key_index_takes_every_row(#[case] key: &[(&str, i32)], #[case] rows: usize) {
     let mut store = IndexStore::new();
     store.add_btree("name_idx".to_string(), 1, "name".to_string());
-    let key: Vec<(String, i32)> = key.iter().map(|(c, id)| (c.to_string(), *id)).collect();
+    let key: Vec<(String, FieldId)> = key
+        .iter()
+        .map(|(c, id)| (c.to_string(), FieldId::from(*id)))
+        .collect();
     store.enable_pk_index(&key);
 
     let batches = three_batches(rows);

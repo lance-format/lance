@@ -486,7 +486,7 @@ impl GenericWriter for V2WriterAdapter {
             .writer
             .field_id_to_column_indices()
             .iter()
-            .map(|(field_id, _)| *field_id as i32)
+            .map(|(field_id, _)| *field_id)
             .collect::<Vec<_>>();
         let column_indices = self
             .writer

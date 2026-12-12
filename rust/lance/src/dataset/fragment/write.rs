@@ -90,6 +90,7 @@ impl<'a> FragmentCreateBuilder<'a> {
 
 #[cfg(test)]
 mod tests {
+    use lance_core::datatypes::FieldId;
     use std::sync::Arc;
 
     use arrow_array::cast::AsArray;
@@ -260,7 +261,10 @@ mod tests {
         assert_eq!(fragment.id, 0);
         assert_eq!(fragment.deletion_file, None);
         assert_eq!(fragment.files.len(), 1);
-        assert_eq!(fragment.files[0].fields.as_ref(), &[0, 1]);
+        assert_eq!(
+            fragment.files[0].fields.as_ref(),
+            &[FieldId::from(0), FieldId::from(1)]
+        );
     }
 
     /// Blob v1 input written at 2.2 is stored as Blob v2, as `Dataset::write`
@@ -364,8 +368,8 @@ mod tests {
 
         let arrow_schema = data.schema();
         let mut custom_schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
-        custom_schema.mut_field_by_id(0).unwrap().id = 3;
-        custom_schema.mut_field_by_id(1).unwrap().id = 1;
+        custom_schema.mut_field_by_id(0).unwrap().id = FieldId::from(3);
+        custom_schema.mut_field_by_id(1).unwrap().id = FieldId::from(1);
 
         let tmp_dir = TempStrDir::default();
         let fragment = FragmentCreateBuilder::new(&tmp_dir)
@@ -377,7 +381,10 @@ mod tests {
         assert_eq!(fragment.id, 42);
         assert_eq!(fragment.deletion_file, None);
         assert_eq!(fragment.files.len(), 1);
-        assert_eq!(fragment.files[0].fields.as_ref(), &[3, 1]);
+        assert_eq!(
+            fragment.files[0].fields.as_ref(),
+            &[FieldId::from(3), FieldId::from(1)]
+        );
         assert_eq!(fragment.files[0].column_indices.as_ref(), &[0, 1]);
     }
 
@@ -595,7 +602,7 @@ mod tests {
         // Drop a column so the surviving field id is non-trivial (!= 0).
         dataset.drop_columns(&["a"]).await.unwrap();
         let field_id = dataset.schema().field("b").unwrap().id;
-        assert_ne!(field_id, 0);
+        assert_ne!(field_id, FieldId::from(0));
 
         let append_batch = record_batch!(("b", Utf8, ["d", "e"])).unwrap();
         let append_data =
@@ -677,7 +684,10 @@ mod tests {
         assert_eq!(fragments.len(), 1);
         assert_eq!(fragments[0].deletion_file, None);
         assert_eq!(fragments[0].files.len(), 1);
-        assert_eq!(fragments[0].files[0].fields.as_ref(), &[0, 1]);
+        assert_eq!(
+            fragments[0].files[0].fields.as_ref(),
+            &[FieldId::from(0), FieldId::from(1)]
+        );
     }
 
     #[tokio::test]

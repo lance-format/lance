@@ -1232,13 +1232,13 @@ async fn test_scan_miniblock_dictionary_out_of_line_bitpacking_does_not_panic() 
         .await
         .unwrap();
 
-    let field_id = dataset.schema().field("d").unwrap().id as u32;
+    let field_id = dataset.schema().field("d").unwrap().id;
     let fragment = dataset.get_fragment(0).unwrap();
     let data_file = fragment.data_file_for_field(field_id).unwrap();
     let field_pos = data_file
         .fields
         .iter()
-        .position(|id| *id == field_id as i32)
+        .position(|id| *id == field_id)
         .unwrap();
     let column_idx = data_file.column_indices[field_pos] as usize;
 
@@ -2733,7 +2733,7 @@ async fn test_element_index_overlay_optimize(#[values(false, true)] enable_stabl
         dataset,
         "det_overlay",
         1,
-        &[field_id],
+        &[field_id.get()],
         lance_table::format::overlay::OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([
             0,
         ])),

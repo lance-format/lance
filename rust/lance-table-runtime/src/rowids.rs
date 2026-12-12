@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use futures::{StreamExt, TryFutureExt, TryStreamExt};
 use lance_core::cache::LanceCache;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_table::format::{
@@ -168,7 +169,7 @@ impl RowVersionKind {
     }
 
     /// The reserved field id of the hidden column a spilled sequence lives in.
-    pub fn field_id(self) -> i32 {
+    pub fn field_id(self) -> FieldId {
         match self {
             Self::CreatedAt => ROW_CREATED_AT_VERSION_FIELD_ID,
             Self::LastUpdatedAt => ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,

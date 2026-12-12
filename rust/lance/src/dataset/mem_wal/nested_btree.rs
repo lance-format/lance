@@ -10,7 +10,7 @@ use datafusion::logical_expr::expr::{BinaryExpr, Case};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion_functions::core::expr_fn::get_field;
-use lance_core::datatypes::{Schema, format_field_path};
+use lance_core::datatypes::{FieldId, Schema, format_field_path};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::IndexMetadata;
@@ -24,7 +24,7 @@ use crate::index::DatasetIndexExt;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NestedBTree {
     pub name: String,
-    ancestry: Vec<(String, i32)>,
+    ancestry: Vec<(String, FieldId)>,
     leaf_type: DataType,
     path: String,
 }
@@ -61,7 +61,7 @@ impl NestedBTree {
 
     /// A plain scalar BTree only. Its keyed field and any covering fields
     /// are separate in the index metadata.
-    pub fn index_field(index: &IndexMetadata) -> Option<i32> {
+    pub fn index_field(index: &IndexMetadata) -> Option<FieldId> {
         let [id] = index.keyed_fields() else {
             return None;
         };
@@ -71,7 +71,7 @@ impl NestedBTree {
         .then_some(*id)
     }
 
-    pub fn resolve(name: &str, schema: &Schema, id: i32) -> Option<Self> {
+    pub fn resolve(name: &str, schema: &Schema, id: FieldId) -> Option<Self> {
         let ancestry = schema.field_ancestry_by_id(id)?;
         let (leaf, parents) = ancestry.split_last()?;
         if parents.is_empty() || !parents.iter().all(|field| field.logical_type.is_struct()) {
@@ -109,7 +109,7 @@ impl NestedBTree {
         })
     }
 
-    pub fn field_id(&self) -> i32 {
+    pub fn field_id(&self) -> FieldId {
         self.ancestry[self.ancestry.len() - 1].1
     }
 
@@ -234,7 +234,7 @@ impl NestedBTree {
         let [(root_name, root_id), children @ ..] = self.ancestry.as_slice() else {
             unreachable!("a nested BTree has a root field");
         };
-        let missing = |field: &str, id: i32| {
+        let missing = |field: &str, id: FieldId| {
             Error::internal(format!(
                 "BTree '{}' could not read '{field}' (field id {id}) from the memtable batch",
                 self.name
@@ -243,7 +243,7 @@ impl NestedBTree {
         let schema = batch.schema();
         let (index, _) = schema
             .column_with_name(root_name)
-            .filter(|(_, field)| field_id_of(field) == Some(*root_id))
+            .filter(|(_, field)| field_id_of(field) == Some(root_id.get()))
             .ok_or_else(|| missing(root_name, *root_id))?;
         let mut array = batch.column(index);
         let mut nulls = None;
@@ -256,7 +256,7 @@ impl NestedBTree {
             let (index, _) = parent
                 .fields()
                 .find(name)
-                .filter(|(_, field)| field_id_of(field) == Some(*id))
+                .filter(|(_, field)| field_id_of(field) == Some(id.get()))
                 .ok_or_else(|| missing(name, *id))?;
             array = parent.column(index);
         }

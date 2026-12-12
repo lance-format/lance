@@ -13,7 +13,7 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::future::{BoxFuture, join_all};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::Error;
-use lance_core::datatypes::{Field, LANCE_UNENFORCED_PRIMARY_KEY, Schema};
+use lance_core::datatypes::{Field, FieldId, LANCE_UNENFORCED_PRIMARY_KEY, Schema};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_index::scalar::ScalarIndexParams;
@@ -1058,7 +1058,7 @@ async fn raw_arrow_project_retry_preserves_identity_and_metadata() {
         metadata: HashMap::from([("input-note".to_string(), "project".to_string())]),
     };
     let mut expected_schema = raw_schema.clone();
-    expected_schema.fields[0].id = 0;
+    expected_schema.fields[0].id = FieldId::from(0);
     let mut operation = Operation::Project {
         schema: raw_schema,
         preserves_nullability: true,
@@ -1093,7 +1093,8 @@ async fn raw_arrow_retry_rebinds_after_allocator_advance(#[values(false, true)] 
 
     let mut foreign_manifest = dataset.manifest.as_ref().clone();
     foreign_manifest.max_fragment_id = Some(foreign_manifest.max_fragment_id.unwrap_or(0) + 1);
-    foreign_manifest.max_allocated_field_id = Some(foreign_manifest.max_field_id() + 1);
+    foreign_manifest.max_allocated_field_id =
+        Some(FieldId::from(foreign_manifest.max_field_id().get() + 1));
     let foreign_transaction = Transaction::new(
         dataset.version().version,
         Operation::ReserveFragments { num_fragments: 1 },
@@ -1104,7 +1105,7 @@ async fn raw_arrow_retry_rebinds_after_allocator_advance(#[values(false, true)] 
     let mut merged_fragment = dataset.manifest.fragments[0].clone();
     let mut new_file = merged_fragment.files[0].clone();
     new_file.path = "retry-new-column.lance".to_string();
-    new_file.fields = Arc::from([1]);
+    new_file.fields = Arc::from([FieldId::from(1)]);
     merged_fragment.files.push(new_file);
     let raw_schema = Schema {
         fields: vec![
@@ -1114,8 +1115,16 @@ async fn raw_arrow_retry_rebinds_after_allocator_advance(#[values(false, true)] 
         metadata: HashMap::new(),
     };
     let mut expected_schema = raw_schema.clone();
-    expected_schema.fields[0].id = if overwrite { 2 } else { 0 };
-    expected_schema.fields[1].id = if overwrite { 3 } else { 2 };
+    expected_schema.fields[0].id = if overwrite {
+        FieldId::from(2)
+    } else {
+        FieldId::from(0)
+    };
+    expected_schema.fields[1].id = if overwrite {
+        FieldId::from(3)
+    } else {
+        FieldId::from(2)
+    };
     let mut operation = if overwrite {
         Operation::Overwrite {
             fragments: vec![merged_fragment],
@@ -1141,7 +1150,11 @@ async fn raw_arrow_retry_rebinds_after_allocator_advance(#[values(false, true)] 
     assert_eq!(committed.schema(), &expected_schema);
     assert_eq!(
         committed.manifest.max_allocated_field_id,
-        Some(if overwrite { 3 } else { 2 })
+        Some(if overwrite {
+            FieldId::from(3)
+        } else {
+            FieldId::from(2)
+        })
     );
     assert_eq!(
         committed.manifest.fragments[0].files[0].fields.as_ref(),
@@ -1270,11 +1283,11 @@ async fn test_concurrent_create_index() {
     // At this point, we have created two indices. If they are both for the same column,
     // it must be vector1 and not vector2.
     if indices.len() == 2 {
-        let mut fields: Vec<i32> = indices.iter().flat_map(|i| i.fields.clone()).collect();
+        let mut fields: Vec<FieldId> = indices.iter().flat_map(|i| i.fields.clone()).collect();
         fields.sort();
-        assert_eq!(fields, vec![0, 1]);
+        assert_eq!(fields, vec![FieldId::from(0), FieldId::from(1)]);
     } else {
-        assert_eq!(indices[0].fields, vec![0]);
+        assert_eq!(indices[0].fields, vec![FieldId::from(0)]);
     }
 
     assert!(dataset.checkout_version(4).await.is_err());
@@ -3307,7 +3320,7 @@ fn index_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMet
     IndexMetadata {
         uuid: uuid::Uuid::new_v4(),
         name: name.to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap,

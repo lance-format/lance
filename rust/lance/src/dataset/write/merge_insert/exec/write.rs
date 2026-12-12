@@ -26,6 +26,7 @@ use datafusion::{
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 use futures::{StreamExt, stream};
 use lance_arrow::RecordBatchExt;
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::utils::from_datafusion_stream;
 use lance_select::RowAddrTreeMap;
@@ -138,7 +139,7 @@ impl MergeState {
         metrics: MergeInsertMetrics,
         stable_row_ids: bool,
         on_columns: Vec<String>,
-        field_ids: Vec<i32>,
+        field_ids: Vec<FieldId>,
         source_dedupe_behavior: SourceDedupeBehavior,
     ) -> Self {
         Self {
@@ -1234,7 +1235,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
 
         // Step 1: Create shared state and streaming processor for row addresses and write data
         // Get field IDs for the ON columns from the dataset schema
-        let field_ids: Vec<i32> = self
+        let field_ids: Vec<FieldId> = self
             .params
             .on
             .iter()

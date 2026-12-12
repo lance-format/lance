@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use lance_core::Error;
+use lance_core::{Error, FieldId};
 use lance_file::version::ConcreteFileVersion;
 use roaring::RoaringBitmap;
 use rstest::rstest;
@@ -19,7 +19,7 @@ use crate::transaction::{
 
 fn df(path: &str) -> DataFile {
     let v = ConcreteFileVersion::V2_0;
-    DataFile::new(path, vec![0], vec![0], v, None, None)
+    DataFile::new(path, vec![FieldId::from(0)], vec![0], v, None, None)
 }
 
 fn ver_meta(ver: u64) -> RowDatasetVersionMeta {
@@ -117,7 +117,7 @@ fn test_update_rewrite_columns_distinct_committed_lineage() {
         removed_fragment_ids: vec![],
         updated_fragments,
         new_fragments: vec![],
-        fields_modified: vec![0],
+        fields_modified: vec![FieldId::from(0)],
         compacted_sstables: vec![],
         mem_wal_dir_id: None,
         fields_for_preserving_frag_bitmap: vec![],

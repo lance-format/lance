@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use datafusion::prelude::Expr;
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
@@ -501,7 +501,7 @@ fn append_params() -> WriteParams {
     }
 }
 
-pub(super) fn predicate_fence_fields(schema: &LanceSchema, expr: &Expr) -> (Vec<i32>, bool) {
+pub(super) fn predicate_fence_fields(schema: &LanceSchema, expr: &Expr) -> (Vec<FieldId>, bool) {
     let mut field_ids = Vec::new();
     let mut pins_base_version = false;
     for col in expr.column_refs() {

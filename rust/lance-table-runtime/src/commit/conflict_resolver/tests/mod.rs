@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use lance_core::datatypes::FieldId;
+
 use std::num::NonZero;
 
 use arrow_schema::{DataType, Field, Schema};
@@ -53,7 +55,7 @@ fn create_update_config_for_test(
         .into_iter()
         .map(|(field_id, metadata)| {
             (
-                field_id as i32,
+                FieldId::from(field_id as i32),
                 translate_schema_metadata_updates(&metadata),
             )
         })

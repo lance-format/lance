@@ -16,6 +16,7 @@ use lance::datatypes::Schema;
 use lance::table::format::{
     DataFile, DeletionFile, DeletionFileType, Fragment, RowDatasetVersionMeta, RowIdMeta,
 };
+use lance_core::datatypes::FieldId;
 use lance_io::utils::CachedFileSize;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
 use std::iter::once;
@@ -604,7 +605,7 @@ fn inner_update_column<'local>(
     let updated_row_offset_bytes = serialize_matched_offsets(&r.matched_offsets)?;
     let result = FragmentUpdateResult {
         updated_fragment: r.fragment,
-        fields_modified: r.fields_modified,
+        fields_modified: r.fields_modified.iter().map(|id| id.get() as u32).collect(),
         updated_row_offset_bytes,
     };
     result.into_java(env)
@@ -853,7 +854,8 @@ impl IntoJava for &FragmentUpdateResult {
 impl IntoJava for &DataFile {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
         let path = env.new_string(self.path.clone())?.into();
-        let fields = JLance(self.fields.to_vec()).into_java(env)?;
+        let fields =
+            JLance(self.fields.iter().map(|id| id.get()).collect::<Vec<_>>()).into_java(env)?;
         let column_indices = JLance(self.column_indices.to_vec()).into_java(env)?;
         let file_size_bytes = match self.file_size_bytes.get() {
             Some(f) => JLance(u64::from(f) as i64).into_java(env)?,
@@ -1217,7 +1219,11 @@ impl FromJObjectWithEnv<DataFile> for JObject<'_> {
             .extract_object(env)?;
         Ok(DataFile {
             path,
-            fields: fields.into(),
+            fields: fields
+                .into_iter()
+                .map(FieldId::from)
+                .collect::<Vec<_>>()
+                .into(),
             column_indices: column_indices.into(),
             file_major_version,
             file_minor_version,
