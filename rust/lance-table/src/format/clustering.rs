@@ -15,6 +15,8 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
 use crate::format::pb;
+use lance_core::datatypes::FieldId;
+
 use crate::format::{Fragment, IndexMetadata, Manifest};
 
 /// An immutable clustering definition referenced by fragment and index
@@ -24,7 +26,7 @@ pub struct ClusteringDefinition {
     /// Non-zero table-local ID allocated through `Manifest::max_clustering_id`.
     pub id: u32,
     /// Ordered, non-empty list of distinct schema field IDs the layout is keyed on.
-    pub columns: Vec<i32>,
+    pub columns: Vec<FieldId>,
     /// Non-empty, case-sensitive clustering implementation name.
     pub provider: String,
     /// Non-zero layout/configuration identifier owned by the provider. It is
@@ -48,9 +50,10 @@ impl ClusteringDefinition {
         }
         let mut seen = HashSet::with_capacity(self.columns.len());
         if let Some(duplicate) = self.columns.iter().find(|column| !seen.insert(**column)) {
+            let columns = self.columns.iter().map(|id| id.get()).collect::<Vec<_>>();
             return Err(Error::invalid_input(format!(
                 "clustering definition {} repeats field id {} in {:?}",
-                self.id, duplicate, self.columns
+                self.id, duplicate, columns
             )));
         }
         if self.provider.is_empty() {
@@ -75,7 +78,7 @@ impl TryFrom<pb::Clustering> for ClusteringDefinition {
     fn try_from(p: pb::Clustering) -> Result<Self> {
         let definition = Self {
             id: p.id,
-            columns: p.columns,
+            columns: p.columns.into_iter().map(FieldId::from).collect(),
             provider: p.provider,
             version: p.version,
         };
@@ -358,7 +361,7 @@ pub fn apply_complete_clustering_definitions(
 /// column a key names; a composite key's retyped, renamed, added or removed
 /// child changes the value it holds; metadata and nullability edits anywhere
 /// change neither.
-pub fn same_field_identity(read: &Schema, landing: &Schema, id: i32) -> bool {
+pub fn same_field_identity(read: &Schema, landing: &Schema, id: FieldId) -> bool {
     match (
         read.field_ancestry_by_id(id),
         landing.field_ancestry_by_id(id),
@@ -398,7 +401,7 @@ fn same_subtree(planned: &Field, landed: &Field) -> bool {
 /// child, is the same key. A logical type carries a timestamp's unit and
 /// timezone, so those changes are type changes. Metadata and nullability
 /// edits change nothing.
-pub fn same_field_type_identity(read: &Schema, landing: &Schema, id: i32) -> bool {
+pub fn same_field_type_identity(read: &Schema, landing: &Schema, id: FieldId) -> bool {
     match (
         read.field_ancestry_by_id(id),
         landing.field_ancestry_by_id(id),
@@ -458,7 +461,7 @@ pub fn refuse_key_fields_that_changed_identity(
     read_max_clustering_id: u32,
     commit_version: u64,
 ) -> Result<()> {
-    let path = |schema: &Schema, id: i32| {
+    let path = |schema: &Schema, id: FieldId| {
         schema
             .field_path(id)
             .unwrap_or_else(|_| format!("field id {id}"))
@@ -570,7 +573,7 @@ impl From<&ClusteringDefinition> for pb::Clustering {
     fn from(definition: &ClusteringDefinition) -> Self {
         Self {
             id: definition.id,
-            columns: definition.columns.clone(),
+            columns: definition.columns.iter().map(|id| id.get()).collect(),
             provider: definition.provider.clone(),
             version: definition.version,
         }
@@ -581,6 +584,10 @@ impl From<&ClusteringDefinition> for pb::Clustering {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    fn fids(ids: impl IntoIterator<Item = i32>) -> Vec<FieldId> {
+        ids.into_iter().map(FieldId::from).collect()
+    }
 
     fn valid() -> pb::Clustering {
         pb::Clustering {
@@ -595,7 +602,7 @@ mod tests {
     fn round_trips_a_valid_definition() {
         let definition = ClusteringDefinition::try_from(valid()).unwrap();
         assert_eq!(definition.id, 3);
-        assert_eq!(definition.columns, vec![4, 1]);
+        assert_eq!(definition.columns, fids([4, 1]));
         assert_eq!(pb::Clustering::from(&definition), valid());
     }
 
@@ -801,7 +808,7 @@ mod tests {
         let read = vec![definition(1), definition(2)];
         let mut manifest = manifest_with(read.clone(), 2);
         let mut altered = definition(2);
-        altered.columns = vec![0, 0];
+        altered.columns = fids([0, 0]);
         let error = apply_complete_clustering_definitions(&mut manifest, &[altered], &read, &[], 3)
             .unwrap_err();
         assert!(error.to_string().contains("immutable"), "{error}");
@@ -1027,7 +1034,7 @@ mod tests {
         let read_two = two_fields(arrow_schema::DataType::Int32);
         landing.schema = two_fields(arrow_schema::DataType::Int64);
         let on_amount = ClusteringDefinition {
-            columns: vec![1],
+            columns: fids([1]),
             ..definition(3)
         };
         let three = [definition(1), definition(2), on_amount];
@@ -1059,7 +1066,7 @@ mod tests {
         ]))
         .unwrap();
         for field in landing.schema.fields.iter_mut() {
-            field.id = 9;
+            field.id = FieldId::from(9);
         }
         refuse(&landing, 1).unwrap();
         landing.clustering = vec![];
@@ -1068,7 +1075,7 @@ mod tests {
         assert!(error.to_string().contains("no longer exists"), "{error}");
         let mut never_had_it = schema_of("other", arrow_schema::DataType::Int32);
         for field in never_had_it.fields.iter_mut() {
-            field.id = 9;
+            field.id = FieldId::from(9);
         }
         refuse_key_fields_that_changed_identity(&never_had_it, &landing, &[definition(1)], 0, 3)
             .unwrap();
@@ -1186,7 +1193,7 @@ mod tests {
     fn definition(id: u32) -> ClusteringDefinition {
         ClusteringDefinition {
             id,
-            columns: vec![0],
+            columns: fids([0]),
             provider: "org.example.cluster".into(),
             version: 1,
         }
@@ -1223,7 +1230,7 @@ mod tests {
         // A key column dropped after allocation does not invalidate the definition.
         let dropped_column = manifest_with(
             vec![ClusteringDefinition {
-                columns: vec![42],
+                columns: fids([42]),
                 ..definition(1)
             }],
             1,

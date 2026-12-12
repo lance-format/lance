@@ -7,7 +7,7 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{FieldRef, Footprint};
 use crate::format::pb_actions;
-use lance_core::datatypes::Field;
+use lance_core::datatypes::{Field, FieldId};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
@@ -72,7 +72,7 @@ impl AddField {
         // child column arrives as its own action.
         let field = Field {
             id,
-            parent_id: parent_id.unwrap_or(-1),
+            parent_id: parent_id.unwrap_or(FieldId::UNASSIGNED),
             children: Vec::new(),
             ..self.def.clone()
         };
@@ -169,7 +169,14 @@ mod tests {
             .iter()
             .map(|f| (f.name.as_str(), f.id))
             .collect::<Vec<_>>();
-        assert_eq!(ids, vec![("id", 0), ("a", 1), ("b", 2)]);
+        assert_eq!(
+            ids,
+            vec![
+                ("id", FieldId::from(0)),
+                ("a", FieldId::from(1)),
+                ("b", FieldId::from(2)),
+            ]
+        );
     }
 
     #[test]
@@ -196,7 +203,7 @@ mod tests {
         .unwrap();
 
         let field_id = next.schema.field("added").unwrap().id;
-        assert_eq!(field_id, 1);
+        assert_eq!(field_id, FieldId::from(1));
         let fragment = next.fragments.iter().find(|f| f.id == 0).unwrap();
         assert_eq!(fragment.files.last().unwrap().fields.as_ref(), &[field_id]);
     }
@@ -235,7 +242,8 @@ mod tests {
         let error = apply(
             &manifest,
             vec![Action::AddField(
-                AddField::new(0, added_field("orphan")).with_parent(FieldRef::Committed(7)),
+                AddField::new(0, added_field("orphan"))
+                    .with_parent(FieldRef::Committed(FieldId::from(7))),
             )],
         )
         .unwrap_err();

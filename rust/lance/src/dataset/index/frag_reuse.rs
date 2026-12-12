@@ -457,6 +457,7 @@ pub(crate) mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use futures::future::BoxFuture;
     use lance_core::ROW_ADDR;
+    use lance_core::datatypes::FieldId;
     use lance_core::utils::address::RowAddress;
     use lance_datagen::Dimension;
     use lance_derive::async_trait;
@@ -499,7 +500,7 @@ pub(crate) mod tests {
     pub fn index_covering(dataset_version: u64, covered: &[u32]) -> IndexMetadata {
         IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "test_idx".into(),
             dataset_version,

@@ -1690,6 +1690,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use datafusion::physical_plan::displayable;
     use lance_arrow::json::{JsonArray, is_json_field, json_field};
+    use lance_core::datatypes::FieldId;
     use rstest::rstest;
     use std::collections::HashMap;
     use uuid::Uuid;
@@ -2150,7 +2151,7 @@ mod tests {
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
         // No `add_btree` — `enable_pk_index` auto-creates the PK BTree.
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
 
         // pk=1 written twice (the newer second), plus an unrelated pk=2.
         let b_old = create_test_batch(&schema, &[1], "old");
@@ -2245,7 +2246,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         // A writer whose durability cursor never advances: the batch indexes,
         // but its append stays outstanding, so it never publishes.
         index_store.set_durability(Arc::new(WriterCursors::new(true)), 0);
@@ -2627,7 +2628,9 @@ mod tests {
         let field_id = lance.field("id").unwrap().id;
         IndexStore::from_specs(
             &[crate::dataset::mem_wal::index::MemIndexSpec::btree(
-                "id_idx", field_id, "id",
+                "id_idx",
+                field_id.get(),
+                "id",
             )],
             &lance,
             1_000,
@@ -2647,7 +2650,7 @@ mod tests {
         use crate::dataset::mem_wal::scanner::collector::InMemoryMemTableRef;
         let batch_store = Arc::new(BatchStore::with_capacity(64));
         let mut index_store = btree_on_id(schema);
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         for b in batches {
             let (idx, row_offset, _) = batch_store.append(b.clone()).unwrap();
             index_store
@@ -3201,7 +3204,7 @@ mod tests {
             100,
         )
         .unwrap();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let (idx, row_offset, _) = batch_store.append(batch.clone()).unwrap();
         index_store
             .insert_with_batch_position(&batch, row_offset, Some(idx))

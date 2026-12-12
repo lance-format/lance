@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use lance_core::datatypes::FieldId;
+
 use super::*;
 use lance_file::version::ConcreteFileVersion;
 use lance_table::feature_flags::FLAG_OBJECT_METADATA;
@@ -27,8 +29,13 @@ async fn test_append_preserves_object_metadata(
             Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
                 "define clustering",
                 vec![Action::AddClustering(
-                    AddClustering::try_new(0, vec![FieldRef::Committed(0)], "provider".into(), 1)
-                        .unwrap(),
+                    AddClustering::try_new(
+                        0,
+                        vec![FieldRef::Committed(FieldId::from(0))],
+                        "provider".into(),
+                        1,
+                    )
+                    .unwrap(),
                 )],
             )])),
             None,
@@ -663,7 +670,7 @@ async fn test_publication_uses_the_existing_outcome_check(
 
 #[rstest]
 #[case::bad_field(
-    |fragment: &mut Fragment| fragment.files[0].fields = Arc::from([i32::MAX]),
+    |fragment: &mut Fragment| fragment.files[0].fields = Arc::from([FieldId::from(i32::MAX)]),
     "names field"
 )]
 #[case::missing_file(

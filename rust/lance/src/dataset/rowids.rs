@@ -12,6 +12,7 @@ mod validate;
 use super::Dataset;
 use crate::{Error, Result};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
+use lance_core::datatypes::FieldId;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
@@ -99,7 +100,7 @@ pub async fn read_spilled_row_ids(dataset: &Dataset, fragment: &Fragment) -> Res
 pub async fn read_spilled_versions(
     dataset: &Dataset,
     fragment: &Fragment,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<RowDatasetVersionSequence> {
     lance_table_runtime::rowids::read_spilled_versions_from_context(
         &dataset.table_view().read_context(),

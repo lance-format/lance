@@ -22,7 +22,7 @@ use async_recursion::async_recursion;
 use futures::{Future, FutureExt, StreamExt, TryStreamExt, stream};
 use lance_arrow::*;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
-use lance_core::datatypes::{Field, Schema, first_decimal32_or_decimal64_field};
+use lance_core::datatypes::{Field, FieldId, Schema, first_decimal32_or_decimal64_field};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
@@ -158,8 +158,8 @@ impl FileReader {
         path: &Path,
         schema: Schema,
         fragment_id: u32,
-        field_id_offset: i32,
-        max_field_id: i32,
+        field_id_offset: FieldId,
+        max_field_id: FieldId,
         session: Option<&LanceCache>,
     ) -> Result<Self> {
         let object_reader = storage.open(path).await?;
@@ -186,8 +186,8 @@ impl FileReader {
         metadata: Option<Arc<Metadata>>,
         schema: Schema,
         fragment_id: u32,
-        field_id_offset: i32,
-        max_field_id: i32,
+        field_id_offset: FieldId,
+        max_field_id: FieldId,
         session: Option<&LanceCache>,
     ) -> Result<Self> {
         // The legacy format predates `decimal:32` / `decimal:64`; a file whose schema
@@ -273,7 +273,7 @@ impl FileReader {
                         PageTable::load(
                             reader,
                             stats_meta.page_table_position,
-                            /*min_field_id=*/ 0,
+                            /*min_field_id=*/ FieldId::from(0),
                             /*max_field_id=*/
                             *stats_meta.leaf_field_ids.iter().max().unwrap(),
                             /*num_batches=*/ 1,
@@ -311,8 +311,17 @@ impl FileReader {
     /// Open one Lance data file for read.
     pub async fn try_new(storage: &Storage, path: &Path, schema: Schema) -> Result<Self> {
         // If just reading a lance data file we assume the schema is the schema of the data file
-        let max_field_id = schema.max_field_id().unwrap_or_default();
-        Self::try_new_with_fragment_id(storage, path, schema, 0, 0, max_field_id, None).await
+        let max_field_id = schema.max_field_id().unwrap_or(FieldId::from(0));
+        Self::try_new_with_fragment_id(
+            storage,
+            path,
+            schema,
+            0,
+            FieldId::from(0),
+            max_field_id,
+            None,
+        )
+        .await
     }
 
     fn io_parallelism(&self) -> usize {
@@ -453,12 +462,12 @@ impl FileReader {
     }
 
     /// Get the schema of the statistics page table, for the given data field ids.
-    pub fn page_stats_schema(&self, field_ids: &[i32]) -> Option<Schema> {
+    pub fn page_stats_schema(&self, field_ids: &[FieldId]) -> Option<Schema> {
         self.metadata.stats_metadata.as_ref().map(|meta| {
             let mut stats_field_ids = vec![];
             for stats_field in &meta.schema.fields {
                 if let Ok(stats_field_id) = stats_field.name.parse::<i32>()
-                    && field_ids.contains(&stats_field_id)
+                    && field_ids.contains(&FieldId::from(stats_field_id))
                 {
                     stats_field_ids.push(stats_field.id);
                     for child in &stats_field.children {
@@ -471,7 +480,7 @@ impl FileReader {
     }
 
     /// Get the page statistics for the given data field ids.
-    pub async fn read_page_stats(&self, field_ids: &[i32]) -> Result<Option<RecordBatch>> {
+    pub async fn read_page_stats(&self, field_ids: &[FieldId]) -> Result<Option<RecordBatch>> {
         if let Some(stats_page_table) = self.stats_page_table.as_ref() {
             let projection = self.page_stats_schema(field_ids).unwrap();
             // It's possible none of the requested fields have stats.

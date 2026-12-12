@@ -222,6 +222,7 @@ pub(crate) async fn load_fts_tokenizer_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_core::FieldId;
     use lance_index::pbold::BTreeIndexDetails;
     use lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION;
     use roaring::RoaringBitmap;
@@ -238,7 +239,7 @@ mod tests {
     ) {
         let inverted = IndexMetadata {
             uuid: Uuid::nil(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "withdrawn_fts".into(),
             dataset_version: 1,
@@ -274,7 +275,7 @@ mod tests {
             },
             IndexMetadata {
                 name: "unsupported_field_fts".into(),
-                fields: vec![-1],
+                fields: vec![FieldId::UNASSIGNED],
                 ..inverted.clone()
             },
             IndexMetadata {
@@ -313,7 +314,7 @@ mod tests {
         }
         stored.push(IndexMetadata {
             name: "other_withdrawn_fts".into(),
-            fields: vec![1],
+            fields: vec![FieldId::from(1)],
             ..inverted
         });
 

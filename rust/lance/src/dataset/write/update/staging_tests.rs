@@ -2299,7 +2299,7 @@ async fn test_update_staging_duplicate_live_row_ids_rejected_and_deleted_old_cop
     // overlapping lineage carrier so fragment 1 carries a single valid lineage file per field.
     fragments[1]
         .files
-        .retain(|file| !file.fields.iter().all(|&fid| fid < 0));
+        .retain(|file| !file.fields.iter().all(|&fid| fid.get() < 0));
     let dup_lineage = RowLineage {
         row_ids: RowIdSequence::from(0..10),
         created_at: RowDatasetVersionSequence::from_uniform_row_count(10, 1),

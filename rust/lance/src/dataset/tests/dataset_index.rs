@@ -49,6 +49,7 @@ use lance_arrow::ARROW_EXT_NAME_KEY;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, InternalCacheKey, LanceCache, QuickCacheBackend,
 };
+use lance_core::datatypes::FieldId;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datafusion::exec::ExecutionSummaryCounts;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
@@ -285,7 +286,7 @@ async fn test_describe_indices_filters_a_covered_index_by_its_keyed_field() {
     );
     assert_eq!(
         found[0].field_ids(),
-        &[vec_id as u32],
+        &[vec_id],
         "and must advertise only the keyed column"
     );
 
@@ -521,7 +522,7 @@ async fn test_create_scalar_index(
 
     assert_eq!(indices.len(), 1);
     assert_eq!(indices[0].dataset_version, 1);
-    assert_eq!(indices[0].fields, vec![0]);
+    assert_eq!(indices[0].fields, vec![FieldId::from(0)]);
     assert_eq!(indices[0].name, index_name);
 
     dataset.index_statistics(&index_name).await.unwrap();
@@ -4885,11 +4886,11 @@ async fn test_load_scalar_segment_params(#[case] index_type: &str, #[case] zone_
 
 #[rstest]
 #[case::no_key(vec![], false, "one keyed field")]
-#[case::multiple_keys(vec![0, 1], false, "one keyed field")]
-#[case::vector(vec![0], true, "vector index")]
+#[case::multiple_keys(vec![FieldId::from(0), FieldId::from(1)], false, "one keyed field")]
+#[case::vector(vec![FieldId::from(0)], true, "vector index")]
 #[tokio::test]
 async fn test_load_scalar_segment_params_rejects_invalid_metadata(
-    #[case] fields: Vec<i32>,
+    #[case] fields: Vec<FieldId>,
     #[case] is_vector: bool,
     #[case] message: &str,
 ) {

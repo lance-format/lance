@@ -189,6 +189,7 @@ mod tests {
     use crate::transaction::action::{Action, CompositeOperation, UserStep};
     use crate::transaction::test_support::{default_build_config, make_stable_row_id_manifest};
     use crate::transaction::{Operation, Transaction};
+    use lance_core::datatypes::FieldId;
     use lance_file::version::ConcreteFileVersion;
     use roaring::RoaringBitmap;
     use rstest::rstest;
@@ -205,7 +206,7 @@ mod tests {
             id: 0,
             files: vec![DataFile::new(
                 "data.lance",
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 ConcreteFileVersion::V2_0,
                 None,

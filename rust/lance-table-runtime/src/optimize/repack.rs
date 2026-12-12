@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::Schema as ArrowSchema;
-use lance_core::datatypes::{Field as LanceField, Schema, format_field_path};
+use lance_core::datatypes::{Field as LanceField, FieldId, Schema, format_field_path};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
@@ -49,7 +49,7 @@ use crate::{FileFragment, FragReadConfig, Table, WriteSeedHook};
 /// The ids of the leaf fields at and beneath `field`. The planner places a
 /// column by where its leaves are: a V2.0 file can keep a struct's header
 /// after the struct's last child in it was dropped.
-fn leaf_ids(field: &LanceField, ids: &mut HashSet<i32>) {
+fn leaf_ids(field: &LanceField, ids: &mut HashSet<FieldId>) {
     if field.children.is_empty() {
         ids.insert(field.id);
     }
@@ -73,8 +73,8 @@ fn supports_v2_repack(fragment: &Fragment) -> bool {
 /// of `fragment`, or `None` when the commit would refuse that file. The file
 /// stands in for the one a repack writes: it has no path and takes the version
 /// of the fragment's first file.
-fn propose(schema: &Schema, fragment: &Fragment, columns: &BTreeSet<i32>) -> Option<Fragment> {
-    let columns: Vec<i32> = columns.iter().copied().collect();
+fn propose(schema: &Schema, fragment: &Fragment, columns: &BTreeSet<FieldId>) -> Option<Fragment> {
+    let columns: Vec<FieldId> = columns.iter().copied().collect();
     let fields = schema.project_by_ids(&columns, true).field_ids();
     let column_indices = (0..fields.len() as i32).collect();
     let version = fragment.files.first()?.file_version().ok()?;
@@ -86,10 +86,10 @@ fn propose(schema: &Schema, fragment: &Fragment, columns: &BTreeSet<i32>) -> Opt
 /// other live file. The same projection and replacement rules apply at commit.
 pub(super) fn plan_fragment_reclaim(
     schema: &Schema,
-    schema_ids: &HashSet<i32>,
+    schema_ids: &HashSet<FieldId>,
     shared_paths: &HashSet<&str>,
     fragment: &Fragment,
-) -> Option<Vec<Vec<i32>>> {
+) -> Option<Vec<Vec<FieldId>>> {
     if !supports_v2_repack(fragment) {
         return None;
     }
@@ -167,7 +167,7 @@ pub fn plan_fragment_repack(
     fragment: &Fragment,
     live_files: usize,
     max_files: usize,
-) -> Option<Vec<Vec<i32>>> {
+) -> Option<Vec<Vec<FieldId>>> {
     if live_files <= max_files {
         return None;
     }
@@ -175,17 +175,17 @@ pub fn plan_fragment_repack(
     if !supports_v2_repack(fragment) {
         return None;
     }
-    let schema_ids: HashSet<i32> = schema.fields_pre_order().map(|field| field.id).collect();
+    let schema_ids: HashSet<FieldId> = schema.fields_pre_order().map(|field| field.id).collect();
     let is_live = |file: &DataFile| file.fields.iter().any(|id| schema_ids.contains(id));
     let spilled = fragment.spilled_row_lineage_field_ids();
-    let live: Vec<(&DataFile, HashSet<i32>)> = fragment
+    let live: Vec<(&DataFile, HashSet<FieldId>)> = fragment
         .files
         .iter()
         .filter(|file| is_live(file))
         .map(|file| (file, file.covered_field_ids(schema)))
         .collect();
-    let covered: HashSet<i32> = live.iter().flat_map(|(_, ids)| ids).copied().collect();
-    let column_leaves: Vec<(i32, HashSet<i32>)> = schema
+    let covered: HashSet<FieldId> = live.iter().flat_map(|(_, ids)| ids).copied().collect();
+    let column_leaves: Vec<(FieldId, HashSet<FieldId>)> = schema
         .fields
         .iter()
         .map(|field| {
@@ -194,7 +194,7 @@ pub fn plan_fragment_repack(
             (field.id, ids)
         })
         .collect();
-    let movable: HashSet<i32> = schema
+    let movable: HashSet<FieldId> = schema
         .fields
         .iter()
         .zip(&column_leaves)
@@ -204,7 +204,7 @@ pub fn plan_fragment_repack(
         .map(|(field, _)| field.id)
         .collect();
     // The top-level columns each live file holds data for.
-    let file_columns: Vec<BTreeSet<i32>> = live
+    let file_columns: Vec<BTreeSet<FieldId>> = live
         .iter()
         .map(|(_, coverage)| {
             column_leaves
@@ -215,7 +215,7 @@ pub fn plan_fragment_repack(
         })
         .collect();
     let holds_lineage = |file: &DataFile| file.fields.iter().any(|id| spilled.contains(id));
-    let lineage_columns: BTreeSet<i32> = live
+    let lineage_columns: BTreeSet<FieldId> = live
         .iter()
         .zip(&file_columns)
         .filter(|((file, _), _)| holds_lineage(file))
@@ -233,7 +233,7 @@ pub fn plan_fragment_repack(
                 && columns.iter().all(|column| movable.contains(column))
         })
         .collect();
-    let columns_of = |files: &[usize]| -> BTreeSet<i32> {
+    let columns_of = |files: &[usize]| -> BTreeSet<FieldId> {
         files
             .iter()
             .flat_map(|index| file_columns[*index].iter().copied())
@@ -319,7 +319,8 @@ pub fn plan_fragment_repack(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepackFileSpec {
     /// Top-level field IDs placed into this output file.
-    pub columns: Vec<i32>,
+    #[serde(with = "crate::optimize::field_id_serde::id_vec")]
+    pub columns: Vec<FieldId>,
     /// Optional registered non-primary output base ID (`None` = primary storage).
     pub output_base_id: Option<u32>,
 }
@@ -673,7 +674,7 @@ pub async fn execute_repack_plan_with_output_bases(
 pub(super) async fn execute_repack(
     dataset: &Table,
     task: &TaskData,
-    files: &[Vec<i32>],
+    files: &[Vec<FieldId>],
     options: &CompactionOptions,
     hooks: &CompactionHooks<'_>,
 ) -> Result<RewriteResult> {

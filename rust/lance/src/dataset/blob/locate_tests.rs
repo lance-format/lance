@@ -55,7 +55,7 @@ async fn test_blob_locator_locates_each_kind() {
         .load()
         .await
         .unwrap();
-    let field_id = dataset.schema().field("blob").unwrap().id as u32;
+    let field_id = dataset.schema().field("blob").unwrap().id;
     let data_file = dataset.get_fragment(0).unwrap().metadata().files[0].clone();
     let data_dir = dataset.data_file_dir(&data_file).unwrap();
     let base_root = dataset.table_view().blob_base_path(Some(1)).unwrap();
@@ -187,7 +187,7 @@ async fn test_blob_locator_locates_each_kind() {
 #[tokio::test]
 async fn test_blob_locator_rejects_unknown_base() {
     let fixture = create_multi_base_blob_v2_fixture(vec![1], None, false).await;
-    let field_id = fixture.dataset.schema().field("blob").unwrap().id as u32;
+    let field_id = fixture.dataset.schema().field("blob").unwrap().id;
     let table = fixture.dataset.table_view().to_table();
     let mut locator = BlobLocator::new(&table, field_id);
     for blob in [

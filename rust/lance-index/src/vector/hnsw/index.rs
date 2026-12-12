@@ -15,7 +15,7 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use lance_arrow::RecordBatchExt;
 use lance_core::ROW_ID;
 use lance_core::deepsize::DeepSizeOf;
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{Error, FieldId, Result, datatypes::Schema};
 use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::traits::Reader;
@@ -226,8 +226,8 @@ impl<Q: Quantization + Send + Sync + 'static> VectorIndex for HNSWIndex<Q> {
             None,
             schema,
             0,
-            0,
-            2,
+            FieldId::from(0),
+            FieldId::from(2),
             None,
         )
         .await?;

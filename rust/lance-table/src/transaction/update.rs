@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 use roaring::RoaringBitmap;
 
 use crate::format::clustering::ChangedReferences;
@@ -85,7 +85,7 @@ impl Transaction {
             }
         }
 
-        let live_field_ids: HashSet<i32> = parent
+        let live_field_ids: HashSet<FieldId> = parent
             .schema
             .fields_pre_order()
             .map(|field| field.id)

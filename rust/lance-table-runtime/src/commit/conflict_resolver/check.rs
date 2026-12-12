@@ -489,7 +489,7 @@ impl<'a> TransactionRebase<'a> {
                     // has. Same rule `check_data_replacement_txn` applies to
                     // the other operation that rewrites a field in place.
                     for field in self_fields_modified {
-                        if schema.field_by_id(*field as i32).is_none() {
+                        if schema.field_by_id(*field).is_none() {
                             return Err(
                                 self.retryable_conflict_err(other_transaction, other_version)
                             );
@@ -521,7 +521,7 @@ impl<'a> TransactionRebase<'a> {
                             }
                             let overlaps_rewritten_field = group.overlays.iter().any(|overlay| {
                                 overlay.data_file.fields.iter().any(|&field| {
-                                    field >= 0 && self_fields_modified.contains(&(field as u32))
+                                    field.get() >= 0 && self_fields_modified.contains(&field)
                                 })
                             });
                             // Old writers did not supply offsets. A staged
@@ -753,7 +753,7 @@ impl<'a> TransactionRebase<'a> {
                     .iter()
                     .flat_map(|fragment| &fragment.files)
                     .flat_map(|file| file.fields.iter())
-                    .any(|field| *field >= 0 && schema.field_by_id(*field).is_none())
+                    .any(|field| field.get() >= 0 && schema.field_by_id(*field).is_none())
                 {
                     Err(self.retryable_conflict_err(other_transaction, other_version))
                 } else {
@@ -804,7 +804,7 @@ impl<'a> TransactionRebase<'a> {
                     // we have a conflict.
                     for replacement in replacements {
                         for field in replacement.1.fields.iter() {
-                            if *field >= 0 && schema.field_by_id(*field).is_none() {
+                            if field.get() >= 0 && schema.field_by_id(*field).is_none() {
                                 return Err(self.data_replacement_field_removed_err(
                                     *field,
                                     replacement.0,
@@ -869,7 +869,7 @@ impl<'a> TransactionRebase<'a> {
                             .1
                             .fields
                             .iter()
-                            .any(|f| *f >= 0 && fields_modified.contains(&(*f as u32)));
+                            .any(|f| f.get() >= 0 && fields_modified.contains(f));
                         if moved_rows || field_rewritten {
                             return Err(
                                 self.retryable_conflict_err(other_transaction, other_version)
@@ -1127,8 +1127,8 @@ impl<'a> TransactionRebase<'a> {
                     return Err(self.retryable_conflict_err(other_transaction, other_version));
                 }
                 if let Some(read_schema) = self.read_schema.as_ref() {
-                    let field_invalidated = |field_id: i32| {
-                        if field_id < 0 {
+                    let field_invalidated = |field_id: FieldId| {
+                        if !field_id.is_schema() {
                             return false;
                         }
                         match read_schema.field_by_id(field_id) {

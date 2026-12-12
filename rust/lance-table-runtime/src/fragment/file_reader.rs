@@ -20,7 +20,7 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{
     Error, Result,
-    datatypes::{BlobHandling, Schema},
+    datatypes::{BlobHandling, FieldId, Schema},
 };
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{
@@ -129,12 +129,12 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     fn projection(&self) -> &Arc<Schema>;
 
     /// Whether the stored field has only legacy Inline descriptors.
-    fn is_legacy_blob(&self, _field_id: i32) -> bool {
+    fn is_legacy_blob(&self, _field_id: FieldId) -> bool {
         false
     }
 
     /// Get storage statistics for this file (ignored by v1 reader)
-    fn storage_stats(&self) -> Result<Vec<(u32, u64)>>;
+    fn storage_stats(&self) -> Result<Vec<(FieldId, u64)>>;
 
     // Clone the reader, this is needed because Box<dyn Foo: Clone> doesn't
     // implement Clone
@@ -421,7 +421,7 @@ impl FragmentReadContext {
                 .copied()
                 .zip(data_file.column_indices.iter().copied())
                 .filter_map(|(field_id, column_index)| {
-                    (column_index >= 0).then_some((field_id as u32, column_index as u32))
+                    (column_index >= 0).then_some((field_id, column_index as u32))
                 }),
         ));
         let mut state = FileOpenState {
@@ -470,7 +470,7 @@ impl FragmentReadContext {
     fn physical_projection(
         file_version: ConcreteFileVersion,
         state: &FileOpenState,
-        legacy_blobs: HashSet<i32>,
+        legacy_blobs: HashSet<FieldId>,
     ) -> Result<PhysicalProjection> {
         let physical_schema = v2::legacy_blob_read_schema(&state.schema_per_file, &legacy_blobs);
         let reader_projection = file_versions::reader_projection_from_field_ids(
@@ -570,7 +570,7 @@ impl FragmentReadContext {
                 data_file
                     .fields
                     .iter()
-                    .copied()
+                    .map(|id| id.get())
                     .zip(data_file.column_indices.iter().copied())
                     .collect::<Vec<_>>(),
             ))
@@ -763,7 +763,7 @@ impl FragmentReadContext {
     }
 
     /// The id of `field` and of every field under it.
-    fn collect_field_ids(field: &lance_core::datatypes::Field, out: &mut HashSet<i32>) {
+    fn collect_field_ids(field: &lance_core::datatypes::Field, out: &mut HashSet<FieldId>) {
         out.insert(field.id);
         for child in &field.children {
             Self::collect_field_ids(child, out);
@@ -808,7 +808,7 @@ impl FragmentReadContext {
             // first. A projected struct or list takes its validity and offsets
             // from whichever of its leaves a file holds, so every leaf under a
             // projected parent counts as wanted even when it is not projected.
-            let mut wanted_ids: HashSet<i32> = projection.field_ids().into_iter().collect();
+            let mut wanted_ids: HashSet<FieldId> = projection.field_ids().into_iter().collect();
             for parent in projection
                 .fields_pre_order()
                 .filter(|field| !field.children.is_empty())
@@ -864,10 +864,10 @@ impl FragmentReadContext {
             let field_ids_in_files = opened_files
                 .iter()
                 .flat_map(|r| r.projection().fields_pre_order().map(|f| f.id))
-                .filter(|id| *id >= 0)
+                .filter(|id| id.get() >= 0)
                 .collect::<HashSet<_>>();
             let mut missing_fields = projection.field_ids();
-            missing_fields.retain(|f| !field_ids_in_files.contains(f) && *f >= 0);
+            missing_fields.retain(|f| !field_ids_in_files.contains(f) && f.get() >= 0);
             if !missing_fields.is_empty() {
                 let missing_projection = projection.project_by_ids(&missing_fields, true);
                 let null_reader = NullReader::new(Arc::new(missing_projection), num_rows as u32);
@@ -967,11 +967,12 @@ mod metadata_hint_tests {
     use lance_table::format::DataFile;
 
     use super::FileFragment;
+    use lance_core::datatypes::FieldId;
 
     fn data_file(file_size: Option<u64>, metadata_size: Option<u64>) -> DataFile {
         let mut data_file = DataFile::new(
             "data.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_1,
             file_size.and_then(NonZero::new),
@@ -1117,7 +1118,7 @@ impl GenericFileReader for NullReader {
         self.read_ranges_tasks(vec![0..num_rows].into(), batch_size, projection)
     }
 
-    fn storage_stats(&self) -> Result<Vec<(u32, u64)>> {
+    fn storage_stats(&self) -> Result<Vec<(FieldId, u64)>> {
         // No-op for null reader
         Ok(Vec::new())
     }
@@ -1319,7 +1320,7 @@ mod tests {
             .map(|field| field.id)
             .collect::<Vec<_>>()
         };
-        let data_file = |version, fields: Vec<i32>, unmapped: &[i32]| {
+        let data_file = |version, fields: Vec<FieldId>, unmapped: &[FieldId]| {
             let columns = (0..fields.len() as i32)
                 .zip(&fields)
                 .map(|(column, id)| if unmapped.contains(id) { -1 } else { column })
@@ -1337,7 +1338,7 @@ mod tests {
                     nested.children[0].id,
                     top("a").id,
                     top("c").id,
-                    1_000,
+                    FieldId::from(1_000),
                 ],
                 &[nested.id],
             ),

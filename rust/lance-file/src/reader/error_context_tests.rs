@@ -5,7 +5,7 @@ use std::{error::Error as _, sync::Arc};
 
 use arrow_array::RecordBatchIterator;
 use futures::{StreamExt, TryStreamExt};
-use lance_core::Error;
+use lance_core::{Error, FieldId};
 use lance_encoding::{
     decoder::{DecodeColumnError, DecoderPlugins, FilterExpression, PageEncoding},
     format::pb23::value_plane::Codec,
@@ -200,7 +200,7 @@ fn file_context_preserves_column_error_and_cause() {
     let path = Path::from("data.lance");
     let column = DecodeColumnError {
         field_name: "age".into(),
-        field_id: 7,
+        field_id: FieldId::from(7),
         source: Error::internal("malformed page"),
     };
     let error = with_file_context(&path, column.into());
@@ -246,7 +246,7 @@ fn file_context_names_file_for_shared_errors() {
 
     let column = Arc::new(Error::from(DecodeColumnError {
         field_name: "age".into(),
-        field_id: 7,
+        field_id: FieldId::from(7),
         source: Error::internal("malformed page"),
     }));
     let _other_waiter = column.clone();

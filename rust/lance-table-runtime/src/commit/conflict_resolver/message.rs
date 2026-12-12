@@ -13,7 +13,7 @@
 //! says what differs, not what event made it differ.
 
 use lance_core::Error;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_table::transaction::action::{
     Collision, CompositeOperation, ConfigMap, Conflict, ConflictCause, Part,
 };
@@ -151,7 +151,7 @@ fn label(transaction: &Transaction) -> String {
     }
 }
 
-fn field(schema: &Schema, id: i32) -> String {
+fn field(schema: &Schema, id: FieldId) -> String {
     match schema.field_path(id) {
         Ok(path) => format!("field '{path}'"),
         Err(_) => format!("field {id}"),

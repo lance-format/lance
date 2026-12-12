@@ -337,6 +337,7 @@ mod tests {
     use crate::transaction::action::{Action, AddDataFile, FieldRef, ReserveFragmentIds};
     use crate::transaction::test_support::{make_stable_row_id_manifest, sample_index_metadata};
     use lance_core::Error;
+    use lance_core::datatypes::FieldId;
     use roaring::RoaringBitmap;
     use rstest::rstest;
 
@@ -366,7 +367,7 @@ mod tests {
         if let Some(id) = clustering_id {
             manifest.clustering.push(ClusteringDefinition {
                 id,
-                columns: vec![0],
+                columns: vec![FieldId::from(0)],
                 provider: "org.example.cluster".into(),
                 version: 1,
             });
@@ -394,7 +395,7 @@ mod tests {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         one_column_file("data/new.lance"),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -413,7 +414,7 @@ mod tests {
         assert_eq!(minted.physical_rows, Some(10));
         assert_eq!(minted.files.len(), 1);
         // The file's field list is stamped in from the action's refs.
-        assert_eq!(minted.files[0].fields.as_ref(), &[0]);
+        assert_eq!(minted.files[0].fields.as_ref(), &[FieldId::from(0)]);
         assert_eq!(next.max_fragment_id(), Some(1));
         assert_eq!(minted.clustering_id, clustering_id);
         assert_eq!(minted.metadata, metadata);
@@ -561,7 +562,7 @@ mod tests {
                     AddDataFile::try_new_unchecked(
                         Ref::Committed(1),
                         one_column_file("data/new.lance"),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -573,7 +574,7 @@ mod tests {
 
         let added = next.fragments.iter().find(|f| f.id == 1).unwrap();
         assert_eq!(added.files.len(), 1);
-        assert_eq!(added.files[0].fields.as_ref(), &[0]);
+        assert_eq!(added.files[0].fields.as_ref(), &[FieldId::from(0)]);
     }
 
     fn fragment_carrying(
@@ -662,7 +663,7 @@ mod tests {
             AddDataFile::try_new_unchecked(
                 Ref::Local(0),
                 one_column_file("data/moved.lance"),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 None,
                 data_change,
             )
@@ -684,7 +685,7 @@ mod tests {
             vec![crate::format::overlay::DataOverlayFile {
                 data_file: crate::format::DataFile::new(
                     "data/overlay.lance",
-                    vec![0],
+                    vec![FieldId::from(0)],
                     vec![0],
                     lance_file::version::ConcreteFileVersion::V2_0,
                     None,
@@ -702,7 +703,7 @@ mod tests {
         rearranged_data_file(false),
         Action::TombstoneFieldData(crate::transaction::action::TombstoneFieldData::new(
             Ref::Local(0),
-            vec![FieldRef::Committed(0)],
+            vec![FieldRef::Committed(FieldId::from(0))],
         )),
     ], "TombstoneFieldData")]
     fn test_a_rearranged_fragment_takes_no_data_change(

@@ -5,7 +5,10 @@ use arrow_array::RecordBatch;
 use lance_derive::async_trait;
 use std::collections::HashMap;
 
-use lance_core::{Result, datatypes::Schema};
+use lance_core::{
+    Result,
+    datatypes::{FieldId, Schema},
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::index_seed::IndexSeedWriter;
 
@@ -30,7 +33,7 @@ pub trait WriteSeedHook: Send + Sync {
 
     /// Current ZoneMap zone sizes by top-level field ID for carrying seeds
     /// through binary copy. Unspecified fields use the format default.
-    async fn index_rows_per_zone(&self, _table: &Table) -> Result<HashMap<i32, u64>> {
+    async fn index_rows_per_zone(&self, _table: &Table) -> Result<HashMap<FieldId, u64>> {
         Ok(HashMap::new())
     }
 }

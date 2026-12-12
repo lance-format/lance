@@ -87,6 +87,7 @@ mod tests {
     use super::*;
     use crate::Table;
     use arrow_array::record_batch;
+    use lance_core::FieldId;
     use lance_file::version::ConcreteFileVersion;
     use lance_table::feature_flags::FLAG_SPILLED_ROW_LINEAGE;
     use lance_table::format::{DataFile, RowDatasetVersionMeta};
@@ -144,7 +145,7 @@ mod tests {
             .unwrap();
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].files.len(), 2);
-        assert!(updated[0].files[0].fields.contains(&-2));
+        assert!(updated[0].files[0].fields.contains(&FieldId::TOMBSTONE));
         assert_eq!(updated[0].files[1].fields.as_ref(), &[val_field_id]);
 
         let Some(RowDatasetVersionMeta::Inline(bytes)) = &updated[0].last_updated_at_version_meta

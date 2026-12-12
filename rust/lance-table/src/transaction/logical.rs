@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 
@@ -60,7 +60,7 @@ pub struct ParentHeader<'a> {
     pub next_row_id: u64,
     /// Field-ID high-water mark used only when incoming 2.2+ files promote a
     /// legacy Blob v1 field to Blob v2.
-    pub field_high_water: i32,
+    pub field_high_water: FieldId,
     /// Whether the parent snapshot has stable row IDs enabled.
     pub uses_stable_row_ids: bool,
     /// Whether the parent snapshot carries `FLAG_FRAGMENT_REUSE_INDEX` on its
@@ -592,11 +592,10 @@ impl Transaction {
                 // so it stays, and being newer it stays last, preserving the
                 // ordering. Values that only moved supersede nothing.
                 if *data_change {
-                    let replaced_fields: Vec<u32> = new_files
+                    let replaced_fields: Vec<FieldId> = new_files
                         .iter()
                         .flat_map(|new_file| new_file.covered_field_ids(parent.schema))
-                        .filter(|&id| id >= 0)
-                        .map(|id| id as u32)
+                        .filter(|id| id.is_schema())
                         .collect();
                     let (mut superseded, newer): (Vec<_>, Vec<_>) = new_frag
                         .overlays
@@ -775,7 +774,7 @@ mod tests {
             fragment_count: 5,
             max_fragment_id: Some(4),
             next_row_id: 50,
-            field_high_water: 1,
+            field_high_water: FieldId::from(1),
             uses_stable_row_ids,
             uses_tagged_frag_reuse: false,
             clustering: &[],
@@ -792,7 +791,7 @@ mod tests {
         let mut f2 = Fragment::new(2).with_physical_rows(3);
         f2.add_file(
             "old.lance",
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             NonZero::new(256),
@@ -812,7 +811,7 @@ mod tests {
 
         let new_file = DataFile::new(
             "new_val.lance",
-            vec![1],
+            vec![FieldId::from(1)],
             vec![0],
             ConcreteFileVersion::V2_0,
             NonZero::new(128),

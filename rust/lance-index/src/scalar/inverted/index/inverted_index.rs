@@ -12,6 +12,7 @@ use crate::scalar::lance_format::{
 };
 use arc_swap::ArcSwapWeak;
 use lance_core::cache::CacheLoadOrigin;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index_core::metrics::{IndexTiming, LocalMetricsCollector};
@@ -3075,16 +3076,17 @@ impl InvertedIndex {
     /// The source and destination stores contain all the data this reads.
     ///
     /// ```
+    /// # use lance_core::datatypes::FieldId;
     /// # use lance_index::scalar::{IndexStore, RowAddrTranslatorRef, inverted::InvertedIndex};
     /// # async fn example(index: &InvertedIndex, map: RowAddrTranslatorRef<'_>, dest: &dyn IndexStore) -> lance_core::Result<()> {
-    /// index.remap_with_columns(map, dest, &[3]).await?;
+    /// index.remap_with_columns(map, dest, &[FieldId::from(3)]).await?;
     /// # Ok(()) }
     /// ```
     pub async fn remap_with_columns(
         &self,
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
-        fields: &[i32],
+        fields: &[FieldId],
     ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         let mut builder = self.to_builder()?;

@@ -14,7 +14,7 @@ use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema}
 use arrow_select::concat::concat_batches;
 use futures::TryStreamExt;
 use lance_arrow::FixedSizeListArrayExt;
-use lance_core::datatypes::BlobHandling;
+use lance_core::datatypes::{BlobHandling, FieldId};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datagen::{
@@ -3878,7 +3878,7 @@ fn test_fts_stats_byte_budget_planner_handles_large_and_legacy_segments() {
     let make_meta = |files: Option<Vec<IndexFile>>| IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "text_idx".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,

@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use crate::datatypes::{Fields, FieldsWithMeta};
 use crate::format::pb;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_io::traits::ProtoStruct;
@@ -37,7 +37,11 @@ impl From<&Metadata> for pb::Metadata {
             let fields_with_meta: FieldsWithMeta = (&stats_meta.schema).into();
             Some(pb::metadata::StatisticsMetadata {
                 schema: fields_with_meta.fields.0,
-                fields: stats_meta.leaf_field_ids.clone(),
+                fields: stats_meta
+                    .leaf_field_ids
+                    .iter()
+                    .map(|id| id.get())
+                    .collect(),
                 page_table_position: stats_meta.page_table_position as u64,
             })
         } else {
@@ -66,7 +70,11 @@ impl TryFrom<pb::Metadata> for Metadata {
                         fields: Fields(stats_meta.schema),
                         metadata: Default::default(),
                     })?,
-                    leaf_field_ids: stats_meta.fields,
+                    leaf_field_ids: stats_meta
+                        .fields
+                        .iter()
+                        .map(|id| FieldId::from(*id))
+                        .collect(),
                     page_table_position: stats_meta.page_table_position as usize,
                 })
             } else {
@@ -213,7 +221,7 @@ pub struct StatisticsMetadata {
     /// For a given field with id `i`, the statistics are stored in the field
     /// `i.null_count`, `i.min_value`, and `i.max_value`.
     pub schema: Schema,
-    pub leaf_field_ids: Vec<i32>,
+    pub leaf_field_ids: Vec<FieldId>,
     pub page_table_position: usize,
 }
 

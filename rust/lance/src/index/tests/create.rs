@@ -104,7 +104,7 @@ async fn test_unknown_index_type_does_not_block_queries_or_optimization() {
     let mut foreign_segment = write_vector_segment_metadata(
         &dataset,
         "foreign_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         fragment_ids,
         b"opaque external index",

@@ -814,7 +814,7 @@ fn inner_get_data_statistics<'local>(
     let data_stats = env.new_object("org/lance/ipc/DataStatistics", "()V", &[])?;
 
     for field in stats.fields {
-        let id = field.id as jint;
+        let id = field.id.get();
         let byte_size = field.bytes_on_disk as jlong;
         let filed_jobj = env.new_object(
             "org/lance/ipc/FieldStatistics",

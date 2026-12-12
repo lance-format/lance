@@ -846,6 +846,7 @@ async fn open_lance_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_core::datatypes::FieldId;
     use lance_index::pb::vector_index_details::*;
     use lance_index::pb::{HnswParameters, VectorIndexDetails};
 
@@ -1039,7 +1040,7 @@ mod tests {
         let index_details = Some(std::sync::Arc::new(details));
         let index = IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "test_index".to_string(),
             dataset_version: 1,
@@ -1066,7 +1067,7 @@ mod tests {
         let index_details = Some(std::sync::Arc::new(details));
         let index = IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "test_index".to_string(),
             dataset_version: 1,
@@ -1091,7 +1092,7 @@ mod tests {
         // Test that missing details return None
         let index = IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "test_index".to_string(),
             dataset_version: 1,
@@ -1133,7 +1134,7 @@ mod tests {
     fn index_over_field(field_id: i32, index_details: Option<prost_types::Any>) -> IndexMetadata {
         IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
-            fields: vec![field_id],
+            fields: vec![FieldId::from(field_id)],
             covering_fields: vec![],
             name: "idx".to_string(),
             dataset_version: 1,
@@ -1214,7 +1215,7 @@ mod tests {
         // vector type => must infer.
         let schema = schema_with_vector_and_scalar();
         let vec_id = schema.field("vec").unwrap().id;
-        let index = index_over_field(vec_id, None);
+        let index = index_over_field(vec_id.get(), None);
         assert!(needs_vector_details_inference(&index, &schema));
     }
 
@@ -1225,7 +1226,7 @@ mod tests {
         // skip the clone/infer/compare.
         let schema = schema_with_vector_and_scalar();
         let tag_id = schema.field("tag").unwrap().id;
-        let index = index_over_field(tag_id, None);
+        let index = index_over_field(tag_id.get(), None);
         assert!(!needs_vector_details_inference(&index, &schema));
     }
 
@@ -1235,7 +1236,7 @@ mod tests {
         // bytes => must infer.
         let schema = schema_with_vector_and_scalar();
         let vec_id = schema.field("vec").unwrap().id;
-        let index = index_over_field(vec_id, Some(vector_index_details_default()));
+        let index = index_over_field(vec_id.get(), Some(vector_index_details_default()));
         assert!(needs_vector_details_inference(&index, &schema));
     }
 
@@ -1252,7 +1253,7 @@ mod tests {
                 num_sub_vectors: 16,
             })),
         );
-        let index = index_over_field(vec_id, Some(details));
+        let index = index_over_field(vec_id.get(), Some(details));
         assert!(!needs_vector_details_inference(&index, &schema));
     }
 
@@ -1282,7 +1283,7 @@ mod tests {
             let index_details = Some(std::sync::Arc::new(details));
             let index = IndexMetadata {
                 uuid: uuid::Uuid::new_v4(),
-                fields: vec![0],
+                fields: vec![FieldId::from(0)],
                 covering_fields: vec![],
                 name: "test_index".to_string(),
                 dataset_version: 1,

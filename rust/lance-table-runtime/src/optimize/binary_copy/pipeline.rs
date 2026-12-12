@@ -14,7 +14,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::datatypes::{FieldId, Schema};
+use lance_core::{Error, Result};
 use lance_encoding::decoder::ColumnInfo;
 use lance_file::reader::CachedFileMetadata;
 use lance_file::version::ConcreteFileVersion;
@@ -50,7 +51,7 @@ pub(super) struct CopyContext<'d> {
     col_buffer_batch_limit: Option<u64>,
     pub(super) max_rows_per_file: u64,
     pub(super) carry_v1_seeds: bool,
-    pub(super) index_rows_per_zone: HashMap<i32, u64>,
+    pub(super) index_rows_per_zone: HashMap<FieldId, u64>,
     pub(super) unindexed_rows_per_zone: u64,
     io_pool: Arc<CompactionIoPool>,
 }

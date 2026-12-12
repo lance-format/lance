@@ -47,7 +47,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use lance_core::Error;
-use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
+use lance_core::datatypes::{Field as LanceCoreField, FieldId, LogicalType, Schema as LanceSchema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::{TempDir, TempStrDir};
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
@@ -3134,10 +3134,13 @@ async fn dataset_with_dropped_column(uri: &str, dropped: &str) -> Dataset {
         .await
         .unwrap();
     let dropped_id = ["a", "b", "c"].iter().position(|c| *c == dropped).unwrap() as i32;
-    let mut expected_ids: Vec<i32> = (0..3).filter(|id| *id != dropped_id).collect();
-    expected_ids.push(3);
+    let mut expected_ids: Vec<FieldId> = (0..3)
+        .filter(|id| *id != dropped_id)
+        .map(FieldId::from)
+        .collect();
+    expected_ids.push(FieldId::from(3));
     assert_eq!(dataset.schema().field_ids(), expected_ids);
-    assert_eq!(dataset.manifest.max_field_id(), 3);
+    assert_eq!(dataset.manifest.max_field_id(), FieldId::from(3));
     dataset
 }
 
@@ -3675,7 +3678,10 @@ async fn test_merge_rejects_renumbered_field_ids(#[case] dropped: &str, #[case] 
 
     let arrow_schema = ArrowSchema::from(dataset.schema());
     let renumbered = LanceSchema::try_from(&arrow_schema).unwrap();
-    assert_eq!(renumbered.field_ids(), vec![0, 1, 2]);
+    assert_eq!(
+        renumbered.field_ids(),
+        vec![FieldId::from(0), FieldId::from(1), FieldId::from(2)]
+    );
 
     let err = commit_merge(&dataset, renumbered).await.unwrap_err();
     assert!(matches!(err, Error::InvalidInput { .. }), "got {:?}", err);
@@ -3691,7 +3697,7 @@ async fn test_merge_rejects_dropped_field_id_reuse() {
 
     let mut schema = dataset.schema().clone();
     let mut field = LanceCoreField::try_from(&ArrowField::new("e", DataType::Int32, true)).unwrap();
-    field.id = 1;
+    field.id = FieldId::from(1);
     schema.fields.push(field);
 
     let err = commit_merge(&dataset, schema).await.unwrap_err();
@@ -3736,11 +3742,17 @@ async fn test_merge_rejects_renumbered_nested_field_ids() {
     let reader = RecordBatchIterator::new(vec![Ok(batch)], arrow_schema);
     let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
     dataset.drop_columns(&["s.x"]).await.unwrap();
-    assert_eq!(dataset.schema().field_ids(), vec![0, 2, 3]);
+    assert_eq!(
+        dataset.schema().field_ids(),
+        vec![FieldId::from(0), FieldId::from(2), FieldId::from(3)]
+    );
 
     let arrow_schema = ArrowSchema::from(dataset.schema());
     let renumbered = LanceSchema::try_from(&arrow_schema).unwrap();
-    assert_eq!(renumbered.field_ids(), vec![0, 1, 2]);
+    assert_eq!(
+        renumbered.field_ids(),
+        vec![FieldId::from(0), FieldId::from(1), FieldId::from(2)]
+    );
 
     let err = commit_merge(&dataset, renumbered).await.unwrap_err();
     assert!(matches!(err, Error::InvalidInput { .. }), "got {:?}", err);
@@ -3857,7 +3869,7 @@ async fn test_merge_allows_dropping_field(#[case] dropped: &str) {
 async fn test_merge_rejects_schema_only_path_remap() {
     let dataset = dataset_with_dropped_column("memory://", "c").await;
     let prior_id = dataset.schema().field("a").unwrap().id;
-    let fresh_id = dataset.manifest.max_field_id() + 1;
+    let fresh_id = FieldId::from(dataset.manifest.max_field_id().get() + 1);
 
     let mut schema = dataset.schema().clone();
     schema.mut_field_by_id(prior_id).unwrap().id = fresh_id;
@@ -3932,11 +3944,11 @@ async fn test_alter_columns_materializes_fresh_field_id_in_every_fragment() {
 }
 
 #[rstest::rstest]
-#[case::independent(vec![0], None)]
-#[case::repeated_carried_field(vec![1, 1], Some("more than once"))]
+#[case::independent(vec![FieldId::from(0)], None)]
+#[case::repeated_carried_field(vec![FieldId::from(1), FieldId::from(1)], Some("more than once"))]
 #[tokio::test]
 async fn test_create_index_commits_independent_covering_fields(
-    #[case] covering_fields: Vec<i32>,
+    #[case] covering_fields: Vec<FieldId>,
     #[case] refusal: Option<&str>,
 ) {
     let dir = TempStrDir::default();
@@ -3960,7 +3972,7 @@ async fn test_create_index_commits_independent_covering_fields(
     let index = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "covered_idx".to_string(),
-        fields: vec![0, 1],
+        fields: vec![FieldId::from(0), FieldId::from(1)],
         covering_fields: covering_fields.clone(),
         dataset_version: dataset.manifest.version,
         fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
@@ -4005,7 +4017,10 @@ async fn test_create_index_commits_independent_covering_fields(
     assert_eq!(dataset.manifest.writer_feature_flags & covering, covering);
     let reopened = DatasetBuilder::from_uri(uri).load().await.unwrap();
     let stored = reopened.load_indices().await.unwrap();
-    assert_eq!(stored[0].keyed_fields(), [0, 1]);
+    assert_eq!(
+        stored[0].keyed_fields(),
+        [FieldId::from(0), FieldId::from(1)]
+    );
     assert_eq!(stored[0].covering_fields, covering_fields);
 }
 
@@ -4036,8 +4051,8 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
     let index = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "covered_idx".to_string(),
-        fields: vec![0, 1],
-        covering_fields: vec![1],
+        fields: vec![FieldId::from(0), FieldId::from(1)],
+        covering_fields: vec![FieldId::from(1)],
         dataset_version: dataset.manifest.version,
         fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
         index_details: None,
@@ -4086,7 +4101,7 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
             .iter()
             .find(|i| i.name == "covered_idx")
             .map(|i| i.covering_fields.clone()),
-        Some(vec![1]),
+        Some(vec![FieldId::from(1)]),
         "precondition: the clone carries the covering declaration"
     );
     assert_ne!(
@@ -4218,8 +4233,8 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
     let index = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "covered_idx".to_string(),
-        fields: vec![0, 1],
-        covering_fields: vec![1],
+        fields: vec![FieldId::from(0), FieldId::from(1)],
+        covering_fields: vec![FieldId::from(1)],
         dataset_version: dataset.manifest.version,
         fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
         index_details: None,
@@ -4361,7 +4376,7 @@ mod composite {
     use arrow_schema::{DataType, Field, Schema};
     use futures::{TryStreamExt, stream};
     use lance_arrow::FixedSizeListArrayExt;
-    use lance_core::datatypes::Field as LanceField;
+    use lance_core::datatypes::{Field as LanceField, FieldId};
     use lance_core::utils::tempfile::TempStrDir;
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
@@ -4500,8 +4515,8 @@ mod composite {
         let index = IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "covered_idx".to_string(),
-            fields: vec![0, 1],
-            covering_fields: vec![1],
+            fields: vec![FieldId::from(0), FieldId::from(1)],
+            covering_fields: vec![FieldId::from(1)],
             dataset_version: dataset.manifest.version,
             fragment_bitmap: Some(RoaringBitmap::from_iter([0u32, 1])),
             index_details: None,
@@ -4685,7 +4700,7 @@ mod composite {
         );
 
         // Distinct ids all round: relocation re-resolved rather than reused.
-        let field_ids: HashSet<i32> = committed.schema().fields.iter().map(|f| f.id).collect();
+        let field_ids: HashSet<FieldId> = committed.schema().fields.iter().map(|f| f.id).collect();
         assert_eq!(field_ids.len(), committed.schema().fields.len());
         let fragment_ids: HashSet<u64> = committed.fragments().iter().map(|f| f.id).collect();
         assert_eq!(fragment_ids.len(), committed.fragments().len());
@@ -4908,7 +4923,7 @@ mod composite {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         first_file,
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -4918,13 +4933,13 @@ mod composite {
                 // fragment by the token it was minted under.
                 Action::TombstoneFieldData(TombstoneFieldData::new(
                     Ref::Local(0),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                 )),
                 Action::AddDataFile(
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         second_file,
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -4997,7 +5012,7 @@ mod composite {
         let dataset = commit(
             dataset,
             vec![
-                Action::DropField(DropField::new(FieldRef::Committed(0))),
+                Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(0)))),
                 Action::AddField(AddField::new(
                     0,
                     lance_core::datatypes::Field::try_from(Field::new("a", DataType::Int64, true))
@@ -5022,7 +5037,7 @@ mod composite {
         let schema = dataset.schema();
         assert_eq!(schema.fields.len(), 1);
         let field = schema.field("a").unwrap();
-        assert_ne!(field.id, 0);
+        assert_ne!(field.id, FieldId::from(0));
         assert_eq!(field.logical_type.to_string(), "int64");
     }
 
@@ -5066,7 +5081,10 @@ mod composite {
                 fragment.files[0].file_version().unwrap(),
                 LanceFileVersion::Legacy.resolve()
             );
-            assert_eq!(fragment.files[0].fields.as_ref(), &[0, 1]);
+            assert_eq!(
+                fragment.files[0].fields.as_ref(),
+                &[FieldId::from(0), FieldId::from(1)]
+            );
         }
         let before = dataset.scan().with_row_id().try_into_batch().await.unwrap();
         assert_eq!(
@@ -5085,7 +5103,9 @@ mod composite {
 
         let committed = commit(
             dataset,
-            vec![Action::DropField(DropField::new(FieldRef::Committed(0)))],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                FieldId::from(0),
+            )))],
         )
         .await;
         // Reopen with a fresh session so the page table is loaded from the
@@ -5099,7 +5119,10 @@ mod composite {
             assert_eq!(fragment.files.len(), 1);
             // The slot the dropped field was written at stays in place while
             // `b` is live, so the reader can still find `b`'s pages.
-            assert_eq!(fragment.files[0].fields.as_ref(), &[0, 1]);
+            assert_eq!(
+                fragment.files[0].fields.as_ref(),
+                &[FieldId::from(0), FieldId::from(1)]
+            );
         }
 
         let after = dataset.scan().with_row_id().try_into_batch().await.unwrap();
@@ -5210,7 +5233,7 @@ mod composite {
                     AddDataFile::try_new_unchecked(
                         Ref::Committed(2),
                         without_fields(file),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -5297,7 +5320,7 @@ mod composite {
                     "step",
                     vec![Action::TombstoneFieldData(TombstoneFieldData::new(
                         Ref::Committed(fragment_id),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                     ))],
                 )])),
                 None,
@@ -5502,7 +5525,10 @@ mod composite {
                 AddDataFile::try_new_unchecked(
                     Ref::Local(0),
                     existing_data_file(dataset, 0),
-                    vec![FieldRef::Committed(0), FieldRef::Committed(1)],
+                    vec![
+                        FieldRef::Committed(FieldId::from(0)),
+                        FieldRef::Committed(FieldId::from(1)),
+                    ],
                     None,
                     true,
                 )
@@ -5527,7 +5553,7 @@ mod composite {
                 AddDataFile::try_new_unchecked(
                     Ref::Local(0),
                     existing_data_file(dataset, 0),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     true,
                 )
@@ -5597,7 +5623,7 @@ mod composite {
         commit(
             test_dataset(false).await,
             vec![Action::AlterField(
-                AlterField::new(FieldRef::Committed(0)).with_nullable(true),
+                AlterField::new(FieldRef::Committed(FieldId::from(0))).with_nullable(true),
             )],
         )
         .await
@@ -5605,7 +5631,7 @@ mod composite {
 
     fn tighten_field_zero() -> Vec<Action> {
         vec![Action::AlterField(
-            AlterField::new(FieldRef::Committed(0)).with_nullable(false),
+            AlterField::new(FieldRef::Committed(FieldId::from(0))).with_nullable(false),
         )]
     }
 
@@ -5735,7 +5761,7 @@ mod composite {
         assert!(error.to_string().contains("Detached"), "{error}");
 
         detached(vec![Action::AlterField(
-            AlterField::new(FieldRef::Committed(0)).with_name("renamed"),
+            AlterField::new(FieldRef::Committed(FieldId::from(0))).with_name("renamed"),
         )])
         .await
         .unwrap();
@@ -5948,7 +5974,7 @@ mod composite {
             .execute_uncommitted()
             .await
             .unwrap();
-        assert_eq!(staged.fields, vec![1]);
+        assert_eq!(staged.fields, vec![FieldId::from(1)]);
         (dataset, staged)
     }
 
@@ -5965,17 +5991,17 @@ mod composite {
             .await
             .map(|group| (group.0, group.1))
             .unwrap();
-        assert_eq!(file.fields.as_ref(), &[0]);
+        assert_eq!(file.fields.as_ref(), &[FieldId::from(0)]);
         vec![
             Action::TombstoneFieldData(TombstoneFieldData::new(
                 Ref::Committed(fragment_id),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
             )),
             Action::AddDataFile(
                 AddDataFile::try_new_unchecked(
                     Ref::Committed(fragment_id),
                     without_fields(file),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     true,
                 )
@@ -6030,7 +6056,7 @@ mod composite {
         AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             uuid: Uuid::new_v4(),
             name: name.into(),
-            fields: vec![FieldRef::Committed(0)],
+            fields: vec![FieldRef::Committed(FieldId::from(0))],
             covering_fields: Vec::new(),
             index_details: None,
             index_version: 1,
@@ -6107,7 +6133,7 @@ mod composite {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         file,
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -6332,13 +6358,13 @@ mod composite {
         vec![
             Action::TombstoneFieldData(TombstoneFieldData::new(
                 Ref::Committed(0),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
             )),
             Action::AddDataFile(
                 AddDataFile::try_new_unchecked(
                     Ref::Committed(0),
                     file,
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     true,
                 )
@@ -6460,7 +6486,7 @@ mod composite {
                     name: "by_a".into(),
                     add_fragments: vec![Ref::Committed(1)],
                     remove_fragments: vec![0],
-                    fields: vec![FieldRef::Committed(0)],
+                    fields: vec![FieldRef::Committed(FieldId::from(0))],
                     covering_fields: Vec::new(),
                 })
                 .unwrap(),
@@ -6590,13 +6616,13 @@ mod composite {
             vec![
                 Action::TombstoneFieldData(TombstoneFieldData::new(
                     Ref::Committed(1),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                 )),
                 Action::AddDataFile(
                     AddDataFile::try_new_unchecked(
                         Ref::Committed(1),
                         file,
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -6676,7 +6702,7 @@ mod composite {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         file,
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -6974,7 +7000,7 @@ mod composite {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         file,
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -7017,13 +7043,13 @@ mod composite {
                 // nothing else in the commit says when they last changed.
                 Action::TombstoneFieldData(TombstoneFieldData::new(
                     Ref::Committed(rewritten),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                 )),
                 Action::AddDataFile(
                     AddDataFile::try_new_unchecked(
                         Ref::Committed(rewritten),
                         file,
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -7122,7 +7148,7 @@ mod composite {
                 AddDataFile::try_new_unchecked(
                     Ref::Local(0),
                     existing_data_file(dataset, 0),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     true,
                 )
@@ -7132,7 +7158,7 @@ mod composite {
         if let Some(key_hashes) = key_hashes {
             actions.push(Action::AssertUniqueKeys(
                 AssertUniqueKeys::try_new_unchecked(
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     KeyExistenceFilter {
                         field_ids: Vec::new(),
                         filter: FilterType::ExactSet(key_hashes.iter().copied().collect()),
@@ -7195,9 +7221,9 @@ mod composite {
             let mut actions = append_with_field_zero(dataset);
             actions.push(Action::AssertUniqueKeys(
                 AssertUniqueKeys::try_new_unchecked(
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     KeyExistenceFilter {
-                        field_ids: vec![0],
+                        field_ids: vec![FieldId::from(0)],
                         filter: FilterType::ExactSet([11u64].into_iter().collect()),
                     },
                 )
@@ -7322,7 +7348,7 @@ mod composite {
                     AddDataFile::try_new_unchecked(
                         Ref::Local(0),
                         existing_data_file(dataset, 0),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -7370,14 +7396,14 @@ mod composite {
         let reencode = vec![
             Action::TombstoneFieldData(TombstoneFieldData::new_unchecked(
                 Ref::Committed(fragment),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 false,
             )),
             Action::AddDataFile(
                 AddDataFile::try_new_unchecked(
                     Ref::Committed(fragment),
                     existing_data_file(&original, 0),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     false,
                 )
@@ -7451,7 +7477,7 @@ mod composite {
                 AddDataFile::try_new_unchecked(
                     Ref::Local(0),
                     b_only,
-                    vec![FieldRef::Committed(1)],
+                    vec![FieldRef::Committed(FieldId::from(1))],
                     None,
                     true,
                 )
@@ -7469,7 +7495,9 @@ mod composite {
 
         let dropped = commit(
             dataset.clone(),
-            vec![Action::DropField(DropField::new(FieldRef::Committed(0)))],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                FieldId::from(0),
+            )))],
         )
         .await;
 

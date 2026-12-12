@@ -10,6 +10,7 @@ use crate::dataset::{
 };
 use crate::utils::test::rerun_in_child_process;
 use arrow_array::StringArray;
+use lance_core::datatypes::FieldId;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
@@ -91,7 +92,7 @@ fn layout(dataset: &Dataset) -> Vec<Vec<Vec<i32>>> {
                 .metadata()
                 .files
                 .iter()
-                .map(|file| file.fields.to_vec())
+                .map(|file| file.fields.iter().map(|id| id.get()).collect())
                 .collect()
         })
         .collect()
@@ -398,7 +399,7 @@ async fn reclaim_removes_mixed_files_without_changing_rows_or_indices() {
     dataset = commit_overlay(
         dataset,
         0,
-        &[1],
+        &[FieldId::from(1)],
         OverlayCoverage::dense(bitmap([0, 2])),
         vec![i32_array([Some(101), Some(102)])],
     )
@@ -416,8 +417,14 @@ async fn reclaim_removes_mixed_files_without_changing_rows_or_indices() {
         .unwrap();
     let before_index = dataset.load_indices().await.unwrap()[0].clone();
     let before = dataset.manifest.fragments.clone();
-    assert_eq!(&*before[0].files[0].fields, &[0, 1, 2]);
-    assert_eq!(&*before[1].files[0].fields, &[0, TOMBSTONE_FIELD_ID]);
+    assert_eq!(
+        &*before[0].files[0].fields,
+        &[FieldId::from(0), FieldId::from(1), FieldId::from(2)]
+    );
+    assert_eq!(
+        &*before[1].files[0].fields,
+        &[FieldId::from(0), TOMBSTONE_FIELD_ID]
+    );
     assert!(!before[0].overlays.is_empty());
     assert!(before[0].deletion_file.is_some());
     assert!(before[1].last_updated_at_version_meta.is_some());
@@ -447,7 +454,10 @@ async fn reclaim_removes_mixed_files_without_changing_rows_or_indices() {
         DefaultCompactionPlanner::new_with_reclaim_dead_columns(repack_options(None)).unwrap();
     let plan = planner.plan(&dataset).await.unwrap();
     assert_eq!(plan.num_tasks(), 2);
-    for (task, (fragment, columns)) in plan.tasks().iter().zip([(0, vec![0, 1]), (1, vec![0])]) {
+    for (task, (fragment, columns)) in plan.tasks().iter().zip([
+        (0, vec![FieldId::from(0), FieldId::from(1)]),
+        (1, vec![FieldId::from(0)]),
+    ]) {
         assert_eq!(task.fragments[0].id, fragment);
         assert_eq!(
             task.kind,
@@ -519,9 +529,15 @@ async fn compaction_rewrites_and_repacks_in_one_run(#[values(false, true)] recla
     assert_eq!(plan.tasks[0].kind, CompactionTaskKind::RewriteFragments);
     assert_eq!(plan.tasks[0].fragments[0].id, 0);
     let columns = if reclaim {
-        vec![0, 1]
+        vec![FieldId::from(0), FieldId::from(1)]
     } else {
-        vec![0, 1, 2, 3, 4]
+        vec![
+            FieldId::from(0),
+            FieldId::from(1),
+            FieldId::from(2),
+            FieldId::from(3),
+            FieldId::from(4),
+        ]
     };
     assert_eq!(
         plan.tasks[1].kind,
@@ -760,7 +776,7 @@ async fn repack_task_refuses_output_properties(
         task: TaskData {
             output_clustering_id: clustering_id,
             output_metadata: metadata,
-            ..TaskData::repack_columns(fragment, vec![vec![3, 4]])
+            ..TaskData::repack_columns(fragment, vec![vec![FieldId::from(3), FieldId::from(4)]])
         },
         read_version: dataset.manifest.version,
         options: repack_options(Some(1)),
@@ -805,7 +821,10 @@ async fn repack_task_deletes_its_files_when_the_layout_is_refused() {
     let before = data_files();
 
     let task = CompactionTask {
-        task: TaskData::repack_columns(dataset.manifest.fragments[0].clone(), vec![vec![3, 4]]),
+        task: TaskData::repack_columns(
+            dataset.manifest.fragments[0].clone(),
+            vec![vec![FieldId::from(3), FieldId::from(4)]],
+        ),
         read_version: dataset.manifest.version,
         options: repack_options(Some(1)),
     };
@@ -1073,7 +1092,7 @@ async fn write_new_value_of_d(dataset: &mut Dataset, how: NewValueOfD) {
     }
 
     // Each case has to keep testing the commit shape it names.
-    let d_id = dataset.schema().field("d").unwrap().id as u32;
+    let d_id = dataset.schema().field("d").unwrap().id;
     let operation = dataset.read_transaction().await.unwrap().unwrap().operation;
     let shape_matches = match how {
         NewValueOfD::InPlaceUpdate => matches!(
@@ -1282,7 +1301,11 @@ fn repack_skips_a_fragment_holding_a_legacy_file() {
     ]));
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
-        lance_table::format::DataFile::new_legacy_from_fields("legacy.lance", vec![0], None),
+        lance_table::format::DataFile::new_legacy_from_fields(
+            "legacy.lance",
+            vec![FieldId::from(0)],
+            None,
+        ),
         v2_0_file("b.lance", vec![1]),
         v2_0_file("c.lance", vec![2]),
     ];
@@ -1292,7 +1315,14 @@ fn repack_skips_a_fragment_holding_a_legacy_file() {
     assert_eq!(plan(&fragment), None);
     // The same layout with a V2 file in its place is repacked.
     fragment.files[0] = v2_0_file("a.lance", vec![0]);
-    assert_eq!(plan(&fragment), Some(vec![vec![0, 1, 2]]));
+    assert_eq!(
+        plan(&fragment),
+        Some(vec![vec![
+            FieldId::from(0),
+            FieldId::from(1),
+            FieldId::from(2)
+        ]])
+    );
 }
 
 #[test]
@@ -1353,7 +1383,7 @@ fn repack_keeps_the_spilled_lineage_file() {
     let mut fragment = Fragment::new(0);
     fragment.add_file(
         "lineage.lance",
-        vec![0, ROW_ID_FIELD_ID],
+        vec![FieldId::from(0), ROW_ID_FIELD_ID],
         vec![0, 1],
         lance_file::version::ConcreteFileVersion::V2_0,
         None,
@@ -1361,7 +1391,7 @@ fn repack_keeps_the_spilled_lineage_file() {
     for (path, field) in [("b.lance", 1), ("c.lance", 2)] {
         fragment.add_file(
             path,
-            vec![field],
+            vec![FieldId::from(field)],
             vec![0],
             lance_file::version::ConcreteFileVersion::V2_0,
             None,
@@ -1372,13 +1402,13 @@ fn repack_keeps_the_spilled_lineage_file() {
     // Above the limit, the lineage file's column stays and the others move.
     assert_eq!(
         runtime::repack::plan_fragment_repack(&schema, &fragment, 3, 2),
-        Some(vec![vec![1, 2]])
+        Some(vec![vec![FieldId::from(1), FieldId::from(2)]])
     );
     // With a limit of 1 as well: a file a move cannot empty stays anyway, so
     // the lineage file keeps its column.
     assert_eq!(
         runtime::repack::plan_fragment_repack(&schema, &fragment, 3, 1),
-        Some(vec![vec![1, 2]])
+        Some(vec![vec![FieldId::from(1), FieldId::from(2)]])
     );
 }
 
@@ -1390,7 +1420,7 @@ fn v2_0_file(path: &str, fields: Vec<i32>) -> lance_table::format::DataFile {
     let indices = (0..fields.len() as i32).collect();
     lance_table::format::DataFile::new(
         path,
-        fields,
+        fields.into_iter().map(FieldId::from).collect(),
         indices,
         lance_file::version::ConcreteFileVersion::V2_0,
         None,
@@ -1443,7 +1473,7 @@ async fn reclaim_selects_only_safe_primary_file_replacements(
     fragment.files = match layout {
         MixedFileLayout::Legacy => vec![DataFile::new_legacy_from_fields(
             "legacy.lance",
-            vec![0, 99],
+            vec![FieldId::from(0), FieldId::from(99)],
             None,
         )],
         MixedFileLayout::Blob => vec![
@@ -1461,7 +1491,7 @@ async fn reclaim_selects_only_safe_primary_file_replacements(
         ],
         MixedFileLayout::SpilledLineage => {
             fragment.row_id_meta = Some(RowIdMeta::Column);
-            vec![mixed(vec![0, 99, ROW_ID_FIELD_ID])]
+            vec![mixed(vec![0, 99, ROW_ID_FIELD_ID.get()])]
         }
         MixedFileLayout::ExternalBase(base_id) => {
             let mut file = mixed(vec![0, 99]);
@@ -1485,7 +1515,7 @@ async fn reclaim_selects_only_safe_primary_file_replacements(
     let expected: Vec<_> = columns
         .into_iter()
         .map(|columns| CompactionTaskKind::RepackColumns {
-            files: vec![columns],
+            files: vec![columns.into_iter().map(FieldId::from).collect()],
         })
         .collect();
     assert_eq!(
@@ -1520,7 +1550,7 @@ fn repack_merges_around_a_blob_column() {
     ];
     assert_eq!(
         runtime::repack::plan_fragment_repack(&schema, &fragment, 3, 1),
-        Some(vec![vec![2, 3]])
+        Some(vec![vec![FieldId::from(2), FieldId::from(3)]])
     );
 }
 
@@ -1550,7 +1580,11 @@ fn repack_merges_every_movable_file_next_to_one_that_stays() {
     ];
     assert_eq!(
         runtime::repack::plan_fragment_repack(&schema, &fragment, 4, 2),
-        Some(vec![vec![2, 3, 4]])
+        Some(vec![vec![
+            FieldId::from(2),
+            FieldId::from(3),
+            FieldId::from(4)
+        ]])
     );
 }
 
@@ -1643,7 +1677,7 @@ async fn repack_applies_data_cache_bytes(#[case] version: LanceFileVersion) {
         compact_files(&mut dataset, options, None).await.unwrap();
         // d and e, merged into one file.
         let file = dataset.fragments()[0].files.last().unwrap().clone();
-        assert_eq!(file.fields.as_ref(), &[3, 4]);
+        assert_eq!(file.fields.as_ref(), &[FieldId::from(3), FieldId::from(4)]);
 
         let path = dataset
             .data_file_dir(&file)
@@ -1823,7 +1857,7 @@ fn repack_merges_around_a_blob_outside_the_kept_file() {
     ]));
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
-        v2_0_file("lineage.lance", vec![0, ROW_ID_FIELD_ID]),
+        v2_0_file("lineage.lance", vec![0, ROW_ID_FIELD_ID.get()]),
         v2_0_file("img.lance", vec![1]),
         v2_0_file("d.lance", vec![2]),
         v2_0_file("e.lance", vec![3]),
@@ -1832,7 +1866,7 @@ fn repack_merges_around_a_blob_outside_the_kept_file() {
     for max_files in [1, 2] {
         assert_eq!(
             runtime::repack::plan_fragment_repack(&schema, &fragment, 4, max_files),
-            Some(vec![vec![2, 3]]),
+            Some(vec![vec![FieldId::from(2), FieldId::from(3)]]),
             "max_files={max_files}"
         );
     }
@@ -1863,7 +1897,7 @@ fn repack_never_adds_a_file() {
     ]));
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
-        v2_0_file("lineage.lance", vec![0, ROW_ID_FIELD_ID]),
+        v2_0_file("lineage.lance", vec![0, ROW_ID_FIELD_ID.get()]),
         v2_0_file("mixed.lance", vec![1, 2]),
     ];
     fragment.row_id_meta = Some(RowIdMeta::Column);
@@ -1897,7 +1931,10 @@ fn repack_never_adds_a_file() {
         v2_0_file("e.lance", vec![2]),
         v2_0_file("f.lance", vec![3]),
     ];
-    assert_eq!(plan(&schema, &fragment, 2), Some(vec![vec![2, 3]]));
+    assert_eq!(
+        plan(&schema, &fragment, 2),
+        Some(vec![vec![FieldId::from(2), FieldId::from(3)]])
+    );
 }
 
 /// A file holding a struct's header next to another column is emptied only
@@ -1922,7 +1959,16 @@ fn repack_moves_a_struct_with_its_header() {
         child("b"),
         child("c"),
     ]);
-    let schema = lance_schema(arrow).project_by_ids(&[0, 1, 3, 4, 5], false);
+    let schema = lance_schema(arrow).project_by_ids(
+        &[
+            FieldId::from(0),
+            FieldId::from(1),
+            FieldId::from(3),
+            FieldId::from(4),
+            FieldId::from(5),
+        ],
+        false,
+    );
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
         v2_0_file("a.lance", vec![0, 1, 2]),
@@ -1931,7 +1977,14 @@ fn repack_moves_a_struct_with_its_header() {
     ];
     // Keeping s.lance would leave a.lance alive on the header; keeping
     // a.lance lets s.lance and b.lance both go.
-    assert_eq!(plan(&schema, &fragment), Some(vec![vec![1, 4, 5]]));
+    assert_eq!(
+        plan(&schema, &fragment),
+        Some(vec![vec![
+            FieldId::from(1),
+            FieldId::from(4),
+            FieldId::from(5)
+        ]])
+    );
 
     // a=0, s=1 {x=2, y=3, z=4} (x, z dropped), b=5, c=6: both a.lance and
     // b.lance hold the header.
@@ -1945,14 +1998,30 @@ fn repack_moves_a_struct_with_its_header() {
         child("b"),
         child("c"),
     ]);
-    let schema = lance_schema(arrow).project_by_ids(&[0, 1, 3, 5, 6], false);
+    let schema = lance_schema(arrow).project_by_ids(
+        &[
+            FieldId::from(0),
+            FieldId::from(1),
+            FieldId::from(3),
+            FieldId::from(5),
+            FieldId::from(6),
+        ],
+        false,
+    );
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
         v2_0_file("a.lance", vec![0, 1, 2]),
         v2_0_file("b.lance", vec![5, 1, 4]),
         v2_0_file("s.lance", vec![1, 3, 6]),
     ];
-    assert_eq!(plan(&schema, &fragment), Some(vec![vec![1, 5, 6]]));
+    assert_eq!(
+        plan(&schema, &fragment),
+        Some(vec![vec![
+            FieldId::from(1),
+            FieldId::from(5),
+            FieldId::from(6)
+        ]])
+    );
 }
 
 /// A fragment whose first file still holds a dropped struct child reaches one
@@ -2103,13 +2172,16 @@ fn repack_merges_only_files_it_empties() {
     let schema = lance_schema(arrow);
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
-        v2_0_file("lineage.lance", vec![0, 1, ROW_ID_FIELD_ID]),
+        v2_0_file("lineage.lance", vec![0, 1, ROW_ID_FIELD_ID.get()]),
         v2_0_file("c1.lance", vec![0, 2]),
         v2_0_file("b.lance", vec![3]),
         v2_0_file("c.lance", vec![4]),
     ];
     fragment.row_id_meta = Some(RowIdMeta::Column);
-    assert_eq!(plan(&schema, &fragment, 2), Some(vec![vec![3, 4]]));
+    assert_eq!(
+        plan(&schema, &fragment, 2),
+        Some(vec![vec![FieldId::from(3), FieldId::from(4)]])
+    );
 
     // a=0, s=1 {x=2, y=3}, b=4, c=5. k.lance is the largest and shares s with
     // m1.lance; keeping k leaves s and m1 alone and merges b and c.
@@ -2136,7 +2208,10 @@ fn repack_merges_only_files_it_empties() {
         sized("m2.lance", vec![4], 10),
         sized("m3.lance", vec![5], 10),
     ];
-    assert_eq!(plan(&schema, &fragment, 2), Some(vec![vec![4, 5]]));
+    assert_eq!(
+        plan(&schema, &fragment, 2),
+        Some(vec![vec![FieldId::from(4), FieldId::from(5)]])
+    );
 }
 
 /// When every file holds the struct, the largest file is kept with its other
@@ -2171,14 +2246,17 @@ fn repack_keeps_the_largest_file_that_shares_a_struct() {
         sized("m1.lance", vec![1, 3], 10),
         sized("m2.lance", vec![1, 4], 10),
     ];
-    assert_eq!(plan(&schema, &fragment), Some(vec![vec![1]]));
+    assert_eq!(plan(&schema, &fragment), Some(vec![vec![FieldId::from(1)]]));
 
     fragment.files = vec![
         sized("k.lance", vec![0, 1, 2], 100),
         sized("m1.lance", vec![1, 3, 4], 10),
         sized("m2.lance", vec![5], 10),
     ];
-    assert_eq!(plan(&schema, &fragment), Some(vec![vec![1, 5]]));
+    assert_eq!(
+        plan(&schema, &fragment),
+        Some(vec![vec![FieldId::from(1), FieldId::from(5)]])
+    );
 }
 
 /// When the search finds no file to keep while two others merge, the files
@@ -2204,7 +2282,10 @@ fn repack_merges_all_files_when_none_can_stay() {
         v2_0_file("y.lance", vec![0, 2]),
         v2_0_file("z.lance", vec![0, 3]),
     ];
-    assert_eq!(plan(&schema, &fragment, 2), Some(vec![vec![0]]));
+    assert_eq!(
+        plan(&schema, &fragment, 2),
+        Some(vec![vec![FieldId::from(0)]])
+    );
     assert_eq!(plan(&schema, &fragment, 2), plan(&schema, &fragment, 1));
 
     // s=0 {x=1, y=2}, t=3 {p=4, q=5}: the first file shares s with the
@@ -2226,7 +2307,10 @@ fn repack_merges_all_files_when_none_can_stay() {
         v2_0_file("y.lance", vec![0, 2]),
         v2_0_file("q.lance", vec![3, 5]),
     ];
-    assert_eq!(plan(&schema, &fragment, 2), Some(vec![vec![0, 3]]));
+    assert_eq!(
+        plan(&schema, &fragment, 2),
+        Some(vec![vec![FieldId::from(0), FieldId::from(3)]])
+    );
     assert_eq!(plan(&schema, &fragment, 2), plan(&schema, &fragment, 1));
 
     // a=0, s=1 {x=2 (dropped), y=3}: two files hold a column and a third
@@ -2241,13 +2325,19 @@ fn repack_merges_all_files_when_none_can_stay() {
             true,
         ),
     ]))
-    .project_by_ids(&[0, 1, 3], false);
+    .project_by_ids(
+        &[FieldId::from(0), FieldId::from(1), FieldId::from(3)],
+        false,
+    );
     fragment.files = vec![
         v2_0_file("h.lance", vec![1, 2]),
         v2_0_file("a.lance", vec![0]),
         v2_0_file("sy.lance", vec![1, 3]),
     ];
-    assert_eq!(plan(&schema, &fragment, 2), Some(vec![vec![0, 1]]));
+    assert_eq!(
+        plan(&schema, &fragment, 2),
+        Some(vec![vec![FieldId::from(0), FieldId::from(1)]])
+    );
     assert_eq!(plan(&schema, &fragment, 2), plan(&schema, &fragment, 1));
 }
 
@@ -2272,7 +2362,15 @@ fn repack_keeps_the_largest_file_next_to_a_header_only_file() {
         ),
         child("b"),
     ]))
-    .project_by_ids(&[0, 1, 3, 4], false);
+    .project_by_ids(
+        &[
+            FieldId::from(0),
+            FieldId::from(1),
+            FieldId::from(3),
+            FieldId::from(4),
+        ],
+        false,
+    );
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
         sized("h.lance", vec![1, 2], 10),
@@ -2282,7 +2380,7 @@ fn repack_keeps_the_largest_file_next_to_a_header_only_file() {
     ];
     assert_eq!(
         runtime::repack::plan_fragment_repack(&schema, &fragment, 4, 2),
-        Some(vec![vec![1, 4]])
+        Some(vec![vec![FieldId::from(1), FieldId::from(4)]])
     );
 }
 
@@ -2321,7 +2419,7 @@ fn repack_prefers_leaving_the_largest_file_in_place() {
     // Keeping m3 merges m1 and m2 (s and c) and leaves k holding t.
     assert_eq!(
         runtime::repack::plan_fragment_repack(&schema, &fragment, 4, 3),
-        Some(vec![vec![0, 7]])
+        Some(vec![vec![FieldId::from(0), FieldId::from(7)]])
     );
 }
 
@@ -2342,7 +2440,7 @@ fn repack_plans_nothing_for_header_only_files() {
         ])),
         true,
     )]))
-    .project_by_ids(&[0, 4], false);
+    .project_by_ids(&[FieldId::from(0), FieldId::from(4)], false);
     let mut fragment = Fragment::new(0);
     fragment.files = vec![
         v2_0_file("a.lance", vec![0, 1]),
@@ -2387,6 +2485,10 @@ fn repack_prefers_the_proposal_leaving_the_fewest_files() {
     ];
     assert_eq!(
         runtime::repack::plan_fragment_repack(&schema, &fragment, 4, 2),
-        Some(vec![vec![1, 4, 5]])
+        Some(vec![vec![
+            FieldId::from(1),
+            FieldId::from(4),
+            FieldId::from(5)
+        ]])
     );
 }

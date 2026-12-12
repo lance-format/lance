@@ -14,6 +14,7 @@ pub(crate) use lance_table::system_index::mem_wal::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_core::datatypes::FieldId;
 
     use std::collections::HashMap;
 
@@ -417,7 +418,7 @@ mod tests {
         IndexMetadata {
             uuid: Uuid::new_v4(),
             name: name.to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: Some(roaring::RoaringBitmap::from_iter(fragments.iter().copied())),

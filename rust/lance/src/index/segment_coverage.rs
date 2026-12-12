@@ -251,6 +251,7 @@ impl SegmentCoverage {
 #[cfg(test)]
 mod tests {
     use arrow_array::{RecordBatchIterator, record_batch};
+    use lance_core::datatypes::FieldId;
     use rstest::rstest;
     use uuid::Uuid;
 
@@ -261,7 +262,7 @@ mod tests {
         IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "idx".to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap,

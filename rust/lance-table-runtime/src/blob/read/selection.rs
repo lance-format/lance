@@ -4,7 +4,7 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, RecordBatch, StructArray};
-use lance_core::datatypes::{BlobVersion, Schema, parse_field_path};
+use lance_core::datatypes::{BlobVersion, FieldId, Schema, parse_field_path};
 use lance_core::{Error, ROW_ADDR, Result};
 
 use super::plan::ResolvedBlobSelection;
@@ -151,7 +151,7 @@ impl Table {
 }
 
 /// Validate that `column` exists and is a blob column, returning its field id.
-pub(super) fn validate_blob_column(schema: &Schema, column: &str) -> Result<u32> {
+pub(super) fn validate_blob_column(schema: &Schema, column: &str) -> Result<FieldId> {
     let blob_field = schema
         .field(column)
         .ok_or_else(|| Error::field_not_found(column, schema.field_paths()))?;
@@ -160,13 +160,13 @@ pub(super) fn validate_blob_column(schema: &Schema, column: &str) -> Result<u32>
             format!("the column '{}' is not a blob column", column).into(),
         ));
     }
-    Ok(blob_field.id as u32)
+    Ok(blob_field.id)
 }
 
 /// Resolve every row address and non-null payload in the selection.
 pub(super) async fn collect_blob_selection(
     table: &Table,
-    blob_field_id: u32,
+    blob_field_id: FieldId,
     column: &str,
     selection: TakeSelection<'_>,
 ) -> Result<Vec<ResolvedBlobSelection>> {

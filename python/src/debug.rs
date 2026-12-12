@@ -61,7 +61,7 @@ impl PrettyPrintableFragment {
                 let schema = schema.project_by_ids(&file.fields, false);
                 PrettyPrintableDataFile {
                     path: file.path.clone(),
-                    fields: file.fields.to_vec(),
+                    fields: file.fields.iter().map(|id| id.get()).collect(),
                     column_indices: file.column_indices.to_vec(),
                     schema,
                     major_version: file.file_major_version,

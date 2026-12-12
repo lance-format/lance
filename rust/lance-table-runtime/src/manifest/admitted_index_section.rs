@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use futures::TryStreamExt;
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 use lance_io::scheduler::PayloadReadBudget;
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use prost::Message;
@@ -210,7 +210,7 @@ impl AdmittedIndexSection {
     /// for objects outside the selected native inverted index.
     pub fn visit_fts_entries(
         &self,
-        field_id: i32,
+        field_id: FieldId,
         is_inverted: impl Fn(&str) -> bool,
         mut visit: impl FnMut(&[u8], u64) -> Result<()>,
     ) -> Result<()> {
@@ -255,7 +255,7 @@ impl AdmittedIndexSection {
                     _ => skip_field(kind, tag, &mut wire, DecodeContext::default())?,
                 }
             }
-            if inverted && fields == 1 && first == Some(field_id) {
+            if inverted && fields == 1 && first == Some(field_id.get()) {
                 visit(entry, Self::fts_entry_workspace(entry)?)?;
             }
             Ok(())

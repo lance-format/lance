@@ -483,8 +483,8 @@ async fn test_staged_rtree_after_rewrite_columns(
             .await
             .unwrap()
     };
-    let point_field_id = dataset.schema().field("point").unwrap().id as u32;
-    let id_field_id = dataset.schema().field("id").unwrap().id as u32;
+    let point_field_id = dataset.schema().field("point").unwrap().id;
+    let id_field_id = dataset.schema().field("id").unwrap().id;
     assert!(fields_modified.contains(&point_field_id));
     assert!(!fields_modified.contains(&id_field_id));
     let mut updated = dataset.clone();

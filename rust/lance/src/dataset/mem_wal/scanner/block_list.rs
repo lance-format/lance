@@ -664,15 +664,16 @@ pub async fn write_pk_sidecar(
 ) -> Result<()> {
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::cache::LanceCache;
+    use lance_core::datatypes::FieldId;
     use lance_index::scalar::btree::train_btree_index;
     use lance_io::storage::Storage;
 
     use crate::dataset::mem_wal::util::pk_index_path;
 
-    let pk: Vec<(String, i32)> = pk_columns
+    let pk: Vec<(String, FieldId)> = pk_columns
         .iter()
         .enumerate()
-        .map(|(i, c)| (c.to_string(), i as i32))
+        .map(|(i, c)| (c.to_string(), FieldId::from(i as i32)))
         .collect();
     let mut index = IndexStore::new();
     index.enable_pk_index(&pk);
@@ -710,6 +711,7 @@ mod tests {
     use crate::dataset::mem_wal::scanner::data_source::{LsmDataSource, LsmGeneration};
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
+    use lance_core::datatypes::FieldId;
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -723,7 +725,7 @@ mod tests {
     fn active_source(shard: Uuid, generation: u64, ids: &[i32]) -> LsmDataSource {
         let store = BatchStore::with_capacity(16);
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         for &id in ids {
             let b = id_batch(&[id]);
             let (bp, off, _) = store.append(b.clone()).unwrap();
@@ -891,7 +893,7 @@ mod tests {
         // index yet not visible) — the concurrent-write race.
         let g2_store = BatchStore::with_capacity(8);
         let mut g2_index = IndexStore::new();
-        g2_index.enable_pk_index(&[("id".to_string(), 0)]);
+        g2_index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let b0 = id_batch(&[99]);
         let (bp0, off0, _) = g2_store.append(b0.clone()).unwrap();
         g2_index
@@ -1036,7 +1038,7 @@ mod tests {
         // Index the same batch twice at the same offset, as the flusher +
         // a replay would, then train the sidecar from that index.
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index.insert(&batch, 0).unwrap();
         index.insert(&batch, 0).unwrap();
         let training = index.pk_training_batches(8192).unwrap();

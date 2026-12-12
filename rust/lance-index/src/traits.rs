@@ -4,6 +4,7 @@
 use std::fmt::Display;
 
 use lance_core::Result;
+use lance_core::datatypes::FieldId;
 
 use lance_table::format::IndexMetadata;
 
@@ -389,7 +390,7 @@ pub trait IndexDescription: Send + Sync {
     fn rows_indexed(&self) -> u64;
 
     /// Returns the ids of the fields that the index is built on.
-    fn field_ids(&self) -> &[u32];
+    fn field_ids(&self) -> &[FieldId];
 
     /// Returns a JSON string representation of the index details
     ///

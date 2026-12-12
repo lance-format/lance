@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_table::transaction::action::{
@@ -186,7 +186,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
             } else {
                 None
             };
-        let mut read_fields_for_fence: Vec<i32> = params
+        let mut read_fields_for_fence: Vec<FieldId> = params
             .on
             .iter()
             .chain(output.condition_target_columns.iter())
@@ -252,7 +252,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         mut deletions: lance_table_runtime::write::DeletionArtifacts,
         mut updated_fragments: Vec<lance_table::format::Fragment>,
         inserted_fragments: Vec<lance_table::format::Fragment>,
-        read_fields_for_fence: Vec<i32>,
+        read_fields_for_fence: Vec<FieldId>,
         key_filter: Option<lance_table::format::key_existence::KeyExistenceFilter>,
         write_version: ConcreteFileVersion,
         target_bases_info: Option<&[TargetBaseInfo]>,
@@ -359,7 +359,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         &mut self,
         rewritten_fragments: Vec<lance_table::transaction::FragmentColumnRewrite>,
         inserted_fragments: Vec<lance_table::format::Fragment>,
-        read_fields_for_fence: Vec<i32>,
+        read_fields_for_fence: Vec<FieldId>,
         key_filter: Option<lance_table::format::key_existence::KeyExistenceFilter>,
     ) -> Result<()> {
         if rewritten_fragments.is_empty() && inserted_fragments.is_empty() {

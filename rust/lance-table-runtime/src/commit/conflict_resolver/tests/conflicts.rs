@@ -8,6 +8,8 @@ use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::transaction::DataOverlayGroup;
 use roaring::RoaringBitmap;
 
+use crate::test_util::field_ids;
+
 #[test]
 fn test_conflicts() {
     use ConflictResult::*;
@@ -15,7 +17,7 @@ fn test_conflicts() {
     let index0 = IndexMetadata {
         uuid: uuid::Uuid::new_v4(),
         name: "test".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -73,7 +75,7 @@ fn test_conflicts() {
             removed_fragment_ids: vec![1],
             updated_fragments: vec![fragment0.clone()],
             new_fragments: vec![fragment2.clone()],
-            fields_modified: vec![0],
+            fields_modified: vec![FieldId::from(0)],
             mem_wal_dir_id: None,
             compacted_sstables: Vec::new(),
             fields_for_preserving_frag_bitmap: vec![],
@@ -282,7 +284,7 @@ fn test_conflicts() {
                 updated_fragments: vec![fragment0],
                 removed_fragment_ids: vec![],
                 new_fragments: vec![fragment2],
-                fields_modified: vec![0],
+                fields_modified: vec![FieldId::from(0)],
                 mem_wal_dir_id: None,
                 compacted_sstables: Vec::new(),
                 fields_for_preserving_frag_bitmap: vec![],
@@ -544,7 +546,7 @@ fn test_data_overlay_conflicts() {
         groups: vec![DataOverlayGroup {
             fragment_id,
             overlays: vec![DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
+                data_file: DataFile::new_legacy_from_fields("overlay.lance", field_ids([0]), None),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                 committed_version: 0,
             }],
@@ -586,7 +588,7 @@ fn test_data_overlay_conflicts() {
         removed_fragment_ids: vec![],
         updated_fragments: updated,
         new_fragments: vec![],
-        fields_modified: vec![0],
+        fields_modified: vec![FieldId::from(0)],
         mem_wal_dir_id: None,
         compacted_sstables: Vec::new(),
         fields_for_preserving_frag_bitmap: vec![],
@@ -633,7 +635,7 @@ fn test_data_overlay_conflicts() {
             Operation::DataReplacement {
                 replacements: vec![DataReplacementGroup(
                     1,
-                    DataFile::new_legacy_from_fields("r.lance", vec![0], None),
+                    DataFile::new_legacy_from_fields("r.lance", field_ids([0]), None),
                 )],
                 data_change: true,
             },
@@ -688,7 +690,7 @@ fn test_data_overlay_conflicts() {
         ),
         (
             Operation::Project {
-                schema: two_field_schema.project_by_ids(&[1], true),
+                schema: two_field_schema.project_by_ids(&[FieldId::from(1)], true),
                 preserves_nullability: true,
             },
             Retryable,
@@ -766,7 +768,7 @@ fn test_rewrite_conflicts_with_data_overlay() {
         groups: vec![DataOverlayGroup {
             fragment_id,
             overlays: vec![DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
+                data_file: DataFile::new_legacy_from_fields("overlay.lance", field_ids([0]), None),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                 committed_version: 0,
             }],
@@ -830,7 +832,7 @@ fn test_update_conflicts_with_data_overlay() {
     use lance_table::transaction::{DataOverlayGroup, UpdateMode};
     use roaring::RoaringBitmap;
 
-    let overlay_on_field = |fragment_id: u64, field: i32| Operation::DataOverlay {
+    let overlay_on_field = |fragment_id: u64, field: FieldId| Operation::DataOverlay {
         groups: vec![DataOverlayGroup {
             fragment_id,
             overlays: vec![DataOverlayFile {
@@ -840,14 +842,14 @@ fn test_update_conflicts_with_data_overlay() {
             }],
         }],
     };
-    let overlay_on = |fragment_id: u64| overlay_on_field(fragment_id, 0);
+    let overlay_on = |fragment_id: u64| overlay_on_field(fragment_id, FieldId::from(0));
     // Our update always touches fragment 1.
     let update =
         |update_mode: Option<UpdateMode>, new_fragments: Vec<Fragment>| Operation::Update {
             removed_fragment_ids: vec![],
             updated_fragments: vec![Fragment::new(1)],
             new_fragments,
-            fields_modified: vec![0],
+            fields_modified: vec![FieldId::from(0)],
             mem_wal_dir_id: None,
             compacted_sstables: Vec::new(),
             fields_for_preserving_frag_bitmap: vec![],
@@ -913,7 +915,7 @@ fn test_update_conflicts_with_data_overlay() {
         // tombstoning, so it stays compatible.
         (
             update(Some(UpdateMode::RewriteColumns), vec![]),
-            overlay_on_field(1, 7),
+            overlay_on_field(1, FieldId::from(7)),
             Some(rows_on(1, &[0])),
             false,
         ),
@@ -1370,13 +1372,16 @@ fn test_delete_conflicts_with_data_overlay(
     let first_field_offsets = RoaringBitmap::from_iter([0]);
     let (fields, coverage) = match second_field_offset {
         Some(offset) => (
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             OverlayCoverage::sparse(vec![
                 first_field_offsets,
                 RoaringBitmap::from_iter([offset]),
             ]),
         ),
-        None => (vec![0], OverlayCoverage::dense(first_field_offsets)),
+        None => (
+            vec![FieldId::from(0)],
+            OverlayCoverage::dense(first_field_offsets),
+        ),
     };
     let overlay = Operation::DataOverlay {
         groups: vec![DataOverlayGroup {
@@ -1597,13 +1602,16 @@ fn test_delete_only_update_conflicts_with_data_overlay(
     let first_field_offsets = RoaringBitmap::from_iter([0]);
     let (fields, coverage) = match second_field_offset {
         Some(offset) => (
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             OverlayCoverage::sparse(vec![
                 first_field_offsets,
                 RoaringBitmap::from_iter([offset]),
             ]),
         ),
-        None => (vec![0], OverlayCoverage::dense(first_field_offsets)),
+        None => (
+            vec![FieldId::from(0)],
+            OverlayCoverage::dense(first_field_offsets),
+        ),
     };
     let overlay = Operation::DataOverlay {
         groups: vec![DataOverlayGroup {
@@ -1696,7 +1704,7 @@ fn test_schema_change_blocks_stale_append(
             fragments: vec![Fragment {
                 files: vec![DataFile::new_legacy_from_fields(
                     "append.lance",
-                    written_fields.clone(),
+                    written_fields.iter().copied().map(FieldId::from).collect(),
                     None,
                 )],
                 ..Fragment::new(1)
@@ -1762,7 +1770,7 @@ fn test_non_null_claim_barrier() {
     use lance_table::transaction::{DataOverlayGroup, UpdateMode};
     use roaring::RoaringBitmap;
 
-    let file = || DataFile::new_legacy_from_fields("w.lance", vec![0], None);
+    let file = || DataFile::new_legacy_from_fields("w.lance", field_ids([0]), None);
     let writers = [
         (
             "append",
@@ -1776,7 +1784,7 @@ fn test_non_null_claim_barrier() {
                 removed_fragment_ids: vec![],
                 updated_fragments: vec![Fragment::new(0)],
                 new_fragments: vec![],
-                fields_modified: vec![0],
+                fields_modified: vec![FieldId::from(0)],
                 mem_wal_dir_id: None,
                 compacted_sstables: Vec::new(),
                 fields_for_preserving_frag_bitmap: vec![],
@@ -1858,7 +1866,7 @@ fn test_non_null_claim_barrier() {
 #[case::field_survives_the_projection(0, false)]
 #[case::field_dropped_by_the_projection(1, true)]
 fn test_column_rewrite_conflicts_with_a_projection_that_dropped_its_field(
-    #[case] field_modified: u32,
+    #[case] field_modified: i32,
     #[case] expect_conflict: bool,
 ) {
     use lance_table::transaction::UpdateMode;
@@ -1867,7 +1875,7 @@ fn test_column_rewrite_conflicts_with_a_projection_that_dropped_its_field(
         removed_fragment_ids: vec![],
         updated_fragments: vec![Fragment::new(0)],
         new_fragments: vec![],
-        fields_modified: vec![field_modified],
+        fields_modified: vec![FieldId::from(field_modified)],
         mem_wal_dir_id: None,
         compacted_sstables: Vec::new(),
         fields_for_preserving_frag_bitmap: vec![],
@@ -1930,7 +1938,7 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
     let moved_fragment = Fragment::new(0)
         .with_file(
             "moved.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             LanceFileVersion::Stable.resolve(),
             NonZero::new(10),
@@ -1954,7 +1962,7 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
         groups: vec![DataOverlayGroup {
             fragment_id: 0,
             overlays: vec![DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
+                data_file: DataFile::new_legacy_from_fields("overlay.lance", field_ids([0]), None),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter(coverage_offsets)),
                 committed_version: 0,
             }],
@@ -2001,13 +2009,13 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
 #[case::indexed_field_updated(0, vec![0])]
 #[case::other_field_updated(1, vec![0, 1])]
 fn test_create_index_rebase_prunes_updated_field_coverage(
-    #[case] field_modified: u32,
+    #[case] field_modified: i32,
     #[case] expected_fragment_ids: Vec<u32>,
 ) {
     let index = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "test".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: Some(RoaringBitmap::from_iter([0, 1])),
@@ -2052,7 +2060,7 @@ fn test_create_index_rebase_prunes_updated_field_coverage(
             updated_fragments: vec![Fragment::new(1)],
             removed_fragment_ids: vec![],
             new_fragments: vec![],
-            fields_modified: vec![field_modified],
+            fields_modified: vec![FieldId::from(field_modified)],
             mem_wal_dir_id: None,
             compacted_sstables: Vec::new(),
             fields_for_preserving_frag_bitmap: vec![],
@@ -2092,10 +2100,10 @@ impl CoveringShape {
             uuid: Uuid::new_v4(),
             name: "covered".to_string(),
             fields: match self {
-                Self::Suffix => vec![KEYED, CARRIED],
-                Self::KeysOnly => vec![KEYED],
+                Self::Suffix => field_ids([KEYED, CARRIED]),
+                Self::KeysOnly => field_ids([KEYED]),
             },
-            covering_fields: vec![CARRIED],
+            covering_fields: field_ids([CARRIED]),
             dataset_version: 1,
             fragment_bitmap: Some(RoaringBitmap::from_iter([0])),
             index_details: None,
@@ -2158,7 +2166,7 @@ impl CoveringConflictSite {
         let replacement = Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(
                 0,
-                DataFile::new_legacy_from_fields("replaced.lance", vec![changed], None),
+                DataFile::new_legacy_from_fields("replaced.lance", field_ids([changed]), None),
             )],
             data_change: true,
         };
@@ -2186,9 +2194,10 @@ impl CoveringConflictSite {
                     rebase.current_lineage = Some(TaggedLineage::new(&history, None));
                 }
                 rebase.read_schema = Some(schema.clone());
-                let kept: Vec<i32> = [KEYED, CARRIED, UNRELATED]
+                let kept: Vec<FieldId> = [KEYED, CARRIED, UNRELATED]
                     .into_iter()
                     .filter(|field| *field != changed)
+                    .map(FieldId::from)
                     .collect();
                 // A cast moves the column to a new field id; a projection drops it.
                 let schema = schema.project_by_ids(&kept, true);
@@ -2207,9 +2216,10 @@ impl CoveringConflictSite {
                 (rebase, change)
             }
             Self::CastOverIndex => {
-                let kept: Vec<i32> = [KEYED, CARRIED, UNRELATED]
+                let kept: Vec<FieldId> = [KEYED, CARRIED, UNRELATED]
                     .into_iter()
                     .filter(|field| *field != changed)
+                    .map(FieldId::from)
                     .collect();
                 // A cast moves the column to a new field id.
                 let merge = Operation::Merge {
@@ -2239,7 +2249,7 @@ impl CoveringConflictSite {
                 overlaid.overlays = vec![lance_table::format::overlay::DataOverlayFile {
                     data_file: DataFile::new_legacy_from_fields(
                         "overlay.lance",
-                        vec![changed],
+                        field_ids([changed]),
                         None,
                     ),
                     coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
@@ -2375,10 +2385,13 @@ fn project_schema_without_field_1() -> lance_core::datatypes::Schema {
             .to_vec(),
     );
     let schema = lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap();
-    schema.project_by_ids(&[0, 2, 3], true)
+    schema.project_by_ids(
+        &[FieldId::from(0), FieldId::from(2), FieldId::from(3)],
+        true,
+    )
 }
 
-fn index_on_fields(fields: Vec<i32>) -> IndexMetadata {
+fn index_on_fields(fields: Vec<FieldId>) -> IndexMetadata {
     IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "idx".to_string(),
@@ -2405,9 +2418,12 @@ async fn test_conflicts_data_replacement() {
     let fragment0 = Fragment::new(0);
     let fragment1 = Fragment::new(1);
 
-    let data_file_frag0_fields01 = DataFile::new_legacy_from_fields("path0_01", vec![0, 1], None);
-    let data_file_frag0_fields23 = DataFile::new_legacy_from_fields("path0_23", vec![2, 3], None);
-    let data_file_frag1_fields01 = DataFile::new_legacy_from_fields("path1_01", vec![0, 1], None);
+    let data_file_frag0_fields01 =
+        DataFile::new_legacy_from_fields("path0_01", field_ids([0, 1]), None);
+    let data_file_frag0_fields23 =
+        DataFile::new_legacy_from_fields("path0_23", field_ids([2, 3]), None);
+    let data_file_frag1_fields01 =
+        DataFile::new_legacy_from_fields("path1_01", field_ids([0, 1]), None);
 
     let cases = vec![
         (
@@ -2455,7 +2471,7 @@ async fn test_conflicts_data_replacement() {
             Operation::DataReplacement {
                 replacements: vec![DataReplacementGroup(
                     0,
-                    DataFile::new_legacy_from_fields("path0_12", vec![1, 2], None),
+                    DataFile::new_legacy_from_fields("path0_12", field_ids([1, 2]), None),
                 )],
                 data_change: true,
             },
@@ -2506,7 +2522,7 @@ async fn test_conflicts_data_replacement() {
                 updated_fragments: vec![Fragment::new(0)],
                 removed_fragment_ids: vec![],
                 new_fragments: vec![],
-                fields_modified: vec![2],
+                fields_modified: vec![FieldId::from(2)],
                 mem_wal_dir_id: None,
                 compacted_sstables: Vec::new(),
                 fields_for_preserving_frag_bitmap: vec![],
@@ -2527,7 +2543,7 @@ async fn test_conflicts_data_replacement() {
                 updated_fragments: vec![Fragment::new(0)],
                 removed_fragment_ids: vec![],
                 new_fragments: vec![Fragment::new(5)],
-                fields_modified: vec![2],
+                fields_modified: vec![FieldId::from(2)],
                 mem_wal_dir_id: None,
                 compacted_sstables: Vec::new(),
                 fields_for_preserving_frag_bitmap: vec![],
@@ -2547,7 +2563,7 @@ async fn test_conflicts_data_replacement() {
                 updated_fragments: vec![Fragment::new(0)],
                 removed_fragment_ids: vec![],
                 new_fragments: vec![],
-                fields_modified: vec![1],
+                fields_modified: vec![FieldId::from(1)],
                 mem_wal_dir_id: None,
                 compacted_sstables: Vec::new(),
                 fields_for_preserving_frag_bitmap: vec![],
@@ -2672,8 +2688,8 @@ async fn test_conflicts_data_replacement() {
                 new_indices: vec![IndexMetadata {
                     uuid: Uuid::new_v4(),
                     name: "covering_idx".to_string(),
-                    fields: vec![0, 3],
-                    covering_fields: vec![3],
+                    fields: vec![FieldId::from(0), FieldId::from(3)],
+                    covering_fields: vec![FieldId::from(3)],
                     dataset_version: 1,
                     fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
                     index_details: None,
@@ -2691,7 +2707,7 @@ async fn test_conflicts_data_replacement() {
             Operation::DataReplacement {
                 replacements: vec![DataReplacementGroup(
                     0,
-                    DataFile::new_legacy_from_fields("path0_3", vec![3], None),
+                    DataFile::new_legacy_from_fields("path0_3", field_ids([3]), None),
                 )],
                 data_change: true,
             },
@@ -2743,7 +2759,7 @@ async fn test_conflicts_data_replacement() {
                 data_change: false,
             },
             Operation::CreateIndex {
-                new_indices: vec![index_on_fields(vec![1])],
+                new_indices: vec![index_on_fields(vec![FieldId::from(1)])],
                 removed_indices: vec![],
             },
             Compatible,
@@ -2752,7 +2768,7 @@ async fn test_conflicts_data_replacement() {
             // op1 is CreateIndex for the same reason as the case above.
             "CreateIndex on a field vs moved DataReplacement of that field",
             Operation::CreateIndex {
-                new_indices: vec![index_on_fields(vec![1])],
+                new_indices: vec![index_on_fields(vec![FieldId::from(1)])],
                 removed_indices: vec![],
             },
             Operation::DataReplacement {
@@ -2773,7 +2789,7 @@ async fn test_conflicts_data_replacement() {
             Operation::DataReplacement {
                 replacements: vec![DataReplacementGroup(
                     0,
-                    DataFile::new_legacy_from_fields("path0_1", vec![1], None),
+                    DataFile::new_legacy_from_fields("path0_1", field_ids([1]), None),
                 )],
                 data_change: true,
             },
@@ -2789,7 +2805,7 @@ async fn test_conflicts_data_replacement() {
                 updated_fragments: vec![Fragment::new(0)],
                 removed_fragment_ids: vec![],
                 new_fragments: vec![],
-                fields_modified: vec![1],
+                fields_modified: vec![FieldId::from(1)],
                 mem_wal_dir_id: None,
                 compacted_sstables: Vec::new(),
                 fields_for_preserving_frag_bitmap: vec![],
@@ -2807,7 +2823,7 @@ async fn test_conflicts_data_replacement() {
                 updated_fragments: vec![Fragment::new(0)],
                 removed_fragment_ids: vec![],
                 new_fragments: vec![],
-                fields_modified: vec![1],
+                fields_modified: vec![FieldId::from(1)],
                 mem_wal_dir_id: None,
                 compacted_sstables: Vec::new(),
                 fields_for_preserving_frag_bitmap: vec![],

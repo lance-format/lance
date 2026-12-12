@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use arrow_array::{Array, ArrayRef, StructArray};
 use arrow_schema::Field;
 use futures::TryStreamExt;
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
@@ -59,7 +60,7 @@ impl SidecarRewrite {
     pub(super) async fn prepare(
         &self,
         dataset: &Table,
-        field_id: u32,
+        field_id: FieldId,
         values: &StructArray,
         rows: &[u64],
         field: &Field,

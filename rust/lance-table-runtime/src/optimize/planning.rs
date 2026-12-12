@@ -13,6 +13,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
@@ -942,7 +943,7 @@ impl TaskData {
     /// A task that writes `fragment`'s columns into new files, one per entry of
     /// `files` (the top-level field ids that file holds), without moving its
     /// rows.
-    pub fn repack_columns(fragment: Fragment, files: Vec<Vec<i32>>) -> Self {
+    pub fn repack_columns(fragment: Fragment, files: Vec<Vec<FieldId>>) -> Self {
         Self {
             fragments: vec![fragment],
             kind: CompactionTaskKind::RepackColumns { files },
@@ -967,7 +968,10 @@ pub enum CompactionTaskKind {
     /// ids of the top-level columns it holds. The files the columns leave
     /// keep their other columns; a file then left with no schema column and
     /// no spilled row lineage is dropped.
-    RepackColumns { files: Vec<Vec<i32>> },
+    RepackColumns {
+        #[serde(with = "crate::optimize::field_id_serde::id_vec_vec")]
+        files: Vec<Vec<FieldId>>,
+    },
 }
 
 /// Which kinds of task a compaction plans.
@@ -1101,7 +1105,7 @@ impl DefaultCompactionPlanner {
         &self,
         fragment: &Fragment,
         metrics: &FragmentMetrics,
-        schema_field_ids: &HashSet<i32>,
+        schema_field_ids: &HashSet<FieldId>,
         is_binary_copy_only: bool,
     ) -> Option<CompactionCandidacy> {
         let over_overlay_limit = self
@@ -2340,7 +2344,10 @@ async fn collect_metrics(fragment: &FileFragment) -> Result<FragmentMetrics> {
 /// Multi-file, deleted, overlaid, and obsolete-column layouts return unknown.
 /// Blob sidecars are excluded because the byte cap applies to the main file.
 #[doc(hidden)]
-pub fn fragment_file_bytes(fragment: &Fragment, schema_field_ids: &HashSet<i32>) -> Option<u64> {
+pub fn fragment_file_bytes(
+    fragment: &Fragment,
+    schema_field_ids: &HashSet<FieldId>,
+) -> Option<u64> {
     if fragment.files.len() != 1
         || fragment.deletion_file.is_some()
         || !fragment.overlays.is_empty()
@@ -2351,7 +2358,7 @@ pub fn fragment_file_bytes(fragment: &Fragment, schema_field_ids: &HashSet<i32>)
     if file
         .fields
         .iter()
-        .any(|id| *id >= 0 && !schema_field_ids.contains(id))
+        .any(|id| id.get() >= 0 && !schema_field_ids.contains(id))
     {
         return None;
     }
@@ -2373,7 +2380,7 @@ pub fn fragment_file_bytes(fragment: &Fragment, schema_field_ids: &HashSet<i32>)
 #[doc(hidden)]
 pub fn pins_dead_user_columns_for_lineage(
     fragment: &Fragment,
-    schema_field_ids: &HashSet<i32>,
+    schema_field_ids: &HashSet<FieldId>,
 ) -> bool {
     fragment.files.iter().any(|file| {
         let mut holds_dead_user_column = false;
@@ -2389,7 +2396,7 @@ pub fn pins_dead_user_columns_for_lineage(
                 TOMBSTONE_FIELD_ID => holds_dead_user_column = true,
                 // A user field the schema no longer has: dropping a column
                 // leaves the ids of the files it keeps as they are.
-                other => holds_dead_user_column |= other >= 0,
+                other => holds_dead_user_column |= other.get() >= 0,
             }
         }
         holds_dead_user_column && holds_lineage
@@ -2413,7 +2420,7 @@ pub fn limit_tasks_to_source_budget(
     schema: &lance_core::datatypes::Schema,
     all_tasks: Vec<(TaskData, usize)>,
 ) -> Result<(Vec<TaskData>, SourceBudgetSummary)> {
-    let schema_field_ids: HashSet<i32> = if options.max_source_bytes.is_some() {
+    let schema_field_ids: HashSet<FieldId> = if options.max_source_bytes.is_some() {
         schema.field_ids().into_iter().collect()
     } else {
         HashSet::new()
@@ -2514,14 +2521,14 @@ fn warn_blocked_source_budget(options: &CompactionOptions, summary: &SourceBudge
 fn task_source_bytes(
     task: &TaskData,
     schema: &lance_core::datatypes::Schema,
-    schema_field_ids: &HashSet<i32>,
+    schema_field_ids: &HashSet<FieldId>,
     allow_missing_size: bool,
 ) -> Result<Option<u64>> {
     // The field ids a task reads: every schema field, or a repack's columns.
-    let read_ids: Cow<'_, HashSet<i32>> = match &task.kind {
+    let read_ids: Cow<'_, HashSet<FieldId>> = match &task.kind {
         CompactionTaskKind::RewriteFragments => Cow::Borrowed(schema_field_ids),
         CompactionTaskKind::RepackColumns { files } => {
-            let columns: Vec<i32> = files.iter().flatten().copied().collect();
+            let columns: Vec<FieldId> = files.iter().flatten().copied().collect();
             Cow::Owned(
                 schema
                     .project_by_ids(&columns, true)
@@ -2613,7 +2620,7 @@ impl CandidateBin {
         mut self,
         min_fragments_to_compact: Option<usize>,
         compaction_size_ratio: Option<f32>,
-        schema_field_ids: &HashSet<i32>,
+        schema_field_ids: &HashSet<FieldId>,
     ) -> Option<Self> {
         if min_fragments_to_compact.is_none() && compaction_size_ratio.is_none() {
             return Some(self);
@@ -3022,7 +3029,7 @@ mod size_tier_tests {
             format!("{id}.lance"),
             ConcreteFileVersion::V2_2,
         )];
-        frag.files[0].fields = vec![0].into();
+        frag.files[0].fields = vec![FieldId::from(0)].into();
         frag.files[0].file_size_bytes = CachedFileSize::new(file_bytes);
         frag.physical_rows = Some(rows);
         frag
@@ -3043,7 +3050,7 @@ mod size_tier_tests {
 
     #[test]
     fn ratio_guard_trims_large_l1_fragment_and_compacts_l0_tail() {
-        let schema_fields = HashSet::from([0_i32]);
+        let schema_fields = HashSet::from([FieldId::from(0)]);
         // 256 MiB L1 followed by four 20 MiB L0 fragments (sum = 80 MiB).
         // With ratio = 1.2, 256 > 1.2 * 80 (= 96), so L1 is preserved and only L0s compact.
         let mb = 1024 * 1024_u64;
@@ -3063,7 +3070,7 @@ mod size_tier_tests {
 
     #[test]
     fn min_fragments_waits_for_enough_l0_files_unless_compact_itself() {
-        let schema_fields = HashSet::from([0_i32]);
+        let schema_fields = HashSet::from([FieldId::from(0)]);
         let mb = 1024 * 1024_u64;
         let small_tail = make_bin(&[
             (0, 256 * mb, 1400, CompactionCandidacy::CompactWithNeighbors),
@@ -3104,7 +3111,7 @@ mod size_tier_tests {
     fn write_amplification_simulation_flat_vs_tiered() {
         // Simulate continuous ingestion with frequent background compaction ticks:
         // 32 ticks × 2 new 20 MiB L0 fragments per tick (1,280 MiB total), target = 512 MiB.
-        let schema_fields = HashSet::from([0_i32]);
+        let schema_fields = HashSet::from([FieldId::from(0)]);
         let mb = 1024 * 1024_u64;
         let target_bytes = 512 * mb;
 
@@ -3185,18 +3192,18 @@ mod size_tier_tests {
 
     #[test]
     fn ratio_guard_uses_consistent_row_counts_for_mixed_fragment_layouts() {
-        let schema_fields = HashSet::from([0_i32, 1_i32]);
+        let schema_fields = HashSet::from([FieldId::from(0), FieldId::from(1)]);
         let mb = 1024 * 1024_u64;
 
         let make_multi_file_frag = |id: u64, rows: usize| -> Fragment {
             let mut frag = Fragment::new(id);
             let mut f0 =
                 DataFile::new_unstarted(format!("{id}_a.lance"), ConcreteFileVersion::V2_2);
-            f0.fields = vec![0].into();
+            f0.fields = vec![FieldId::from(0)].into();
             f0.file_size_bytes = CachedFileSize::new(10 * mb);
             let mut f1 =
                 DataFile::new_unstarted(format!("{id}_b.lance"), ConcreteFileVersion::V2_2);
-            f1.fields = vec![1].into();
+            f1.fields = vec![FieldId::from(1)].into();
             f1.file_size_bytes = CachedFileSize::new(10 * mb);
             frag.files = vec![f0, f1];
             frag.physical_rows = Some(rows);

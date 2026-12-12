@@ -4,7 +4,7 @@
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use lance_core::cache::CacheKey;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_index::scalar::{IndexStore, inverted::COVERING_SOURCE, lance_format::LanceIndexStore};
 use lance_table::format::{IndexMetadata, is_detached_version};
@@ -65,7 +65,7 @@ impl CacheKey for FieldBindingKey {
 pub(super) async fn field_binding(
     dataset: &Dataset,
     source: &str,
-    ids: &[i32],
+    ids: &[FieldId],
     cache_only: bool,
     overlay_watermark: Option<u64>,
 ) -> Result<Arc<FieldBinding>> {
@@ -89,8 +89,9 @@ pub(super) async fn field_binding(
     let state = &dataset.table_state;
     if let Some(landing) = ManifestTransactionKey::new(&state.storage, dataset.manifest_location())
     {
+        let numeric: Vec<i32> = ids.iter().map(|id| id.get()).collect();
         let key = FieldBindingKey(format!(
-            "{}/{source}/{ids:?}/{overlay_watermark:?}",
+            "{}/{source}/{numeric:?}/{overlay_watermark:?}",
             landing.key()
         ));
         if cache_only {
@@ -111,7 +112,7 @@ pub(super) async fn field_binding(
     verify().await.map(Arc::new)
 }
 
-fn same_types(schema: &Schema, current: &Schema, ids: &[i32]) -> bool {
+fn same_types(schema: &Schema, current: &Schema, ids: &[FieldId]) -> bool {
     ids.iter().all(|id| {
         schema
             .field_by_id(*id)
@@ -124,7 +125,7 @@ async fn verify_lineage(
     dataset: &Dataset,
     source: u64,
     uuid: &str,
-    ids: &[i32],
+    ids: &[FieldId],
     overlay_watermark: Option<u64>,
 ) -> Result<FieldBinding> {
     let cursor = dataset.manifest.version;
@@ -173,7 +174,7 @@ async fn legacy_fields_survived(
     dataset: &Dataset,
     source: u64,
     mut transaction: Transaction,
-    ids: &[i32],
+    ids: &[FieldId],
 ) -> Result<bool> {
     let mut cursor = dataset.manifest.version;
     loop {

@@ -64,6 +64,7 @@ mod tests {
         Action, AddDataFile, AddOverlays, FieldRef, Ref, RemoveFragment, TombstoneFieldData,
     };
     use crate::transaction::test_support::sample_index_metadata;
+    use lance_core::datatypes::FieldId;
     use rstest::rstest;
     use std::sync::Arc;
 
@@ -244,13 +245,13 @@ mod tests {
             vec![
                 Action::TombstoneFieldData(TombstoneFieldData::new(
                     Ref::Committed(0),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                 )),
                 Action::AddDataFile(
                     AddDataFile::try_new_unchecked(
                         Ref::Committed(0),
                         one_column_file("data/new.lance"),
-                        vec![FieldRef::Committed(0)],
+                        vec![FieldRef::Committed(FieldId::from(0))],
                         None,
                         true,
                     )
@@ -277,7 +278,11 @@ mod tests {
             vec![Action::AddOverlays(AddOverlays::new_unchecked(
                 Ref::Committed(0),
                 vec![DataOverlayFile {
-                    data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+                    data_file: DataFile::new_legacy_from_fields(
+                        "o.lance",
+                        [0].map(FieldId::from).to_vec(),
+                        None,
+                    ),
                     coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
                     committed_version: 1,
                 }],

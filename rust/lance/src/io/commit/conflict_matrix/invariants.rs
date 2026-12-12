@@ -24,6 +24,7 @@
 
 use std::collections::HashSet;
 
+use lance_core::datatypes::FieldId;
 use lance_table::format::Fragment;
 
 use super::scenarios::{Scenario, row_counts};
@@ -115,7 +116,7 @@ async fn dataset_is_internally_consistent(after: &Dataset, context: &str) {
 /// An overlay must hang off a fragment that still exists, and supply fields the
 /// schema still has. A dangling overlay is unreadable.
 fn overlays_reference_live_fragments(after: &Dataset, context: &str) {
-    let live_fields: HashSet<i32> = after
+    let live_fields: HashSet<FieldId> = after
         .manifest
         .schema
         .fields_pre_order()
@@ -149,7 +150,7 @@ fn tombstones_stay_tombstoned(before: &Dataset, after: &Dataset, context: &str) 
         .manifest
         .schema
         .fields_pre_order()
-        .filter(|field| field.id == TOMBSTONE)
+        .filter(|field| field.id == FieldId::from(TOMBSTONE))
         .map(|field| field.name.clone())
         .collect();
     if tombstoned.is_empty() {
@@ -158,9 +159,11 @@ fn tombstones_stay_tombstoned(before: &Dataset, after: &Dataset, context: &str) 
     for field in after.manifest.schema.fields_pre_order() {
         if tombstoned.contains(&field.name) {
             assert_eq!(
-                field.id, TOMBSTONE,
+                field.id,
+                FieldId::from(TOMBSTONE),
                 "{context}: field {} was tombstoned and came back with id {}",
-                field.name, field.id,
+                field.name,
+                field.id,
             );
         }
     }

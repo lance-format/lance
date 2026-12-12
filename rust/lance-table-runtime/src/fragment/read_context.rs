@@ -720,7 +720,7 @@ mod tests {
     };
     use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
-    use lance_core::datatypes::Schema;
+    use lance_core::datatypes::{FieldId, Schema};
     use lance_core::utils::address::RowAddress;
     use lance_core::utils::deletion::DeletionVector;
     use lance_core::{
@@ -759,7 +759,7 @@ mod tests {
         writer.write_batch(batch).await.unwrap();
         let mapping = writer.field_id_to_column_indices().to_vec();
         let summary = writer.finish().await.unwrap();
-        let fields = mapping.iter().map(|(fid, _)| *fid as i32).collect();
+        let fields = mapping.iter().map(|(fid, _)| *fid).collect();
         let column_indices = mapping.iter().map(|(_, cid)| *cid as i32).collect();
         DataFile::new(
             name,
@@ -1176,7 +1176,7 @@ mod tests {
         .await;
         data_file.base_id = Some(7);
         data_file.fields = Arc::from([
-            0,
+            FieldId::from(0),
             ROW_ID_FIELD_ID,
             ROW_CREATED_AT_VERSION_FIELD_ID,
             ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,

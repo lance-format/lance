@@ -14,7 +14,7 @@ use datafusion::functions_nested::sort::ArraySort;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::scalar::ScalarValue;
 use datafusion_functions::core::getfield::GetFieldFunc;
-use lance_core::datatypes::Field;
+use lance_core::datatypes::{Field, FieldId};
 use lance_encoding::decoder::ListReadMode;
 
 use super::Scanner;
@@ -173,7 +173,7 @@ impl Demands {
 }
 
 impl Scanner {
-    pub(super) fn list_structure_modes(&self) -> Result<BTreeMap<i32, ListReadMode>> {
+    pub(super) fn list_structure_modes(&self) -> Result<BTreeMap<FieldId, ListReadMode>> {
         if self.nearest.is_some() || self.full_text_query.is_some() || self.minhash_query.is_some()
         {
             return Ok(BTreeMap::new());
@@ -200,7 +200,7 @@ impl Scanner {
             field: &Field,
             path: &mut Vec<String>,
             demands: &Demands,
-            modes: &mut BTreeMap<i32, ListReadMode>,
+            modes: &mut BTreeMap<FieldId, ListReadMode>,
         ) {
             path.push(field.name.clone());
             if !demands.values.iter().any(|value| path.starts_with(value)) && !field.is_blob() {

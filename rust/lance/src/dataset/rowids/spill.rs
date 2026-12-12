@@ -87,6 +87,7 @@ mod tests {
     use arrow_schema::Field;
     use arrow_schema::{DataType, Schema as ArrowSchema};
     use chrono::Utc;
+    use lance_core::datatypes::FieldId;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
     use lance_file::version::LanceFileVersion;
@@ -665,7 +666,7 @@ mod tests {
             let (user_fields, lineage_fields) =
                 data_file.fields.split_at(data_file.fields.len() - 3);
             assert!(
-                user_fields.iter().all(|field| *field >= 0),
+                user_fields.iter().all(|field| *field >= FieldId::from(0)),
                 "unexpected data file fields {:?}",
                 data_file.fields
             );
@@ -681,7 +682,7 @@ mod tests {
                 data_file.column_indices.split_at(user_fields.len());
             let next = user_columns.iter().filter(|column| **column >= 0).count() as i32;
             assert_eq!(lineage_columns, [next, next + 1, next + 2]);
-            for field_id in data_file.fields.iter().filter(|id| **id < 0) {
+            for field_id in data_file.fields.iter().filter(|id| **id < FieldId::from(0)) {
                 assert_eq!(
                     metadata.row_lineage_file(*field_id).unwrap(),
                     Some(data_file)
@@ -778,7 +779,12 @@ mod tests {
         // The copied data file carries only the user column; the lineage
         // follows it as a file of its own.
         assert_eq!(metadata.files.len(), 2);
-        assert!(metadata.files[0].fields.iter().all(|field| *field >= 0));
+        assert!(
+            metadata.files[0]
+                .fields
+                .iter()
+                .all(|field| *field >= FieldId::from(0))
+        );
         assert_eq!(
             metadata.files[1].fields.as_ref(),
             [
@@ -884,17 +890,17 @@ mod tests {
         assert_eq!(metadata.physical_rows, Some(before.len()));
         assert_eq!(metadata.files.len(), 1, "{metadata:?}");
         let expected_spill = keep_spilling && at_inline_budget != Some(true);
-        let expected_fields: &[i32] = if at_inline_budget == Some(false) {
-            &[0, ROW_ID_FIELD_ID]
+        let expected_fields: &[FieldId] = if at_inline_budget == Some(false) {
+            &[FieldId::from(0), ROW_ID_FIELD_ID]
         } else if expected_spill {
             &[
-                0,
+                FieldId::from(0),
                 ROW_ID_FIELD_ID,
                 ROW_CREATED_AT_VERSION_FIELD_ID,
                 ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
             ]
         } else {
-            &[0]
+            &[FieldId::from(0)]
         };
         assert_eq!(metadata.files[0].fields.as_ref(), expected_fields);
         assert_eq!(metadata.has_spilled_row_lineage(), expected_spill);
@@ -1053,7 +1059,7 @@ mod tests {
             assert_eq!(metadata.files.len(), 2, "{metadata:?}");
             assert_eq!(carrier, &metadata.files[1]);
             assert!(
-                carrier.fields.iter().all(|field| *field < 0),
+                carrier.fields.iter().all(|field| *field < FieldId::from(0)),
                 "binary copy must write a lineage-only file: {metadata:?}"
             );
         } else {
@@ -1573,7 +1579,10 @@ mod tests {
         for fragment in spilled {
             assert_eq!(fragment.files.len(), 2, "{fragment:?}");
             assert!(
-                fragment.files[1].fields.iter().all(|field| *field < 0),
+                fragment.files[1]
+                    .fields
+                    .iter()
+                    .all(|field| *field < FieldId::from(0)),
                 "expected a lineage-only file: {fragment:?}"
             );
         }
@@ -1665,7 +1674,7 @@ mod tests {
                 };
                 dataset.add_columns(transform, None, None).await.unwrap();
                 dataset.drop_columns(&["i", "j"]).await.unwrap();
-                [0, 1]
+                [FieldId::from(0), FieldId::from(1)]
             }
             CarrierChange::Cast => {
                 let alterations = [
@@ -1673,7 +1682,7 @@ mod tests {
                     ColumnAlteration::new("j".into()).cast_to(DataType::Int64),
                 ];
                 dataset.alter_columns(&alterations).await.unwrap();
-                [0, 1]
+                [FieldId::from(0), FieldId::from(1)]
             }
             CarrierChange::Replace => {
                 let batch = keyed_batch(UserColumns::WithCopy, 0..1_000);
@@ -1792,12 +1801,12 @@ mod tests {
     /// it always was, even when it lists a lineage id the fragment does not
     /// spill.
     #[rstest]
-    #[case::stale_user_file(vec![7], false)]
-    #[case::dead_lineage_carrier(vec![7, ROW_ID_FIELD_ID], true)]
-    #[case::unspilled_lineage_id(vec![7, ROW_ID_FIELD_ID], false)]
+    #[case::stale_user_file(vec![FieldId::from(7)], false)]
+    #[case::dead_lineage_carrier(vec![FieldId::from(7), ROW_ID_FIELD_ID], true)]
+    #[case::unspilled_lineage_id(vec![FieldId::from(7), ROW_ID_FIELD_ID], false)]
     #[tokio::test]
     async fn validate_skips_only_files_kept_for_spilled_lineage(
-        #[case] fields: Vec<i32>,
+        #[case] fields: Vec<FieldId>,
         #[case] spills_row_ids: bool,
     ) {
         let dir = TempStrDir::default();

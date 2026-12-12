@@ -13,7 +13,7 @@ use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempDir;
-use lance_core::{Error, ROW_ADDR, Result};
+use lance_core::{Error, FieldId, ROW_ADDR, Result};
 use lance_derive::async_trait;
 use lance_io::storage::Storage;
 use roaring::RoaringBitmap;
@@ -2787,7 +2787,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
             (&remap_map).into(),
             local_src_store.clone(),
             local_dest_store.as_ref(),
-            &[1],
+            &[FieldId::from(1)],
         )
         .await?;
     let remapped = InvertedIndex::load(local_dest_store, None, &LanceCache::no_cache()).await?;
@@ -2832,7 +2832,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
             (&remap_map).into(),
             mem_src_store.clone(),
             mem_dest_store.as_ref(),
-            &[1],
+            &[FieldId::from(1)],
         )
         .await
         .expect_err("remote doc rewrite with >= 5 MiB covering payload must fail under 4 MiB");
@@ -2956,7 +2956,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
             (&partial_delete_map).into(),
             mem_src_store,
             mem_partial_dest.as_ref(),
-            &[1],
+            &[FieldId::from(1)],
         )
         .await
         .expect_err(
@@ -3112,7 +3112,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
             (&skewed_map).into(),
             skewed_src_store,
             skewed_dest_store.as_ref(),
-            &[1],
+            &[FieldId::from(1)],
         )
         .await
         .expect_err("skewed 90% deletion leaving >= 5 MiB covering payload must fail under 4 MiB");
@@ -4083,7 +4083,7 @@ async fn test_strict_budget_rejects_same_version_constant_covering_expansion_on_
             (&partial_map).into(),
             src_store,
             dest_v22.as_ref(),
-            &[1],
+            &[FieldId::from(1)],
         )
         .await
         .expect_err(
@@ -5240,7 +5240,7 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
         wide_rows,
         Some(&wide_covering_schema),
         16,
-        &[1],
+        &[FieldId::from(1)],
         Some(1024),
         false,
     );
@@ -5284,7 +5284,7 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
             18_000,
             Some(&var_bin_schema),
             16,
-            &[1],
+            &[FieldId::from(1)],
             Some(src_27gib),
             false,
         );
@@ -5336,7 +5336,7 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
         18_000,
         Some(&var_bin_schema),
         16,
-        &[1],
+        &[FieldId::from(1)],
         Some(src_27gib),
         false,
     );
@@ -5367,7 +5367,7 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
         2,
         Some(&near_boundary_schema),
         12,
-        &[1],
+        &[FieldId::from(1)],
         Some((initial_part as u64) - 2),
         false,
     );
@@ -5540,7 +5540,7 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
         cov_reader,
         cloud_dest_unbounded.as_ref(),
         cov_doc_path,
-        &[1],
+        &[FieldId::from(1)],
         &[],
         Some(1 << 20),
     );
@@ -6113,7 +6113,12 @@ async fn test_constant_part_cloud_covering_expansion_remap_succeeds() -> Result<
         RoaringBitmap::new(),
     );
     remapper
-        .remap_with((&partial_map).into(), src_store, dest_store.as_ref(), &[1])
+        .remap_with(
+            (&partial_map).into(),
+            src_store,
+            dest_store.as_ref(),
+            &[FieldId::from(1)],
+        )
         .await?;
 
     let post_doc_reader = dest_store.open_index_file(&doc_file_path(0)).await?;

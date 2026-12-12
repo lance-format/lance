@@ -17,6 +17,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use lance_core::Error;
+use lance_core::datatypes::FieldId;
 use lance_file::reader::CachedFileMetadata;
 use lance_file::versions::data_file_columns;
 use lance_io::scheduler::FileScheduler;
@@ -50,7 +51,7 @@ pub fn output_rows_per_zone(index_rows_per_zone: Option<u64>, unindexed_rows_per
 /// seeds contributes an empty map, which clears every column for the outputs
 /// it feeds.
 pub struct SourceSeeds {
-    seeds: HashMap<i32, SourceColumnSeed>,
+    seeds: HashMap<FieldId, SourceColumnSeed>,
 }
 
 /// Bound the physical span of each submission, including gaps between seeds.
@@ -63,7 +64,7 @@ struct SeedRead<'a> {
     range: Range<u64>,
     key: &'a str,
     rows_per_zone: u64,
-    destination_field_id: Option<i32>,
+    destination_field_id: Option<FieldId>,
 }
 
 fn seed_read_batches<'a, 'b>(
@@ -291,7 +292,7 @@ impl OutputSeedAccumulator {
     pub fn finish(
         &mut self,
         current_schema: &Schema,
-        index_rows_per_zone: &HashMap<i32, u64>,
+        index_rows_per_zone: &HashMap<FieldId, u64>,
         unindexed_rows_per_zone: u64,
     ) -> Result<Vec<OutputSeed>> {
         let sources = std::mem::take(&mut self.sources);
@@ -402,7 +403,7 @@ mod tests {
                 range: range.clone(),
                 key: "lance.seed.test",
                 rows_per_zone: index as u64 + 1,
-                destination_field_id: Some(index as i32),
+                destination_field_id: Some(FieldId::from(index as i32)),
             })
             .collect();
         let batches = seed_read_batches(&mut reads).collect::<Vec<_>>();
@@ -412,7 +413,7 @@ mod tests {
             for (read, &index) in batch.iter().zip(*expected) {
                 assert_eq!(read.range, ranges[index]);
                 assert_eq!(read.rows_per_zone, index as u64 + 1);
-                assert_eq!(read.destination_field_id, Some(index as i32));
+                assert_eq!(read.destination_field_id, Some(FieldId::from(index as i32)));
             }
         }
     }

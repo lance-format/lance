@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use lance_core::Result;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use roaring::RoaringBitmap;
 
 use crate::format::overlay::DataOverlayFile;
@@ -34,7 +34,7 @@ use crate::format::{Fragment, IndexMetadata};
 /// is ignored.
 pub fn overlay_exclusion_offsets(
     overlays: &[DataOverlayFile],
-    indexed_field_ids: &[i32],
+    indexed_field_ids: &[FieldId],
     index_version: u64,
     schema: &Schema,
 ) -> Result<RoaringBitmap> {
@@ -56,18 +56,22 @@ pub fn overlay_exclusion_offsets(
 /// Whether `overlay` makes an index built at `index_version` stale.
 pub fn overlay_affects_index(
     overlay: &DataOverlayFile,
-    indexed_field_ids: &[i32],
+    indexed_field_ids: &[FieldId],
     index_version: u64,
     schema: &Schema,
 ) -> bool {
     overlay.committed_version > index_version
         && overlay.data_file.fields.iter().any(|field_id| {
-            *field_id >= 0 && field_affects_index(*field_id, indexed_field_ids, schema)
+            field_id.get() >= 0 && field_affects_index(*field_id, indexed_field_ids, schema)
         })
 }
 
 /// Whether `field_id` is, contains, or is nested in an indexed field.
-pub fn field_affects_index(field_id: i32, indexed_field_ids: &[i32], schema: &Schema) -> bool {
+pub fn field_affects_index(
+    field_id: FieldId,
+    indexed_field_ids: &[FieldId],
+    schema: &Schema,
+) -> bool {
     let field_ancestry = schema.field_ancestry_by_id(field_id);
     indexed_field_ids.iter().any(|indexed_field_id| {
         *indexed_field_id == field_id
@@ -87,7 +91,7 @@ pub fn field_affects_index(field_id: i32, indexed_field_ids: &[i32], schema: &Sc
 // incorporated by the index, so there is nothing stale and the field/bitmap work is skipped.
 fn stale_offsets_for_fragment(
     fragment: &Fragment,
-    fields: &[i32],
+    fields: &[FieldId],
     index_version: u64,
     schema: &Schema,
 ) -> Result<RoaringBitmap> {
@@ -205,6 +209,10 @@ mod tests {
     use crate::format::DataFile;
     use crate::format::overlay::OverlayCoverage;
 
+    fn ids(ids: impl IntoIterator<Item = i32>) -> Vec<FieldId> {
+        ids.into_iter().map(FieldId::from).collect()
+    }
+
     fn bitmap(offsets: impl IntoIterator<Item = u32>) -> RoaringBitmap {
         RoaringBitmap::from_iter(offsets)
     }
@@ -244,7 +252,7 @@ mod tests {
 
     /// A dense overlay covering `offsets` for `field_ids`, committed at `version`.
     fn dense_overlay(
-        field_ids: Vec<i32>,
+        field_ids: Vec<FieldId>,
         offsets: impl IntoIterator<Item = u32>,
         version: u64,
     ) -> DataOverlayFile {
@@ -260,15 +268,15 @@ mod tests {
         let schema = flat_test_schema();
         // index built at version 5; only overlays committed > 5 are excluded.
         let overlays = vec![
-            dense_overlay(vec![3], [0, 1], 4),
-            dense_overlay(vec![3], [2, 7], 6),
+            dense_overlay(ids([3]), [0, 1], 4),
+            dense_overlay(ids([3]), [2, 7], 6),
         ];
-        let excluded = overlay_exclusion_offsets(&overlays, &[3], 5, &schema).unwrap();
+        let excluded = overlay_exclusion_offsets(&overlays, &ids([3]), 5, &schema).unwrap();
         assert_eq!(excluded, bitmap([2, 7]));
         // An overlay exactly at the index version is already incorporated.
-        let overlays = vec![dense_overlay(vec![3], [9], 5)];
+        let overlays = vec![dense_overlay(ids([3]), [9], 5)];
         assert!(
-            overlay_exclusion_offsets(&overlays, &[3], 5, &schema)
+            overlay_exclusion_offsets(&overlays, &ids([3]), 5, &schema)
                 .unwrap()
                 .is_empty()
         );
@@ -278,16 +286,16 @@ mod tests {
     fn test_exclusion_offsets_is_field_aware() {
         let schema = flat_test_schema();
         // An overlay touching only an unrelated field excludes nothing.
-        let overlays = vec![dense_overlay(vec![2], [0, 1, 2], 9)];
+        let overlays = vec![dense_overlay(ids([2]), [0, 1, 2], 9)];
         assert!(
-            overlay_exclusion_offsets(&overlays, &[3], 1, &schema)
+            overlay_exclusion_offsets(&overlays, &ids([3]), 1, &schema)
                 .unwrap()
                 .is_empty()
         );
         // The union spans only the indexed fields the overlay actually carries.
-        let overlays = vec![dense_overlay(vec![2, 3], [4], 9)];
+        let overlays = vec![dense_overlay(ids([2, 3]), [4], 9)];
         assert_eq!(
-            overlay_exclusion_offsets(&overlays, &[3], 1, &schema).unwrap(),
+            overlay_exclusion_offsets(&overlays, &ids([3]), 1, &schema).unwrap(),
             bitmap([4])
         );
     }
@@ -323,18 +331,18 @@ mod tests {
         let schema = flat_test_schema();
         // Sparse overlay: field 2 covers {2,3}, field 4 covers {1}.
         let overlay = DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("o.lance", vec![2, 4], None),
+            data_file: DataFile::new_legacy_from_fields("o.lance", ids([2, 4]), None),
             coverage: OverlayCoverage::sparse(vec![bitmap([2, 3]), bitmap([1])]),
             committed_version: 9,
         };
         let overlays = vec![overlay];
         // Only the bitmap for the indexed field (4) contributes.
         assert_eq!(
-            overlay_exclusion_offsets(&overlays, &[4], 1, &schema).unwrap(),
+            overlay_exclusion_offsets(&overlays, &ids([4]), 1, &schema).unwrap(),
             bitmap([1])
         );
         assert_eq!(
-            overlay_exclusion_offsets(&overlays, &[2], 1, &schema).unwrap(),
+            overlay_exclusion_offsets(&overlays, &ids([2]), 1, &schema).unwrap(),
             bitmap([2, 3])
         );
     }
@@ -343,11 +351,11 @@ mod tests {
     fn test_exclusion_offsets_unions_multiple_overlays() {
         let schema = flat_test_schema();
         let overlays = vec![
-            dense_overlay(vec![3], [1], 6),
-            dense_overlay(vec![3], [4, 5], 7),
+            dense_overlay(ids([3]), [1], 6),
+            dense_overlay(ids([3]), [4, 5], 7),
         ];
         assert_eq!(
-            overlay_exclusion_offsets(&overlays, &[3], 1, &schema).unwrap(),
+            overlay_exclusion_offsets(&overlays, &ids([3]), 1, &schema).unwrap(),
             bitmap([1, 4, 5])
         );
     }
@@ -355,7 +363,7 @@ mod tests {
     /// An index segment covering `fields`, built at `dataset_version`, with the given
     /// fragment coverage (`None` = legacy index predating fragment-bitmap tracking).
     fn segment(
-        fields: Vec<i32>,
+        fields: Vec<FieldId>,
         dataset_version: u64,
         fragment_bitmap: Option<RoaringBitmap>,
     ) -> IndexMetadata {
@@ -389,18 +397,18 @@ mod tests {
         let schema = flat_test_schema();
         // A segment with no fragment_bitmap (legacy index predating bitmap tracking) must treat
         // every overlaid fragment as covered so stale rows can't leak past the index unmasked.
-        let fragment = fragment_with_overlay(3, dense_overlay(vec![3], [1, 2], 9));
+        let fragment = fragment_with_overlay(3, dense_overlay(ids([3]), [1, 2], 9));
         let overlaid: HashMap<u32, &Fragment> = HashMap::from([(3u32, &fragment)]);
 
         let mut stale = RoaringBitmap::new();
-        collect_overlay_stale_frags(&segment(vec![3], 1, None), &overlaid, &mut stale, &schema)
+        collect_overlay_stale_frags(&segment(ids([3]), 1, None), &overlaid, &mut stale, &schema)
             .unwrap();
         assert_eq!(stale, bitmap([3]), "missing bitmap must cover fragment 3");
 
         // A present bitmap that excludes fragment 3 leaves it untouched.
         let mut stale = RoaringBitmap::new();
         collect_overlay_stale_frags(
-            &segment(vec![3], 1, Some(bitmap([0]))),
+            &segment(ids([3]), 1, Some(bitmap([0]))),
             &overlaid,
             &mut stale,
             &schema,
@@ -414,7 +422,7 @@ mod tests {
         // A present bitmap that includes fragment 3 marks it stale.
         let mut stale = RoaringBitmap::new();
         collect_overlay_stale_frags(
-            &segment(vec![3], 1, Some(bitmap([3]))),
+            &segment(ids([3]), 1, Some(bitmap([3]))),
             &overlaid,
             &mut stale,
             &schema,
@@ -427,12 +435,12 @@ mod tests {
     fn test_collect_rows_missing_bitmap_covers_all() {
         let schema = flat_test_schema();
         // Same covers-all guarantee at row-level granularity.
-        let fragment = fragment_with_overlay(3, dense_overlay(vec![3], [1, 2], 9));
+        let fragment = fragment_with_overlay(3, dense_overlay(ids([3]), [1, 2], 9));
         let overlaid: HashMap<u32, &Fragment> = HashMap::from([(3u32, &fragment)]);
 
         let mut stale = HashMap::new();
         collect_overlay_stale_rows_for_segment(
-            &segment(vec![3], 1, None),
+            &segment(ids([3]), 1, None),
             &overlaid,
             &mut stale,
             &schema,
@@ -447,7 +455,7 @@ mod tests {
         // A present bitmap that excludes fragment 3 yields no stale rows.
         let mut stale = HashMap::new();
         collect_overlay_stale_rows_for_segment(
-            &segment(vec![3], 1, Some(bitmap([0]))),
+            &segment(ids([3]), 1, Some(bitmap([0]))),
             &overlaid,
             &mut stale,
             &schema,
@@ -463,12 +471,12 @@ mod tests {
     fn test_selected_segments_keep_their_own_freshness() {
         let schema = flat_test_schema();
         let fragments = [
-            fragment_with_overlay(0, dense_overlay(vec![3], [1], 9)),
-            fragment_with_overlay(1, dense_overlay(vec![3], [2], 9)),
+            fragment_with_overlay(0, dense_overlay(ids([3]), [1], 9)),
+            fragment_with_overlay(1, dense_overlay(ids([3]), [2], 9)),
         ];
         let overlaid = overlaid_fragments(&fragments);
-        let older = segment(vec![3], 5, Some(bitmap([0])));
-        let newer = segment(vec![3], 9, Some(bitmap([1])));
+        let older = segment(ids([3]), 5, Some(bitmap([0])));
+        let newer = segment(ids([3]), 9, Some(bitmap([1])));
         let mut stale = HashMap::new();
         for selected in [&newer, &older] {
             collect_overlay_stale_rows_for_segment(selected, &overlaid, &mut stale, &schema)
@@ -481,7 +489,7 @@ mod tests {
         collect_overlay_stale_rows_for_segment(&newer, &overlaid, &mut stale, &schema).unwrap();
         assert!(stale.is_empty());
 
-        let withdrawn = segment(vec![3], 5, Some(RoaringBitmap::new()));
+        let withdrawn = segment(ids([3]), 5, Some(RoaringBitmap::new()));
         collect_overlay_stale_rows_for_segment(&withdrawn, &overlaid, &mut stale, &schema).unwrap();
         assert!(
             stale.is_empty(),
@@ -530,9 +538,13 @@ mod tests {
         let schema = nested_struct_schema();
         let fragments = [fragment_with_overlay(
             0,
-            dense_overlay(vec![changed], [1], 9),
+            dense_overlay(vec![FieldId::from(changed)], [1], 9),
         )];
-        let source = segment(vec![indexed], source_version, Some(bitmap([0, 1])));
+        let source = segment(
+            vec![FieldId::from(indexed)],
+            source_version,
+            Some(bitmap([0, 1])),
+        );
         let mut coverage = source.fragment_bitmap.clone().unwrap();
         remove_overlay_stale_frags(&mut coverage, &fragments, &source, &schema);
         assert_eq!(coverage.contains(0), !is_stale);

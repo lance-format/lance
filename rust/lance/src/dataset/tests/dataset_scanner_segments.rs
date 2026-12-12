@@ -1149,7 +1149,7 @@ async fn test_fts_prefilter_flat_residual(#[values(false, true)] overlay: bool) 
             dataset,
             "vector_update",
             0,
-            &[field],
+            &[field.get()],
             OverlayCoverage::dense([0].into_iter().collect()),
             vec![Arc::new(vector)],
         )

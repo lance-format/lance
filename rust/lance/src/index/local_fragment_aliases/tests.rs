@@ -4,12 +4,13 @@
 use super::*;
 use arrow_array::Int32Array;
 use arrow_schema::{DataType, Field, Schema};
+use lance_core::datatypes::FieldId;
 use uuid::Uuid;
 
 fn segment(aliases: BTreeMap<u32, u32>) -> IndexMetadata {
     IndexMetadata {
         uuid: Uuid::new_v4(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         name: "idx".into(),
         dataset_version: 1,
@@ -1952,7 +1953,7 @@ mod integration {
         let seg1 = IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
             name: "vec_idx".into(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: ds.manifest.version,
             fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),

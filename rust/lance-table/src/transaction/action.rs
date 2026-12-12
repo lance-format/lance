@@ -252,8 +252,10 @@ impl Ref {
 ///
 /// ```
 /// # use lance_table::transaction::action::FieldRef;
-/// let existing = FieldRef::Committed(3);
-/// assert_eq!(existing.committed(), Some(3));
+/// use lance_core::FieldId;
+///
+/// let existing = FieldRef::Committed(FieldId::from(3));
+/// assert_eq!(existing.committed(), Some(FieldId::from(3)));
 ///
 /// // A field minted by an AddField with `local: 0` earlier in the operation.
 /// let minted = FieldRef::Local(0);
@@ -261,13 +263,13 @@ impl Ref {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, DeepSizeOf)]
 pub enum FieldRef {
-    Committed(i32),
+    Committed(FieldId),
     Local(u32),
 }
 
 impl FieldRef {
     /// The committed id, or `None` if this is an unresolved local token.
-    pub fn committed(&self) -> Option<i32> {
+    pub fn committed(&self) -> Option<FieldId> {
         match self {
             Self::Committed(id) => Some(*id),
             Self::Local(_) => None,
@@ -306,6 +308,7 @@ impl std::fmt::Display for FieldRef {
 /// fragment in between.
 ///
 /// ```
+/// # use lance_core::FieldId;
 /// # use lance_file::version::ConcreteFileVersion;
 /// # use lance_table::format::DataFile;
 /// use lance_table::transaction::action::{
@@ -334,7 +337,7 @@ impl std::fmt::Display for FieldRef {
 ///         vec![Action::AddDataFile(AddDataFile::try_new_unchecked(
 ///             Ref::Local(0),
 ///             DataFile::new_unstarted("data/new.lance", ConcreteFileVersion::V2_0),
-///             vec![FieldRef::Committed(0)],
+///             vec![FieldRef::Committed(FieldId::from(0))],
 ///             None,
 ///             true,
 ///         )?)],
@@ -376,7 +379,7 @@ impl CompositeOperation {
     /// `Append` landing over a `Project` leaves them. The column written for
     /// the field stays in the file, unread. Fields dropped from committed
     /// fragments are no concern of this: writing one conflicts.
-    pub fn forget_dropped_fields(&mut self, dropped_fields: &HashSet<i32>) {
+    pub fn forget_dropped_fields(&mut self, dropped_fields: &HashSet<FieldId>) {
         if dropped_fields.is_empty() {
             return;
         }
@@ -486,14 +489,18 @@ mod tests {
         assert_eq!(Ref::Committed(7).local(), None);
         assert_eq!(Ref::Local(2).local(), Some(2));
         assert_eq!(Ref::Local(2).committed(), None);
-        assert_eq!(FieldRef::Committed(-3).committed(), Some(-3));
+        assert_eq!(
+            FieldRef::Committed(FieldId::from(-3)).committed(),
+            Some(FieldId::from(-3))
+        );
         assert_eq!(FieldRef::Local(2).local(), Some(2));
     }
 
     #[test]
     fn test_data_change_defaults_by_action_kind() {
-        let alter =
-            Action::AlterField(AlterField::new(FieldRef::Committed(1)).with_name("renamed"));
+        let alter = Action::AlterField(
+            AlterField::new(FieldRef::Committed(FieldId::from(1))).with_name("renamed"),
+        );
         assert!(!alter.is_data_change(), "a rename changes no row values");
 
         let remove = Action::RemoveFragment(RemoveFragment::new(Ref::Committed(3)));
@@ -506,7 +513,7 @@ mod tests {
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                     uuid: uuid::Uuid::from_u128(1),
                     name: "by_a".into(),
-                    fields: vec![FieldRef::Committed(0)],
+                    fields: vec![FieldRef::Committed(FieldId::from(0))],
                     covering_fields: Vec::new(),
                     index_details: None,
                     index_version: 1,
@@ -540,7 +547,7 @@ mod tests {
                 name: "by_a".into(),
                 add_fragments: vec![Ref::Committed(1)],
                 remove_fragments: vec![0],
-                fields: vec![FieldRef::Committed(0)],
+                fields: vec![FieldRef::Committed(FieldId::from(0))],
                 covering_fields: Vec::new(),
             })
             .unwrap(),

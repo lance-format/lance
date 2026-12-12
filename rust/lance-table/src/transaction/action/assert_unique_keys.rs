@@ -132,8 +132,16 @@ impl TryFrom<pb_actions::AssertUniqueKeys> for AssertUniqueKeys {
             .map(FieldRef::try_from)
             .collect::<Result<Vec<_>>>()?;
         if !filter.field_ids.is_empty() {
+            let key_fields = key_fields
+                .iter()
+                .map(|field| match field {
+                    FieldRef::Committed(id) => format!("Committed({})", id.get()),
+                    FieldRef::Local(token) => format!("Local({token})"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(Error::invalid_input(format!(
-                "AssertUniqueKeys carries filter.field_ids {:?} beside key_fields {key_fields:?}; \
+                "AssertUniqueKeys carries filter.field_ids {:?} beside key_fields [{key_fields}]; \
                  filter.field_ids must be empty, since key_fields is the only key list",
                 filter.field_ids
             )));
@@ -148,6 +156,7 @@ mod tests {
     use crate::format::key_existence::FilterType;
     use crate::transaction::action::Action;
     use crate::transaction::action::test_support::{apply, backed_manifest};
+    use lance_core::datatypes::FieldId;
     use std::sync::Arc;
 
     fn assertion(key_fields: Vec<FieldRef>, hashes: &[u64]) -> Action {
@@ -168,7 +177,8 @@ mod tests {
     /// disagree with the first.
     #[test]
     fn test_decoding_rejects_a_filter_with_its_own_field_ids() {
-        let Action::AssertUniqueKeys(assertion) = assertion(vec![FieldRef::Committed(0)], &[1])
+        let Action::AssertUniqueKeys(assertion) =
+            assertion(vec![FieldRef::Committed(FieldId::from(0))], &[1])
         else {
             unreachable!()
         };
@@ -191,7 +201,10 @@ mod tests {
         let manifest = backed_manifest();
         let out = apply(
             &manifest,
-            vec![assertion(vec![FieldRef::Committed(0)], &[1, 2, 3])],
+            vec![assertion(
+                vec![FieldRef::Committed(FieldId::from(0))],
+                &[1, 2, 3],
+            )],
         )
         .unwrap();
 
@@ -221,7 +234,7 @@ mod tests {
     fn test_asserting_over_a_field_that_is_not_there_is_rejected() {
         let error = apply(
             &backed_manifest(),
-            vec![assertion(vec![FieldRef::Committed(9)], &[1])],
+            vec![assertion(vec![FieldRef::Committed(FieldId::from(9))], &[1])],
         )
         .unwrap_err();
 
@@ -280,7 +293,10 @@ mod tests {
 
         let result = apply(
             &manifest,
-            vec![assertion(vec![FieldRef::Committed(key_field)], &[99])],
+            vec![assertion(
+                vec![FieldRef::Committed(FieldId::from(key_field))],
+                &[99],
+            )],
         );
 
         match expected_error {

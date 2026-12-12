@@ -266,7 +266,8 @@ impl FileFragment {
             fields_modified: columns
                 .write_schema
                 .fields_pre_order()
-                .filter_map(|field| u32::try_from(field.id).ok())
+                .filter(|field| field.id.is_schema())
+                .map(|field| field.id)
                 .collect(),
             matched_offsets,
         })

@@ -19,7 +19,7 @@ use crate::transaction::{
     UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets, translate_config_updates,
     translate_schema_metadata_updates,
 };
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::{Error, Result};
 use lance_file::datatypes::Fields;
 use roaring::RoaringBitmap;
@@ -239,13 +239,19 @@ impl TryFrom<pb::Transaction> for Transaction {
                     .into_iter()
                     .map(Fragment::try_from)
                     .collect::<Result<Vec<_>>>()?,
-                fields_modified,
+                fields_modified: fields_modified
+                    .into_iter()
+                    .map(|id| FieldId::from(id as i32))
+                    .collect(),
                 compacted_sstables: compacted_sstables
                     .into_iter()
                     .map(CompactedSsTable::try_from)
                     .collect::<Result<_>>()?,
                 mem_wal_dir_id,
-                fields_for_preserving_frag_bitmap,
+                fields_for_preserving_frag_bitmap: fields_for_preserving_frag_bitmap
+                    .into_iter()
+                    .map(|id| FieldId::from(id as i32))
+                    .collect(),
                 update_mode: match update_mode {
                     0 => Some(UpdateMode::RewriteRows),
                     1 => Some(UpdateMode::RewriteColumns),
@@ -343,7 +349,7 @@ impl TryFrom<pb::Transaction> for Transaction {
                         .into_iter()
                         .map(|(field_id, field_meta_update)| {
                             (
-                                field_id as i32,
+                                FieldId::from(field_id as i32),
                                 translate_schema_metadata_updates(&field_meta_update.metadata),
                             )
                         })
@@ -371,7 +377,7 @@ impl TryFrom<pb::Transaction> for Transaction {
                             .field_metadata_updates
                             .iter()
                             .map(|(field_id, pb_update_map)| {
-                                (*field_id, UpdateMap::from(pb_update_map))
+                                (FieldId::from(*field_id), UpdateMap::from(pb_update_map))
                             })
                             .collect(),
                     }
@@ -654,13 +660,16 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 removed_fragment_ids: removed_fragment_ids.clone(),
                 updated_fragments: pb_fragments(updated_fragments)?,
                 new_fragments: pb_fragments(new_fragments)?,
-                fields_modified: fields_modified.clone(),
+                fields_modified: fields_modified.iter().map(|id| id.get() as u32).collect(),
                 compacted_sstables: compacted_sstables
                     .iter()
                     .map(pb::CompactedSsTable::from)
                     .collect(),
                 mem_wal_dir_id: mem_wal_dir_id.clone(),
-                fields_for_preserving_frag_bitmap: fields_for_preserving_frag_bitmap.clone(),
+                fields_for_preserving_frag_bitmap: fields_for_preserving_frag_bitmap
+                    .iter()
+                    .map(|id| id.get() as u32)
+                    .collect(),
                 update_mode: update_mode
                     .as_ref()
                     .map(|mode| match mode {
@@ -710,7 +719,7 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 field_metadata_updates: field_metadata_updates
                     .iter()
                     .map(|(field_id, update_map)| {
-                        (*field_id, pb_actions::UpdateMap::from(update_map))
+                        (field_id.get(), pb_actions::UpdateMap::from(update_map))
                     })
                     .collect(),
                 // Leave old fields empty - we only write new-style fields
@@ -933,9 +942,67 @@ mod tests {
             panic!("expected CreateIndex");
         };
         for entry in new_indices.iter().chain(&removed_indices) {
-            assert_eq!(entry.keyed_fields(), keys);
-            assert_eq!(entry.covering_fields, covering_fields);
+            assert_eq!(
+                entry.keyed_fields(),
+                keys.iter().copied().map(FieldId::from).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                entry.covering_fields,
+                covering_fields
+                    .iter()
+                    .copied()
+                    .map(FieldId::from)
+                    .collect::<Vec<_>>()
+            );
         }
+    }
+
+    /// Field metadata update keys stay numeric on the wire while the in-memory
+    /// map is keyed by `FieldId`, reserved negative ids included.
+    #[test]
+    fn update_config_field_metadata_keeps_the_numeric_wire_shape() {
+        let field_id = FieldId::from(-3);
+        let operation = Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: std::collections::HashMap::from([(
+                field_id,
+                UpdateMap {
+                    update_entries: vec![("k", Some("v")).into()],
+                    replace: false,
+                },
+            )]),
+        };
+        let transaction = Transaction::new(1, operation, None);
+
+        let proto = pb::Transaction::try_from(&transaction).unwrap();
+        let Some(pb::transaction::Operation::UpdateConfig(update_config)) =
+            proto.operation.as_ref()
+        else {
+            unreachable!("UpdateConfig must encode as UpdateConfig")
+        };
+        assert_eq!(
+            update_config
+                .field_metadata_updates
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![-3]
+        );
+
+        let decoded = Transaction::try_from(proto).unwrap();
+        let Operation::UpdateConfig {
+            field_metadata_updates,
+            ..
+        } = decoded.operation
+        else {
+            unreachable!("UpdateConfig must decode as UpdateConfig")
+        };
+        assert_eq!(
+            field_metadata_updates.keys().copied().collect::<Vec<_>>(),
+            vec![field_id]
+        );
     }
 
     /// Appending the carried fields to an entry with no keys would write one
@@ -944,7 +1011,7 @@ mod tests {
     fn test_create_index_entry_without_keys_is_not_encoded() {
         let entry = IndexMetadata {
             fields: vec![],
-            covering_fields: vec![11],
+            covering_fields: vec![FieldId::from(11)],
             ..sample_index_metadata("covered")
         };
         let transaction = Transaction::new(
@@ -1036,7 +1103,14 @@ mod tests {
         let manifest_entry =
             IndexMetadata::from_manifest_proto(entry.clone(), CoveringContract::Independent)
                 .unwrap();
-        assert_eq!(manifest_entry.keyed_fields(), fields);
+        assert_eq!(
+            manifest_entry.keyed_fields(),
+            fields
+                .iter()
+                .copied()
+                .map(FieldId::from)
+                .collect::<Vec<_>>()
+        );
 
         for create_index in [
             pb::transaction::CreateIndex {
@@ -1103,7 +1177,11 @@ mod tests {
         bitmap.insert(1);
         bitmap.insert(4);
         let overlay = DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("overlay-0.lance", vec![3], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "overlay-0.lance",
+                [3].map(FieldId::from).to_vec(),
+                None,
+            ),
             coverage: OverlayCoverage::dense(bitmap.clone()),
             committed_version: 6,
         };
@@ -1150,7 +1228,11 @@ mod tests {
             Operation::DataReplacement {
                 replacements: vec![DataReplacementGroup(
                     0,
-                    DataFile::new_legacy_from_fields("new.lance", vec![3], None),
+                    DataFile::new_legacy_from_fields(
+                        "new.lance",
+                        [3].map(FieldId::from).to_vec(),
+                        None,
+                    ),
                 )],
                 data_change,
             },
@@ -1281,7 +1363,7 @@ mod tests {
 
     const WIDE_COLUMNS: i32 = 200;
 
-    fn wide_data_file(index: usize, fields: Vec<i32>) -> DataFile {
+    fn wide_data_file(index: usize, fields: Vec<FieldId>) -> DataFile {
         DataFile::new(
             format!("data/{:032x}.lance", index),
             fields,
@@ -1295,7 +1377,10 @@ mod tests {
     fn wide_fragment(id: u64) -> Fragment {
         let mut fragment = Fragment::new(id);
         fragment.physical_rows = Some(1_000_000);
-        fragment.files = vec![wide_data_file(id as usize, (0..WIDE_COLUMNS).collect())];
+        fragment.files = vec![wide_data_file(
+            id as usize,
+            (0..WIDE_COLUMNS).map(FieldId::from).collect(),
+        )];
         fragment
     }
 
@@ -1320,7 +1405,9 @@ mod tests {
                         AddDataFile::try_new_unchecked(
                             Ref::Local(token),
                             wide_data_file(index, Vec::new()),
-                            (0..WIDE_COLUMNS).map(FieldRef::Committed).collect(),
+                            (0..WIDE_COLUMNS)
+                                .map(|id| FieldRef::Committed(FieldId::from(id)))
+                                .collect(),
                             None,
                             data_change,
                         )

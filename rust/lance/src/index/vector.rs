@@ -3477,6 +3477,7 @@ mod tests {
     };
     use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+    use lance_core::datatypes::FieldId;
     use lance_core::utils::row_addr_remap::GroupInput;
     use lance_core::utils::tempfile::{TempStdDir, TempStrDir};
     use lance_datagen::{BatchCount, RowCount, array};
@@ -4415,7 +4416,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![1],
+            vec![FieldId::from(1)],
             "Index should be on field 1 (vector)"
         );
 
@@ -4751,7 +4752,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![1],
+            vec![FieldId::from(1)],
             "Index should be on field 1 (vector)"
         );
 
@@ -5483,7 +5484,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![1],
+            vec![FieldId::from(1)],
             "Index should be on field 1 (vector)"
         );
 

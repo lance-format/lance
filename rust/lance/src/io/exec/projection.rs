@@ -376,6 +376,7 @@ mod tests {
     use arrow_array::{ArrayRef, Int32Array, RecordBatch, StructArray};
     use datafusion::prelude::SessionContext;
     use futures::TryStreamExt;
+    use lance_core::datatypes::FieldId;
     use lance_core::datatypes::Schema;
     use lance_datafusion::exec::OneShotExec;
 
@@ -511,11 +512,16 @@ mod tests {
         // Project that schema with nested fields selected
         let lance_schema = Schema::try_from(schema.as_ref()).unwrap();
 
-        let projections: [&[i32]; 4] = [
-            &[0, 2, 4, 5], // All leaves
-            &[0, 1],       // Top-level fields
-            &[2],          // Partial first level struct
-            &[4],          // Partial second level struct
+        let projections: [&[FieldId]; 4] = [
+            &[
+                FieldId::from(0),
+                FieldId::from(2),
+                FieldId::from(4),
+                FieldId::from(5),
+            ], // All leaves
+            &[FieldId::from(0), FieldId::from(1)], // Top-level fields
+            &[FieldId::from(2)],                   // Partial first level struct
+            &[FieldId::from(4)],                   // Partial second level struct
         ];
 
         for projection in projections {

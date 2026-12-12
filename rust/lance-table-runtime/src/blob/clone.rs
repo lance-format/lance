@@ -14,7 +14,7 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use futures::{StreamExt, TryStreamExt, future, stream};
-use lance_core::datatypes::{BlobHandling, BlobKind, Field};
+use lance_core::datatypes::{BlobHandling, BlobKind, Field, FieldId};
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
@@ -225,17 +225,19 @@ async fn rewrite_blob_columns(
             file.fields = file
                 .fields
                 .iter()
-                .map(|id| if replaced.contains(id) { -2 } else { *id })
+                .map(|id| {
+                    if replaced.contains(id) {
+                        FieldId::TOMBSTONE
+                    } else {
+                        *id
+                    }
+                })
                 .collect::<Vec<_>>()
                 .into();
         }
         fragment
             .files
-            .retain(|file| file.fields.iter().any(|id| *id != -2));
-        let replaced = replaced
-            .iter()
-            .filter_map(|&id| u32::try_from(id).ok())
-            .collect::<Vec<_>>();
+            .retain(|file| file.fields.iter().any(|id| *id != FieldId::TOMBSTONE));
         lance_table::format::overlay::tombstone_overlay_fields(&mut fragment.overlays, &replaced);
         updated.push(fragment);
     }

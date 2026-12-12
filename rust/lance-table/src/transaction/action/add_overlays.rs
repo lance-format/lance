@@ -159,7 +159,7 @@ impl AddOverlays {
             .flat_map(|overlay| overlay.data_file.fields.iter().copied())
             // A negative id marks a tombstoned column in the overlay's file,
             // which holds no values a reader sees.
-            .filter(|field| *field >= 0)
+            .filter(|field| field.get() >= 0)
             .map(FieldRef::Committed);
         footprint.write_overlays(self.fragment, fields);
     }
@@ -217,6 +217,7 @@ mod tests {
     };
     use crate::transaction::test_support::{default_build_config, make_stable_row_id_manifest};
     use crate::transaction::{Operation, Transaction};
+    use lance_core::datatypes::FieldId;
     use lance_file::version::ConcreteFileVersion;
     use roaring::RoaringBitmap;
     use std::sync::Arc;
@@ -225,7 +226,7 @@ mod tests {
         DataOverlayFile {
             data_file: DataFile::new(
                 path,
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 ConcreteFileVersion::V2_0,
                 None,

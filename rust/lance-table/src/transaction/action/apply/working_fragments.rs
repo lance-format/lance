@@ -8,7 +8,7 @@ use super::{ApplyError, ApplyResult, MAX_FRAGMENT_ID, TOMBSTONED_FIELD};
 use crate::format::{Fragment, Manifest, RowIdMeta};
 use crate::rowids::read_row_ids;
 use lance_core::Error;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_file::version::ConcreteFileVersion;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub(super) struct WorkingFragments {
     base: Arc<Vec<Fragment>>,
     patched: BTreeMap<u64, Option<Arc<Fragment>>>,
-    dropped_fields: Arc<BTreeSet<i32>>,
+    dropped_fields: Arc<BTreeSet<FieldId>>,
     was_reset: bool,
 }
 
@@ -159,7 +159,7 @@ impl WorkingFragments {
 
     pub(super) fn tombstone_dropped_field(
         &mut self,
-        field_id: i32,
+        field_id: FieldId,
         schema: &Schema,
     ) -> ApplyResult<()> {
         Arc::make_mut(&mut self.dropped_fields).insert(field_id);
@@ -219,7 +219,7 @@ impl WorkingFragments {
     fn with_dropped_fields_tombstoned(
         &self,
         base: &Fragment,
-        live_schema_fields: &HashSet<i32>,
+        live_schema_fields: &HashSet<FieldId>,
     ) -> ApplyResult<Fragment> {
         let mut fragment = base.clone();
         if !self.dropped_fields.is_empty() {
@@ -265,14 +265,14 @@ fn base_fragments_by_id(manifest: &Manifest) -> ApplyResult<Arc<Vec<Fragment>>> 
     Ok(base)
 }
 
-fn schema_field_ids(schema: &Schema) -> HashSet<i32> {
+fn schema_field_ids(schema: &Schema) -> HashSet<FieldId> {
     schema.fields_pre_order().map(|field| field.id).collect()
 }
 
 fn tombstone_fields_in_fragment(
     fragment: &mut Fragment,
-    dropped_fields: &BTreeSet<i32>,
-    live_schema_fields: &HashSet<i32>,
+    dropped_fields: &BTreeSet<FieldId>,
+    live_schema_fields: &HashSet<FieldId>,
 ) -> ApplyResult<()> {
     for file in fragment.files.iter_mut() {
         if !file
@@ -307,10 +307,7 @@ fn tombstone_fields_in_fragment(
             .collect::<Vec<_>>()
             .into();
     }
-    let overlaid: Vec<u32> = dropped_fields
-        .iter()
-        .filter_map(|id| u32::try_from(*id).ok())
-        .collect();
+    let overlaid: Vec<FieldId> = dropped_fields.iter().copied().collect();
     if !fragment.overlays.is_empty() && !overlaid.is_empty() {
         crate::format::overlay::tombstone_overlay_fields(&mut fragment.overlays, &overlaid);
     }
@@ -422,14 +419,14 @@ mod tests {
     fn test_lazy_drop_field_masks_v2_and_preserves_v1_files_without_corrupting_base() {
         let mut manifest = backed_manifest();
         let mut keep_field = added_field("keep");
-        keep_field.id = 1;
+        keep_field.id = FieldId::from(1);
         manifest.schema.fields.push(keep_field);
 
         let mut v2_frag = manifest.fragments[0].clone();
         v2_frag.id = 0;
         v2_frag.files = vec![DataFile::new(
             "data/0.lance",
-            vec![0, 1],
+            [0, 1].map(FieldId::from).to_vec(),
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -444,7 +441,7 @@ mod tests {
         v1_frag.id = 1;
         v1_frag.files = vec![DataFile::new_legacy_from_fields(
             "data/1.lance",
-            vec![0, 1],
+            [0, 1].map(FieldId::from).to_vec(),
             None,
         )];
         manifest.fragments = Arc::new(vec![v2_frag, v1_frag]);
@@ -458,31 +455,39 @@ mod tests {
         state
             .apply_step(&UserStep::new(
                 "drop_0",
-                vec![Action::DropField(DropField::new(FieldRef::Committed(0)))],
+                vec![Action::DropField(DropField::new(FieldRef::Committed(
+                    FieldId::from(0),
+                )))],
             ))
             .unwrap();
 
         assert!(state.fragments.patched_ids().is_empty());
-        assert_eq!(base.fragments[0].files[0].fields.as_ref(), &[0, 1]);
-        assert_eq!(base.fragments[1].files[0].fields.as_ref(), &[0, 1]);
+        assert_eq!(
+            base.fragments[0].files[0].fields.as_ref(),
+            &[FieldId::from(0), FieldId::from(1)]
+        );
+        assert_eq!(
+            base.fragments[1].files[0].fields.as_ref(),
+            &[FieldId::from(0), FieldId::from(1)]
+        );
 
         assert_eq!(
             state.live_fragment(0).unwrap().unwrap().files[0]
                 .fields
                 .as_ref(),
-            &[TOMBSTONED_FIELD, 1]
+            &[TOMBSTONED_FIELD, FieldId::from(1)]
         );
         assert_eq!(
             state.live_fragment(1).unwrap().unwrap().files[0]
                 .fields
                 .as_ref(),
-            &[0, 1]
+            &[FieldId::from(0), FieldId::from(1)]
         );
 
         let (after_one_drop, _) = state.build_manifest().unwrap();
         assert_eq!(
             after_one_drop.fragments[0].files[0].fields.as_ref(),
-            &[TOMBSTONED_FIELD, 1]
+            &[TOMBSTONED_FIELD, FieldId::from(1)]
         );
         assert_eq!(after_one_drop.fragments[0].overlays.len(), 1);
         assert_eq!(
@@ -490,25 +495,33 @@ mod tests {
                 .data_file
                 .fields
                 .as_ref(),
-            &[1]
+            &[FieldId::from(1)]
         );
         assert_eq!(base.fragments[0].overlays.len(), 2);
         assert_eq!(
             after_one_drop.fragments[1].files[0].fields.as_ref(),
-            &[0, 1]
+            &[FieldId::from(0), FieldId::from(1)]
         );
 
         state
             .apply_step(&UserStep::new(
                 "drop_1",
-                vec![Action::DropField(DropField::new(FieldRef::Committed(1)))],
+                vec![Action::DropField(DropField::new(FieldRef::Committed(
+                    FieldId::from(1),
+                )))],
             ))
             .unwrap();
         let (after_both_drops, _) = state.build_manifest().unwrap();
         assert!(after_both_drops.fragments[0].files.is_empty());
         assert!(after_both_drops.fragments[1].files.is_empty());
-        assert_eq!(base.fragments[0].files[0].fields.as_ref(), &[0, 1]);
-        assert_eq!(base.fragments[1].files[0].fields.as_ref(), &[0, 1]);
+        assert_eq!(
+            base.fragments[0].files[0].fields.as_ref(),
+            &[FieldId::from(0), FieldId::from(1)]
+        );
+        assert_eq!(
+            base.fragments[1].files[0].fields.as_ref(),
+            &[FieldId::from(0), FieldId::from(1)]
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::row_selection::{reject_repeated_fragments, row_selections_from_proto};
 use super::{FieldRef, Footprint, Ref, RowSelection};
 use crate::format::pb_actions;
-use lance_core::datatypes::Field;
+use lance_core::datatypes::{Field, FieldId};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 
@@ -106,7 +106,7 @@ impl AssertCellsUnchanged {
     /// granularity. A minted field names nothing a concurrent set could write,
     /// and `try_new` rejects it anyway.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        let fields: Vec<i32> = self
+        let fields: Vec<FieldId> = self
             .fields
             .iter()
             .filter_map(|field| field.committed())
@@ -123,7 +123,7 @@ impl AssertCellsUnchanged {
 /// Returns whether `field` can be named in cell/key assertions (top-level leaf or packed struct).
 pub fn is_assertable_field(field: &Field) -> bool {
     let has_own_values = field.children.is_empty() || field.is_packed_struct();
-    field.parent_id < 0 && has_own_values
+    !field.parent_id.is_schema() && has_own_values
 }
 
 /// Footprints match the fields an assertion names to the field ids a write
@@ -182,7 +182,11 @@ mod tests {
     fn read(fields: &[i32], fragments: &[u32]) -> Action {
         Action::AssertCellsUnchanged(
             AssertCellsUnchanged::try_new(
-                fields.iter().copied().map(FieldRef::Committed).collect(),
+                fields
+                    .iter()
+                    .copied()
+                    .map(|id| FieldRef::Committed(FieldId::from(id)))
+                    .collect(),
                 fragments
                     .iter()
                     .map(|fragment_id| RowSelection {
@@ -303,7 +307,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         let error = AssertCellsUnchanged::try_from(pb_actions::AssertCellsUnchanged {
-            fields: vec![FieldRef::Committed(0).into()],
+            fields: vec![FieldRef::Committed(FieldId::from(0)).into()],
             rows,
         })
         .unwrap_err();
