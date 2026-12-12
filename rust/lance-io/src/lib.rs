@@ -23,6 +23,7 @@ pub mod object_writer;
 pub mod read_budget;
 pub mod scheduler;
 pub mod spill;
+pub mod storage;
 pub mod stream;
 #[cfg(test)]
 pub mod testing;
