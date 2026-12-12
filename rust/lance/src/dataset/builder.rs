@@ -173,6 +173,8 @@ impl DatasetBuilder {
         self
     }
 
+    /// Set a custom commit handler. A namespace that manages versioning owns
+    /// both publication and retention, so loading such a table rejects an override.
     pub fn with_commit_handler(mut self, commit_handler: Arc<dyn CommitHandler>) -> Self {
         self.table = self.table.with_commit_handler(commit_handler);
         self

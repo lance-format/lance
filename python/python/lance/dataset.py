@@ -6765,7 +6765,8 @@ def write_dataset(
         writer uses its configured default. Ignored for legacy V1 files.
     commit_lock : CommitLock, optional
         A custom commit lock.  Only needed if your object store does not support
-        atomic commits. Incompatible with namespace-managed versioning.
+        atomic commits. Cannot be used when creating a table through a namespace
+        or when the namespace manages versioning.
     progress: FragmentWriteProgress, optional
         *Experimental API*. Progress tracking for writing the fragment. Pass
         a custom class that defines hooks to be called when each fragment is
@@ -6932,6 +6933,13 @@ def write_dataset(
 
         # Determine which namespace method to call based on mode
         if mode == "create":
+            # Only the declaration response tells us who manages versions.
+            # Reject a conflicting lock before reserving the table name.
+            if commit_lock is not None:
+                raise ValueError(
+                    "commit_lock cannot be used for namespace creation because "
+                    "managed versioning is unknown before declaring the table"
+                )
             declare_request = DeclareTableRequest(
                 id=table_id, location=None, vend_credentials=True
             )

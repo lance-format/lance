@@ -403,6 +403,11 @@ impl TableBuilder {
     async fn resolve_object_store(
         &mut self,
     ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
+        if self.namespace_managed.is_some() && self.commit_handler.is_some() {
+            return Err(Error::invalid_input(
+                "A custom commit handler cannot override namespace-managed versioning",
+            ));
+        }
         let namespace_origin = NamespaceStorageOptions::from_open(
             self.options.storage_options(),
             self.storage_options_override.as_ref(),
@@ -452,12 +457,8 @@ impl TableBuilder {
 
         let object_store = object_store.scoped_to(&base_path)?;
 
-        // Resolve the commit handler: an explicitly set one wins; otherwise a
-        // namespace-managed table builds a manifest store rooted at the resolved
-        // table path (the branch a request targets is derived per call from the
-        // base path the handler is handed); otherwise use the resolved store's
-        // default. Resolving here (not in load) keeps this pub method
-        // consistent for every caller.
+        // Root the namespace handler at the resolved table path. It derives
+        // the target branch from the base path supplied on each call.
         let commit_handler: Arc<dyn CommitHandler> =
             if let Some(commit_handler) = self.commit_handler.take() {
                 commit_handler
@@ -677,8 +678,7 @@ impl TableBuilder {
                 )));
             }
         }
-        let managed_store_active =
-            self.namespace_managed.is_some() && self.commit_handler.is_none();
+        let managed_store_active = self.namespace_managed.is_some();
         let (object_store, base_path, commit_handler) = self.resolve_object_store().await?;
         let has_branch_selector = matches!(self.version, Some(Ref::Version(..)));
         let (branch, version_number) = match self.version.take() {

@@ -163,6 +163,12 @@ pub enum Reservation {
 
 #[async_trait]
 pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
+    /// Whether a table must keep this store bound for version retention.
+    #[doc(hidden)]
+    fn manages_version_tags(&self) -> bool {
+        false
+    }
+
     /// Resolve retention roots for [`CommitHandler::resolve_version_tags`].
     async fn resolve_version_tags(
         &self,
@@ -827,6 +833,10 @@ impl ExternalManifestCommitHandler {
 
 #[async_trait]
 impl CommitHandler for ExternalManifestCommitHandler {
+    fn manages_version_tags(&self) -> bool {
+        self.external_manifest_store.manages_version_tags()
+    }
+
     async fn resolve_version_tags(
         &self,
         storage: &RetentionStorage<'_>,

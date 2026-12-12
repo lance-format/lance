@@ -276,6 +276,10 @@ impl LanceNamespaceExternalManifestStore {
 
 #[async_trait]
 impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
+    fn manages_version_tags(&self) -> bool {
+        true
+    }
+
     async fn resolve_version_tags(
         &self,
         storage: &RetentionStorage<'_>,

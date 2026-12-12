@@ -662,7 +662,7 @@ impl<'a> CommitBuilder<'a> {
     }
 
     async fn execute_inner(
-        self,
+        mut self,
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: Option<&mut ManifestPublication>,
@@ -821,16 +821,29 @@ impl<'a> CommitBuilder<'a> {
         }
         new_bindings.extend(base_store_params);
 
-        let dest = match &self.dest {
-            CommitDestination::Table(dataset) => {
-                if new_bindings.is_empty() {
-                    CommitDestination::Table(dataset.clone())
-                } else {
-                    let mut dataset = dataset.as_ref().clone();
-                    dataset.state.merge_base_store_params(new_bindings.clone());
-                    CommitDestination::Table(Arc::new(dataset))
-                }
+        if let CommitDestination::Table(dataset) = &mut self.dest {
+            if !new_bindings.is_empty() {
+                Arc::make_mut(dataset)
+                    .state
+                    .merge_base_store_params(std::mem::take(&mut new_bindings));
             }
+            // A binding may supply the catalog when committing through a
+            // plain handle. Both auto-cleanup and the returned table need
+            // that authority. Ordinary one-shot commit wrappers stay local.
+            if !Arc::ptr_eq(&commit_handler, &dataset.state.commit_handler)
+                && commit_handler.manages_version_tags()
+            {
+                let table = Arc::make_mut(dataset);
+                table.state.commit_handler = commit_handler.clone();
+                table.state.clear_loaded_index_metadata();
+                table
+                    .refs
+                    .rebind(object_store.clone(), commit_handler.clone());
+            }
+        }
+
+        let dest = match &self.dest {
+            CommitDestination::Table(dataset) => CommitDestination::Table(dataset.clone()),
             CommitDestination::Uri(uri)
                 if matches!(transaction.operation, Operation::Clone { .. }) =>
             {
@@ -1033,7 +1046,6 @@ impl<'a> CommitBuilder<'a> {
         match &self.dest {
             CommitDestination::Table(dataset) => {
                 let mut committed = dataset.as_ref().clone();
-                committed.state.merge_base_store_params(new_bindings);
                 committed.set_manifest(Arc::new(manifest), manifest_location);
                 committed.state.session = session;
                 Ok(committed)

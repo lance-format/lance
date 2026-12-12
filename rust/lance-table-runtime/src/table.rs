@@ -526,7 +526,7 @@ impl<'a> TableView<'a> {
         location: ManifestLocation,
     ) -> Result<Table> {
         let branch = self.refs.location_for_branch(manifest.branch.as_deref())?;
-        Table::checkout_manifest_with_read_options(
+        let mut table = Table::checkout_manifest_with_read_options(
             self.state.object_store.clone(),
             branch.path,
             branch.uri,
@@ -539,7 +539,13 @@ impl<'a> TableView<'a> {
             self.state.base_store_params.clone(),
             self.state.allow_external_blob_outside_bases,
         )
-        .await
+        .await?;
+        // This checkout uses the same session and grants. Reopening a native
+        // memory base with its read options could allocate an empty backend.
+        if table.manifest.base_paths == self.manifest.base_paths {
+            table.state.base_object_stores = self.state.base_object_stores.clone();
+        }
+        Ok(table)
     }
 
     /// Resolve the requested snapshot. A matching manifest needs no replacement.

@@ -293,7 +293,6 @@ async fn registered_base_reads_from_the_writer_store(
 
     assert_eq!(dataset.base_grant_origins()[base], Some(1));
     assert!(dataset.base_storage_options()[base].is_empty());
-    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), data);
     dataset
         .append(
             RecordBatchIterator::new([Ok(data.clone())], data.schema()),
@@ -304,6 +303,9 @@ async fn registered_base_reads_from_the_writer_store(
         )
         .await
         .unwrap();
+    // Read the old snapshot first so the latest scan cannot warm the cache.
+    let original = dataset.checkout_version(1).await.unwrap();
+    assert_eq!(original.scan().try_into_batch().await.unwrap(), data);
     let expected = record_batch!(("id", Int32, [1, 2, 1, 2])).unwrap();
     assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
 }

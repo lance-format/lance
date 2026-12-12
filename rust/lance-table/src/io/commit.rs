@@ -1160,6 +1160,12 @@ pub enum InitialManifestPublication {
 #[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// Whether the handler owns a tag inventory beyond the storage refs.
+    #[doc(hidden)]
+    fn manages_version_tags(&self) -> bool {
+        false
+    }
+
     /// Resolve storage and catalog tags to all snapshots a reader can reach on this table.
     /// A handler with an external authority must fail if it cannot obtain the inventory.
     ///

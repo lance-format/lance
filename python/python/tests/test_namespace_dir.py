@@ -1163,7 +1163,9 @@ def managed_tag_history(tmp_path):
     return namespace, table, lance.dataset(**table)
 
 
-@pytest.mark.parametrize("operation", ["namespace", "write", "commit", "batch"])
+@pytest.mark.parametrize(
+    "operation", ["create", "namespace", "write", "commit", "batch"]
+)
 def test_managed_write_rejects_commit_lock(managed_tag_history, operation):
     _, table, source = managed_tag_history
     data = pa.table({"id": [5]})
@@ -1176,7 +1178,10 @@ def test_managed_write_rejects_commit_lock(managed_tag_history, operation):
         fragments = lance.fragment.write_fragments(data, source)
         txn = lance.Transaction(source.version, lance.LanceOperation.Append(fragments))
     with pytest.raises(ValueError, match="commit_lock.*managed"):
-        if operation == "namespace":
+        if operation == "create":
+            table["table_id"] = ["new_table"]
+            lance.write_dataset(data, **table, commit_lock=lock)
+        elif operation == "namespace":
             lance.write_dataset(data, **table, mode="append", commit_lock=lock)
         elif operation == "write":
             lance.write_dataset(data, source, mode="append", commit_lock=lock)
@@ -1184,7 +1189,10 @@ def test_managed_write_rejects_commit_lock(managed_tag_history, operation):
             lance.LanceDataset.commit(source, txn, commit_lock=lock)
         else:
             lance.LanceDataset.commit_batch(source, [txn], commit_lock=lock)
-    assert lance.dataset(**table).version == source.version
+    if operation == "create":
+        assert lance.write_dataset(data, **table).to_table() == data
+    else:
+        assert lance.dataset(**table).version == source.version
 
 
 @pytest.mark.parametrize("open_handle", [True, False], ids=["open", "append"])
