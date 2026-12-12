@@ -404,20 +404,9 @@ impl<'a> InsertBuilder<'a> {
         )
         .await?;
 
-        // An append can resolve a fresh store in another session. All files
-        // of one in-memory base must stay on the same backend.
-        for target in target_base_info.iter_mut().flatten() {
-            if target.base_id != super::PRIMARY_BASE_ID && target.object_store.is_ephemeral_memory()
-            {
-                let bound = context
-                    .dest
-                    .table()
-                    .and_then(|table| table.view().resolved_object_store(Some(target.base_id)))
-                    .filter(|store| store.is_ephemeral_memory());
-                target.object_store = bound
-                    .unwrap_or_else(|| target.object_store.clone())
-                    .scoped_to(&target.base_dir)?;
-            }
+        if let Some(targets) = &mut target_base_info {
+            TargetBaseInfo::bind_memory_stores(targets, context.dest.table().map(Table::view))
+                .await?;
         }
 
         if self.preassigned_data_file_name.is_some() && target_base_info.is_some() {

@@ -680,14 +680,18 @@ async fn resolve_target_bases(
         base_store_params: dataset.table_state.base_store_params.as_deref().cloned(),
         ..Default::default()
     };
-    validate_and_resolve_target_bases_with_primary(
+    let mut targets = validate_and_resolve_target_bases_with_primary(
         &mut write_params,
         Some(&dataset.manifest.base_paths),
         &dataset.table_state.object_store,
         &dataset.table_state.base,
         dataset.uri(),
     )
-    .await
+    .await?;
+    if let Some(targets) = &mut targets {
+        TargetBaseInfo::bind_memory_stores(targets, Some(dataset.table_view())).await?;
+    }
+    Ok(targets)
 }
 
 enum SchemaComparison {

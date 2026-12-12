@@ -18,6 +18,25 @@ from lance import DatasetBasePath
 from lance.fragment import write_fragments
 
 
+@pytest.mark.parametrize("initial_target", [None, ["secondary"]])
+def test_merge_insert_uses_registered_memory_store(initial_target):
+    dataset = lance.write_dataset(
+        pa.table({"id": [1, 2]}),
+        "memory:///primary",
+        session=lance.Session(),
+        initial_bases=[DatasetBasePath("memory:///secondary", name="secondary", id=1)],
+        target_bases=initial_target,
+        max_rows_per_file=1,
+    )
+    (
+        dataset.merge_insert("id")
+        .when_not_matched_insert_all()
+        .target_bases(["secondary"])
+        .execute(pa.table({"id": [3, 4]}))
+    )
+    assert sorted(dataset.to_table()["id"].to_pylist()) == [1, 2, 3, 4]
+
+
 class TestMultiBase:
     """Test multi-base dataset functionality with local file system."""
 

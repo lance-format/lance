@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::vec;
 
-use crate::dataset::WriteDestination;
+use crate::dataset::{CommitBuilder, InsertBuilder, WriteDestination};
 use crate::{Dataset, Error, Result};
 
 use crate::dataset::write::{WriteMode, WriteParams};
@@ -268,6 +268,7 @@ async fn registered_base_reads_from_the_writer_store(
     #[case] options: Option<HashMap<String, String>>,
     #[values(
         "append",
+        "staged",
         "block_size",
         "add_base",
         "policy",
@@ -281,11 +282,12 @@ async fn registered_base_reads_from_the_writer_store(
 
     let data = record_batch!(("id", Int32, [1, 2])).unwrap();
     let base = "memory:///secondary";
+    let session = Arc::new(crate::session::Session::default());
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(data.clone())], data.schema()),
         "memory:///primary",
         Some(WriteParams {
-            session: Some(Arc::default()),
+            session: Some(session.clone()),
             store_params: options.map(|options| ObjectStoreParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(options),
@@ -293,7 +295,7 @@ async fn registered_base_reads_from_the_writer_store(
                 ..Default::default()
             }),
             initial_bases: Some(vec![BasePath::new(1, base.into(), None, true)]),
-            target_bases: Some(vec![1]),
+            target_bases: (change != "staged").then(|| vec![1]),
             max_rows_per_file: 1,
             ..Default::default()
         }),
@@ -303,6 +305,27 @@ async fn registered_base_reads_from_the_writer_store(
 
     assert_eq!(dataset.base_grant_origins()[base], Some(1));
     assert!(dataset.base_storage_options()[base].is_empty());
+    let expected = record_batch!(("id", Int32, [1, 2, 1, 2])).unwrap();
+    if change == "staged" {
+        // No read or write has opened the secondary before staging.
+        let dataset = Arc::new(dataset);
+        let transaction = InsertBuilder::new(dataset.clone())
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                target_bases: Some(vec![1]),
+                session: Some(session),
+                ..Default::default()
+            })
+            .execute_uncommitted(vec![data])
+            .await
+            .unwrap();
+        let committed = CommitBuilder::new(dataset)
+            .execute(transaction)
+            .await
+            .unwrap();
+        assert_eq!(committed.scan().try_into_batch().await.unwrap(), expected);
+        return;
+    }
     dataset
         .append(
             RecordBatchIterator::new([Ok(data.clone())], data.schema()),
@@ -313,7 +336,6 @@ async fn registered_base_reads_from_the_writer_store(
         )
         .await
         .unwrap();
-    let expected = record_batch!(("id", Int32, [1, 2, 1, 2])).unwrap();
     let dataset = match change {
         "clone" | "branch" => {
             let version = dataset.version().version;

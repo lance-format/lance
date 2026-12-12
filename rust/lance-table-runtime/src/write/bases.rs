@@ -12,7 +12,7 @@ use object_store::path::Path;
 
 use super::{WriteMode, WriteParams, WriteParamsWithSession};
 use crate::blob::{ExternalBaseCandidate, ExternalBaseResolver};
-use crate::{Table, TableSession, base::log_unregistered_base_scoped_options};
+use crate::{Table, TableSession, TableView, base::log_unregistered_base_scoped_options};
 
 /// Reserved base id that refers to the dataset's primary storage in
 /// [`WriteParams::target_bases`]. Real base ids are assigned starting from 1,
@@ -480,4 +480,27 @@ pub struct TargetBaseInfo {
     /// If true, /data will be added when creating file paths.
     /// If false, files will be written directly to base_dir.
     pub is_dataset_root: bool,
+}
+
+impl TargetBaseInfo {
+    /// Keep a registered memory base alive on the destination before writing.
+    /// Staged writes return only a transaction and may never run the writer's
+    /// commit hook. The destination's store also owns any earlier fragments.
+    #[doc(hidden)]
+    pub async fn bind_memory_stores(
+        targets: &mut [Self],
+        destination: Option<TableView<'_>>,
+    ) -> Result<()> {
+        for target in targets {
+            if target.base_id == PRIMARY_BASE_ID || !target.object_store.is_ephemeral_memory() {
+                continue;
+            }
+            let store = match &destination {
+                Some(table) => table.object_store(Some(target.base_id)).await?,
+                None => target.object_store.clone(),
+            };
+            target.object_store = store.scoped_to(&target.base_dir)?;
+        }
+        Ok(())
+    }
 }
