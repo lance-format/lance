@@ -408,6 +408,41 @@ mod tests {
     }
 
     #[rstest]
+    #[case::hash("name%23", "name#")]
+    #[case::slash("name%2Fpart", "name/part")]
+    #[tokio::test]
+    async fn test_remove_listed_directory_preserves_escaped_descendant(
+        #[case] name: &str,
+        #[case] sibling: &str,
+    ) {
+        // The raw '~' makes the adapter restore the requested prefix spelling.
+        // The descendant must retain its own escaping for the next list/delete.
+        let base = Path::parse("dataset/run~1").unwrap();
+        let target = format!("{base}/{name}/");
+        let sibling = format!("{base}/{sibling}/");
+        let mock = HierarchicalTos {
+            keys: Arc::new(Mutex::new(BTreeSet::from([
+                target.clone(),
+                sibling.clone(),
+            ]))),
+            ..Default::default()
+        };
+        let store = hierarchical_store(mock.clone()).await;
+        let listed = store.list_with_delimiter(Some(&base)).await.unwrap();
+        let expected = base.join(name);
+        let selected = listed
+            .common_prefixes
+            .into_iter()
+            .find(|location| location == &expected)
+            .expect("listed marker must preserve the literal escaped descendant");
+
+        store.remove_dir_all(selected).await.unwrap();
+
+        assert_eq!(*mock.deleted.lock().unwrap(), [target]);
+        assert_eq!(*mock.keys.lock().unwrap(), BTreeSet::from([sibling]));
+    }
+
+    #[rstest]
     #[case::empty_file("dataset/file")]
     #[case::nonempty_file("dataset/part.lance")]
     #[case::directory("dataset/")]
