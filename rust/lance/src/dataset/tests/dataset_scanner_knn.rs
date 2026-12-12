@@ -15,8 +15,11 @@ use arrow_array::{
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::TryStreamExt;
 use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
 use lance_core::cache::{CacheActivity, CacheSnapshotMode, LanceCache};
@@ -1454,15 +1457,6 @@ fn one_dimensional_vectors(values: &[f32]) -> FixedSizeListArray {
     FixedSizeListArray::try_new_from_values(Float32Array::from(values.to_vec()), 1).unwrap()
 }
 
-fn flat_index_with_centroids(centroids: &[f32]) -> VectorIndexParams {
-    let ivf = IvfBuildParams::try_with_centroids(
-        centroids.len(),
-        Arc::new(one_dimensional_vectors(centroids)),
-    )
-    .unwrap();
-    VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf)
-}
-
 async fn mixed_ivf_dataset(
     indexed: &[f32],
     params: VectorIndexParams,
@@ -1486,17 +1480,14 @@ async fn mixed_ivf_dataset(
     ds
 }
 
-#[rstest]
-#[case::pq(IndexType::IvfPq)]
-#[case::sq(IndexType::IvfSq)]
-#[tokio::test]
-async fn test_batch_knn_mixed_refine_recovers_second_candidate(#[case] index: IndexType) {
-    // SQ bounds [0, 255] and PQ codewords at half-integers give both
-    // quantizers unit bins. Each query is closer to a row in the adjacent
-    // bin than to the one in its own bin, with no ties in either ranking.
-    let ivf =
-        IvfBuildParams::try_with_centroids(1, Arc::new(one_dimensional_vectors(&[0.0]))).unwrap();
-    let params = match index {
+fn index_with_centroids(index: IndexType, centroids: &[f32]) -> VectorIndexParams {
+    let ivf = IvfBuildParams::try_with_centroids(
+        centroids.len(),
+        Arc::new(one_dimensional_vectors(centroids)),
+    )
+    .unwrap();
+    match index {
+        IndexType::IvfFlat => VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf),
         IndexType::IvfPq => {
             let codebook = Float32Array::from_iter_values((0..256).map(|i| i as f32 + 0.5));
             let pq = PQBuildParams::with_codebook(1, 8, Arc::new(codebook));
@@ -1506,7 +1497,81 @@ async fn test_batch_knn_mixed_refine_recovers_second_candidate(#[case] index: In
             VectorIndexParams::with_ivf_sq_params(MetricType::L2, ivf, SQBuildParams::default())
         }
         _ => unreachable!(),
-    };
+    }
+}
+
+#[rstest]
+#[case::pq(IndexType::IvfPq)]
+#[case::sq(IndexType::IvfSq)]
+#[tokio::test]
+// The colocation override in the builder tests can change the load estimates.
+#[serial_test::serial]
+async fn test_batch_knn_mixed_partition_memory(#[case] index: IndexType) {
+    let centroids = [0., 100., 200.];
+    let ds = mixed_ivf_dataset(
+        &[0.5, 1.5, 100.5, 101.5, 200.5, 201.5],
+        index_with_centroids(index, &centroids),
+        &[300.],
+    )
+    .await;
+    let keys = one_dimensional_vectors(&[0.5, 100.5, 200.5, 0.5]);
+    let plan = ds
+        .scan()
+        .nearest("vec", &keys, 1)
+        .unwrap()
+        .nprobes(1)
+        .create_plan()
+        .await
+        .unwrap();
+    let ann = find_ann_ivf_batch_exec(plan.as_ref()).expect("shared IVF probe");
+    let segment = ds
+        .open_vector_index("vec", &ann.indices()[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let mut largest = 0;
+    for id in 0..centroids.len() {
+        let bytes = segment.ivf_partition_load_bytes(id).await.unwrap().unwrap();
+        largest = largest.max(bytes as usize);
+    }
+    assert!(largest > 0);
+
+    // Isolate the ANN node from the merge and refine allocations. An exhausted
+    // pool admits one cold partition for progress, even if several keys need it.
+    let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(0))));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool.clone())
+        .build_arc()
+        .unwrap();
+    let context = SessionContext::new_with_config_rt(SessionConfig::new(), runtime).task_ctx();
+    let batches = ann
+        .execute(0, context)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let batch = concat_batches(&ann.schema(), &batches).unwrap();
+    assert_eq!(batch_row_ids(&batch), [0, 2, 4, 0]);
+    assert_eq!(
+        ann.metrics()
+            .unwrap()
+            .sum_by_name("partitions_searched")
+            .unwrap()
+            .as_usize(),
+        3
+    );
+    assert_eq!(pool.peak_reserved(), largest);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[rstest]
+#[case::pq(IndexType::IvfPq)]
+#[case::sq(IndexType::IvfSq)]
+#[tokio::test]
+async fn test_batch_knn_mixed_refine_recovers_second_candidate(#[case] index: IndexType) {
+    // SQ bounds [0, 255] and PQ codewords at half-integers give both
+    // quantizers unit bins. Each query is closer to a row in the adjacent
+    // bin than to the one in its own bin, with no ties in either ranking.
+    let params = index_with_centroids(index, &[0.0]);
     let ds = mixed_ivf_dataset(
         &[0.0, 10.125, 11.125, 41.875, 42.875, 255.0],
         params,
@@ -1554,7 +1619,7 @@ async fn test_batch_knn_mixed_postfilter_preserves_probe_order() {
     // The origin is equidistant from the two rows but probes centroid 1 first.
     let ds = mixed_ivf_dataset(
         &[-1.0, 1.0],
-        flat_index_with_centroids(&[-2.0, 0.75]),
+        index_with_centroids(IndexType::IvfFlat, &[-2.0, 0.75]),
         &[9.0],
     )
     .await;
@@ -1604,7 +1669,7 @@ async fn test_batch_knn_mixed_adaptive_probes(
     // Query 0 needs a second partition for k=2. Query 10 finds two rows in its first.
     let ds = mixed_ivf_dataset(
         &[0.0, 10.0, 11.0, 20.0, 30.0],
-        flat_index_with_centroids(&[0.0, 10.0, 20.0, 30.0]),
+        index_with_centroids(IndexType::IvfFlat, &[0.0, 10.0, 20.0, 30.0]),
         &[0.25],
     )
     .await;

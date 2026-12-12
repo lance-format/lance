@@ -40,8 +40,7 @@ use super::{
 };
 use crate::index::PreFilter;
 use crate::index::vector::ivf::search_memory::{
-    AdmittedPartition, PartitionReservation, admit_partitions, search_memory,
-    with_partition_holder, with_partition_memory,
+    AdmittedPartition, PartitionReservation, admit_partitions, search_memory, with_partition_memory,
 };
 
 #[cfg(test)]
@@ -194,13 +193,30 @@ async fn next_scoring_chunk<St>(
 where
     St: Stream<Item = Result<Option<PreparedProbe>>> + Unpin,
 {
-    let mut chunk = Vec::new();
     let mut bytes = 0;
-    while bytes < chunk_bytes && chunk.len() < GLOBAL_TOPK_CHUNK_MAX_PARTITIONS {
+    next_admitted_chunk(prepared, GLOBAL_TOPK_CHUNK_MAX_PARTITIONS, |probe| {
+        bytes += probe.partition.size_bytes();
+        bytes >= chunk_bytes
+    })
+    .await
+}
+
+/// An admission stall must flush any loaded partitions before waiting for
+/// more space: scoring this chunk can be the only way to release capacity.
+async fn next_admitted_chunk<T>(
+    prepared: &mut (impl Stream<Item = Result<Option<T>>> + Unpin),
+    max_partitions: usize,
+    mut reached_limit: impl FnMut(&T) -> bool,
+) -> Option<Result<Vec<T>>> {
+    let mut chunk = Vec::new();
+    while chunk.len() < max_partitions {
         match prepared.next().await {
             Some(Ok(Some(prepared))) => {
-                bytes += prepared.partition.size_bytes();
+                let full = reached_limit(&prepared);
                 chunk.push(prepared);
+                if full {
+                    break;
+                }
             }
             Some(Ok(None)) if chunk.is_empty() => continue,
             Some(Err(err)) => return Some(Err(err)),
@@ -856,20 +872,31 @@ pub(super) async fn search_partitions_batch(
     let load_parallelism = get_num_compute_intensive_cpus().max(1);
     let load_source = source.clone();
     let load_metrics = metrics.clone();
-    let mut loaded_chunks = stream::iter(assignment_list)
-        .map(move |(part_id, probing_queries)| {
-            let loaded = load_source.clone().load_batch_partition(
-                part_id as usize,
-                pre_filter.clone(),
-                load_metrics.clone(),
-            );
+    // Reserve once per distinct partition, regardless of how many keys probe it.
+    let admitted = admit_partitions(stream::iter(assignment_list), search_memory(), |(id, _)| {
+        *id as usize
+    });
+    let loaded = admitted
+        .map(move |admitted| {
+            let source = load_source.clone();
+            let pre_filter = pre_filter.clone();
+            let metrics = load_metrics.clone();
             async move {
-                let (loaded, holder) = with_partition_holder(loaded).await;
-                Result::Ok((loaded?, probing_queries, holder))
+                let Some(AdmittedPartition {
+                    probe: (part_id, probing_queries),
+                    reservation,
+                }) = admitted
+                else {
+                    return Ok(None);
+                };
+                let load = source.load_batch_partition(part_id as usize, pre_filter, metrics);
+                let partition = with_partition_memory(reservation.clone(), load).await?;
+                Ok(Some((partition, probing_queries, reservation)))
             }
         })
         .buffered(load_parallelism)
-        .chunks(*STREAMING_SEARCH_BATCH_SIZE);
+        .fuse();
+    futures::pin_mut!(loaded);
 
     let heap_capacity = query.k * query.refine_factor.unwrap_or(1) as usize;
     let mut heaps: Vec<BinaryHeap<OrderedNode<u64>>> = (0..query_count)
@@ -878,7 +905,7 @@ pub(super) async fn search_partitions_batch(
 
     // Score each chunk on the CPU pool while the next chunk loads. `spawn_cpu`
     // dispatches the scoring immediately and only touches CPU-bound state, so
-    // `join!`-ing it with the next `loaded_chunks` pull keeps partition I/O in
+    // `join!`-ing it with the next chunk pull keeps partition I/O in
     // flight during scoring: the async task, never a CPU-pool thread, does the
     // waiting (#7642), and the load stream is not paused (the pairing `spawn_cpu`'s
     // docs recommend with `buffered`). Scoring stays sequential across chunks —
@@ -887,9 +914,10 @@ pub(super) async fn search_partitions_batch(
     // dropped before the next is scored, keeping peak memory bounded.
     let max_scoring_tasks = get_num_compute_intensive_cpus().max(1);
     let mut probes_per_query = vec![0; query_count];
-    let mut pending = loaded_chunks.next().await;
+    let chunk_size = *STREAMING_SEARCH_BATCH_SIZE;
+    let mut pending = next_admitted_chunk(&mut loaded, chunk_size, |_| false).await;
     while let Some(chunk) = pending {
-        let chunk = Arc::new(chunk.into_iter().collect::<Result<Vec<_>>>()?);
+        let chunk = Arc::new(chunk?);
         // Score disjoint query ranges on separate CPU tasks. Each task owns
         // its queries' heaps, and every query still visits the chunk's
         // partitions in sorted order, so heap insertion order (and thus the
@@ -937,9 +965,13 @@ pub(super) async fn search_partitions_batch(
                 Ok((range, range_heaps))
             }));
         }
-        // Load the next chunk while this one is scored on the CPU pool.
-        let (scored, next) =
-            futures::join!(futures::future::try_join_all(scoring), loaded_chunks.next());
+        // Only the scorers may keep the reservations now. The next load can
+        // be waiting for the last scorer to release this very chunk.
+        drop(chunk);
+        let (scored, next) = futures::join!(
+            futures::future::try_join_all(scoring),
+            next_admitted_chunk(&mut loaded, chunk_size, |_| false)
+        );
         for (range, range_heaps) in scored? {
             for (heap, scored_heap) in heaps[range].iter_mut().zip(range_heaps) {
                 *heap = scored_heap;

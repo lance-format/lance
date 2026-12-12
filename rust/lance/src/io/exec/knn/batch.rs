@@ -38,6 +38,7 @@ use super::{
 };
 use crate::dataset::Dataset;
 use crate::index::vector::ivf::VectorQueryContract;
+use crate::index::vector::ivf::search_memory::{PartitionSearchMemory, SegmentSearchMemory};
 use crate::{Error, Result};
 
 /// Build a batch (multi-query) indexed vector search plan.
@@ -402,6 +403,8 @@ impl ExecutionPlan for ANNIvfBatchExec {
             metrics_clone.baseline_metrics.done();
         };
 
+        // All segments and late probe rounds share one admission budget.
+        let memory = PartitionSearchMemory::for_pool(context.memory_pool());
         let pre_filter = build_prefilter(
             context,
             partition,
@@ -489,13 +492,21 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 .await?;
                 let (early_partitions, early_dists): (Vec<_>, Vec<_>) =
                     plans.iter().map(|plan| plan.early_partitions()).unzip();
+                let mut delta = batch_probe::BatchDelta {
+                    memory: memory
+                        .clone()
+                        .map(|pool| SegmentSearchMemory::new(pool, &index)),
+                    index,
+                    query: normalized,
+                    plans,
+                    pre_filter: segment_pre_filter,
+                    seg_mask,
+                };
                 let per_query = batch_probe::search_batch(
-                    index.clone(),
-                    normalized.clone(),
+                    &delta,
+                    delta.query.clone(),
                     early_partitions,
                     early_dists,
-                    segment_pre_filter.clone(),
-                    seg_mask.as_deref(),
                     &metrics,
                 )
                 .await?;
@@ -504,18 +515,11 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 }
                 // As in the single-query path, a delta whose own prefilter selects
                 // nothing is counted once and kept out of late search.
-                segment_pre_filter.wait_for_ready().await?;
-                if segment_pre_filter.selects_nothing() {
+                delta.pre_filter.wait_for_ready().await?;
+                if delta.pre_filter.selects_nothing() {
                     metrics.segments_skipped.add(1);
                     continue;
                 }
-                let mut delta = batch_probe::BatchDelta {
-                    index,
-                    query: normalized,
-                    plans,
-                    pre_filter: segment_pre_filter,
-                    seg_mask,
-                };
                 if delta.retain_late_work(&candidates, query.k, query.k) {
                     deltas.push(delta);
                 }
