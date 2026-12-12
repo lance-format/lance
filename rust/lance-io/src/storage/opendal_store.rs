@@ -22,9 +22,7 @@ use crate::storage::SnapshotGet;
 use crate::storage::hf_throttle::mark_huggingface_rate_limited;
 
 #[cfg(any(test, feature = "test-util"))]
-use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy};
-#[cfg(any(test, feature = "test-util"))]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Adapts OpenDAL listing paths to the spelling used by the request.
 ///
@@ -60,9 +58,7 @@ impl OpendalStore {
         prefix: Option<&Path>,
         offset: Option<&Path>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let path = prefix.map_or_else(String::new, |prefix| {
-            format!("{}/", opendal::raw::percent_decode_path(prefix.as_ref()))
-        });
+        let path = prefix.map_or_else(|| Ok(String::new()), directory_key);
         let operator = self.operator.clone();
         let offset = offset.cloned();
         // The backend orders raw keys, but Path::from escapes some bytes. For
@@ -73,12 +69,13 @@ impl OpendalStore {
             .filter(|key| key.as_ref().bytes().all(|byte| byte > b'%'))
             .cloned();
         let listed = futures::stream::once(async move {
+            let path = path?;
             let needs_stat =
-                listed_offset.is_some() && operator.info().capability().list_with_start_after;
+                listed_offset.is_some() && operator.info().capability().list_with_start_after();
             let mut listing = operator.lister_with(&path).recursive(true);
             if let Some(offset) = listed_offset
                 .as_ref()
-                .filter(|_| operator.info().capability().list_with_start_after)
+                .filter(|_| operator.info().capability().list_with_start_after())
             {
                 listing = listing.start_after(offset.as_ref());
             }
@@ -157,6 +154,22 @@ impl OpendalStore {
         self.is_huggingface = true;
         self
     }
+}
+
+/// Return the OpenDAL key of a directory, with its trailing slash.
+///
+/// Like the adapter, refuse an encoded slash within a path part: decoding it
+/// would address a different directory.
+fn directory_key(path: &Path) -> object_store::Result<String> {
+    if path.as_ref().contains("%2F") || path.as_ref().contains("%2f") {
+        return Err(object_store::Error::NotSupported {
+            source: format!("path {path} contains an encoded slash within a path part").into(),
+        });
+    }
+    Ok(format!(
+        "{}/",
+        opendal::raw::percent_decode_path(path.as_ref())
+    ))
 }
 
 fn opendal_error(error: opendal::Error, path: &str) -> object_store::Error {
@@ -355,8 +368,8 @@ impl OSObjectStore for OpendalStore {
         // operations. Require support on both before using a guard to resume.
         let capability = inner.info().capability();
         result.extensions.insert(ConditionalGetSupport {
-            has_if_match: capability.read_with_if_match && capability.stat_with_if_match,
-            has_version: capability.read_with_version && capability.stat_with_version,
+            has_if_match: capability.read_with_if_match() && capability.stat_with_if_match(),
+            has_version: capability.read_with_version() && capability.stat_with_version(),
         });
         if snapshot && self.snapshot_reads.is_some() {
             result.extensions.insert(SnapshotGet);
@@ -380,8 +393,8 @@ impl OSObjectStore for OpendalStore {
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         if !self.is_directory_view {
-            // The bridge deletes one key at a time but drops its path on
-            // Generic errors. Keep the key alongside the typed OpenDAL error.
+            // The bridge deletes one key at a time. Mark a final denial so
+            // cleanup can tell that it applies to this key alone.
             let inner = self.inner.clone();
             return locations
                 .and_then(move |location| {
@@ -390,9 +403,9 @@ impl OSObjectStore for OpendalStore {
                         object_store::ObjectStoreExt::delete(&inner, &location)
                             .await
                             .map_err(|error| {
-                                if let object_store::Error::Generic { source, .. } = &error
+                                if let object_store::Error::PermissionDenied { source, .. } =
+                                    &error
                                     && let Some(denial) = source.downcast_ref::<opendal::Error>()
-                                    && denial.kind() == ErrorKind::PermissionDenied
                                     // RetryLayer marks final denials as persistent.
                                     && !denial.is_temporary()
                                 {
@@ -410,7 +423,7 @@ impl OSObjectStore for OpendalStore {
             .and_then(move |location| {
                 let operator = operator.clone();
                 async move {
-                    let path = format!("{}/", opendal::raw::percent_decode_path(location.as_ref()));
+                    let path = directory_key(&location)?;
                     operator
                         .delete(&path)
                         .await
@@ -494,27 +507,10 @@ impl super::Storage {
     pub fn opendal_memory_backend_for_test() -> crate::storage::BackendConfig {
         let operator = Operator::new(opendal::services::Memory::default())
             .expect("in-memory OpenDAL operator");
-        // Exercise the next adapter version's path restriction while running
-        // against the current version, which silently decodes encoded slashes.
-        let mut policy = ProxyBackendPolicy::new();
-        policy.set_before_policy(
-            "reject encoded slash",
-            Arc::new(|_, path| {
-                if path.as_ref().contains("%2F") || path.as_ref().contains("%2f") {
-                    return Err(lance_core::Error::not_supported(format!(
-                        "path {path} contains an encoded slash"
-                    )));
-                }
-                Ok(())
-            }),
-        );
         let backend = crate::storage::backend::object_store::from_object_store(Arc::new(
             OpendalStore::new(operator),
         ));
-        let mut config = crate::storage::BackendConfig::new(
-            Arc::new(ProxyBackend::new(backend, Arc::new(Mutex::new(policy)))),
-            "memory",
-        );
+        let mut config = crate::storage::BackendConfig::new(backend, "memory");
         config.opendal_path_encoding = true;
         config.prefers_lite_scheduler = true;
         config
@@ -622,6 +618,17 @@ mod tests {
         };
         let base = crate::storage::Path::from_url_path(base_url).unwrap();
         let report = base.clone().join("July%20report.json");
+        if !native && base.as_ref().contains("%2F") {
+            // OpenDAL would decode the separator into a different key, so it refuses.
+            let error = store.put(&report, b"monthly totals").await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("path parts containing `/` cannot be mapped"),
+                "{error}"
+            );
+            return;
+        }
         store.put(&report, b"monthly totals").await.unwrap();
 
         let prefix = (!base.as_ref().is_empty()).then_some(&base);
@@ -693,5 +700,75 @@ mod tests {
         assert_eq!(delimited.objects.len(), 1);
         assert_eq!(delimited.objects[0].location, direct_location);
         assert_eq!(delimited.common_prefixes, vec![base.clone().join("data")]);
+    }
+
+    #[rstest]
+    #[case::upper_case("tables/a%2Fb")]
+    #[case::lower_case("tables/a%2fb")]
+    #[tokio::test]
+    async fn test_directory_operations_reject_encoded_slash(#[case] directory: &str) {
+        let operator = Operator::new(Memory::default()).unwrap();
+        operator.create_dir("tables/a/b/").await.unwrap();
+        operator.write("tables/a/b/file", "data").await.unwrap();
+        let store = OpendalStore::new(operator.clone());
+        let directory = Path::parse(directory).unwrap();
+
+        // Decoding the slash would list or delete the unrelated `tables/a/b/`.
+        for error in [
+            store.list(Some(&directory)).try_next().await.unwrap_err(),
+            store
+                .list_with_offset(Some(&directory), &directory)
+                .try_next()
+                .await
+                .unwrap_err(),
+            store.directory_view().delete(&directory).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, object_store::Error::NotSupported { .. }),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("encoded slash"), "{error}");
+        }
+        assert!(operator.exists("tables/a/b/").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_recursive_list_returns_files_only() {
+        let operator = Operator::new(Memory::default()).unwrap();
+        operator.create_dir("dataset/empty/").await.unwrap();
+        operator
+            .write("dataset/data/part.lance", "data")
+            .await
+            .unwrap();
+        let store = Storage {
+            inner: crate::storage::backend::object_store::from_object_store(Arc::new(
+                OpendalStore::new(operator),
+            )),
+            ..Storage::memory()
+        };
+        let dataset = crate::storage::Path::from("dataset");
+
+        let listed = store
+            .list(Some(&dataset))
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            listed,
+            [crate::storage::Path::from("dataset/data/part.lance")]
+        );
+
+        let delimited = store.list_with_delimiter(Some(&dataset)).await.unwrap();
+        assert!(delimited.objects.is_empty());
+        let mut prefixes = delimited.common_prefixes;
+        prefixes.sort();
+        assert_eq!(
+            prefixes,
+            [
+                crate::storage::Path::from("dataset/data"),
+                crate::storage::Path::from("dataset/empty")
+            ]
+        );
     }
 }
