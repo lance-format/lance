@@ -139,6 +139,7 @@ use super::frag_reuse::{
 use super::frag_reuse_reader::FragmentReuseIndex;
 use super::loading::{DatasetIndexInternalExt, load_all_indices};
 use super::memory_progress::observing_progress;
+use super::provenance::plain_fts_coverage_requires_verification;
 use super::scalar;
 use super::segment::{
     index_is_usable, index_type_is_known, merged_minor_version, rebuild_changes_index_version,
@@ -293,6 +294,10 @@ pub(crate) fn optimizable_indices<'a>(
             && !deltas
                 .iter()
                 .any(|s| super::fts_covering::needs_rescan(dataset, s))
+            && !(dataset.manifest.uses_stable_row_ids()
+                && deltas
+                    .iter()
+                    .any(|index| plain_fts_coverage_requires_verification(index)))
             && index_group_has_no_unindexed(dataset, &deltas)
         {
             continue;

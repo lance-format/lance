@@ -9,7 +9,7 @@ pub(crate) use selection::{ResolvedFtsIndex, resolve_named_fts_index};
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     ops::Range,
     sync::Arc,
 };
@@ -30,16 +30,20 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::{
     ROW_ADDR, ROW_ID,
     datatypes::{Field, LogicalType, Schema, format_field_path, parse_field_path},
+    utils::address::RowAddress,
 };
 use lance_derive::async_trait;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::progress::IndexBuildProgress;
-use lance_index::scalar::inverted::builder::{FinalizeOptions, finalize_staged_index_to};
+use lance_index::scalar::inverted::builder::{
+    FinalizeOptions, doc_file_path, finalize_staged_index_to,
+};
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
-    DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams,
-    InvertedIndexPlugin, METADATA_FILE, TOKENS_FILE, doc_index_storage_column,
+    DELETED_FRAGMENTS_COL, DOCS_FILE, DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION,
+    InvertedIndex, InvertedIndexParams, InvertedIndexPlugin, METADATA_FILE, NUM_TOKEN_COL,
+    TOKENS_FILE, doc_index_storage_column,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
@@ -1577,6 +1581,31 @@ impl IndexStore for CachedMetadataIndexStore {
     }
 }
 
+async fn decode_fts_segment_metadata(reader: &dyn IndexReader) -> Result<CachedFtsSegmentMetadata> {
+    let raw = reader
+        .schema()
+        .metadata
+        .get("partitions")
+        .ok_or_else(|| Error::index("partitions not found in metadata".to_owned()))?;
+    let mut partition_ids: Vec<u64> = serde_json::from_str(raw)?;
+    partition_ids.sort_unstable();
+    partition_ids.dedup();
+    let row_batch = if reader.num_rows() > 0 {
+        Some(reader.read_range(0..1, None).await?)
+    } else {
+        None
+    };
+    let mut base_schema = reader.schema().clone();
+    // Per-partition views never hold or reparse the full partition list.
+    base_schema.metadata.remove("partitions");
+    Ok(CachedFtsSegmentMetadata {
+        partition_ids,
+        base_schema,
+        row_batch,
+        file_size: reader.file_size_bytes(),
+    })
+}
+
 /// Read `metadata.lance` once for an FTS segment.
 ///
 /// Returns `Ok(None)` when `metadata.lance` cannot be opened and a legacy root
@@ -1587,31 +1616,7 @@ async fn read_fts_segment_metadata(
     store: &dyn IndexStore,
 ) -> Result<Option<CachedFtsSegmentMetadata>> {
     match store.open_index_file(METADATA_FILE).await {
-        Ok(reader) => {
-            let raw = reader
-                .schema()
-                .metadata
-                .get("partitions")
-                .ok_or_else(|| Error::index("partitions not found in metadata".to_owned()))?;
-            let mut partition_ids: Vec<u64> = serde_json::from_str(raw)?;
-            partition_ids.sort_unstable();
-            partition_ids.dedup();
-            let row_batch = if reader.num_rows() > 0 {
-                Some(reader.read_range(0..1, None).await?)
-            } else {
-                None
-            };
-            let mut base_schema = reader.schema().clone();
-            // Drop the full JSON partition list from the shared template so
-            // per-partition views never hold or reparse all partition IDs.
-            base_schema.metadata.remove("partitions");
-            Ok(Some(CachedFtsSegmentMetadata {
-                partition_ids,
-                base_schema,
-                row_batch,
-                file_size: reader.file_size_bytes(),
-            }))
-        }
+        Ok(reader) => Ok(Some(decode_fts_segment_metadata(reader.as_ref()).await?)),
         Err(metadata_error) => match store.open_index_file(TOKENS_FILE).await {
             Ok(_) => Ok(None),
             Err(token_error) => {
@@ -1623,6 +1628,131 @@ async fn read_fts_segment_metadata(
             }
         },
     }
+}
+
+/// Shared by all retrospective coverage checks in a snapshot listing. Limit
+/// both the stored file footprint and projected rows because address columns
+/// can compress to a small fraction of their decoded size.
+pub(in crate::index) struct FtsDocumentProofBudget {
+    file_bytes: u64,
+    pub(in crate::index) rows: usize,
+}
+
+impl Default for FtsDocumentProofBudget {
+    fn default() -> Self {
+        Self {
+            file_bytes: 1024 * 1024,
+            rows: 64 * 1024,
+        }
+    }
+}
+
+/// Verify complete row-granularity membership using only document addresses.
+/// Candidates must have unchanged local physical addresses and no deletions.
+pub(in crate::index) async fn prove_fts_document_coverage(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    fragments: HashMap<u32, u32>,
+    budget: &mut FtsDocumentProofBudget,
+) -> Result<RoaringBitmap> {
+    if fragments.is_empty() || budget.rows == 0 {
+        return Ok(RoaringBitmap::new());
+    }
+    let Some(files) = index.files.as_ref() else {
+        return Ok(RoaringBitmap::new());
+    };
+    let documents: HashMap<_, _> = files
+        .iter()
+        .filter(|file| file.size_bytes > 0 && file.path.ends_with(DOCS_FILE))
+        .map(|file| (file.path.as_str(), file.size_bytes))
+        .collect();
+    let Some(metadata_size) = files
+        .iter()
+        .find(|file| file.path == METADATA_FILE && file.size_bytes > 0)
+        .map(|file| file.size_bytes)
+    else {
+        return Ok(RoaringBitmap::new());
+    };
+    let Some(remaining_bytes) = documents
+        .values()
+        .try_fold(metadata_size, |sum, &size| sum.checked_add(size))
+        .and_then(|total| budget.file_bytes.checked_sub(total))
+    else {
+        return Ok(RoaringBitmap::new());
+    };
+    if documents.is_empty() {
+        return Ok(RoaringBitmap::new());
+    }
+    budget.file_bytes = remaining_bytes;
+
+    let store = uncached_index_store_for_existing(dataset, index).await?;
+    let reader = store.open_index_file(METADATA_FILE).await?;
+    let metadata = decode_fts_segment_metadata(reader.as_ref()).await?;
+    let mut candidates: HashMap<_, _> = fragments
+        .into_iter()
+        .map(|(id, count)| (id, (count, RoaringBitmap::new())))
+        .collect();
+    if let Some(deleted) = metadata
+        .row_batch
+        .as_ref()
+        .and_then(|batch| batch.column_by_name(DELETED_FRAGMENTS_COL))
+    {
+        let Some(deleted) = deleted.as_binary_opt::<i32>() else {
+            return Ok(RoaringBitmap::new());
+        };
+        if deleted.len() != 1 || deleted.is_null(0) {
+            return Ok(RoaringBitmap::new());
+        }
+        let deleted = RoaringBitmap::deserialize_from(deleted.value(0))?;
+        candidates.retain(|id, _| !deleted.contains(*id));
+    }
+
+    const BATCH_ROWS: usize = 4096;
+    for partition in metadata.partition_ids {
+        if candidates.is_empty() {
+            break;
+        }
+        let path = doc_file_path(partition);
+        if !documents.contains_key(path.as_str()) {
+            return Ok(RoaringBitmap::new());
+        }
+        let reader = store.open_index_file(&path).await?;
+        let [address, length] = reader.schema().fields.as_slice() else {
+            return Ok(RoaringBitmap::new());
+        };
+        if address.name != ROW_ADDR
+            || address.data_type() != DataType::UInt64
+            || length.name != NUM_TOKEN_COL
+        {
+            return Ok(RoaringBitmap::new());
+        }
+        let rows = reader.num_rows();
+        let Some(remaining_rows) = budget.rows.checked_sub(rows) else {
+            return Ok(RoaringBitmap::new());
+        };
+        budget.rows = remaining_rows;
+        for start in (0..rows).step_by(BATCH_ROWS) {
+            let end = (start + BATCH_ROWS).min(rows);
+            let batch = reader.read_range(start..end, Some(&[ROW_ADDR])).await?;
+            let addresses = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+            if addresses.null_count() != 0 || addresses.len() != end - start {
+                return Ok(RoaringBitmap::new());
+            }
+            for &address in addresses.values() {
+                let address = RowAddress::from(address);
+                if let Entry::Occupied(mut candidate) = candidates.entry(address.fragment_id()) {
+                    let (count, seen) = candidate.get_mut();
+                    if address.row_offset() >= *count || !seen.insert(address.row_offset()) {
+                        candidate.remove();
+                    }
+                }
+            }
+        }
+    }
+    Ok(candidates
+        .into_iter()
+        .filter_map(|(id, (count, seen))| (seen.len() == u64::from(count)).then_some(id))
+        .collect())
 }
 
 /// Read sorted partition IDs from a modern FTS segment's `metadata.lance`.

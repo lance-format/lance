@@ -49,8 +49,8 @@ mod row_id_moves;
 mod staged_v0;
 
 pub(super) use fts::{
-    plain_fts_coverage_requires_verification, plain_fts_rewrite_candidates,
-    unverified_plain_fts_coverage,
+    plain_fts_coverage_requires_verification, plain_fts_merge_source_coverage,
+    plain_fts_rewrite_candidates, unverified_plain_fts_coverage,
 };
 
 use row_id_moves::{

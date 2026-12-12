@@ -22,6 +22,7 @@ use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::exec::execute_plan;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::document_tokenizer::DocType;
 use lance_index::scalar::inverted::query::{
@@ -50,6 +51,8 @@ use crate::dataset::scanner::{HitRelation, MetadataRequest, TotalHits, TrackTota
 use crate::dataset::transaction::Operation;
 use crate::dataset::{UpdateBuilder, WriteMode, WriteParams};
 use crate::index::frag_reuse_reader::tests::persist_fixture;
+use crate::index::loading::load_all_indices;
+use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::fts::{
@@ -1613,6 +1616,209 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         stats.coverage.unwrap().uncovered_fragment_ids,
         [dirty].into_iter().collect()
     );
+
+    if eager_target_rows == Some(2) {
+        let mut reopened = reopened;
+        let read_version = reopened.version_id();
+        // Append must replace the segment's false claim before supplying the
+        // missing postings. The same fragment already has an indexed donor.
+        reopened
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let optimized = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+        let segments = optimized.load_indices_by_name("text_idx").await.unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].dataset_version, read_version);
+        assert_eq!(
+            segments[0].fragment_bitmap.as_ref(),
+            Some(optimized.fragment_bitmap().as_ref())
+        );
+        let mut scanner = optimized.scan();
+        scanner
+            .with_row_id()
+            .with_row_address()
+            .full_text_search(query)
+            .unwrap();
+        assert_eq!(matches(&scanner.try_into_batch().await.unwrap()), expected);
+        scanner.fast_search();
+        assert_eq!(matches(&scanner.try_into_batch().await.unwrap()), expected);
+    }
+}
+
+async fn fts_after_unrelated_update(path: &str, predicate: &str) -> (Dataset, u64) {
+    let batch = record_batch!(
+        ("text", Utf8, ["needle", "needle"]),
+        ("other", Int32, [0, 1])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        path,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let build_version = dataset.version_id();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where(predicate)
+        .unwrap()
+        .set("other", "8")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    (updated, build_version)
+}
+
+async fn needle_matches(dataset: &Dataset, fast_search: bool) -> Vec<(u64, i32)> {
+    let mut scanner = dataset.scan();
+    scanner
+        .with_row_id()
+        .full_text_search(FullTextSearchQuery::new("needle".into()))
+        .unwrap();
+    if fast_search {
+        scanner.fast_search();
+    }
+    let batch = scanner.try_into_batch().await.unwrap();
+    let ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+    let values = batch["other"].as_primitive::<Int32Type>().values();
+    let mut matches: Vec<_> = ids.iter().copied().zip(values.iter().copied()).collect();
+    matches.sort_unstable();
+    matches
+}
+
+#[rstest]
+#[case::default_optimize("other = 1", false, [(0, 0), (1, 8)])]
+#[case::append_then_merge("other = 1", true, [(0, 0), (1, 8)])]
+#[case::bulk_update("true", false, [(0, 8), (1, 8)])]
+#[tokio::test]
+async fn fts_optimize_keeps_verified_current_writer_rows(
+    #[case] predicate: &str,
+    #[case] append_first: bool,
+    #[case] expected: [(u64, i32); 2],
+) {
+    let dir = TempStrDir::default();
+    let (mut dataset, _) = fts_after_unrelated_update(dir.as_str(), predicate).await;
+    let options = if append_first {
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset
+                .load_indices_by_name("text_idx")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(needle_matches(&dataset, true).await, expected);
+        OptimizeOptions::merge(2)
+    } else {
+        OptimizeOptions::default()
+    };
+    let read_version = dataset.version_id();
+    dataset.optimize_indices(&options).await.unwrap();
+    let reopened = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+    let segments = reopened.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].dataset_version, read_version);
+    assert_eq!(needle_matches(&reopened, false).await, expected);
+    assert_eq!(needle_matches(&reopened, true).await, expected);
+}
+
+#[tokio::test]
+async fn fts_reopens_healthy_merge_with_an_old_watermark() {
+    let dir = TempStrDir::default();
+    let (mut dataset, build_version) = fts_after_unrelated_update(dir.as_str(), "other = 1").await;
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let sources = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(sources.len(), 2);
+    let merged = dataset
+        .merge_existing_index_segments(sources)
+        .await
+        .unwrap();
+    assert_eq!(merged.dataset_version, build_version);
+    dataset
+        .commit_existing_index_segments("text_idx", "text", vec![merged])
+        .await
+        .unwrap();
+
+    let reopened = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+    let stored = load_all_indices(&reopened).await.unwrap();
+    let segments: Vec<_> = stored
+        .iter()
+        .filter(|segment| segment.name == "text_idx")
+        .collect();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].dataset_version, build_version);
+    assert_eq!(needle_matches(&reopened, true).await, [(0, 0), (1, 8)]);
+}
+
+#[tokio::test]
+async fn fts_optimize_rebase_leaves_later_row_move_uncovered() {
+    let dir = TempStrDir::default();
+    let (dataset, _) = fts_after_unrelated_update(dir.as_str(), "other = 1").await;
+    let options = OptimizeOptions::default();
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    let [task] = plan.tasks.as_slice() else {
+        panic!("expected one stable-row-ID FTS task");
+    };
+    let [merge] = plan.merges.as_slice() else {
+        panic!("expected one FTS merge");
+    };
+    let task_result = task.execute(&dataset).await.unwrap().unwrap();
+    let result = merge
+        .execute(&dataset, &[task_result])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.segment.dataset_version, plan.read_version);
+
+    let mut newer = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("other = 0")
+        .unwrap()
+        .set("other", "9")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    commit_optimize_indices(&mut newer, vec![result], &options)
+        .await
+        .unwrap();
+
+    let reopened = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+    assert_eq!(needle_matches(&reopened, false).await, [(0, 9), (1, 8)]);
+    assert_eq!(needle_matches(&reopened, true).await, [(1, 8)]);
 }
 
 #[rstest]
