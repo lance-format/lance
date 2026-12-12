@@ -259,8 +259,8 @@ pub struct InvertedIndexDetails {
     /// with format versions 3 and 4.
     #[prost(uint32, optional, tag = "12")]
     pub block_size: ::core::option::Option<u32>,
-    /// Options for base_tokenizer = "code". Presence records the code tokenizer
-    /// configuration used to build the index; absence means there is no
+    /// Options for base_tokenizer = "code" or "code_v2". Presence records the
+    /// code tokenizer configuration used to build the index; absence means there is no
     /// code-specific configuration to apply.
     #[prost(message, optional, tag = "13")]
     pub code_config: ::core::option::Option<inverted_index_details::CodeTokenizerConfig>,

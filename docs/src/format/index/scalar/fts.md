@@ -196,7 +196,7 @@ The full text search index supports multiple tokenizer types for different text 
 | **simple**     | Splits on whitespace and punctuation, removes non-alphanumeric characters | General text (default) |
 | **whitespace** | Splits only on whitespace characters                                      | Preserve punctuation   |
 | **raw**        | No tokenization, treats entire text as single token                       | Exact matching         |
-| **code**       | Code-aware tokenization of identifiers, with optional subword splitting   | Source code search     |
+| **code**, **code_v2** | Code-aware tokenization of identifiers, with optional subword splitting | Source code search     |
 | **ngram**      | Breaks text into overlapping character sequences                          | Substring/fuzzy search |
 | **icu**        | ICU dictionary-based Unicode word segmentation                            | Mixed-language text    |
 | **icu/split**  | ICU segmentation with simple-style delimiter splitting                    | Mixed-language identifiers |
@@ -218,15 +218,19 @@ By default, Lance preserves ICU word segments as returned by ICU. Use `base_toke
 
 #### Code Tokenizer (Source code)
 
-The `code` tokenizer lexes source code instead of natural language: whitespace and punctuation delimit tokens, identifiers are kept whole by default, and identifiers can optionally be split into subwords. Select it with `base_tokenizer: "code"`, or with the `analyzer: "code"` preset in client SDKs, which also applies the code profile defaults. Stemming and stop word removal are disabled by default for this tokenizer.
+Code tokenizers lex source code instead of natural language: whitespace and punctuation delimit tokens, identifiers are kept whole by default, and identifiers can optionally be split into subwords. `InvertedIndexDetails.base_tokenizer` records the exact tokenizer revision: `code` preserves the original behavior and `code_v2` emits single trimmed subwords. Both use `InvertedIndexDetails.code_config`. The client-side `analyzer: "code"` preset selects `code_v2` for new indices. Stemming and stop word removal are disabled by default for both revisions.
 
-- **Flags** (only valid for the `code` tokenizer):
+With identifier splitting enabled, `code` passes through the original identifier whenever splitting produces at most one subword. `code_v2` passes through the original only when there are no subwords or the single subword spans the whole identifier. Otherwise it emits each subword, with the original at the first subword's position when `preserve_original` is enabled. Thus `__init__` produces `init`, optionally accompanied by `__init__`. An underscore-only identifier is unchanged. Byte offsets refer to each subword's span in the original text.
+
+Readers and incremental writers must use the recorded revision for both documents and queries. Updating, merging, or remapping an existing index must retain its revision; changing revisions requires rebuilding the index. Query execution and maintenance that retokenizes documents must reject unrecognized tokenizer names rather than substitute another tokenizer. Operations that preserve postings may retain their metadata verbatim. Existing `code` indices do not require a rebuild.
+
+- **Flags** (valid for both code tokenizer revisions):
   - `split_identifiers` (default `false`): split each identifier into subwords, e.g. `getUserName` becomes `get`, `user`, and `name`.
   - `split_on_numerics` (default `true` for the code tokenizer): split subwords at letter/number boundaries, e.g. `HTML2JSON` becomes `html`, `2`, and `json`.
   - `preserve_original` (default `true` for the code tokenizer): also index the complete identifier, e.g. `getUserName` in addition to its subwords.
   - `index_operators` (default `false`): also index operator tokens such as `::`, `->`, and `!=`.
 - **Word delimiter stage**: when `split_identifiers` is enabled, a word-delimiter filter splits identifiers at case, digit, and delimiter boundaries. A preserved original shares the position of its first subword, and the remaining subwords follow at consecutive positions.
-- **Format version**: the `code` tokenizer requires on-disk FTS format version 3. Creating a code index with an explicit lower `format_version`, or while `LANCE_FTS_FORMAT_VERSION` is set to `1` or `2`, fails; without an override, code indexes default to version 3.
+- **Format version**: both code tokenizer revisions require on-disk FTS format version 3. Creating a code index with an explicit lower `format_version`, or while `LANCE_FTS_FORMAT_VERSION` is set to `1` or `2`, fails; without an override, code indexes default to version 3. Tokenizer revisions do not change the posting-list layout.
 
 #### Jieba Tokenizer (Chinese)
 
@@ -265,7 +269,7 @@ Token filters are applied in sequence after the base tokenizer:
 
 | Filter           | Description                                 | Configuration                   |
 |------------------|---------------------------------------------|---------------------------------|
-| **WordDelimiter** | Splits identifier tokens into subwords at case, digit, and delimiter boundaries (`code` tokenizer only; applied before the filters below) | `split_identifiers`, `split_on_numerics`, `preserve_original` |
+| **WordDelimiter** | Splits identifier tokens into subwords at case, digit, and delimiter boundaries (both code tokenizer revisions; applied before the filters below) | `split_identifiers`, `split_on_numerics`, `preserve_original` |
 | **RemoveLong**   | Removes tokens whose UTF-8 byte length is greater than or equal to `max_token_length` | `max_token_length`              |
 | **LowerCase**    | Converts tokens to lowercase                | `lower_case` (default: true)    |
 | **Stemmer**      | Reduces words to their root form            | `stem`, `language`              |

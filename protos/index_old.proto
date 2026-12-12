@@ -153,8 +153,8 @@ message InvertedIndexDetails {
    * with format versions 3 and 4.
    */
   optional uint32 block_size = 12;
-  /* Options for base_tokenizer = "code". Presence records the code tokenizer
-   * configuration used to build the index; absence means there is no
+  /* Options for base_tokenizer = "code" or "code_v2". Presence records the
+   * code tokenizer configuration used to build the index; absence means there is no
    * code-specific configuration to apply.
    */
   CodeTokenizerConfig code_config = 13;
