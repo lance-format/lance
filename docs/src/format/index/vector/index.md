@@ -49,9 +49,8 @@ Here are the commonly used combinations:
 
 ### Versioning
 
-The Lance vector index format has gone through 3 versions so far.
-This document currently only records version 3 which is the latest version.
-The specific version of the vector index is recorded in the `index_version` field of the generic [index metadata](../index.md#loading-an-index).
+The `index_version` field of the generic [index metadata](../index.md#loading-an-index)
+records the compatibility version of a vector index segment.
 
 `index_version` also tracks the row domain of the auxiliary file's `_rowid`
 or `_rowaddr` column. From version 3 onward, a segment stores the physical row
@@ -123,6 +122,57 @@ Index metadata version 4 requires the `lance:pca` metadata key and the model
 buffer, and the physical index type must be `IVF_RQ`. Any other index metadata
 version must not contain `lance:pca` or the model buffer. A mismatch is a corrupt
 index.
+
+## IVF TurboQuant
+
+The vector index compatibility level 6 is reserved for `IVF_TURBOQUANT`.
+Writers set `index_version` to 6. Readers that do not support this level
+skip the segment.
+
+An `IVF_TURBOQUANT` index stores a flat IVF sub-index with quantized Float32
+vectors and supports cosine and dot distance. The main file `index.idx`
+contains the standard IVF model and flat sub-index metadata. The IVF partition
+offsets locate each partition's packed rows in `auxiliary.idx`.
+
+At version 6, `_rowaddr` stores the physical row address
+(`fragment_id << 32 | offset`) of each indexed vector. For an indexed dimension
+`dimension` and a total bit width `num_bits`, the auxiliary file has this schema:
+
+```python
+pa.schema([
+    pa.field("_rowaddr", pa.uint64()),
+    pa.field("__turboquant_code", pa.binary(8 + (dimension * num_bits + 7) // 8), nullable=False),
+])
+```
+
+The auxiliary schema metadata entry `storage_metadata` is a JSON array of
+strings. Its single entry is a JSON-encoded object shared by all partitions.
+That object contains `version`
+(1), `dimension` (2 through 4096), `num_bits` (3 or 4), and `buffer_index`
+(the auxiliary file's one-based global buffer index). This buffer contains
+`2 ** (num_bits - 1)` increasing Lloyd-Max centroids, then the rotation matrix,
+then the Gaussian projection matrix. All entries are little-endian IEEE-754
+Float32. Both matrices are square with the indexed dimension and stored in row
+order.
+
+A packed row begins with two little-endian IEEE-754 Float32 values, the original
+vector's L2 norm and the quantization residual's L2 norm. For a cosine index
+the input is L2-normalized before encoding. A dot index keeps the input norm.
+The remaining bytes contain `num_bits` consecutive bits per coordinate in
+coordinate order, starting with the least significant bit of the first byte.
+The lower `num_bits - 1` bits give the centroid index for the rotated unit
+vector's coordinate. The high bit gives the sign of the Gaussian projection
+of the residual (one for a nonnegative value). Unused high bits of the last
+byte are zero. A zero vector has an all-zero packed row.
+
+For cosine search, L2-normalize the query before applying the rotation.
+For dot search, rotate the query at its original magnitude. The estimated
+inner product is the dot product of the rotated query with the
+selected centroids plus the signed sum of its Gaussian projections, scaled by
+the residual norm times the square root of pi over two, divided by dimension.
+The estimate is multiplied by the original vector norm, and the index distance
+is one minus this estimate. Exact refinement reads the original vectors from
+the dataset.
 
 ## Storage Layout (V3)
 

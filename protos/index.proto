@@ -215,6 +215,9 @@ message VectorIndexDetails {
     RotationType rotation_type = 2;
   }
 
+  message TurboQuantCompression {
+    uint32 num_bits = 1;
+  }
   // No quantization; vectors are stored as-is.
   message FlatCompression {}
 
@@ -223,6 +226,7 @@ message VectorIndexDetails {
     ScalarQuantization sq = 5;
     RabitQuantization rq = 6;
     FlatCompression flat = 8;
+    TurboQuantCompression turboquant = 10;
   }
 
   /* Runtime hints: optional build preferences that don't affect index structure.
