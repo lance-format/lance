@@ -22,7 +22,7 @@ An FTS index may contain multiple partitions. Each partition has its own set of 
 
 From format version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowid` instead of the dataset's logical row id. A segment persisted before version 4 stores a row id there instead. The current implementation supports format versions 1 through 3; format version 4 is specified here but is not yet implemented.
 
-Format version 5 has the same layout as format version 4. It changes only the ASCII folding algorithm: a segment at format version 5 or later folds with the preserving algorithm, and a segment at an earlier version folds with the historical algorithm. A reader that supports at most version 4 skips a version 5 segment as an unsupported version instead of folding query text differently from the indexed text. See [ASCII Folding](#ascii-folding). Format version 5 is specified here but is not yet implemented.
+Format version 5 has the same layout as format version 4. It changes only the ASCII folding algorithm: a segment whose `IndexMetadata.index_version` is 5 or later folds with the preserving algorithm, and a segment at an earlier version folds with the historical algorithm. The selector is `IndexMetadata.index_version`, not `InvertedIndexDetails.posting_format_version`: the posting format of a segment, which creation also calls `format_version`, has no effect on folding. A reader that supports at most version 4 skips a version 5 segment as an unsupported version instead of folding query text differently from the indexed text. See [ASCII Folding](#ascii-folding). Format version 5 is specified here but is not yet implemented.
 
 ### Token Dictionary File Schema
 
@@ -276,7 +276,7 @@ Token filters are applied in sequence after the base tokenizer:
 
 ### ASCII Folding
 
-When `ascii_folding` is true, the AsciiFolding filter rewrites every token whose text contains a non-ASCII character. A token whose text is all ASCII (U+0000 to U+007F) is left unchanged. The segment's format version selects one of two algorithms: segments at format version 4 or earlier use the **historical** algorithm, and segments at format version 5 or later use the **preserving** algorithm. Both are defined below. Some segments at earlier versions were written by older releases that folded with a different algorithm, which kept a character with no mapping unchanged; the historical algorithm is the one below, not a description of every such segment. When `ascii_folding` is false the format version has no effect on folding.
+When `ascii_folding` is true, the AsciiFolding filter rewrites every token whose text contains a non-ASCII character. A token whose text is all ASCII (U+0000 to U+007F) is left unchanged. The segment's `IndexMetadata.index_version` selects one of two algorithms: segments at index version 4 or earlier use the **historical** algorithm, and segments at index version 5 or later use the **preserving** algorithm. `InvertedIndexDetails.posting_format_version` does not affect folding. Both are defined below. Some segments at earlier versions were written by older releases that folded with a different algorithm, which kept a character with no mapping unchanged; the historical algorithm is the one below, not a description of every such segment. When `ascii_folding` is false the index version has no effect on folding.
 
 The filter builds the folded text by reading the token's Unicode scalar values in order. For each value `c`:
 
@@ -327,10 +327,10 @@ The two algorithms differ only for characters whose decomposition mixes ASCII or
 
 #### Folding rules
 
-- **Readers** fold query text searched against a segment with the algorithm that the segment's format version selects.
-- **Updates and optimization**: a writer that adds a delta segment to an existing index, or that merges, optimizes or remaps segments, writes the new or rewritten segments at the format version of the segments it extends, and so folds them with the same algorithm. Segments at format versions that select different algorithms are never merged by combining their posting lists; a writer that wants the preserving algorithm for the whole index rebuilds it from the column data at format version 5 or later.
-- A writer that does not support format version 5 does not rewrite, merge or remap a version 5 segment, because it cannot read it.
-- A folding change added later must be gated the same way, by a new format version that readers which do not know the change do not support.
+- **Readers** fold query text searched against a segment with the algorithm that the segment's `IndexMetadata.index_version` selects.
+- **Updates and optimization**: a writer that adds a delta segment to an existing index, or that merges, optimizes or remaps segments, folds the new or rewritten data with the algorithm of the segments it extends. It may write the result at a different index version when the layout allows it, for example rebuilding a segment persisted before version 4 as a version 4 segment, as long as that version selects the same algorithm. Segments whose index versions select different algorithms are never merged by combining their posting lists; a writer that wants the preserving algorithm for the whole index rebuilds it from the column data at index version 5 or later.
+- A writer that does not support index version 5 does not rewrite, merge or remap a version 5 segment, because it cannot read it.
+- A folding change added later must be gated the same way, by a new index version that readers which do not know the change do not support.
 
 ### Supported Languages
 
