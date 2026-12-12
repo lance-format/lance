@@ -30,6 +30,7 @@ pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_fr
 
 #[cfg(test)]
 use lance_table::transaction::RewriteGroup;
+#[cfg(test)]
 use object_store::path::Path;
 #[cfg(test)]
 use prost::Message;
@@ -1255,13 +1256,6 @@ pub(crate) async fn load_raw_frag_reuse_content(
     entry: &IndexMetadata,
 ) -> lance_core::Result<Vec<u8>> {
     table_fri::load_raw_frag_reuse_content(&dataset.table_view().to_table(), entry).await
-}
-
-pub(crate) async fn collect_tagged_row_map_paths(
-    dataset: &Dataset,
-    entry: &IndexMetadata,
-) -> lance_core::Result<Vec<(String, Path)>> {
-    table_fri::collect_tagged_row_map_paths(&dataset.table_view().to_table(), entry).await
 }
 
 /// Build the complete tagged history a rewrite on this snapshot proposes.
@@ -4317,14 +4311,30 @@ mod tests {
         /// Test 2: deep clone of a shallow clone materializes the row maps
         /// living in ancestor bases into the deep clone's own tree and
         /// unsets every stable-partition base reference.
+        #[rstest::rstest]
+        #[case::local(false)]
+        #[case::distinct_authorities(true)]
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn deep_clone_of_shallow_clone_materializes_parent_row_maps() {
+        async fn deep_clone_of_shallow_clone_materializes_parent_row_maps(
+            #[case] has_distinct_stores: bool,
+        ) {
             let source_dir = lance_core::utils::tempfile::TempStrDir::default();
             let clone_dir = lance_core::utils::tempfile::TempStrDir::default();
-            let shallow_uri = format!("{}/shallow", clone_dir.as_str());
+            let (source_uri, shallow_uri) = if has_distinct_stores {
+                let id = Uuid::new_v4();
+                (
+                    format!("shared-memory://fri-source-{id}/table"),
+                    format!("shared-memory://fri-shallow-{id}/table"),
+                )
+            } else {
+                (
+                    source_dir.as_str().to_owned(),
+                    format!("{}/shallow", clone_dir.as_str()),
+                )
+            };
             let deep_uri = format!("{}/deep", clone_dir.as_str());
-            let mut dataset = disk_fixture(source_dir.as_str()).await;
+            let mut dataset = disk_fixture(&source_uri).await;
             reserve_fragments(&mut dataset, 40).await;
             let before = sorted_values(&dataset).await;
             let source_ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
@@ -4367,11 +4377,15 @@ mod tests {
             assert_eq!(stable_partition_bases(&ledger), vec![None, None]);
 
             // Fully independent of both ancestors.
-            drop(dataset);
-            drop(shallow);
+            for ancestor in [dataset, shallow] {
+                ancestor
+                    .table_state
+                    .object_store
+                    .remove_dir_all(ancestor.table_state.base.clone())
+                    .await
+                    .unwrap();
+            }
             drop(deep);
-            std::fs::remove_dir_all(source_dir.as_str()).unwrap();
-            std::fs::remove_dir_all(shallow_uri.as_str()).unwrap();
             let deep = Dataset::open(deep_uri.as_str()).await.unwrap();
             assert_eq!(sorted_values(&deep).await, before);
             assert_eq!(filtered_values(&deep, "i = 3").await, vec![3]);

@@ -11,6 +11,7 @@ use lance_core::{
     datatypes::{BlobV2Layout, Field as LanceField, Schema},
 };
 use lance_io::stream::SendableRecordBatchStream;
+use roaring::RoaringBitmap;
 
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
@@ -118,8 +119,28 @@ pub fn stored_blob_rows<'a>(
 #[doc(hidden)]
 pub async fn managed_references(
     table: &Table,
+    stream: SendableRecordBatchStream,
+    include_registered_sidecars: bool,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    collect_managed_references(table, stream, include_registered_sidecars, None).await
+}
+
+/// Discover payloads to copy and retain the IDs of bases used by External Blobs
+/// during the same descriptor scan for a Managed Blob deep clone.
+#[doc(hidden)]
+pub async fn managed_clone_references(
+    table: &Table,
+    stream: SendableRecordBatchStream,
+    external_base_ids: Option<&mut RoaringBitmap>,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    collect_managed_references(table, stream, true, external_base_ids).await
+}
+
+async fn collect_managed_references(
+    table: &Table,
     mut stream: SendableRecordBatchStream,
     include_registered_sidecars: bool,
+    mut external_base_ids: Option<&mut RoaringBitmap>,
 ) -> Result<HashSet<(Option<u32>, String)>> {
     let leaves = blob_leaf_paths(table.schema());
     let mut references = HashSet::new();
@@ -140,6 +161,11 @@ pub async fn managed_references(
                     {
                         if let (Some(base_id), uri) = locator.sidecar(addr, blob_id)? {
                             references.insert((Some(base_id), uri.to_string()));
+                        }
+                    }
+                    StoredBlob::External { base_id, .. } if base_id != 0 => {
+                        if let Some(ids) = &mut external_base_ids {
+                            ids.insert(base_id);
                         }
                     }
                     _ => {}

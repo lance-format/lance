@@ -15,13 +15,24 @@ use super::locate::join_base_and_relative_path;
 use crate::dataset::Dataset;
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_io::stream::SendableRecordBatchStream;
 use lance_table_runtime::blob::field_contains_blob;
 
-pub(super) async fn managed_references(
+async fn managed_references(
+    dataset: &Dataset,
+    scan: crate::dataset::scanner::Scanner,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    let Some(stream) = blob_descriptor_stream(dataset, scan).await? else {
+        return Ok(HashSet::new());
+    };
+    lance_table_runtime::blob::managed_references(&dataset.table_view().to_table(), stream, false)
+        .await
+}
+
+pub(super) async fn blob_descriptor_stream(
     dataset: &Dataset,
     mut scan: crate::dataset::scanner::Scanner,
-    include_registered_sidecars: bool,
-) -> Result<HashSet<(Option<u32>, String)>> {
+) -> Result<Option<SendableRecordBatchStream>> {
     let names = dataset
         .schema()
         .fields
@@ -30,16 +41,12 @@ pub(super) async fn managed_references(
         .map(|field| field.name.as_str())
         .collect::<Vec<_>>();
     if names.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(None);
     }
     scan.project(&names)?.with_row_address();
-    let stream = from_datafusion_stream(scan.try_into_stream().await?.into());
-    lance_table_runtime::blob::managed_references(
-        &dataset.table_view().to_table(),
-        stream,
-        include_registered_sidecars,
-    )
-    .await
+    Ok(Some(from_datafusion_stream(
+        scan.try_into_stream().await?.into(),
+    )))
 }
 
 /// Where a managed blob base sits relative to the dataset being cleaned.
@@ -63,7 +70,7 @@ pub(in crate::dataset) async fn managed_paths(
     owner_base_ids: &BTreeSet<Option<u32>>,
     scan: crate::dataset::scanner::Scanner,
 ) -> Result<HashSet<Path>> {
-    let references = managed_references(dataset, scan, false).await?;
+    let references = managed_references(dataset, scan).await?;
     let mut paths = HashSet::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
     let primary = primary_root(dataset, owner);
@@ -336,10 +343,7 @@ mod tests {
         let expected_flags = if enabled { flag } else { 0 };
         assert_eq!(dataset.manifest.reader_feature_flags & flag, expected_flags);
         assert_eq!(dataset.manifest.writer_feature_flags & flag, expected_flags);
-        for (_, uri) in managed_references(&dataset, dataset.scan(), false)
-            .await
-            .unwrap()
-        {
+        for (_, uri) in managed_references(&dataset, dataset.scan()).await.unwrap() {
             assert!(uri.starts_with("_blobs/"), "{uri}");
             assert_eq!(uri.split('/').count(), 2);
             Uuid::parse_str(uri.trim_start_matches("_blobs/").trim_end_matches(".blob")).unwrap();

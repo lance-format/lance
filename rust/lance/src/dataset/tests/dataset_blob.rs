@@ -1191,6 +1191,50 @@ async fn managed_clone_preserves_existing_retention_contract(
     }
 }
 
+#[tokio::test]
+async fn test_deep_clone_to_remote_materializes_local_managed_blob_base() {
+    let source_dir = TempStrDir::default();
+    let target = format!("shared-memory://managed-clone-{}/table", Uuid::new_v4());
+    let payload = b"managed payload";
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(payload).unwrap();
+    let schema = Arc::new(managed_blob_schema(vec![
+        blob_field("blob", false).with_metadata(HashMap::from([
+            (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+            (
+                BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                "8".to_string(),
+            ),
+        ])),
+    ]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+    let mut source = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &source_dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            initial_bases: Some(vec![BasePath::new(7, source_dir.to_string(), None, true)]),
+            target_bases: Some(vec![7]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(source.manifest.has_managed_blobs());
+
+    let version = source.version_id();
+    source.deep_clone(&target, version, None).await.unwrap();
+    drop(source);
+    drop(source_dir);
+
+    let clone = Arc::new(Dataset::open(&target).await.unwrap());
+    assert!(clone.manifest.base_paths.is_empty());
+    let values = clone.take_blobs_by_indices(&[0], "blob").await.unwrap();
+    let blob = values[0].as_ref().unwrap();
+    assert_eq!(blob.kind(), BlobKind::Managed);
+    assert_eq!(blob.read().await.unwrap().as_ref(), payload);
+}
+
 async fn stable_row_id_blob_dataset_with_deleted_row() -> (TempStrDir, Arc<Dataset>, Vec<u64>) {
     let test_dir = TempStrDir::default();
     let mut blob_builder = BlobArrayBuilder::new(3);

@@ -3827,11 +3827,15 @@ impl Dataset {
                 // uuid with local references (its details spill included), so
                 // the entry's own `_indices/<uuid>/` directory is not copied;
                 // the row maps it references are, into the clone's `_fri/`.
-                for (relative, root) in
-                    crate::index::frag_reuse::collect_tagged_row_map_paths(self, index).await?
+                for (relative, root, base_id) in
+                    lance_table_runtime::frag_reuse::collect_tagged_row_map_sources(
+                        &view.to_table(),
+                        index,
+                    )
+                    .await?
                 {
                     let path = Path::from_iter(root.parts().chain(Path::parse(&relative)?.parts()));
-                    file_paths.push((Path::from(relative), path, index.base_id));
+                    file_paths.push((Path::from(relative), path, base_id));
                 }
                 continue;
             }

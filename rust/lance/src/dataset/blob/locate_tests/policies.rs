@@ -17,6 +17,8 @@ use lance_io::object_store::{
     WrappingObjectStore,
 };
 use lance_io::utils::tracking_store::IOTracker;
+#[cfg(feature = "huggingface")]
+use lance_table::io::commit::ConditionalPutCommitHandler;
 use lance_table_runtime::blob::execution::{
     BlobEntry, ReadBlobsExecution, execute_blob_entries_with_execution,
 };
@@ -1134,6 +1136,72 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
                 .is_some_and(|v| v == "primary-secret")
         }),
         "primary secret leaked into legacy cross-store base: {recorded:?}"
+    );
+}
+
+#[cfg(feature = "huggingface")]
+#[tokio::test]
+async fn test_loaded_hf_base_inherits_primary_revision() {
+    let backing = Arc::new(InMemory::new());
+    let primary_uri = "hf://datasets/fixture/repo/table";
+    let base_uri = "hf://datasets/fixture/repo/external";
+    let options = HashMap::from([("hf_revision".to_owned(), "pinned".to_owned())]);
+    #[allow(deprecated)]
+    let params = ObjectStoreParams {
+        object_store: Some((backing.clone(), Url::parse("memory:///table").unwrap())),
+        storage_options_accessor: Some(Arc::new(
+            lance_io::object_store::StorageOptionsAccessor::with_static_options(options),
+        )),
+        ..Default::default()
+    };
+    let commit_handler = Arc::new(ConditionalPutCommitHandler);
+    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
+    let source = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            primary_uri,
+            Some(WriteParams {
+                store_params: Some(params.clone()),
+                commit_handler: Some(commit_handler.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    source
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                1,
+                base_uri.to_owned(),
+                None,
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    let path = Path::from("external/payload");
+    backing
+        .put(&path, bytes::Bytes::from_static(b"fixture").into())
+        .await
+        .unwrap();
+
+    let opened = DatasetBuilder::from_uri(primary_uri)
+        .with_store_params(params)
+        .with_commit_handler(commit_handler)
+        .load()
+        .await
+        .unwrap();
+    let store = opened.object_store(Some(1)).await.unwrap();
+    assert!(
+        store.store_prefix.ends_with("@pinned"),
+        "{}",
+        store.store_prefix
+    );
+    assert_eq!(
+        store.read_one_all(&path).await.unwrap().as_ref(),
+        b"fixture"
     );
 }
 
