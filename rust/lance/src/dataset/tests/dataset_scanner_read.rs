@@ -4024,3 +4024,31 @@ async fn test_filter_with_registered_udf() {
         vec!["high".to_string(), "high".to_string()]
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn test_scan_literal_column_names(#[values(false, true)] filtered: bool) {
+    let data = arrow_array::record_batch!(
+        ("a", Int64, [1, 2, 3]),
+        ("`a`", Int32, [10, 20, 30]),
+        ("a`b", Utf8, ["x", "y", "z"])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut scanner = dataset.scan();
+    let expected = if filtered {
+        scanner.filter("a > 1").unwrap();
+        data.slice(1, 2)
+    } else {
+        data
+    };
+    let actual = scanner.try_into_batch().await.unwrap();
+    assert_eq!(actual, expected);
+}
