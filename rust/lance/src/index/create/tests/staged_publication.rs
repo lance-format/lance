@@ -88,9 +88,10 @@ async fn test_proven_fts_rejects_same_size_file_replacement() {
 }
 
 #[tokio::test]
-async fn test_unrebound_fts_receipt_cannot_restore_v0_staged_coverage() {
+async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
     use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::index::loading::DatasetIndexInternalExt;
+    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_index::metrics::NoOpMetricsCollector;
 
     let mut table = write_staged_publication_fixture("memory://").await;
@@ -105,10 +106,22 @@ async fn test_unrebound_fts_receipt_cannot_restore_v0_staged_coverage() {
         )
         .await
         .unwrap();
-    let mut table =
-        table.with_object_store_wrappers([
-            Arc::new(OverrideStagedIdentity { etag: None }) as Arc<dyn WrappingObjectStore>
-        ]);
+    let mut policy = ProxyObjectStorePolicy::new();
+    policy.set_obj_meta_policy(
+        "unversioned FTS metadata",
+        Arc::new(|_, mut meta| {
+            if meta.location.filename() == Some(lance_index::scalar::inverted::METADATA_FILE) {
+                meta.e_tag = None;
+                meta.version = None;
+            }
+            Ok(meta)
+        }),
+    );
+    let store = Arc::make_mut(&mut table.table_state.object_store);
+    store.inner = Arc::new(ProxyObjectStore::new(
+        store.inner.clone(),
+        Arc::new(std::sync::Mutex::new(policy)),
+    ));
     let params = InvertedIndexParams::default();
     let staged = CreateIndexBuilder::new(&mut table, &["text"], IndexType::Inverted, &params)
         .fragments(vec![0, 1])
@@ -153,10 +166,7 @@ async fn test_unrebound_fts_receipt_cannot_restore_v0_staged_coverage() {
         .read_one_all(&receipt)
         .await
         .unwrap();
-    assert_eq!(
-        before, after,
-        "the staging receipt could not be transferred"
-    );
+    assert_eq!(before, after, "publication must preserve the build receipt");
     assert!(
         table
             .table_state

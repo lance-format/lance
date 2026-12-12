@@ -838,8 +838,8 @@ async fn test_consolidate_group_pre_decode_flush_and_empty_trailing_member() -> 
         reserved_ids: 20..23,
     };
     let budget = FinalizeBudget::new(1 << 30);
-    let file_progress = FileProgress {
-        completed: tokio::sync::Mutex::new(0),
+    let mut file_progress = FileProgress {
+        completed: 0,
         progress: noop_progress(),
     };
     // 1-byte limit forces pre-decode flush before member 1, and member 2 is empty.
@@ -851,7 +851,7 @@ async fn test_consolidate_group_pre_decode_flush_and_empty_trailing_member() -> 
         TokenSetFormat::default(),
         InvertedListFormatVersion::V2,
         PartitionWriteOptions::default(),
-        &file_progress,
+        &mut file_progress,
         ConsolidationSource::Stored(&store_dyn),
     )
     .await?;
@@ -1260,8 +1260,8 @@ async fn test_consolidate_group_adapts_decoded_ratio_and_flushes_cleanly() -> Re
         reserved_ids: 10..13,
     };
     let budget = FinalizeBudget::new(8 << 20);
-    let progress = FileProgress {
-        completed: tokio::sync::Mutex::new(0),
+    let mut progress = FileProgress {
+        completed: 0,
         progress: noop_progress(),
     };
     let store_dyn: Arc<dyn IndexStore> = store.clone();
@@ -1279,7 +1279,7 @@ async fn test_consolidate_group_adapts_decoded_ratio_and_flushes_cleanly() -> Re
             write_queue_size: 1,
             sequential_writes: true,
         },
-        &progress,
+        &mut progress,
         ConsolidationSource::Stored(&store_dyn),
     )
     .await?;

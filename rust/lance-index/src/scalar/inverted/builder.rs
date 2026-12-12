@@ -325,7 +325,7 @@ impl InvertedIndexBuilder {
                 "FTS fragment_mask {mask} is no longer supported. Build independent segments."
             )));
         }
-        Ok(())
+        validate_format_version_block_size(self.format_version, self.params.block_size)
     }
 
     pub fn with_posting_tail_codec(mut self, posting_tail_codec: PostingTailCodec) -> Self {
@@ -377,7 +377,6 @@ impl InvertedIndexBuilder {
         old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
     ) -> Result<Vec<IndexFile>> {
         self.validate_build()?;
-        validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
 
@@ -454,7 +453,6 @@ impl InvertedIndexBuilder {
         total_partitions: Option<u64>,
     ) -> Result<Vec<IndexFile>> {
         self.validate_build()?;
-        validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
 
@@ -1141,7 +1139,6 @@ impl InvertedIndexBuilder {
         covered: &[i32],
     ) -> Result<Vec<IndexFile>> {
         self.validate_build()?;
-        validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let posting_schema = inverted_list_schema_for_version_with_block_size(
             self.params.with_position,
             self.format_version,
@@ -1286,9 +1283,10 @@ impl InvertedIndexBuilder {
         if max_partitions <= 1 {
             return 1;
         }
-        let sizes = src_store.list_files_with_sizes().await.and_then(|files| {
-            partition_file_sizes(&self.partitions, &files)
-        });
+        let sizes = src_store
+            .list_files_with_sizes()
+            .await
+            .and_then(|files| partition_file_sizes(&self.partitions, &files));
         match sizes {
             Ok(sizes) => remap_concurrency(
                 max_partitions,
@@ -1536,8 +1534,9 @@ impl InvertedIndexBuilder {
             partition_file_sizes(&candidate_ids, &input_files)?,
             candidate_max_stored_bytes,
             group_max_decoded_bytes,
-        );
-        for &(id, _) in &plan.copies {
+            partitions.iter().copied().max().unwrap_or(0),
+        )?;
+        for &id in &plan.retained {
             if source_partitions.contains(&id) {
                 let source = self
                     .src_store
@@ -1567,21 +1566,11 @@ impl InvertedIndexBuilder {
             return Ok(Vec::new());
         }
 
-        // Inputs already use final paths, so outputs need disjoint ids until
-        // the new metadata is durable. Large partitions keep their original ids
-        // and files; only members of a merge group are decoded and rewritten.
-        let mut next_id = partitions
-            .iter()
-            .max()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| Error::index("FTS partition id overflow".to_owned()))?;
         *partitions = partitions
             .iter()
             .copied()
             .filter(|id| packed_partitions.contains(id))
-            .chain(plan.copies.iter().map(|(old_id, _)| *old_id))
+            .chain(plan.retained)
             .collect();
         let total_files = plan
             .groups
@@ -1592,20 +1581,13 @@ impl InvertedIndexBuilder {
         self.progress
             .stage_start("remap_partition_files", Some(total_files as u64), "files")
             .await?;
-        let progress = FileProgress {
-            completed: tokio::sync::Mutex::new(0),
+        let mut progress = FileProgress {
+            completed: 0,
             progress: self.progress.clone(),
         };
-        // Copies have already completed; one merge group at a time shares the
-        // same budget and decoded-size guard as distributed finalization.
         let budget = FinalizeBudget::new(total_budget_bytes);
         let mut obsolete = Vec::with_capacity(total_files);
-        for mut group in plan.groups {
-            let end = next_id
-                .checked_add(group.members.len() as u64)
-                .ok_or_else(|| Error::index("FTS partition id overflow".to_owned()))?;
-            group.reserved_ids = next_id..end;
-            next_id = end;
+        for group in plan.groups {
             for member in &group.members {
                 // Never delete files in the immutable source index. Only
                 // newly written or fallback-copied destination inputs expire.
@@ -1631,7 +1613,7 @@ impl InvertedIndexBuilder {
                 self.token_set_format,
                 self.format_version,
                 policy.write_options,
-                &progress,
+                &mut progress,
                 match &self.src_store {
                     Some(store) => ConsolidationSource::Incremental {
                         store,
@@ -3430,21 +3412,19 @@ struct ConsolidationGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FinalizePlan {
-    /// `(old_id, new_id)` of the partitions copied as they are.
-    copies: Vec<(u64, u64)>,
+    retained: Vec<u64>,
     groups: Vec<ConsolidationGroup>,
 }
 
-/// Decide which partitions are retained and which are merged. The caller
-/// preserves copied partition ids and reserves fresh ids for merge groups.
 fn plan_finalize(
     mut partitions: Vec<StagedPartition>,
     candidate_max_stored_bytes: u64,
     group_max_estimated_bytes: u64,
-) -> FinalizePlan {
+    max_partition_id: u64,
+) -> Result<FinalizePlan> {
     partitions.sort_by_key(|partition| partition.old_id);
     partitions.dedup_by_key(|partition| partition.old_id);
-    let (candidates, mut copies): (Vec<_>, Vec<_>) = partitions
+    let (candidates, mut retained): (Vec<_>, Vec<_>) = partitions
         .into_iter()
         .partition(|partition| partition.stored_bytes < candidate_max_stored_bytes);
 
@@ -3470,43 +3450,45 @@ fn plan_finalize(
     }
     // A lone candidate gains nothing from decoding.
     let (groups, singles): (Vec<_>, Vec<_>) = groups.into_iter().partition(|group| group.len() > 1);
-    copies.extend(singles.into_iter().flatten());
-    copies.sort_by_key(|partition| partition.old_id);
+    retained.extend(singles.into_iter().flatten());
+    retained.sort_by_key(|partition| partition.old_id);
 
-    let copies: Vec<(u64, u64)> = copies
-        .iter()
-        .enumerate()
-        .map(|(new_id, partition)| (partition.old_id, new_id as u64))
-        .collect();
-    let mut next_id = copies.len() as u64;
-    let groups = groups
+    let retained = retained
         .into_iter()
-        .map(|members| {
-            let reserved_ids = next_id..next_id + members.len() as u64;
-            next_id = reserved_ids.end;
-            ConsolidationGroup {
-                members,
-                reserved_ids,
-            }
-        })
+        .map(|partition| partition.old_id)
         .collect();
-    FinalizePlan { copies, groups }
+    // Inputs already occupy their final paths. Reserve new ids beyond all of
+    // them, including packed partitions excluded from the merge candidates.
+    let mut next_id = max_partition_id.checked_add(1);
+    let mut planned = Vec::with_capacity(groups.len());
+    for members in groups {
+        let overflow = || Error::index("FTS partition id overflow".to_owned());
+        let start = next_id.ok_or_else(overflow)?;
+        let end = start
+            .checked_add(members.len() as u64)
+            .ok_or_else(overflow)?;
+        planned.push(ConsolidationGroup {
+            members,
+            reserved_ids: start..end,
+        });
+        next_id = Some(end);
+    }
+    Ok(FinalizePlan {
+        retained,
+        groups: planned,
+    })
 }
 
-/// Progress of the single finalize stage, shared by every copy and merge
-/// task: counts are incremented and reported under one lock so the callback
-/// sees them in order.
 struct FileProgress {
-    completed: tokio::sync::Mutex<u64>,
+    completed: u64,
     progress: Arc<dyn IndexBuildProgress>,
 }
 
 impl FileProgress {
-    async fn advance(&self, files: u64) -> Result<()> {
-        let mut completed = self.completed.lock().await;
-        *completed += files;
+    async fn advance(&mut self, files: u64) -> Result<()> {
+        self.completed += files;
         self.progress
-            .stage_progress("remap_partition_files", *completed)
+            .stage_progress("remap_partition_files", self.completed)
             .await
     }
 }
@@ -3682,7 +3664,7 @@ async fn consolidate_group(
     token_set_format: TokenSetFormat,
     format_version: InvertedListFormatVersion,
     write_options: PartitionWriteOptions,
-    file_progress: &FileProgress,
+    file_progress: &mut FileProgress,
     source: ConsolidationSource<'_>,
 ) -> Result<(Vec<u64>, Vec<IndexFile>)> {
     let estimated_bytes = group
@@ -7010,7 +6992,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_finalize_copies_large_and_groups_small() {
+    fn test_plan_finalize_retains_large_and_groups_small() {
         let partitions = vec![
             staged_for_plan(9, 1000),
             staged_for_plan(2, 10),
@@ -7018,8 +7000,8 @@ mod tests {
             staged_for_plan(7, 30),
             staged_for_plan(3, 400),
         ];
-        let plan = plan_finalize(partitions, 100, 200);
-        assert_eq!(plan.copies, vec![(3, 0), (9, 1)]);
+        let plan = plan_finalize(partitions, 100, 200, 9).unwrap();
+        assert_eq!(plan.retained, vec![3, 9]);
         assert_eq!(plan.groups.len(), 1);
         assert_eq!(
             plan.groups[0]
@@ -7029,11 +7011,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2, 5, 7]
         );
-        assert_eq!(plan.groups[0].reserved_ids, 2..5);
+        assert_eq!(plan.groups[0].reserved_ids, 10..13);
     }
 
     #[test]
-    fn test_plan_finalize_lone_candidate_is_copied() {
+    fn test_plan_finalize_retains_lone_candidate() {
         // Both are candidates (estimated decoded 90 and 15), but together they
         // are estimated past the group limit, so each stays alone and is
         // copied instead of decoded.
@@ -7045,13 +7027,15 @@ mod tests {
             ],
             100,
             100,
-        );
+            9,
+        )
+        .unwrap();
         assert!(plan.groups.is_empty());
-        assert_eq!(plan.copies, vec![(2, 0), (5, 1), (9, 2)]);
+        assert_eq!(plan.retained, vec![2, 5, 9]);
     }
 
     #[test]
-    fn test_plan_finalize_without_candidates_keeps_staged_id_order() {
+    fn test_plan_finalize_without_candidates_preserves_ids() {
         let plan = plan_finalize(
             vec![
                 staged_for_plan(5, 1),
@@ -7060,8 +7044,10 @@ mod tests {
             ],
             0,
             200,
-        );
-        assert_eq!(plan.copies, vec![(1, 0), (5, 1), ((17 << 32) | 2, 2)]);
+            (17 << 32) | 2,
+        )
+        .unwrap();
+        assert_eq!(plan.retained, vec![1, 5, (17 << 32) | 2]);
         assert!(plan.groups.is_empty());
     }
 
@@ -7078,8 +7064,10 @@ mod tests {
             ],
             100,
             130,
-        );
-        assert_eq!(plan.copies, vec![(9, 0)]);
+            12, // Packed partitions may already occupy ids above the candidates.
+        )
+        .unwrap();
+        assert_eq!(plan.retained, vec![9]);
         let ids = plan
             .groups
             .iter()
@@ -7094,7 +7082,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(ids, vec![(vec![1, 2], 1..3), (vec![3, 4], 3..5)]);
+        assert_eq!(ids, vec![(vec![1, 2], 13..15), (vec![3, 4], 15..17)]);
     }
 
     #[rstest::rstest]
@@ -7115,8 +7103,8 @@ mod tests {
         let at_target = target * 2 / 3;
         partitions.push(staged_for_plan(100, at_target));
         partitions.push(staged_for_plan(101, at_target + 1));
-        let plan = plan_finalize(partitions, ceiling, group_max);
-        assert_eq!(plan.copies, vec![(100, 0), (101, 1)]);
+        let plan = plan_finalize(partitions, ceiling, group_max, 101).unwrap();
+        assert_eq!(plan.retained, vec![100, 101]);
         let groups = plan
             .groups
             .iter()
@@ -7137,16 +7125,16 @@ mod tests {
         let (ceiling, group_max) = consolidation_limits(limit, limit);
         assert_eq!(group_max, limit / 4);
         assert!((340u64 << 20) >= ceiling);
-        let plan = plan_finalize(two.clone(), ceiling, group_max);
+        let plan = plan_finalize(two.clone(), ceiling, group_max, 2).unwrap();
         assert!(plan.groups.is_empty());
-        assert_eq!(plan.copies, vec![(1, 0), (2, 1)]);
+        assert_eq!(plan.retained, vec![1, 2]);
 
         // An 8 GiB budget leaves the worker limit as the bound: one group.
         let (ceiling, group_max) = consolidation_limits(limit, 8 * limit);
         assert_eq!(group_max, limit);
-        let plan = plan_finalize(two, ceiling, group_max);
+        let plan = plan_finalize(two, ceiling, group_max, 2).unwrap();
         assert_eq!(plan.groups.len(), 1);
-        assert!(plan.copies.is_empty());
+        assert!(plan.retained.is_empty());
         let reserved = plan.groups[0]
             .members
             .iter()
@@ -7566,8 +7554,8 @@ mod tests {
 
         // A one-byte limit makes every accumulated builder exceed the guard,
         // so each member is written on its own inside the reserved range.
-        let file_progress = FileProgress {
-            completed: tokio::sync::Mutex::new(0),
+        let mut file_progress = FileProgress {
+            completed: 0,
             progress: noop_progress(),
         };
         let (ids, files) = consolidate_group(
@@ -7578,7 +7566,7 @@ mod tests {
             TokenSetFormat::default(),
             consolidation_params().resolved_format_version(),
             PartitionWriteOptions::default(),
-            &file_progress,
+            &mut file_progress,
             ConsolidationSource::Stored(&store_dyn),
         )
         .await?;
