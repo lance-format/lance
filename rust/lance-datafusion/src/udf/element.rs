@@ -37,6 +37,9 @@
 //! every element satisfies the predicate, with the same three-valued logic, so
 //! the empty list is TRUE.
 //!
+//! `count_elements(list, 'predicate')` returns how many elements satisfy the
+//! predicate (0 for the empty list, NULL for a NULL list).
+//!
 //! `filter_elements(list, 'predicate')` uses the same predicate rules, returning
 //! only elements for which it is TRUE, in their original order. NULL lists stay
 //! NULL; empty lists stay empty. List and LargeList preserve their item field;
@@ -50,10 +53,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use arrow::compute::{cast, filter, is_null, nullif};
-use arrow_array::builder::BooleanBuilder;
+use arrow_array::builder::{BooleanBuilder, Int64Builder};
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, GenericListArray, OffsetSizeTrait, RecordBatch,
+    Array, ArrayRef, BooleanArray, GenericListArray, Int64Array, OffsetSizeTrait, RecordBatch,
     RecordBatchOptions, StructArray,
 };
 use arrow_buffer::OffsetBuffer;
@@ -80,6 +83,8 @@ pub const ANY_ELEMENT: &str = "any_element";
 const FILTER_ELEMENTS: &str = "filter_elements";
 
 const ALL_ELEMENTS: &str = "all_elements";
+
+const COUNT_ELEMENTS: &str = "count_elements";
 
 /// Compiled predicates kept per process; the cache is cleared when it is full.
 const MAX_COMPILED: usize = 1024;
@@ -538,6 +543,130 @@ impl ScalarUDFImpl for AllElements {
 /// The `all_elements` function, registered by [`super::register_functions`].
 pub(super) fn all_elements_udf() -> ScalarUDF {
     ScalarUDF::new_from_impl(AllElements::default())
+}
+
+/// Count the elements of `list` whose predicate is TRUE, per list.
+fn count_elements<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> DFResult<Int64Array> {
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let mut elements = list.values().slice(start, end - start);
+    // Hidden values under NULL lists must not reach fallible predicates.
+    let has_hidden_values = list.null_count() > 0
+        && (0..list.len()).any(|row| list.is_null(row) && offsets[row] != offsets[row + 1]);
+    if has_hidden_values {
+        let mut visible = BooleanBuilder::with_capacity(end - start);
+        for row in 0..list.len() {
+            visible.append_n(
+                offsets[row + 1].as_usize() - offsets[row].as_usize(),
+                list.is_valid(row),
+            );
+        }
+        elements = filter(&elements, &visible.finish())?;
+    }
+    let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
+    let mut out = Int64Builder::with_capacity(list.len());
+    let mut position = 0;
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            out.append_null();
+            continue;
+        }
+        let length = offsets[row + 1].as_usize() - offsets[row].as_usize();
+        out.append_value(matched.slice(position, length).true_count() as i64);
+        position += length;
+    }
+    Ok(out.finish())
+}
+
+/// `count_elements(list, predicate)`; the number of elements whose predicate is
+/// TRUE, or NULL when the list is NULL.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CountElements {
+    signature: Signature,
+}
+
+impl Default for CountElements {
+    fn default() -> Self {
+        Self {
+            signature: Signature::any(2, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for CountElements {
+    fn name(&self) -> &str {
+        COUNT_ELEMENTS
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        let [list, predicate] = arg_types else {
+            return plan_err!("{COUNT_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        if let Err(err) = element_schema(list, COUNT_ELEMENTS) {
+            return plan_err!("{err}");
+        }
+        if !matches!(
+            predicate,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return plan_err!(
+                "{COUNT_ELEMENTS}: the predicate must be a string literal, got {predicate}"
+            );
+        }
+        Ok(DataType::Int64)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        let [list, predicate] = args.arg_fields else {
+            return plan_err!("{COUNT_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        let return_type =
+            self.return_type(&[list.data_type().clone(), predicate.data_type().clone()])?;
+        if let Some(Some(literal)) = args.scalar_arguments.get(1) {
+            let Some(predicate) = predicate_str(literal) else {
+                return plan_err!(
+                    "{COUNT_ELEMENTS}: the predicate must be a non-null string literal"
+                );
+            };
+            compile(predicate, list.data_type(), COUNT_ELEMENTS).map_err(DataFusionError::from)?;
+        }
+        Ok(Arc::new(Field::new(COUNT_ELEMENTS, return_type, true)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let [list, predicate] = args.args.as_slice() else {
+            return exec_err!("{COUNT_ELEMENTS} takes (list<struct>, predicate string)");
+        };
+        let ColumnarValue::Scalar(predicate) = predicate else {
+            return exec_err!("{COUNT_ELEMENTS}: the predicate must be a non-null string literal");
+        };
+        let Some(predicate) = predicate_str(predicate) else {
+            return exec_err!("{COUNT_ELEMENTS}: the predicate must be a non-null string literal");
+        };
+        let list = list.to_array(args.number_rows)?;
+        let (schema, physical) =
+            compile(predicate, list.data_type(), COUNT_ELEMENTS).map_err(DataFusionError::from)?;
+        let result = match list.data_type() {
+            DataType::List(_) => count_elements(list.as_list::<i32>(), &schema, &physical)?,
+            DataType::LargeList(_) => count_elements(list.as_list::<i64>(), &schema, &physical)?,
+            other => return exec_err!("{COUNT_ELEMENTS} needs a list<struct> column, got {other}"),
+        };
+        Ok(ColumnarValue::Array(Arc::new(result)))
+    }
+}
+
+/// The `count_elements` function, registered by [`super::register_functions`].
+pub(super) fn count_elements_udf() -> ScalarUDF {
+    ScalarUDF::new_from_impl(CountElements::default())
 }
 
 /// Filtering changes the length of each row, so fixed-size lists return List.
@@ -1104,6 +1233,106 @@ mod tests {
     fn test_all_elements_lambda_form() {
         let lambda = "array_all_match(detections, d -> d.label = 'car' AND d.confidence > 0.9)";
         assert_eq!(eval(lambda, false), eval(Q_ALL, false));
+    }
+
+    const Q_COUNT: &str = "count_elements(detections, 'label = ''car'' AND confidence > 0.9')";
+
+    #[rstest]
+    #[case::list(false)]
+    #[case::large_list(true)]
+    fn test_count_elements_semantics(#[case] is_large: bool) {
+        let input = batch(&rows(), is_large);
+        let expected: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(0),
+            Some(1),
+            Some(0),
+            None,
+            Some(1),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(1),
+        ]));
+        assert_eq!(
+            evaluate_projection(&input, Q_COUNT).unwrap().as_ref(),
+            expected.as_ref()
+        );
+        // Sliced input offsets need not start at zero.
+        let expected: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(1),
+            Some(0),
+            None,
+            Some(1),
+            Some(0),
+            Some(0),
+        ]));
+        assert_eq!(
+            evaluate_projection(&input.slice(1, 6), Q_COUNT)
+                .unwrap()
+                .as_ref(),
+            expected.as_ref()
+        );
+    }
+
+    #[rstest]
+    #[case::whole(0, 4, true)]
+    #[case::sliced(1, 3, true)]
+    #[case::all_null(1, 1, true)]
+    #[case::empty_batch(2, 0, true)]
+    #[case::visible_only(3, 1, true)]
+    #[case::visible_invalid(1, 1, false)]
+    fn test_count_elements_hidden_values(
+        #[case] offset: usize,
+        #[case] length: usize,
+        #[case] is_hidden: bool,
+        #[values(false, true)] is_large: bool,
+    ) {
+        let elements = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("value", DataType::Utf8, false)),
+            Arc::new(StringArray::from(vec![
+                "1", "invalid", "invalid", "-1", "2", "3",
+            ])) as ArrayRef,
+        )]));
+        let item = Arc::new(Field::new("item", elements.data_type().clone(), false));
+        let nulls = Some(NullBuffer::from(vec![true, !is_hidden, true, true]));
+        let list: ArrayRef = if is_large {
+            Arc::new(GenericListArray::<i64>::new(
+                item,
+                OffsetBuffer::from_lengths([1, 2, 0, 3]),
+                elements,
+                nulls,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                item,
+                OffsetBuffer::from_lengths([1, 2, 0, 3]),
+                elements,
+                nulls,
+            ))
+        };
+        let input = RecordBatch::try_from_iter(vec![("items", list)])
+            .unwrap()
+            .slice(offset, length);
+        let expected =
+            Int64Array::from(vec![Some(1), None, Some(0), Some(2)]).slice(offset, length);
+        let result = evaluate_projection(&input, "count_elements(items, 'CAST(value AS INT) > 0')");
+        if !is_hidden {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::Arrow { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("Cannot cast string 'invalid'"),
+                "{error}"
+            );
+            return;
+        }
+        let result = result.unwrap();
+        assert_eq!(result.as_ref(), &expected);
+        let filtered = evaluate_projection(
+            &input,
+            "CAST(array_length(filter_elements(items, 'CAST(value AS INT) > 0')) AS BIGINT)",
+        )
+        .unwrap();
+        assert_eq!(result.as_ref(), filtered.as_ref());
     }
 
     /// The lambda form plans to the same `any_element` call, so it gets the
