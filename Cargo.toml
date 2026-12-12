@@ -14,6 +14,7 @@ members = [
     "rust/lance-index-core",
     "rust/lance-index-utils",
     "rust/lance-io",
+    "rust/lance-io-ffi",
     "rust/lance-jsonb",
     "rust/lance-linalg",
     "rust/lance-namespace",
@@ -75,6 +76,7 @@ lance-index = { version = "=16.0.0-beta.15", path = "./rust/lance-index" }
 lance-index-core = { version = "=16.0.0-beta.15", path = "./rust/lance-index-core" }
 lance-index-utils = { version = "=16.0.0-beta.15", path = "./rust/lance-index-utils" }
 lance-io = { version = "=16.0.0-beta.15", path = "./rust/lance-io", default-features = false }
+lance-io-ffi = { version = "=16.0.0-beta.15", path = "./rust/lance-io-ffi", default-features = false }
 lance-jsonb = { version = "=16.0.0-beta.15", path = "./rust/lance-jsonb" }
 lance-linalg = { version = "=16.0.0-beta.15", path = "./rust/lance-linalg" }
 lance-namespace = { version = "=16.0.0-beta.15", path = "./rust/lance-namespace" }
@@ -178,6 +180,7 @@ itertools = "0.14"
 # Pinned: newer releases segment text differently, so queries against existing
 # full-text indexes would miss rows. Upgrading needs an index compatibility plan.
 jieba-rs = { version = "=0.10.3", default-features = false }
+libloading = "0.8.9"
 libm = "0.2.15"
 log = "0.4"
 metrics = { version = "0.24" }

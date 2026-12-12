@@ -4614,6 +4614,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lance-io-ffi"
+version = "16.0.0-beta.15"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "futures",
+ "lance-core",
+ "lance-io",
+ "log",
+ "object_store 0.14.2",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "lance-jsonb"
 version = "16.0.0-beta.15"
 dependencies = [
@@ -6473,6 +6489,7 @@ dependencies = [
  "lance-file",
  "lance-index",
  "lance-io",
+ "lance-io-ffi",
  "lance-linalg",
  "lance-namespace",
  "lance-namespace-impls",
