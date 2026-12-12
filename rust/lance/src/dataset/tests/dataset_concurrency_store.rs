@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::vec;
 
-use crate::dataset::{CommitBuilder, InsertBuilder, WriteDestination};
+use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::write::merge_insert::WhenNotMatched;
+use crate::dataset::{CommitBuilder, InsertBuilder, MergeInsertBuilder, WriteDestination};
 use crate::{Dataset, Error, Result};
 
 use crate::dataset::write::{WriteMode, WriteParams};
@@ -15,6 +17,7 @@ use arrow_array::{Int32Array, RecordBatchIterator, record_batch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
 use lance_core::utils::tempfile::TempStrDir;
+use lance_datafusion::utils::reader_to_stream;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 use lance_table::format::BasePath;
 
@@ -268,7 +271,9 @@ async fn registered_base_reads_from_the_writer_store(
     #[case] options: Option<HashMap<String, String>>,
     #[values(
         "append",
+        "first_append",
         "staged",
+        "merge",
         "block_size",
         "add_base",
         "policy",
@@ -283,6 +288,7 @@ async fn registered_base_reads_from_the_writer_store(
     let data = record_batch!(("id", Int32, [1, 2])).unwrap();
     let base = "memory:///secondary";
     let session = Arc::new(crate::session::Session::default());
+    let first_use = matches!(change, "first_append" | "staged" | "merge");
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(data.clone())], data.schema()),
         "memory:///primary",
@@ -295,7 +301,7 @@ async fn registered_base_reads_from_the_writer_store(
                 ..Default::default()
             }),
             initial_bases: Some(vec![BasePath::new(1, base.into(), None, true)]),
-            target_bases: (change != "staged").then(|| vec![1]),
+            target_bases: (!first_use).then(|| vec![1]),
             max_rows_per_file: 1,
             ..Default::default()
         }),
@@ -305,27 +311,50 @@ async fn registered_base_reads_from_the_writer_store(
 
     assert_eq!(dataset.base_grant_origins()[base], Some(1));
     assert!(dataset.base_storage_options()[base].is_empty());
-    let expected = record_batch!(("id", Int32, [1, 2, 1, 2])).unwrap();
-    if change == "staged" {
-        // No read or write has opened the secondary before staging.
+    if first_use {
+        // The first write must be readable without the writer's store map.
         let dataset = Arc::new(dataset);
-        let transaction = InsertBuilder::new(dataset.clone())
-            .with_params(&WriteParams {
-                mode: WriteMode::Append,
-                target_bases: Some(vec![1]),
-                session: Some(session),
-                ..Default::default()
-            })
-            .execute_uncommitted(vec![data])
+        let next = record_batch!(("id", Int32, [3, 4])).unwrap();
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            target_bases: Some(vec![1]),
+            session: Some(session.clone()),
+            ..Default::default()
+        };
+        let insert = InsertBuilder::new(dataset.clone()).with_params(&params);
+        let committed = match change {
+            "staged" => {
+                let txn = insert.execute_uncommitted(vec![next]).await.unwrap();
+                Arc::new(CommitBuilder::new(dataset).execute(txn).await.unwrap())
+            }
+            "merge" => {
+                let reader = RecordBatchIterator::new([Ok(next)], data.schema());
+                let (result, _) = MergeInsertBuilder::try_new(dataset, vec!["id".into()])
+                    .unwrap()
+                    .when_not_matched(WhenNotMatched::InsertAll)
+                    .target_bases(vec![1])
+                    .try_build()
+                    .unwrap()
+                    .execute(reader_to_stream(Box::new(reader)))
+                    .await
+                    .unwrap();
+                result
+            }
+            _ => Arc::new(insert.execute(vec![next]).await.unwrap()),
+        };
+        let reopened = DatasetBuilder::from_uri("memory:///primary")
+            .with_session(session)
+            .with_store_params(committed.store_params().cloned().unwrap_or_default())
+            .with_base_store_params(base, ObjectStoreParams::default())
+            .load()
             .await
             .unwrap();
-        let committed = CommitBuilder::new(dataset)
-            .execute(transaction)
-            .await
-            .unwrap();
+        let expected = record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), expected);
         assert_eq!(committed.scan().try_into_batch().await.unwrap(), expected);
         return;
     }
+    let expected = record_batch!(("id", Int32, [1, 2, 1, 2])).unwrap();
     dataset
         .append(
             RecordBatchIterator::new([Ok(data.clone())], data.schema()),

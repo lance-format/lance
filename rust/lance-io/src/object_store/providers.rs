@@ -75,6 +75,13 @@ pub enum CommitHandlerType {
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
 
+    /// Whether an empty static options map selects the same backing store
+    /// as an absent map. Custom providers may distinguish the two.
+    #[doc(hidden)]
+    fn empty_options_are_default(&self) -> bool {
+        false
+    }
+
     /// Open the storage location selected when authorizing a read.
     /// Providers with refreshable routing keep that location fixed.
     #[doc(hidden)]
@@ -279,7 +286,15 @@ impl ObjectStoreCacheKey {
             .as_ref()
             .is_some_and(|a| a.credential_filter.is_some());
         let mut initial_config = None;
-        let accessor_id = params.storage_options_accessor.take().map(|accessor| {
+        let accessor_id = params.storage_options_accessor.take().and_then(|accessor| {
+            if !accessor.has_provider()
+                && accessor
+                    .initial_storage_options()
+                    .is_some_and(HashMap::is_empty)
+                && provider.empty_options_are_default()
+            {
+                return None;
+            }
             if accessor.has_provider()
                 && let Some(options) = accessor.initial_storage_options()
             {
@@ -302,7 +317,7 @@ impl ObjectStoreCacheKey {
                 }
                 initial_config = Some(key.finish());
             }
-            accessor.accessor_id()
+            Some(accessor.accessor_id())
         });
         Self {
             provider: ProviderIdentity(Arc::downgrade(provider)),
@@ -1219,6 +1234,35 @@ mod tests {
         let store_scoped = registry.get_store(url.clone(), &with_scoped).await.unwrap();
         let store_plain = registry.get_store(url, &without_scoped).await.unwrap();
         assert!(Arc::ptr_eq(&store_scoped, &store_plain));
+    }
+
+    #[tokio::test]
+    async fn memory_store_default_options_share_only_the_empty_binding() {
+        let registry = ObjectStoreRegistry::default();
+        let url = Url::parse("memory:///base").unwrap();
+        let params = |options| ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let empty = registry
+            .get_store(url.clone(), &params(HashMap::new()))
+            .await
+            .unwrap();
+        let default = registry
+            .get_store(url.clone(), &ObjectStoreParams::default())
+            .await
+            .unwrap();
+        let other = registry
+            .get_store(
+                url,
+                &params(HashMap::from([("route".into(), "other".into())])),
+            )
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&default, &empty));
+        assert!(!Arc::ptr_eq(&default, &other));
     }
 
     #[cfg(feature = "aws")]

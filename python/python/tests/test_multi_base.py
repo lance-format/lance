@@ -20,10 +20,11 @@ from lance.fragment import write_fragments
 
 @pytest.mark.parametrize("initial_target", [None, ["secondary"]])
 def test_merge_insert_uses_registered_memory_store(initial_target):
+    session = lance.Session()
     dataset = lance.write_dataset(
         pa.table({"id": [1, 2]}),
         "memory:///primary",
-        session=lance.Session(),
+        session=session,
         initial_bases=[DatasetBasePath("memory:///secondary", name="secondary", id=1)],
         target_bases=initial_target,
         max_rows_per_file=1,
@@ -34,6 +35,10 @@ def test_merge_insert_uses_registered_memory_store(initial_target):
         .target_bases(["secondary"])
         .execute(pa.table({"id": [3, 4]}))
     )
+    reopened = lance.dataset(
+        dataset.uri, session=session, base_store_params={"memory:///secondary": {}}
+    )
+    assert sorted(reopened.to_table()["id"].to_pylist()) == [1, 2, 3, 4]
     assert sorted(dataset.to_table()["id"].to_pylist()) == [1, 2, 3, 4]
 
 

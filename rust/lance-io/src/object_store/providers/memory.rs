@@ -58,6 +58,12 @@ impl MemoryStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for MemoryStoreProvider {
+    fn empty_options_are_default(&self) -> bool {
+        // An accessor can carry only a base grant's origin. A cache miss
+        // here would allocate a different set of files for a fresh reader.
+        true
+    }
+
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let mut store =
             self.new_store_with_backend(&base_path, params, Arc::new(InMemory::new()))?;
