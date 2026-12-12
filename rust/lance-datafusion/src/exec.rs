@@ -201,35 +201,77 @@ struct SessionContextCacheKey {
 }
 
 impl SessionContextCacheKey {
-    fn from_options(options: &LanceExecutionOptions) -> Self {
+    fn from_options(options: &LanceExecutionOptions, filter_function_generation: u64) -> Self {
         Self {
             mem_pool_size: options.mem_pool_size(),
             max_temp_directory_size: options.max_temp_directory_size(),
             target_partition: options.target_partition,
-            filter_function_generation: filter_function_generation(),
+            filter_function_generation,
         }
     }
 }
 
 struct CachedSessionContext {
     context: SessionContext,
-    last_access: std::time::Instant,
+    last_access: Instant,
 }
 
-fn get_session_cache() -> &'static Mutex<HashMap<SessionContextCacheKey, CachedSessionContext>> {
-    static SESSION_CACHE: OnceLock<Mutex<HashMap<SessionContextCacheKey, CachedSessionContext>>> =
-        OnceLock::new();
-    SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct SessionContextCache {
+    capacity: usize,
+    entries: Mutex<HashMap<SessionContextCacheKey, CachedSessionContext>>,
 }
 
-fn get_max_cache_size() -> usize {
+impl SessionContextCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_or_create(
+        &self,
+        options: &LanceExecutionOptions,
+        filter_function_generation: u64,
+        now: impl FnOnce() -> Instant,
+    ) -> SessionContext {
+        let key = SessionContextCacheKey::from_options(options, filter_function_generation);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.last_access = now();
+            return entry.context.clone();
+        }
+
+        if entries.len() >= self.capacity
+            && let Some(lru_key) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(key, _)| key.clone())
+        {
+            entries.remove(&lru_key);
+        }
+
+        let context = new_session_context(options);
+        entries.insert(
+            key,
+            CachedSessionContext {
+                context: context.clone(),
+                last_access: now(),
+            },
+        );
+        context
+    }
+}
+
+fn get_session_cache() -> &'static SessionContextCache {
     const DEFAULT_CACHE_SIZE: usize = 4;
-    static MAX_CACHE_SIZE: OnceLock<usize> = OnceLock::new();
-    *MAX_CACHE_SIZE.get_or_init(|| {
-        std::env::var("LANCE_SESSION_CACHE_SIZE")
+    static SESSION_CACHE: OnceLock<SessionContextCache> = OnceLock::new();
+    SESSION_CACHE.get_or_init(|| {
+        let capacity = std::env::var("LANCE_SESSION_CACHE_SIZE")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_CACHE_SIZE)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_CACHE_SIZE);
+        SessionContextCache::new(capacity)
     })
 }
 
@@ -240,36 +282,7 @@ pub fn get_session_context(options: &LanceExecutionOptions) -> SessionContext {
         return new_session_context(options);
     }
 
-    let key = SessionContextCacheKey::from_options(options);
-    let mut cache = get_session_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    // If key exists, update access time and return
-    if let Some(entry) = cache.get_mut(&key) {
-        entry.last_access = std::time::Instant::now();
-        return entry.context.clone();
-    }
-
-    // Evict least recently used entry if cache is full
-    if cache.len() >= get_max_cache_size()
-        && let Some(lru_key) = cache
-            .iter()
-            .min_by_key(|(_, v)| v.last_access)
-            .map(|(k, _)| k.clone())
-    {
-        cache.remove(&lru_key);
-    }
-
-    let context = new_session_context(options);
-    cache.insert(
-        key,
-        CachedSessionContext {
-            context: context.clone(),
-            last_access: std::time::Instant::now(),
-        },
-    );
-    context
+    get_session_cache().get_or_create(options, filter_function_generation(), Instant::now)
 }
 
 /// Returns a new task context to execute one plan with `options`.
@@ -751,9 +764,6 @@ mod tests {
     use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
     use futures::stream;
 
-    // Serialize cache tests since they share global state
-    static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[tokio::test]
     async fn test_structured_analysis_reports_execution_failure() {
         let batch = record_batch!(("x", Int32, [1, 2])).unwrap();
@@ -832,38 +842,23 @@ mod tests {
 
     #[test]
     fn test_session_context_cache() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-        let cache = get_session_cache();
-
-        // Clear any existing entries from other tests
-        cache.lock().unwrap().clear();
-
-        // Create first session with default options
-        let opts1 = LanceExecutionOptions::default();
-        let _ctx1 = get_session_context(&opts1);
-
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 1);
-        }
-
-        // Same options should reuse cached session (no new entry)
-        let _ctx1_again = get_session_context(&opts1);
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 1);
-        }
-
-        // Different non-spilling options should create a new entry.
-        let opts2 = LanceExecutionOptions {
+        let cache = SessionContextCache::new(2);
+        let options = LanceExecutionOptions {
+            mem_pool_size: Some(1024),
             target_partition: Some(1),
             ..Default::default()
         };
-        let _ctx2 = get_session_context(&opts2);
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 2);
-        }
+        let first = cache.get_or_create(&options, 0, Instant::now);
+        let reused = cache.get_or_create(&options, 0, Instant::now);
+        assert!(Arc::ptr_eq(&first.state_ref(), &reused.state_ref()));
+
+        let other_options = LanceExecutionOptions {
+            target_partition: Some(2),
+            ..options
+        };
+        let other = cache.get_or_create(&other_options, 0, Instant::now);
+        assert!(!Arc::ptr_eq(&first.state_ref(), &other.state_ref()));
+        assert_eq!(other.copied_config().target_partitions(), 2);
     }
 
     #[test]
@@ -902,20 +897,21 @@ mod tests {
 
     #[test]
     fn test_registered_filter_function_survives_cache_eviction() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-        let cache = get_session_cache();
-        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let cache = SessionContextCache::new(1);
+        let options = LanceExecutionOptions::default();
+        let previous = cache.get_or_create(&options, filter_function_generation(), Instant::now);
 
         crate::udf::register_filter_function(test_udf("test_filter_udf_echo")).unwrap();
+        let generation = filter_function_generation();
+        let session = cache.get_or_create(&options, generation, Instant::now);
+        assert!(!Arc::ptr_eq(&previous.state_ref(), &session.state_ref()));
 
-        let default_options = LanceExecutionOptions::default();
-        let _session = get_session_context(&default_options);
         let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
             "s",
             arrow_schema::DataType::Utf8,
             false,
         )]));
-        let planner = crate::planner::Planner::new(schema.clone());
+        let planner = crate::planner::Planner::new_with_session(schema.clone(), session.clone());
         let expr = planner.parse_expr("test_filter_udf_echo(s)").unwrap();
         let physical = planner.create_physical_expr(&expr).unwrap();
         let batch = arrow_array::RecordBatch::try_new(
@@ -926,17 +922,15 @@ mod tests {
         let result = physical.evaluate(&batch).unwrap().into_array(2).unwrap();
         assert_eq!(result.as_ref(), batch.column(0).as_ref());
 
-        for i in 0..4 {
-            let options = LanceExecutionOptions {
-                mem_pool_size: Some((i + 1) as u64 * 3_000_000_001),
-                ..Default::default()
-            };
-            let _ = get_session_context(&options);
-        }
-        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
-
+        let other_options = LanceExecutionOptions {
+            target_partition: Some(1),
+            ..options.clone()
+        };
+        cache.get_or_create(&other_options, generation, Instant::now);
+        let recreated = cache.get_or_create(&options, generation, Instant::now);
+        assert!(!Arc::ptr_eq(&session.state_ref(), &recreated.state_ref()));
         assert!(
-            crate::planner::Planner::new(schema)
+            crate::planner::Planner::new_with_session(schema, recreated)
                 .parse_expr("test_filter_udf_echo(s)")
                 .is_ok()
         );
@@ -944,11 +938,7 @@ mod tests {
 
     #[test]
     fn test_register_filter_function_rejects_conflicts() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-        let generation = crate::udf::filter_function_generation();
-
         crate::udf::register_filter_function(test_udf("test_filter_udf_conflict")).unwrap();
-        assert_eq!(crate::udf::filter_function_generation(), generation + 1);
 
         let err =
             crate::udf::register_filter_function(test_udf("test_filter_udf_conflict")).unwrap_err();
@@ -965,7 +955,6 @@ mod tests {
     #[test]
     fn test_register_filter_function_rejects_alias_collisions() {
         use arrow_array::cast::AsArray;
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
 
         let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
             "s",
@@ -1037,8 +1026,6 @@ mod tests {
 
     #[test]
     fn test_register_filter_function_rejects_reserved_names() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-
         for name in [
             crate::planner::IS_VALID_FUNCTION,
             crate::planner::CAST_LIST_F16_FUNCTION,
@@ -1111,72 +1098,30 @@ mod tests {
 
     #[test]
     fn test_session_context_cache_lru_eviction() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-        let cache = get_session_cache();
-
-        // Clear any existing entries from other tests
-        cache.lock().unwrap().clear();
-
-        // Create 4 different configurations to fill the cache
-        let configs: Vec<LanceExecutionOptions> = (0..4)
-            .map(|i| LanceExecutionOptions {
-                mem_pool_size: Some((i + 1) as u64 * 1024 * 1024),
+        let cache = SessionContextCache::new(2);
+        let mut now = Instant::now();
+        let mut lookup = |mem_pool_size| {
+            now += Duration::from_millis(1);
+            let options = LanceExecutionOptions {
+                mem_pool_size: Some(mem_pool_size),
                 ..Default::default()
-            })
-            .collect();
-
-        for config in &configs {
-            let _ctx = get_session_context(config);
-        }
-
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 4);
-        }
-
-        // Access config[0] to make it more recently used than config[1]
-        // (config[0] was inserted first, so without this access it would be evicted)
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        let _ctx = get_session_context(&configs[0]);
-
-        // Add a 5th configuration - should evict config[1] (now least recently used)
-        let opts5 = LanceExecutionOptions {
-            mem_pool_size: Some(5 * 1024 * 1024),
-            ..Default::default()
+            };
+            cache.get_or_create(&options, 0, || now).state_ref()
         };
-        let _ctx5 = get_session_context(&opts5);
 
-        {
-            let cache_guard = cache.lock().unwrap();
-            assert_eq!(cache_guard.len(), 4);
+        let first = lookup(1024);
+        let second = lookup(2048);
+        lookup(1024);
+        let third = lookup(4096);
 
-            // config[0] should still be present (was accessed recently)
-            let key0 = SessionContextCacheKey::from_options(&configs[0]);
-            assert!(
-                cache_guard.contains_key(&key0),
-                "config[0] should still be cached after recent access"
-            );
-
-            // config[1] should be evicted (was least recently used)
-            let key1 = SessionContextCacheKey::from_options(&configs[1]);
-            assert!(
-                !cache_guard.contains_key(&key1),
-                "config[1] should have been evicted"
-            );
-
-            // New config should be present
-            let key5 = SessionContextCacheKey::from_options(&opts5);
-            assert!(
-                cache_guard.contains_key(&key5),
-                "new config should be cached"
-            );
-        }
+        // The hit on the first entry makes the second entry the eviction victim.
+        assert!(Arc::ptr_eq(&first, &lookup(1024)));
+        assert!(Arc::ptr_eq(&third, &lookup(4096)));
+        assert!(!Arc::ptr_eq(&second, &lookup(2048)));
     }
 
     #[test]
     fn test_task_context_per_execution() {
-        let _lock = CACHE_TEST_LOCK.lock().unwrap();
-
         let default_options = LanceExecutionOptions::default();
         let session_ctx = get_session_context(&default_options);
         let task_ctx = get_task_context(&session_ctx, &default_options).unwrap();
