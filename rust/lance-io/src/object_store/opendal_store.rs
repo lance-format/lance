@@ -426,8 +426,15 @@ impl OSObjectStore for OpendalStore {
                 normalize_huggingface_etag(object);
             }
         }
-        for common_prefix in &mut result.common_prefixes {
-            *common_prefix = normalize_delimited_location(common_prefix, prefix)?;
+        // Directory paths go directly to subsequent list/delete calls. Restore
+        // only the requested prefix so those calls do not decode literal escapes
+        // in descendants twice.
+        if let Some(prefix) = prefix.and_then(RecursiveListingPrefix::new) {
+            for common_prefix in &mut result.common_prefixes {
+                if let Some(location) = prefix.restore(common_prefix)? {
+                    *common_prefix = location;
+                }
+            }
         }
         Ok(result)
     }
