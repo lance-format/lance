@@ -600,14 +600,14 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             accumulated_batches.append(batch)
 
             # If we have enough to generate 1 or more batches then do so
-            if rows_accumulated > batch_size:
+            if rows_accumulated >= batch_size:
                 big_batch = (
                     pa.Table.from_batches(accumulated_batches)
                     .combine_chunks()
                     .to_batches()[0]
                 )
                 accumulated_batches = []
-                while big_batch.num_rows > batch_size:
+                while big_batch.num_rows >= batch_size:
                     next_batch = big_batch.slice(0, batch_size)
                     big_batch = big_batch.slice(batch_size)
                     yield next_batch
