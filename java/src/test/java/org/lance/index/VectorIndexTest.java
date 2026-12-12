@@ -23,6 +23,7 @@ import org.lance.index.vector.PQBuildParams;
 import org.lance.index.vector.RQBuildParams;
 import org.lance.index.vector.RQModel;
 import org.lance.index.vector.RQRotationType;
+import org.lance.index.vector.RefinedVectorCandidate;
 import org.lance.index.vector.SQBuildParams;
 import org.lance.index.vector.SQModel;
 import org.lance.index.vector.VectorIndexParams;
@@ -47,6 +48,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -67,6 +69,66 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class VectorIndexTest {
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testRefineVectorCandidatesAcrossFragments(boolean stableRowIds, @TempDir Path tempDir)
+      throws Exception {
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("refine"), 0, 2);
+        Dataset dataset = fixture.create(stableRowIds)) {
+      assertEquals(stableRowIds, dataset.hasStableRowIds());
+      List<Fragment> fragments = dataset.getFragments();
+      long first = stableRowIds ? 0 : ((long) fragments.get(0).getId()) << 32;
+      long second = stableRowIds ? 80 : ((long) fragments.get(1).getId()) << 32;
+      long deleted = stableRowIds ? 160 : ((long) fragments.get(2).getId()) << 32;
+      dataset.delete("i = 160");
+      String column = TestVectorDataset.vectorColumnName;
+
+      RefinedVectorCandidate[][] refined =
+          dataset.refineVectorCandidates(
+              column,
+              DistanceType.L2,
+              new float[][] {{0, 1}, {2, 3}, {4, 5}, {0, 1}},
+              new long[][] {
+                {second, first + 1, first, first},
+                {first, first + 1},
+                {},
+                stableRowIds ? new long[] {deleted, Long.MAX_VALUE} : new long[] {deleted}
+              },
+              2);
+
+      assertEquals(4, refined.length);
+      assertEquals(2, refined[0].length);
+      assertEquals(first, refined[0][0].getRowId());
+      assertEquals(second, refined[0][1].getRowId());
+      assertEquals(0.0f, refined[0][0].getDistance());
+      assertEquals(0.0f, refined[0][1].getDistance());
+      assertEquals(2, refined[1].length);
+      assertEquals(first + 1, refined[1][0].getRowId());
+      assertEquals(first, refined[1][1].getRowId());
+      assertEquals(0.0f, refined[1][0].getDistance());
+      assertEquals(8.0f, refined[1][1].getDistance());
+      assertEquals(0, refined[2].length);
+      assertEquals(0, refined[3].length);
+    }
+  }
+
+  @Test
+  public void testRefineVectorCandidatesRejectsMismatchedVectorWidth(@TempDir Path tempDir)
+      throws Exception {
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("refine"), 0, 2);
+        Dataset dataset = fixture.create()) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              dataset.refineVectorCandidates(
+                  TestVectorDataset.vectorColumnName,
+                  DistanceType.L2,
+                  new float[][] {{0, 1, 2, 3}},
+                  new long[][] {{0}},
+                  1));
+    }
+  }
 
   @ParameterizedTest
   @EnumSource(
