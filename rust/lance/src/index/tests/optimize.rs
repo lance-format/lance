@@ -14,6 +14,7 @@ use lance_core::ROW_ID;
 use lance_index::MAX_PARTITION_SIZE_FACTOR;
 use lance_index::scalar::IndexStore;
 use lance_index::scalar::inverted::METADATA_FILE;
+use lance_index::scalar::inverted::query::MatchQuery;
 use lance_index::scalar::lance_format::LanceIndexStore;
 
 #[tokio::test]
@@ -895,6 +896,90 @@ async fn test_optimize_ivf_pq_up_to_date() {
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_released_code_tokenizer_retains_revision(
+    #[values(true, false)] preserve_original: bool,
+    #[values(false, true)] merge: bool,
+) {
+    let fixture = format!("v15.0.0/code_tokenizer/released-15-preserve-{preserve_original}.lance");
+    let test_dir = copy_test_data_to_tmp(&fixture).unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+    for phase in 0..3 {
+        if phase == 1 {
+            let batch = arrow_array::record_batch!(
+                ("id", Int64, vec![6, 7]),
+                ("code", Utf8, vec![Some("__init__ next"), None])
+            )
+            .unwrap();
+            dataset
+                .append(
+                    RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                    None,
+                )
+                .await
+                .unwrap();
+        } else if phase == 2 {
+            let options = if merge {
+                OptimizeOptions::merge(2)
+            } else {
+                OptimizeOptions::append()
+            };
+            dataset.optimize_indices(&options).await.unwrap();
+        }
+
+        for (row, (identifier, subword)) in [
+            ("__init__", "init"),
+            ("_cache", "cache"),
+            ("_id", "id"),
+            ("foo_", "foo"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for query in [identifier, subword] {
+                let result = dataset
+                    .scan()
+                    .project(&["id"])
+                    .unwrap()
+                    .full_text_search(FullTextSearchQuery::new_query(
+                        MatchQuery::new(query.to_owned())
+                            .with_column(Some("code".to_owned()))
+                            .into(),
+                    ))
+                    .unwrap()
+                    .try_into_batch()
+                    .await
+                    .unwrap();
+                let mut actual = result["id"].as_primitive::<Int64Type>().values().to_vec();
+                actual.sort_unstable();
+                let expected = if query == subword {
+                    vec![]
+                } else if phase > 0 && row == 0 {
+                    vec![0, 6]
+                } else {
+                    vec![row as i64]
+                };
+                assert_eq!(actual, expected, "phase={phase}, query={query}");
+            }
+        }
+        for index in dataset.load_indices().await.unwrap().iter() {
+            let details = index
+                .index_details
+                .as_ref()
+                .unwrap()
+                .to_msg::<lance_index::pbold::InvertedIndexDetails>()
+                .unwrap();
+            assert_eq!(details.base_tokenizer.as_deref(), Some("code"));
+            assert_eq!(
+                details.code_config.unwrap().preserve_original,
+                Some(preserve_original)
+            );
+        }
+    }
+}
+
+#[rstest]
 #[case::block_size_128(128)]
 #[case::block_size_256(256)]
 #[tokio::test]
@@ -947,7 +1032,7 @@ async fn test_optimize_empty_code_fts_index_preserves_params(#[case] block_size:
         .expect("optimized FTS index should retain index details")
         .to_msg::<InvertedIndexDetails>()
         .unwrap();
-    assert_eq!(details.base_tokenizer.as_deref(), Some("code"));
+    assert_eq!(details.base_tokenizer.as_deref(), Some("code_v2"));
     assert_eq!(details.block_size, Some(block_size as u32));
     let code_config = details
         .code_config
