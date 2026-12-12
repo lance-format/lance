@@ -134,6 +134,21 @@ macro_rules! define_action_proto {
                 let action = match value {
                     $(Action::$variant(action) => pb_actions::action::Action::$variant(action.into()),)*
                 };
+                // The mutation itself must be unknown to older decoders;
+                // extra fields on their recognized variants are silently lost.
+                let action = match action {
+                    pb_actions::action::Action::AddFragment(message)
+                        if message.clustering_id.is_some() || !message.metadata.is_empty() =>
+                    {
+                        pb_actions::action::Action::AddFragmentWithMetadata(message)
+                    }
+                    pb_actions::action::Action::AddIndexSegment(message)
+                        if message.clustering_id.is_some() || !message.metadata.is_empty() =>
+                    {
+                        pb_actions::action::Action::AddIndexSegmentWithMetadata(message)
+                    }
+                    action => action,
+                };
                 Self {
                     action: Some(action),
                 }
@@ -145,15 +160,29 @@ macro_rules! define_action_proto {
 
             fn try_from(message: pb_actions::Action) -> Result<Self> {
                 match message.action {
+                    Some(pb_actions::action::Action::AddFragment(message))
+                        if message.clustering_id.is_some() || !message.metadata.is_empty() =>
+                    {
+                        Err(Error::invalid_input(
+                            "AddFragment with clustering_id or metadata must use the AddFragmentWithMetadata action variant",
+                        ))
+                    }
+                    Some(pb_actions::action::Action::AddIndexSegment(message))
+                        if message.clustering_id.is_some() || !message.metadata.is_empty() =>
+                    {
+                        Err(Error::invalid_input(
+                            "AddIndexSegment with clustering_id or metadata must use the AddIndexSegmentWithMetadata action variant",
+                        ))
+                    }
+                    Some(pb_actions::action::Action::AddFragmentWithMetadata(message)) => {
+                        Ok(Self::AddFragment(message.try_into()?))
+                    }
+                    Some(pb_actions::action::Action::AddIndexSegmentWithMetadata(message)) => {
+                        Ok(Self::AddIndexSegment(message.try_into()?))
+                    }
                     $(Some(pb_actions::action::Action::$variant(action)) => {
                         Ok(Self::$variant(action.try_into()?))
                     })*
-                    Some(pb_actions::action::Action::AddFragmentWithMetadata(_)) => Err(Error::not_supported(
-                        "AddFragmentWithMetadata actions are not supported by this version of Lance",
-                    )),
-                    Some(pb_actions::action::Action::AddIndexSegmentWithMetadata(_)) => Err(Error::not_supported(
-                        "AddIndexSegmentWithMetadata actions are not supported by this version of Lance",
-                    )),
                     // An action written by a newer Lance decodes to no known
                     // variant, because protobuf drops the field it does not
                     // know. Reject rather than skip: silently dropping an
@@ -191,6 +220,7 @@ mod tests {
     use chrono::DateTime;
     use lance_core::datatypes::Field;
     use lance_file::version::ConcreteFileVersion;
+    use prost::Message;
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use std::collections::HashMap;
@@ -424,6 +454,48 @@ mod tests {
         ]);
 
         let message = pb_actions::CompositeOperation::from(&operation);
+        for wire in &message.steps[0].actions {
+            let (expected_tag, old_variant) = match wire.action.clone().unwrap() {
+                pb_actions::action::Action::AddFragmentWithMetadata(message) => {
+                    assert!(clustering_id.is_some() || has_metadata);
+                    (26, Some(pb_actions::action::Action::AddFragment(message)))
+                }
+                pb_actions::action::Action::AddIndexSegmentWithMetadata(message) => {
+                    assert!(clustering_id.is_some() || has_metadata);
+                    (
+                        27,
+                        Some(pb_actions::action::Action::AddIndexSegment(message)),
+                    )
+                }
+                pb_actions::action::Action::AddFragment(_) => {
+                    assert!(clustering_id.is_none() && !has_metadata);
+                    (1, None)
+                }
+                pb_actions::action::Action::AddIndexSegment(_) => {
+                    assert!(clustering_id.is_none() && !has_metadata);
+                    (14, None)
+                }
+                _ => continue,
+            };
+            // These tags are the compatibility boundary: v15 must encounter
+            // an unknown action even without an AddClustering beside it.
+            let bytes = wire.encode_to_vec();
+            let (tag, _) = prost::encoding::decode_key(&mut bytes.as_slice()).unwrap();
+            assert_eq!(tag, expected_tag);
+            let decoded = pb_actions::Action::decode(bytes.as_slice()).unwrap();
+            assert_eq!(
+                Action::try_from(decoded).unwrap(),
+                Action::try_from(wire.clone()).unwrap()
+            );
+            if let Some(action) = old_variant {
+                let error = Action::try_from(pb_actions::Action {
+                    action: Some(action),
+                })
+                .unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+                assert!(error.to_string().contains("must use"), "{error}");
+            }
+        }
         let encoded = message.encode_to_vec();
         let message = pb_actions::CompositeOperation::decode(encoded.as_slice()).unwrap();
         let round_tripped = CompositeOperation::try_from(message).unwrap();
@@ -452,29 +524,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fragment(
-        pb_actions::action::Action::AddFragmentWithMetadata(pb_actions::AddFragment::default()),
-        "AddFragmentWithMetadata"
-    )]
-    #[case::index_segment(
-        pb_actions::action::Action::AddIndexSegmentWithMetadata(
-            pb_actions::AddIndexSegment::default()
-        ),
-        "AddIndexSegmentWithMetadata"
-    )]
-    fn test_object_metadata_actions_are_rejected_until_implemented(
-        #[case] action: pb_actions::action::Action,
-        #[case] name: &str,
-    ) {
-        let message = pb_actions::Action {
-            action: Some(action),
-        };
-        let error = Action::try_from(message).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
-        assert!(error.to_string().contains(name), "{error}");
-    }
-
-    #[rstest]
     #[case::fragment(false)]
     #[case::index_segment(true)]
     fn test_empty_clustering_ref_is_rejected(#[case] is_index_segment: bool) {
@@ -496,12 +545,12 @@ mod tests {
         };
         let (action, name) = if is_index_segment {
             (
-                pb_actions::action::Action::AddIndexSegment(segment),
+                pb_actions::action::Action::AddIndexSegmentWithMetadata(segment),
                 "AddIndexSegment",
             )
         } else {
             (
-                pb_actions::action::Action::AddFragment(fragment),
+                pb_actions::action::Action::AddFragmentWithMetadata(fragment),
                 "AddFragment",
             )
         };

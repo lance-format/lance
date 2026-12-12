@@ -1732,14 +1732,20 @@ fn test_a_conflict_names_only_the_steps_its_cause_explains() {
 }
 
 #[rstest]
-#[case::independent_definition(set(vec![Action::AddClustering(crate::transaction::action::AddClustering::try_new(0, vec![FieldRef::Committed(A)], "other".into(), 1).unwrap())]), Lands)]
-#[case::rename(set(vec![Action::AlterField(AlterField::new(FieldRef::Committed(S)).with_name("renamed"))]), Lands)]
-#[case::new_child(add_child_under_s(), Conflicts)]
-#[case::drop_key(drop_s(), Conflicts)]
+#[case::independent_definition(set(vec![Action::AddClustering(crate::transaction::action::AddClustering::try_new(0, vec![FieldRef::Committed(A)], "other".into(), 1).unwrap())]), Lands, Lands)]
+#[case::rename(set(vec![Action::AlterField(AlterField::new(FieldRef::Committed(S)).with_name("renamed"))]), Conflicts, Lands)]
+#[case::new_child(add_child_under_s(), Conflicts, Conflicts)]
+#[case::drop_key(drop_s(), Conflicts, Conflicts)]
 fn test_clustering_definition_depends_on_key_identity(
     #[case] concurrent: Operation,
-    #[case] expected: Outcome,
+    #[case] legacy_expected: Outcome,
+    #[case] active_expected: Outcome,
+    #[values(false, true)] has_non_reusable_ids: bool,
 ) {
+    let mut read = table();
+    if has_non_reusable_ids {
+        Transaction::activate_field_identity_for_clustering(&mut read).unwrap();
+    }
     let clustering = set(vec![Action::AddClustering(
         crate::transaction::action::AddClustering::try_new(
             0,
@@ -1749,7 +1755,14 @@ fn test_clustering_definition_depends_on_key_identity(
         )
         .unwrap(),
     )]);
-    assert_eq!(outcome(&clustering, &concurrent), expected);
+    assert_eq!(
+        outcome_at(&read, &clustering, &concurrent),
+        if has_non_reusable_ids {
+            active_expected
+        } else {
+            legacy_expected
+        }
+    );
 }
 
 #[rstest]

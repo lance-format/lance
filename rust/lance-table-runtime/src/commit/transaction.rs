@@ -19,7 +19,7 @@ use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
-use lance_table::transaction::action::ApplyError;
+use lance_table::transaction::action::{Action, ApplyError, Footprint};
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
     validate_non_reusable_field_id_transition, validate_operation,
@@ -569,16 +569,37 @@ pub fn commit_attempt_budget(commit_config: &CommitConfig) -> u32 {
     std::cmp::max(commit_config.num_retries, 1)
 }
 
-/// The read-version schema whose field identity every transaction in an
-/// allocating clustering submission's window is judged against; see
-/// `refuse_field_identity_change`. `None` when no such judgement applies.
+/// The history check required by a clustering allocation from a reusable-ID
+/// read version. It remains fixed even if a concurrent commit activates IDs.
+enum ClusteringIdentityFence {
+    Named(lance_core::datatypes::Schema),
+    Actions,
+}
+
 fn clustering_identity_fence(
     read_version_dataset: &Table,
+    transaction: &Transaction,
     build_config: &ManifestBuildConfig,
-) -> Option<lance_core::datatypes::Schema> {
-    (!read_version_dataset.manifest.uses_non_reusable_field_ids()
-        && build_config.allocates_clustering_definitions(&read_version_dataset.manifest))
-    .then(|| read_version_dataset.schema().clone())
+) -> Option<ClusteringIdentityFence> {
+    if read_version_dataset.manifest.uses_non_reusable_field_ids() {
+        return None;
+    }
+    if build_config.allocates_clustering_definitions(&read_version_dataset.manifest) {
+        return Some(ClusteringIdentityFence::Named(
+            read_version_dataset.schema().clone(),
+        ));
+    }
+    match &transaction.operation {
+        Operation::CompositeOperation(operation)
+            if operation.iter_actions().any(|action| {
+                matches!(action, Action::AddClustering(clustering)
+                if clustering.columns().iter().any(|column| column.committed().is_some()))
+            }) =>
+        {
+            Some(ClusteringIdentityFence::Actions)
+        }
+        _ => None,
+    }
 }
 
 /// What [`check_commit_window`] checked a transaction against.
@@ -603,7 +624,7 @@ async fn check_commit_window<'a>(
     affected_rows: Option<&'a RowAddrTreeMap>,
     inserted_row_count: Option<u64>,
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
-    identity_fence: Option<&lance_core::datatypes::Schema>,
+    identity_fence: Option<&ClusteringIdentityFence>,
 ) -> Result<CommitWindow<'a>> {
     let checked_since = dataset.manifest.clone();
     let source = if append_idempotency_key.is_some() {
@@ -679,14 +700,42 @@ async fn check_commit_window<'a>(
         ));
     }
 
-    if let Some(read_schema) = identity_fence {
-        for (other_version, other_transaction) in other_transactions.iter() {
-            conflict_resolver::refuse_field_identity_change(
-                read_schema,
-                other_transaction,
-                *other_version,
-            )?;
+    match identity_fence {
+        Some(ClusteringIdentityFence::Named(read_schema)) => {
+            for (other_version, other_transaction) in other_transactions.iter() {
+                conflict_resolver::refuse_field_identity_change(
+                    read_schema,
+                    other_transaction,
+                    *other_version,
+                )?;
+            }
         }
+        Some(ClusteringIdentityFence::Actions) => {
+            // Explicit actions retain changes later undone. The endpoint check
+            // also catches implicit schema changes, such as blob promotion.
+            let changed_at = other_transactions
+                .iter()
+                .find_map(|(version, transaction)| {
+                    Footprint::of(transaction)
+                        .changes_schema()
+                        .then_some(*version)
+                })
+                .or_else(|| {
+                    (checked_since.schema != dataset.manifest.schema
+                        || checked_since.schema.metadata != dataset.manifest.schema.metadata)
+                        .then_some(dataset.manifest.version)
+                });
+            if let Some(version) = changed_at {
+                return Err(Error::retryable_commit_conflict_source(
+                    version,
+                    "AddClustering cannot replay committed keys from a reusable-field-ID \
+                     read version across a schema change; reload the table and rebuild \
+                     the definition"
+                        .into(),
+                ));
+            }
+        }
+        None => {}
     }
     let committed: Vec<(u64, &Transaction)> = other_transactions
         .iter()
@@ -718,7 +767,7 @@ pub async fn check_versions_since_read(
             transaction.read_version, dataset.manifest.version
         )));
     }
-    let identity_fence = clustering_identity_fence(dataset, build_config);
+    let identity_fence = clustering_identity_fence(dataset, transaction, build_config);
     let window = check_commit_window(
         dataset,
         dataset,
@@ -919,7 +968,8 @@ async fn commit_transaction_inner(
     // `refuse_field_identity_change`. Decided from the version the transaction
     // read, not from the handle it was submitted through, which may already
     // be at a later, activated version.
-    let identity_fence = clustering_identity_fence(&read_version_dataset, build_config);
+    let identity_fence =
+        clustering_identity_fence(&read_version_dataset, &transaction, build_config);
 
     // What committed since the read version, kept across attempts so an
     // action set the latest version rejects can say what landed in between.
@@ -1057,8 +1107,17 @@ async fn commit_transaction_inner(
         // Build an up-to-date manifest from the transaction and current
         // manifest: prepare the index list against this attempt's manifest
         // first, then build from the prepared result.
-        let attempt_build_config =
+        let mut attempt_build_config =
             build_config_for_attempt(&dataset, &attempt_transaction, build_config, hooks).await?;
+        if matches!(identity_fence, Some(ClusteringIdentityFence::Actions))
+            && expected_latest_version.is_none()
+            && !strict_overwrite
+        {
+            // Every retry checked its complete window using the original read
+            // mode. Bind the accumulated proof to the exact build versions.
+            attempt_build_config = attempt_build_config
+                .with_verified_clustering_schema(read_version, dataset.manifest.version);
+        }
         let (mut manifest, mut indices) = match attempt_transaction.operation {
             Operation::Restore { version } => {
                 // A restore reinstates its snapshot's index list and entry
@@ -1428,9 +1487,117 @@ async fn commit_transaction_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommitBuilder;
+    use crate::test_util::test_commit_table;
     use lance_table::transaction::RewrittenIndex;
-    use lance_table::transaction::action::{CompositeOperation, UserStep};
+    use lance_table::transaction::action::{
+        AddClustering, AlterField, CompositeOperation, FieldRef, UserStep,
+    };
     use roaring::RoaringBitmap;
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn clustering_retry_keeps_the_original_field_identity_mode(
+        #[values(false, true)] is_read_after_activation: bool,
+    ) {
+        let legacy = Arc::new(test_commit_table(0, 0).await);
+        let cluster = |version, key| {
+            Transaction::new_from_version(
+                version,
+                Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                    "cluster",
+                    vec![Action::AddClustering(
+                        AddClustering::try_new(
+                            0,
+                            vec![FieldRef::Committed(key)],
+                            "provider".into(),
+                            1,
+                        )
+                        .unwrap(),
+                    )],
+                )])),
+            )
+        };
+        let active = Arc::new(
+            CommitBuilder::new(legacy.clone())
+                .with_experimental_composite_operations(true)
+                .execute(cluster(legacy.version_id(), 1))
+                .await
+                .unwrap(),
+        );
+        assert!(active.manifest.uses_non_reusable_field_ids());
+        let read = if is_read_after_activation {
+            active.clone()
+        } else {
+            legacy.clone()
+        };
+        let pending = cluster(read.version_id(), 0);
+        let fence = clustering_identity_fence(&read, &pending, &ManifestBuildConfig::default());
+        let window = check_commit_window(
+            &read,
+            &read,
+            &read,
+            read.version_id(),
+            pending.clone(),
+            None,
+            None,
+            None,
+            fence.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(window.dataset.version_id(), active.version_id());
+
+        CommitBuilder::new(active.clone())
+            .with_experimental_composite_operations(true)
+            .execute(Transaction::new_from_version(
+                active.version_id(),
+                Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                    "rename",
+                    vec![Action::AlterField(
+                        AlterField::new(FieldRef::Committed(0)).with_name("renamed"),
+                    )],
+                )])),
+            ))
+            .await
+            .unwrap();
+        // The next attempt starts at the activated version, but its proof must
+        // still enforce the mode of the snapshot the definition was built from.
+        let result = check_commit_window(
+            &read,
+            &window.dataset,
+            &read,
+            read.version_id(),
+            pending,
+            None,
+            None,
+            None,
+            fence.as_ref(),
+        )
+        .await;
+        if is_read_after_activation {
+            assert_eq!(
+                result
+                    .unwrap()
+                    .dataset
+                    .schema()
+                    .field_by_id(0)
+                    .unwrap()
+                    .name,
+                "renamed"
+            );
+        } else {
+            let error = result.err().unwrap();
+            assert!(
+                matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
+                "{error:?}"
+            );
+            assert!(
+                error.to_string().contains("across a schema change"),
+                "{error}"
+            );
+        }
+    }
+
     fn test_index_metadata(uuid: Uuid, base_id: Option<u32>) -> IndexMetadata {
         IndexMetadata {
             uuid,

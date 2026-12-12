@@ -25,10 +25,10 @@
 
 use super::{CompositeOperation, FieldId, FieldRef, Ref, UserStep};
 use crate::feature_flags::{
-    FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_zone_write_seeds_version_config,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
+    apply_index_minor_versions, apply_index_object_metadata_flag,
+    apply_zone_write_seeds_version_config, inherit_sticky_feature_flags, managed_blobs_enabled,
+    settings_with_prefix, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
     validate_paired_feature_flags, validate_written_auto_cleanup_interval,
     validate_zone_write_seeds_config,
 };
@@ -104,7 +104,13 @@ impl Transaction {
         // has nothing to run against, so only an apply onto the read version
         // itself -- a detached commit, or a build with no history -- proceeds.
         let read_manifest = match &read_version_state {
-            Some(read) => read.manifest,
+            Some(read) if read.manifest.version == self.read_version => read.manifest,
+            Some(read) => {
+                return Err(ApplyError::Internal(Error::invalid_input(format!(
+                    "action transaction read version {} does not match supplied read manifest version {}",
+                    self.read_version, read.manifest.version
+                ))));
+            }
             None if current_manifest.version == self.read_version => current_manifest,
             None => {
                 return Err(ApplyError::Internal(Error::invalid_input(format!(
@@ -116,12 +122,30 @@ impl Transaction {
             }
         };
 
+        let has_committed_clustering_keys = composite_operation.iter_actions().any(|action| {
+            matches!(action, super::Action::AddClustering(clustering)
+                if clustering.columns().iter().any(|column| column.committed().is_some()))
+        });
+        if has_committed_clustering_keys
+            && !read_manifest.uses_non_reusable_field_ids()
+            && current_manifest.version != self.read_version
+            && !config.has_verified_clustering_schema(self.read_version, current_manifest.version)
+        {
+            return Err(ApplyError::rejected(format!(
+                "AddClustering with committed keys from legacy read version {} requires \
+                 verified schema history through landing version {}; equal endpoint schemas \
+                 do not exclude field ID reuse",
+                self.read_version, current_manifest.version
+            )));
+        }
+
         let mut state = WorkingManifest::new(
             Arc::new(current_manifest.clone()),
             current_indices,
             config,
             self.read_version,
             read_manifest,
+            has_committed_clustering_keys,
         )?;
         if let FragReuseUpdate::Actions(inputs) = frag_reuse {
             state.frag_reuse_inputs = inputs.clone();
@@ -292,7 +316,9 @@ pub struct WorkingManifest {
     /// attempt, the latest committed version on a retry.
     current_manifest: Arc<Manifest>,
     read_marks: ReadMarks,
-    read_schema: Arc<Schema>,
+    /// Only a clustering replay onto a newer version needs a separate copy.
+    /// At the read version, `current_manifest` already owns the original schema.
+    read_schema: Option<Arc<Schema>>,
     /// Options controlling how manifests are assembled from this state. Fixed
     /// at creation; `spilled_row_lineage` is tracked separately below so later
     /// steps can extend it without cloning the config.
@@ -476,7 +502,15 @@ impl WorkingManifest {
     ) -> Result<Self> {
         reject_unsupported_build_config(config, &base)?;
         let read_version = base.version;
-        Self::new(Arc::clone(&base), indices, config, read_version, &base).map_err(Error::from)
+        Self::new(
+            Arc::clone(&base),
+            indices,
+            config,
+            read_version,
+            &base,
+            false,
+        )
+        .map_err(Error::from)
     }
 
     fn new(
@@ -485,6 +519,7 @@ impl WorkingManifest {
         build_config: &ManifestBuildConfig,
         read_version: u64,
         read_manifest: &Manifest,
+        has_committed_clustering_keys: bool,
     ) -> ApplyResult<Self> {
         let fragments = WorkingFragments::from_manifest(&manifest)?;
         let fragment_high_water = match (manifest.max_fragment_id(), fragments.max_base_id()) {
@@ -494,7 +529,8 @@ impl WorkingManifest {
         Ok(Self {
             read_version,
             read_marks: ReadMarks::of(read_manifest),
-            read_schema: Arc::new(read_manifest.schema.clone()),
+            read_schema: (has_committed_clustering_keys && manifest.version != read_version)
+                .then(|| Arc::new(read_manifest.schema.clone())),
             spilled_row_lineage: Arc::clone(build_config.spilled_row_lineage()),
             build_config: Arc::new(build_config.clone()),
             mem_wal_segments_before: indices
@@ -1496,7 +1532,13 @@ impl WorkingManifest {
             )));
         }
         if reference.committed().is_some()
-            && !same_field_type_identity(&self.read_schema, &self.current_manifest.schema, id)
+            && !same_field_type_identity(
+                self.read_schema
+                    .as_deref()
+                    .unwrap_or(&self.current_manifest.schema),
+                &self.current_manifest.schema,
+                id,
+            )
         {
             return Err(ApplyError::rejected(format!(
                 "AddClustering.columns names field {id}, whose type identity changed since the read version"
@@ -2457,6 +2499,7 @@ mod tests {
                     clustering_id: Some(Ref::Committed(u64::from(clustering_id))),
                     metadata: metadata.clone(),
                     data_change: false,
+                    minor_version: 0,
                 })
                 .unwrap(),
             )
