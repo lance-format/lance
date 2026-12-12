@@ -59,11 +59,13 @@ impl<T> NamespaceCredentialsProvider<T> {
         }
     }
 
+    // Public through the `aws` alias `DynamicStorageOptionsCredentialProvider`.
     #[cfg(any(test, feature = "aws"))]
     pub fn from_provider(provider: Arc<dyn StorageOptionsProvider>) -> Self {
         Self::new(Arc::new(StorageOptionsAccessor::with_provider(provider)))
     }
 
+    // Public through the `aws` alias `DynamicStorageOptionsCredentialProvider`.
     #[cfg(feature = "aws")]
     pub fn from_provider_with_initial(
         provider: Arc<dyn StorageOptionsProvider>,

@@ -808,17 +808,17 @@ mod tests {
         let azdls_cap = abfss_operator.info().capability();
 
         // Both support basic operations
-        assert!(azblob_cap.read);
-        assert!(azdls_cap.read);
-        assert!(azblob_cap.write);
-        assert!(azdls_cap.write);
-        assert!(azblob_cap.list);
-        assert!(azdls_cap.list);
+        assert!(azblob_cap.read());
+        assert!(azdls_cap.read());
+        assert!(azblob_cap.write());
+        assert!(azdls_cap.write());
+        assert!(azblob_cap.list());
+        assert!(azdls_cap.list());
 
         // Azdls supports rename and create_dir (HNS features); Azblob does not
-        assert!(azdls_cap.rename, "Azdls should support rename");
-        assert!(azdls_cap.create_dir, "Azdls should support create_dir");
-        assert!(!azblob_cap.rename, "Azblob should not support rename");
+        assert!(azdls_cap.rename(), "Azdls should support rename");
+        assert!(azdls_cap.create_dir(), "Azdls should support create_dir");
+        assert!(!azblob_cap.rename(), "Azblob should not support rename");
     }
 
     #[rstest::rstest]

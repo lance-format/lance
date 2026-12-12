@@ -163,7 +163,7 @@ name = "memory_components"
 required-features = ["metrics"]
 
 [features]
-default = ["aws", "azure", "gcp", "oss", "huggingface", "tencent", "tos", "goosefs", "geo"]
+default = ["aws", "azure", "gcp", "oss", "huggingface", "tencent", "tos", "goosefs", "geo", "tls-aws-lc-rs"]
 backtrace = ["lance-core/backtrace"]
 fp16kernels = ["lance-linalg/fp16kernels"]
 # Prevent dynamic linking of lzma, which comes from datafusion
@@ -181,6 +181,8 @@ tencent = ["lance-io/tencent", "lance-table-runtime/tencent"]
 goosefs = ["lance-io/goosefs", "lance-table-runtime/goosefs"]
 tos = ["lance-io/tos", "lance-table-runtime/tos"]
 huggingface = ["lance-io/huggingface", "lance-table-runtime/huggingface"]
+tls-aws-lc-rs = ["lance-io/tls-aws-lc-rs"]
+tls-no-provider = ["lance-io/tls-no-provider"]
 # Publish object store and memory metrics via the `metrics` crate.
 metrics = ["lance-core/metrics", "lance-io/metrics"]
 geo = ["dep:lance-geo", "lance-datafusion/geo"]
