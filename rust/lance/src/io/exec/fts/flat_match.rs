@@ -35,7 +35,7 @@ use crate::index::scalar::inverted::{
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::row_addr_mask::apply_mask;
 use crate::io::exec::utils::{
-    FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter, is_prefilter_union,
+    FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter,
     row_id_mask_to_row_addr_domain,
 };
 use lance_index::prefilter::FilterLoader;
@@ -1297,14 +1297,12 @@ impl ExecutionPlan for FlatMatchQueryExec {
                             .await?
                         }
                         PreFilterSource::ScalarIndexQuery(input) => {
-                            let already_row_id_domain = is_prefilter_union(&input);
-                            Box::new(
-                                SelectionVectorToPrefilter::new(
-                                    input.execute(partition, context)?,
-                                    ds.clone(),
-                                )
-                                .with_already_row_id_domain(already_row_id_domain),
-                            )
+                            Box::new(SelectionVectorToPrefilter::try_new(
+                                &input,
+                                partition,
+                                context,
+                                ds.clone(),
+                            )?)
                             .load()
                             .await?
                         }

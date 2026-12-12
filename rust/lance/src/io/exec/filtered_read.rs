@@ -105,7 +105,7 @@ use super::read_budget::{
     self, DecodedColumnWidths, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation,
     UnitSplitter,
 };
-use super::scalar_index::ScalarIndexExec;
+use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
 use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, schema_fixes_width,
 };
@@ -2711,7 +2711,7 @@ impl FilteredReadExec {
             IndexExprResultWireFormat::ThreeVariant,
         ]
         .iter()
-        .any(|format| schema.fields() == format.schema().fields())
+        .any(|format| format.matches_schema(schema))
     }
 
     /// The input columns that carry through to the output: identity columns
@@ -3075,6 +3075,7 @@ impl FilteredReadExec {
                         Error::internal("Index search did not yield any results".to_string())
                     })??;
                     let mut idx = EvaluatedIndex::try_from_arrow(&index_search_result)?;
+                    idx.index_result = finalize_to_row_addrs(&dataset, idx.index_result).await?;
                     // `overlay_block` is always constructed as a block list (see
                     // `Scanner::stale_rows_block_mask`), so `block_list()` is always `Some`.
                     if let Some(block_list) =
@@ -4555,7 +4556,7 @@ mod tests {
         scalar::{ScalarIndexParams, expression::create_filter_plan},
     };
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
     use tracing_subscriber::{
         Layer,
@@ -5048,6 +5049,28 @@ mod tests {
             schema,
             index_stream,
         ))))
+    }
+
+    #[tokio::test]
+    async fn stable_ids_are_resolved_before_pruning_fragments() {
+        let (_tmp_path, dataset) = metadata_pruning_dataset(true).await;
+        let ids = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([13, 24]));
+        let input = index_result_input(
+            IndexExprResult::exact(ids).with_domain(MaskDomain::RowId),
+            dataset.fragments(),
+        );
+
+        let options = FilteredReadOptions::basic_full_read(&dataset);
+        let plan = FilteredReadExec::try_new(dataset, options, Some(input)).unwrap();
+        let stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let schema = stream.schema();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        let batch = concat_batches(&schema, &batches).unwrap();
+
+        assert_eq!(
+            batch["value"].as_primitive::<UInt32Type>().values(),
+            &[13, 24]
+        );
     }
 
     /// An exact empty index result should finish without opening metadata for any covered

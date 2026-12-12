@@ -56,7 +56,12 @@
 
 use std::sync::{Arc, LazyLock};
 
-use arrow_array::{Array, RecordBatch, UInt32Array, builder::BinaryBuilder};
+use arrow_array::{
+    Array, RecordBatch, UInt8Array, UInt32Array,
+    builder::BinaryBuilder,
+    cast::AsArray,
+    types::{UInt8Type, UInt32Type},
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use roaring::RoaringBitmap;
 
@@ -74,6 +79,48 @@ pub enum MaskDomain {
     RowAddress,
     /// The mask holds stable row ids.
     RowId,
+}
+
+impl MaskDomain {
+    // Both rows describe one mask. Put the tag first so even older readers
+    // that take column zero directly as a Binary mask reject this layout.
+    fn into_arrow(self) -> UInt8Array {
+        let tag = match self {
+            Self::RowId => 0,
+            Self::RowAddress => 1,
+        };
+        UInt8Array::from(vec![tag; 2])
+    }
+
+    fn from_arrow(batch: &RecordBatch, legacy_domain: Self) -> Result<Self> {
+        match batch.num_columns() {
+            3 => return Ok(legacy_domain),
+            4 => {}
+            n => {
+                return Err(Error::invalid_input(format!(
+                    "Expected 3 or 4 index result columns, got {n}"
+                )));
+            }
+        }
+
+        let tags = batch
+            .column_by_name("mask_domain")
+            .and_then(|col| col.as_primitive_opt::<UInt8Type>())
+            .ok_or_else(|| Error::invalid_input("Expected a UInt8 'mask_domain' column"))?;
+        if tags.null_count() != 0 || tags.value(0) != tags.value(1) {
+            return Err(Error::invalid_input(format!(
+                "Expected two identical non-null mask_domain tags, got {tags:?}"
+            )));
+        }
+
+        match tags.value(0) {
+            0 => Ok(Self::RowId),
+            1 => Ok(Self::RowAddress),
+            tag => Err(Error::invalid_input(format!(
+                "Unknown mask_domain tag {tag}"
+            ))),
+        }
+    }
 }
 
 /// Result of an index search before NULL rows are dropped. Each endpoint
@@ -564,6 +611,7 @@ impl std::ops::BitOr<Self> for IndexExprResult {
 
 static TWO_MASK_RESULT_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(Schema::new(vec![
+        Field::new("mask_domain", DataType::UInt8, false),
         Field::new("lower", DataType::Binary, true),
         Field::new("upper", DataType::Binary, true),
         Field::new("fragments_covered", DataType::Binary, true),
@@ -572,12 +620,17 @@ static TWO_MASK_RESULT_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 
 static THREE_VARIANT_RESULT_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(Schema::new(vec![
+        Field::new("mask_domain", DataType::UInt8, false),
         Field::new("result".to_string(), DataType::Binary, true),
         Field::new("discriminant".to_string(), DataType::UInt32, true),
         Field::new("fragments_covered".to_string(), DataType::Binary, true),
     ]))
 });
 
+/// Both layouts prefix the mask and fragment coverage with a non-null
+/// `mask_domain` column. Its two rows agree: 0 for stable row IDs, 1 for
+/// physical addresses. Upgrade readers before sending tagged batches.
+/// Readers expecting three columns reject them.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexExprResultWireFormat {
     ThreeVariant, // A legacy format that used AtMost/AtLeast/Exact variants
@@ -592,11 +645,22 @@ impl IndexExprResultWireFormat {
             Self::TwoMask => &TWO_MASK_RESULT_SCHEMA,
         }
     }
+
+    /// Recognize both the tagged schema and its three-column predecessor.
+    ///
+    /// ```
+    /// use lance_select::result::IndexExprResultWireFormat;
+    /// let format = IndexExprResultWireFormat::TwoMask;
+    /// assert!(format.matches_schema(format.schema()));
+    /// ```
+    pub fn matches_schema(&self, schema: &Schema) -> bool {
+        let fields = self.schema().fields();
+        schema.fields() == fields || schema.fields().as_ref() == &fields[1..]
+    }
 }
 
 impl IndexExprResult {
-    /// Serialize into the `INDEX_EXPR_RESULT_SCHEMA` record-batch layout used to
-    /// hand scalar-index results to the read planner.
+    /// Encode both bounds, omitting the duplicate upper mask for an exact result.
     #[tracing::instrument(skip_all)]
     fn serialize_standard(&self, fragments_covered: &RoaringBitmap) -> Result<RecordBatch> {
         let lower_arr = self.lower.into_arrow()?;
@@ -616,6 +680,7 @@ impl IndexExprResult {
         Ok(RecordBatch::try_new(
             TWO_MASK_RESULT_SCHEMA.clone(),
             vec![
+                Arc::new(self.domain.into_arrow()),
                 Arc::new(lower_arr),
                 Arc::new(upper_arr),
                 Arc::new(frags_builder.finish()) as Arc<dyn Array>,
@@ -652,6 +717,7 @@ impl IndexExprResult {
         Ok(RecordBatch::try_new(
             THREE_VARIANT_RESULT_SCHEMA.clone(),
             vec![
+                Arc::new(self.domain.into_arrow()),
                 Arc::new(mask_arr),
                 discriminant_arr,
                 Arc::new(frags_builder.finish()) as Arc<dyn Array>,
@@ -674,13 +740,32 @@ impl IndexExprResult {
 
     /// Deserialize from a record batch produced by [`Self::serialize`].
     ///
-    /// The wire format carries no domain bit: every producer of this format
-    /// (e.g. `ScalarIndexExec`) is required to finalize its result to
-    /// [`MaskDomain::RowAddress`] before serializing, so this always tags the
-    /// result `RowAddress` on the way back out.
+    /// Untagged scalar results default to physical addresses, as in Lance 15.
+    /// For earlier producers, see [`Self::deserialize_with_legacy_domain`].
     pub fn deserialize(batch: &RecordBatch) -> Result<(Self, RoaringBitmap)> {
-        use arrow_array::cast::AsArray;
+        Self::deserialize_with_legacy_domain(batch, MaskDomain::RowAddress)
+    }
 
+    /// Decode a result, using `legacy_domain` only if the producer sent no tag.
+    /// Lance 14 scalar results on stable-ID datasets use row IDs, as do
+    /// prefilter unions. Lance 15 scalar results use physical addresses.
+    /// The untagged layouts are identical. A remote executor must know which
+    /// producer sent the batch. For a Lance 14 scalar result, restore the tag
+    /// before passing the batch to a plan that expects addresses by default.
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lance_select::{IndexExprResult, MaskDomain, result::IndexExprResultWireFormat};
+    /// # fn adapt(batch: &RecordBatch, format: IndexExprResultWireFormat) -> lance_core::Result<RecordBatch> {
+    /// let (result, coverage) =
+    ///     IndexExprResult::deserialize_with_legacy_domain(batch, MaskDomain::RowId)?;
+    /// result.serialize(&coverage, format)
+    /// # }
+    /// ```
+    pub fn deserialize_with_legacy_domain(
+        batch: &RecordBatch,
+        legacy_domain: MaskDomain,
+    ) -> Result<(Self, RoaringBitmap)> {
         if batch.num_rows() != 2 {
             return Err(Error::invalid_input_source(
                 format!(
@@ -690,72 +775,34 @@ impl IndexExprResult {
                 .into(),
             ));
         }
-        if batch.num_columns() != 3 {
-            return Err(Error::invalid_input_source(
-                format!(
-                    "Expected a batch with exactly three columns but there are {} columns",
-                    batch.num_columns()
-                )
-                .into(),
-            ));
-        }
+        let domain = MaskDomain::from_arrow(batch, legacy_domain)?;
+        let binary = |name: &str| {
+            let col = batch.column_by_name(name).ok_or_else(|| {
+                Error::invalid_input(format!("Missing index result column '{name}'"))
+            })?;
+            col.as_binary_opt::<i32>().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Expected a Binary '{name}' column but found {}",
+                    col.data_type()
+                ))
+            })
+        };
 
-        let first_col_name = batch.schema().field(0).name().clone();
-        let index_result = if first_col_name == "lower" {
-            let lower = batch.column(0).as_binary_opt::<i32>().ok_or_else(|| {
-                Error::invalid_input_source(
-                    format!(
-                        "Expected a Binary 'lower' column but found {}",
-                        batch.column(0).data_type()
-                    )
-                    .into(),
-                )
-            })?;
-            let lower = RowAddrMask::from_arrow(lower)?;
-            let upper_col = batch.column(1).as_binary_opt::<i32>().ok_or_else(|| {
-                Error::invalid_input_source(
-                    format!(
-                        "Expected a Binary 'upper' column but found {}",
-                        batch.column(1).data_type()
-                    )
-                    .into(),
-                )
-            })?;
+        let index_result = if batch.column_by_name("lower").is_some() {
+            let lower = RowAddrMask::from_arrow(binary("lower")?)?;
+            let upper_col = binary("upper")?;
             if upper_col.is_null(0) && upper_col.is_null(1) {
                 // Null upper column is the serialized form of an exact result.
                 Self::exact(lower)
             } else {
-                let upper = RowAddrMask::from_arrow(upper_col)?;
-                Self {
-                    lower,
-                    upper,
-                    domain: MaskDomain::RowAddress,
-                    exact: false,
-                }
+                Self::new(lower, RowAddrMask::from_arrow(upper_col)?)
             }
-        } else if first_col_name == "result" {
-            let result_col = batch.column(0).as_binary_opt::<i32>().ok_or_else(|| {
-                Error::invalid_input_source(
-                    format!(
-                        "Expected a Binary 'result' column but found {}",
-                        batch.column(0).data_type()
-                    )
-                    .into(),
-                )
-            })?;
-            let row_addr_mask = RowAddrMask::from_arrow(result_col)?;
+        } else {
+            let row_addr_mask = RowAddrMask::from_arrow(binary("result")?)?;
             let match_type_col = batch
-                .column(1)
-                .as_primitive_opt::<arrow_array::types::UInt32Type>()
-                .ok_or_else(|| {
-                    Error::invalid_input_source(
-                        format!(
-                            "Expected a UInt32 'discriminant' column but found {}",
-                            batch.column(1).data_type()
-                        )
-                        .into(),
-                    )
-                })?;
+                .column_by_name("discriminant")
+                .and_then(|col| col.as_primitive_opt::<UInt32Type>())
+                .ok_or_else(|| Error::invalid_input("Expected a UInt32 'discriminant' column"))?;
             if match_type_col.is_null(0) {
                 return Err(Error::invalid_input_source(
                     "the discriminant of a serialized index result must not be null".into(),
@@ -773,21 +820,9 @@ impl IndexExprResult {
                     "Unexpected match type: {match_type}"
                 )));
             }
-        } else {
-            return Err(Error::internal(format!(
-                "Unexpected column name: {first_col_name}"
-            )));
         };
 
-        let frags_col = batch.column(2).as_binary_opt::<i32>().ok_or_else(|| {
-            Error::invalid_input_source(
-                format!(
-                    "Expected a Binary 'fragments_covered' column but found {}",
-                    batch.column(2).data_type()
-                )
-                .into(),
-            )
-        })?;
+        let frags_col = binary("fragments_covered")?;
         if frags_col.is_null(0) {
             return Err(Error::invalid_input_source(
                 "the fragments_covered column of a serialized index result must not be null".into(),
@@ -795,7 +830,7 @@ impl IndexExprResult {
         }
         let fragments = RoaringBitmap::deserialize_from(frags_col.value(0))?;
 
-        Ok((index_result, fragments))
+        Ok((index_result.with_domain(domain), fragments))
     }
 }
 
@@ -807,6 +842,8 @@ mod tests {
         pin::pin,
         task::{Context, Poll, Waker},
     };
+
+    use rstest::rstest;
 
     use super::*;
     use crate::{NullableRowAddrSet, RowAddrTreeMap};
@@ -998,6 +1035,79 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::two_mask(IndexExprResultWireFormat::TwoMask)]
+    #[case::three_variant(IndexExprResultWireFormat::ThreeVariant)]
+    fn wire_round_trip_preserves_domain(
+        #[case] format: IndexExprResultWireFormat,
+        #[values(MaskDomain::RowId, MaskDomain::RowAddress)] domain: MaskDomain,
+    ) {
+        let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1, 2]));
+        let fragments = RoaringBitmap::from_iter([0, 7]);
+        let result = IndexExprResult::exact(mask).with_domain(domain);
+
+        let batch = result.serialize(&fragments, format).unwrap();
+        let (decoded, covered) = IndexExprResult::deserialize(&batch).unwrap();
+
+        assert_eq!(decoded.domain, domain);
+        assert_eq!(decoded.lower, result.lower);
+        assert_eq!(decoded.upper, result.upper);
+        assert!(decoded.is_exact());
+        assert_eq!(covered, fragments);
+    }
+
+    #[rstest]
+    #[case::two_mask(IndexExprResultWireFormat::TwoMask)]
+    #[case::three_variant(IndexExprResultWireFormat::ThreeVariant)]
+    fn only_untagged_results_use_the_producer_domain(#[case] format: IndexExprResultWireFormat) {
+        let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3]));
+        let fragments = RoaringBitmap::from_iter([1]);
+        let tagged = IndexExprResult::at_most(mask.clone())
+            .serialize(&fragments, format)
+            .unwrap();
+
+        // The last three columns are the complete Lance 14 and 15 layout.
+        let legacy = tagged.project(&[1, 2, 3]).unwrap();
+        assert!(format.matches_schema(legacy.schema_ref()));
+        let (result, covered) = IndexExprResult::deserialize(&legacy).unwrap();
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        assert_eq!(result.upper, mask);
+        assert_eq!(covered, fragments);
+
+        let (result, _) =
+            IndexExprResult::deserialize_with_legacy_domain(&legacy, MaskDomain::RowId).unwrap();
+        assert_eq!(result.domain, MaskDomain::RowId);
+        assert_eq!(result.upper, mask);
+
+        let (result, _) =
+            IndexExprResult::deserialize_with_legacy_domain(&tagged, MaskDomain::RowId).unwrap();
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+    }
+
+    #[rstest]
+    #[case::unknown([Some(2), Some(2)], "Unknown mask_domain tag 2")]
+    #[case::conflicting([Some(0), Some(1)], "identical non-null")]
+    #[case::missing([None, Some(1)], "identical non-null")]
+    fn rejects_invalid_domain(#[case] tags: [Option<u8>; 2], #[case] message: &str) {
+        let batch = IndexExprResult::exact(RowAddrMask::all_rows())
+            .serialize(&RoaringBitmap::new(), IndexExprResultWireFormat::TwoMask)
+            .unwrap();
+        let invalid = RecordBatch::try_from_iter([
+            (
+                "mask_domain",
+                Arc::new(UInt8Array::from(tags.to_vec())) as Arc<dyn Array>,
+            ),
+            ("lower", batch["lower"].clone()),
+            ("upper", batch["upper"].clone()),
+            ("fragments_covered", batch["fragments_covered"].clone()),
+        ])
+        .unwrap();
+
+        let error = IndexExprResult::deserialize(&invalid).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
     #[test]
     fn wire_round_trip_rejects_wrong_column_types() {
         let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1, 2]));
@@ -1051,9 +1161,9 @@ mod tests {
         let null_discriminant = RecordBatch::try_new(
             schema.clone(),
             vec![
-                standard.column(0).clone(),
+                standard["lower"].clone(),
                 Arc::new(UInt32Array::from(vec![None::<u32>, None])),
-                standard.column(2).clone(),
+                standard["fragments_covered"].clone(),
             ],
         )
         .unwrap();
@@ -1064,7 +1174,7 @@ mod tests {
         let null_fragments = RecordBatch::try_new(
             schema,
             vec![
-                standard.column(0).clone(),
+                standard["lower"].clone(),
                 Arc::new(UInt32Array::from(vec![0_u32, 0])),
                 Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>, None]))
                     as Arc<dyn Array>,
