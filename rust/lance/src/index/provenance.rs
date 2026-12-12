@@ -44,8 +44,14 @@ use crate::index::segment::{
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
 
+mod fts;
 mod row_id_moves;
 mod staged_v0;
+
+pub(super) use fts::{
+    plain_fts_coverage_requires_verification, plain_fts_merge_source_coverage,
+    plain_fts_rewrite_candidates, unverified_plain_fts_coverage,
+};
 
 use row_id_moves::{
     CachedRowIdMoves, RowIdFragmentMove, collect_row_id_moves_by_version,
@@ -925,7 +931,11 @@ impl OrderedCoverageVerifier {
     }
 }
 
-async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<OrderedBuild>> {
+/// Segments published directly on their build snapshot by a CreateIndex commit.
+async fn read_index_publication(
+    current: &Dataset,
+    version: u64,
+) -> Result<Option<Vec<IndexMetadata>>> {
     let transaction = match current.read_transaction_by_version(version + 1).await {
         Ok(transaction) => transaction,
         Err(
@@ -941,9 +951,13 @@ async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<Or
     else {
         return Ok(None);
     };
-    if read_version != version {
+    Ok((read_version == version).then_some(new_indices))
+}
+
+async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<OrderedBuild>> {
+    let Some(new_indices) = read_index_publication(current, version).await? else {
         return Ok(None);
-    }
+    };
     let built = match current.checkout_version(version).await {
         Ok(built) => built,
         Err(
@@ -1757,7 +1771,27 @@ async fn find_registered_v0_sources(
     Ok(None)
 }
 
-/// Optimize opens registered sources in the planned snapshot. Its listing
+/// A task serializes the creation time at manifest precision. A writer's
+/// cached listing may still carry the sub-millisecond timestamp. All other
+/// metadata, including the raw coverage bitmap, must match the snapshot.
+fn same_optimize_source_metadata(stored: &IndexMetadata, source: &IndexMetadata) -> bool {
+    if stored.uuid != source.uuid {
+        return false;
+    }
+    if stored.created_at == source.created_at {
+        return stored == source;
+    }
+    if stored.created_at.map(|time| time.timestamp_millis())
+        != source.created_at.map(|time| time.timestamp_millis())
+    {
+        return false;
+    }
+    let mut source = source.clone();
+    source.created_at = stored.created_at;
+    stored == &source
+}
+
+/// Optimize opens committed sources in the planned snapshot. Its listing
 /// supplies their bounds, including FRI remapping and coverage whose build
 /// snapshot has been cleaned up. Other inputs need independent evidence.
 pub(super) async fn normalize_optimize_source_coverage(
@@ -1765,12 +1799,18 @@ pub(super) async fn normalize_optimize_source_coverage(
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
     let listing = load_all_indices(dataset).await?;
-    for segment in segments
-        .iter_mut()
-        .filter(|segment| !listing.contains(segment))
-    {
-        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
-        withdraw_unverified_coverage(segment, &unverified);
+    for segment in segments {
+        let in_listing = if dataset.staged_indices.is_none() {
+            listing
+                .iter()
+                .any(|stored| same_optimize_source_metadata(stored, segment))
+        } else {
+            listing.contains(segment)
+        };
+        if !in_listing {
+            let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
+            withdraw_unverified_coverage(segment, &unverified);
+        }
     }
     Ok(())
 }

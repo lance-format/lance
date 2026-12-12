@@ -273,6 +273,7 @@ const PLAN_MISS: SegmentRemappingPlan =
 #[derive(Clone, Debug)]
 pub(crate) struct FriQueryPlan {
     pub(crate) segments: HashMap<Uuid, SegmentRemappingPlan>,
+    fts_withdrawals: Option<Arc<HashMap<Uuid, RoaringBitmap>>>,
 }
 
 impl DeepSizeOf for FriQueryPlan {
@@ -299,6 +300,12 @@ impl DeepSizeOf for FriQueryPlan {
             })
             .sum::<usize>()
             + self.segments.len() * std::mem::size_of::<(Uuid, SegmentRemappingPlan)>()
+            + self.fts_withdrawals.as_ref().map_or(0, |withdrawals| {
+                withdrawals
+                    .values()
+                    .map(RoaringBitmap::serialized_size)
+                    .sum()
+            })
     }
 }
 
@@ -351,6 +358,9 @@ async fn fri_query_plan(
     };
     if let Some(cache) = &cache
         && let Some(cached) = cache.get_with_key(&key).await
+        && dataset
+            .accept_cached_fts_coverage(cached.fts_withdrawals.as_ref())
+            .await
     {
         return Ok(cached);
     }
@@ -457,7 +467,10 @@ async fn fri_query_plan(
                 };
                 segments.insert(source.uuid, plan);
             }
-            Ok::<_, Error>(FriQueryPlan { segments })
+            Ok::<_, Error>(FriQueryPlan {
+                segments,
+                fts_withdrawals: listing.fts_withdrawals,
+            })
         };
         Arc::new(build.await?)
     };
@@ -540,7 +553,15 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
                         segment.uuid
                     ))
                 })?;
-                direct(stored)
+                let mut coverage = direct(stored)?;
+                if let Some(removed) = plan
+                    .fts_withdrawals
+                    .as_ref()
+                    .and_then(|withdrawals| withdrawals.get(&segment.uuid))
+                {
+                    coverage -= removed;
+                }
+                Ok(coverage)
             }
             Some(SegmentRemappingPlan::Translate { coverage, .. }) => Ok(coverage.clone()),
             Some(SegmentRemappingPlan::MissingCoverage(reason)) => {

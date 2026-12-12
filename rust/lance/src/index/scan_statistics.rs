@@ -39,6 +39,7 @@ use super::field_dependencies::described_field_ids;
 use super::lifecycle::DerivedIndexListing;
 use super::loading::DatasetIndexInternalExt;
 use super::loading::recover_scalar_query_domain;
+use super::provenance::{plain_fts_coverage_requires_verification, plain_fts_rewrite_candidates};
 use super::scalar::{IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY};
 use super::segment::{
     index_is_usable, index_type_is_known, segment_has_vector_details, unsupported_index_version,
@@ -76,7 +77,7 @@ pub struct IndexScanStatisticsOptions {
 }
 
 impl IndexScanStatisticsOptions {
-    /// Allow fragment-reuse resolution, legacy JSON and vector coverage
+    /// Allow fragment-reuse resolution, legacy FTS, JSON and vector coverage
     /// verification, and IVF model inspection.
     ///
     /// This may read index files and open a handle per eligible segment.
@@ -632,6 +633,18 @@ async fn collect_manifest_statistics(
     let mut has_json = false;
     let mut covered = RoaringBitmap::new();
     let mut stale = HashMap::new();
+    // Reuse coverage, when present, already went through FTS verification.
+    let check_plain_fts = reuse_coverage.is_none() && dataset.manifest().uses_stable_row_ids();
+    let fts_withdrawals = if check_plain_fts
+        && options.include_segment_stats
+        && segments
+            .iter()
+            .any(|segment| plain_fts_coverage_requires_verification(segment))
+    {
+        dataset.derived_index_listing().await?.fts_withdrawals
+    } else {
+        None
+    };
     for stored in segments {
         let segment_context = format!("{context}, segment {}", stored.uuid);
         let configuration = recorded_configuration(stored)
@@ -695,7 +708,18 @@ async fn collect_manifest_statistics(
                     bitmap &= verified;
                     bitmap
                 })
-        } else if needs_type_recovery && json_domain.is_none() {
+        } else if let Some(removed) = fts_withdrawals
+            .as_ref()
+            .and_then(|withdrawals| withdrawals.get(&stored.uuid))
+        {
+            coverage_metadata
+                .and_then(|segment| segment.effective_fragment_bitmap(dataset.fragment_bitmap()))
+                .map(|coverage| coverage - removed)
+        } else if (needs_type_recovery && json_domain.is_none())
+            || (check_plain_fts
+                && !options.include_segment_stats
+                && !plain_fts_rewrite_candidates(dataset, stored).is_empty())
+        {
             None
         } else if dataset.manifest().uses_stable_row_ids()
             && stored.legacy_json_coverage_requires_verification()

@@ -10,7 +10,7 @@
 //!     │    │
 //!     └────┴──► Index-specific cache (prefixed by index UUID and FRI UUID)
 
-use std::{borrow::Cow, ops::Deref, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, ops::Deref, sync::Arc};
 
 use arrow_array::{
     Array, Float32Array, RecordBatch, UInt64Array,
@@ -28,6 +28,7 @@ use lance_index::vector::{ApproxMode, DIST_COL, Query, RqGraphScoring, VECTOR_RE
 use lance_linalg::distance::DistanceType;
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
+use roaring::RoaringBitmap;
 
 pub use lance_table_runtime::caches::{IndexMetadataKey, RowIdIndexKey};
 use uuid::Uuid;
@@ -642,11 +643,18 @@ pub use lance_table_runtime::caches::DerivedIndexListingKey;
 pub(crate) struct QueryIndexListing {
     pub(crate) indices: Arc<Vec<IndexMetadata>>,
     pub(crate) retry_derivation: bool,
+    pub(crate) fts_withdrawals: Option<Arc<HashMap<Uuid, RoaringBitmap>>>,
 }
 
 impl DeepSizeOf for QueryIndexListing {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
         self.indices.deep_size_of_children(context)
+            + self.fts_withdrawals.as_ref().map_or(0, |withdrawals| {
+                withdrawals
+                    .values()
+                    .map(RoaringBitmap::serialized_size)
+                    .sum()
+            })
     }
 }
 

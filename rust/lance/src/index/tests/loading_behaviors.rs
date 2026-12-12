@@ -874,6 +874,7 @@ async fn test_query_listing_ignores_stale_entry_without_a_generation_token() {
             Arc::new(QueryIndexListing {
                 indices: Arc::new(Vec::new()),
                 retry_derivation: false,
+                fts_withdrawals: None,
             }),
         )
         .await;
