@@ -688,11 +688,8 @@ impl ScalarIndexExec {
                 }
             }
         };
-        // This node's output contract is a row-address mask (the wire format
-        // carries no domain bit, so every producer must agree): finalize here
-        // rather than inside `evaluate` so a subtree that's entirely
-        // address-domain already (the common, and now fast, case) never pays
-        // a conversion.
+        // Finalize once at the plan boundary so address-only subtrees
+        // never need a row ID lookup.
         let query_result = finalize_to_row_addrs(dataset.as_ref(), query_result).await?;
         Self::record_match_bounds(&query_result, &plan_metrics);
         let fragments_covered_by_result =

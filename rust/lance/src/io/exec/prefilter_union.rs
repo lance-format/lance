@@ -54,10 +54,8 @@ pub struct PrefilterUnionExec {
 impl PrefilterUnionExec {
     /// Construct a scoped mask source, coalescing each input to one partition.
     ///
-    /// `scalar` must emit one exact [`IndexExprResult`] batch in `format` —
-    /// always row-address domain on the wire (a `ScalarIndexExec`'s output
-    /// contract), converted to row-id domain internally before combining, to
-    /// match `missing` and this node's own `_rowid`-domain output contract.
+    /// `scalar` must emit one exact [`IndexExprResult`] batch in `format`.
+    /// Convert physical addresses to row IDs before combining with `missing`.
     /// `missing`, when present, emits `_rowid` values from the remaining evaluated
     /// fragments. `scope` bounds the scalar mask; `coverage` records every
     /// evaluated fragment, including the missing branch. Both children use
@@ -139,7 +137,7 @@ impl PrefilterUnionExec {
         self.format
     }
 
-    async fn selection(
+    pub(super) async fn selection(
         dataset: Arc<Dataset>,
         scope: RoaringBitmap,
     ) -> lance_core::Result<Arc<RowAddrMask>> {
@@ -274,7 +272,7 @@ impl ExecutionPlan for PrefilterUnionExec {
                 let batch = scalar.try_next().await?.ok_or_else(|| {
                     Error::internal("PrefilterUnionExec scalar child emitted no mask batch")
                 })?;
-                if batch.schema() != format.schema().clone() {
+                if !format.matches_schema(batch.schema_ref()) {
                     return Err(Error::internal(format!(
                         "PrefilterUnionExec scalar child schema {:?}, expected {:?}",
                         batch.schema(),
@@ -292,6 +290,11 @@ impl ExecutionPlan for PrefilterUnionExec {
                         "PrefilterUnionExec scalar child emitted more than one mask batch",
                     ));
                 }
+                if result.domain == MaskDomain::RowId {
+                    // The intersection with selection below applies the scope in ID space.
+                    return Ok(result.upper);
+                }
+
                 // Restrict to this scope's physical addresses before the reverse
                 // (address -> id) conversion below, which is a per-fragment
                 // row-id-sequence load: a shared index segment can list matches
@@ -302,10 +305,6 @@ impl ExecutionPlan for PrefilterUnionExec {
                     RowAddrMask::AllowList(set) => RowAddrMask::AllowList(set & scope_addresses),
                     RowAddrMask::BlockList(set) => RowAddrMask::BlockList(set & scope_addresses),
                 };
-                // The scalar child (a `ScalarIndexExec`) is always row-address
-                // domain on the wire; this node's own output, and the `missing`
-                // branch below, are pinned to the dataset's row-id domain (see
-                // the struct doc), so convert once here before combining.
                 let result =
                     finalize_to_row_ids(&dataset, IndexExprResult::exact(restricted)).await?;
                 Ok(result.upper)
@@ -332,11 +331,6 @@ impl ExecutionPlan for PrefilterUnionExec {
                 // A complement needs the scope's allow-list to become a finite selection.
                 RowAddrMask::BlockList(_) => scalar.intersect_with(&selection),
             };
-            // The wire format carries no domain bit and this is serialized
-            // immediately below (the in-memory `IndexExprResult` and its
-            // domain tag never escape this function), but tag it accurately
-            // for any future in-memory use: `scalar`/`missing` were both
-            // brought into row-id domain above.
             IndexExprResult::exact(scalar | Arc::unwrap_or_clone(missing))
                 .with_domain(MaskDomain::RowId)
                 .serialize(&coverage, format)

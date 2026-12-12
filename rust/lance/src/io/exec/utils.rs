@@ -47,9 +47,10 @@ use lance_core::utils::futures::{Capacity, SharedStreamExt};
 use lance_core::{ROW_ID, Result};
 use lance_derive::async_trait;
 use lance_index::prefilter::FilterLoader;
-use lance_select::{RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
+use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap, result::IndexExprResult};
 use tracing::Instrument;
 
+use super::prefilter_union::PrefilterUnionExec;
 use super::row_addr_mask::MaskAndLoader;
 use super::scalar_index::{ScalarIndexExec, prefilter_upper_to_row_ids};
 use crate::Dataset;
@@ -329,16 +330,13 @@ impl Drop for SharedPreFilterWaiter {
 // Whether `node` is a `PrefilterUnionExec`, seeing through a single
 // `CoalescePartitionsExec` wrapper (the generic single-partition normalization
 // a caller may apply before handing the node off as a prefilter source).
-// `PrefilterUnionExec`'s own output stays row-id domain regardless of this
-// wrapping; this is the one place that distinction is still recovered by node
-// identity rather than an explicit tag (see `SelectionVectorToPrefilter`).
-pub(crate) fn is_prefilter_union(node: &Arc<dyn ExecutionPlan>) -> bool {
+// Untagged batches from a prefilter union already contain row IDs.
+fn is_prefilter_union(node: &Arc<dyn ExecutionPlan>) -> bool {
     let node = match node.downcast_ref::<CoalescePartitionsExec>() {
         Some(coalesce) => coalesce.input(),
         None => node,
     };
-    node.downcast_ref::<super::prefilter_union::PrefilterUnionExec>()
-        .is_some()
+    node.downcast_ref::<PrefilterUnionExec>().is_some()
 }
 
 fn shared_prefilter_future(
@@ -789,29 +787,21 @@ impl FilterLoader for FilteredRowIdsToPrefilter {
 pub(crate) struct SelectionVectorToPrefilter {
     stream: SendableRecordBatchStream,
     dataset: Arc<Dataset>,
-    // The wire format carries no domain bit, so the producer's identity decides
-    // how to interpret it: `ScalarIndexExec` always emits row-address domain
-    // (needs converting, see below), but `PrefilterUnionExec` already finalizes
-    // its own combined result to row-id domain before serializing (to match its
-    // `missing` branch) — converting its output again would corrupt it, treating
-    // genuine row ids as if they were addresses.
-    already_row_id_domain: bool,
+    is_union: bool,
 }
 
 impl SelectionVectorToPrefilter {
-    pub(crate) fn new(stream: SendableRecordBatchStream, dataset: Arc<Dataset>) -> Self {
-        Self {
-            stream,
+    pub(crate) fn try_new(
+        source: &Arc<dyn ExecutionPlan>,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+        dataset: Arc<Dataset>,
+    ) -> Result<Self> {
+        Ok(Self {
+            stream: source.execute(partition, context)?,
             dataset,
-            already_row_id_domain: false,
-        }
-    }
-
-    /// Mark the source as already row-id domain (a `PrefilterUnionExec`), so
-    /// `load` does not re-finalize it.
-    pub(crate) fn with_already_row_id_domain(mut self, already_row_id_domain: bool) -> Self {
-        self.already_row_id_domain = already_row_id_domain;
-        self
+            is_union: is_prefilter_union(source),
+        })
     }
 }
 
@@ -849,10 +839,9 @@ pub(crate) fn scalar_index_prefilter_loader(
             scalar.prefilter_mask_future(&context),
         )))
     } else {
-        Ok(Box::new(
-            SelectionVectorToPrefilter::new(source.execute(partition, context)?, dataset)
-                .with_already_row_id_domain(is_prefilter_union(source)),
-        ))
+        Ok(Box::new(SelectionVectorToPrefilter::try_new(
+            source, partition, context, dataset,
+        )?))
     }
 }
 
@@ -866,19 +855,26 @@ impl FilterLoader for SelectionVectorToPrefilter {
         // allowed to consider — the `upper` bound of the index expression
         // result. Rows outside the upper bound are guaranteed not to match,
         // so the vector search can skip them.
-        //
-        // Use deserialize() here (rather than indexing "upper" directly) to
-        // support both the TwoMask and the legacy ThreeVariant wire formats
-        // that ScalarIndexExec may emit.
-        let (result, fragments_covered) = IndexExprResult::deserialize(&batch)?;
-        // Vector/PQ indices are keyed by stable row id (trained with
-        // `.with_row_id()`), so convert here before this mask is matched
-        // against those ids — unless the source already did so (see
-        // `already_row_id_domain`).
-        let upper = if self.already_row_id_domain {
-            result.upper
+        let legacy_domain = if self.is_union {
+            MaskDomain::RowId
         } else {
-            prefilter_upper_to_row_ids(&self.dataset, result.upper, &fragments_covered).await?
+            MaskDomain::RowAddress
+        };
+        let (result, covered) =
+            IndexExprResult::deserialize_with_legacy_domain(&batch, legacy_domain)?;
+        let upper = match result.domain {
+            MaskDomain::RowAddress => {
+                prefilter_upper_to_row_ids(&self.dataset, result.upper, &covered).await?
+            }
+            // Unions already applied their scope. For other ID sources the
+            // high bits of a stable ID cannot tell us which fragment owns it.
+            MaskDomain::RowId
+                if !self.is_union && covered != *self.dataset.table_state.fragment_bitmap =>
+            {
+                let selection = PrefilterUnionExec::selection(self.dataset, covered).await?;
+                result.upper.intersect_with(&selection)
+            }
+            MaskDomain::RowId => result.upper,
         };
         Ok(Arc::new(upper))
     }
@@ -1832,7 +1828,9 @@ mod tests {
     };
     use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps, result::IndexExprResult};
+    use lance_select::{
+        MaskDomain, RowAddrMask, RowAddrTreeMap, RowSetOps, result::IndexExprResult,
+    };
     use lance_table::io::deletion::relative_deletion_file_path;
     use roaring::RoaringBitmap;
     use rstest::rstest;
@@ -2105,6 +2103,49 @@ mod tests {
         ] {
             assert!(collected.sum_by_name(name).unwrap().as_usize() > 0);
         }
+    }
+
+    #[tokio::test]
+    async fn anonymous_prefilter_keeps_stable_row_ids() {
+        let rows = record_batch!(("id", Int64, [0, 1, 2, 3])).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // ID 3 belongs to fragment 1. Reading it as an address in fragment 0
+        // would discard it when restricting the search to the second fragment.
+        let ids = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 3]));
+        let batch = IndexExprResult::exact(ids)
+            .with_domain(MaskDomain::RowId)
+            .serialize(
+                &[1].into_iter().collect(),
+                IndexExprResultWireFormat::TwoMask,
+            )
+            .unwrap();
+        let source: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(batch));
+        let actual = scalar_index_prefilter_loader(
+            &source,
+            0,
+            Arc::new(TaskContext::default()),
+            Arc::new(dataset),
+        )
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *actual,
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([3]))
+        );
     }
 
     #[rstest]
