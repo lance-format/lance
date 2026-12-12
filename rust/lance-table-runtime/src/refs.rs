@@ -724,6 +724,9 @@ impl BranchUpdate {
                     ObjectStoreError::Precondition { .. } | ObjectStoreError::NotFound { .. } => {
                         branch_conflict(branch)
                     }
+                    ObjectStoreError::NotSupported { source } => {
+                        Error::not_supported_source(source)
+                    }
                     error => error.into(),
                 }),
             Self::Overwrite(path) => store.put(&path, &bytes).await.map(|_| ()),
@@ -950,11 +953,8 @@ impl Branches<'_> {
     }
 
     /// Read the branch contents together with an update handle bound to that
-    /// read, mirroring the tag path: on unix local stores the mutation is
-    /// file-locked; on stores with an e-tag mutation backend the write is
-    /// conditional on the read version, so a stale writer fails instead of
-    /// silently overwriting a concurrent update (or resurrecting a deleted
-    /// branch file). Stores with neither keep the plain read-then-put.
+    /// read. Native Unix stores use inode locking. Conditional object stores
+    /// bind replacement to the observed ETag or generation.
     async fn read_for_update(&self, branch: &str) -> Result<(BranchContents, BranchUpdate)> {
         check_valid_branch(branch)?;
 
@@ -970,14 +970,19 @@ impl Branches<'_> {
             let current = parse_ref_json(&path, &local.read_all().await?)?;
             return Ok((current, BranchUpdate::Local(local)));
         }
-        let snapshot = store
-            .read_for_update(&path)
-            .await
-            .map_err(|error| match error {
-                ObjectStoreError::NotFound { .. } => branch_not_found(branch),
-                ObjectStoreError::Precondition { .. } => branch_conflict(branch),
-                error => error.into(),
-            })?;
+        let map_read_error = |error| match error {
+            ObjectStoreError::NotFound { .. } => branch_not_found(branch),
+            ObjectStoreError::Precondition { .. } => branch_conflict(branch),
+            error => error.into(),
+        };
+        let snapshot = match store.read_for_update(&path).await.map_err(map_read_error)? {
+            Some(snapshot) => Some(snapshot),
+            // Native GCS and Azure support generation checks on a single PUT.
+            None => store
+                .read_for_generation_update(&path)
+                .await
+                .map_err(map_read_error)?,
+        };
         if let Some((bytes, version)) = snapshot {
             let current = parse_ref_json(&path, &bytes)?;
             return Ok((current, BranchUpdate::Conditional { path, version }));
@@ -2342,8 +2347,17 @@ pub fn ensure_clone_source_attached(version: u64) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
     use lance_table::io::commit::ConditionalPutCommitHandler;
     use rstest::rstest;
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    use wiremock::{
+        Mock, MockServer, Request, ResponseTemplate,
+        matchers::{header, method},
+    };
 
     #[rstest]
     #[case::replace_metadata(false)]
@@ -3240,5 +3254,122 @@ mod tests {
             assert_eq!(current.manifest_size, 12);
             assert_eq!(current.metadata, metadata);
         }
+    }
+
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    #[rstest]
+    #[cfg_attr(
+        feature = "gcp",
+        case::gcs("gs://bucket/table", "x-goog-if-generation-match", "17")
+    )]
+    #[cfg_attr(
+        feature = "azure",
+        case::azure("az://container/table", "if-match", "\"write-17\"")
+    )]
+    #[tokio::test]
+    async fn test_stale_branch_update_after_cloud_delete(
+        #[case] uri: &str,
+        #[case] condition: &str,
+        #[case] validator: &str,
+    ) {
+        let server = MockServer::start().await;
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("google_base_url".into(), server.uri()),
+                    ("google_storage_token".into(), "token".into()),
+                    ("azure_storage_account_name".into(), "account".into()),
+                    ("azure_storage_endpoint".into(), server.uri()),
+                    ("azure_skip_signature".into(), "true".into()),
+                    ("allow_http".into(), "true".into()),
+                    ("use_opendal".into(), "false".into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let (store, base) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            uri,
+            &params,
+        )
+        .await
+        .unwrap();
+        let root = BranchLocation {
+            path: base,
+            uri: uri.to_string(),
+            branch: None,
+        };
+        let refs = Refs::new(
+            store.clone(),
+            Arc::new(ConditionalPutCommitHandler),
+            root.clone(),
+        );
+        let branches = refs.branches();
+        let branch_file = branches.contents_path(&root.path, "dev");
+        let contents = serde_json::to_vec(&BranchContents {
+            parent_branch: None,
+            identifier: BranchIdentifier::main(),
+            parent_version: 1,
+            create_at: 0,
+            manifest_size: 12,
+            metadata: HashMap::new(),
+        })
+        .unwrap();
+
+        let metadata = ResponseTemplate::new(200)
+            .insert_header("last-modified", "Tue, 05 Nov 2024 15:01:15 GMT")
+            .insert_header("etag", "\"write-17\"")
+            .insert_header("x-goog-generation", "17");
+        let exists = Arc::new(AtomicBool::new(true));
+        let head_exists = exists.clone();
+        let head = metadata
+            .clone()
+            .insert_header("content-length", contents.len().to_string());
+        Mock::given(method("HEAD"))
+            .respond_with(move |_: &Request| {
+                if head_exists.load(AtomicOrdering::Relaxed) {
+                    head.clone()
+                } else {
+                    ResponseTemplate::new(404)
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(metadata.set_body_bytes(contents))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(header(condition, validator))
+            .respond_with(ResponseTemplate::new(412))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let put_exists = exists.clone();
+        Mock::given(method("PUT"))
+            .respond_with(move |_: &Request| {
+                put_exists.store(true, AtomicOrdering::Relaxed);
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"write-18\"")
+                    .insert_header("x-goog-generation", "18")
+            })
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let (mut stale, update) = branches.read_for_update("dev").await.unwrap();
+        // Model a peer removing the object after we captured its generation.
+        exists.store(false, AtomicOrdering::Relaxed);
+        assert!(!store.exists(&branch_file).await.unwrap());
+
+        stale.metadata = HashMap::from([("owner".to_string(), "stale".to_string())]);
+        let result = update.write(&store, "dev", &stale).await;
+        assert!(
+            matches!(&result, Err(Error::RefConflict { .. })),
+            "{result:?}"
+        );
+        assert!(result.unwrap_err().to_string().contains("dev"));
+        assert!(!store.exists(&branch_file).await.unwrap());
     }
 }
