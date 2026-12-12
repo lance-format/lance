@@ -70,6 +70,7 @@ use std::ptr::NonNull;
 pub(crate) mod arrow;
 pub(crate) mod bitmap;
 pub(crate) mod blob;
+pub(crate) mod cancel;
 #[cfg(feature = "datagen")]
 pub(crate) mod datagen;
 pub(crate) mod dataset;
@@ -280,7 +281,14 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     set_log_file_target(&mut log_builder);
     init_logging(log_builder);
 
+    cancel::init(py)?;
     m.add_class::<FFILanceTableProvider>()?;
+    m.add_class::<cancel::PyCancelToken>()?;
+    m.add(
+        "QueryCancelledError",
+        py.get_type::<cancel::QueryCancelledError>(),
+    )?;
+    m.add_wrapped(wrap_pyfunction!(cancel::_bound_cancel_tokens))?;
     m.add_class::<Scanner>()?;
     m.add_class::<Dataset>()?;
     m.add_class::<dataset::PyTagSnapshot>()?;
