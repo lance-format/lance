@@ -173,6 +173,28 @@ def test_interrupted_cache_fill_restarts(tmp_path, cache_location, monkeypatch):
     assert list(cache_base.iterdir()) == []
 
 
+def test_coalesce_projected_batches_across_fragments(tmp_path):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("score", pa.int32(), metadata={"unit": "points"}),
+        ],
+        metadata={"source": "scores"},
+    )
+    table = pa.Table.from_pydict(
+        {"id": range(6), "score": [5, None, 3, 2, None, 1]}, schema=schema
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    columns = ["score", "id"]
+    loader = LanceDataset(ds, batch_size=4, columns=columns, to_tensor_fn=None)
+
+    batches = list(loader)
+    assert [batch.num_rows for batch in batches] == [4, 2]
+    assert pa.Table.from_batches(batches).equals(
+        table.select(columns), check_metadata=True
+    )
+
+
 def test_empty_cache_replays():
     class EmptyStream:
         def __init__(self):

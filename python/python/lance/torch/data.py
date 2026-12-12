@@ -234,10 +234,7 @@ class TensorDataset(torch.utils.data.Dataset):
 
 def concat_batches(bs):
     return pa.RecordBatch.from_arrays(
-        [
-            pa.concat_arrays([b.columns[i] for b in bs])
-            for i in range(bs[0].num_columns)
-        ],
+        [pa.concat_arrays([b.column(i) for b in bs]) for i in range(bs[0].num_columns)],
         schema=bs[0].schema,
     )
 
