@@ -990,6 +990,84 @@ pub async fn open_scalar_index(
     .await
 }
 
+struct PreparedScalarOpen {
+    index_cache: lance_core::cache::LanceCache,
+    frag_reuse_index: Option<Arc<dyn lance_index::scalar::RowIdRemapper>>,
+    batch_remapping: Option<Arc<dyn lance_index::scalar::BatchRowIdRemapper>>,
+}
+
+fn scalar_index_cache(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    resolved: &Option<(Uuid, ResolvedRemapping)>,
+) -> lance_core::cache::LanceCache {
+    let cache_id = super::frag_reuse::fri_cache_id(resolved);
+    let index_cache =
+        super::frag_reuse::scoped_index_cache(dataset, resolved).for_index(&index.uuid, cache_id);
+    match super::local_fragment_aliases::alias_cache_namespace(index) {
+        Some(namespace) => index_cache.with_key_prefix(&namespace),
+        None => index_cache,
+    }
+}
+
+fn prepare_scalar_open_state(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    resolved: &Option<(Uuid, ResolvedRemapping)>,
+    plugin: &dyn ScalarIndexPlugin,
+) -> Result<PreparedScalarOpen> {
+    let index_cache = scalar_index_cache(dataset, index, resolved);
+    let (frag_reuse_index, batch_remapping) =
+        match resolved.as_ref().map(|(_, remapping)| remapping) {
+            Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
+            // An untouched segment on a tagged dataset loads the original way,
+            // with no remapper; every plugin (including legacy-API-only ones)
+            // supports this.
+            Some(ResolvedRemapping::V1Identity) => (None, None),
+            Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
+            None => (None, None),
+        };
+    if !index.local_fragment_aliases.is_empty() {
+        if index.index_details.is_none() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores provisional fragment ids and has no index details",
+                index.uuid
+            )));
+        }
+        if !plugin.supports_batch_row_id_remapping() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores provisional fragment ids, which {} indices do not support",
+                index.uuid,
+                plugin.name()
+            )));
+        }
+        if dataset.manifest.uses_stable_row_ids() && !index.results_are_row_addrs() {
+            return Err(Error::not_supported(format!(
+                "Index segment {} stores logical row ids, and provisional fragment ids cannot retarget those",
+                index.uuid
+            )));
+        }
+    }
+    let (frag_reuse_index, batch_remapping) = match batch_remapping {
+        Some(batch_remapping) => (
+            None,
+            Some(super::local_fragment_aliases::compose_batch_remapper(
+                index,
+                batch_remapping,
+            )),
+        ),
+        None => (
+            super::local_fragment_aliases::LocalFragmentRemapper::compose(index, frag_reuse_index),
+            None,
+        ),
+    };
+    Ok(PreparedScalarOpen {
+        index_cache,
+        frag_reuse_index,
+        batch_remapping,
+    })
+}
+
 /// [`open_scalar_index`] for a segment the manifest does not list (a staged
 /// build being merged): `staged` is its translation plan from
 /// [`super::frag_reuse::plan_staged_segments`]. With `None` the segment is
@@ -1080,19 +1158,11 @@ async fn load_scalar_index(
     }
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(index_details.as_ref())?;
 
-    let cache_id = super::frag_reuse::fri_cache_id(&resolved);
-    let index_cache =
-        super::frag_reuse::scoped_index_cache(dataset, &resolved).for_index(&index.uuid, cache_id);
-    let (frag_reuse_index, batch_remapping) =
-        match resolved.as_ref().map(|(_, remapping)| remapping) {
-            Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
-            // An untouched segment on a tagged dataset loads the original way,
-            // with no remapper; every plugin (including legacy-API-only ones)
-            // supports this.
-            Some(ResolvedRemapping::V1Identity) => (None, None),
-            Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
-            None => (None, None),
-        };
+    let PreparedScalarOpen {
+        index_cache,
+        frag_reuse_index,
+        batch_remapping,
+    } = prepare_scalar_open_state(dataset, index, &resolved, plugin)?;
 
     // Runs only on a cold miss, and at most once even under concurrent opens
     // (the plugin coalesces). The compat check lives here because a warm hit was
@@ -1278,19 +1348,18 @@ pub async fn open_inverted_index_partitions(
     .await?;
 
     let index_store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, &index).await?);
-    let cache_id = super::frag_reuse::fri_cache_id(&resolved);
-    let segment_cache =
-        super::frag_reuse::scoped_index_cache(dataset, &resolved).for_index(&index.uuid, cache_id);
+    let PreparedScalarOpen {
+        index_cache: segment_cache,
+        frag_reuse_index,
+        batch_remapping,
+    } = prepare_scalar_open_state(
+        dataset,
+        &index,
+        &resolved,
+        &lance_index::scalar::inverted::InvertedIndexPlugin,
+    )?;
     let scoped_container_cache =
         segment_cache.with_key_prefix(&partition_scope_cache_prefix(&sorted_ids));
-
-    let (frag_reuse_index, batch_remapping) =
-        match resolved.as_ref().map(|(_, remapping)| remapping) {
-            Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
-            Some(ResolvedRemapping::V1Identity) => (None, None),
-            Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
-            None => (None, None),
-        };
 
     let index_uuid = index.uuid;
     let index_version = u32::try_from(index.index_version).unwrap_or(0);
@@ -1364,9 +1433,7 @@ pub(crate) async fn cached_scalar_index_container(
     let resolved = super::frag_reuse::open_row_id_remapping(dataset, index, &NoOpMetricsCollector)
         .await
         .ok()?;
-    let cache_id = super::frag_reuse::fri_cache_id(&resolved);
-    let index_cache =
-        super::frag_reuse::scoped_index_cache(dataset, &resolved).for_index(uuid, cache_id);
+    let index_cache = scalar_index_cache(dataset, index, &resolved);
     index_cache
         .get_unsized_with_key(&ScalarIndexCacheKey)
         .await
@@ -1711,6 +1778,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

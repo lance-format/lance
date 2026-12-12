@@ -27,6 +27,8 @@ use crate::io::exec::table_identifier::{
     open_dataset_from_table_identifier, resolve_dataset,
     table_identifier_from_dataset_with_manifest,
 };
+#[cfg(feature = "aws")]
+use crate::session::Session;
 use crate::session::caches::ManifestTransactionKey;
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
@@ -1973,6 +1975,108 @@ async fn test_concurrent_tag_creation_conflict() {
     );
 }
 
+#[rstest]
+#[case::shared_memory(true)]
+#[case::filesystem(false)]
+#[tokio::test]
+async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
+    let temp = TempDir::default();
+    let uri = if shared_memory {
+        format!("shared-memory://release-{}/table", uuid::Uuid::new_v4())
+    } else {
+        temp.path_str()
+    };
+    let mut publisher = Dataset::write(id_rows(0, 3), uri.as_str(), None)
+        .await
+        .unwrap();
+    publisher.delete("id = 2").await.unwrap();
+    publisher.delete("id = 1").await.unwrap();
+    let peer = Dataset::open(&uri).await.unwrap();
+    let tags = publisher.tags();
+    tags.create("release", 1).await.unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let local_supported = supports_tag_race_fixture(&std::fs::File::open(temp.std_path()).unwrap());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let local_supported = false;
+    let stale = match tags.observe("release").await {
+        Err(Error::NotSupported { .. }) if !shared_memory && !local_supported => return,
+        result => result.unwrap(),
+    };
+    assert_eq!(stale.contents().version, 1);
+    peer.tags()
+        .observe("release")
+        .await
+        .unwrap()
+        .update(3)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale.update(2).await,
+        Err(Error::RefConflict { .. })
+    ));
+    let current = Dataset::open(&uri)
+        .await
+        .unwrap()
+        .checkout_version("release")
+        .await
+        .unwrap();
+    assert_eq!(current.count_rows(None).await.unwrap(), 1);
+    tags.observe("release")
+        .await
+        .unwrap()
+        .update(1)
+        .await
+        .unwrap();
+    assert_eq!(
+        peer.checkout_version("release")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        3
+    );
+
+    for change in ["retarget", "metadata", "delete", "recreate"] {
+        let observed = tags.observe("release").await.unwrap();
+        match change {
+            "retarget" => {
+                peer.tags().update("release", 2).await.unwrap();
+                peer.tags().update("release", 1).await.unwrap();
+            }
+            "metadata" => {
+                peer.tags()
+                    .replace_metadata("release", HashMap::from([("owner".into(), "team".into())]))
+                    .await
+                    .unwrap();
+                peer.tags()
+                    .replace_metadata("release", HashMap::new())
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                peer.tags().delete("release").await.unwrap();
+                if change == "recreate" {
+                    peer.tags().create("release", 1).await.unwrap();
+                }
+            }
+        }
+        assert!(
+            matches!(observed.update(3).await, Err(Error::RefConflict { .. })),
+            "{change}"
+        );
+        if change == "delete" {
+            assert!(matches!(
+                peer.tags().get("release").await,
+                Err(Error::RefNotFound { .. })
+            ));
+            tags.create("release", 1).await.unwrap();
+        } else {
+            assert_eq!(peer.tags().get_version("release").await.unwrap(), 1);
+        }
+    }
+}
+
 /// A tag on an old version must not stop auto cleanup: the tagged version stays
 /// and the untagged ones are still removed.
 #[tokio::test]
@@ -2680,7 +2784,17 @@ async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
     });
     let error = leaf_reader.clone().load().await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(error.to_string().contains("base_store_params"), "{error}");
+    let message = error.to_string();
+    for hint in [
+        "is outside dataset",
+        "; authorize its prefix with base_store_params",
+        "Starting in Lance v16",
+        "including shallow clone sources",
+        "table root URI with a branch selector",
+        "For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters",
+    ] {
+        assert!(message.contains(hint), "missing {hint:?} in {error}");
+    }
     let inherited =
         lance_table::format::pb::Manifest::from(branch.manifest.as_ref()).encode_to_vec();
     let error = leaf_reader
@@ -4585,7 +4699,7 @@ async fn test_create_branch_name_storage_limits(
 }
 
 #[derive(Debug)]
-struct FixedMemoryStoreProvider(Arc<ObjectStore>);
+pub(super) struct FixedMemoryStoreProvider(pub(super) Arc<ObjectStore>);
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for FixedMemoryStoreProvider {
@@ -4701,6 +4815,96 @@ async fn test_existing_branch_above_creation_limit(
             .is_empty()
     );
     assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn test_opendal_hierarchical_branch_lifecycle() {
+    let store = Arc::new(ObjectStore::opendal_memory_for_test());
+    let session = Arc::new(Session::default());
+    session
+        .store_registry()
+        .insert("memory", Arc::new(FixedMemoryStoreProvider(store.clone())));
+    let uri = "memory:///table";
+    let mut main = Dataset::write(
+        id_rows(0, 2),
+        uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            store_params: Some(ObjectStoreParams {
+                object_store_wrapper: Some(Arc::new(
+                    lance_io::utils::tracking_store::IOTracker::default(),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // OpenDAL 0.60 stored this registration under nested physical parts. Seed
+    // that key directly, independently of the new branch reservation code.
+    let parent = "features/nested";
+    let parent_ref = Path::from("table/_refs/branches/features/nested.json");
+    let manifest_size = store.size(&main.manifest_location().path).await.unwrap();
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "parentBranch": null,
+        "parentVersion": 1,
+        "createAt": 1470000000,
+        "manifestSize": manifest_size,
+    }))
+    .unwrap();
+    store.put(&parent_ref, &bytes).await.unwrap();
+    clone_branch_tree(&main, parent).await;
+
+    let mut opened = DatasetBuilder::from_uri(uri)
+        .with_session(session)
+        .with_branch(parent, None)
+        .load()
+        .await
+        .unwrap();
+    let expected = main.scan().try_into_batch().await.unwrap();
+    assert_eq!(opened.scan().try_into_batch().await.unwrap(), expected);
+    assert_eq!(
+        main.checkout_branch(parent)
+            .await
+            .unwrap()
+            .manifest()
+            .branch
+            .as_deref(),
+        Some(parent)
+    );
+    let registered = main.list_branches().await.unwrap();
+    let parent_identifier = registered[parent].identifier.clone();
+    let metadata = HashMap::from([("owner".into(), "features".into())]);
+    main.branches()
+        .replace_metadata(parent, metadata.clone())
+        .await
+        .unwrap();
+    let registered_parent = main.branches().get(parent).await.unwrap();
+    assert_eq!(registered_parent.metadata, metadata);
+    assert_eq!(registered_parent.identifier, parent_identifier);
+
+    let child = opened.create_branch("child", 1, None).await.unwrap();
+    assert_eq!(
+        main.branches()
+            .get("child")
+            .await
+            .unwrap()
+            .parent_branch
+            .as_deref(),
+        Some(parent)
+    );
+    assert_eq!(child.scan().try_into_batch().await.unwrap(), expected);
+    let error = main.create_branch(parent, 1, None).await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+
+    main.delete_branch("child").await.unwrap();
+    main.delete_branch(parent).await.unwrap();
+    assert!(!store.exists(&parent_ref).await.unwrap());
+    assert!(main.list_branches().await.unwrap().is_empty());
+    assert_eq!(main.scan().try_into_batch().await.unwrap(), expected);
 }
 
 #[tokio::test]
@@ -7857,6 +8061,19 @@ fn move_fixture_directory(from: &std::path::Path, to: &std::path::Path) {
 
 // Simulate a branch created before the new name validation.
 async fn create_branch_before_name_check(source: &Dataset, branch: &str) {
+    source
+        .branches()
+        .create(
+            branch,
+            source.version().version,
+            source.manifest.branch.as_deref(),
+        )
+        .await
+        .unwrap();
+    clone_branch_tree(source, branch).await;
+}
+
+async fn clone_branch_tree(source: &Dataset, branch: &str) {
     let version = source.version().version;
     let source_branch = source.manifest.branch.clone();
     let source_location = source
@@ -7871,11 +8088,6 @@ async fn create_branch_before_name_check(source: &Dataset, branch: &str) {
         ref_path: source_location.uri,
         branch_name: Some(branch.to_string()),
     };
-    source
-        .branches()
-        .create(branch, version, source_branch.as_deref())
-        .await
-        .unwrap();
     CommitBuilder::new(location.uri.as_str())
         .with_store_params(
             source

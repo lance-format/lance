@@ -62,7 +62,7 @@ use super::matches::{
 };
 use super::query_tokens::{
     TokenizedCompoundQuery, fmt_tokenized_compound_query, tokenize_compound_query,
-    tokenize_cross_column_compound_query, tokenizer_for_match_query,
+    tokenize_cross_column_compound_query,
 };
 use super::segments::{
     cutoff_tie_unresolved, exhaustive_limit, finalize_row_addrs_and_scores,
@@ -851,7 +851,10 @@ impl ExecutionPlan for HybridCompoundQueryExec {
         let residual_input = self.residual_input.clone();
         let indexed_input = self.indexed_input.clone();
         let metrics_set = self.metrics.clone();
-        let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            FtsIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let schema = self.schema();
 
         let stream = stream::once(async move {
@@ -1350,7 +1353,10 @@ impl ExecutionPlan for CompoundQueryExec {
         let segment_selection = self.segment_selection.clone();
         let external_mask = self.external_mask.clone();
         let metrics_set = self.metrics.clone();
-        let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            FtsIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
 
         let stream = stream::once(async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
@@ -1561,7 +1567,7 @@ impl ExecutionPlan for CompoundQueryExec {
                         ))
                     })?;
                     let mut tokenizer =
-                        tokenizer_for_match_query(first_index.as_ref(), match_query.fuzziness);
+                        first_index.tokenizer_for_match_query(match_query.fuzziness);
                     let tokens = try_collect_query_tokens(&match_query.terms, &mut tokenizer)?;
                     let scorer_start = std::time::Instant::now();
                     let prepared = Arc::new(
@@ -2185,7 +2191,10 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
         let columns = self.columns.clone();
         let external_mask = self.external_mask.clone();
         let metrics_set = self.metrics.clone();
-        let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            FtsIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
 
         let stream = stream::once(async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
@@ -2598,7 +2607,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut tok_exact = tokenizer_for_match_query(&indices[0], exact_leaf.fuzziness);
+        let mut tok_exact = indices[0].tokenizer_for_match_query(exact_leaf.fuzziness);
         let exact_tokens = try_collect_query_tokens(&exact_leaf.terms, &mut tok_exact).unwrap();
         let exact_params = MatchQueryExec::effective_params(&exact_leaf, params.clone());
         let prepared_exact = Arc::new(
@@ -2607,7 +2616,7 @@ mod tests {
                 .unwrap(),
         );
 
-        let mut tok_fuzzy = tokenizer_for_match_query(&indices[0], fuzzy_leaf.fuzziness);
+        let mut tok_fuzzy = indices[0].tokenizer_for_match_query(fuzzy_leaf.fuzziness);
         let fuzzy_tokens = try_collect_query_tokens(&fuzzy_leaf.terms, &mut tok_fuzzy).unwrap();
         let fuzzy_params = MatchQueryExec::effective_params(&fuzzy_leaf, params.clone());
         let prepared_fuzzy = Arc::new(

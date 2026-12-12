@@ -400,6 +400,7 @@ impl From<AimdThrottleConfig> for ThrottleDefaults {
 
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 impl ThrottleDefaults {
+    #[cfg(any(test, feature = "aws"))]
     pub(crate) fn with_read_burst_capacity(self, read_burst_capacity: u32) -> Self {
         Self {
             read_burst_capacity: Some(read_burst_capacity),
@@ -823,7 +824,7 @@ impl<C> AimdHttpConnector<C> {
 
 /// The caller's connector from [`ObjectStoreParams::http_connector`], or object_store's default.
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Transport(Arc<dyn HttpConnector>);
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
@@ -905,6 +906,12 @@ struct AimdHttpService {
     write: Option<Arc<OperationThrottle>>,
     delete: Option<Arc<OperationThrottle>>,
 }
+
+/// The cloud SDK clones request extensions when retrying a single conditional PUT.
+/// A second attempt could report a conflict against our own successful write.
+#[cfg(any(feature = "gcp", feature = "azure"))]
+#[derive(Clone, Default)]
+pub(super) struct GenerationPut(Arc<std::sync::atomic::AtomicBool>);
 
 /// Whether the request completes a multipart upload.
 ///
@@ -1133,6 +1140,15 @@ impl AimdHttpService {
 #[async_trait]
 impl HttpService for AimdHttpService {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        #[cfg(any(feature = "gcp", feature = "azure"))]
+        if let Some(attempted) = request.extensions().get::<GenerationPut>()
+            && attempted.0.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(HttpError::new(
+                HttpErrorKind::Unknown,
+                std::io::Error::other("outcome of the previous conditional PUT is unknown"),
+            ));
+        }
         if let Some(delete) = self.delete.as_ref().filter(|_| is_delete_request(&request)) {
             // The cloud client owns retry and bulk response handling. Each HTTP
             // attempt draws one token, including retries of a bulk request.
@@ -1477,6 +1493,12 @@ impl ObjectStore for AimdThrottledStore {
         opts: PutOptions,
     ) -> OSResult<PutResult> {
         let max_retries = self.write.max_retries;
+        #[cfg(any(feature = "gcp", feature = "azure"))]
+        let max_retries = if opts.extensions.get::<GenerationPut>().is_some() {
+            0
+        } else {
+            max_retries
+        };
         #[cfg(feature = "aws")]
         let max_retries = if opts
             .extensions

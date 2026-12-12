@@ -524,6 +524,9 @@ impl PageEncoding {
     }
 }
 
+#[doc(hidden)]
+pub use crate::encodings::logical::primitive::bounded_count::bounded_page_decode_bytes;
+
 /// Metadata describing a page in a file
 ///
 /// This is typically created by reading the metadata section of a Lance file
@@ -1615,6 +1618,7 @@ impl DecodeBatchScheduler {
         mut schedule_action: impl FnMut(Result<DecoderMessage>) -> bool,
     ) {
         let root_scheduler = self.root_scheduler.as_structural();
+        let io = io.with_cloud_burst_coalescing().unwrap_or(io);
         let mut context = SchedulerContext::new(io, self.cache.clone());
         let maybe_root_job = root_scheduler.schedule_ranges(ranges, filter);
         if let Err(schedule_ranges_err) = maybe_root_job {
@@ -3189,6 +3193,7 @@ fn schedule_structural_ranges(
     cache: Arc<LanceCache>,
     mut schedule_action: impl FnMut(Result<DecoderMessage>) -> bool,
 ) {
+    let io = io.with_cloud_burst_coalescing().unwrap_or(io);
     let mut context = SchedulerContext::new(io, cache);
     let maybe_root_job = root_scheduler.schedule_ranges(ranges, filter);
     if let Err(schedule_ranges_err) = maybe_root_job {
@@ -4374,6 +4379,10 @@ impl EncodingsIo for RequestBatch {
         planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
     ) -> Option<Arc<dyn EncodingsIo>> {
         self.shared.inner.with_request_planner(planner)
+    }
+
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.shared.inner.with_cloud_burst_coalescing()
     }
 
     fn io_buffer_size(&self) -> Option<u64> {
@@ -7811,5 +7820,129 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_structural_schedule_opts_in_burst_coalescing_only_for_data_reads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct TrackingBurstIo {
+            burst_enabled: bool,
+            saw_baseline_read: Arc<AtomicBool>,
+            saw_burst_read: Arc<AtomicBool>,
+        }
+
+        impl crate::EncodingsIo for TrackingBurstIo {
+            fn submit_request(
+                &self,
+                ranges: Vec<Range<u64>>,
+                _priority: u64,
+            ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+                if self.burst_enabled {
+                    self.saw_burst_read.store(true, Ordering::SeqCst);
+                } else {
+                    self.saw_baseline_read.store(true, Ordering::SeqCst);
+                }
+                let out = ranges
+                    .into_iter()
+                    .map(|r| Bytes::from(vec![0u8; (r.end - r.start) as usize]))
+                    .collect();
+                std::future::ready(Ok(out)).boxed()
+            }
+
+            fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn crate::EncodingsIo>> {
+                Some(Arc::new(Self {
+                    burst_enabled: true,
+                    saw_baseline_read: self.saw_baseline_read.clone(),
+                    saw_burst_read: self.saw_burst_read.clone(),
+                }))
+            }
+        }
+
+        #[derive(Debug)]
+        struct RecordingFieldScheduler;
+
+        struct RecordingJob<'a> {
+            _marker: std::marker::PhantomData<&'a ()>,
+            pending: Option<BoxFuture<'static, Result<Vec<Bytes>>>>,
+        }
+
+        impl std::fmt::Debug for RecordingJob<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("RecordingJob").finish()
+            }
+        }
+
+        impl super::StructuralSchedulingJob for RecordingJob<'_> {
+            fn schedule_next(
+                &mut self,
+                context: &mut super::SchedulerContext,
+            ) -> Result<Vec<super::ScheduledScanLine>> {
+                if self.pending.is_some() {
+                    return Ok(Vec::new());
+                }
+                self.pending = Some(context.io().submit_request(vec![0..16], 0));
+                Ok(Vec::new())
+            }
+        }
+
+        impl super::StructuralFieldScheduler for RecordingFieldScheduler {
+            fn initialize<'a>(
+                &'a mut self,
+                _requested_ranges: Option<&'a [Range<u64>]>,
+                _filter: &'a super::FilterExpression,
+                context: &'a super::SchedulerContext,
+            ) -> BoxFuture<'a, Result<()>> {
+                async move {
+                    let fut = context.io().submit_request(vec![0..16], 0);
+                    context.flush_io();
+                    let _ = fut.await?;
+                    Ok(())
+                }
+                .boxed()
+            }
+
+            fn schedule_ranges<'a>(
+                &'a self,
+                _ranges: &[Range<u64>],
+                _filter: &super::FilterExpression,
+            ) -> Result<Box<dyn super::StructuralSchedulingJob + 'a>> {
+                Ok(Box::new(RecordingJob {
+                    _marker: std::marker::PhantomData,
+                    pending: None,
+                }))
+            }
+        }
+
+        let saw_baseline_read = Arc::new(AtomicBool::new(false));
+        let saw_burst_read = Arc::new(AtomicBool::new(false));
+        let io: Arc<dyn crate::EncodingsIo> = Arc::new(TrackingBurstIo {
+            burst_enabled: false,
+            saw_baseline_read: saw_baseline_read.clone(),
+            saw_burst_read: saw_burst_read.clone(),
+        });
+        let cache = Arc::new(LanceCache::no_cache());
+
+        // Initialization path uses plain baseline I/O (never enables burst coalescing).
+        let mut scheduler = RecordingFieldScheduler;
+        let init_ctx = super::SchedulerContext::new(io.clone(), cache.clone());
+        scheduler
+            .initialize(None, &super::FilterExpression::no_filter(), &init_ctx)
+            .await
+            .unwrap();
+        assert!(saw_baseline_read.load(Ordering::SeqCst));
+        assert!(!saw_burst_read.load(Ordering::SeqCst));
+
+        // Data scheduling via schedule_structural_ranges opts in to burst coalescing.
+        super::schedule_structural_ranges(
+            &scheduler,
+            &[0..1],
+            &super::FilterExpression::no_filter(),
+            io,
+            cache,
+            |_| true,
+        );
+        assert!(saw_burst_read.load(Ordering::SeqCst));
     }
 }

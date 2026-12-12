@@ -116,6 +116,9 @@ class KMeans:
             LOGGER.debug("KMeans centroids already initialized")
             return
 
+        if self.init != "random":
+            raise ValueError(f"Unsupported init={self.init!r}, expected 'random'")
+
         is_numpy = _check_for_numpy(data) and isinstance(data, np.ndarray)
         if is_numpy or (_check_for_torch(data) and isinstance(data, torch.Tensor)):
             # Use the seed when given; otherwise keep the global NumPy generator.

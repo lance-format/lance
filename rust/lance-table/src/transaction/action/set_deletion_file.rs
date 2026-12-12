@@ -73,8 +73,7 @@ impl SetDeletionFile {
         data_change: bool,
     ) -> Result<Self> {
         deletion_file.validate_location()?;
-        if fragment.local().is_some() && deletion_file.path.is_none() && !deletion_file.is_inline()
-        {
+        if fragment.local().is_some() && deletion_file.uses_derived_path() {
             return Err(Error::invalid_input(format!(
                 "SetDeletionFile for {} cannot use a derived path; a deletion file on a \
                  minted fragment must set an explicit path or inline vector",

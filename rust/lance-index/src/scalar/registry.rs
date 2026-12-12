@@ -291,6 +291,25 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// The latest minor version this plugin writes for an index at
+    /// `index_version` with these details, or `None` if it no longer writes
+    /// that version.
+    ///
+    /// Raise it with every reader-compatible change to the layout written at
+    /// that version, so that segments written before the change are reported
+    /// as behind and rebuilt by an upgrade, which keeps their version. A
+    /// segment at a version answered `None` is never behind: an upgrade could
+    /// not rebuild it without changing its version. This method must not read
+    /// index files.
+    ///
+    /// Required, so that adding an index type is a decision about its minor
+    /// version: a new type starts at 0.
+    fn current_minor_version(
+        &self,
+        index_version: u32,
+        index_details: &prost_types::Any,
+    ) -> Option<u32>;
+
     /// Whether Lance may maintain this index through `optimize_indices`.
     ///
     /// Return `false` when an external service owns refreshing and merging the

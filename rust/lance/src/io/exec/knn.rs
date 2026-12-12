@@ -86,6 +86,7 @@ use crate::index::vector::ivf::search_memory::{
 };
 use crate::index::vector::ivf::v2::{PreparedRqQuantizedQuery, RabitIndex};
 use crate::index::vector::utils::{get_vector_type, validate_distance_type_for};
+use crate::session::Session;
 use crate::session::index_caches::{
     QuantizedRefinementCache, QuantizedRefinementKey, QuantizedRefinementOptions,
     QuantizedRefinementResult, SegmentOwnershipMaskKey,
@@ -156,6 +157,17 @@ impl AnnIndexMetrics {
             segments_skipped: metrics.new_count(INDEX_SEGMENTS_SKIPPED_METRIC, partition),
             baseline_metrics: BaselineMetrics::new(metrics, partition),
         }
+    }
+
+    /// Loads index data under the session's read memory budget; see
+    /// [`IndexMetrics::with_read_budget`].
+    pub fn with_read_budget(
+        mut self,
+        session: &Session,
+        context: &Arc<datafusion::execution::TaskContext>,
+    ) -> Self {
+        self.index_metrics = self.index_metrics.with_read_budget(session, context);
+        self
     }
 }
 
@@ -2742,6 +2754,10 @@ impl MetricsCollector for ProbeCountingMetrics {
     fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
         self.inner.io_stats()
     }
+
+    fn read_budget(&self) -> Option<lance_io::read_budget::BudgetReader> {
+        self.inner.read_budget()
+    }
 }
 
 fn validate_initial_partition_inputs(
@@ -3823,7 +3839,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 HashSet::new()
             });
         let prefilter_source = self.prefilter_source.clone();
-        let metrics = Arc::new(AnnIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            AnnIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let metrics_clone = metrics.clone();
         let timer = Instant::now();
 
@@ -3998,7 +4017,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
 
                         let memory = memory
                             .filter(|_| raw_index.supports_prepared_partition_search())
-                            .map(|memory| SegmentSearchMemory::new(memory, raw_index.as_ref()));
+                            .map(|memory| SegmentSearchMemory::new(memory, &raw_index));
                         let early_search = Self::initial_search_with_rq_context(
                             raw_index.clone(),
                             query.clone(),
@@ -4494,17 +4513,17 @@ mod tests {
             .unwrap();
         let context = SessionContext::new_with_config_rt(SessionConfig::new(), runtime).task_ctx();
         if matches!(pool_case, IvfPoolCase::Unsized) {
-            // An unknown size contributes zero bytes, so the pool alone
-            // cannot observe serialization. Exercise the shared admission
+            // A V2.0 segment records no payload, so admission sizes each
+            // partition by its load estimate. Exercise the shared admission
             // with the actual V2.0 segment metadata used by the plan below.
             let admission = PartitionSearchMemory::for_pool(context.memory_pool()).unwrap();
-            let first = SegmentSearchMemory::new(admission.clone(), segments[0].as_ref());
-            let second = SegmentSearchMemory::new(admission, segments[1].as_ref());
+            let first = SegmentSearchMemory::new(admission.clone(), &segments[0]);
+            let second = SegmentSearchMemory::new(admission, &segments[1]);
             let active = first.reserve(0).await;
             let waiting = second.reserve(0);
             tokio::pin!(waiting);
             assert!(futures::poll!(&mut waiting).is_pending());
-            assert_eq!(pool.reserved(), 0);
+            assert!(pool.reserved() > 0);
             drop(active);
             assert!(futures::poll!(&mut waiting).is_ready());
         }
@@ -4532,7 +4551,7 @@ mod tests {
                 assert!(pool.peak_reserved() > largest_partition);
                 assert!(pool.peak_reserved() <= pool_capacity);
             }
-            IvfPoolCase::Unsized => assert_eq!(pool.peak_reserved(), 0),
+            IvfPoolCase::Unsized => assert!(pool.peak_reserved() > 0),
         }
         assert_eq!(pool.reserved(), 0);
         if has_cutoff_tie {
@@ -5396,6 +5415,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let mut prefilter = DatasetPreFilter::new(dataset, &[index], None);
         if let Some(mask) = mask {
@@ -5570,6 +5591,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let new_segment = IndexMetadata {
             uuid: Uuid::new_v4(),
@@ -5585,6 +5608,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         assert!(
             !appended_fragments.is_empty(),
@@ -5836,6 +5861,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         fn key<'a>(
             segment: &'a IndexMetadata,
@@ -7717,6 +7744,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

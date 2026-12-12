@@ -309,10 +309,17 @@ pub(super) async fn commit_new_dataset_with_source(
             );
             (new_manifest, updated_indices)
         } else {
-            // Deep clone: build a manifest that references local files (no external bases)
             let mut new_manifest = source_manifest.as_ref().clone();
             if !source_manifest.has_managed_blobs() {
-                new_manifest.base_paths.clear();
+                let has_blob_v2 = source_manifest
+                    .schema
+                    .fields_pre_order()
+                    .any(|field| field.is_blob_v2());
+                // External Blob v2 descriptors keep their registered base IDs,
+                // while copied dataset files use the clone's root.
+                new_manifest
+                    .base_paths
+                    .retain(|_, base| has_blob_v2 && !base.is_dataset_root);
             }
             new_manifest.branch = None;
             new_manifest.tag = None;

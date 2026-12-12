@@ -9,6 +9,7 @@ use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
 use crate::traits::{
     FromJObjectWithEnv, FromJString, IntoJava, JLance, export_vec, import_vec_from_method,
+    import_vec_to_rust,
 };
 use crate::utils::{to_java_map, to_rust_map};
 use arrow::datatypes::Schema;
@@ -26,7 +27,7 @@ use lance::io::ObjectStoreParams;
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::table::format::key_existence::{FilterType, KeyExistenceFilter};
 use lance::table::format::overlay::{DataOverlayFile, OverlayCoverage};
-use lance::table::format::{DataFile, Fragment, IndexFile, IndexMetadata};
+use lance::table::format::{ClusteringDefinition, DataFile, Fragment, IndexFile, IndexMetadata};
 use lance_core::datatypes::Field;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::{LanceFileVersion, V2_FORMAT_2_0, V2_FORMAT_2_1, V2_FORMAT_2_2};
@@ -775,8 +776,46 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
                 })
                 .transpose()?,
             metadata: crate::fragment::extract_metadata_map(env, self, "metadata")?,
+            local_fragment_aliases: extract_local_fragment_aliases(env, self)?,
+            minor_version: {
+                let minor_version = env.call_method(self, "minorVersion", "()I", &[])?.i()?;
+                u32::try_from(minor_version).map_err(|_| {
+                    Error::input_error(format!("index.minorVersion {minor_version} is negative"))
+                })?
+            },
         })
     }
+}
+
+fn extract_local_fragment_aliases(
+    env: &mut JNIEnv<'_>,
+    index_obj: &JObject<'_>,
+) -> Result<std::collections::BTreeMap<u32, u32>> {
+    let map_obj = env
+        .call_method(index_obj, "localFragmentAliases", "()Ljava/util/Map;", &[])?
+        .l()?;
+    if map_obj.is_null() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let jmap = env.get_map(&map_obj)?;
+    let mut iter = jmap.iter(env)?;
+    let mut aliases = std::collections::BTreeMap::new();
+    while let Some((key_obj, val_obj)) = iter.next(env)? {
+        let key_long = env.call_method(&key_obj, "longValue", "()J", &[])?.j()?;
+        let val_long = env.call_method(&val_obj, "longValue", "()J", &[])?.j()?;
+        let local_id = u32::try_from(key_long).map_err(|_| {
+            Error::input_error(format!(
+                "index.localFragmentAliases key {key_long} is outside the unsigned 32-bit range"
+            ))
+        })?;
+        let committed_id = u32::try_from(val_long).map_err(|_| {
+            Error::input_error(format!(
+                "index.localFragmentAliases value {val_long} is outside the unsigned 32-bit range"
+            ))
+        })?;
+        aliases.insert(local_id, committed_id);
+    }
+    Ok(aliases)
 }
 
 impl FromJObjectWithEnv<DataReplacementGroup> for JObject<'_> {
@@ -1405,6 +1444,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToDataset<'local
     table_id_obj: JObject,
     namespace_client_managed_versioning: jboolean,
     commit_timeout_nanos: jlong,
+    clustering_definitions_obj: JObject,
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -1423,6 +1463,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToDataset<'local
             table_id_obj,
             namespace_client_managed_versioning != 0,
             commit_timeout_nanos,
+            clustering_definitions_obj,
         )
     )
 }
@@ -1443,8 +1484,10 @@ fn inner_commit_to_dataset<'local>(
     table_id_obj: JObject,
     namespace_client_managed_versioning: bool,
     commit_timeout_nanos: jlong,
+    clustering_definitions_obj: JObject,
 ) -> Result<JObject<'local>> {
     let commit_timeout = parse_commit_timeout(commit_timeout_nanos);
+    let clustering_definitions = import_clustering_definitions(env, &clustering_definitions_obj)?;
     let write_param = if write_params_obj.is_null() {
         HashMap::new()
     } else {
@@ -1570,9 +1613,25 @@ fn inner_commit_to_dataset<'local>(
             skip_auto_cleanup,
             commit_handler,
             commit_timeout,
+            clustering_definitions,
         )?
     };
     new_blocking_ds.into_java(env)
+}
+
+/// The complete list of clustering definitions to commit, or `None` when the
+/// caller passed null to leave them unchanged.
+fn import_clustering_definitions(
+    env: &mut JNIEnv,
+    definitions_obj: &JObject,
+) -> Result<Option<Vec<ClusteringDefinition>>> {
+    if definitions_obj.is_null() {
+        return Ok(None);
+    }
+    import_vec_to_rust(env, definitions_obj, |env, definition| {
+        definition.extract_object(env)
+    })
+    .map(Some)
 }
 
 fn convert_to_rust_transaction(
@@ -2262,7 +2321,7 @@ fn convert_to_rust_operation(
             Operation::ReserveFragments { num_fragments }
         }
         "CreateIndex" => {
-            let new_indices =
+            let new_indices: Vec<IndexMetadata> =
                 import_vec_from_method(env, java_operation, "getNewIndices", |env, index| {
                     index.extract_object(env)
                 })?;
@@ -2415,6 +2474,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToUri<'local>(
     skip_auto_cleanup: jboolean,
     namespace_client_managed_versioning: jboolean,
     commit_timeout_nanos: jlong,
+    clustering_definitions_obj: JObject,
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -2434,6 +2494,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToUri<'local>(
             skip_auto_cleanup != 0,
             namespace_client_managed_versioning != 0,
             commit_timeout_nanos,
+            clustering_definitions_obj,
         )
     )
 }
@@ -2455,8 +2516,10 @@ fn inner_commit_to_uri<'local>(
     skip_auto_cleanup: bool,
     namespace_client_managed_versioning: bool,
     commit_timeout_nanos: jlong,
+    clustering_definitions_obj: JObject,
 ) -> Result<JObject<'local>> {
     let commit_timeout = parse_commit_timeout(commit_timeout_nanos);
+    let clustering_definitions = import_clustering_definitions(env, &clustering_definitions_obj)?;
     let uri_str: String = uri.extract(env)?;
 
     // Extract write params from parameter
@@ -2569,6 +2632,9 @@ fn inner_commit_to_uri<'local>(
     }
     if skip_auto_cleanup {
         builder = builder.with_skip_auto_cleanup(true);
+    }
+    if let Some(definitions) = clustering_definitions {
+        builder = builder.with_clustering_definitions(definitions);
     }
 
     // Set namespace commit handler only if namespace_client_managed_versioning is true

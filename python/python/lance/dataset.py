@@ -1692,6 +1692,14 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.update_metadata(values, replace=replace)
 
+    def start_tracking_index_minor_versions(self) -> None:
+        """Record the minor version of the layout each new index segment is
+        written in, so ``optimize.optimize_indices(max_rows_to_upgrade=...)``
+        can rebuild segments that are behind. This refuses writers that do not
+        record minor versions, and cannot be undone.
+        """
+        self._ds.start_tracking_index_minor_versions()
+
     def update_config(
         self, values: Dict[str, Optional[str]], *, replace: bool = False
     ) -> Dict[str, str]:
@@ -3059,7 +3067,10 @@ class LanceDataset(pa.dataset.Dataset):
         Parameters
         ----------
         updates : dict of str to str
-            A mapping of column names to a SQL expression.
+            A mapping of column names to a SQL expression. A key may also name a
+            field nested in struct columns, such as ``"s.x"``, which keeps the
+            other fields of ``s``. In a row where ``s`` is null, ``s`` becomes a
+            struct with ``x`` set and its other fields null.
         where : str or pa.compute.Expression, optional
             A SQL predicate or pyarrow Expression indicating which rows should
             be updated.

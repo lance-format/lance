@@ -468,6 +468,47 @@ mod lz4 {
     #[derive(Debug, Default)]
     pub struct Lz4BufferCompressor {}
 
+    /// Decode the LZ4 block after a 4-byte size prefix into the spare capacity of
+    /// `output_buf` and return the decoded length. The caller must have reserved
+    /// `uncompressed_size` bytes. Decoding into spare capacity avoids zero-filling
+    /// output that the decoder overwrites; `output_buf` is unchanged on error.
+    fn decode_into_spare_capacity(
+        input_buf: &[u8],
+        output_buf: &mut Vec<u8>,
+        uncompressed_size: usize,
+    ) -> std::result::Result<usize, String> {
+        let payload = &input_buf[4..];
+        let payload_len = i32::try_from(payload.len())
+            .map_err(|_| format!("{}-byte payload exceeds the LZ4 limit", payload.len()))?;
+        let capacity = i32::try_from(uncompressed_size)
+            .map_err(|_| format!("{uncompressed_size} output bytes exceed the LZ4 limit"))?;
+        let spare = output_buf.spare_capacity_mut();
+        if spare.len() < uncompressed_size {
+            return Err(format!(
+                "output has room for {} bytes, needs {uncompressed_size}",
+                spare.len()
+            ));
+        }
+        // SAFETY: `LZ4_decompress_safe` reads at most `payload_len` bytes from
+        // `payload` and writes at most `capacity` bytes to `spare`, which has room
+        // for them. It rejects malformed input instead of accessing memory outside
+        // either buffer.
+        let decoded = unsafe {
+            ::lz4::liblz4::LZ4_decompress_safe(
+                payload.as_ptr().cast(),
+                spare.as_mut_ptr().cast(),
+                payload_len,
+                capacity,
+            )
+        };
+        let decoded = usize::try_from(decoded)
+            .map_err(|_| "Decompression failed. Input invalid or too long?".to_string())?;
+        // SAFETY: a non-negative result is the number of bytes the decoder wrote
+        // from the start of `spare`, at most `capacity`.
+        unsafe { output_buf.set_len(output_buf.len() + decoded) };
+        Ok(decoded)
+    }
+
     impl BufferCompressor for Lz4BufferCompressor {
         fn compress(&self, input_buf: &[u8], output_buf: &mut Vec<u8>) -> Result<()> {
             // Remember the starting position
@@ -518,25 +559,13 @@ mod lz4 {
                 )));
             }
 
-            // Remember the starting position
-            let start_pos = output_buf.len();
-
-            // Reserve fallibly, then size the buffer for the decoder
             output_buf.try_reserve(uncompressed_size).map_err(|error| {
                 Error::invalid_input(format!(
                     "LZ4 could not reserve {uncompressed_size} output bytes: {error}"
                 ))
             })?;
-            output_buf.resize(start_pos + uncompressed_size, 0);
-
-            // Now decompress directly into the buffer slice
-            let decompressed_size =
-                ::lz4::block::decompress_to_buffer(input_buf, None, &mut output_buf[start_pos..])
-                    .map_err(|err| Error::internal(format!("LZ4 decompression error: {}", err)))?;
-
-            // Truncate to actual decompressed size (should be same as uncompressed_size)
-            output_buf.truncate(start_pos + decompressed_size);
-
+            decode_into_spare_capacity(input_buf, output_buf, uncompressed_size)
+                .map_err(|err| Error::internal(format!("LZ4 decompression error: {err}")))?;
             Ok(())
         }
 
@@ -559,9 +588,6 @@ mod lz4 {
                 )));
             }
             let start = output_buf.len();
-            let end = start
-                .checked_add(expected_bytes)
-                .ok_or_else(|| Error::invalid_input("LZ4 output buffer length overflows usize"))?;
             output_buf
                 .try_reserve_exact(expected_bytes)
                 .map_err(|error| {
@@ -569,18 +595,10 @@ mod lz4 {
                         "LZ4 could not reserve {expected_bytes} output bytes: {error}"
                     ))
                 })?;
-            output_buf.resize(end, 0);
-            let decoded =
-                ::lz4::block::decompress_to_buffer(input_buf, None, &mut output_buf[start..]);
-            let decoded = match decoded {
-                Ok(decoded) => decoded,
-                Err(error) => {
-                    output_buf.truncate(start);
-                    return Err(Error::invalid_input(format!(
-                        "LZ4 decompression error: {error}"
-                    )));
-                }
-            };
+            let decoded = decode_into_spare_capacity(input_buf, output_buf, expected_bytes)
+                .map_err(|error| {
+                    Error::invalid_input(format!("LZ4 decompression error: {error}"))
+                })?;
             if decoded != expected_bytes {
                 output_buf.truncate(start);
                 return Err(Error::invalid_input(format!(
@@ -2184,6 +2202,38 @@ mod tests {
             assert_eq!(input_data, decompressed_data.as_slice());
         }
 
+        /// Both decoders append after existing output, and a corrupt block leaves
+        /// the output untouched.
+        #[rstest::rstest]
+        fn test_lz4_decompress_appends_and_preserves_output_on_error(
+            #[values(false, true)] exact: bool,
+        ) {
+            let compressor = Lz4BufferCompressor::default();
+            let input: Vec<u8> = (0..10_000u32)
+                .flat_map(|v| (v % 97).to_le_bytes())
+                .collect();
+            let mut compressed = Vec::new();
+            compressor.compress(&input, &mut compressed).unwrap();
+            let decompress = |payload: &[u8], output: &mut Vec<u8>| {
+                if exact {
+                    compressor.decompress_exact(payload, output, input.len())
+                } else {
+                    compressor.decompress(payload, output)
+                }
+            };
+
+            let mut output = b"prefix".to_vec();
+            decompress(&compressed, &mut output).unwrap();
+            assert_eq!(&output[..6], b"prefix");
+            assert!(output[6..] == input);
+
+            let mut corrupt = compressed.clone();
+            corrupt.truncate(compressed.len() / 2);
+            let mut output = b"prefix".to_vec();
+            assert!(decompress(&corrupt, &mut output).is_err());
+            assert_eq!(output, b"prefix");
+        }
+
         #[test]
         fn test_lz4_exact_output_rejects_declared_length() {
             let compressor = Lz4BufferCompressor::default();
@@ -2328,10 +2378,20 @@ mod tests {
                 STRUCTURAL_ENCODING_FULLZIP.to_string(),
             );
             let field = field.with_metadata(field_meta);
-            let expected_encoding = if encoding == TestEncoding::StructuralSparse {
-                "lz4"
+            let expected_encoding = if encoding != TestEncoding::StructuralSparse {
+                // 2.1 and 2.2 honor only zstd for per-value compression and
+                // otherwise fall back to the default codec, which is lz4 in
+                // builds without zstd.
+                if cfg!(feature = "zstd") {
+                    "zstd"
+                } else {
+                    "lz4"
+                }
+            } else if matches!(data_type, DataType::Utf8 | DataType::LargeUtf8) {
+                // One FSST symbol table beats compressing each short string alone.
+                "fsst"
             } else {
-                "zstd"
+                "lz4"
             };
             let test_cases = TestCases::basic()
                 // Need to use large pages as small pages might be too small to compress

@@ -88,7 +88,12 @@ def ground_truth(
     all_dists = None
 
     tds = PytorchLanceDataset(
-        ds, batch_size=batch_size, columns=[column], with_row_id=True
+        ds,
+        batch_size=batch_size,
+        columns=[column],
+        with_row_id=True,
+        # Each rank needs all candidate vectors for its own queries.
+        auto_detect_rank=False,
     )
     from tqdm import tqdm
 

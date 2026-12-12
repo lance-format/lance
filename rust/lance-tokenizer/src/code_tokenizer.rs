@@ -97,8 +97,7 @@ impl CodeLexTokenStream<'_> {
         let remaining = &self.text[offset_from..];
         let operator_len = MULTI_CHAR_OPERATORS
             .iter()
-            .filter(|operator| remaining.starts_with(**operator))
-            .map(|operator| operator.len())
+            .filter_map(|operator| remaining.starts_with(*operator).then_some(operator.len()))
             .max()
             .unwrap_or(1);
         let token_end = offset_from + operator_len;

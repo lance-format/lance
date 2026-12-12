@@ -78,11 +78,13 @@ fn shared_segment_ascii_folding_policy(segments: &[&IndexMetadata]) -> Result<As
 }
 
 /// Merge one caller-defined group of source NGram segments into a single segment.
+///
+/// Also returns whether the segment was built from the dataset's rows.
 pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
-) -> Result<IndexMetadata> {
+) -> Result<(IndexMetadata, bool)> {
     let merge = SegmentMerge::new(dataset, "NGram", &segments)?;
     let field_path = merge.field_path();
     let json_details = segments[0].index_details.as_deref().filter(|details| {
@@ -199,7 +201,10 @@ pub(in crate::index) async fn merge_segments(
         )
     };
 
-    Ok(merge.build_metadata(new_uuid, dataset_version, fragment_bitmap, created_index))
+    Ok((
+        merge.build_metadata(new_uuid, dataset_version, fragment_bitmap, created_index),
+        requires_rebuild,
+    ))
 }
 
 /// Merge the given NGram segments with optional newly appended data into a single
@@ -247,12 +252,21 @@ pub(in crate::index) async fn open_and_merge_segments(
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let frag_reuse_index = frag_reuse_index
         .map(|index| Arc::new(CompactFragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
-    NGramIndex::merge_segments_with_remapper(
+    let remappers = segments
+        .iter()
+        .map(|segment| {
+            crate::index::local_fragment_aliases::LocalFragmentRemapper::compose(
+                segment,
+                frag_reuse_index.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    NGramIndex::merge_segments_with_remappers(
         &segment_stores,
         new_data,
         new_store,
         old_data_filters,
-        frag_reuse_index,
+        &remappers,
         results_are_row_addresses,
         ascii_folding_policy,
     )

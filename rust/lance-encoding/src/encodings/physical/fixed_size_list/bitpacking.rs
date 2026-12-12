@@ -18,6 +18,7 @@ use crate::encodings::logical::primitive::miniblock::{
 use crate::encodings::physical::bitpacking::{
     ELEMS_PER_CHUNK, InlineBitpacking, OutOfLineBitpacking, bitpack_out_of_line_slice_into,
 };
+use crate::encodings::physical::shifted_bitpacking::ShiftedBitpacking;
 use crate::format::{EncodingUtils, metadata::CompressiveEncoding};
 use crate::statistics::{GetStat, Stat};
 
@@ -32,11 +33,17 @@ pub struct InlineListPlan {
 pub struct ZippedListPlan {
     pub(crate) row_bytes: u64,
     pub(crate) encoding: CompressiveEncoding,
-    width: u64,
+    pub(super) leaf: ZippedListLeaf,
+}
+
+/// The codec that packs the leaf items of each fixed zipped row.
+pub(super) enum ZippedListLeaf {
+    OutOfLine { width: u64 },
+    Shifted(ShiftedBitpacking),
 }
 
 impl FixedSizeListValues<'_> {
-    fn bitpacking_masks(
+    pub(super) fn bitpacking_masks(
         &self,
         row_validity: Option<&BooleanBuffer>,
     ) -> Result<Vec<(usize, BooleanBuffer)>> {
@@ -64,10 +71,16 @@ impl FixedSizeListValues<'_> {
         Ok(masks)
     }
 
+    /// Clears masked leaf items to zero so that packed payloads depend only on
+    /// valid items. Later calls on the same values have no effect.
     pub(crate) fn clear_masked_values(
         &mut self,
         row_validity: Option<&BooleanBuffer>,
     ) -> Result<()> {
+        if self.is_normalized {
+            return Ok(());
+        }
+        self.is_normalized = true;
         let masks = self.bitpacking_masks(row_validity)?;
         if !masks.is_empty() {
             // Only the input to the bitpacker is normalized. The original validity
@@ -253,12 +266,12 @@ impl FixedSizeListValues<'_> {
         &self,
         row_validity: Option<&BooleanBuffer>,
     ) -> Result<Option<ZippedListPlan>> {
-        let masks = self.bitpacking_masks(row_validity)?;
+        let masks = if self.is_normalized {
+            Vec::new()
+        } else {
+            self.bitpacking_masks(row_validity)?
+        };
         self.zipped_plan_for_width(self.zipped_bit_width(&masks))
-    }
-
-    pub(crate) fn zipped_plan_from_normalized_values(&self) -> Result<Option<ZippedListPlan>> {
-        self.zipped_plan_for_width(self.zipped_bit_width(&[]))
     }
 
     fn zipped_bit_width(&self, masks: &[(usize, BooleanBuffer)]) -> u64 {
@@ -314,33 +327,36 @@ impl FixedSizeListValues<'_> {
         Ok(Some(ZippedListPlan {
             row_bytes,
             encoding,
-            width,
+            leaf: ZippedListLeaf::OutOfLine { width },
         }))
     }
 
-    pub(crate) fn compress_zipped(&self, plan: &ZippedListPlan) -> FixedWidthDataBlock {
-        let data = match self.leaf.bits_per_value {
-            8 => self.pack_zipped::<u8>(plan),
-            16 => self.pack_zipped::<u16>(plan),
-            32 => self.pack_zipped::<u32>(plan),
-            64 => self.pack_zipped::<u64>(plan),
+    /// Packs fixed zipped rows. Masked items must be cleared first.
+    pub(crate) fn compress_zipped(&self, plan: &ZippedListPlan) -> Result<FixedWidthDataBlock> {
+        let data = match (&plan.leaf, self.leaf.bits_per_value) {
+            (ZippedListLeaf::OutOfLine { width }, 8) => self.pack_zipped::<u8>(plan, *width),
+            (ZippedListLeaf::OutOfLine { width }, 16) => self.pack_zipped::<u16>(plan, *width),
+            (ZippedListLeaf::OutOfLine { width }, 32) => self.pack_zipped::<u32>(plan, *width),
+            (ZippedListLeaf::OutOfLine { width }, 64) => self.pack_zipped::<u64>(plan, *width),
+            (ZippedListLeaf::Shifted(codec), _) => self.pack_shifted_zipped(plan, codec)?,
             _ => unreachable!("Integer FSL word width was checked on construction"),
         };
-        FixedWidthDataBlock {
+        Ok(FixedWidthDataBlock {
             data,
             num_values: self.num_rows,
             bits_per_value: plan.row_bytes * 8,
             block_info: BlockInfo::new(),
-        }
+        })
     }
 
     fn pack_zipped<T: ArrowNativeType + BitPackingUninit + Pod>(
         &self,
         plan: &ZippedListPlan,
+        width: u64,
     ) -> LanceBuffer {
         let values = self.leaf.data.borrow_to_typed_slice::<T>();
         let rows = values.chunks_exact(self.shape.dimension() as usize);
-        let width = plan.width as usize;
+        let width = width as usize;
         let page_bytes = (self.num_rows * plan.row_bytes) as usize;
         if self.validity.is_empty() {
             let mut packed = Vec::with_capacity(page_bytes / size_of::<T>());
@@ -353,17 +369,24 @@ impl FixedSizeListValues<'_> {
         let mut output = Vec::with_capacity(page_bytes);
         let mut packed = Vec::with_capacity(plan.row_bytes as usize / size_of::<T>());
         for (row_index, row) in rows.enumerate() {
-            for (layer, validity) in self.shape.validity_layers().zip(&self.validity) {
-                let dimension = layer.cumulative_dimension as usize;
-                let bitmap = validity.bit_slice_le_with_length(row_index * dimension, dimension);
-                output.extend_from_slice(&bitmap);
-            }
+            self.append_row_validity(row_index, &mut output);
             packed.clear();
             bitpack_out_of_line_slice_into(row, width, &mut packed);
             output.extend_from_slice(bytemuck::cast_slice(&packed));
         }
         debug_assert_eq!(output.len(), page_bytes);
         LanceBuffer::from(output)
+    }
+}
+
+impl FixedSizeListValues<'_> {
+    /// Appends the child validity bitmaps of one fixed zipped row.
+    pub(super) fn append_row_validity(&self, row_index: usize, output: &mut Vec<u8>) {
+        for (layer, validity) in self.shape.validity_layers().zip(&self.validity) {
+            let dimension = layer.cumulative_dimension as usize;
+            let bitmap = validity.bit_slice_le_with_length(row_index * dimension, dimension);
+            output.extend_from_slice(&bitmap);
+        }
     }
 }
 

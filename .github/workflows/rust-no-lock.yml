@@ -48,11 +48,13 @@ jobs:
       # Remove Cargo.lock to force a fresh resolution
       - name: Remove Cargo.lock
         run: rm -f Cargo.lock
-      # Only the nightly run on main saves the cache, so PRs reuse it without
-      # filling the repo's cache quota with large all-features builds.
+      # Cache Cargo dependencies to leave runner disk space for the full build.
+      # Only nightly runs on main save the cache.
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
         with:
-          shared-key: no-lock
+          shared-key: no-lock-dependencies
+          cache-targets: false
+          cache-bin: false
           save-if: ${{ github.event_name == 'schedule' }}
       - name: Install mold
         run: bash ci/install_mold.sh

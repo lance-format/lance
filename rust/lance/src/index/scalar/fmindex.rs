@@ -37,13 +37,15 @@ pub(in crate::index) async fn open_and_merge_segments(
 }
 
 /// Merge one caller-defined group after the lifecycle has reconciled its coverage.
+///
+/// Also returns whether the segment was built from the dataset's rows.
 pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     dataset_version: u64,
     has_remapped_coverage: bool,
     staged: Option<&StagedRemappingPlans>,
-) -> Result<IndexMetadata> {
+) -> Result<(IndexMetadata, bool)> {
     let merge = SegmentMerge::new(dataset, "FMIndex", &segments)?;
     let live_fragments = &dataset.table_state.fragment_bitmap;
     let mut fragment_bitmap = RoaringBitmap::new();
@@ -86,10 +88,10 @@ pub(in crate::index) async fn merge_segments(
         && !fragment_bitmap.is_empty()
         && segments[0].fragment_bitmap.as_ref() == Some(&fragment_bitmap)
     {
-        return Ok(segments[0].clone());
+        return Ok((segments[0].clone(), false));
     }
 
-    let (uuid, created, dataset_version) = if needs_tagged_translation {
+    let (uuid, created, dataset_version, built_from_rows) = if needs_tagged_translation {
         let uuid = Uuid::new_v4();
         // The FMIndex reader cannot translate tagged addresses yet. Preserve
         // the staged build API's ability to merge this derived coverage by
@@ -106,7 +108,7 @@ pub(in crate::index) async fn merge_segments(
             None,
         )
         .await?;
-        (uuid, created, dataset.manifest.version)
+        (uuid, created, dataset.manifest.version, true)
     } else {
         let (uuid, store) = merge.new_store(dataset)?;
         let created = open_and_merge_segments(
@@ -123,7 +125,11 @@ pub(in crate::index) async fn merge_segments(
             uuid,
             super::BuiltScalarIndex::from_created(created, &store),
             dataset_version,
+            false,
         )
     };
-    Ok(merge.build_metadata(uuid, dataset_version, fragment_bitmap, created))
+    Ok((
+        merge.build_metadata(uuid, dataset_version, fragment_bitmap, created),
+        built_from_rows,
+    ))
 }

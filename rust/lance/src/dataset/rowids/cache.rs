@@ -204,16 +204,9 @@ pub(super) fn deletion_identity(
                 DeletionFileKey::stable_type_id(),
                 DeletionFileKey::schema(),
             );
-            DeletionFileKey {
-                fragment_id: fragment.id,
-                deletion_file: file,
-            }
-            .write_key(&mut builder);
-            if let Some(inline) = &file.inline {
-                builder.write_some();
-                builder.write_bytes(inline);
-            } else {
-                builder.write_none();
+            DeletionFileKey::try_new(fragment.id, file, &dataset.manifest.base_paths)?
+                .write_key(&mut builder);
+            if file.inline.is_none() {
                 write_base_identity(dataset, file.base_id, &mut builder)?;
             }
             Ok(builder.finish())

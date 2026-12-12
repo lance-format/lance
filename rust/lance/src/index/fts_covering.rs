@@ -251,6 +251,7 @@ pub fn rebuild_segment<'a>(
             segment.files = Some(finalized);
         }
         record_build(&mut segment, dataset).await?;
+        segment.minor_version = super::segment::written_minor_version(&segment);
         Ok(segment)
     })
 }

@@ -84,6 +84,8 @@ pub const JSON_ROW_ID_DOMAIN_VERSION: u32 = 0;
 pub const JSON_ROW_ADDR_DOMAIN_VERSION: u32 = 1;
 
 const JSON_INDEX_VERSION: u32 = JSON_ROW_ADDR_DOMAIN_VERSION;
+/// The minor version of what the JSON index writes around its target index.
+const JSON_MINOR_VERSION: u32 = 0;
 
 /// Memory budget for batches retained while looking for the first non-null value.
 /// The current batch and the spill I/O buffers are additional.
@@ -1846,6 +1848,29 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
     fn attach_registry(&self, registry: Arc<IndexPluginRegistry>) {
         let mut reg_ref = self.registry.lock().unwrap();
         *reg_ref = Some(registry);
+    }
+
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        // The files are the target index's, so its minor version counts too.
+        let target = crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())
+            .ok()
+            .and_then(|details| {
+                let target = details.target_details?;
+                let registry = self.registry().ok()?;
+                let plugin = registry.get_plugin_by_details(&target).ok()?;
+                let target_version = details.target_index_version.unwrap_or(plugin.version());
+                Some(plugin.current_minor_version(target_version, &target))
+            });
+        match target {
+            // The target type no longer writes its version.
+            Some(None) => None,
+            Some(Some(target)) => Some(JSON_MINOR_VERSION + target),
+            None => Some(JSON_MINOR_VERSION),
+        }
     }
 
     fn version(&self) -> u32 {

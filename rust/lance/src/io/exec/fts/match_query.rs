@@ -42,9 +42,7 @@ use super::covering::{
 use super::matches::{
     PreparedMatch, native_scored_documents_batch, native_search_error, search_with_tie_completion,
 };
-use super::query_tokens::{
-    TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
-};
+use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     fts_completes_cutoff_ties, fts_segments_are_address_domain, indexed_stable_row_id_resolver,
     matching_segments, open_fts_segments_with_partitions, search_prepared_segments,
@@ -742,7 +740,10 @@ impl ExecutionPlan for MatchQueryExec {
         let document_granularity = self.document_granularity;
         let schema = self.schema.clone();
         let metrics_set = self.metrics.clone();
-        let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
+        let metrics = Arc::new(
+            FtsIndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let column = query.column.ok_or(DataFusionError::Execution(format!(
             "column not set for MatchQuery {}",
             query.terms
@@ -814,7 +815,7 @@ impl ExecutionPlan for MatchQueryExec {
                 "FTS index for column {} has no segments",
                 column
             )))?;
-            let mut tokenizer = tokenizer_for_match_query(first_index, query.fuzziness);
+            let mut tokenizer = first_index.tokenizer_for_match_query(query.fuzziness);
             let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
             record_tokenized_query(&tokenized_query, &tokens);
             let prepared = if let Some(prepared_query) = preset_prepared_query {

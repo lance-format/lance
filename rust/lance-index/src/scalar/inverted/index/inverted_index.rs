@@ -297,6 +297,22 @@ impl InvertedIndex {
         self.tokenizer.clone()
     }
 
+    /// Get the configured tokenizer with the query syntax for the requested fuzziness.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::{InvertedIndex, query::MatchQuery};
+    ///
+    /// # fn example(index: &InvertedIndex, query: &MatchQuery) {
+    /// let mut tokenizer = index.tokenizer_for_match_query(query.fuzziness);
+    /// let tokens = tokenizer.token_stream_for_search(&query.terms);
+    /// # }
+    /// ```
+    pub fn tokenizer_for_match_query(&self, fuzziness: Option<u32>) -> Box<dyn LanceTokenizer> {
+        self.params
+            .match_query_tokenizer_override(self.tokenizer.as_ref(), fuzziness)
+            .unwrap_or_else(|| self.tokenizer())
+    }
+
     pub fn params(&self) -> &InvertedIndexParams {
         &self.params
     }
@@ -578,6 +594,8 @@ impl InvertedIndex {
                     part_cache.as_ref(),
                 ))),
                 token_set_format: part.token_set_format,
+                #[cfg(test)]
+                is_same_position_union_eager: false,
             }));
         }
         Ok(Some(Self {
@@ -654,6 +672,8 @@ impl InvertedIndex {
                 inverted_list,
                 docs: PartitionDocumentStore::Legacy(Arc::new(docs)),
                 token_set_format: TokenSetFormat::Arrow,
+                #[cfg(test)]
+                is_same_position_union_eager: false,
             })],
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
@@ -726,6 +746,8 @@ impl InvertedIndex {
                 inverted_list,
                 docs: PartitionDocumentStore::Legacy(Arc::new(docs)),
                 token_set_format: TokenSetFormat::Arrow,
+                #[cfg(test)]
+                is_same_position_union_eager: false,
             })],
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
@@ -1502,6 +1524,7 @@ impl InvertedIndex {
         struct ScopedMetricsCollector {
             local: LocalMetricsCollector,
             io_stats: Option<lance_io::scheduler::IoStats>,
+            read_budget: Option<lance_io::read_budget::BudgetReader>,
         }
 
         impl MetricsCollector for ScopedMetricsCollector {
@@ -1532,11 +1555,17 @@ impl InvertedIndex {
             fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
                 self.io_stats.clone()
             }
+            fn read_budget(&self) -> Option<lance_io::read_budget::BudgetReader> {
+                self.read_budget
+                    .as_ref()
+                    .map(lance_io::read_budget::BudgetReader::sibling)
+            }
         }
 
         let scoped = Arc::new(ScopedMetricsCollector {
             local: LocalMetricsCollector::default(),
             io_stats: metrics.io_stats(),
+            read_budget: metrics.read_budget(),
         });
         let params = FtsSearchParams::new();
         let res = self

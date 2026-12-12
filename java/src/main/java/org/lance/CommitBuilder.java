@@ -75,6 +75,7 @@ public class CommitBuilder {
   private String storageFormat;
   private int maxRetries = 0;
   private boolean skipAutoCleanup = false;
+  private List<ClusteringDefinition> clusteringDefinitions;
   // -1 disables the timeout; any positive value is the timeout in nanoseconds.
   private long commitTimeoutNanos = Duration.ofMinutes(30).toNanos();
 
@@ -250,6 +251,36 @@ public class CommitBuilder {
   }
 
   /**
+   * Set the complete list of clustering definitions the table should hold after this commit.
+   *
+   * <p>Only an {@link org.lance.operation.UpdateConfig} commit may carry the list; any other
+   * operation refuses it, and so does a detached commit. Plan the list against the version the
+   * transaction reads: keep the definitions that should stay, leave out the ones to remove, and
+   * append new ones with the next ids, {@link Dataset#getMaxClusteringId()} + 1, + 2 and so on, in
+   * list order. A definition can be removed only while no fragment and no index segment references
+   * it. An empty list removes every definition.
+   *
+   * <p>The list is applied to the version the commit lands on. A definition allocated, removed or
+   * changed by a concurrent commit refuses this one, so the caller can reload the dataset and plan
+   * again. Each new definition's key fields must still be the same typed fields by id when the
+   * commit lands: a renamed field keeps its key, while a retyped or dropped field refuses the
+   * commit. A refusal surfaces from {@link #execute(Transaction)} as an {@link
+   * IllegalArgumentException}.
+   *
+   * <p>Allocating the first definition on a table with reusable field ids makes field ids
+   * non-reusable in the same commit. This is permanent, even after the definitions are removed, and
+   * the versions written before that commit can no longer be restored (they stay readable).
+   *
+   * @param clusteringDefinitions the complete list of definitions, or null (the default) to leave
+   *     them unchanged
+   * @return this builder instance
+   */
+  public CommitBuilder clusteringDefinitions(List<ClusteringDefinition> clusteringDefinitions) {
+    this.clusteringDefinitions = clusteringDefinitions;
+    return this;
+  }
+
+  /**
    * Set a timeout for the commit operation.
    *
    * <p>If the commit (including retries on conflict) does not complete within {@code timeout},
@@ -314,7 +345,8 @@ public class CommitBuilder {
                 namespaceClient,
                 tableId,
                 namespaceClientManagedVersioning,
-                commitTimeoutNanos);
+                commitTimeoutNanos,
+                clusteringDefinitions);
         if (useDerivedAllocator) {
           result.initializeDerivedAllocator(dataset);
         } else {
@@ -339,7 +371,8 @@ public class CommitBuilder {
               maxRetries,
               skipAutoCleanup,
               namespaceClientManagedVersioning,
-              commitTimeoutNanos);
+              commitTimeoutNanos,
+              clusteringDefinitions);
       result.setAllocator(allocator);
       return result;
     }
@@ -359,7 +392,8 @@ public class CommitBuilder {
       Object namespace,
       Object tableId,
       boolean namespaceClientManagedVersioning,
-      long commitTimeoutNanos);
+      long commitTimeoutNanos,
+      List<ClusteringDefinition> clusteringDefinitions);
 
   private static native Dataset nativeCommitToUri(
       String uri,
@@ -375,5 +409,6 @@ public class CommitBuilder {
       int maxRetries,
       boolean skipAutoCleanup,
       boolean namespaceClientManagedVersioning,
-      long commitTimeoutNanos);
+      long commitTimeoutNanos,
+      List<ClusteringDefinition> clusteringDefinitions);
 }

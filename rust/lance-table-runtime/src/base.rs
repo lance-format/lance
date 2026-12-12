@@ -12,7 +12,7 @@ use lance_io::object_store::{
     StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri, normalized_storage_location,
     parse_base_scoped_key, storage_prefix_match,
 };
-use lance_table::format::{BasePath, DeletionFile, IndexMetadata, Manifest};
+use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manifest};
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
 use object_store::path::Path;
 
@@ -23,6 +23,30 @@ use crate::{Table, TableState, TableView};
 enum BaseBinding<'a> {
     Primary(Path),
     External(Option<&'a ObjectStoreParams>),
+}
+
+pub(crate) fn deletion_base<'a>(
+    base_paths: &'a HashMap<u32, BasePath>,
+    deletion_file: &DeletionFile,
+) -> Result<Option<&'a BasePath>> {
+    match deletion_file.base_id {
+        Some(base_id) if deletion_file.inline.is_none() => {
+            let base_path = base_paths.get(&base_id).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "base_path id {} not found for deletion_file {:?}",
+                    base_id, deletion_file
+                ))
+            })?;
+            if !base_path.is_dataset_root {
+                return Err(Error::internal(format!(
+                    "base_path id {} is not a dataset root for deletion_file {:?}",
+                    base_id, deletion_file
+                )));
+            }
+            Ok(Some(base_path))
+        }
+        _ => Ok(None),
+    }
 }
 
 pub(crate) fn matching_base_params<'a>(
@@ -121,7 +145,11 @@ impl TableState {
             return Ok(BaseBinding::External(None));
         }
         Err(Error::invalid_input(format!(
-            "Storage base {uri} is outside dataset {}; authorize its prefix with base_store_params",
+            "Storage base {uri} is outside dataset {}; authorize its prefix with base_store_params. \
+             Starting in Lance v16, registered bases outside the table root, including shallow clone \
+             sources, require an explicit prefix grant by default. \
+             For physical branch paths, open the table root URI with a branch selector. \
+             For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters.",
             root.uri
         )))
     }
@@ -369,25 +397,21 @@ impl TableView<'_> {
         }
     }
 
-    pub fn dataset_dir_for_deletion(&self, deletion_file: &DeletionFile) -> Result<Path> {
-        match deletion_file.base_id.as_ref() {
-            Some(base_id) => {
-                let base_paths = &self.manifest.base_paths;
-                let base_path = base_paths.get(base_id).ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "base_path id {} not found for deletion_file {:?}",
-                        base_id, deletion_file
-                    ))
-                })?;
+    /// Resolve the data file's object store and complete key without opening it.
+    #[doc(hidden)]
+    pub async fn resolve_data_file_location(
+        &self,
+        file: &DataFile,
+    ) -> Result<(Arc<ObjectStore>, Path)> {
+        let directory = self.data_file_dir_for_base(file.base_id)?;
+        let store = self.object_store(file.base_id).await?;
+        let path = file.path_in(directory, &store);
+        Ok((store, path))
+    }
 
-                if !base_path.is_dataset_root {
-                    return Err(Error::internal(format!(
-                        "base_path id {} is not a dataset root for deletion_file {:?}",
-                        base_id, deletion_file
-                    )));
-                }
-                self.bound_base_path(base_path)
-            }
+    pub fn dataset_dir_for_deletion(&self, deletion_file: &DeletionFile) -> Result<Path> {
+        match deletion_base(&self.manifest.base_paths, deletion_file)? {
+            Some(base_path) => self.bound_base_path(base_path),
             None => Ok(self.state.base.clone()),
         }
     }

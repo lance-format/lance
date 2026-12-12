@@ -154,12 +154,12 @@ impl AzureBlobStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<Arc<dyn OSObjectStore>> {
+    ) -> Result<crate::object_store::opendal_store::OpendalStore> {
         let operator = Self::build_opendal_operator(base_path, storage_options)?;
-        Ok(Arc::new(finish_opendal_store(
+        Ok(finish_opendal_store(
             operator,
             storage_options.client_max_retries(),
-        )))
+        ))
     }
 
     async fn build_microsoft_azure_store(
@@ -268,15 +268,18 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             self.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
 
-        let (inner, paginated_lister) = if use_opendal {
+        let (inner, paginated_lister, directory_store) = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             // OpenDAL Azure intentionally uses static/environment-backed configuration only.
             // Namespace-vended dynamic credentials are supported on the native object_store path.
             // Listed in full: no paginated lister covers OpenDAL yet.
+            let store = self
+                .build_opendal_azure_store(&base_path, &storage_options)
+                .await?;
             (
-                self.build_opendal_azure_store(&base_path, &storage_options)
-                    .await?,
+                Arc::new(store.clone()) as Arc<dyn OSObjectStore>,
                 None,
+                Some(Arc::new(store.directory_view()) as Arc<dyn OSObjectStore>),
             )
         } else {
             let store = self
@@ -291,13 +294,25 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             (
                 store.clone() as Arc<dyn OSObjectStore>,
                 Some(store as Arc<dyn PaginatedListStore>),
+                None,
             )
         };
+        let directory_store = directory_store
+            .map(|store| with_throttling(throttle_state.clone(), false, store, None).0);
         let (inner, paginated_lister) =
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
-            mutation_backend: None,
+            directory_store: directory_store.map(|store| (store, Arc::downgrade(&inner))),
+            mutation_backend: (!use_opendal && params.http_connector.is_none()).then(|| {
+                (
+                    crate::object_store::MutationBackend::SinglePutGeneration {
+                        use_version_id: false,
+                    },
+                    Arc::downgrade(&inner),
+                )
+            }),
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -307,6 +322,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             local_fsync: false,
             scheme,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: true,
@@ -317,6 +333,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             store_prefix: self
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             paginated_lister,
+            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }
@@ -881,6 +898,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(path.as_ref(), expected_path);
+        assert!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(!store.exists(&path).await.unwrap());
         assert!(connector.connects.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         assert_eq!(

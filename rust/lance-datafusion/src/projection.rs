@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaBuilder};
 use datafusion::{
     common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     logical_expr::{
@@ -22,7 +22,7 @@ use tracing::instrument;
 
 use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, ROW_OFFSET,
-    Result, WILDCARD,
+    ROW_OFFSET_FIELD, Result, WILDCARD,
     datatypes::{Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema},
 };
 
@@ -602,8 +602,49 @@ impl ProjectionPlan {
         !self.requested_output_expr.is_empty()
     }
 
+    /// The output expressions as parsed, before constant folding, so callers
+    /// can inspect their volatility.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    /// # use datafusion::logical_expr::{Expr, Volatility};
+    /// # use lance_core::datatypes::Schema;
+    /// # use lance_datafusion::projection::ProjectionPlan;
+    /// # fn example() -> lance_core::Result<()> {
+    /// let x = Field::new("x", DataType::Int64, false);
+    /// let schema = Schema::try_from(&ArrowSchema::new(vec![x]))?;
+    /// let columns = [("x", "x"), ("at", "now()")];
+    /// let plan = ProjectionPlan::from_expressions(Arc::new(schema), &columns)?;
+    /// let is_volatile = |expr: &Expr| {
+    ///     matches!(expr, Expr::ScalarFunction(f)
+    ///         if f.func.signature().volatility != Volatility::Immutable)
+    /// };
+    /// assert!(plan.raw_output_exprs().any(is_volatile));
+    /// // The output plan holds `now()` folded into a literal.
+    /// assert!(!plan.requested_output_expr.iter().any(|column| is_volatile(&column.expr)));
+    /// # Ok(())
+    /// # }
+    /// # example().unwrap();
+    /// ```
+    pub fn raw_output_exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.requested_output_expr.iter().map(|column| {
+            self.raw_output_exprs
+                .get(&column.name)
+                .unwrap_or(&column.expr)
+        })
+    }
+
     pub fn output_schema(&self) -> Result<ArrowSchema> {
         let physical_schema = self.physical_projection.to_arrow_schema();
+        let physical_schema = if self.must_add_row_offset {
+            // A nonempty take computes this column before applying the projection.
+            let mut schema = SchemaBuilder::from(&physical_schema);
+            schema.push(ROW_OFFSET_FIELD.clone().with_nullable(false));
+            schema.finish()
+        } else {
+            physical_schema
+        };
         let exprs = self.to_physical_exprs(&physical_schema)?;
         let fields = exprs
             .iter()

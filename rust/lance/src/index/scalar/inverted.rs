@@ -1907,7 +1907,17 @@ where
         let index_store = uncached_index_store_for_existing(state.dataset, segment)
             .await
             .map_err(|err| (state.map_error)(segment, err))?;
-        let (frag_reuse_index, batch_remapping) = split_resolved_remapping(resolved);
+        let super::PreparedScalarOpen {
+            frag_reuse_index,
+            batch_remapping,
+            ..
+        } = super::prepare_scalar_open_state(
+            state.dataset,
+            segment,
+            &resolved,
+            &InvertedIndexPlugin,
+        )
+        .map_err(|err| (state.map_error)(segment, err))?;
         let index_version = u32::try_from(segment.index_version).unwrap_or(0);
 
         match read_fts_segment_metadata(index_store.as_ref())
@@ -2511,6 +2521,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let details =
             normalize_inverted_details(&metadata, InvertedIndexDetails::default()).unwrap();
@@ -2537,6 +2549,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
         let posting_format_version = details.posting_format_version;
@@ -2562,6 +2576,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
 
@@ -2594,6 +2610,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
 
@@ -2839,6 +2857,7 @@ mod tests {
         .await
         .unwrap();
         let params = InvertedIndexParams::default().num_workers(1);
+        crate::index::segment::test_minor_version::set(1);
         let mut sources = Vec::new();
         let mut originals = Vec::new();
         for fragments in [0, 1].chunks(2 / input_count) {
@@ -2874,6 +2893,8 @@ mod tests {
             .unwrap();
         let uuid = winner.uuid;
         assert!(sources.iter().all(|source| source.uuid != uuid));
+        assert!(sources.iter().all(|source| source.minor_version == 1));
+        assert_eq!(winner.minor_version, 1);
         let published = index_file_contents(&dataset, uuid).await;
         let reported: BTreeMap<_, _> = winner
             .files

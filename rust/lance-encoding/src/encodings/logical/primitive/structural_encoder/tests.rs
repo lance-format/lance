@@ -3083,6 +3083,8 @@ async fn test_planar_parallel_single_column_round_trip(
 #[rstest::rstest]
 #[case::cohere_zstd("zstd", true)]
 #[case::cohere_lz4("lz4", true)]
+#[case::cohere_default_split("", true)]
+#[case::cohere_default_probe_pass_page_fallback("", false)]
 #[case::cohere_incompressible_fallback("zstd", false)]
 #[test_log::test(tokio::test)]
 async fn test_planar_fsl_bss_general_async_matches_sync(
@@ -3127,7 +3129,8 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
         ) -> Option<CompressionFieldParams> {
             matches!(field.data_type(), DataType::FixedSizeList(_, _)).then(|| {
                 CompressionFieldParams {
-                    compression: Some(self.compression.clone()),
+                    // An empty name stands for the default codec selection.
+                    compression: (!self.compression.is_empty()).then(|| self.compression.clone()),
                     bss: self.bss,
                     ..Default::default()
                 }
@@ -3138,7 +3141,48 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
     // 2304 * 1024 * 4 = 9 MiB (> PARALLEL_MIN_BYTES)
     let rows = 2304usize;
     let dim = 1024usize;
-    let values: Vec<f32> = if compressible {
+    let values: Vec<f32> = if compression.is_empty() && compressible {
+        // Cohere-like embeddings: f16 values widened to f32. The byte entropy
+        // admits ALP, but only the default split compresses them.
+        let mut state = 0x5eed_1234_u64;
+        (0..rows * dim)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let unit = (state >> 40) as f32 / (1 << 24) as f32 - 0.5;
+                <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native::from_f32(
+                    unit * 0.2,
+                )
+                .to_f32()
+            })
+            .collect()
+    } else if compression.is_empty() {
+        // Probe-passing windows (zeroed chunks at the four probe points) in an
+        // otherwise incompressible random page: enters the deferred async BSS
+        // path, then falls back to Flat when full-page compression fails the
+        // 85% threshold.
+        let rows_per_chunk = 8usize;
+        let num_chunks = rows / rows_per_chunk;
+        let mut probe_chunks = [0usize; 4];
+        for (i, slot) in probe_chunks.iter_mut().enumerate() {
+            *slot = i * (num_chunks - 1) / 3;
+        }
+        let mut state = 0xdead_beef_cafe_1234_u64;
+        (0..rows * dim)
+            .map(|idx| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let chunk = (idx / dim) / rows_per_chunk;
+                if probe_chunks.contains(&chunk) {
+                    0.0
+                } else {
+                    f32::from_bits(state as u32)
+                }
+            })
+            .collect()
+    } else if compressible {
         (0..rows * dim)
             .map(|i| {
                 let row = (i / dim) as u32;
@@ -3163,19 +3207,24 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
         Arc::new(Float32Array::from(values)),
         None,
     ));
-    let metadata = HashMap::from([(COMPRESSION_META_KEY.to_string(), compression.to_string())]);
+    let metadata = if compression.is_empty() {
+        HashMap::new()
+    } else {
+        HashMap::from([(COMPRESSION_META_KEY.to_string(), compression.to_string())])
+    };
     let arrow_field =
         ArrowField::new("emb", array.data_type().clone(), false).with_metadata(metadata.clone());
     let field = Field::try_from(&arrow_field).unwrap();
     let strategy: Arc<dyn CompressionStrategy> = Arc::new(FslLeafTestStrategy {
         inner: test_compression_strategy(TestEncoding::StructuralSparse, Default::default()),
         compression: compression.to_string(),
-        bss: (!compressible).then_some(BssMode::On),
+        bss: (!compression.is_empty() && !compressible).then_some(BssMode::On),
     });
     let data_block_probe =
         DataBlock::from_arrays_with_deferred_bit_width(std::slice::from_ref(&array), rows as u64);
     let repdef_probe = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
-    assert!(
+    let expect_deferred = !compression.is_empty() || cfg!(feature = "lz4");
+    assert_eq!(
         (FixedSizeListPage {
             column_idx: 0,
             field: &field,
@@ -3189,10 +3238,11 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
             },
             is_sparse: false,
         })
-        .deferred_bss_config(&data_block_probe, false)
+        .deferred_bss_config(&data_block_probe, false, None)
         .unwrap()
         .is_some(),
-        "test fixture must enter the async BSS deferred path"
+        expect_deferred,
+        "deferred_bss_config mismatch for compression={compression:?}, compressible={compressible}"
     );
     let options = EncodingOptions {
         cache_bytes_per_column: 16 << 20,
@@ -3221,10 +3271,10 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
         panic!("expected planar 2.3 page");
     };
     let codec = layout.values.as_ref().unwrap().codec.as_ref().unwrap();
-    if !compressible {
+    if !compressible || !expect_deferred {
         assert!(
             matches!(codec, pb23::value_plane::Codec::Zipped(_)),
-            "incompressible FSL should fall back to Zipped, got {codec:?}"
+            "incompressible or lz4-disabled FSL should fall back to Zipped, got {codec:?}"
         );
         let default_dec = DefaultDecompressionStrategy::default();
         let planar_dec = PlanarDecompressionStrategy::with_field(&default_dec, &field);
@@ -3279,10 +3329,27 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
     else {
         panic!("expected FSL compression");
     };
+    let Some(Compression::General(general)) =
+        fsl.values.as_deref().and_then(|v| v.compression.as_ref())
+    else {
+        panic!("expected General leaf compression, got {fsl:?}");
+    };
     assert!(matches!(
-        fsl.values.as_deref().and_then(|v| v.compression.as_ref()),
-        Some(Compression::General(_))
+        general
+            .values
+            .as_deref()
+            .and_then(|v| v.compression.as_ref()),
+        Some(Compression::ByteStreamSplit(_))
     ));
+    let expected_scheme = if compression == "zstd" {
+        metadata::CompressionScheme::CompressionAlgorithmZstd
+    } else {
+        metadata::CompressionScheme::CompressionAlgorithmLz4
+    };
+    assert_eq!(
+        general.compression.as_ref().unwrap().scheme,
+        expected_scheme as i32
+    );
 
     let data_block =
         DataBlock::from_arrays_with_deferred_bit_width(std::slice::from_ref(&array), rows as u64);
@@ -3503,7 +3570,7 @@ async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
     };
     assert!(
         list_page
-            .deferred_bss_config(&data_block, true)
+            .deferred_bss_config(&data_block, true, None)
             .unwrap()
             .is_some()
     );

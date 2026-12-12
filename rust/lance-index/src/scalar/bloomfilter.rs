@@ -15,10 +15,8 @@ use crate::scalar::registry::{
 use crate::scalar::{
     BloomFilterQuery, BuiltinIndexType, CreatedIndex, IndexFile, ScalarIndexParams, UpdateCriteria,
 };
-use arrow_array::cast::AsArray;
-use arrow_array::types;
 use arrow_array::{Array, BooleanArray, UInt64Array};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::TryStreamExt;
 use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::utils::bloomfilter::as_bytes;
@@ -56,6 +54,10 @@ use super::zoned::{
     ParallelZoneTrainer, ZoneBound, ZoneProcessor, matching_zone_fragments, rebuild_zones_parallel,
     search_zones,
 };
+
+mod query;
+
+use query::BloomFilterProbe;
 
 pub const BLOOMFILTER_FILENAME: &str = "bloomfilter.lance";
 const BLOOMFILTER_ITEM_META_KEY: &str = "bloomfilter_item";
@@ -400,164 +402,6 @@ impl BloomFilterIndex {
 
         Ok(blocks)
     }
-
-    fn evaluate_block_against_query(
-        &self,
-        block: &BloomFilterStatistics,
-        query: &BloomFilterQuery,
-    ) -> Result<bool> {
-        let sbbf = &block.bloom_filter;
-
-        match query {
-            BloomFilterQuery::IsNull() => {
-                // Use the has_null information to determine if this block contains nulls
-                Ok(block.has_null)
-            }
-            BloomFilterQuery::Equals(target) => {
-                if target.is_null() {
-                    // Handle null values using has_null information
-                    return Ok(block.has_null);
-                }
-
-                // Check the bloom filter for the target value
-                match target {
-                    // Signed integers
-                    datafusion_common::ScalarValue::Int8(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Int16(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Int32(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Int64(Some(val)) => Ok(sbbf.check(val)),
-                    // Unsigned integers
-                    datafusion_common::ScalarValue::UInt8(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::UInt16(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::UInt32(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::UInt64(Some(val)) => Ok(sbbf.check(val)),
-                    // Floating point
-                    datafusion_common::ScalarValue::Float32(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Float64(Some(val)) => Ok(sbbf.check(val)),
-                    // String types
-                    datafusion_common::ScalarValue::Utf8(Some(val)) => Ok(sbbf.check(val.as_str())),
-                    datafusion_common::ScalarValue::LargeUtf8(Some(val)) => {
-                        Ok(sbbf.check(val.as_str()))
-                    }
-                    // Binary types
-                    datafusion_common::ScalarValue::Binary(Some(val)) => {
-                        Ok(sbbf.check(val.as_slice()))
-                    }
-                    datafusion_common::ScalarValue::LargeBinary(Some(val)) => {
-                        Ok(sbbf.check(val.as_slice()))
-                    }
-                    // Date and time types
-                    datafusion_common::ScalarValue::Date32(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Date64(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Time32Second(Some(val)) => Ok(sbbf.check(val)),
-                    datafusion_common::ScalarValue::Time32Millisecond(Some(val)) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::Time64Microsecond(Some(val)) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::Time64Nanosecond(Some(val)) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::TimestampSecond(Some(val), _) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::TimestampMillisecond(Some(val), _) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::TimestampMicrosecond(Some(val), _) => {
-                        Ok(sbbf.check(val))
-                    }
-                    datafusion_common::ScalarValue::TimestampNanosecond(Some(val), _) => {
-                        Ok(sbbf.check(val))
-                    }
-                    _ => Err(Error::invalid_input_source(
-                        format!("Unsupported data type in bloom filter query: {:?}", target).into(),
-                    )),
-                }
-            }
-            BloomFilterQuery::IsIn(values) => {
-                macro_rules! check_primitive {
-                    ($ty:ty) => {
-                        values
-                            .as_primitive::<$ty>()
-                            .iter()
-                            .any(|value| value.map_or(block.has_null, |v| sbbf.check(&v)))
-                    };
-                }
-
-                Ok(match values.data_type() {
-                    DataType::Int8 => check_primitive!(types::Int8Type),
-                    DataType::Int16 => check_primitive!(types::Int16Type),
-                    DataType::Int32 => check_primitive!(types::Int32Type),
-                    DataType::Int64 => check_primitive!(types::Int64Type),
-                    DataType::UInt8 => check_primitive!(types::UInt8Type),
-                    DataType::UInt16 => check_primitive!(types::UInt16Type),
-                    DataType::UInt32 => check_primitive!(types::UInt32Type),
-                    DataType::UInt64 => check_primitive!(types::UInt64Type),
-                    DataType::Float32 => check_primitive!(types::Float32Type),
-                    DataType::Float64 => check_primitive!(types::Float64Type),
-                    DataType::Date32 => check_primitive!(types::Date32Type),
-                    DataType::Date64 => check_primitive!(types::Date64Type),
-                    DataType::Time32(TimeUnit::Second) => check_primitive!(types::Time32SecondType),
-                    DataType::Time32(TimeUnit::Millisecond) => {
-                        check_primitive!(types::Time32MillisecondType)
-                    }
-                    DataType::Time64(TimeUnit::Microsecond) => {
-                        check_primitive!(types::Time64MicrosecondType)
-                    }
-                    DataType::Time64(TimeUnit::Nanosecond) => {
-                        check_primitive!(types::Time64NanosecondType)
-                    }
-                    DataType::Timestamp(TimeUnit::Second, _) => {
-                        check_primitive!(types::TimestampSecondType)
-                    }
-                    DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                        check_primitive!(types::TimestampMillisecondType)
-                    }
-                    DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                        check_primitive!(types::TimestampMicrosecondType)
-                    }
-                    DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                        check_primitive!(types::TimestampNanosecondType)
-                    }
-                    DataType::Utf8 => values
-                        .as_string::<i32>()
-                        .iter()
-                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
-                    DataType::LargeUtf8 => values
-                        .as_string::<i64>()
-                        .iter()
-                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
-                    DataType::Binary => values
-                        .as_binary::<i32>()
-                        .iter()
-                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
-                    DataType::LargeBinary => values
-                        .as_binary::<i64>()
-                        .iter()
-                        .any(|value| value.map_or(block.has_null, |v| sbbf.check(v))),
-                    DataType::Null => block.has_null && !values.is_empty(),
-                    data_type => {
-                        // A matching NULL short-circuits the list, but only if it
-                        // occurs before the first unsupported non-null value.
-                        let nulls = values.logical_nulls();
-                        for i in 0..values.len() {
-                            if nulls.as_ref().is_none_or(|n| n.is_valid(i)) {
-                                return Err(Error::invalid_input(format!(
-                                    "Unsupported data type in bloom filter query: {data_type}"
-                                )));
-                            }
-                            if block.has_null {
-                                return Ok(true);
-                            }
-                        }
-                        false
-                    }
-                })
-            }
-        }
-    }
 }
 
 #[async_trait]
@@ -588,14 +432,12 @@ impl Index for BloomFilterIndex {
     }
 
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
-        let mut frag_ids = RoaringBitmap::new();
-
-        // Loop through zones and add unique fragment IDs to the bitmap
-        for block in &self.zones {
-            frag_ids.insert(block.bound.fragment_id as u32);
-        }
-
-        Ok(frag_ids)
+        super::zoned::zone_bounds_included_frags(
+            self.zones.iter().map(|block| &block.bound),
+            self.frag_reuse_index.as_deref(),
+            self.batch_remapper.as_deref(),
+        )
+        .await
     }
 }
 
@@ -612,9 +454,8 @@ impl ScalarIndex for BloomFilterIndex {
         {
             SearchResult::exact(null_rows.clone())
         } else {
-            search_zones(&self.zones, metrics, |block| {
-                self.evaluate_block_against_query(block, query)
-            })?
+            let mut probe = BloomFilterProbe::new(query);
+            search_zones(&self.zones, metrics, |block| probe.matches(block))?
         };
 
         let (selected, nulls) = if let Some(remapper) = &self.frag_reuse_index {
@@ -663,10 +504,8 @@ impl ScalarIndex for BloomFilterIndex {
         {
             return Ok(Some(null_rows.iter().map(|(&id, _)| id).collect()));
         }
-        matching_zone_fragments(&self.zones, metrics, |zone| {
-            self.evaluate_block_against_query(zone, typed_query)
-        })
-        .map(Some)
+        let mut probe = BloomFilterProbe::new(typed_query);
+        matching_zone_fragments(&self.zones, metrics, |zone| probe.matches(zone)).map(Some)
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -1873,6 +1712,14 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         BLOOMFILTER_INDEX_VERSION
     }
@@ -1969,6 +1816,7 @@ impl TrainingRequest for BloomFilterIndexTrainingRequest {
 
 #[cfg(test)]
 mod tests {
+    use super::BloomFilterProbe;
     use crate::frag_reuse::{FragReuseIndex, FragReuseIndexDetails, FragReuseIndexHandle};
     use crate::progress::NoopIndexBuildProgress;
     use crate::scalar::registry::VALUE_COLUMN_NAME;
@@ -2978,26 +2826,75 @@ mod tests {
         }
         let block = &index.zones[0];
         let empty = BloomFilterQuery::IsIn(arrow_array::new_empty_array(&DataType::Int64));
-        assert!(!index.evaluate_block_against_query(block, &empty).unwrap());
+        assert!(!BloomFilterProbe::new(&empty).matches(block).unwrap());
         let only_null = BloomFilterQuery::IsIn(arrow_array::new_null_array(&DataType::Null, 1));
-        assert!(
-            index
-                .evaluate_block_against_query(block, &only_null)
-                .unwrap()
-        );
+        assert!(BloomFilterProbe::new(&only_null).matches(block).unwrap());
 
         let unsupported =
             |values| BloomFilterQuery::IsIn(Arc::new(arrow_array::BooleanArray::from(values)));
-        let error = index
-            .evaluate_block_against_query(block, &unsupported(vec![Some(true), None]))
+        let error = BloomFilterProbe::new(&unsupported(vec![Some(true), None]))
+            .matches(block)
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("Boolean"));
         assert!(
-            index
-                .evaluate_block_against_query(block, &unsupported(vec![None, Some(true)]))
+            BloomFilterProbe::new(&unsupported(vec![None, Some(true)]))
+                .matches(block)
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_bloomfilter_candidate_fragment_validation_order() {
+        let (_dir, store) = test_store();
+        write_two_fragment_index(store.as_ref()).await;
+        let mut index = BloomFilterIndex::load_with_max_array_length(
+            store,
+            None,
+            &LanceCache::no_cache(),
+            super::MAX_BLOOMFILTER_ARRAY_LENGTH,
+        )
+        .await
+        .unwrap();
+
+        // The first zone has a null, the second does not. Once the first
+        // matches, the fragment path skips the second zone.
+        index.zones.truncate(2);
+        index.zones[1].has_null = false;
+        let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::BooleanArray::from(vec![
+            None,
+            Some(true),
+        ])));
+        let metrics = &NoOpMetricsCollector;
+        let equals_null = BloomFilterQuery::Equals(ScalarValue::Int64(None));
+        let result = index.search(&equals_null, metrics).await.unwrap();
+        let SearchResult::AtMost(mask) = result else {
+            panic!("null equality must remain a zone-level result");
+        };
+        assert_eq!(mask.selected_rows(), &row_addrs(&[(0, 0), (0, 1)]));
+        assert_eq!(
+            index
+                .candidate_fragment_ids(&equals_null, metrics)
+                .await
+                .unwrap(),
+            Some(RoaringBitmap::from_iter([0]))
+        );
+        assert_eq!(
+            index.candidate_fragment_ids(&query, metrics).await.unwrap(),
+            Some(RoaringBitmap::from_iter([0]))
+        );
+        let error = index.search(&query, metrics).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("Boolean"));
+
+        index.zones[0].bound.length = 0;
+        index.zones[1].bound.fragment_id = u64::from(u32::MAX) + 1;
+        let error = index
+            .candidate_fragment_ids(&query, metrics)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("Invalid zone fragment ID"));
     }
 
     #[test]
@@ -3555,6 +3452,20 @@ mod tests {
         let (_old_dir, old_store) = test_store();
         write_two_fragment_index(old_store.as_ref()).await;
         let index = load_remapped(old_store, &mapping, tagged).await;
+        let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::Int64Array::from(vec![10])));
+        let result = index.search(&query, &NoOpMetricsCollector).await.unwrap();
+        let SearchResult::AtMost(mask) = result else {
+            panic!("expected an inexact result");
+        };
+        assert_eq!(mask.selected_rows(), &row_addrs(&[(3, 0), (3, 2)]));
+        assert_eq!(
+            index
+                .candidate_fragment_ids(&query, &NoOpMetricsCollector)
+                .await
+                .unwrap(),
+            None
+        );
+
         let (_new_dir, new_store) = test_store();
         let old_data_filter = OldIndexDataFilter::Fragments {
             to_keep: RoaringBitmap::from_iter([3]),

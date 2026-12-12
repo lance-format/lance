@@ -22,8 +22,16 @@ torch = pytest.importorskip("torch")
 from lance.torch.data import (  # noqa: E402
     LanceDataset,
     SafeLanceDataset,
+    TensorDataset,
     _bf16_to_tensor,
 )
+
+
+@pytest.mark.parametrize("arange", [np.arange, torch.arange], ids=["numpy", "torch"])
+def test_tensor_dataset_batches_one_dimensional_input(arange):
+    dataset = TensorDataset(arange(5), batch_size=2)
+    batches = torch.utils.data.DataLoader(dataset, batch_size=None)
+    assert [batch.tolist() for batch in batches] == [[0, 1], [2, 3], [4]]
 
 
 def test_iter_over_dataset_fixed_shape_tensor(tmp_path):

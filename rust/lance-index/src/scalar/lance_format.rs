@@ -119,6 +119,9 @@ pub struct LanceIndexStore {
     format_version: ConcreteFileVersion,
     /// Base I/O priority for all requests this store submits to `scheduler`.
     io_priority: u64,
+    /// Whether this store was scoped with an explicit [`IndexStore::with_io_buffer_size`]
+    /// budget, in which case its readers must not be shared via the reader cache.
+    has_custom_io_budget: bool,
     /// None preserves the normal file-writer default; Some caps its configured column cache.
     write_buffer_size: Option<u64>,
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
@@ -197,6 +200,7 @@ impl LanceIndexStore {
             written_metadata_sizes: Arc::default(),
             format_version,
             io_priority: 0,
+            has_custom_io_budget: false,
             write_buffer_size: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
@@ -915,6 +919,27 @@ impl IndexReader for CurrentIndexReader {
         Ok(batch)
     }
 
+    async fn estimate_read(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        projection: Option<&[&str]>,
+    ) -> Result<u64> {
+        let num_rows = self.0.num_rows();
+        let ranges = ranges
+            .iter()
+            .map(|range| (range.start as u64).min(num_rows)..(range.end as u64).min(num_rows))
+            .filter(|range| !range.is_empty())
+            .collect::<Vec<_>>();
+        if ranges.is_empty() {
+            return Ok(0);
+        }
+        let estimate = self
+            .0
+            .estimate_read(&ranges, Some(self.resolve_projection(projection)?))
+            .await?;
+        Ok(estimate.total_bytes())
+    }
+
     async fn read_ranges(
         &self,
         ranges: &[std::ops::Range<usize>],
@@ -928,18 +953,7 @@ impl IndexReader for CurrentIndexReader {
         if ranges.is_empty() {
             return empty_batch();
         }
-        let projection = if let Some(projection) = projection {
-            versions::reader_projection_from_column_names(
-                self.0.metadata().version(),
-                self.0.schema(),
-                projection,
-            )?
-        } else {
-            versions::reader_projection_from_whole_schema(
-                self.0.schema(),
-                self.0.metadata().version(),
-            )
-        };
+        let projection = self.resolve_projection(projection)?;
         // `DecodeBatchScheduler::schedule_ranges` requires sorted,
         // non-overlapping ranges; sort internally and permute the
         // result back to caller order so callers don't have to know.
@@ -1011,18 +1025,7 @@ impl IndexReader for CurrentIndexReader {
                 futures::stream::empty(),
             )));
         }
-        let projection = if let Some(projection) = projection {
-            versions::reader_projection_from_column_names(
-                self.0.metadata().version(),
-                self.0.schema(),
-                projection,
-            )?
-        } else {
-            versions::reader_projection_from_whole_schema(
-                self.0.schema(),
-                self.0.metadata().version(),
-            )
-        };
+        let projection = self.resolve_projection(projection)?;
         // The v2 decoder emits exactly `batch_size` rows per batch for a range read
         // (only the final batch is shorter), so the stream is page-aligned with
         // `read_record_batch` when the range starts on a page boundary.
@@ -1076,6 +1079,25 @@ impl IndexReader for CurrentIndexReader {
         // The manifest records each index file's size and passes it to the reader
         // at open, so it's already in metadata here (no extra I/O).
         Some(self.0.metadata().file_size())
+    }
+
+    fn retained_size_bytes(&self) -> Option<usize> {
+        let metadata = self.0.metadata();
+        let total_pages: usize = metadata
+            .column_infos
+            .iter()
+            .map(|col| col.page_infos.len())
+            .sum();
+        // Precharge decoded file metadata plus the lazily built per-page
+        // scheduler pool slots (`RwLock<Weak<_>>` + `u64` row ends) and
+        // `SingleGetIndex` arrays (`page_starts`, `page_ends`, `page_buffers`).
+        let per_page_overhead = std::mem::size_of::<std::sync::RwLock<std::sync::Weak<()>>>()
+            + 4 * std::mem::size_of::<u64>();
+        Some(
+            std::mem::size_of_val(self)
+                .saturating_add(metadata.deep_size_of())
+                .saturating_add(total_pages.saturating_mul(per_page_overhead)),
+        )
     }
 }
 
@@ -1219,6 +1241,13 @@ impl IndexStore for LanceIndexStore {
         self.object_store.range_readers_may_pin_local_files()
     }
 
+    fn can_cache_readers_in(&self, cache: &lance_core::cache::WeakLanceCache) -> bool {
+        !self.readers_may_pin_local_files()
+            && !self.has_custom_io_budget
+            && self.io_priority == 0
+            && !cache.shares_backend_with(&self.metadata_cache)
+    }
+
     fn io_parallelism(&self) -> usize {
         self.object_store.io_parallelism()
     }
@@ -1277,6 +1306,7 @@ impl IndexStore for LanceIndexStore {
                     ..SchedulerConfig::max_bandwidth(&self.object_store)
                 },
             ),
+            has_custom_io_budget: true,
             ..self.clone()
         })
     }

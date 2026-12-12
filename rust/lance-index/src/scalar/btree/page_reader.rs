@@ -6,6 +6,8 @@ use std::{collections::HashMap, fmt::Debug, pin::Pin, sync::Arc};
 use arrow_array::{RecordBatch, cast::AsArray, types::UInt64Type};
 use arrow_schema::Schema;
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
+use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
@@ -18,7 +20,7 @@ use super::{
     BTREE_IDS_COLUMN, BTREE_PAGES_NAME, BTreeLookup, Matches, PAGE_PREFETCH_CHUNK_SIZE, PageQuery,
     flat::PageMatches,
 };
-use crate::metrics::MetricsCollector;
+use crate::metrics::{MetricsCollector, reserve_index_load};
 use crate::scalar::{IndexReader, IndexStore};
 
 impl BTreeLookup {
@@ -80,6 +82,12 @@ impl BTreeLookup {
     }
 }
 
+/// The rows of page `page_number` in a pages file of `batch_size` rows per page.
+pub(super) fn page_rows(page_number: u32, batch_size: u64) -> std::ops::Range<usize> {
+    let start = page_number as usize * batch_size as usize;
+    start..start + batch_size as usize
+}
+
 /// Read `ids`-only projections for fully-matched (`Matches::All`) or
 /// all-unknown (`Matches::AllUnknown`) cold BTree pages in bounded chunks
 /// without decoding the `values` column, preserving each page's tag.
@@ -96,6 +104,19 @@ pub(super) async fn read_ids_only_pages(
     let reader = page_reader.get().await?;
     for chunk in pages.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
         let batch_numbers: Vec<u64> = chunk.iter().map(|m| m.page_id() as u64).collect();
+        let _reservation = reserve_index_load(metrics, || {
+            let pages: Vec<_> = chunk
+                .iter()
+                .map(|m| page_rows(m.page_id(), batch_size))
+                .collect();
+            let reader = reader.clone();
+            async move {
+                reader
+                    .estimate_read(&pages, Some(&[BTREE_IDS_COLUMN]))
+                    .await
+            }
+        })
+        .await;
         let batches = reader
             .read_record_batches_projected(&batch_numbers, batch_size, Some(&[BTREE_IDS_COLUMN]))
             .await?;
@@ -136,15 +157,111 @@ pub(super) async fn read_ids_only_pages(
     Ok(out)
 }
 
+/// Cached remote page-file reader stored in `index_cache` as an independently
+/// weighted entry so retained file metadata and page-scheduler structures stay
+/// strictly bounded by the index cache capacity.
+struct CachedPageFileReader {
+    store: Arc<dyn IndexStore>,
+    reader: Arc<dyn IndexReader>,
+    retained_bytes: usize,
+}
+
+impl std::fmt::Debug for CachedPageFileReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedPageFileReader")
+            .field("store", &self.store)
+            .field("retained_bytes", &self.retained_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CachedPageFileReader {
+    fn try_new(store: Arc<dyn IndexStore>, reader: Arc<dyn IndexReader>) -> Option<Self> {
+        let retained_bytes = reader.retained_size_bytes()?;
+        Some(Self {
+            store,
+            reader,
+            retained_bytes,
+        })
+    }
+}
+
+impl DeepSizeOf for CachedPageFileReader {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.store.deep_size_of_children(context) + self.retained_bytes
+    }
+}
+
+/// Per-index cache key for an opened remote BTree page file.
+///
+/// The cache is already namespaced per index, so keying by `file_name` isolates
+/// both single-file (`page_data.lance`) and range-partitioned
+/// (`part_i_page_file.lance`) readers while letting the cache evict each file
+/// independently.
+struct BTreePageReaderKey<'a> {
+    file_name: &'a str,
+}
+
+impl CacheKey for BTreePageReaderKey<'_> {
+    type ValueType = CachedPageFileReader;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        format!("page-reader-{}", self.file_name).into()
+    }
+
+    fn type_name() -> &'static str {
+        "BTreePageReader"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.btree-page-reader-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_str(self.file_name);
+    }
+}
+
+async fn open_or_reuse_page_file(
+    store: &Arc<dyn IndexStore>,
+    file_name: &str,
+    reader_cache: Option<&WeakLanceCache>,
+) -> Result<Arc<dyn IndexReader>> {
+    let Some(cache) =
+        reader_cache.filter(|cache| cache.is_enabled() && store.can_cache_readers_in(cache))
+    else {
+        return store.open_index_file(file_name).await;
+    };
+
+    let key = BTreePageReaderKey { file_name };
+    if let Some(cached) = cache.get_with_key(&key).await
+        && store.is_same_storage_binding(cached.store.as_ref())
+    {
+        return Ok(cached.reader.clone());
+    }
+
+    // Open on miss or storage-binding rotation. Only admit readers that report
+    // a complete retained-size estimate so legacy readers remain query scoped.
+    let reader = store.open_index_file(file_name).await?;
+    if let Some(entry) = CachedPageFileReader::try_new(store.clone(), reader.clone()) {
+        cache.insert_with_key(&key, Arc::new(entry)).await;
+    }
+    Ok(reader)
+}
+
 /// Lazily opens the BTree page file reader on first miss and shares it across reads.
 ///
 /// If all pages are cached we never open the page file. Once opened, subsequent
-/// callers reuse the initialized reader without acquiring a mutex.
+/// callers reuse the initialized reader without acquiring a mutex. When backed
+/// by a `reader_cache`, remote readers with stable storage bindings are cached
+/// per page file with weighted eviction so cross-query opens reuse them without
+/// pinning unbounded memory in `BTreeIndexState`.
 #[derive(Clone)]
 pub(super) struct LazyIndexReader {
     index_reader: Arc<ReaderCell>,
     store: Arc<dyn IndexStore>,
     ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
+    reader_cache: Option<WeakLanceCache>,
 }
 
 type ReaderCell = OnceCell<Arc<dyn IndexReader>>;
@@ -166,6 +283,20 @@ impl LazyIndexReader {
             index_reader: Arc::new(OnceCell::new()),
             store,
             ranges_to_files,
+            reader_cache: None,
+        }
+    }
+
+    pub(super) fn with_reader_cache(
+        store: Arc<dyn IndexStore>,
+        ranges_to_files: Option<Arc<RangeInclusiveMap<u32, (String, u32)>>>,
+        reader_cache: WeakLanceCache,
+    ) -> Self {
+        Self {
+            index_reader: Arc::new(OnceCell::new()),
+            store,
+            ranges_to_files,
+            reader_cache: Some(reader_cache),
         }
     }
 
@@ -177,9 +308,15 @@ impl LazyIndexReader {
                     Ok(Arc::new(LazyRangedIndexReader::new(
                         self.store.clone(),
                         ranges_to_files.clone(),
+                        self.reader_cache.clone(),
                     )) as Arc<dyn IndexReader>)
                 } else {
-                    self.store.open_index_file(BTREE_PAGES_NAME).await
+                    open_or_reuse_page_file(
+                        &self.store,
+                        BTREE_PAGES_NAME,
+                        self.reader_cache.as_ref(),
+                    )
+                    .await
                 }
             })
             .await?;
@@ -193,17 +330,20 @@ struct LazyRangedIndexReader {
     readers: Arc<Mutex<HashMap<String, Arc<ReaderCell>>>>,
     store: Arc<dyn IndexStore>,
     ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
+    reader_cache: Option<WeakLanceCache>,
 }
 
 impl LazyRangedIndexReader {
     fn new(
         store: Arc<dyn IndexStore>,
         ranges_to_files: Arc<RangeInclusiveMap<u32, (String, u32)>>,
+        reader_cache: Option<WeakLanceCache>,
     ) -> Self {
         Self {
             readers: Arc::new(Mutex::new(HashMap::new())),
             store,
             ranges_to_files,
+            reader_cache,
         }
     }
 
@@ -216,7 +356,9 @@ impl LazyRangedIndexReader {
                 .clone()
         };
         let reader = reader_cell
-            .get_or_try_init(|| async { self.store.open_index_file(file_name).await })
+            .get_or_try_init(|| async {
+                open_or_reuse_page_file(&self.store, file_name, self.reader_cache.as_ref()).await
+            })
             .await?;
         Ok(reader.clone())
     }

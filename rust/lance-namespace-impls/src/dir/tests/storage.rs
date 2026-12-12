@@ -811,6 +811,7 @@ enum ListBehavior {
     Internal,
     NotFound,
     EmptyListing,
+    RejectEncodedSlash,
     WithoutEtags,
     RetargetTagOnBranchRead,
     DeleteTagOnRead,
@@ -935,11 +936,19 @@ impl OSObjectStore for FailingListStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        let behavior = *self.behavior.lock().unwrap();
+        if matches!(behavior, Some(ListBehavior::RejectEncodedSlash))
+            && prefix.is_some_and(|path| path.as_ref().contains("%2F"))
+        {
+            return futures::stream::once(async {
+                Err(ObjectStoreError::NotSupported {
+                    source: "path parts containing an encoded slash are unsupported".into(),
+                })
+            })
+            .boxed();
+        }
         let entries = self.target.list(prefix);
-        if matches!(
-            *self.behavior.lock().unwrap(),
-            Some(ListBehavior::WithoutEtags)
-        ) {
+        if matches!(behavior, Some(ListBehavior::WithoutEtags)) {
             entries
                 .map_ok(|mut meta| {
                     meta.e_tag = None;
@@ -962,7 +971,8 @@ impl OSObjectStore for FailingListStore {
                 | ListBehavior::DeleteTagOnManifestRead
                 | ListBehavior::DeleteBranchTagAfterLookup
                 | ListBehavior::DeleteBranchTagOnManifestRead
-                | ListBehavior::ReadUntaggedManifestOnce,
+                | ListBehavior::ReadUntaggedManifestOnce
+                | ListBehavior::RejectEncodedSlash,
             ) => self.target.list_with_delimiter(prefix).await,
             Some(ListBehavior::EmptyListing) => Ok(ListResult {
                 common_prefixes: Vec::new(),
@@ -1056,6 +1066,74 @@ async fn failing_list_namespace() -> (
         .await
         .unwrap();
     (namespace, temp_dir, behavior)
+}
+
+#[tokio::test]
+async fn test_drop_keeps_registration_for_unsupported_path() {
+    let temp_dir = TempStdDir::default();
+    let root_uri = file_object_store_uri(temp_dir.to_str().unwrap());
+    let behavior = Arc::new(Mutex::new(None));
+    let session = build_failing_list_session(behavior.clone());
+    let namespace = DirectoryNamespaceBuilder::new(root_uri.clone())
+        .session(session.clone())
+        .dir_listing_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let table_id = vec!["events".to_owned()];
+    let location = "a%2Fb";
+    let directory = temp_dir.join(location);
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("data"), b"keep this object").unwrap();
+    let mut register = lance_namespace::models::RegisterTableRequest::new(location.into());
+    register.id = Some(table_id.clone());
+    namespace.register_table(register).await.unwrap();
+    let describe = DescribeTableRequest {
+        id: Some(table_id.clone()),
+        ..Default::default()
+    };
+    let expected_location = namespace
+        .describe_table(describe.clone())
+        .await
+        .unwrap()
+        .location;
+    assert!(expected_location.is_some());
+
+    *behavior.lock().unwrap() = Some(ListBehavior::RejectEncodedSlash);
+    let error = namespace
+        .drop_table(DropTableRequest {
+            id: Some(table_id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::NotSupported { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("encoded slash"));
+    assert_eq!(
+        std::fs::read(directory.join("data")).unwrap(),
+        b"keep this object"
+    );
+
+    let reopened = DirectoryNamespaceBuilder::new(root_uri)
+        .session(session)
+        .dir_listing_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let described = reopened.describe_table(describe).await.unwrap();
+    assert_eq!(described.location, expected_location);
+    *behavior.lock().unwrap() = None;
+    reopened
+        .drop_table(DropTableRequest {
+            id: Some(table_id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!directory.exists());
 }
 
 async fn create_named_dir_table(namespace: &DirectoryNamespace, name: &str) {

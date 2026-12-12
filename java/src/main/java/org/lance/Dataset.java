@@ -22,6 +22,7 @@ import org.lance.expire.ExpireVersionsPlan;
 import org.lance.expire.ExpireVersionsPolicy;
 import org.lance.expire.ExpireVersionsStats;
 import org.lance.file.FileWriteOptions;
+import org.lance.index.DistanceType;
 import org.lance.index.Index;
 import org.lance.index.IndexBuildProgress;
 import org.lance.index.IndexCriteria;
@@ -32,6 +33,7 @@ import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
 import org.lance.index.scalar.ZoneStats;
+import org.lance.index.vector.RefinedVectorCandidate;
 import org.lance.ipc.DataStatistics;
 import org.lance.ipc.FtsGlobalStatistics;
 import org.lance.ipc.FtsQueryOptions;
@@ -1181,6 +1183,52 @@ public class Dataset implements Closeable {
   private native long[] nativeGetRowAddresses(List<Long> rowIds);
 
   /**
+   * Refine a batch of vector queries against their supplied candidate row IDs on this snapshot.
+   *
+   * <p>The queries must match the dimension of the fixed-size Float32 vector column. Candidate rows
+   * shared between queries are fetched once per call. Unresolved stable row IDs, deleted rows, and
+   * null stored vectors are omitted. Invalid physical row addresses can cause a read error. Each
+   * query's results are sorted by distance, with ties broken by unsigned row ID. Duplicate
+   * candidate IDs within a query appear at most once.
+   *
+   * <pre>{@code
+   * RefinedVectorCandidate[][] results = dataset.refineVectorCandidates(
+   *     "vector", DistanceType.L2,
+   *     new float[][] {{1.0f, 2.0f}, {3.0f, 4.0f}},
+   *     new long[][] {{firstRowId, secondRowId}, {secondRowId}}, 10);
+   * }</pre>
+   *
+   * @param column the vector column
+   * @param metric the exact distance metric, one of L2, Cosine, or Dot
+   * @param queryVectors the nonempty batch of query vectors
+   * @param rowIds one array of logical row IDs per query, which may be empty
+   * @param k the positive maximum number of results per query
+   * @return one result array per input query in the original query order
+   * @throws IllegalArgumentException if the metric, query shape, or result limit is invalid
+   * @throws IOException if reading the candidate vectors fails
+   */
+  public RefinedVectorCandidate[][] refineVectorCandidates(
+      String column, DistanceType metric, float[][] queryVectors, long[][] rowIds, int k)
+      throws IOException {
+    Preconditions.checkArgument(column != null && !column.isEmpty(), "column cannot be empty");
+    Preconditions.checkArgument(metric != null, "metric cannot be null");
+    Preconditions.checkArgument(
+        queryVectors != null && queryVectors.length > 0, "queryVectors cannot be empty");
+    Preconditions.checkArgument(
+        rowIds != null && rowIds.length == queryVectors.length,
+        "rowIds must have one array per query vector");
+    Preconditions.checkArgument(k > 0, "k must be positive");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeRefineVectorCandidates(column, metric.name(), queryVectors, rowIds, k);
+    }
+  }
+
+  private native RefinedVectorCandidate[][] nativeRefineVectorCandidates(
+      String column, String metric, float[][] queryVectors, long[][] rowIds, int k)
+      throws IOException;
+
+  /**
    * Randomly sample n rows from the dataset.
    *
    * <p>The returned rows are in row-id order (not random order), which allows the underlying take
@@ -2122,6 +2170,20 @@ public class Dataset implements Closeable {
   private native void nativeOptimizeIndices(OptimizeOptions options);
 
   /**
+   * Record the minor version of the layout each new index segment is written in, so {@link
+   * OptimizeOptions.Builder#maxRowsToUpgrade(long)} can rebuild segments that are behind. This
+   * refuses writers that do not record minor versions, and cannot be undone.
+   */
+  public void startTrackingIndexMinorVersions() {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeStartTrackingIndexMinorVersions();
+    }
+  }
+
+  private native void nativeStartTrackingIndexMinorVersions();
+
+  /**
    * @return all the created indexes names
    */
   public List<String> listIndexes() {
@@ -2882,8 +2944,65 @@ public class Dataset implements Closeable {
 
   private native Map<String, String> nativeGetTableMetadata();
 
+  /**
+   * Get the clustering definitions recorded in the manifest of this version.
+   *
+   * <p>Change them with {@link CommitBuilder#clusteringDefinitions(List)}.
+   *
+   * @return the clustering definitions, in manifest order; empty if the table has none
+   */
+  public List<ClusteringDefinition> getClusteringDefinitions() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetClusteringDefinitions();
+    }
+  }
+
+  private native List<ClusteringDefinition> nativeGetClusteringDefinitions();
+
+  /**
+   * Get the highest clustering definition id ever allocated in this table's lineage.
+   *
+   * <p>A new definition takes an id above this value. Ids are never reused, so the value stays when
+   * definitions are removed.
+   *
+   * @return the highest allocated clustering id, within the unsigned 32-bit range; 0 if the table
+   *     never had a definition
+   */
+  public long getMaxClusteringId() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetMaxClusteringId();
+    }
+  }
+
+  private native long nativeGetMaxClusteringId();
+
   /** Tag operations of the dataset. */
   public class Tags {
+
+    /**
+     * Observe a canonical tag for a later generation-checked update. Supported by native memory,
+     * supported Unix filesystems, and native GCS and Azure stores using the default HTTP transport.
+     * Local writers must use Lance's inode coordination. Cloud updates must fit the single PUT
+     * threshold (LANCE_INITIAL_UPLOAD_SIZE). Keep the observation in a try-with-resources block to
+     * release any local file descriptor.
+     *
+     * <pre>{@code
+     * try (TagSnapshot release = dataset.tags().observe("release")) {
+     *   if (release.getContents().getVersion() == 1) {
+     *     release.update(Ref.ofMain(2));
+     *   }
+     * }
+     * }</pre>
+     */
+    public TagSnapshot observe(String tag) {
+      Preconditions.checkNotNull(tag, "tag");
+      try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+        Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+        return nativeObserveTag(tag);
+      }
+    }
 
     /**
      * Create a new tag on the default branch. This is left for compatibility. We should use {@link
@@ -3262,6 +3381,8 @@ public class Dataset implements Closeable {
   private native void nativeDeleteTag(String tag);
 
   private native void nativeUpdateTag(String tag, Ref ref);
+
+  private native TagSnapshot nativeObserveTag(String tag);
 
   private native void nativeReplaceTagMetadata(String tag, Map<String, String> metadata);
 

@@ -307,6 +307,7 @@ class DatasetOptimizer:
         max_rows_per_segment: Optional[int] = None,
         max_rows_to_consolidate: Optional[int] = None,
         segments_to_consolidate: Optional[Iterable[str | uuid.UUID]] = None,
+        max_rows_to_upgrade: Optional[int] = None,
     ) -> None:
         """Optimizes index performance.
 
@@ -388,6 +389,12 @@ class DatasetOptimizer:
             segments and splitting a selected segment larger than the limit.
             Cannot be combined with `max_rows_to_consolidate`, `retrain`,
             `num_indices_to_merge` or `enable_partition_rebalancing`.
+        max_rows_to_upgrade: optional, int, default None
+            Rebuild segments behind their type's current minor version from
+            their source rows, oldest first, within this budget of physical
+            rows per index; a segment over the remaining budget waits.
+            Only a dataset that tracks minor versions has segments behind (see
+            :py:meth:`lance.LanceDataset.start_tracking_index_minor_versions`).
 
         See :py:class:`lance.optimize.OptimizeIndices` to run the same
         optimization as a plan whose tasks execute on several workers. Options
@@ -405,6 +412,7 @@ class DatasetOptimizer:
             max_rows_per_segment=max_rows_per_segment,
             max_rows_to_consolidate=max_rows_to_consolidate,
             segments_to_consolidate=segments_to_consolidate,
+            max_rows_to_upgrade=max_rows_to_upgrade,
         )
 
     def cleanup_frag_reuse_index(self) -> None:

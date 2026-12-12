@@ -103,6 +103,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -616,6 +617,27 @@ public class DatasetTest {
           assertEquals(2, checkoutV1.latestVersion());
           assertEquals(0, checkoutV1.countRows());
         }
+      }
+    }
+  }
+
+  @Test
+  void testObservedTagPromotion() {
+    String uri = "shared-memory://promotion-" + UUID.randomUUID() + "/table";
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset data = new TestUtils.SimpleTestDataset(allocator, uri);
+      try (Dataset dataset = data.createEmptyDataset()) {
+        dataset.tags().create("release", 1);
+        try (TagSnapshot first = dataset.tags().observe("release");
+            TagSnapshot peer = dataset.tags().observe("release")) {
+          assertEquals(dataset.tags().list().get(0), first.getContents());
+          peer.update(Ref.ofMain(1));
+          RuntimeException stale =
+              assertThrows(RuntimeException.class, () -> first.update(Ref.ofMain(1)));
+          assertTrue(stale.getMessage().contains("release changed"));
+          assertThrows(IllegalStateException.class, () -> peer.update(Ref.ofMain(1)));
+        }
+        assertEquals(1, dataset.tags().getVersion("release"));
       }
     }
   }

@@ -33,10 +33,9 @@ fn test_top_k_collector_reuses_frequency_slots() -> Result<()> {
     assert_eq!(collector.num_frequency_slots(), LIMIT);
 
     let mut candidates = collector.into_candidates(|key| key)?;
-    candidates.sort_unstable_by_key(|candidate| candidate.posting_doc_id);
+    candidates.sort_unstable_by_key(|candidate| candidate.document);
     assert_eq!(candidates.len(), LIMIT);
     for (candidate, expected_doc) in candidates.iter().zip(NUM_DOCS - LIMIT..NUM_DOCS) {
-        assert_eq!(candidate.posting_doc_id, expected_doc as u64);
         assert_eq!(candidate.document, expected_doc as u64);
         let expected_freqs = (0..expected_doc % 4 + 1)
             .map(|term| (term as u32, expected_doc as u32))

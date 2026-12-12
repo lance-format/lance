@@ -16,9 +16,12 @@ use rstest::rstest;
 use tokio::sync::Notify;
 
 use super::*;
+use crate::metrics::MetricsCollector;
 use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
 use crate::progress::noop_progress;
+use crate::scalar::budget_test_util::Budgeted;
 use crate::scalar::lance_format::LanceIndexStore;
+use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 
 fn test_store() -> (TempObjDir, Arc<LanceIndexStore>) {
     let tmpdir = TempObjDir::default();
@@ -1135,6 +1138,75 @@ async fn test_overflowing_lower_level_is_continued(#[case] num_fillers: usize) {
             search(&unbounded, &near, limit).await,
             "limit {limit}"
         );
+    }
+
+    // The dense scan runs under a read budget too, and releases what it held.
+    let budget = Arc::new(ReadMemoryBudget::new(64 << 20));
+    let budgeted = Budgeted(budget.reader(QueryId::unique()));
+    let found = bounded
+        .search_text(&near, 250, &RowAddrMask::all_rows(), &budgeted)
+        .await
+        .unwrap();
+    assert_eq!(ids(&found), hits);
+    assert!(budget.stats().peak_reserved_bytes > 0);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// Each read of a dense signature scan reserves before it starts, and its
+/// batch carries the reservation until the consumer drops it, so read-ahead
+/// stays charged.
+#[tokio::test]
+async fn test_dense_scan_reserves_each_read() {
+    let (bases, _) = near_duplicate_corpus(200, 40);
+    let texts: Vec<&str> = bases.iter().map(String::as_str).collect();
+    let (_tmpdir, store) = test_store();
+    default_builder()
+        .train(text_stream(&rows_from(&texts), 64), store.as_ref())
+        .await
+        .unwrap();
+    let reader = store.open_index_file(SIGNATURES_FILENAME).await.unwrap();
+    let budget = Arc::new(ReadMemoryBudget::new(64 << 20));
+    let stream = super::index::scan_rows(
+        reader,
+        0,
+        texts.len(),
+        16,
+        Some(budget.reader(QueryId::unique())),
+    );
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(batches.len(), texts.len().div_ceil(16));
+    for (_, reservation) in &batches {
+        assert!(reservation.as_ref().is_some_and(|held| held.bytes() > 0));
+    }
+    assert!(budget.reserved_bytes() > 0);
+    drop(batches);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// Band pages fetched for a search keep their read charges while the
+/// search uses them, unless the cache keeps them in RAM.
+#[tokio::test]
+async fn test_loaded_band_pages_keep_their_charges_while_held() {
+    use crate::scalar::budget_test_util::{
+        assert_charge_while_held, budgeted, ram_and_below_ram_caches,
+    };
+    let (_tmpdir, store) = test_store();
+    let builder = default_builder();
+    let details = builder.params().details_any().unwrap();
+    let (bases, _) = near_duplicate_corpus(30, 40);
+    let texts: Vec<&str> = bases.iter().map(String::as_str).collect();
+    builder
+        .train(text_stream(&rows_from(&texts), 64), store.as_ref())
+        .await
+        .unwrap();
+    for (cache, kept_in_ram) in ram_and_below_ram_caches() {
+        let index = load(&store, &details, &cache).await;
+        let (budget, metrics) = budgeted();
+        let (pages, charges) = index.load_pages(&[0], &metrics).await.unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_charge_while_held(&budget, kept_in_ram);
+        drop((pages, charges));
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }
 

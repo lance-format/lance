@@ -573,10 +573,41 @@ fn tag_to_py(py: Python<'_>, tag: TagContents) -> PyResult<Py<PyAny>> {
     dict.into_py_any(py)
 }
 
-fn tag_update_result(result: lance::Result<()>) -> PyResult<()> {
+fn tag_update_result<T>(result: lance::Result<T>) -> PyResult<T> {
     match result {
         Err(err @ Error::RefConflict { .. }) => Err(PyValueError::new_err(err.to_string())),
         result => result.infer_error(),
+    }
+}
+
+#[pyclass(name = "TagSnapshot", module = "lance.lance")]
+pub struct PyTagSnapshot(Option<lance::dataset::refs::TagSnapshot>);
+
+#[pymethods]
+impl PyTagSnapshot {
+    /// The tag record read when the observation was made.
+    #[getter]
+    fn contents(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let snapshot = self
+            .0
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("Tag observation is closed"))?;
+        tag_to_py(py, snapshot.contents().clone())
+    }
+
+    /// Consume the observation and update its tag if the generation still matches.
+    fn update(&mut self, reference: Bound<PyAny>) -> PyResult<()> {
+        let target = parse_explicit_ref(reference)?;
+        let snapshot = self
+            .0
+            .take()
+            .ok_or_else(|| PyValueError::new_err("Tag observation is closed"))?;
+        tag_update_result(rt().block_on(None, snapshot.update(target))?)
+    }
+
+    /// Release the observation without updating the tag.
+    fn close(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -2818,6 +2849,14 @@ impl Dataset {
         )?)
     }
 
+    fn observe_tag(&self, tag: &str) -> PyResult<PyTagSnapshot> {
+        let result = rt().block_on(None, self.ds.tags().observe(tag))?;
+        match result {
+            Err(e @ Error::InvalidRef { .. }) => Err(PyValueError::new_err(e.to_string())),
+            result => tag_update_result(result).map(|snapshot| PyTagSnapshot(Some(snapshot))),
+        }
+    }
+
     fn replace_tag_metadata(&self, tag: String, metadata: HashMap<String, String>) -> PyResult<()> {
         tag_update_result(rt().block_on(
             None,
@@ -4174,6 +4213,14 @@ impl Dataset {
         Ok(changed)
     }
 
+    fn start_tracking_index_minor_versions(&mut self) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.start_tracking_index_minor_versions())?
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
     #[pyo3(signature = (values, *, replace = false))]
     fn update_config(
         &mut self,
@@ -5114,32 +5161,36 @@ struct IndexProgressHandler {
     dispatcher: IndexProgressDispatcher,
 }
 
+fn parse_explicit_ref(reference: Bound<PyAny>) -> PyResult<Ref> {
+    if reference.cast::<PyInt>().is_ok() {
+        Ok(extract_version_number(&reference)?.into())
+    } else if let Ok(tag_name) = reference.cast::<PyString>() {
+        let tag: &str = &tag_name.to_string_lossy();
+        Ok(tag.into())
+    } else if let Ok(tuple) = reference.cast::<PyTuple>() {
+        if tuple.len() == 2 {
+            let (branch_name, version_number) =
+                tuple.extract::<(Option<String>, Option<Bound<PyAny>>)>()?;
+            let version_number = version_number
+                .map(|v| extract_version_number(&v))
+                .transpose()?;
+            Ok((branch_name.as_deref(), version_number).into())
+        } else {
+            Err(PyValueError::new_err(
+                "Version tuple should be Tuple[Optional[str], Optional[int]]",
+            ))
+        }
+    } else {
+        Err(PyValueError::new_err(
+            "Version must be an int, a str or a (int, str) tuple.",
+        ))
+    }
+}
+
 impl Dataset {
     fn transform_ref(&self, reference: Option<Bound<PyAny>>) -> PyResult<Ref> {
         if let Some(reference) = reference {
-            if reference.cast::<PyInt>().is_ok() {
-                Ok(extract_version_number(&reference)?.into())
-            } else if let Ok(tag_name) = reference.cast::<PyString>() {
-                let tag: &str = &tag_name.to_string_lossy();
-                Ok(tag.into())
-            } else if let Ok(tuple) = reference.cast::<PyTuple>() {
-                if tuple.len() == 2 {
-                    let (branch_name, version_number) =
-                        tuple.extract::<(Option<String>, Option<Bound<PyAny>>)>()?;
-                    let version_number = version_number
-                        .map(|v| extract_version_number(&v))
-                        .transpose()?;
-                    Ok((branch_name.as_deref(), version_number).into())
-                } else {
-                    Err(PyValueError::new_err(
-                        "Version tuple should be Tuple[Optional[str], Optional[int]]",
-                    ))
-                }
-            } else {
-                Err(PyValueError::new_err(
-                    "Version must be an int, a str or a (int, str) tuple.",
-                ))
-            }
+            parse_explicit_ref(reference)
         } else {
             Ok(Ref::Version(
                 self.ds.manifest.branch.clone(),

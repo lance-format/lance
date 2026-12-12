@@ -21,6 +21,46 @@ use seed_carry::{OutputSeed, OutputSeedAccumulator};
 use std::ops::Range;
 use std::sync::Arc;
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BinaryCopyColBufferStats {
+    pub read_calls: usize,
+    pub max_ranges_per_call: usize,
+    pub max_bytes_per_call: u64,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_BINARY_COPY_COL_BUFFER_STATS: Arc<std::sync::Mutex<BinaryCopyColBufferStats>>;
+}
+
+#[cfg(test)]
+pub async fn with_binary_copy_col_buffer_stats<F, T>(fut: F) -> (T, BinaryCopyColBufferStats)
+where
+    F: std::future::Future<Output = T>,
+{
+    let stats = Arc::new(std::sync::Mutex::new(BinaryCopyColBufferStats::default()));
+    let out = TEST_BINARY_COPY_COL_BUFFER_STATS
+        .scope(stats.clone(), fut)
+        .await;
+    let snapshot = *stats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (out, snapshot)
+}
+
+#[cfg(test)]
+fn record_test_binary_copy_col_buffer_read(ranges: usize, bytes: u64) {
+    let _ = TEST_BINARY_COPY_COL_BUFFER_STATS.try_with(|stats| {
+        let mut guard = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.read_calls += 1;
+        guard.max_ranges_per_call = guard.max_ranges_per_call.max(ranges);
+        guard.max_bytes_per_call = guard.max_bytes_per_call.max(bytes);
+    });
+}
+
 async fn read_page_batch(scheduler: &FileScheduler, ranges: Vec<Range<u64>>) -> Result<Vec<Bytes>> {
     if ranges.is_empty() {
         return Ok(Vec::new());
@@ -159,12 +199,14 @@ async fn finalize_current_output_file(
 /// - `fragments`: fragments to merge via binary copy (assumed consistent versions).
 /// - `params`: write parameters (uses `max_rows_per_file`).
 /// - `read_batch_bytes_opt`: optional I/O batch size when coalescing page reads.
+#[allow(clippy::too_many_arguments)]
 pub async fn rewrite_files_binary_copy(
     version: ConcreteFileVersion,
     dataset: &Table,
     fragments: &[Fragment],
     params: &WriteParams,
     read_batch_bytes_opt: Option<usize>,
+    col_buffer_batch_bytes_opt: Option<usize>,
     seed_hook: Option<&dyn WriteSeedHook>,
 ) -> Result<Vec<Fragment>> {
     if fragments.is_empty() || fragments.iter().any(|fragment| fragment.files.is_empty()) {
@@ -219,12 +261,7 @@ pub async fn rewrite_files_binary_copy(
     // Visit each fragment and all of its data files (a fragment may contain multiple files)
     for frag in fragments.iter() {
         for df in frag.files.iter() {
-            let object_store = if let Some(base_id) = df.base_id {
-                dataset.object_store(Some(base_id)).await?
-            } else {
-                dataset.state.object_store.clone()
-            };
-            let full_path = dataset.data_file_dir(df)?.clone().join(df.path.as_str());
+            let (object_store, full_path) = dataset.view().resolve_data_file_location(df).await?;
             let scan_scheduler = ScanScheduler::new(
                 object_store.clone(),
                 SchedulerConfig::max_bandwidth(&object_store),
@@ -272,6 +309,12 @@ pub async fn rewrite_files_binary_copy(
 
                         let read_batch_bytes: u64 =
                             read_batch_bytes_opt.unwrap_or(16 * 1024 * 1024) as u64;
+                        // Only batch column-level buffers when explicitly constrained (for
+                        // example under `< 2 GiB` cgroups); on uncapped hosts preserve the
+                        // original single batched submission even with default 16 MiB
+                        // `CompactionOptions::binary_copy_read_batch_bytes`.
+                        let col_buffer_batch_limit =
+                            col_buffer_batch_bytes_opt.map(|bytes| (bytes as u64).max(1));
 
                         let mut page_index = 0;
 
@@ -374,38 +417,60 @@ pub async fn rewrite_files_binary_copy(
                             col_idx
                         )));
                     }
-                    let ranges: Vec<Range<u64>> = src_column_info
-                        .buffer_offsets_and_sizes
-                        .iter()
-                        .filter(|(_, size)| *size > 0)
-                        .map(|(offset, size)| (*offset)..(*offset + *size))
-                        .collect();
-                    let bytes_vec = if ranges.is_empty() {
-                        Vec::new()
-                    } else {
-                        file_scheduler.submit_request(ranges, 0).await?
-                    };
-                    let mut bytes_iter = bytes_vec.into_iter();
-                    for (buffer_idx, (_, size)) in
-                        src_column_info.buffer_offsets_and_sizes.iter().enumerate()
-                    {
-                        let writer = current_writer.as_mut().ok_or_else(|| {
-                            Error::internal("binary copy output writer was not initialized")
-                        })?;
-                        let bytes = if *size == 0 {
-                            None
+                    let mut buffer_index = 0;
+                    while buffer_index < src_column_info.buffer_offsets_and_sizes.len() {
+                        let start_index = buffer_index;
+                        let mut ranges: Vec<Range<u64>> = Vec::new();
+                        let mut batch_bytes: u64 = 0;
+                        for (batch_buffers, (offset, size)) in src_column_info
+                            .buffer_offsets_and_sizes[buffer_index..]
+                            .iter()
+                            .enumerate()
+                        {
+                            let would_exceed = col_buffer_batch_limit.is_some_and(|limit| {
+                                batch_buffers > 0 && batch_bytes.saturating_add(*size) > limit
+                            });
+                            if would_exceed {
+                                break;
+                            }
+                            if *size > 0 {
+                                ranges.push((*offset)..(*offset + *size));
+                            }
+                            batch_bytes = batch_bytes.saturating_add(*size);
+                            buffer_index += 1;
+                        }
+                        let bytes_vec = if ranges.is_empty() {
+                            Vec::new()
                         } else {
-                            Some(bytes_iter.next().ok_or_else(|| {
-                                Error::execution(format!(
-                                    "binary copy: missing column buffer bytes while rewriting data file \
-                                     (column {col_idx}, buffer {buffer_idx}, expected size {size})",
-                                ))
-                            })?)
+                            #[cfg(test)]
+                            record_test_binary_copy_col_buffer_read(ranges.len(), batch_bytes);
+                            read_page_batch(&file_scheduler, ranges).await?
                         };
-                        let (start, written) = writer
-                            .write_external_buffer(bytes.as_deref().unwrap_or_default())
-                            .await?;
-                        col_buffers[col_idx].push((start, written));
+                        let mut bytes_iter = bytes_vec.into_iter();
+                        for (local_idx, (_, size)) in src_column_info.buffer_offsets_and_sizes
+                            [start_index..buffer_index]
+                            .iter()
+                            .enumerate()
+                        {
+                            let buffer_idx = start_index + local_idx;
+                            let writer = current_writer.as_mut().ok_or_else(|| {
+                                Error::internal("binary copy output writer was not initialized")
+                            })?;
+                            let bytes = if *size == 0 {
+                                None
+                            } else {
+                                Some(bytes_iter.next().ok_or_else(|| {
+                                    Error::execution(format!(
+                                        "binary copy: missing column buffer bytes while rewriting data file \
+                                         (column {col_idx}, buffer {buffer_idx}, expected size {size})",
+                                    ))
+                                })?)
+                            };
+                            let (start, written) = writer
+                                .write_external_buffer(bytes.as_deref().unwrap_or_default())
+                                .await?;
+                            col_buffers[col_idx].push((start, written));
+                        }
                     }
                         }
                         Ok(())

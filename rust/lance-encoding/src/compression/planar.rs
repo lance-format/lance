@@ -18,7 +18,8 @@ use crate::encodings::physical::{
     block::CompressionConfig,
     constant::TypedConstantPerValueDecompressor,
     fixed_size_list::{
-        FixedSizeListMiniBlockDecompressor, create_fixed_size_list_per_value_decompressor,
+        FixedSizeListMiniBlockDecompressor, FixedSizeListShape,
+        create_fixed_size_list_per_value_decompressor,
     },
     general::FixedWidthGeneralPerValueDecompressor,
     packed::{
@@ -200,8 +201,13 @@ impl<'a> PlanarDecompressionStrategy<'a> {
     ) -> Result<Box<dyn VariablePerValueDecompressor>> {
         if let Some(Compression::General(general)) = description.compression.as_ref()
             && let Some(values) = general.values.as_deref()
-            && matches!(values.compression, Some(Compression::FixedSizeList(_)))
+            && let Some(Compression::FixedSizeList(list)) = values.compression.as_ref()
         {
+            if FixedSizeListShape::has_shifted_bitpacking_leaf(list) {
+                return Err(Error::invalid_input(
+                    "A fixed-size list with a shifted bitpacking leaf cannot be wrapped in an outer General row frame",
+                ));
+            }
             let compression = general.compression.as_ref().ok_or_else(|| {
                 Error::invalid_input(
                     "General FSL zipped values are missing their compression config",
