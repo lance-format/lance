@@ -719,14 +719,12 @@ impl InvertedIndexPlugin {
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         params: InvertedIndexParams,
-        fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         Self::train_inverted_index_at_version(
             data,
             index_store,
             params,
-            fragment_ids,
             progress,
             INVERTED_ROW_ADDR_DOMAIN_VERSION,
         )
@@ -747,7 +745,6 @@ impl InvertedIndexPlugin {
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         params: InvertedIndexParams,
-        _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
         index_version: u32,
     ) -> Result<CreatedIndex> {
@@ -901,7 +898,7 @@ impl BasicTrainer for InvertedIndexPlugin {
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         request: Box<dyn TrainingRequest>,
-        fragment_ids: Option<Vec<u32>>,
+        _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         let request = (request as Box<dyn std::any::Any>)
@@ -915,7 +912,6 @@ impl BasicTrainer for InvertedIndexPlugin {
             data,
             index_store,
             request.parameters.clone(),
-            fragment_ids,
             progress,
             request.index_version,
         )
