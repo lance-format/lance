@@ -46,7 +46,7 @@ async fn exported() -> ExportedProvider {
         .enable_all()
         .build()
         .unwrap();
-    ExportedProvider::new("memory", MemoryProvider(backend), runtime)
+    ExportedProvider::new("memory", MemoryProvider(backend), runtime).unwrap()
 }
 
 async fn open(provider: ForeignProvider) -> Arc<ObjectStore> {

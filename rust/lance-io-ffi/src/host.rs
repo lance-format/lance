@@ -86,7 +86,7 @@ const STORE_NAME: &str = "ForeignStore";
 /// // Normally the provider comes from a separately built library, for example through a
 /// // Python capsule. Here it is exported in process.
 /// let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
-/// let exported = ExportedProvider::new("memory", MemoryProvider(backend), runtime);
+/// let exported = ExportedProvider::new("memory", MemoryProvider(backend), runtime)?;
 /// // SAFETY: `exported` is a valid provider for the duration of the call.
 /// let provider = unsafe { ForeignProvider::import(exported.as_ffi()) }?;
 ///
@@ -1228,7 +1228,7 @@ mod tests {
             store: backend.clone(),
             is_ordered,
         };
-        let exported = ExportedProvider::new("memory", provider, runtime);
+        let exported = ExportedProvider::new("memory", provider, runtime).unwrap();
         let provider = unsafe { ForeignProvider::import(exported.as_ffi()) }.unwrap();
         let store = provider
             .open_store("memory://bucket", &HashMap::new())

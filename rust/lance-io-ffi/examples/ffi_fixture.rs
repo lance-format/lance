@@ -261,7 +261,7 @@ fn build(root: FfiStr, counters: *const FixtureCounters) -> Result<ExportedProvi
         root: PathBuf::from(root),
         counters,
     };
-    Ok(ExportedProvider::new("fixture", provider, runtime))
+    ExportedProvider::new("fixture", provider, runtime).map_err(|error| error.to_string())
 }
 
 /// A provider serving the directory `root`, holding one reference for the caller. On failure

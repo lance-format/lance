@@ -149,7 +149,8 @@ pub trait ExportProvider: Send + Sync + 'static {
 ///     .enable_all()
 ///     .build()
 ///     .unwrap();
-/// let provider = ExportedProvider::new("memory", MemoryProvider(Arc::new(InMemory::new())), runtime);
+/// let provider = ExportedProvider::new("memory", MemoryProvider(Arc::new(InMemory::new())), runtime)
+///     .unwrap();
 /// // Hand `provider.as_ffi()` to a host, for example inside a Python capsule.
 /// assert_eq!(provider.as_ffi().header.abi_major, ABI_MAJOR);
 /// ```
@@ -165,35 +166,45 @@ impl ExportedProvider {
     /// Export `provider`, which runs its operations on `runtime`. `name` appears in host
     /// messages and logs.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `runtime` is a current-thread runtime. Nothing drives a runtime once it is
-    /// handed over here, so only a runtime with its own worker threads, built with
+    /// Returns [`object_store::Error::NotSupported`] if `runtime` is a current-thread runtime,
+    /// and shuts that runtime down without blocking. Nothing drives a runtime once it is handed
+    /// over here, so only a runtime with its own worker threads, built with
     /// [`tokio::runtime::Builder::new_multi_thread`], completes operations.
-    pub fn new(name: impl Into<String>, provider: impl ExportProvider, runtime: Runtime) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        provider: impl ExportProvider,
+        runtime: Runtime,
+    ) -> object_store::Result<Self> {
         let name = name.into();
-        assert!(
-            runtime.handle().runtime_flavor() != RuntimeFlavor::CurrentThread,
-            "object store provider {name:?} needs a multi-thread Tokio runtime: nothing drives \
-             a current-thread runtime once it is handed over, so its operations would never \
-             complete"
-        );
         let handle = runtime.handle().clone();
+        let runtime = RuntimeHolder(Some(runtime));
+        if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
+            return Err(object_store::Error::NotSupported {
+                source: format!(
+                    "object store provider {name:?} needs a multi-thread Tokio runtime: nothing \
+                     drives a current-thread runtime once it is handed over, so its operations \
+                     would never complete"
+                )
+                .into(),
+            });
+        }
         let state = Arc::new(ProviderState {
             name,
             provider: Arc::new(provider),
             handle,
-            runtime: Arc::new(RuntimeHolder(Some(runtime))),
+            runtime: Arc::new(runtime),
         });
         let name = FfiStr::new(&state.name);
-        Self(FfiProvider {
+        Ok(Self(FfiProvider {
             header: FfiHeader::of::<FfiProvider>(),
             data: Arc::into_raw(state).cast_mut().cast(),
             retain: Some(provider_retain),
             release: Some(provider_release),
             open_store: Some(provider_open_store),
             name,
-        })
+        }))
     }
 
     /// The provider struct, for a host to import (which adds its own reference).
@@ -1402,7 +1413,8 @@ mod tests {
                 .build()
                 .unwrap();
             let provider =
-                ExportedProvider::new("scripted", ScriptedProvider(backend.clone()), runtime);
+                ExportedProvider::new("scripted", ScriptedProvider(backend.clone()), runtime)
+                    .unwrap();
             let recorder = Arc::new(Recorder::default());
             let url = "scripted://bucket";
             let request = FfiOpenStoreRequest {
@@ -1613,15 +1625,36 @@ mod tests {
         unsafe { (fixture.store.release.unwrap())(fixture.store.data) };
     }
 
-    #[test]
-    #[should_panic(expected = "needs a multi-thread Tokio runtime")]
-    fn test_current_thread_runtime_is_rejected() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let backend = Arc::new(ScriptedStore::default());
-        ExportedProvider::new("scripted", ScriptedProvider(backend), runtime);
+    #[rstest]
+    #[case::outside_a_runtime(false)]
+    #[case::inside_a_runtime(true)]
+    fn test_current_thread_runtime_is_rejected(#[case] inside_runtime: bool) {
+        let export = || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let backend = Arc::new(ScriptedStore::default());
+            ExportedProvider::new("scripted", ScriptedProvider(backend), runtime)
+        };
+        let result = if inside_runtime {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async { export() })
+        } else {
+            export()
+        };
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, object_store::Error::NotSupported { .. }),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("\"scripted\" needs a multi-thread Tokio runtime"),
+            "{error}"
+        );
     }
 
     #[test]

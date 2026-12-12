@@ -78,7 +78,7 @@
 //! let backend = Arc::new(InMemory::new());
 //! backend.put(&Path::from("table/data.bin"), vec![1u8, 2, 3].into()).await?;
 //! let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
-//! let exported = ExportedProvider::new("memory", MemoryProvider(backend), runtime);
+//! let exported = ExportedProvider::new("memory", MemoryProvider(backend), runtime)?;
 //!
 //! // SAFETY: `exported` is a valid provider for the duration of the call.
 //! let provider = unsafe { ForeignProvider::import(exported.as_ffi()) }?;

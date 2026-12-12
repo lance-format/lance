@@ -211,7 +211,8 @@ impl PyObjectStoreProvider {
             .enable_all()
             .build()
             .map_err(|e| PyRuntimeError::new_err(format!("cannot start a runtime: {e}")))?;
-        let provider = ExportedProvider::new("local-directory", LocalDirectory(root), runtime);
+        let provider = ExportedProvider::new("local-directory", LocalDirectory(root), runtime)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         PyCapsule::new_with_value(py, provider, PYTHON_CAPSULE_NAME)
     }
 
