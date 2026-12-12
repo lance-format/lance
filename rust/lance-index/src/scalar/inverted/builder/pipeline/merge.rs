@@ -21,9 +21,10 @@ use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODIN
 use super::super::PositionRecorder;
 use super::super::{
     DocSet, IndexFile, IndexStore, InnerBuilder, InvertedIndexBuilder, InvertedListFormatVersion,
-    LENGTH_COL, MAX_SCORE_COL, NUM_TOKEN_COL, PartitionWriteTarget, PostingList,
-    PostingListBatchBuilder, PostingListBuilder, TokenDictionary, TokenMap, TokenSet,
-    TokenSetFormat, WorkerOutput, inverted_list_schema_for_version_with_block_size,
+    LENGTH_COL, MAX_SCORE_COL, NUM_TOKEN_COL, PostingList, PostingListBatchBuilder,
+    PostingListBuilder, TokenDictionary, TokenMap, TokenSet, TokenSetFormat, WorkerOutput,
+    doc_file_path, inverted_list_schema_for_version_with_block_size, posting_file_path,
+    token_file_path,
 };
 use super::Stop;
 use crate::scalar::IndexReader;
@@ -416,11 +417,9 @@ fn encode_terms(
 
 pub(super) struct FinalMerge {
     store: Arc<dyn IndexStore>,
-    target: PartitionWriteTarget,
     budget: u64,
     target_bytes: Option<u64>,
     ids: Arc<AtomicU64>,
-    fragment_mask: u64,
     token_format: TokenSetFormat,
     with_position: bool,
     block_size: usize,
@@ -431,19 +430,16 @@ impl FinalMerge {
     pub(super) fn new(
         builder: &InvertedIndexBuilder,
         store: Arc<dyn IndexStore>,
-        target: PartitionWriteTarget,
         budget: u64,
         target_bytes: Option<u64>,
         stop: Stop,
     ) -> Self {
         Self {
             store,
-            target,
             budget,
             target_bytes,
             stop,
             ids: builder.partition_id_allocator(),
-            fragment_mask: builder.fragment_mask.unwrap_or(0),
             token_format: builder.token_set_format,
             with_position: builder.params.with_position,
             block_size: builder.params.block_size,
@@ -459,19 +455,16 @@ impl FinalMerge {
         let mut runs = Vec::with_capacity(output.partitions.len());
         for &id in &output.partitions {
             check_running(&self.stop)?;
-            let manifest = self
-                .store
-                .open_index_file(&manifest_path(self.target, id))
-                .await?;
+            let manifest = self.store.open_index_file(&manifest_path(id)).await?;
             let docs = usize::try_from(header(manifest.as_ref(), "docs")?)
                 .map_err(|_| Error::index("FTS run document count overflows usize"))?;
             let rank = usize::try_from(header(manifest.as_ref(), "coordinate_rank")?)
                 .map_err(|_| Error::index("FTS run coordinate rank overflows usize"))?;
             let dictionary_bytes = header(manifest.as_ref(), "dictionary_bytes")?;
             let size = [
-                self.target.posting_path(id),
-                self.target.token_path(id),
-                self.target.doc_path(id),
+                posting_file_path(id),
+                token_file_path(id),
+                doc_file_path(id),
             ]
             .iter()
             .try_fold(0u64, |sum, path| {
@@ -574,9 +567,9 @@ impl FinalMerge {
             for run in group {
                 output.partitions.push(run.id);
                 for path in [
-                    self.target.posting_path(run.id),
-                    self.target.token_path(run.id),
-                    self.target.doc_path(run.id),
+                    posting_file_path(run.id),
+                    token_file_path(run.id),
+                    doc_file_path(run.id),
                 ] {
                     let file = original
                         .files
@@ -594,9 +587,9 @@ impl FinalMerge {
             .into_iter()
             .flat_map(|id| {
                 [
-                    self.target.posting_path(id),
-                    self.target.token_path(id),
-                    self.target.doc_path(id),
+                    posting_file_path(id),
+                    token_file_path(id),
+                    doc_file_path(id),
                 ]
             })
             .collect();
@@ -616,10 +609,7 @@ impl FinalMerge {
     }
 
     async fn clean_manifests(&self, ids: &[u64]) {
-        let paths = ids
-            .iter()
-            .map(|&id| manifest_path(self.target, id))
-            .collect();
+        let paths = ids.iter().map(|&id| manifest_path(id)).collect();
         super::super::delete_index_files_best_effort(&self.store, paths).await;
     }
 
@@ -654,10 +644,7 @@ impl FinalMerge {
         let mut tokens = Vec::with_capacity(runs.len());
         for run in runs {
             check_running(&self.stop)?;
-            let reader = self
-                .store
-                .open_index_file(&self.target.token_path(run.id))
-                .await?;
+            let reader = self.store.open_index_file(&token_file_path(run.id)).await?;
             let dictionary = TokenSet::load(reader, self.token_format).await?;
             if dictionary.len() != run.terms {
                 return Err(Error::index(
@@ -671,10 +658,7 @@ impl FinalMerge {
         let mut manifests = Vec::with_capacity(runs.len());
         for run in runs {
             check_running(&self.stop)?;
-            let reader = self
-                .store
-                .open_index_file(&manifest_path(self.target, run.id))
-                .await?;
+            let reader = self.store.open_index_file(&manifest_path(run.id)).await?;
             if reader.num_rows() != run.terms {
                 return Err(Error::index("FTS run manifest changed after planning"));
             }
@@ -730,10 +714,7 @@ impl FinalMerge {
         );
         for (index, run) in runs.iter().enumerate() {
             check_running(&self.stop)?;
-            let reader = self
-                .store
-                .open_index_file(&self.target.doc_path(run.id))
-                .await?;
+            let reader = self.store.open_index_file(&doc_file_path(run.id)).await?;
             if reader.num_rows() != run.docs {
                 return Err(Error::index("FTS run document count differs from manifest"));
             }
@@ -755,7 +736,7 @@ impl FinalMerge {
             doc_readers.push(reader);
             let reader = self
                 .store
-                .open_index_file(&self.target.posting_path(run.id))
+                .open_index_file(&posting_file_path(run.id))
                 .await?;
             let input_schema: Schema = reader.schema().into();
             if without_position_chunk_hint(input_schema)
@@ -782,11 +763,10 @@ impl FinalMerge {
         let id = self
             .ids
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| Error::invalid_input("FTS partition id allocator overflow"))?
-            | self.fragment_mask;
+            .map_err(|_| Error::invalid_input("FTS partition id allocator overflow"))?;
         let mut writer = self
             .store
-            .new_index_file(&self.target.posting_path(id), schema.clone())
+            .new_index_file(&posting_file_path(id), schema.clone())
             .await?;
         let mut output_tokens = TokenDictionary::default();
         let mut terms = Terms::new(&tokens)?;
@@ -856,7 +836,7 @@ impl FinalMerge {
         check_running(&self.stop)?;
         let mut writer = self
             .store
-            .new_index_file(&self.target.token_path(id), batch.schema())
+            .new_index_file(&token_file_path(id), batch.schema())
             .await?;
         writer.write_record_batch(batch).await?;
         files.push(writer.finish().await?);
@@ -872,7 +852,7 @@ impl FinalMerge {
         };
         let mut writer = self
             .store
-            .new_index_file(&self.target.doc_path(id), schema)
+            .new_index_file(&doc_file_path(id), schema)
             .await?;
         for (reader, run) in doc_readers.iter().zip(runs) {
             // Zero marks a run without gathered covering values. For a
@@ -923,8 +903,8 @@ impl FinalMerge {
     }
 }
 
-fn manifest_path(target: PartitionWriteTarget, id: u64) -> String {
-    format!("{}.merge.lance", target.posting_path(id))
+fn manifest_path(id: u64) -> String {
+    format!("{}.merge.lance", posting_file_path(id))
 }
 
 fn check_running(stop: &Stop) -> Result<()> {
@@ -965,7 +945,6 @@ fn order_run(builder: &mut InnerBuilder) {
 pub(super) async fn write_run(
     mut builder: InnerBuilder,
     store: &dyn IndexStore,
-    target: PartitionWriteTarget,
     stop: &Stop,
 ) -> Result<(u64, Vec<IndexFile>)> {
     check_running(stop)?;
@@ -1017,7 +996,7 @@ pub(super) async fn write_run(
     check_running(stop)?;
     let id = builder.id();
     let mut writer = store
-        .new_index_file(&manifest_path(target, id), manifest.schema())
+        .new_index_file(&manifest_path(id), manifest.schema())
         .await?;
     writer.write_record_batch(manifest).await?;
     // Send the per-term bounds to the writer before encoding the partition.
@@ -1037,9 +1016,8 @@ pub(super) async fn write_run(
     );
     let mut max_covering_row_bytes = 0;
     let files = builder
-        .write_to_with_schema_and_options(
+        .write_with_schema_and_options(
             store,
-            target,
             schema,
             Default::default(),
             None,

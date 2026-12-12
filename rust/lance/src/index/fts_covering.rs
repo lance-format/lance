@@ -197,8 +197,6 @@ pub fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
 }
 
 /// Rebuild the postings and their payload from exactly the same pinned population.
-/// Remap and incremental recovery both need a *committed* segment, whereas a
-/// fragment-restricted inverted build initially emits distributed staging files.
 pub fn rebuild_segment<'a>(
     dataset: &'a Dataset,
     reference: &'a IndexMetadata,
@@ -209,15 +207,6 @@ pub fn rebuild_segment<'a>(
     // shares the same async callers and can run on a JVM thread.
     Box::pin(async move {
         let (path, _) = super::append::index_field_path(dataset, reference).await?;
-        if reference.base_id.is_none()
-            && reference.files.as_ref().is_none_or(|files| {
-                files
-                    .iter()
-                    .any(|file| lance_index::scalar::inverted::builder::is_staged_path(&file.path))
-            })
-        {
-            super::scalar::inverted::finalize_segment_files_if_needed(dataset, reference).await?;
-        }
         let params = super::scalar::load_scalar_segment_params(dataset, reference).await?;
         let uuid = Uuid::new_v4();
         let ids = fragments.iter().collect::<Vec<_>>();
@@ -244,11 +233,6 @@ pub fn rebuild_segment<'a>(
             files: Some(built.files),
             ..reference.clone()
         };
-        if let Some(finalized) =
-            super::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment).await?
-        {
-            segment.files = Some(finalized);
-        }
         record_build(&mut segment, dataset).await?;
         segment.minor_version = super::segment::written_minor_version(&segment);
         Ok(segment)

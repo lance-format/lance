@@ -3905,23 +3905,6 @@ class LanceDataset(pa.dataset.Dataset):
             "FM",
         }
 
-    @classmethod
-    def _requires_uncommitted_scalar_index(
-        cls,
-        index_type: Union[str, IndexConfig],
-    ) -> bool:
-        return cls._normalized_index_type(index_type) in {
-            "BTREE",
-            "BITMAP",
-            "NGRAM",
-            "RTREE",
-            "ZONEMAP",
-            "BLOOMFILTER",
-            "LABEL_LIST",
-            "MINHASHLSH",
-            "FM",
-        }
-
     def create_scalar_index(
         self,
         column: str,
@@ -4055,17 +4038,11 @@ class LanceDataset(pa.dataset.Dataset):
             structure. If False, an empty index will be created that can be
             populated later.
         fragment_ids : List[int], optional
-            If provided, the index will be created only on the specified fragments.
-            This enables distributed/fragment-level indexing. When provided, the
-            method returns metadata for one segment but does not commit
-            the index to the dataset. The segment can be optionally merged with
-            other segments and committed later with
-            ``commit_existing_index_segments(...)``.
-            This parameter is passed via kwargs internally.
+            Use :meth:`create_index_uncommitted` to build an index over a
+            fragment subset.
         index_uuid : str, optional
-            A UUID to use for the segment written by this call.
-            If not provided, a new UUID will be generated. This parameter is
-            passed via kwargs internally.
+            A UUID to use for the index written by this call. If omitted,
+            Lance generates one.
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
@@ -4235,7 +4212,7 @@ class LanceDataset(pa.dataset.Dataset):
             column, index_type, kwargs
         )
 
-        if fragment_ids is not None and self._requires_uncommitted_scalar_index(
+        if fragment_ids is not None and self._is_segment_native_scalar_index_type(
             logical_index_type
         ):
             raise ValueError(
@@ -5284,35 +5261,10 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
     ):
         """
-        Merge distributed scalar index metadata.
-
-        Vector and Bitmap distributed indexing no longer use this API. For
-        those index families, build segments with
+        This operation is no longer supported. Build independent segments with
         :meth:`create_index_uncommitted`, optionally merge caller-defined
         groups with :meth:`merge_existing_index_segments`, and publish them with
         :meth:`commit_existing_index_segments`.
-
-        This method does NOT commit changes.
-
-        This API merges temporary scalar index files (for example per-fragment
-        BTree or inverted index outputs).
-        After this method returns, callers MUST explicitly commit
-        the index manifest using lance.LanceDataset.commit(...)
-        with a LanceOperation.CreateIndex.
-
-        Parameters
-        ----------
-        index_uuid: str
-            The shared UUID used when building fragment-level scalar indices.
-        index_type: str
-            Index type name. Must be one of the enum values in
-            :class:`lance.indices.SupportedDistributedIndices`
-            supported by scalar distributed merge.
-        batch_readhead: int, optional
-            Prefetch concurrency used by BTREE merge reader. Default: 1.
-        progress_callback: callable, optional
-            A callback that receives :class:`lance.progress.IndexProgress` events while
-            metadata is being merged.
         """
         # Normalize type
         t = index_type.upper()
@@ -5323,7 +5275,6 @@ class LanceDataset(pa.dataset.Dataset):
                 f"Only {', '.join(sorted(valid))} are supported, received {index_type}"
             )
 
-        # Merge physical index files at the index directory
         self._ds.merge_index_metadata(index_uuid, t, batch_readhead, progress_callback)
         return None
 

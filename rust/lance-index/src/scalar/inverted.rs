@@ -714,18 +714,17 @@ impl InvertedIndexPlugin {
     /// value, so an older reader can still be served -- passes
     /// [`Self::legacy_index_version`] to
     /// [`Self::train_inverted_index_at_version`] instead.
+    /// Fragment selection is applied by the caller when preparing the stream.
     pub async fn train_inverted_index(
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         params: InvertedIndexParams,
-        fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         Self::train_inverted_index_at_version(
             data,
             index_store,
             params,
-            fragment_ids,
             progress,
             INVERTED_ROW_ADDR_DOMAIN_VERSION,
         )
@@ -746,21 +745,9 @@ impl InvertedIndexPlugin {
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         params: InvertedIndexParams,
-        fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
         index_version: u32,
     ) -> Result<CreatedIndex> {
-        let fragment_mask = fragment_ids.as_ref().and_then(|frag_ids| {
-            if !frag_ids.is_empty() {
-                // Create a mask with fragment_id in high 32 bits for distributed indexing
-                // This mask is used to filter partitions belonging to specific fragments
-                // If multiple fragments processed, use first fragment_id <<32 as mask
-                Some((frag_ids[0] as u64) << 32)
-            } else {
-                None
-            }
-        });
-
         params.validate_format_version()?;
         let legacy_version = Self::legacy_index_version(&params);
         if index_version != INVERTED_ROW_ADDR_DOMAIN_VERSION && index_version != legacy_version {
@@ -771,10 +758,9 @@ impl InvertedIndexPlugin {
             )));
         }
         let details = pbold::InvertedIndexDetails::try_from(&params)?;
-        let mut inverted_index =
-            InvertedIndexBuilder::new_with_fragment_mask(params, fragment_mask)
-                .with_progress(progress)
-                .at_index_version(index_version);
+        let mut inverted_index = InvertedIndexBuilder::new(params)
+            .with_progress(progress)
+            .at_index_version(index_version);
         let files = inverted_index.update(data, index_store, None).await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&details).unwrap(),
@@ -912,7 +898,7 @@ impl BasicTrainer for InvertedIndexPlugin {
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         request: Box<dyn TrainingRequest>,
-        fragment_ids: Option<Vec<u32>>,
+        _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         let request = (request as Box<dyn std::any::Any>)
@@ -926,7 +912,6 @@ impl BasicTrainer for InvertedIndexPlugin {
             data,
             index_store,
             request.parameters.clone(),
-            fragment_ids,
             progress,
             request.index_version,
         )

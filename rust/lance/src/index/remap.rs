@@ -304,7 +304,6 @@ pub(crate) async fn remap_index(
                             training_data,
                             &new_store,
                             inverted_index.params().clone(),
-                            None,
                             Arc::new(NoopIndexBuildProgress),
                             index_version,
                         )

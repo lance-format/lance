@@ -1029,8 +1029,6 @@ mod tests {
         let fts_params =
             InvertedIndexParams::default().with_covering_columns(vec!["id".to_string()]);
 
-        // 1. Direct commit of a staged covering-column FTS build: renamed `part_*_docs.lance`
-        // must retain its source `file_metadata_size_bytes` hint in the committed manifest.
         let staged = dataset
             .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
             .name("fts_direct".to_string())
@@ -1044,7 +1042,7 @@ mod tests {
             .unwrap()
             .iter()
             .find(|f| f.path.ends_with("_docs.lance"))
-            .expect("staged build must emit a staged docs file");
+            .expect("the build must emit a docs file");
         let staged_docs_hint = staged_docs
             .file_metadata_size_bytes
             .expect("staged docs file must record file_metadata_size_bytes");
@@ -1068,11 +1066,9 @@ mod tests {
         assert_eq!(
             direct_docs.file_metadata_size_bytes,
             Some(staged_docs_hint),
-            "direct commit must preserve source metadata hint across copy-only docs rename"
+            "direct commit must preserve the docs metadata size hint"
         );
 
-        // 2. Covering rebuild (`fts_covering::rebuild_segment`): renamed `part_*_docs.lance`
-        // must retain its source `file_metadata_size_bytes` hint.
         let rebuilt = crate::index::fts_covering::rebuild_segment(
             &dataset,
             &direct_idx,
@@ -1093,9 +1089,6 @@ mod tests {
             .expect("covering rebuild must preserve docs file_metadata_size_bytes");
         assert!(rebuilt_docs_hint.get() <= rebuilt_docs.size_bytes);
 
-        // 3. Single-input `merge_staged_fts_segments` hitting `promote_finalized_segment`
-        // (where `finalize_segment_files_if_needed` returns `None`): both the returned
-        // IndexMetadata and committed manifest must preserve `file_metadata_size_bytes`.
         let staged_single = dataset
             .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
             .name("fts_promoted".to_string())
@@ -1104,7 +1097,7 @@ mod tests {
             .await
             .unwrap();
         let promoted = dataset
-            .merge_staged_fts_segments(vec![staged_single], noop_progress())
+            .merge_existing_index_segments(vec![staged_single])
             .await
             .unwrap();
         let promoted_docs = promoted
@@ -1145,8 +1138,13 @@ mod tests {
             Some(promoted_docs_hint)
         );
 
-        // 4. List-only recovery with stripped input hints must leave `file_metadata_size_bytes` as None.
-        let mut stripped = promoted;
+        let mut stripped = dataset
+            .merge_existing_index_segments(vec![promoted.clone()])
+            .await
+            .unwrap();
+        assert_eq!(stripped.files, promoted.files);
+
+        // A listing cannot recover metadata sizes absent from the input.
         if let Some(files) = stripped.files.as_mut() {
             for f in files {
                 f.file_metadata_size_bytes = None;
@@ -1164,8 +1162,7 @@ mod tests {
             );
         }
 
-        // 5. Stale staged `size_bytes` (-1 byte on staging metadata file) must NOT break
-        // direct commit: finalizer reads authoritative storage sizes and still succeeds.
+        // Commit takes the file size from storage, ignoring a stale input hint.
         let mut stale_staged = dataset
             .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
             .name("fts_stale_size".to_string())
@@ -1178,9 +1175,10 @@ mod tests {
             .as_mut()
             .unwrap()
             .iter_mut()
-            .find(|f| f.path.ends_with("_metadata.lance"))
-            .expect("staged build must emit a staged metadata file");
-        meta_entry.size_bytes = meta_entry.size_bytes.saturating_sub(1);
+            .find(|f| f.path == lance_index::scalar::inverted::METADATA_FILE)
+            .expect("the build must emit metadata.lance");
+        let actual_size = meta_entry.size_bytes;
+        meta_entry.size_bytes -= 1;
         dataset
             .commit_existing_index_segments("fts_stale_size", "text", vec![stale_staged])
             .await
@@ -1190,52 +1188,12 @@ mod tests {
             .await
             .unwrap()
             .expect("fts_stale_size committed despite stale staged size_bytes");
-        assert!(
-            stale_committed
-                .files
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|f| f.path.starts_with("part_") && f.path.ends_with("_docs.lance"))
-        );
-
-        // 6. Single-segment promotion with a finalized receipt: calling
-        // `merge_existing_index_segments` twice on the same staged segment hits the receipt
-        // fast-return branch (`Some(files)` without writer) on the second call and MUST still
-        // preserve `file_metadata_size_bytes` from matching input hints.
-        let staged_receipt = dataset
-            .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
-            .name("fts_receipt_promote".to_string())
-            .fragments(vec![0])
-            .execute_uncommitted()
-            .await
-            .unwrap();
-        let first_promoted = dataset
-            .merge_existing_index_segments(vec![staged_receipt])
-            .await
-            .unwrap();
-        let first_hints: HashMap<String, Option<std::num::NonZero<u64>>> = first_promoted
-            .files
-            .as_ref()
-            .unwrap()
+        let files = stale_committed.files.unwrap();
+        assert!(files.iter().any(|f| f.path.ends_with("_docs.lance")));
+        let metadata = files
             .iter()
-            .map(|f| (f.path.clone(), f.file_metadata_size_bytes))
-            .collect();
-        assert!(
-            first_hints.values().all(Option::is_some),
-            "first promotion should populate all file_metadata_size_bytes"
-        );
-        let second_promoted = dataset
-            .merge_existing_index_segments(vec![first_promoted])
-            .await
+            .find(|f| f.path == lance_index::scalar::inverted::METADATA_FILE)
             .unwrap();
-        for f in second_promoted.files.as_ref().unwrap() {
-            assert_eq!(
-                f.file_metadata_size_bytes,
-                first_hints.get(&f.path).copied().flatten(),
-                "second single-segment promotion (receipt return) must preserve hint for {}",
-                f.path
-            );
-        }
+        assert_eq!(metadata.size_bytes, actual_size);
     }
 }

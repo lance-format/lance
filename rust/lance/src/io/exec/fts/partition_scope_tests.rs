@@ -390,14 +390,9 @@ async fn test_cold_stable_compound_obeys_address_projection_budget() {
 async fn test_stable_list_element_lookups_follow_partition_scope() {
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use lance_core::ROW_ID_FIELD_ID;
-    use lance_index::progress::noop_progress;
-    use lance_index::scalar::inverted::builder::{FinalizeOptions, merge_index_files_with_options};
     use lance_index::scalar::inverted::{DOC_INDEX_COL, FtsIdentityDomain, fts_schema};
-    use lance_index::scalar::lance_format::LanceIndexStore;
     use lance_select::{RowAddrMask, RowAddrTreeMap};
     use lance_table_runtime::caches::RowIdSequenceKey;
-
-    use crate::dataset::index::LanceIndexStoreExt;
 
     let tmp = TempStrDir::default();
     let mut text = ListBuilder::new(StringBuilder::new());
@@ -447,7 +442,6 @@ async fn test_stable_list_element_lookups_follow_partition_scope() {
     let peer_address = u64::from(RowAddress::new_from_parts(first_fragment, 1));
     assert!(moved_address > peer_address);
 
-    let uuid = Uuid::new_v4();
     let granularity = DocumentGranularity::ListElement;
     let params = InvertedIndexParams::default()
         .document_granularity(granularity)
@@ -459,26 +453,15 @@ async fn test_stable_list_element_lookups_follow_partition_scope() {
                 .create_index_builder(&["text"], IndexType::Inverted, &params)
                 .name("text_idx".into())
                 .fragments(vec![fragment_id])
-                .index_uuid(uuid)
                 .execute_uncommitted()
                 .await
                 .unwrap(),
         );
     }
-    // Keep the workers' partitions disjoint even for this tiny fixture.
-    let store = Arc::new(LanceIndexStore::from_dataset_for_new(&dataset, &uuid).unwrap());
-    let files = merge_index_files_with_options(
-        &dataset.table_state.object_store,
-        &dataset.indices_dir().join(uuid.to_string()),
-        store.clone(),
-        FinalizeOptions::copy_only(),
-        noop_progress(),
-    )
-    .await
-    .unwrap();
-    let mut segment = staged.pop().unwrap();
-    segment.fragment_bitmap = Some(fragment_ids.iter().copied().collect());
-    segment.files = Some(store.enrich_table_index_files(files));
+    let segment = crate::utils::test::two_partition_fts_segment(&dataset, &staged[0], &staged[1])
+        .await
+        .unwrap();
+    let uuid = segment.uuid;
     dataset
         .commit_existing_index_segments("text_idx", "text", vec![segment])
         .await

@@ -19,16 +19,12 @@ use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::{INDEX_FILE_NAME, IndexType};
 use lance_table::feature_flags::tracks_index_minor_versions;
-use lance_table::format::{IndexDetailsType, IndexFile, IndexMetadata, Manifest};
+use lance_table::format::{IndexDetailsType, IndexMetadata, Manifest};
 use lance_table::system_index::is_system_index;
 use roaring::RoaringBitmap;
 
 use crate::index::scalar::{IndexDetails, index_details_type_matches};
 use crate::{Error, Result};
-
-pub(crate) fn retain_committed_inverted_files(files: &mut Vec<IndexFile>) {
-    files.retain(|file| !lance_index::scalar::inverted::builder::is_staged_path(&file.path));
-}
 
 /// Validate the segments and return the union of their stored fragment bitmaps.
 pub(crate) fn validate_segment_metadata(
