@@ -76,7 +76,7 @@ pub async fn commit_new_dataset(
 /// store: a caller that wrote files before committing reclaims them only when
 /// this attempt's manifest is conclusively absent.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn commit_new_dataset_with_publication(
+pub(super) async fn commit_new_dataset_with_publication(
     object_store: &ObjectStore,
     source_store: Option<&ObjectStore>,
     commit_handler: &Arc<dyn CommitHandler>,

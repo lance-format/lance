@@ -27,12 +27,13 @@ use crate::refs::Refs;
 use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
 
 use super::conflict_resolver::AppendIdempotencyKey;
+use super::create::commit_new_dataset_with_publication;
 use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
 use super::transaction::ensure_prepared_on_published;
 use super::{
     CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
-    ManifestPublication, commit_new_dataset_with_publication, commit_transaction,
+    ManifestPublication, commit_transaction,
 };
 
 /// The table snapshot or URI to commit to.
