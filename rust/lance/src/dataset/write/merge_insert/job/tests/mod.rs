@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod build_side;
 mod indexed;
 mod plans;
 mod spilled_lineage;

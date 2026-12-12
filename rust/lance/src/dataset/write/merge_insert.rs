@@ -1146,6 +1146,10 @@ fn created_blob_payloads(plan: &dyn ExecutionPlan) -> Option<&BlobPayloadInvento
 /// Join operators and stage times are available in `execution.operators`, with
 /// their identity, partition, and metric kind preserved. Index segment counts
 /// and logical rows read are absent unless their producers expose them there.
+///
+/// When a source build exhausts the memory pool and the merge retries with the
+/// target, the report describes only the retry. The failed attempt appears in
+/// no field except `replay_spills`, which covers the whole operation.
 #[derive(Clone, Debug)]
 pub struct MergeInsertAnalysis {
     /// Identifier shared with the analysis tracing span, never used as a process metric label.
@@ -1168,7 +1172,8 @@ pub struct MergeInsertAnalysis {
     pub subplans: Vec<MergeSubplan>,
     /// Operator spills across root and subplans, counted once per physical producer.
     pub operator_spills: MergeOperatorSpills,
-    /// Operation-owned replay traffic, including zero when all replay remains buffered.
+    /// Operation-owned replay traffic across every attempt, including zero when
+    /// all replay remains buffered.
     pub replay_spills: lance_datafusion::spill::ReplaySpillUsage,
     /// Scratch measurements, absent when this route uses no diagnostic scratch owner.
     /// Persistent row-lineage files and DataFusion/replay spills are not scratch files.
