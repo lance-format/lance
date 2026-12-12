@@ -305,20 +305,20 @@ mod tests {
     #[case::reserved_character("dataset/run~1", true)]
     #[case::literal_percent_escape("dataset/run%25231", true)]
     #[tokio::test]
-    async fn test_remove_dir_all_preserves_directory_semantics(
+    async fn test_remove_dir_all_deletes_files_only(
         #[case] base_url: &str,
         #[case] hierarchical: bool,
         #[values(None, Some(2))] page_size: Option<usize>,
     ) {
         let base = Path::from_url_path(base_url).unwrap();
         let prefix = opendal::raw::percent_decode_path(base.as_ref());
-        let mut keys = BTreeSet::from([
+        let files = BTreeSet::from([
             format!("{prefix}/data/part.lance"),
             format!("{prefix}/_versions/1.manifest"),
-            format!("{prefix}-other/keep"),
         ]);
+        let mut kept = BTreeSet::from([format!("{prefix}-other/keep")]);
         if hierarchical {
-            keys.extend([
+            kept.extend([
                 format!("{prefix}/"),
                 format!("{prefix}/data/"),
                 format!("{prefix}/_versions/"),
@@ -328,7 +328,7 @@ mod tests {
         }
         let mock = HierarchicalTos {
             page_size,
-            keys: Arc::new(Mutex::new(keys)),
+            keys: Arc::new(Mutex::new(files.union(&kept).cloned().collect())),
             ..Default::default()
         };
         let entry_count = mock.keys.lock().unwrap().len() - 1;
@@ -338,18 +338,18 @@ mod tests {
             *mock.list_requests.lock().unwrap(),
             entry_count.div_ceil(page_size.unwrap_or(entry_count))
         );
+        // Recursive listings yield files only, so directory markers are left behind,
+        // as they are for folder markers on S3 and GCS.
+        assert_eq!(*mock.keys.lock().unwrap(), kept);
         assert_eq!(
-            *mock.keys.lock().unwrap(),
-            BTreeSet::from([format!("{prefix}-other/keep")])
+            mock.deleted
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            files
         );
-        // Zero-byte files must also be deleted before their parent directories.
-        {
-            let deleted = mock.deleted.lock().unwrap();
-            assert_eq!(deleted.len(), if hierarchical { 7 } else { 2 });
-            if hierarchical {
-                assert_eq!(deleted.last().unwrap(), &prefix);
-            }
-        }
         store.remove_dir_all(base).await.unwrap();
     }
 
@@ -362,30 +362,25 @@ mod tests {
         if exists {
             mock.keys.lock().unwrap().insert("empty/".to_string());
         }
+        let keys = mock.keys.lock().unwrap().clone();
         hierarchical_store(mock.clone())
             .await
             .remove_dir_all("empty")
             .await
             .unwrap();
-        assert!(mock.keys.lock().unwrap().is_empty());
-        assert_eq!(mock.deleted.lock().unwrap().len(), usize::from(exists));
+        assert_eq!(*mock.keys.lock().unwrap(), keys);
+        assert!(mock.deleted.lock().unwrap().is_empty());
     }
 
     #[rstest]
     #[case::empty_file("dataset/file")]
     #[case::nonempty_file("dataset/part.lance")]
-    #[case::directory("dataset")]
     #[tokio::test]
-    async fn test_remove_dir_all_propagates_deletion_failure(#[case] fail_delete: &str) {
-        let file = if fail_delete == "dataset/part.lance" {
-            fail_delete
-        } else {
-            "dataset/file"
-        };
+    async fn test_remove_dir_all_propagates_deletion_failure(#[case] file: &str) {
         let keys = BTreeSet::from(["dataset/".to_string(), file.to_string()]);
         let mock = HierarchicalTos {
             keys: Arc::new(Mutex::new(keys.clone())),
-            fail_delete: Some(fail_delete.to_string()),
+            fail_delete: Some(file.to_string()),
             ..Default::default()
         };
         let error = hierarchical_store(mock.clone())
@@ -395,16 +390,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, lance_core::Error::IO { .. }));
         assert!(error.to_string().contains("Deletion denied"), "{error}");
-        if fail_delete == file {
-            assert_eq!(*mock.keys.lock().unwrap(), keys);
-            assert_eq!(*mock.deleted.lock().unwrap(), [file]);
-        } else {
-            assert_eq!(
-                *mock.keys.lock().unwrap(),
-                BTreeSet::from(["dataset/".to_string()])
-            );
-            assert_eq!(*mock.deleted.lock().unwrap(), ["dataset/file", "dataset"]);
-        }
+        assert_eq!(*mock.keys.lock().unwrap(), keys);
+        assert_eq!(*mock.deleted.lock().unwrap(), [file]);
     }
 
     #[tokio::test]
@@ -453,12 +440,27 @@ mod tests {
         store.remove_dir_all("dataset").await.unwrap();
         assert_eq!(
             *mock.keys.lock().unwrap(),
-            BTreeSet::from(["tenant/other/keep".to_string()])
+            BTreeSet::from([
+                "tenant/dataset/".to_string(),
+                "tenant/dataset/data/".to_string(),
+                "tenant/other/keep".to_string(),
+            ])
         );
         assert_eq!(*mock.list_requests.lock().unwrap(), 1);
-        let deleted = mock.deleted.lock().unwrap();
-        assert_eq!(deleted.first().unwrap(), "tenant/dataset/data/part.lance");
-        assert_eq!(deleted.last().unwrap(), "tenant/dataset");
+        let deleted = mock
+            .deleted
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            deleted,
+            BTreeSet::from([
+                "tenant/dataset/data/empty".to_string(),
+                "tenant/dataset/data/part.lance".to_string(),
+            ])
+        );
     }
 
     #[test]

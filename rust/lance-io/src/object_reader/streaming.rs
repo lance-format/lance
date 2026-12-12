@@ -444,7 +444,7 @@ mod tests {
         };
         format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/16\r\n\
-             ETag: \"{etag}\"\r\nx-goog-generation: 123\r\nConnection: close\r\n\r\n{}",
+             ETag: {etag}\r\nx-goog-generation: 123\r\nConnection: close\r\n\r\n{}",
             range.len(),
             range.start,
             range.end - 1,
@@ -560,7 +560,7 @@ mod tests {
                 request.starts_with("get /storage/v1/b/test-bucket/o/data.lance?"),
                 "{request}"
             );
-            assert!(request.contains("if-match: \"original\"\r\n"), "{request}");
+            assert!(request.contains("if-match: original\r\n"), "{request}");
             assert!(
                 request.contains(&format!(
                     "range: bytes={}-{}\r\n",
@@ -599,6 +599,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_resume_accepts_quoted_emulator_etag() {
+        let server = PartialBodyServer::start(
+            vec![
+                response(0..16, true, "\"original\""),
+                response(4..16, false, "\"original\""),
+            ],
+            0,
+        )
+        .await;
+        let store = gcs_store(&server, 3, 1).await;
+        let (_, _, mut body) = store
+            .read_snapshot_stream(&Path::from("data.lance"), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(body.next().await.unwrap().unwrap(), &DATA[..4]);
+        server.close_body.notify_one();
+        assert_eq!(body.next().await.unwrap().unwrap(), &DATA[4..]);
+        assert!(body.next().await.is_none());
+        let requests = server.requests.lock().unwrap();
+        assert!(
+            requests[1].contains("if-match: original\r\n"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
     async fn snapshot_full_get_rejects_partial_content_range() {
         let shifted =
             response(4..16, false, "original").replacen("206 Partial Content", "200 OK", 1);
@@ -626,7 +653,7 @@ mod tests {
         .await;
         let store = gcs_store(&server, 3, 1).await;
         let reader = store
-            .open_with_expected_generation(&Path::from("data.lance"), 16, "\"original\"")
+            .open_with_expected_generation(&Path::from("data.lance"), 16, "original")
             .await
             .unwrap();
         server.close_body.notify_one();
@@ -636,7 +663,7 @@ mod tests {
         assert_eq!(requests.len(), 2);
         for request in requests.iter() {
             assert!(request.contains("range: bytes=3-12\r\n"), "{request}");
-            assert!(request.contains("if-match: \"original\"\r\n"), "{request}");
+            assert!(request.contains("if-match: original\r\n"), "{request}");
         }
     }
 

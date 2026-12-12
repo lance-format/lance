@@ -21,9 +21,7 @@ use crate::object_store::SnapshotGet;
 use crate::object_store::hf_throttle::mark_huggingface_rate_limited;
 
 #[cfg(feature = "test-util")]
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
-#[cfg(feature = "test-util")]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Adapts OpenDAL listing paths to the spelling used by the request.
 ///
@@ -248,8 +246,8 @@ impl OSObjectStore for OpendalStore {
         // operations. Require support on both before using a guard to resume.
         let capability = inner.info().capability();
         result.extensions.insert(ConditionalGetSupport {
-            has_if_match: capability.read_with_if_match && capability.stat_with_if_match,
-            has_version: capability.read_with_version && capability.stat_with_version,
+            has_if_match: capability.read_with_if_match() && capability.stat_with_if_match(),
+            has_version: capability.read_with_version() && capability.stat_with_version(),
         });
         if snapshot && self.snapshot_reads.is_some() {
             result.extensions.insert(SnapshotGet);
@@ -293,27 +291,13 @@ impl OSObjectStore for OpendalStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        if self.inner.info().capability().list_with_start_after {
-            let listed = self.inner.list_with_offset(prefix, offset);
-            let prefix = prefix.and_then(RecursiveListingPrefix::new);
-            let is_huggingface = self.is_huggingface;
-            listed
-                .map(move |result| {
-                    result
-                        .map_err(|error| maybe_mark_huggingface_rate_limit(is_huggingface, error))
-                        .and_then(|meta| {
-                            normalize_object_meta(meta, prefix.as_ref(), is_huggingface)
-                        })
-                })
-                .boxed()
-        } else {
-            // The bridge's fallback compares its encoded output with the raw
-            // offset. Filter normalized locations so both sides use one form.
-            let offset = offset.clone();
-            self.list(prefix)
-                .try_filter(move |meta| future::ready(meta.location > offset))
-                .boxed()
-        }
+        // The adapter lists the whole prefix and compares its re-encoded keys with
+        // the raw offset, which can drop keys such as `run~1/...` (`run%7E1`).
+        // It pushes no cursor down, so filter normalized locations here instead.
+        let offset = offset.clone();
+        self.list(prefix)
+            .try_filter(move |meta| future::ready(meta.location > offset))
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -371,24 +355,7 @@ impl super::ObjectStore {
         let mut store = Self::memory();
         let operator = Operator::new(opendal::services::Memory::default())
             .expect("in-memory OpenDAL operator");
-        // Exercise the next adapter version's path restriction while running
-        // against the current version, which silently decodes encoded slashes.
-        let mut policy = ProxyObjectStorePolicy::new();
-        policy.set_before_policy(
-            "reject encoded slash",
-            Arc::new(|_, path| {
-                if path.as_ref().contains("%2F") || path.as_ref().contains("%2f") {
-                    return Err(lance_core::Error::not_supported(format!(
-                        "path {path} contains an encoded slash"
-                    )));
-                }
-                Ok(())
-            }),
-        );
-        store.inner = Arc::new(ProxyObjectStore::new(
-            Arc::new(OpendalStore::new(operator)),
-            Arc::new(Mutex::new(policy)),
-        ));
+        store.inner = Arc::new(OpendalStore::new(operator));
         store.set_opendal_path_encoding(true);
         store
     }
@@ -435,6 +402,17 @@ mod tests {
         };
         let base = Path::from_url_path(base_url).unwrap();
         let report = base.clone().join("July%20report.json");
+        if !native && base.as_ref().contains("%2F") {
+            // OpenDAL would decode the separator into a different key, so it refuses.
+            let error = store.put(&report, b"monthly totals").await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("path parts containing `/` cannot be mapped"),
+                "{error}"
+            );
+            return;
+        }
         store.put(&report, b"monthly totals").await.unwrap();
 
         let prefix = (!base.as_ref().is_empty()).then_some(&base);
@@ -506,5 +484,37 @@ mod tests {
         assert_eq!(delimited.objects.len(), 1);
         assert_eq!(delimited.objects[0].location, direct_location);
         assert_eq!(delimited.common_prefixes, vec![base.clone().join("data")]);
+    }
+
+    #[tokio::test]
+    async fn test_recursive_list_returns_files_only() {
+        let operator = Operator::new(Memory::default()).unwrap();
+        operator.create_dir("dataset/empty/").await.unwrap();
+        operator
+            .write("dataset/data/part.lance", "data")
+            .await
+            .unwrap();
+        let store = ObjectStore {
+            inner: Arc::new(OpendalStore::new(operator)),
+            ..ObjectStore::memory()
+        };
+        let dataset = Path::from("dataset");
+
+        let listed = store
+            .list(Some(dataset.clone()))
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(listed, [Path::from("dataset/data/part.lance")]);
+
+        let delimited = store.list_with_delimiter(Some(&dataset)).await.unwrap();
+        assert!(delimited.objects.is_empty());
+        let mut prefixes = delimited.common_prefixes;
+        prefixes.sort();
+        assert_eq!(
+            prefixes,
+            [Path::from("dataset/data"), Path::from("dataset/empty")]
+        );
     }
 }
