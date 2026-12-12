@@ -3750,3 +3750,64 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
         );
     }
 }
+
+/// Ten rows of `id` starting at `start`.
+fn id_batch(start: i32) -> impl arrow_array::RecordBatchReader + Send + 'static {
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from_iter_values(start..start + 10))],
+    )
+    .unwrap();
+    RecordBatchIterator::new(vec![Ok(batch)], schema)
+}
+
+/// Create a dataset at `uri` and append twice, leaving it at version 3.
+async fn dataset_at_version_three(uri: &str, start: i32) -> Dataset {
+    let append = || {
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+    };
+    Dataset::write(id_batch(start), uri, None).await.unwrap();
+    Dataset::write(id_batch(start + 10), uri, append())
+        .await
+        .unwrap();
+    let dataset = Dataset::write(id_batch(start + 20), uri, append())
+        .await
+        .unwrap();
+    assert_eq!(dataset.version_id(), 3);
+    dataset
+}
+
+/// A writer holding a handle from before its dataset was deleted and recreated
+/// at the same URI must not publish into the new dataset, even when the new one
+/// has reached the version the writer read and the next version is free.
+#[tokio::test]
+async fn test_commit_refuses_a_dataset_recreated_at_its_read_version() {
+    let dir = TempStrDir::default();
+    let mut stale = dataset_at_version_three(&dir, 0).await;
+
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+    dataset_at_version_three(&dir, 100).await;
+
+    let error = stale.append(id_batch(1000), None).await.unwrap_err();
+    assert!(matches!(error, Error::PrerequisiteFailed { .. }), "{error}");
+    let recreated = Dataset::open(&dir).await.unwrap();
+    assert_eq!(recreated.version_id(), 3);
+    assert_eq!(recreated.count_rows(None).await.unwrap(), 30);
+}
+
+/// A writer whose dataset was not recreated still commits on a read version.
+#[tokio::test]
+async fn test_commit_on_an_unchanged_read_version_succeeds() {
+    let dir = TempStrDir::default();
+    let mut dataset = dataset_at_version_three(&dir, 0).await;
+    dataset.append(id_batch(1000), None).await.unwrap();
+    assert_eq!(dataset.version_id(), 4);
+}
