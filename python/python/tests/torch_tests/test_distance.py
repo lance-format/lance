@@ -79,6 +79,17 @@ def test_l2_distance():
     assert np.allclose(part_ids.cpu(), expect_part_ids)
 
 
+def test_l2_distance_empty_vectors():
+    from lance.torch.distance import l2_distance
+
+    vectors = torch.empty((0, 2))
+    ids, distances = l2_distance(vectors, torch.eye(2))
+
+    assert ids.shape == distances.shape == (0,)
+    assert ids.dtype == torch.int64
+    assert distances.dtype == vectors.dtype
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="torch.cuda is not available")
 def test_large_cosine_distance_cuda():
     """Test CUDA Out of memory.
