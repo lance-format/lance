@@ -273,6 +273,40 @@ impl TableState {
         self.base_object_stores = Arc::new(std::sync::Mutex::new(stores));
     }
 
+    /// Carry live memory stores alongside the source grants for shared files.
+    #[doc(hidden)]
+    pub fn inherit_memory_base_stores(
+        &mut self,
+        source: TableView<'_>,
+        manifest: &Manifest,
+    ) -> Result<()> {
+        let primary = &source.state.object_store;
+        let resolved = source.state.base_object_stores.lock().unwrap();
+        if resolved.is_empty() && !primary.is_ephemeral_memory() {
+            return Ok(());
+        }
+        let mut stores = HashMap::new();
+        for base in manifest.base_paths.values() {
+            // The source's primary directory becomes a base in a shallow clone.
+            if primary.is_ephemeral_memory()
+                && let BaseBinding::Primary(path) =
+                    source.state.base_binding(source.refs, &base.path)?
+            {
+                let store = primary.clone().scoped_to(&path)?;
+                stores.insert(
+                    base.path.clone(),
+                    Arc::new(tokio::sync::OnceCell::from(store)),
+                );
+            } else if let Some(cell) = resolved.get(&base.path)
+                && cell.get().is_some_and(|store| store.is_ephemeral_memory())
+            {
+                stores.insert(base.path.clone(), cell.clone());
+            }
+        }
+        self.base_object_stores = Arc::new(std::sync::Mutex::new(stores));
+        Ok(())
+    }
+
     /// Discard resolved additional stores when their scope or bindings change.
     pub fn clear_base_object_stores(&mut self) {
         self.base_object_stores = Default::default();
@@ -536,7 +570,14 @@ impl TableView<'_> {
         // Each wrapper application defines a new store lifetime. Keep base
         // stores alive within the derived dataset without sharing stateful
         // provider layers (such as an AIMD throttle) with other scopes.
-        cloned.state.clear_base_object_stores();
+        cloned.state.retain_memory_base_stores(|_| true);
+        for cell in cloned.state.base_object_stores.lock().unwrap().values_mut() {
+            let mut store = cell.get().unwrap().as_ref().clone();
+            for wrapper in &wrappers {
+                store.apply_wrapper(wrapper.as_ref());
+            }
+            *cell = Arc::new(tokio::sync::OnceCell::from(Arc::new(store)));
+        }
         cloned.state.clear_loaded_index_metadata();
         let mut object_store = self.state.object_store.as_ref().clone();
         for wrapper in &wrappers {

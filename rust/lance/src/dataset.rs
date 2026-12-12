@@ -805,6 +805,9 @@ impl Dataset {
             .execute(transaction)
             .await?;
         created.table_state.base_store_params = source.table_state.base_store_params.clone();
+        created
+            .table_state
+            .inherit_memory_base_stores(source.table_view(), &created.manifest)?;
         created.table_state.allow_external_blob_outside_bases =
             source.table_state.allow_external_blob_outside_bases;
         Ok(created)
@@ -2303,8 +2306,9 @@ impl Dataset {
             .merge_base_store_params(config.base_store_params);
 
         if let Some(allow) = config.allow_external_blob_outside_bases {
+            // This policy only changes access to unregistered paths. Each
+            // lookup checks the current policy before consulting the cache.
             ds.table_state.allow_external_blob_outside_bases = allow;
-            ds.table_state.clear_base_object_stores();
         }
         ds.table_view().validate_bases()?;
         Ok(ds)
@@ -3593,6 +3597,8 @@ impl Dataset {
                 })
                 .collect::<Result<_>>()?,
         ));
+        self.table_state
+            .inherit_memory_base_stores(source.table_view(), &self.manifest)?;
         self.table_state.allow_external_blob_outside_bases =
             source.table_state.allow_external_blob_outside_bases
                 && (lance_io::object_store::is_local_storage_uri(source.uri())

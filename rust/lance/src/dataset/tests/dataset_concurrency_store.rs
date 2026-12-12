@@ -266,7 +266,16 @@ async fn test_add_bases() {
 #[tokio::test]
 async fn registered_base_reads_from_the_writer_store(
     #[case] options: Option<HashMap<String, String>>,
-    #[values("append", "block_size", "add_base")] change: &str,
+    #[values(
+        "append",
+        "block_size",
+        "add_base",
+        "policy",
+        "clone",
+        "branch",
+        "wrapper"
+    )]
+    change: &str,
 ) {
     use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
 
@@ -304,7 +313,38 @@ async fn registered_base_reads_from_the_writer_store(
         )
         .await
         .unwrap();
+    let expected = record_batch!(("id", Int32, [1, 2, 1, 2])).unwrap();
     let dataset = match change {
+        "clone" | "branch" => {
+            let version = dataset.version().version;
+            let child = if change == "branch" {
+                dataset.create_branch("dev", version, None).await.unwrap()
+            } else {
+                dataset
+                    .shallow_clone("memory:///clone", version, None)
+                    .await
+                    .unwrap()
+            };
+            drop(dataset);
+            assert_eq!(child.scan().try_into_batch().await.unwrap(), expected);
+            return;
+        }
+        "policy" => dataset
+            .reconfigure(crate::dataset::DatasetRuntimeConfig {
+                allow_external_blob_outside_bases: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        "wrapper" => {
+            let tracker = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
+            let wrapped = dataset.with_object_store_wrappers([
+                tracker.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+            ]);
+            assert_eq!(wrapped.scan().try_into_batch().await.unwrap(), expected);
+            assert!(tracker.incremental_stats().read_iops > 0);
+            return;
+        }
         "block_size" => dataset
             .reconfigure(crate::dataset::DatasetRuntimeConfig {
                 block_size: Some(65536),
@@ -324,7 +364,6 @@ async fn registered_base_reads_from_the_writer_store(
     // Read the old snapshot first so the latest scan cannot warm the cache.
     let original = dataset.checkout_version(1).await.unwrap();
     assert_eq!(original.scan().try_into_batch().await.unwrap(), data);
-    let expected = record_batch!(("id", Int32, [1, 2, 1, 2])).unwrap();
     assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
 }
 
