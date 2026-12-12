@@ -259,6 +259,55 @@ async fn test_add_bases() {
     );
 }
 
+#[rstest::rstest]
+#[case::default(None)]
+#[case::empty(Some(HashMap::new()))]
+#[case::primary_only(Some(HashMap::from([("primary_option".into(), "value".into())])))]
+#[tokio::test]
+async fn registered_base_reads_from_the_writer_store(
+    #[case] options: Option<HashMap<String, String>>,
+) {
+    use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
+
+    let data = record_batch!(("id", Int32, [1, 2])).unwrap();
+    let base = "memory:///secondary";
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory:///primary",
+        Some(WriteParams {
+            session: Some(Arc::default()),
+            store_params: options.map(|options| ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(options),
+                )),
+                ..Default::default()
+            }),
+            initial_bases: Some(vec![BasePath::new(1, base.into(), None, true)]),
+            target_bases: Some(vec![1]),
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dataset.base_grant_origins()[base], Some(1));
+    assert!(dataset.base_storage_options()[base].is_empty());
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), data);
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+            Some(WriteParams {
+                target_bases: Some(vec![1]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let expected = record_batch!(("id", Int32, [1, 2, 1, 2])).unwrap();
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+}
+
 /// Files refer to their base by ID, so binding an ID already in use to another
 /// location would redirect every file stored through it.
 #[tokio::test]

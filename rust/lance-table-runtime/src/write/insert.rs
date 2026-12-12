@@ -296,6 +296,23 @@ impl<'a> InsertBuilder<'a> {
         .await;
         match result {
             Ok(table) => {
+                // A weak registry entry cannot keep an in-memory base alive.
+                // Retain its scoped store without copying writer credentials.
+                for target in context.target_bases.iter().flatten() {
+                    if target.object_store.is_ephemeral_memory()
+                        && let Some(base) = table.manifest.base_paths.get(&target.base_id)
+                    {
+                        table
+                            .state
+                            .base_object_stores
+                            .lock()
+                            .unwrap()
+                            .entry(base.path.clone())
+                            .or_insert_with(|| {
+                                Arc::new(tokio::sync::OnceCell::from(target.object_store.clone()))
+                            });
+                    }
+                }
                 stage.complete();
                 Ok(table)
             }
@@ -378,7 +395,7 @@ impl<'a> InsertBuilder<'a> {
         }
 
         let existing_base_paths = context.dest.table().map(|ds| &ds.manifest.base_paths);
-        let target_base_info = validate_and_resolve_target_bases_with_primary(
+        let mut target_base_info = validate_and_resolve_target_bases_with_primary(
             &mut context.params,
             existing_base_paths,
             &context.object_store,
@@ -386,6 +403,22 @@ impl<'a> InsertBuilder<'a> {
             &context.dest.uri(),
         )
         .await?;
+
+        // An append can resolve a fresh store in another session. All files
+        // of one in-memory base must stay on the same backend.
+        for target in target_base_info.iter_mut().flatten() {
+            if target.base_id != super::PRIMARY_BASE_ID && target.object_store.is_ephemeral_memory()
+            {
+                let bound = context
+                    .dest
+                    .table()
+                    .and_then(|table| table.view().resolved_object_store(Some(target.base_id)))
+                    .filter(|store| store.is_ephemeral_memory());
+                target.object_store = bound
+                    .unwrap_or_else(|| target.object_store.clone())
+                    .scoped_to(&target.base_dir)?;
+            }
+        }
 
         if self.preassigned_data_file_name.is_some() && target_base_info.is_some() {
             return Err(Error::invalid_input(

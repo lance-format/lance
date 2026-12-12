@@ -253,7 +253,15 @@ class LanceDataset(pa.dataset.Dataset):
             if _namespace_override_keys is not None
             else None
         )
+        # Only caller overrides may be replayed on later writes. The native
+        # snapshot inherits the other bindings together with their grant origins.
         self._base_store_params = base_store_params
+        if base_store_params and _base_grant_origins:
+            self._base_store_params = {
+                prefix: options
+                for prefix, options in base_store_params.items()
+                if prefix not in _base_grant_origins
+            }
         # operator.index raises TypeError for a non-integer, as the bindings do.
         if block_size is not None:
             _check_positive("block_size", operator.index(block_size))
@@ -5405,6 +5413,21 @@ class LanceDataset(pa.dataset.Dataset):
             self._namespace_override_keys = source._namespace_override_keys
 
     @staticmethod
+    def _validate_commit_lock(
+        commit_lock: Optional[CommitLock],
+        source: Optional[LanceDataset],
+        managed_versioning: bool = False,
+    ) -> None:
+        if commit_lock is None:
+            return
+        if not callable(commit_lock):
+            raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
+        if managed_versioning or (
+            source is not None and source._namespace_client_managed_versioning
+        ):
+            raise ValueError("commit_lock cannot override namespace-managed versioning")
+
+    @staticmethod
     def _inherit_base_store_params(
         dataset_or_uri: Union[str, Path, LanceDataset, None],
         base_store_params: Optional[Dict[str, Dict[str, str]]],
@@ -5479,7 +5502,7 @@ class LanceDataset(pa.dataset.Dataset):
             This is not needed for overwrite or restore operations.
         commit_lock : CommitLock, optional
             A custom commit lock.  Only needed if your object store does not support
-            atomic commits.  See the user guide for more details.
+            atomic commits. Incompatible with namespace-managed versioning.
         storage_options : optional, dict
             Extra options that make sense for a particular storage connection. This is
             used to store connection parameters like credentials, endpoint, etc.
@@ -5562,11 +5585,9 @@ class LanceDataset(pa.dataset.Dataset):
                 f"base_uri must be str, Path, or LanceDataset, got {type(base_uri)}"
             )
 
-        if commit_lock:
-            if not callable(commit_lock):
-                raise TypeError(
-                    f"commit_lock must be a function, got {type(commit_lock)}"
-                )
+        LanceDataset._validate_commit_lock(
+            commit_lock, source, namespace_client_managed_versioning
+        )
 
         if (
             isinstance(operation, LanceOperation.BaseOperation)
@@ -5674,7 +5695,7 @@ class LanceDataset(pa.dataset.Dataset):
             supported in the future.
         commit_lock : CommitLock, optional
             A custom commit lock.  Only needed if your object store does not support
-            atomic commits.  See the user guide for more details.
+            atomic commits. Incompatible with namespace-managed versioning.
         storage_options : optional, dict
             Extra options that make sense for a particular storage connection. This is
             used to store connection parameters like credentials, endpoint, etc.
@@ -5724,11 +5745,7 @@ class LanceDataset(pa.dataset.Dataset):
                 f"base_uri must be str, Path, or LanceDataset, got {type(dest)}"
             )
 
-        if commit_lock:
-            if not callable(commit_lock):
-                raise TypeError(
-                    f"commit_lock must be a function, got {type(commit_lock)}"
-                )
+        LanceDataset._validate_commit_lock(commit_lock, source)
 
         new_ds, merged = _Dataset.commit_batch(
             dest,
@@ -6748,7 +6765,7 @@ def write_dataset(
         writer uses its configured default. Ignored for legacy V1 files.
     commit_lock : CommitLock, optional
         A custom commit lock.  Only needed if your object store does not support
-        atomic commits.  See the user guide for more details.
+        atomic commits. Incompatible with namespace-managed versioning.
     progress: FragmentWriteProgress, optional
         *Experimental API*. Progress tracking for writing the fragment. Pass
         a custom class that defines hooks to be called when each fragment is
@@ -6960,6 +6977,10 @@ def write_dataset(
         else:
             data_storage_version = "stable"
 
+    source = uri if isinstance(uri, LanceDataset) else None
+    LanceDataset._validate_commit_lock(
+        commit_lock, source, namespace_client_managed_versioning
+    )
     reader = _coerce_reader(data_obj, schema)
     _validate_schema(reader.schema)
     # TODO add support for passing in LanceDataset and LanceScanner here
@@ -7006,12 +7027,9 @@ def write_dataset(
         )
         params["namespace_override_keys"] = namespace_override_keys
 
-    if commit_lock:
-        if not callable(commit_lock):
-            raise TypeError(f"commit_lock must be a function, got {type(commit_lock)}")
+    if commit_lock is not None:
         params["commit_handler"] = commit_lock
 
-    source = uri if isinstance(uri, LanceDataset) else None
     read_params = None
     if isinstance(uri, Path):
         uri = os.fspath(uri)

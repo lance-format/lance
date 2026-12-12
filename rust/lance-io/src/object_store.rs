@@ -1686,6 +1686,13 @@ impl ObjectStore {
             && self.table_scope.is_none()
     }
 
+    /// Whether reopening the native store would allocate a new, empty backend.
+    #[doc(hidden)]
+    pub fn is_ephemeral_memory(&self) -> bool {
+        self.scheme() == "memory"
+            && self.selected_mutation_backend() == Some(MutationBackend::Memory)
+    }
+
     /// File durability policy for an unwrapped native store with absolute paths.
     #[doc(hidden)]
     pub fn native_initial_manifest_fsync(&self) -> Option<bool> {

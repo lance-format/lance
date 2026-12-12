@@ -22,6 +22,7 @@ import sys
 import tempfile
 import uuid
 from collections import UserDict
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from threading import Lock
@@ -1162,6 +1163,30 @@ def managed_tag_history(tmp_path):
     return namespace, table, lance.dataset(**table)
 
 
+@pytest.mark.parametrize("operation", ["namespace", "write", "commit", "batch"])
+def test_managed_write_rejects_commit_lock(managed_tag_history, operation):
+    _, table, source = managed_tag_history
+    data = pa.table({"id": [5]})
+
+    @contextmanager
+    def lock(version):
+        yield
+
+    if operation in ("commit", "batch"):
+        fragments = lance.fragment.write_fragments(data, source)
+        txn = lance.Transaction(source.version, lance.LanceOperation.Append(fragments))
+    with pytest.raises(ValueError, match="commit_lock.*managed"):
+        if operation == "namespace":
+            lance.write_dataset(data, **table, mode="append", commit_lock=lock)
+        elif operation == "write":
+            lance.write_dataset(data, source, mode="append", commit_lock=lock)
+        elif operation == "commit":
+            lance.LanceDataset.commit(source, txn, commit_lock=lock)
+        else:
+            lance.LanceDataset.commit_batch(source, [txn], commit_lock=lock)
+    assert lance.dataset(**table).version == source.version
+
+
 @pytest.mark.parametrize("open_handle", [True, False], ids=["open", "append"])
 @pytest.mark.parametrize("same_caller_route", [True, False], ids=["caller", "catalog"])
 def test_managed_storage_options_on_maintenance(
@@ -2154,11 +2179,37 @@ def _open_managed_dataset(tmp_path):
     return ns_client, table_id, ds
 
 
-@pytest.mark.parametrize("operation", ["write", "commit", "batch"])
-def test_pickled_write_result_keeps_managed_retention(tmp_path, operation):
-    _, table_id, source = _open_managed_dataset(tmp_path)
+@pytest.mark.parametrize(
+    "operation", ["write", "commit", "batch", "legacy", "explicit"]
+)
+def test_pickled_write_result_keeps_managed_retention(tmp_path, operation, monkeypatch):
+    client = lance.namespace.DirectoryNamespace(
+        root=str(tmp_path),
+        table_version_tracking_enabled="true",
+        manifest_enabled="true",
+    )
+    table_id = ["history"]
+    base = str(tmp_path / "secondary")
+    source = lance.write_dataset(
+        pa.table({"a": [1, 2]}),
+        namespace_client=CustomNamespace(client),
+        table_id=table_id,
+        initial_bases=[lance.DatasetBasePath(base, name="secondary", id=1)],
+        target_bases=["secondary"],
+    )
+    source = pickle.loads(pickle.dumps(source))
+    assert source._ds._base_grant_origins() == {base: 1}
     data = pa.table({"a": [3]})
-    if operation == "write":
+    expected = {base: 1}
+    if operation == "legacy":
+        source = type(source).__deserialize__(*source.__getstate__()[:-1])
+        expected = {base: None}
+    if operation == "explicit":
+        result = lance.write_dataset(
+            data, source, mode="append", base_store_params={base: {}}
+        )
+        expected = {}
+    elif operation in ("write", "legacy"):
         result = lance.write_dataset(data, source, mode="append")
     else:
         fragments = lance.fragment.write_fragments(data, source)
@@ -2170,10 +2221,35 @@ def test_pickled_write_result_keeps_managed_retention(tmp_path, operation):
 
     restored = pickle.loads(pickle.dumps(result))
     assert restored._table_id == table_id
-    assert restored.count_rows() == 3
-    before = _get_ops_metric(restored._namespace_client, "list_table_tags")
+    assert restored.to_table()["a"].to_pylist() == [1, 2, 3]
+    assert restored._ds._base_grant_origins() == expected
+    namespace = restored._namespace_client
+    # The catalog lists tags independently of the worker's external read grant.
+    requests = []
+
+    def list_tags(request):
+        requests.append(request.id)
+        return {"tags": {}}
+
+    monkeypatch.setattr(namespace, "list_table_tags", list_tags)
     restored.explain_cleanup_old_versions(versions=[1])
-    assert _get_ops_metric(restored._namespace_client, "list_table_tags") == before + 1
+    assert requests == [table_id]
+
+    def describe(request):
+        response = namespace._inner.describe_table(request)
+        response.storage_options = {"base_1.test_route": "changed"}
+        return response
+
+    monkeypatch.setattr(namespace, "describe_table", describe)
+    if operation == "explicit":
+        restored.explain_cleanup_old_versions(versions=[1])
+        restored.explain_expire_versions(before_version=2)
+        return
+    with pytest.raises(OSError, match="reopen the table"):
+        restored.cleanup_old_versions(versions=[1])
+    with pytest.raises(OSError, match="reopen the table"):
+        restored.expire_versions(before_version=2)
+    assert restored.checkout_version(1).to_table()["a"].to_pylist() == [1, 2]
 
 
 def test_pickled_dataset_keeps_namespace_managed_versioning(tmp_path):
