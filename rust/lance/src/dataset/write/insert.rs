@@ -57,6 +57,7 @@ impl<'a> InsertBuilder<'a> {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_preassigned_data_file_name(
         mut self,
         preassigned_data_file_name: impl Into<String>,

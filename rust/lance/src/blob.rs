@@ -23,6 +23,6 @@ pub use lance_table_runtime::blob::{
 };
 
 pub(crate) use lance_table_runtime::blob::{
-    BlobIdAllocator, blob_v2_layout, logical_to_prepared_blob_field,
-    logical_to_prepared_blob_schema, prepared_to_descriptor_blob_schema,
+    blob_v2_layout, logical_to_prepared_blob_field, logical_to_prepared_blob_schema,
+    prepared_to_descriptor_blob_schema,
 };

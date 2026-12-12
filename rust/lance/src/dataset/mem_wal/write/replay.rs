@@ -13,8 +13,6 @@ use uuid::Uuid;
 
 use super::schema::conform_to_storage_schema;
 use super::writer::{memtable_cannot_take, memtable_reached_flush_threshold};
-use crate::dataset::blob::prepared_blob_ids;
-use crate::dataset::mem_wal::MemTableDataTarget;
 use crate::dataset::mem_wal::index::MemIndexSpec;
 use crate::dataset::mem_wal::memtable::MemTable;
 use crate::dataset::mem_wal::memtable::batch_store::StoredBatch;
@@ -57,11 +55,10 @@ pub(super) struct ReplayResult {
 /// as it goes, so a later reopen replays only the unflushed tail. Only the final
 /// partial memtable is returned, as the active one.
 ///
-/// `make_memtable(generation, global_offset, target)` builds a fresh,
-/// cursor-bound memtable. Target-bearing entries are rotated at their persisted
-/// generation boundary, never by reconstructed size thresholds, so the data
-/// file descriptors always remain paired with the sidecars written before the
-/// WAL append.
+/// `make_memtable(generation, global_offset)` builds a fresh, cursor-bound
+/// memtable. Generation-bearing entries rotate at their persisted generation
+/// boundary, never by reconstructed size thresholds, so managed Blob v2
+/// descriptors stay paired with their generation's `blobs_{generation}` base.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn replay_memtable_from_wal(
     object_store: Arc<ObjectStore>,
@@ -71,7 +68,7 @@ pub(super) async fn replay_memtable_from_wal(
     our_epoch: u64,
     manifest: &ShardManifest,
     base_generation: u64,
-    mut make_memtable: impl FnMut(u64, usize, Option<MemTableDataTarget>) -> Result<MemTable>,
+    mut make_memtable: impl FnMut(u64, usize) -> Result<MemTable>,
     // Conforming a replayed entry needs these: a primary key the entry does not
     // carry cannot be filled with a null.
     pk_columns: &[String],
@@ -95,7 +92,7 @@ pub(super) async fn replay_memtable_from_wal(
     let tailer = WalTailer::new(object_store, base_path, dir_id, shard_id);
     let mut position = start_position;
 
-    let mut active = make_memtable(base_generation, 0, None)?;
+    let mut active = make_memtable(base_generation, 0)?;
     let mut last_replayed_generation: Option<u64> = None;
 
     loop {
@@ -108,14 +105,6 @@ pub(super) async fn replay_memtable_from_wal(
                     return Err(Error::fenced_by_peer(format!(
                         "WAL replay aborted: entry at position {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
                         position, entry.writer_epoch, our_epoch, shard_id
-                    )));
-                }
-                if let Some(target) = entry.target.as_ref()
-                    && target.creator_epoch > entry.writer_epoch
-                {
-                    return Err(Error::io(format!(
-                        "WAL entry at position {} has writer_epoch {} older than target creator_epoch {}",
-                        position, entry.writer_epoch, target.creator_epoch
                     )));
                 }
                 // An entry of a generation below the one replay starts from is
@@ -154,66 +143,17 @@ pub(super) async fn replay_memtable_from_wal(
                             index_specs,
                         )
                         .await?;
-                        active = make_memtable(generation, global_end, None)?;
-                    }
-
-                    if let Some(target) = entry.target.as_ref()
-                        && active.target() != Some(target)
-                    {
-                        let expected_generation = if active.batch_store().is_empty() {
-                            active.generation()
-                        } else {
-                            active.generation() + 1
-                        };
-                        // The memtable takes the target's generation number. If
-                        // that number is not the next one, it was already used.
-                        if target.generation != expected_generation {
-                            return Err(Error::io(format!(
-                                "WAL target generation {} at position {} does not follow active generation {}; the memtable replaying this WAL is smaller than the one that wrote it",
-                                target.generation,
-                                position,
-                                active.generation()
-                            )));
-                        }
-                        let global_end = active.batch_store().global_end();
-                        if !active.batch_store().is_empty() {
-                            wal_flusher.advance_durable(global_end);
-                            flush_replayed_memtable(
-                                flusher,
-                                &active,
-                                our_epoch,
-                                position.saturating_sub(1),
-                                global_end,
-                                index_specs,
-                            )
-                            .await?;
-                        }
-                        active =
-                            make_memtable(target.generation, global_end, Some(target.clone()))?;
+                        active = make_memtable(generation, global_end)?;
                     }
 
                     // Re-label to the current storage schema; entries written
                     // before deletes existed also need `_tombstone = false`.
-                    if entry.target.is_some() {
-                        active.record_replayed_target(position, entry.batches[0].schema());
-                    }
                     let storage_schema = active.schema().clone();
                     let batches = entry
                         .batches
                         .into_iter()
                         .map(|b| conform_to_storage_schema(b, &storage_schema, pk_columns))
                         .collect::<Result<Vec<_>>>()?;
-                    // Reconstruct the target's allocator state from the
-                    // prepared descriptors persisted in the WAL. Reservations
-                    // are idempotent across rows and batches that share a pack.
-                    if active.target().is_some() {
-                        let allocator = active.blob_id_allocator();
-                        for batch in &batches {
-                            for blob_id in prepared_blob_ids(batch)? {
-                                allocator.reserve(blob_id)?;
-                            }
-                        }
-                    }
 
                     let entry_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
                     // Replay cannot split a recorded generation: the rest would
@@ -241,8 +181,7 @@ pub(super) async fn replay_memtable_from_wal(
                         )));
                     }
                     // Measured over the whole entry, so no entry spans two memtables.
-                    if entry.target.is_none()
-                        && entry.generation.is_none()
+                    if entry.generation.is_none()
                         && !active.batch_store().is_empty()
                         && memtable_reached_flush_threshold(
                             &active,
@@ -274,7 +213,7 @@ pub(super) async fn replay_memtable_from_wal(
                         )
                         .await?;
 
-                        active = make_memtable(generation, global_end, None)?;
+                        active = make_memtable(generation, global_end)?;
                     }
 
                     active.insert_batches_only(batches).await?;

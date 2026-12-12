@@ -29,7 +29,6 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tracing::instrument;
 use uuid::Uuid;
 
-use super::MemTableDataTarget;
 use super::manifest::ShardManifestStore;
 use super::util::{
     WatchableOnceCell, parse_bit_reversed_filename, shard_wal_path, wal_entry_filename,
@@ -45,21 +44,7 @@ pub const WRITER_EPOCH_KEY: &str = "writer_epoch";
 pub const GENERATION_KEY: &str = "generation";
 
 /// Metadata keys a WAL entry carries about itself rather than about its batches.
-const RESERVED_ENTRY_KEYS: &[&str] = &[
-    WRITER_EPOCH_KEY,
-    GENERATION_KEY,
-    FENCE_SENTINEL_KEY,
-    TARGET_GENERATION_KEY,
-    TARGET_GENERATION_DIR_KEY,
-    TARGET_DATA_FILE_KEY,
-    TARGET_CREATOR_EPOCH_KEY,
-    TARGET_BATCH_CAPACITY_KEY,
-];
-const TARGET_GENERATION_KEY: &str = "mem_wal_target_generation";
-const TARGET_GENERATION_DIR_KEY: &str = "mem_wal_target_generation_dir";
-const TARGET_DATA_FILE_KEY: &str = "mem_wal_target_data_file";
-const TARGET_CREATOR_EPOCH_KEY: &str = "mem_wal_target_creator_epoch";
-const TARGET_BATCH_CAPACITY_KEY: &str = "mem_wal_target_batch_capacity";
+const RESERVED_ENTRY_KEYS: &[&str] = &[WRITER_EPOCH_KEY, GENERATION_KEY, FENCE_SENTINEL_KEY];
 
 /// Marks a WAL entry as a data-less fence sentinel (observability only;
 /// replay skips sentinels via their empty batch list).
@@ -901,11 +886,7 @@ impl WalFlusher {
         let start = Instant::now();
         let append_result = self
             .wal_appender
-            .append_for_target(
-                record_batches,
-                batch_store.target(),
-                Some(batch_store.generation()),
-            )
+            .append_for_generation(record_batches, Some(batch_store.generation()))
             .await?;
         let wal_io_duration = start.elapsed();
 
@@ -1140,7 +1121,6 @@ pub struct WalReadEntry {
     /// Writer epoch recorded in the WAL entry's IPC schema metadata.
     /// Replay logic uses this to fence-check against the current epoch.
     pub writer_epoch: u64,
-    pub(crate) target: Option<MemTableDataTarget>,
     /// Generation the batches belong to, when the entry records one.
     pub(crate) generation: Option<u64>,
     pub batches: Vec<RecordBatch>,
@@ -1272,20 +1252,18 @@ impl WalAppender {
 
     /// Append batches as one durable WAL entry.
     pub async fn append(&self, batches: Vec<RecordBatch>) -> Result<WalAppendResult> {
-        self.append_for_target(batches, None, None).await
+        self.append_for_generation(batches, None).await
     }
 
-    pub(crate) async fn append_for_target(
+    pub(crate) async fn append_for_generation(
         &self,
         batches: Vec<RecordBatch>,
-        target: Option<&MemTableDataTarget>,
         generation: Option<u64>,
     ) -> Result<WalAppendResult> {
         validate_appender_batches(&batches)?;
         let wal_data = Bytes::from(serialize_appender_batches(
             &batches,
             self.writer_epoch,
-            target,
             generation,
         )?);
         let wal_bytes = wal_data.len();
@@ -1557,7 +1535,6 @@ impl WalTailer {
         })?;
         let DecodedEntry {
             writer_epoch,
-            target,
             generation,
             batches,
         } = deserialize_appender_batches(bytes)?;
@@ -1569,7 +1546,6 @@ impl WalTailer {
             shard_id: self.shard_id,
             entry_position,
             writer_epoch,
-            target,
             generation,
             batches,
         }))
@@ -1642,7 +1618,6 @@ fn validate_appender_batches(batches: &[RecordBatch]) -> Result<()> {
 fn serialize_appender_batches(
     batches: &[RecordBatch],
     writer_epoch: u64,
-    target: Option<&MemTableDataTarget>,
     generation: Option<u64>,
 ) -> Result<Vec<u8>> {
     let schema = batches[0].schema();
@@ -1654,28 +1629,6 @@ fn serialize_appender_batches(
     metadata.insert(WRITER_EPOCH_KEY.to_string(), writer_epoch.to_string());
     if let Some(generation) = generation {
         metadata.insert(GENERATION_KEY.to_string(), generation.to_string());
-    }
-    if let Some(target) = target {
-        metadata.insert(
-            TARGET_GENERATION_KEY.to_string(),
-            target.generation.to_string(),
-        );
-        metadata.insert(
-            TARGET_GENERATION_DIR_KEY.to_string(),
-            target.generation_dir.clone(),
-        );
-        metadata.insert(
-            TARGET_DATA_FILE_KEY.to_string(),
-            target.data_file_name.clone(),
-        );
-        metadata.insert(
-            TARGET_CREATOR_EPOCH_KEY.to_string(),
-            target.creator_epoch.to_string(),
-        );
-        metadata.insert(
-            TARGET_BATCH_CAPACITY_KEY.to_string(),
-            target.batch_capacity.to_string(),
-        );
     }
     let ipc_schema = Arc::new(ArrowSchema::new_with_metadata(
         schema.fields().to_vec(),
@@ -1721,7 +1674,6 @@ fn serialize_fence_sentinel(writer_epoch: u64) -> Result<Vec<u8>> {
 
 struct DecodedEntry {
     writer_epoch: u64,
-    target: Option<MemTableDataTarget>,
     generation: Option<u64>,
     batches: Vec<RecordBatch>,
 }
@@ -1742,7 +1694,6 @@ fn deserialize_appender_batches(bytes: Bytes) -> Result<DecodedEntry> {
                 WRITER_EPOCH_KEY, e
             ))
         })?;
-    let target = target_from_metadata(schema.metadata())?;
     let generation = schema
         .metadata()
         .get(GENERATION_KEY)
@@ -1758,11 +1709,6 @@ fn deserialize_appender_batches(bytes: Bytes) -> Result<DecodedEntry> {
     let mut clean_metadata = schema.metadata().clone();
     clean_metadata.remove(WRITER_EPOCH_KEY);
     clean_metadata.remove(GENERATION_KEY);
-    clean_metadata.remove(TARGET_GENERATION_KEY);
-    clean_metadata.remove(TARGET_GENERATION_DIR_KEY);
-    clean_metadata.remove(TARGET_DATA_FILE_KEY);
-    clean_metadata.remove(TARGET_CREATOR_EPOCH_KEY);
-    clean_metadata.remove(TARGET_BATCH_CAPACITY_KEY);
     let logical_schema = Arc::new(ArrowSchema::new_with_metadata(
         schema.fields().to_vec(),
         clean_metadata,
@@ -1777,51 +1723,9 @@ fn deserialize_appender_batches(bytes: Bytes) -> Result<DecodedEntry> {
     }
     Ok(DecodedEntry {
         writer_epoch,
-        target,
         generation,
         batches,
     })
-}
-
-fn target_from_metadata(
-    metadata: &std::collections::HashMap<String, String>,
-) -> Result<Option<MemTableDataTarget>> {
-    let values = [
-        metadata.get(TARGET_GENERATION_KEY),
-        metadata.get(TARGET_GENERATION_DIR_KEY),
-        metadata.get(TARGET_DATA_FILE_KEY),
-        metadata.get(TARGET_CREATOR_EPOCH_KEY),
-        metadata.get(TARGET_BATCH_CAPACITY_KEY),
-    ];
-    if values.iter().all(|value| value.is_none()) {
-        return Ok(None);
-    }
-    if values.iter().any(|value| value.is_none()) {
-        return Err(Error::io(
-            "WAL entry has incomplete MemTable target metadata".to_string(),
-        ));
-    }
-    let generation = values[0]
-        .expect("checked above")
-        .parse::<u64>()
-        .map_err(|error| Error::io(format!("invalid WAL target generation: {error}")))?;
-    let creator_epoch = values[3]
-        .expect("checked above")
-        .parse::<u64>()
-        .map_err(|error| Error::io(format!("invalid WAL target creator epoch: {error}")))?;
-    let batch_capacity = values[4]
-        .expect("checked above")
-        .parse::<usize>()
-        .map_err(|error| Error::io(format!("invalid WAL target batch capacity: {error}")))?;
-    let target = MemTableDataTarget {
-        generation,
-        generation_dir: values[1].expect("checked above").clone(),
-        data_file_name: values[2].expect("checked above").clone(),
-        creator_epoch,
-        batch_capacity,
-    };
-    target.validate()?;
-    Ok(Some(target))
 }
 
 enum AtomicPutError {
@@ -3087,19 +2991,17 @@ mod tests {
         ));
         let batch = create_test_batch(&schema, 1);
 
-        let bytes =
-            serialize_appender_batches(std::slice::from_ref(&batch), 7, None, None).unwrap();
+        let bytes = serialize_appender_batches(std::slice::from_ref(&batch), 7, None).unwrap();
         let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
         assert_eq!(decoded.generation, None, "the batch cannot supply one");
         assert_eq!(decoded.writer_epoch, 7, "nor speak for the writer's epoch");
-        assert_eq!(decoded.target, None, "nor hand it a blob payload directory");
         assert_eq!(
             decoded.batches.len(),
             1,
             "nor pass itself off as a fence sentinel, which carries no batches"
         );
 
-        let bytes = serialize_appender_batches(&[batch], 7, None, Some(4)).unwrap();
+        let bytes = serialize_appender_batches(&[batch], 7, Some(4)).unwrap();
         let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
         assert_eq!(decoded.generation, Some(4));
     }

@@ -25,12 +25,6 @@ use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShardManifestRenameFailure {
-    BeforePublish,
-    AfterPublish,
-}
-
 /// Knobs controlling injected write failures, shared with the test.
 #[derive(Debug, Default)]
 pub struct FailControls {
@@ -60,11 +54,6 @@ pub struct FailControls {
     get_paths: StdMutex<Vec<String>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
-    /// Hold only writes to the selected object path until released.
-    hold_write_path: StdMutex<Option<Path>>,
-    /// Fail the atomic rename to this exact shard manifest destination.
-    manifest_rename_failure: StdMutex<Option<(Path, ShardManifestRenameFailure)>>,
-    manifest_rename_failures: AtomicUsize,
 }
 
 impl FailControls {
@@ -75,12 +64,8 @@ impl FailControls {
         self.block_sstable_puts.store(true, Ordering::SeqCst);
     }
     pub fn release_sstable_puts(&self) {
-        self.hold_write_path.lock().unwrap().take();
         self.block_sstable_puts.store(false, Ordering::SeqCst);
         self.sstable_put_release.notify_waiters();
-    }
-    pub fn hold_write_to(&self, path: Path) {
-        *self.hold_write_path.lock().unwrap() = Some(path);
     }
     pub fn sstable_attempts(&self) -> usize {
         self.sstable_put_attempts.load(Ordering::SeqCst)
@@ -94,8 +79,7 @@ impl FailControls {
         let released = self.sstable_put_release.notified();
         tokio::pin!(released);
         released.as_mut().enable();
-        let hold_path = self.hold_write_path.lock().unwrap().as_ref() == Some(location);
-        if self.block_sstable_puts.load(Ordering::SeqCst) || hold_path {
+        if self.block_sstable_puts.load(Ordering::SeqCst) {
             released.await;
         }
         if self
@@ -127,15 +111,6 @@ impl FailControls {
     /// Stop failing the writes [`Self::fail_writes_under`] targets.
     pub fn clear_write_failures(&self) {
         *self.fail_writes_under.lock().unwrap() = None;
-    }
-    pub fn fail_manifest_rename(&self, path: Path, failure: ShardManifestRenameFailure) {
-        *self.manifest_rename_failure.lock().unwrap() = Some((path, failure));
-    }
-    pub fn clear_manifest_rename_failure(&self) {
-        self.manifest_rename_failure.lock().unwrap().take();
-    }
-    pub fn manifest_rename_failures(&self) -> usize {
-        self.manifest_rename_failures.load(Ordering::SeqCst)
     }
     /// Whether a write to `location` should fail.
     fn fails_write(&self, location: &Path) -> bool {
@@ -344,27 +319,7 @@ impl OSObjectStore for FailingObjectStore {
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        let failure = self
-            .controls
-            .manifest_rename_failure
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(path, _)| path == to)
-            .map(|(_, failure)| *failure);
-        if failure != Some(ShardManifestRenameFailure::BeforePublish) {
-            self.inner.rename_opts(from, to, opts).await?;
-        }
-        if failure.is_some() {
-            self.controls
-                .manifest_rename_failures
-                .fetch_add(1, Ordering::SeqCst);
-            return Err(object_store::Error::Generic {
-                store: "failing-test-store",
-                source: "injected shard manifest rename failure".into(),
-            });
-        }
-        Ok(())
+        self.inner.rename_opts(from, to, opts).await
     }
 }
 

@@ -1360,9 +1360,8 @@ async fn test_replay_rejects_backwards_generation() {
     );
     for (start_id, generation) in [(0, base_generation + 1), (10, base_generation)] {
         appender
-            .append_for_target(
+            .append_for_generation(
                 vec![create_test_batch(&schema, start_id, 2)],
-                None,
                 Some(generation),
             )
             .await

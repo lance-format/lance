@@ -62,7 +62,7 @@ pub use data_source::{FreshTierWatermark, LsmDataSource, LsmGeneration, ShardSna
 pub use fts_search::{LsmFtsSearchPlanner, SCORE_COLUMN};
 pub use point_lookup::LsmPointLookupPlanner;
 pub use projection::DISTANCE_COLUMN;
-pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer};
+pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer, sstable_dataset_builder};
 pub use vector_search::LsmVectorSearchPlanner;
 
 /// Parse a SQL filter expression against a MemWAL source schema.

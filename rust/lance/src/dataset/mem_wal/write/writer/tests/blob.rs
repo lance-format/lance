@@ -6,19 +6,19 @@
 use super::super::*;
 use crate::Dataset;
 use crate::blob::blob_v2_layout;
-use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::mem_wal::scanner::{SsTableCache, sstable_dataset_builder};
 use crate::dataset::mem_wal::test_util::failing_memory_store;
+use crate::dataset::mem_wal::util::{MEM_WAL_BLOB_BASE_ID, generation_blobs_path, shard_base_path};
 use crate::dataset::mem_wal::wal::WalTailer;
 use crate::dataset::mem_wal::write::test_support::*;
 use arrow_array::types::Int8Type;
 use arrow_array::{
-    Array, ArrayRef, DictionaryArray, Float32Array, StructArray, UInt8Array, UInt32Array,
+    Array, ArrayRef, DictionaryArray, Float32Array, StringArray, StructArray, UInt8Array,
+    UInt32Array,
 };
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::datatypes::{BlobKind, BlobV2Layout};
 use rstest::rstest;
-
-mod recovery;
 
 #[tokio::test]
 async fn test_dictionary_capacity_rejection_preserves_shared_blob_pack() {
@@ -87,11 +87,8 @@ async fn test_dictionary_capacity_rejection_preserves_shared_blob_pack() {
         .unwrap()
         .unwrap();
     assert_eq!(entry.batches.len(), 2);
-    let target = entry.target.unwrap();
-    let data_dir = target
-        .generation_path(&base_path, "", &shard_id)
-        .join(DATA_DIR);
-    let sidecars = blob_sidecars(store.as_ref(), &data_dir).await;
+    let blobs_dir = generation_blobs_path(&base_path, "", &shard_id, 1);
+    let sidecars = blob_sidecars(store.as_ref(), &blobs_dir).await;
     assert_eq!(sidecars.len(), 1);
     let payload = store
         .read_object(&sidecars[0])
@@ -145,11 +142,8 @@ async fn test_durable_blob_puts_share_pack_until_wal_flush() {
     assert_eq!(entry.batches.len(), 2);
     assert!(tailer.read_entry(2).await.unwrap().is_none());
 
-    let target = entry.target.unwrap();
-    let data_dir = target
-        .generation_path(&base_path, "", &shard_id)
-        .join(DATA_DIR);
-    let sidecars = blob_sidecars(store.as_ref(), &data_dir).await;
+    let blobs_dir = generation_blobs_path(&base_path, "", &shard_id, 1);
+    let sidecars = blob_sidecars(store.as_ref(), &blobs_dir).await;
     assert_eq!(sidecars.len(), 1, "both puts must share one packed object");
     let payload = store
         .read_object(&sidecars[0])
@@ -255,12 +249,8 @@ async fn test_failed_shared_blob_pack_retry_cannot_enter_wal() {
             .unwrap()
             .is_none()
     );
-    let data_dir = batch_store
-        .target()
-        .unwrap()
-        .generation_path(&base_path, "", &shard_id)
-        .join(DATA_DIR);
-    assert!(blob_sidecars(store.as_ref(), &data_dir).await.is_empty());
+    let blobs_dir = generation_blobs_path(&base_path, "", &shard_id, 1);
+    assert!(blob_sidecars(store.as_ref(), &blobs_dir).await.is_empty());
 }
 
 #[tokio::test]
@@ -343,12 +333,8 @@ async fn test_cancelled_shared_blob_pack_rollover_cannot_ack_missing_payload() {
             .unwrap()
             .is_none()
     );
-    let data_dir = batch_store
-        .target()
-        .unwrap()
-        .generation_path(&base_path, "", &shard_id)
-        .join(DATA_DIR);
-    assert!(blob_sidecars(store.as_ref(), &data_dir).await.is_empty());
+    let blobs_dir = generation_blobs_path(&base_path, "", &shard_id, 1);
+    assert!(blob_sidecars(store.as_ref(), &blobs_dir).await.is_empty());
 }
 
 /// A writer schema whose fields carry their ids, a blob's children
@@ -406,12 +392,22 @@ async fn test_blob_v2_keeps_field_ids_through_put_and_flush(
         .await
         .unwrap()
         .unwrap();
-    let generation = Dataset::open(&format!(
+    let generation_uri = format!(
         "{}/_mem_wal/{}/{}",
         base_uri, config.shard_id, manifest.sstables[0].path
-    ))
-    .await
-    .unwrap();
+    );
+    // Opening a managed-blob SSTable without the shard prefix grant fails loudly.
+    let ungranted = Dataset::open(&generation_uri).await.unwrap_err();
+    assert!(
+        ungranted.to_string().contains("base_store_params"),
+        "{ungranted}"
+    );
+    let generation = sstable_dataset_builder(&generation_uri, None, None)
+        .load()
+        .await
+        .unwrap();
+    assert!(generation.manifest().has_managed_blobs());
+    assert_eq!(generation.version().version, 1);
     let blob_children = |schema: &Schema| -> Vec<(String, i32)> {
         schema
             .field("blob")
@@ -424,19 +420,36 @@ async fn test_blob_v2_keeps_field_ids_through_put_and_flush(
     assert_eq!(blob_children(generation.schema()), blob_children(&with_ids));
 }
 
+/// List generation directory names (`*_gen_*`) present directly under `shard_dir`.
+async fn generation_dirs(store: &ObjectStore, shard_dir: &Path) -> Vec<String> {
+    let mut dirs: Vec<String> = store
+        .inner
+        .list_with_delimiter(Some(shard_dir))
+        .await
+        .unwrap()
+        .common_prefixes
+        .into_iter()
+        .filter_map(|p| p.filename().map(ToString::to_string))
+        .filter(|name| name.contains("_gen_"))
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 #[rstest]
 #[case::unmaterialized(None, false)]
 #[case::data_file_only(Some("_gen_1/_versions/"), false)]
 #[case::materialized(Some("_gen_1/bloom_filter.bin"), true)]
 #[tokio::test]
-async fn test_blob_v2_target_is_reused_across_replay_and_flush(
+async fn test_blob_v2_managed_payloads_survive_per_attempt_flushes_and_replay(
     #[case] fail_under: Option<&str>,
     #[case] has_manifest: bool,
 ) {
     use crate::dataset::mem_wal::test_util::observable_store_params;
+    use futures::TryStreamExt;
     use lance_io::object_store::ObjectStoreRegistry;
 
-    let (_, _, base_uri, _temp_dir) = create_local_store().await;
+    let (_, _, base_uri, temp_dir) = create_local_store().await;
     let (params, controls) = observable_store_params();
     let (store, base_path) = ObjectStore::from_uri_and_params(
         Arc::new(ObjectStoreRegistry::default()),
@@ -480,7 +493,10 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         ..Default::default()
     };
 
-    let (target, sidecars_before, data_file_before) = {
+    let shard_dir = shard_base_path(&base_path, "", &shard_id);
+    let blobs_dir = generation_blobs_path(&base_path, "", &shard_id, 1);
+
+    let (payloads_before, orphan_dir) = {
         let writer = ShardWriter::open(
             store.clone(),
             base_path.clone(),
@@ -494,13 +510,9 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         writer.put(vec![first]).await.unwrap();
         writer.put(vec![second]).await.unwrap();
 
-        let (target, row_bytes) = match &writer.mode {
+        let row_bytes = match &writer.mode {
             WriterMode::MemTable { state, .. } => {
-                let state = state.read().await;
-                (
-                    state.memtable.target().unwrap().clone(),
-                    state.memtable.batch_store().row_bytes(),
-                )
+                state.read().await.memtable.batch_store().row_bytes()
             }
             WriterMode::WalOnly { .. } => unreachable!(),
         };
@@ -512,7 +524,7 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         let tailer = WalTailer::new(store.clone(), base_path.clone(), "", config.shard_id);
         for position in [1, 2] {
             let entry = tailer.read_entry(position).await.unwrap().unwrap();
-            assert_eq!(entry.target.as_ref(), Some(&target));
+            assert_eq!(entry.generation, Some(1));
             assert_eq!(
                 blob_v2_layout(entry.batches[0].schema().field(1)),
                 Some(BlobV2Layout::Prepared)
@@ -544,6 +556,12 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
             .as_any()
             .downcast_ref::<UInt32Array>()
             .unwrap();
+        let uris = descriptions
+            .column_by_name("blob_uri")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
         let sizes = descriptions
             .column_by_name("size")
             .unwrap()
@@ -554,15 +572,19 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         assert_eq!(sizes.value(0), 3);
         assert_eq!(kinds.value(1), BlobKind::Inline as u8);
         assert_eq!(sizes.value(1), 2);
-        assert_eq!(kinds.value(2), BlobKind::Packed as u8);
-        assert_eq!(kinds.value(3), BlobKind::Packed as u8);
-        assert_eq!(blob_ids.value(2), blob_ids.value(3));
-        assert_eq!(kinds.value(4), BlobKind::Dedicated as u8);
+        assert_eq!(kinds.value(2), BlobKind::ManagedWithBase as u8);
+        assert_eq!(kinds.value(3), BlobKind::ManagedWithBase as u8);
+        assert_eq!(blob_ids.value(2), MEM_WAL_BLOB_BASE_ID);
+        assert_eq!(blob_ids.value(3), MEM_WAL_BLOB_BASE_ID);
+        assert_eq!(uris.value(2), uris.value(3));
+        assert_eq!(kinds.value(4), BlobKind::ManagedWithBase as u8);
+        assert_eq!(blob_ids.value(4), MEM_WAL_BLOB_BASE_ID);
         assert_eq!(kinds.value(5), BlobKind::Inline as u8);
         assert!(descriptions.is_null(6));
         assert_eq!(kinds.value(7), BlobKind::External as u8);
-        assert_eq!(kinds.value(8), BlobKind::Packed as u8);
-        assert_ne!(blob_ids.value(2), blob_ids.value(8));
+        assert_eq!(kinds.value(8), BlobKind::ManagedWithBase as u8);
+        assert_eq!(blob_ids.value(8), MEM_WAL_BLOB_BASE_ID);
+        assert_ne!(uris.value(2), uris.value(8));
 
         let mut point_lookup = writer.scan().await.unwrap();
         point_lookup.filter("id = 0").unwrap();
@@ -573,56 +595,55 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
             Some(BlobV2Layout::Descriptor)
         );
 
-        let data_dir = target
-            .generation_path(&base_path, "", &shard_id)
-            .join(DATA_DIR);
-        let sidecars = blob_sidecars(store.as_ref(), &data_dir).await;
-        assert_eq!(sidecars.len(), 3, "two packed puts plus one dedicated blob");
-        let data_file = if let Some(fail_under) = fail_under {
+        let payloads = blob_sidecars(store.as_ref(), &blobs_dir).await;
+        assert_eq!(payloads.len(), 3, "two packed puts plus one dedicated blob");
+        assert!(
+            generation_dirs(store.as_ref(), &shard_dir).await.is_empty(),
+            "puts must not create generation directories before flush"
+        );
+
+        let orphan = if let Some(fail_under) = fail_under {
             controls.fail_writes_under(fail_under);
             assert!(writer.close().await.is_err());
             controls.clear_write_failures();
-            let bytes = store
-                .read_one_all(&data_dir.join(target.data_file_name.as_str()))
-                .await
-                .unwrap();
-            let uri = format!("{base_uri}/_mem_wal/{shard_id}/{}", target.generation_dir);
-            let opened = Dataset::open(&uri).await;
+            let dirs = generation_dirs(store.as_ref(), &shard_dir).await;
+            assert_eq!(dirs.len(), 1);
+            let orphan_dir = dirs[0].clone();
+            assert!(
+                blob_sidecars(store.as_ref(), &shard_dir.clone().join(orphan_dir.as_str()))
+                    .await
+                    .is_empty(),
+                "no blob files live inside a generation directory"
+            );
+            let orphan_uri = format!("{base_uri}/_mem_wal/{shard_id}/{orphan_dir}");
+            let opened = sstable_dataset_builder(&orphan_uri, None, None)
+                .load()
+                .await;
             if has_manifest {
                 assert_eq!(opened.unwrap().count_rows(None).await.unwrap(), 9);
             } else {
                 assert!(matches!(opened, Err(Error::DatasetNotFound { .. })));
             }
-            Some(bytes)
+            Some(orphan_dir)
         } else {
             None
         };
-        (target, sidecars, data_file)
+        (payloads, orphan)
     };
 
-    // Reopen keeps the predecessor's target available for reads without an
-    // eager flush. The lower batch limit also verifies that both the batch
-    // store and HNSW storage retain the target's persisted capacity.
-    let replay_config = ShardWriterConfig {
-        max_memtable_batches: 1,
-        ..config
-    };
+    // Reopen replays generation 1 and can append directly into it without
+    // colliding with the predecessor's orphaned generation directory or payloads.
     let writer = ShardWriter::open(
         store.clone(),
         base_path.clone(),
         base_uri.clone(),
-        replay_config.clone(),
+        config.clone(),
         schema.clone(),
         index_specs.clone(),
     )
     .await
     .unwrap();
     assert_eq!(writer.memtable_stats().await.unwrap().row_count, 9);
-    let replayed_target = match &writer.mode {
-        WriterMode::MemTable { state, .. } => state.read().await.memtable.target().unwrap().clone(),
-        WriterMode::WalOnly { .. } => unreachable!(),
-    };
-    assert_eq!(replayed_target, target);
     let manifest = writer.manifest().await.unwrap().unwrap();
     assert!(manifest.sstables.is_empty());
 
@@ -633,17 +654,11 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         )])
         .await
         .unwrap();
-    let tailer = WalTailer::new(store.clone(), base_path.clone(), "", shard_id);
-    let successor = tailer.read_entry(4).await.unwrap().unwrap().target.unwrap();
-    assert_eq!(successor.generation, target.generation + 1);
-    assert_ne!(successor.generation_dir, target.generation_dir);
-    let data_dir = target
-        .generation_path(&base_path, "", &shard_id)
-        .join(DATA_DIR);
-    assert_eq!(
-        blob_sidecars(store.as_ref(), &data_dir).await,
-        sidecars_before
-    );
+    let payloads_after = blob_sidecars(store.as_ref(), &blobs_dir).await;
+    assert_eq!(payloads_after.len(), 4);
+    for path in &payloads_before {
+        assert!(payloads_after.contains(path));
+    }
 
     writer.close().await.unwrap();
     let manifest = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 10)
@@ -651,38 +666,45 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(manifest.sstables.len(), 2);
-    assert_eq!(manifest.sstables[0].path, target.generation_dir);
-    assert_eq!(manifest.sstables[1].path, successor.generation_dir);
-    // A freeze can capture the cursor before the WAL handler reports its
-    // last position. Replay also checks the entry's published generation.
-    assert!((3..=4).contains(&manifest.replay_after_wal_entry_position));
+    assert_eq!(manifest.sstables.len(), 1);
+    let published = &manifest.sstables[0];
+    assert_eq!(published.generation, 1);
+    assert!(
+        published.in_memory_bytes.unwrap_or(0) >= 1024 * 1024,
+        "in_memory_bytes must include managed payload bytes: {:?}",
+        published.in_memory_bytes
+    );
+
+    // If the predecessor left an orphan generation directory, the successor must
+    // have flushed to a distinct directory, and deleting the orphan must leave
+    // the published SSTable and shared payloads intact.
+    if let Some(orphan_dir) = orphan_dir {
+        assert_ne!(published.path, orphan_dir);
+        std::fs::remove_dir_all(
+            temp_dir
+                .path()
+                .join("_mem_wal")
+                .join(shard_id.to_string())
+                .join(&orphan_dir),
+        )
+        .unwrap();
+    }
 
     let generation_uri = format!(
         "{}/_mem_wal/{}/{}",
         base_uri.trim_end_matches('/'),
         shard_id,
-        target.generation_dir
+        published.path
     );
-    // MemWAL stores this fixture's external payload as an absolute URI.
-    let dataset = DatasetBuilder::from_uri(&generation_uri)
+    let dataset = sstable_dataset_builder(&generation_uri, None, None)
         .with_allow_external_blob_outside_bases(true)
         .load()
         .await
         .unwrap();
-    assert_eq!(dataset.count_rows(None).await.unwrap(), 9);
-    let fragment = dataset.get_fragments().pop().unwrap();
-    assert_eq!(fragment.metadata().files.len(), 1);
-    assert_eq!(fragment.metadata().files[0].path, target.data_file_name);
-    if let Some(data_file_before) = data_file_before {
-        assert_eq!(
-            store
-                .read_one_all(&data_dir.clone().join(target.data_file_name.as_str()))
-                .await
-                .unwrap(),
-            data_file_before,
-        );
-    }
+    assert!(dataset.manifest().has_managed_blobs());
+    assert_eq!(dataset.version().version, 1);
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 10);
+
     let mut scan = dataset.scan();
     scan.project(&["id"]).unwrap();
     let rows = scan.try_into_batch().await.unwrap();
@@ -691,13 +713,14 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         .as_any()
         .downcast_ref::<arrow_array::Int32Array>()
         .unwrap();
-    assert_eq!(ids.values().as_ref(), &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
-    let stored_blobs = Arc::new(dataset)
-        .take_blobs_by_indices(&[0, 1, 2, 3, 4, 5, 6, 7, 8], "blob")
+    assert_eq!(ids.values().as_ref(), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let dataset = Arc::new(dataset);
+    let stored_blobs = dataset
+        .take_blobs_by_indices(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "blob")
         .await
         .unwrap();
     let dedicated = vec![7; 1024 * 1024];
-    let expected_blobs: [Option<&[u8]>; 9] = [
+    let expected_blobs: [Option<&[u8]>; 10] = [
         Some(b"abc"),
         Some(b"de"),
         Some(b"12345"),
@@ -707,6 +730,7 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         None,
         Some(b"external"),
         Some(b"later"),
+        Some(b"successor"),
     ];
     assert_eq!(stored_blobs.len(), expected_blobs.len());
     for (stored, expected) in stored_blobs.into_iter().zip(expected_blobs) {
@@ -717,151 +741,55 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         assert_eq!(actual.as_deref(), expected);
     }
 
-    assert_eq!(
-        blob_sidecars(store.as_ref(), &data_dir).await,
-        sidecars_before,
-        "flush must reuse every sidecar written before replay"
-    );
-    let successor_uri = format!(
-        "{base_uri}/_mem_wal/{shard_id}/{}",
-        successor.generation_dir
-    );
-    let dataset = Arc::new(Dataset::open(&successor_uri).await.unwrap());
-    let mut scan = dataset.scan();
-    scan.project(&["id"]).unwrap();
-    let rows = scan.try_into_batch().await.unwrap();
-    let ids = rows
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow_array::Int32Array>()
+    // Compaction-style logical read rewritten into a non-managed base table must
+    // not leak FLAG_MANAGED_BLOBS onto the base table.
+    let logical_batches: Vec<RecordBatch> = dataset
+        .scan_blobs_as_logical()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
         .unwrap();
-    assert_eq!(ids.values().as_ref(), &[9]);
-    let blobs = dataset.take_blobs_by_indices(&[0], "blob").await.unwrap();
-    assert_eq!(
-        blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
-        b"successor"
-    );
-    let reopened = ShardWriter::open(
-        store,
-        base_path,
-        base_uri,
-        replay_config,
-        schema,
-        index_specs,
+    let plain_schema = Arc::new(ArrowSchema::new(
+        logical_batches[0].schema().fields().clone(),
+    ));
+    let plain_batches: Vec<RecordBatch> = logical_batches
+        .into_iter()
+        .map(|b| RecordBatch::try_new(plain_schema.clone(), b.columns().to_vec()).unwrap())
+        .collect();
+    let base_target_dir = tempfile::tempdir().unwrap();
+    let base_target_uri = format!("file://{}", base_target_dir.path().display());
+    let compacted = Dataset::write(
+        arrow_array::RecordBatchIterator::new(plain_batches.into_iter().map(Ok), plain_schema),
+        &base_target_uri,
+        Some(crate::dataset::WriteParams {
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            allow_external_blob_outside_bases: true,
+            ..Default::default()
+        }),
     )
     .await
     .unwrap();
+    assert!(!compacted.manifest().has_managed_blobs());
+    assert_eq!(compacted.count_rows(None).await.unwrap(), 10);
+
+    let reopened = ShardWriter::open(store, base_path, base_uri, config, schema, index_specs)
+        .await
+        .unwrap();
     assert_eq!(reopened.memtable_stats().await.unwrap().row_count, 0);
     reopened.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn test_replay_refuses_changed_reserved_data_before_manifest() {
-    use crate::dataset::mem_wal::test_util::observable_store_params;
-    use lance_io::object_store::ObjectStoreRegistry;
-
-    let (_, _, base_uri, _temp_dir) = create_local_store().await;
-    let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
-    let batch = create_blob_v2_batch(
-        0,
-        &[
-            BlobTestValue::Bytes(b"abc".to_vec()),
-            BlobTestValue::Bytes(b"packed".to_vec()),
-        ],
-    );
-    let schema = batch.schema();
-    let shard_id = Uuid::new_v4();
-    let config = ShardWriterConfig {
-        shard_id,
-        durable_write: true,
-        max_wal_flush_interval: Some(Duration::from_millis(10)),
-        store_params: Some(params),
-        ..Default::default()
-    };
-    let open = || {
-        ShardWriter::open(
-            store.clone(),
-            base_path.clone(),
-            base_uri.clone(),
-            config.clone(),
-            schema.clone(),
-            vec![],
-        )
-    };
-    let first = open().await.unwrap();
-    first.put(vec![batch]).await.unwrap();
-    let wal = first.wal_flusher.wal_appender().wal_entry_path(1);
-    let wal_before = store.read_one_all(&wal).await.unwrap();
-    let tailer = WalTailer::new(store.clone(), base_path.clone(), "", shard_id);
-    let target = tailer.read_entry(1).await.unwrap().unwrap().target.unwrap();
-    let before = first.manifest().await.unwrap().unwrap();
-    controls.fail_writes_under("_gen_1/_versions/");
-    assert!(first.close().await.is_err());
-    controls.clear_write_failures();
-
-    let data_dir = target
-        .generation_path(&base_path, "", &shard_id)
-        .join(DATA_DIR);
-    let file = data_dir.clone().join(target.data_file_name.as_str());
-    let mut changed = store.read_one_all(&file).await.unwrap().to_vec();
-    changed[0] ^= 1;
-    store.put(&file, &changed).await.unwrap();
-    let sidecars = blob_sidecars(&store, &data_dir).await;
-    assert_eq!(sidecars.len(), 1);
-    let sidecar_before = store.read_one_all(&sidecars[0]).await.unwrap();
-    let recovered = open().await.unwrap();
-    assert_eq!(recovered.memtable_stats().await.unwrap().row_count, 2);
-    let error = recovered.close().await.unwrap_err();
-    assert!(
-        error.to_string().contains("differs from staged file"),
-        "{error}"
-    );
-
-    let after = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 1)
-        .refresh_latest()
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(after.current_generation, before.current_generation);
-    assert_eq!(
-        after.replay_after_wal_entry_position,
-        before.replay_after_wal_entry_position
-    );
-    assert!(after.sstables.is_empty());
-    assert_eq!(store.read_one_all(&wal).await.unwrap(), wal_before);
-    assert_eq!(store.read_one_all(&file).await.unwrap().as_ref(), changed);
-    assert_eq!(blob_sidecars(&store, &data_dir).await, sidecars);
-    assert_eq!(
-        store.read_one_all(&sidecars[0]).await.unwrap(),
-        sidecar_before
-    );
-    let uri = format!("{base_uri}/_mem_wal/{shard_id}/{}", target.generation_dir);
-    assert!(matches!(
-        Dataset::open(&uri).await,
-        Err(Error::DatasetNotFound { .. })
-    ));
-}
-
 #[rstest]
-#[case::same_index_predecessor_first(true, Some("id_idx"))]
-#[case::same_index_successor_first(false, Some("id_idx"))]
-#[case::successor_removes_index(false, None)]
+#[case::same_index(Some("id_idx"))]
+#[case::successor_removes_index(None)]
 #[tokio::test]
-async fn test_recovered_blob_generation_fences_late_finalizer(
-    #[case] predecessor_first: bool,
+async fn test_concurrent_blob_generation_takeover_writes_independent_dirs(
     #[case] successor_index: Option<&str>,
 ) {
-    use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::mem_wal::scanner::exec::compute_pk_hash_from_scalars;
     use crate::dataset::mem_wal::scanner::{
-        LsmDataSourceCollector, LsmPointLookupPlanner, ShardSnapshot,
+        LsmDataSourceCollector, LsmPointLookupPlanner, LsmScanner, ShardSnapshot,
     };
     use crate::dataset::mem_wal::test_util::observable_store_params;
     use crate::index::DatasetIndexExt;
@@ -870,11 +798,10 @@ async fn test_recovered_blob_generation_fences_late_finalizer(
     use datafusion::common::ScalarValue;
     use lance_core::utils::bloomfilter::sbbf::Sbbf;
     use lance_io::object_store::ObjectStoreRegistry;
-    use lance_table::io::commit::ManifestNamingScheme;
 
-    let (_, _, uri, _temp) = create_local_store().await;
+    let (_, _, uri, temp) = create_local_store().await;
     let (first_params, first_controls) = observable_store_params();
-    let (next_params, next_controls) = observable_store_params();
+    let (next_params, _) = observable_store_params();
     let (first_store, base) = ObjectStore::from_uri_and_params(
         Arc::new(ObjectStoreRegistry::default()),
         &uri,
@@ -929,23 +856,19 @@ async fn test_recovered_blob_generation_fences_late_finalizer(
     .unwrap();
     first.put(vec![original]).await.unwrap();
     first.put(vec![updated]).await.unwrap();
-    let tailer = WalTailer::new(first_store, base.clone(), "", shard_id);
-    let target = tailer.read_entry(1).await.unwrap().unwrap().target.unwrap();
-    let directory = target.generation_path(&base, "", &shard_id);
-    let manifest_path = ManifestNamingScheme::V2.manifest_path(&directory, 2);
-    first_controls.hold_write_to(manifest_path.clone());
+
+    // Hold the predecessor mid-flush while the successor claims the shard and
+    // flushes generation 1 to its own independent directory.
+    first_controls.hold_sstable_puts();
     let first_fence = first.force_freeze_active().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !first_controls.wrote_under(manifest_path.as_ref()) {
+        while first_controls.sstable_attempts() == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
 
-    if predecessor_first {
-        next_controls.hold_write_to(manifest_path.clone());
-    }
     let next_indices = successor_index
         .map(|name| MemIndexSpec::btree(name, 0, "id"))
         .into_iter()
@@ -964,36 +887,12 @@ async fn test_recovered_blob_generation_fences_late_finalizer(
     .await
     .unwrap();
     let successor_fence = successor.force_freeze_active().await.unwrap();
-    let generation_uri = format!("{uri}/_mem_wal/{shard_id}/{}", target.generation_dir);
-    let old_snapshot = if predecessor_first {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !next_controls.wrote_under(manifest_path.as_ref()) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        first_controls.release_sstable_puts();
-        assert!(first_fence.wait().await.is_err());
-        let old = DatasetBuilder::from_uri(&generation_uri)
-            .with_store_params(next_params)
-            .with_session(shared_session)
-            .load()
-            .await
-            .unwrap();
-        assert_eq!(old.version().version, 2);
-        let indices = old.load_indices().await.unwrap();
-        assert_eq!(indices.len(), 1);
-        assert_eq!(indices[0].name, "id_idx");
-        next_controls.release_sstable_puts();
-        successor_fence.wait().await.unwrap();
-        Some((old, indices[0].uuid))
-    } else {
-        successor_fence.wait().await.unwrap();
-        first_controls.release_sstable_puts();
-        assert!(first_fence.wait().await.is_err());
-        None
-    };
+    successor_fence.wait().await.unwrap();
+
+    // Release the fenced predecessor: its flush finishes into its own orphan
+    // directory and is fenced at shard manifest commit.
+    first_controls.release_sstable_puts();
+    assert!(first_fence.wait().await.is_err());
     assert!(first.close().await.is_err());
     successor.close().await.unwrap();
 
@@ -1005,35 +904,50 @@ async fn test_recovered_blob_generation_fences_late_finalizer(
     assert_eq!(manifest.current_generation, 2);
     assert_eq!(manifest.replay_after_wal_entry_position, 3);
     assert_eq!(manifest.sstables.len(), 1);
-    assert_eq!(manifest.sstables[0].path, target.generation_dir);
-    let dataset = Arc::new(Dataset::open(&generation_uri).await.unwrap());
+    let published_dir = manifest.sstables[0].path.clone();
+
+    let shard_dir = shard_base_path(&base, "", &shard_id);
+    let all_dirs = generation_dirs(next_store.as_ref(), &shard_dir).await;
+    assert_eq!(
+        all_dirs.len(),
+        2,
+        "predecessor and successor must write separate generation dirs: {all_dirs:?}"
+    );
+    for dir in &all_dirs {
+        if dir != &published_dir {
+            std::fs::remove_dir_all(
+                temp.path()
+                    .join("_mem_wal")
+                    .join(shard_id.to_string())
+                    .join(dir),
+            )
+            .unwrap();
+        }
+    }
+
+    let generation_uri = format!("{uri}/_mem_wal/{shard_id}/{published_dir}");
+    let dataset = Arc::new(
+        sstable_dataset_builder(&generation_uri, Some(shared_session), Some(next_params))
+            .load()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(dataset.version().version, 1);
+    assert!(dataset.manifest().has_managed_blobs());
     let indices = dataset.load_indices().await.unwrap();
     let names = indices
         .iter()
         .map(|index| index.name.as_str())
         .collect::<Vec<_>>();
     assert_eq!(names, successor_index.into_iter().collect::<Vec<_>>());
-    if let Some((old, old_uuid)) = old_snapshot {
-        assert_eq!(old.load_indices().await.unwrap()[0].uuid, old_uuid);
-        assert_ne!(indices[0].uuid, old_uuid);
-        let mut scan = old.scan();
-        scan.project(&["id"]).unwrap();
-        scan.filter("id = 0").unwrap();
-        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
-    }
-    if successor_index.is_some() {
-        let mut scan = dataset.scan();
-        scan.project(&["id"]).unwrap();
-        scan.filter("id = 0").unwrap();
-        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
-    }
-    assert_eq!(
-        dataset.version().version,
-        if predecessor_first { 3 } else { 2 }
-    );
     assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+
     let bloom = next_store
-        .read_one_all(&directory.join("bloom_filter.bin"))
+        .read_one_all(
+            &shard_dir
+                .join(published_dir.as_str())
+                .join("bloom_filter.bin"),
+        )
         .await
         .unwrap();
     let bloom = Sbbf::new(&bloom).unwrap();
@@ -1044,16 +958,26 @@ async fn test_recovered_blob_generation_fences_late_finalizer(
             ))]))
         );
     }
-    let collector = LsmDataSourceCollector::new(
-        Arc::new(Dataset::open(&uri).await.unwrap()),
-        vec![
-            ShardSnapshot::new(shard_id)
-                .with_current_generation(2)
-                .with_sstable(1, target.generation_dir.clone()),
-        ],
-    );
+
+    let snapshot = ShardSnapshot::new(shard_id)
+        .with_current_generation(2)
+        .with_sstable(1, published_dir);
+    let cache: Arc<dyn crate::dataset::mem_wal::scanner::DatasetCache> =
+        Arc::new(SsTableCache::new(8));
+    let base_ds = Arc::new(Dataset::open(&uri).await.unwrap());
+    let lsm_batch = LsmScanner::new(base_ds.clone(), vec![snapshot.clone()], vec!["id".into()])
+        .with_sstable_cache(cache.clone())
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(lsm_batch.num_rows(), 3);
+
+    let collector = LsmDataSourceCollector::new(base_ds, vec![snapshot]);
     let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema)
         .unwrap()
+        .with_sstable_cache(cache)
         .with_bloom_filter(1, Arc::new(bloom));
     assert!(
         planner
@@ -1062,15 +986,7 @@ async fn test_recovered_blob_generation_fences_late_finalizer(
             .unwrap()
             .is_some()
     );
-    let mut scan = dataset.scan();
-    scan.project(&["id"]).unwrap();
-    let batch = scan.try_into_batch().await.unwrap();
-    let ids = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow_array::Int32Array>()
-        .unwrap();
-    assert_eq!(ids.values().as_ref(), &[1, 0]);
+
     let blobs = dataset
         .take_blobs_by_indices(&[0, 1], "blob")
         .await
@@ -1085,73 +1001,347 @@ async fn test_recovered_blob_generation_fences_late_finalizer(
     );
 }
 
+#[derive(Clone, Copy)]
+enum BlobSchemaEvolution {
+    Rename,
+    Drop,
+    Add,
+}
+
+#[rstest]
+#[case::rename(BlobSchemaEvolution::Rename)]
+#[case::drop(BlobSchemaEvolution::Drop)]
+#[case::add(BlobSchemaEvolution::Add)]
 #[tokio::test]
-async fn test_recovered_blob_target_requires_freeze_admission_before_delete() {
-    #[derive(Debug)]
-    struct DenyFreeze;
+async fn test_blob_v2_takeover_after_schema_evolution_flushes_fresh_generation(
+    #[case] evolution: BlobSchemaEvolution,
+) {
+    use crate::dataset::mem_wal::DatasetMemWalExt;
+    use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
+    use crate::dataset::mem_wal::test_util::observable_store_params;
+    use crate::dataset::{ColumnAlteration, NewColumnTransform, WriteParams};
+    use arrow_array::{Int32Array, RecordBatchIterator};
+    use arrow_schema::Field;
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 
-    #[lance_derive::async_trait]
-    impl BackpressureController for DenyFreeze {
-        async fn maybe_apply_backpressure(&self, shard: ShardMemory) -> Result<()> {
-            assert!(shard.freeze_required());
-            Ok(())
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = format!("file://{}/base", tmp.path().display());
+    let (params, controls) = observable_store_params();
+
+    let make_batch = |ids: &[i32], labels: &[&str], payloads: &[&[u8]]| {
+        let mut blobs = crate::blob::BlobArrayBuilder::new(payloads.len());
+        for p in payloads {
+            blobs.push_bytes(*p).unwrap();
         }
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(
+                [(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())].into(),
+            ),
+            Field::new("label", DataType::Utf8, true),
+            crate::blob::blob_field_with_options(
+                "blob",
+                true,
+                crate::blob::BlobFieldOptions {
+                    inline_size_threshold: Some(4),
+                    dedicated_size_threshold: std::num::NonZeroUsize::new(16),
+                },
+            ),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(labels.to_vec())),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap()
+    };
 
-        fn may_freeze_memtable(&self) -> bool {
-            false
-        }
-    }
+    let seed = make_batch(&[1], &["base"], &[b"base-payload"]);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(seed.clone())], seed.schema()),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            store_params: Some(params.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .initialize_mem_wal()
+        .unsharded()
+        .execute()
+        .await
+        .unwrap();
 
-    let (store, base, uri, _temp) = create_local_store().await;
-    let batch = create_blob_v2_batch(0, &[BlobTestValue::Bytes(b"packed".to_vec())]);
-    let schema = batch.schema();
+    let shard_id = Uuid::new_v4();
     let config = ShardWriterConfig {
-        shard_id: Uuid::new_v4(),
+        shard_id,
         durable_write: true,
         max_wal_buffer_size: 1,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         ..Default::default()
     };
-    let writer = ShardWriter::open(
-        store.clone(),
-        base.clone(),
-        uri.clone(),
-        config.clone(),
-        schema.clone(),
-        vec![],
-    )
-    .await
-    .unwrap();
-    writer.put(vec![batch.clone()]).await.unwrap();
-    drop(writer);
-    let successor = ShardWriter::open(
-        store,
-        base,
-        uri,
-        config.with_backpressure(Arc::new(DenyFreeze)),
-        schema,
-        vec![],
-    )
-    .await
-    .unwrap();
-    let Err(error) = successor
-        .delete_no_wait(vec![batch.project(&[0]).unwrap()])
+    let writer = dataset
+        .mem_wal_writer(shard_id, config.clone())
         .await
-    else {
-        panic!("delete would append to a recovered target without a freeze");
-    };
-    assert!(matches!(error, Error::Backpressure { .. }), "{error}");
-    assert_eq!(successor.memtable_stats().await.unwrap().row_count, 1);
+        .unwrap();
+    let dir_id = writer.config().dir_id.clone();
+    let manifest_store = writer.manifest_store();
+    writer
+        .put(vec![make_batch(
+            &[2, 3],
+            &["packed-label", "dedicated-label"],
+            &[b"packed!", b"dedicated blob payload bytes"],
+        )])
+        .await
+        .unwrap();
+
+    // Crash after writing the data file so an orphan generation dir exists on disk.
+    controls.fail_writes_under("_gen_1/bloom_filter.bin");
+    assert!(writer.close().await.is_err());
+    controls.clear_write_failures();
     assert!(
-        successor
-            .manifest()
+        manifest_store
+            .refresh_latest()
             .await
             .unwrap()
             .unwrap()
             .sstables
             .is_empty()
     );
+
+    // Evolve the base table's schema before the successor takes over.
+    match evolution {
+        BlobSchemaEvolution::Rename => {
+            dataset
+                .alter_columns(&[ColumnAlteration::new("label".into()).rename("title".into())])
+                .await
+                .unwrap();
+        }
+        BlobSchemaEvolution::Drop => {
+            dataset.drop_columns(&["label"]).await.unwrap();
+        }
+        BlobSchemaEvolution::Add => {
+            dataset
+                .add_columns(
+                    NewColumnTransform::SqlExpressions(vec![(
+                        "extra".to_string(),
+                        "CAST(NULL AS INT)".to_string(),
+                    )]),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let successor = dataset.mem_wal_writer(shard_id, config).await.unwrap();
     successor.close().await.unwrap();
+
+    let published = manifest_store.refresh_latest().await.unwrap().unwrap();
+    assert_eq!(published.sstables.len(), 1);
+    let sstable = &published.sstables[0];
+    let gen_uri =
+        crate::dataset::mem_wal::util::sstable_uri(&uri, &dir_id, &shard_id, &sstable.path);
+    let generation = Arc::new(
+        sstable_dataset_builder(&gen_uri, Some(dataset.session()), Some(params))
+            .load()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(generation.version().version, 1);
+    assert!(generation.manifest().has_managed_blobs());
+    let blobs = generation
+        .take_blobs_by_indices(&[0, 1], "blob")
+        .await
+        .unwrap();
+    assert_eq!(
+        blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"packed!"
+    );
+    assert_eq!(
+        blobs[1].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"dedicated blob payload bytes"
+    );
+
+    let snapshot = ShardSnapshot::new(shard_id)
+        .with_current_generation(published.current_generation)
+        .with_sstable(sstable.generation, sstable.path.clone());
+    let lsm = LsmScanner::new(
+        Arc::new(dataset.clone()),
+        vec![snapshot],
+        vec!["id".to_string()],
+    )
+    .with_mem_wal_dir_id(&dir_id);
+    let expected_col = match evolution {
+        BlobSchemaEvolution::Rename => "title",
+        BlobSchemaEvolution::Drop => "id",
+        BlobSchemaEvolution::Add => "extra",
+    };
+    let scanned = lsm
+        .project(&["id", expected_col])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(scanned.num_rows(), 3);
+    if matches!(evolution, BlobSchemaEvolution::Rename) {
+        let mut titles: Vec<&str> = (0..scanned.num_rows())
+            .map(|r| {
+                scanned["title"]
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .value(r)
+            })
+            .collect();
+        titles.sort();
+        assert_eq!(titles, vec!["base", "dedicated-label", "packed-label"]);
+    }
+}
+
+#[tokio::test]
+async fn test_blob_v2_nested_btree_uses_v1_index_with_sstable_cache() {
+    use crate::dataset::WriteParams;
+    use crate::dataset::mem_wal::DatasetMemWalExt;
+    use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
+    use crate::index::CreateIndexBuilder;
+    use arrow_array::{Int32Array, RecordBatchIterator};
+    use arrow_schema::{Field, Fields};
+    use datafusion::physical_plan::displayable;
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
+    use lance_index::IndexType;
+    use lance_index::scalar::ScalarIndexParams;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = format!("file://{}/base", tmp.path().display());
+    let attrs_fields = Fields::from(vec![Field::new("code", DataType::Int32, true)]);
+    let make_batch = |rows: &[(i32, Option<i32>, &[u8])]| {
+        let mut blobs = crate::blob::BlobArrayBuilder::new(rows.len());
+        for (_, _, p) in rows {
+            blobs.push_bytes(*p).unwrap();
+        }
+        let ids: Vec<i32> = rows.iter().map(|(id, _, _)| *id).collect();
+        let codes: Vec<Option<i32>> = rows.iter().map(|(_, c, _)| *c).collect();
+        let attrs = StructArray::new(
+            attrs_fields.clone(),
+            vec![Arc::new(Int32Array::from(codes)) as ArrayRef],
+            None,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(
+                [(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())].into(),
+            ),
+            Field::new("attrs", DataType::Struct(attrs_fields.clone()), true),
+            crate::blob::blob_field_with_options(
+                "blob",
+                true,
+                crate::blob::BlobFieldOptions {
+                    inline_size_threshold: Some(4),
+                    dedicated_size_threshold: std::num::NonZeroUsize::new(16),
+                },
+            ),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(attrs),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+
+    let seed = make_batch(&[(1, Some(10), b"seed-blob-data")]);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(seed.clone())], seed.schema()),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    CreateIndexBuilder::new(
+        &mut dataset,
+        &["attrs.code"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("nested_code_idx".to_string())
+    .await
+    .unwrap();
+    dataset
+        .initialize_mem_wal()
+        .unsharded()
+        .maintained_indexes(Vec::<String>::new())
+        .execute()
+        .await
+        .unwrap();
+    dataset
+        .update_mem_wal_maintained_indexes(Some(vec!["nested_code_idx".into()]))
+        .await
+        .unwrap();
+
+    let shard_id = Uuid::new_v4();
+    let writer = dataset
+        .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+        .await
+        .unwrap();
+    let dir_id = writer.config().dir_id.clone();
+    let manifest_store = writer.manifest_store();
+    writer
+        .put(vec![make_batch(&[
+            (2, Some(7), b"packed-seven"),
+            (3, Some(8), b"dedicated-eight-payload"),
+            (4, None, b"packed-null"),
+        ])])
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+
+    let published = manifest_store.refresh_latest().await.unwrap().unwrap();
+    assert_eq!(published.sstables.len(), 1);
+    let sstable = &published.sstables[0];
+    let snapshot = ShardSnapshot::new(shard_id)
+        .with_current_generation(published.current_generation)
+        .with_sstable(sstable.generation, sstable.path.clone());
+    let cache: Arc<dyn crate::dataset::mem_wal::scanner::DatasetCache> =
+        Arc::new(SsTableCache::new(8));
+    let scanner = LsmScanner::new(
+        Arc::new(dataset.clone()),
+        vec![snapshot],
+        vec!["id".to_string()],
+    )
+    .with_mem_wal_dir_id(&dir_id)
+    .with_sstable_cache(cache)
+    .project(&["id"])
+    .unwrap()
+    .filter("attrs.code = 7")
+    .unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let explain = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("ScalarIndexQuery"),
+        "expected v1 nested BTree index selection even with SsTableCache:\n{explain}"
+    );
+    let result = scanner.try_into_batch().await.unwrap();
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(
+        result["id"]
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0),
+        2
+    );
 }
 
 #[tokio::test]
@@ -1164,7 +1354,7 @@ async fn test_mem_wal_keeps_small_blobs_inline_without_sidecars() {
     let writer = ShardWriter::open(
         store.clone(),
         base_path.clone(),
-        base_uri,
+        base_uri.clone(),
         ShardWriterConfig {
             shard_id,
             durable_write: false,
@@ -1178,14 +1368,8 @@ async fn test_mem_wal_keeps_small_blobs_inline_without_sidecars() {
     writer.put(vec![first]).await.unwrap();
     writer.put(vec![second]).await.unwrap();
 
-    let target = match &writer.mode {
-        WriterMode::MemTable { state, .. } => state.read().await.memtable.target().unwrap().clone(),
-        WriterMode::WalOnly { .. } => unreachable!(),
-    };
-    let data_dir = target
-        .generation_path(&base_path, "", &shard_id)
-        .join(DATA_DIR);
-    assert!(blob_sidecars(store.as_ref(), &data_dir).await.is_empty());
+    let blobs_dir = generation_blobs_path(&base_path, "", &shard_id, 1);
+    assert!(blob_sidecars(store.as_ref(), &blobs_dir).await.is_empty());
 
     let scanned = writer.scan().await.unwrap().try_into_batch().await.unwrap();
     let descriptions = scanned["blob"]
@@ -1209,6 +1393,36 @@ async fn test_mem_wal_keeps_small_blobs_inline_without_sidecars() {
     assert_eq!(sizes.value(0), 1);
     assert_eq!(sizes.value(1), 1);
     writer.close().await.unwrap();
+
+    // Flushing and opening an all-inline Blob v2 generation succeeds even
+    // though `blobs_1/` was never created on storage.
+    let manifest = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2)
+        .latest()
+        .await
+        .unwrap()
+        .unwrap();
+    let gen_uri = format!(
+        "{base_uri}/_mem_wal/{shard_id}/{}",
+        manifest.sstables[0].path
+    );
+    let dataset = Arc::new(
+        sstable_dataset_builder(&gen_uri, None, None)
+            .load()
+            .await
+            .unwrap(),
+    );
+    let blobs = dataset
+        .take_blobs_by_indices(&[0, 1], "blob")
+        .await
+        .unwrap();
+    assert_eq!(
+        blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        &[1]
+    );
+    assert_eq!(
+        blobs[1].as_ref().unwrap().read().await.unwrap().as_ref(),
+        &[2]
+    );
 }
 
 #[tokio::test]
@@ -1226,7 +1440,7 @@ async fn test_rejected_blob_put_does_not_leave_sidecars() {
     let writer = ShardWriter::open(
         store.clone(),
         base_path.clone(),
-        base_uri,
+        base_uri.clone(),
         ShardWriterConfig {
             shard_id,
             durable_write: false,
@@ -1239,14 +1453,8 @@ async fn test_rejected_blob_put_does_not_leave_sidecars() {
     .unwrap();
     assert!(writer.put(vec![rejected]).await.is_err());
 
-    let target = match &writer.mode {
-        WriterMode::MemTable { state, .. } => state.read().await.memtable.target().unwrap().clone(),
-        WriterMode::WalOnly { .. } => unreachable!(),
-    };
-    let data_dir = target
-        .generation_path(&base_path, "", &shard_id)
-        .join(DATA_DIR);
-    assert!(blob_sidecars(store.as_ref(), &data_dir).await.is_empty());
+    let blobs_dir = generation_blobs_path(&base_path, "", &shard_id, 1);
+    assert!(blob_sidecars(store.as_ref(), &blobs_dir).await.is_empty());
 
     writer
         .put(vec![create_blob_v2_batch(
@@ -1256,7 +1464,7 @@ async fn test_rejected_blob_put_does_not_leave_sidecars() {
         .await
         .unwrap();
     writer.close().await.unwrap();
-    assert!(blob_sidecars(store.as_ref(), &data_dir).await.is_empty());
+    assert!(blob_sidecars(store.as_ref(), &blobs_dir).await.is_empty());
 }
 
 #[tokio::test]

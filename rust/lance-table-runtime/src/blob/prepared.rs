@@ -313,12 +313,15 @@ pub fn prepared_blob_ids(batch: &RecordBatch) -> Result<HashSet<u32>> {
     Ok(blob_ids)
 }
 
-/// Payload bytes of the prepared blob v2 values in `batch` that sit in packed
-/// or dedicated sidecars rather than in the batch.
+/// Payload bytes of the prepared blob v2 values in `batch` that sit in external
+/// sidecar or managed payload objects rather than inline in the batch.
 pub fn prepared_sidecar_bytes(batch: &RecordBatch) -> Result<u64> {
     let mut bytes = 0u64;
     visit_batch_prepared_blobs(batch, &mut |kind, _, size| {
-        if matches!(kind, BlobKind::Packed | BlobKind::Dedicated) {
+        if matches!(
+            kind,
+            BlobKind::Packed | BlobKind::Dedicated | BlobKind::Managed | BlobKind::ManagedWithBase
+        ) {
             bytes = bytes.saturating_add(size);
         }
     })?;
@@ -358,6 +361,7 @@ mod tests {
             .unwrap();
         let (field, array) = builder.finish().unwrap().into_parts();
         let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        assert_eq!(prepared_sidecar_bytes(&batch).unwrap(), size);
         let batch = prepared_blob_batch_to_descriptors(&batch).unwrap();
         assert_eq!(
             StoredBlob::parse(batch["blob"].as_struct(), 0).unwrap(),
@@ -371,7 +375,8 @@ mod tests {
     }
 
     /// A prepared blob column holding one value of every kind: null, inline,
-    /// packed (20 bytes), dedicated (1000 bytes), managed and External.
+    /// packed (20 bytes), dedicated (1000 bytes), managed (7 bytes),
+    /// managed-with-base (11 bytes), and External.
     fn every_kind() -> (Arc<Field>, ArrayRef) {
         let mut builder = BlobDescriptorArrayBuilder::new("blob");
         for value in [
@@ -391,6 +396,12 @@ mod tests {
                 uri: "_blobs/payload.blob".to_string(),
                 offset: 0,
                 size: 7,
+            },
+            BlobDescriptor::Managed {
+                base_id: Some(1),
+                uri: "_blobs/base_payload.blob".to_string(),
+                offset: 0,
+                size: 11,
             },
             BlobDescriptor::External {
                 base_id: 0,
@@ -437,17 +448,17 @@ mod tests {
         prepared_sidecar_bytes(&batch).unwrap()
     }
 
-    /// Only packed and dedicated payloads count, at the top level, in a struct
-    /// and as list elements.
+    /// Only packed, dedicated, and managed payloads count, at the top level, in
+    /// a struct and as list elements. Inline, null, and external values do not.
     #[test]
-    fn sidecar_bytes_count_packed_and_dedicated_at_any_depth() {
+    fn sidecar_bytes_count_packed_dedicated_and_managed_at_any_depth() {
         let (field, values) = every_kind();
         let bytes = sidecar_bytes_of(vec![
             (field.as_ref().clone(), values.clone()),
             in_struct(&field, values.clone(), None),
             in_list(&field, values),
         ]);
-        assert_eq!(bytes, 3 * (20 + 1000));
+        assert_eq!(bytes, 3 * (20 + 1000 + 7 + 11));
     }
 
     /// Values a sliced list no longer reaches, and values under a null struct,
@@ -459,7 +470,7 @@ mod tests {
         // The dedicated value alone.
         assert_eq!(sidecar_bytes_of(vec![(items, list.slice(3, 1))]), 1000);
         // Only the packed value's struct is valid.
-        let nulls = NullBuffer::from(vec![false, false, true, false, false, false]);
+        let nulls = NullBuffer::from(vec![false, false, true, false, false, false, false]);
         assert_eq!(
             sidecar_bytes_of(vec![in_struct(&field, values, Some(nulls))]),
             20

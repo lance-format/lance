@@ -436,21 +436,21 @@ impl BlobPreprocessor {
         Ok(self)
     }
 
-    /// Create a preprocessor using a MemWAL generation's shared blob IDs.
+    /// Create a preprocessor that writes a MemWAL generation's Blob v2 payloads
+    /// as managed objects under `managed_root` referencing `managed_base_id`.
     #[doc(hidden)]
     pub fn for_mem_wal(
         object_store: ObjectStore,
-        data_dir: Path,
-        data_file_key: String,
+        managed_base_id: u32,
+        managed_root: Path,
         schema: &lance_core::datatypes::Schema,
         source_store_registry: Arc<ObjectStoreRegistry>,
         source_store_params: ObjectStoreParams,
-        blob_id_allocator: BlobIdAllocator,
     ) -> Result<Self> {
-        let mut preprocessor = Self::new(
+        let preprocessor = Self::new(
             object_store,
-            data_dir,
-            data_file_key,
+            managed_root.clone(),
+            String::new(),
             schema,
             None,
             true,
@@ -459,8 +459,7 @@ impl BlobPreprocessor {
             source_store_params,
             None,
         )?;
-        preprocessor.blob_id_allocator = blob_id_allocator;
-        Ok(preprocessor)
+        Ok(preprocessor.with_managed_base(Some(managed_base_id), managed_root))
     }
 
     fn blob_writer_with_metadata(

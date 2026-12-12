@@ -44,9 +44,7 @@ use super::stats::{
 };
 use super::tasks::TaskExecutor;
 use crate::Dataset;
-use crate::dataset::DATA_DIR;
 use crate::dataset::blob::BlobPreprocessor;
-use crate::dataset::mem_wal::MemTableDataTarget;
 use crate::dataset::mem_wal::MemTableScanner;
 use crate::dataset::mem_wal::arrow_schema_with_field_ids;
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
@@ -56,7 +54,9 @@ use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::memtable::flush::{MemTableFlusher, TriggerMemTableFlush};
 use crate::dataset::mem_wal::reconcile::without_field_ids;
 use crate::dataset::mem_wal::scanner::InMemoryMemTableRef;
-use crate::dataset::mem_wal::util::WatchableOnceCell;
+use crate::dataset::mem_wal::util::{
+    MEM_WAL_BLOB_BASE_ID, WatchableOnceCell, generation_blobs_path,
+};
 use crate::dataset::mem_wal::wal::{
     BatchDurableWatcher, TriggerIndexApply, TriggerWalFlush, WalAppender, WalFlushFailure,
     WalFlushResult, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig, WriterCursors,
@@ -524,7 +524,6 @@ struct SharedWriterState {
     index_apply_tx: mpsc::UnboundedSender<TriggerIndexApply>,
     memtable_flush_tx: mpsc::UnboundedSender<TriggerMemTableFlush>,
     config: ShardWriterConfig,
-    epoch: u64,
     object_store: Arc<ObjectStore>,
     base_path: Path,
     shard_id: Uuid,
@@ -544,7 +543,6 @@ impl SharedWriterState {
         index_apply_tx: mpsc::UnboundedSender<TriggerIndexApply>,
         memtable_flush_tx: mpsc::UnboundedSender<TriggerMemTableFlush>,
         config: ShardWriterConfig,
-        epoch: u64,
         object_store: Arc<ObjectStore>,
         base_path: Path,
         shard_id: Uuid,
@@ -559,7 +557,6 @@ impl SharedWriterState {
             max_memtable_batches: config.max_memtable_batches,
             max_memtable_rows: config.max_memtable_rows,
             config,
-            epoch,
             object_store,
             base_path,
             shard_id,
@@ -567,25 +564,29 @@ impl SharedWriterState {
         }
     }
 
-    /// Write the batches' blob payloads into the memtable's generation; batches
-    /// pass through untouched when it has no data target. The flag is true when
-    /// the payloads sit in the generation's shared pack, which the WAL flush finishes.
+    /// Write the batches' managed Blob v2 payloads into the generation's
+    /// shard-level `blobs_{generation}` root; batches pass through untouched
+    /// when the schema has no Blob v2 fields. The flag is true when payloads sit
+    /// in the generation's shared pack, which the WAL flush finishes.
     async fn prepare_batches(
         &self,
         memtable: &MemTable,
         schema: &WriterSchema,
         batches: Vec<RecordBatch>,
     ) -> Result<(Vec<RecordBatch>, Option<BlobPreprocessor>, bool)> {
-        let Some(target) = memtable.target() else {
+        if !schema.has_blob_v2() {
             return Ok((batches, None, false));
-        };
-        // Reject capacity overflow before preparing Blob sidecars: a shared
+        }
+        // Reject capacity overflow before preparing Blob payloads: a shared
         // open pack may already contain payloads from accepted writes.
         memtable.reserve_dictionary_values(&batches)?;
         let logical_schema = Schema::try_from(schema.storage.as_ref())?;
-        let data_dir = target
-            .generation_path(&self.base_path, &self.config.dir_id, &self.shard_id)
-            .join(DATA_DIR);
+        let blob_root = generation_blobs_path(
+            &self.base_path,
+            &self.config.dir_id,
+            &self.shard_id,
+            memtable.generation(),
+        );
         let source_store_registry = self
             .config
             .session
@@ -596,12 +597,11 @@ impl SharedWriterState {
         let new_preprocessor = || {
             BlobPreprocessor::for_mem_wal(
                 self.object_store.as_ref().clone(),
-                data_dir.clone(),
-                target.data_file_key().to_string(),
+                MEM_WAL_BLOB_BASE_ID,
+                blob_root.clone(),
                 &logical_schema,
                 source_store_registry,
                 source_store_params,
-                memtable.blob_id_allocator(),
             )
         };
 
@@ -720,8 +720,6 @@ impl SharedWriterState {
         let new_memtable = next_schema.new_memtable(
             next_generation,
             next_global_offset,
-            None,
-            self.epoch,
             self.max_memtable_rows,
             self.max_memtable_batches,
             self.wal_flusher.cursors(),
@@ -856,15 +854,14 @@ impl SharedWriterState {
             return Ok(FreezeOutcome::Settled);
         }
 
-        let should_flush = self.target_from_previous_epoch(&state.memtable.batch_store())
-            || memtable_reached_flush_threshold(
-                &state.memtable,
-                self.config.max_memtable_size,
-                self.config.max_memtable_rows,
-                self.config.max_unflushed_memtable_bytes,
-                incoming_batches,
-                incoming_rows,
-            );
+        let should_flush = memtable_reached_flush_threshold(
+            &state.memtable,
+            self.config.max_memtable_size,
+            self.config.max_memtable_rows,
+            self.config.max_unflushed_memtable_bytes,
+            incoming_batches,
+            incoming_rows,
+        );
 
         if !should_flush {
             return Ok(FreezeOutcome::Settled);
@@ -894,15 +891,6 @@ impl SharedWriterState {
         }
     }
 
-    /// A predecessor may already have materialized its reserved target, even
-    /// if no data file was visible at replay. Freeze the recovered rows before
-    /// admitting new ones so the target keeps the same ordered WAL contents.
-    fn target_from_previous_epoch(&self, batch_store: &BatchStore) -> bool {
-        batch_store
-            .target()
-            .is_some_and(|target| target.creator_epoch < self.epoch)
-    }
-
     /// Whether a put of this shape can only land after a freeze — the predicate
     /// [`Self::maybe_trigger_memtable_flush`] acts on, off the published snapshot
     /// so admission can decide without the write lock.
@@ -918,16 +906,15 @@ impl SharedWriterState {
         if active.batch_store.is_empty() {
             return false;
         }
-        self.target_from_previous_epoch(&active.batch_store)
-            || fill_reached_flush_threshold(
-                &active.batch_store,
-                active.resident_bytes(),
-                self.config.max_memtable_size,
-                self.config.max_memtable_rows,
-                self.config.max_unflushed_memtable_bytes,
-                incoming_batches,
-                incoming_rows,
-            )
+        fill_reached_flush_threshold(
+            &active.batch_store,
+            active.resident_bytes(),
+            self.config.max_memtable_size,
+            self.config.max_memtable_rows,
+            self.config.max_unflushed_memtable_bytes,
+            incoming_batches,
+            incoming_rows,
+        )
     }
 
     /// Check whether the current memtable crossed a WAL size or time threshold.
@@ -1391,15 +1378,10 @@ impl ShardWriter {
 
         // Replay creates every memtable under the schema the writer opens with.
         // Entries written under an older schema are converted as they are read.
-        let make_bound_memtable = |generation: u64,
-                                   global_offset: usize,
-                                   target: Option<MemTableDataTarget>|
-         -> Result<MemTable> {
+        let make_bound_memtable = |generation: u64, global_offset: usize| -> Result<MemTable> {
             schema.new_memtable(
                 generation,
                 global_offset,
-                target,
-                epoch,
                 config.max_memtable_rows,
                 config.max_memtable_batches,
                 wal_flusher.cursors(),
@@ -1606,7 +1588,6 @@ impl ShardWriter {
             index_apply_tx,
             memtable_flush_tx,
             config.clone(),
-            epoch,
             object_store,
             base_path,
             shard_id,
@@ -2392,8 +2373,6 @@ impl ShardWriter {
             state.memtable = next.new_memtable(
                 generation,
                 global_offset,
-                None,
-                writer_state.epoch,
                 writer_state.max_memtable_rows,
                 writer_state.max_memtable_batches,
                 self.wal_flusher.cursors(),
