@@ -735,7 +735,7 @@ impl Payload {
         // A bounded query uses only an already-proven binding. Walking manifests
         // can load a whole transaction outside the query pool.
         let cache_only = !matches!(pool.memory_limit(), MemoryLimit::Infinite);
-        field_identity::field_binding(&self.dataset, source, &[self.id], cache_only)
+        field_identity::field_binding(&self.dataset, source, &[self.id], cache_only, None)
             .await
             .map(|binding| binding.covers(segment))
             .unwrap_or_else(|error| {

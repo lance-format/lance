@@ -4,8 +4,9 @@
 use super::support::*;
 use super::*;
 
+#[rstest]
 #[tokio::test]
-async fn test_merge_list_element_segments() {
+async fn test_merge_list_element_segments(#[values(false, true)] overlay: bool) {
     let item = DataType::Struct(
         vec![
             Field::new("a", DataType::Int32, true),
@@ -60,10 +61,46 @@ async fn test_merge_list_element_segments() {
         .execute_uncommitted()
         .await
         .unwrap();
+    if overlay {
+        // Swap the lists in rows 0 and 3 after staging the index.
+        let items = dataset.schema().project(&["items"]).unwrap();
+        let replacements = dataset
+            .take(&[3, 0], items.clone())
+            .await
+            .unwrap()
+            .try_with_column(
+                Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+                Arc::new(arrow_array::UInt64Array::from(vec![0, 3])),
+            )
+            .unwrap();
+        let mut writer = dataset
+            .get_fragment(0)
+            .unwrap()
+            .write_overlay(&items)
+            .await
+            .unwrap();
+        writer.write_batch(&replacements).await.unwrap();
+        let group = writer.finish().await.unwrap().unwrap();
+        let version = dataset.version_id();
+        dataset = Dataset::commit(
+            crate::dataset::WriteDestination::Dataset(Arc::new(dataset)),
+            crate::dataset::transaction::Operation::DataOverlay {
+                groups: vec![group],
+            },
+            Some(version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap();
+    }
     let merged = dataset
         .merge_existing_index_segments(segments.clone())
         .await
         .unwrap();
+    assert_eq!(merged.dataset_version, dataset.version_id());
     assert_eq!(merged.fields, segments[0].fields);
     assert_eq!(merged.index_details, segments[0].index_details);
     assert_eq!(
@@ -94,8 +131,18 @@ async fn test_merge_list_element_segments() {
                 .unwrap();
         }
         for (filter, expected) in [
-            ("any_element(items, 'a = 1 AND b = 2')", vec![0, 4]),
-            ("NOT any_element(items, 'a = 1 AND b = 2')", vec![2, 3, 7]),
+            (
+                "any_element(items, 'a = 1 AND b = 2')",
+                if overlay { vec![3, 4] } else { vec![0, 4] },
+            ),
+            (
+                "NOT any_element(items, 'a = 1 AND b = 2')",
+                if overlay {
+                    vec![0, 2, 7]
+                } else {
+                    vec![2, 3, 7]
+                },
+            ),
         ] {
             for indexed in [false, true] {
                 let mut scan = dataset.scan();

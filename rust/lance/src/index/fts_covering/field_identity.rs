@@ -67,6 +67,7 @@ pub(super) async fn field_binding(
     source: &str,
     ids: &[i32],
     cache_only: bool,
+    overlay_watermark: Option<u64>,
 ) -> Result<Arc<FieldBinding>> {
     let Some((version, uuid)) = source.split_once('/') else {
         return Ok(Arc::new(FieldBinding::Unverified));
@@ -84,12 +85,15 @@ pub(super) async fn field_binding(
     {
         return Ok(Arc::new(FieldBinding::Unverified));
     }
-    let verify = || verify_lineage(dataset, version, uuid, ids);
+    let verify = || verify_lineage(dataset, version, uuid, ids, overlay_watermark);
     let state = &dataset.table_state;
     if let Some(landing) =
         ManifestTransactionKey::new(&state.object_store, dataset.manifest_location())
     {
-        let key = FieldBindingKey(format!("{}/{source}/{ids:?}", landing.key()));
+        let key = FieldBindingKey(format!(
+            "{}/{source}/{ids:?}/{overlay_watermark:?}",
+            landing.key()
+        ));
         if cache_only {
             return Ok(state
                 .metadata_cache
@@ -122,6 +126,7 @@ async fn verify_lineage(
     source: u64,
     uuid: &str,
     ids: &[i32],
+    overlay_watermark: Option<u64>,
 ) -> Result<FieldBinding> {
     let cursor = dataset.manifest.version;
     let Some(transaction) = dataset.read_transaction().await? else {
@@ -160,7 +165,8 @@ async fn verify_lineage(
         return Ok(FieldBinding::Unverified);
     }
     Ok(FieldBinding::Verified {
-        verified_fragments: verified_field_fragments(&built, dataset, ids).await?,
+        verified_fragments: verified_field_fragments(&built, dataset, ids, overlay_watermark)
+            .await?,
     })
 }
 
@@ -222,6 +228,7 @@ async fn legacy_fields_survived(
 pub(in crate::index) async fn reconcile_staged_fields(
     dataset: &Dataset,
     segment: &mut IndexMetadata,
+    overlay_watermark: Option<u64>,
 ) -> Result<()> {
     if super::stored_fields(segment).is_none() {
         return Ok(());
@@ -258,7 +265,7 @@ pub(in crate::index) async fn reconcile_staged_fields(
         sources
     };
     for source in sources {
-        let binding = field_binding(dataset, &source, &ids, false).await?;
+        let binding = field_binding(dataset, &source, &ids, false, overlay_watermark).await?;
         let FieldBinding::Verified { verified_fragments } = binding.as_ref() else {
             return Err(unverified());
         };
@@ -295,7 +302,7 @@ mod tests {
         .await?;
         assert_eq!(replacement.schema().field("id").unwrap().id, id);
         assert!(matches!(
-            field_binding(&replacement, &old_source, &[id], false)
+            field_binding(&replacement, &old_source, &[id], false, None)
                 .await?
                 .as_ref(),
             FieldBinding::Unverified
@@ -303,13 +310,13 @@ mod tests {
         let replacement_source = source_snapshot(&replacement).await?.unwrap();
         replacement.migrate_to_non_reusable_field_ids().await?;
         assert!(matches!(
-            field_binding(&replacement, &old_source, &[id], false)
+            field_binding(&replacement, &old_source, &[id], false, None)
                 .await?
                 .as_ref(),
             FieldBinding::Unverified
         ));
         assert!(matches!(
-            field_binding(&replacement, &replacement_source, &[id], false)
+            field_binding(&replacement, &replacement_source, &[id], false, None)
                 .await?
                 .as_ref(),
             FieldBinding::Verified { .. }

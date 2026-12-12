@@ -45,7 +45,7 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
 use lance_index::scalar::{
     BatchRowIdRemapper, IndexFile, IndexReader, IndexStore, IndexWriter, OldIndexDataFilter,
-    RowIdRemapper, ScalarIndex, index_files_to_table,
+    RowIdRemapper, ScalarIndex, TrainingCriteria, TrainingOrdering, index_files_to_table,
 };
 use lance_table::format::IndexMetadata;
 use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
@@ -1293,15 +1293,14 @@ pub(crate) async fn finalize_segment_files_if_needed(
 }
 
 /// A lone staged segment is the merged segment as it stands only while its
-/// files hold live row addresses: no reuse mapping moved its coverage and no
-/// tagged plan asks to translate it. Anything else must be rewritten.
+/// files already hold the rows and addresses the output will publish.
 fn single_segment_keeps_row_addresses(
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
     uuid: &Uuid,
-    source_coverage_moved: bool,
+    requires_rewrite: bool,
 ) -> bool {
     use crate::index::frag_reuse::SegmentRemappingPlan;
-    if source_coverage_moved {
+    if requires_rewrite {
         return false;
     }
     match staged.and_then(|plans| plans.get(uuid)) {
@@ -1987,11 +1986,12 @@ where
 }
 
 /// Merge one caller-defined group of source FTS segments into a single segment.
-pub(crate) async fn merge_segments(
+pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
-    source_coverage_moved: bool,
+    requires_rewrite: bool,
+    refresh: &super::merge::MergeRefresh,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "Inverted", &segments)?;
@@ -2013,12 +2013,24 @@ pub(crate) async fn merge_segments(
     load_segment_details(dataset, &resolved.canonical_path, &segments).await?;
 
     if let [segment] = segments.as_slice()
-        && single_segment_keeps_row_addresses(staged, &segment.uuid, source_coverage_moved)
+        && segment
+            .fragment_bitmap
+            .as_ref()
+            .is_some_and(|covered| !covered.is_empty())
+        && refresh.is_empty()
+        && single_segment_keeps_row_addresses(staged, &segment.uuid, requires_rewrite)
     {
         return promote_finalized_segment(dataset, segment, details).await;
     }
 
-    let fragment_bitmap = merge.stored_coverage_union()?;
+    // The caller has already projected staged coverage into this snapshot.
+    let address_domain = super::shared_segment_domain(dataset, "Inverted", merge.segments())?;
+    let (fragment_bitmap, old_data_filters, selection) = refresh
+        .row_merge_inputs(dataset, merge.segments(), None, &[], address_domain)
+        .await?;
+
+    let mut retained = Vec::with_capacity(segments.len());
+    let mut merge_params: Option<InvertedIndexParams> = None;
     progress
         .stage_start(
             "prepare_fts_segments",
@@ -2026,49 +2038,76 @@ pub(crate) async fn merge_segments(
             "segments",
         )
         .await?;
-    for (i, segment) in merge.segments().iter().enumerate() {
-        finalize_segment_files_if_needed(dataset, segment).await?;
+    for (position, (segment, filter)) in segments.iter().zip(old_data_filters).enumerate() {
+        let keep = !filter
+            .as_ref()
+            .is_some_and(OldIndexDataFilter::has_empty_allowlist);
+        if keep {
+            finalize_segment_files_if_needed(dataset, segment).await?;
+            retained.push((segment, filter));
+        }
+        if !refresh.is_empty() || !keep {
+            let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+            let params = InvertedIndex::load_build_params(&store, document_granularity).await?;
+            if let Some(reference) = &merge_params {
+                if !reference.same_tokenization(&params) {
+                    return Err(Error::invalid_input(format!(
+                        "FTS index {} has inconsistent tokenization across segments",
+                        segment.name
+                    )));
+                }
+            } else {
+                merge_params = Some(params);
+            }
+        }
         progress
-            .stage_progress("prepare_fts_segments", (i + 1) as u64)
+            .stage_progress("prepare_fts_segments", (position + 1) as u64)
             .await?;
     }
     progress.stage_complete("prepare_fts_segments").await?;
-    // Like the BTree merge, each source keeps only its rows still stored in the
-    // fragments it covers, so a stale posting for a row that moved into another
-    // source's fragment is not carried into the merged segment. The filters are
-    // built in whichever domain the sources actually store, rather than assumed
-    // to be row ids: `shared_segment_domain` resolves the one every segment of
-    // this named index agrees on and refuses a set that disagrees, the same
-    // check NGram's merge makes. (`append.rs`'s `legacy_domain_mismatch` already
-    // forces a rebuild rather than reaching here with a mixed set, so the error
-    // is a backstop.)
-    let segment_refs = segments.iter().collect::<Vec<_>>();
-    let address_domain = super::shared_segment_domain(dataset, "Inverted", &segment_refs)?;
-    let (_, old_data_filters) = merge
-        .per_segment_filters(dataset, staged, address_domain)
-        .await?;
-
+    let new_data = if refresh.is_empty() {
+        empty_inverted_update_stream(dataset, &resolved)?
+    } else {
+        super::load_fts_training_data(
+            dataset,
+            &resolved,
+            &TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+            Some(selection),
+            true,
+            None,
+            merge_params
+                .as_ref()
+                .ok_or_else(|| Error::internal("FTS refresh has no source parameters"))?,
+        )
+        .await?
+    };
     let (new_uuid, new_store) = merge.new_store(dataset)?;
     let new_store = bind_document_columns(dataset, new_store, &segments[0].covering_fields).await?;
-    let sources = stream_fts_source_partitions(
-        dataset,
-        &resolved.canonical_path,
-        segments.iter().zip(old_data_filters).collect(),
-        staged,
-        |_, err| err,
-    );
-    let created_index = InvertedIndex::merge_source_stream(
-        sources,
-        None,
-        empty_inverted_update_stream(dataset, &resolved)?,
-        &new_store,
-        progress,
-    )
-    .await?;
+    let created_index = if retained.is_empty() {
+        let params =
+            merge_params.ok_or_else(|| Error::internal("FTS rebuild has no source parameters"))?;
+        let version = if address_domain {
+            INVERTED_ROW_ADDR_DOMAIN_VERSION
+        } else {
+            InvertedIndexPlugin::legacy_index_version(&params)
+        };
+        InvertedIndexPlugin::train_inverted_index_at_version(
+            new_data, &new_store, params, None, progress, version,
+        )
+        .await?
+    } else {
+        let sources = stream_fts_source_partitions(
+            dataset,
+            &resolved.canonical_path,
+            retained,
+            staged,
+            |_, err| err,
+        );
+        InvertedIndex::merge_source_stream(sources, None, new_data, &new_store, progress).await?
+    };
 
     Ok(merge.build_metadata(
         new_uuid,
-        dataset.manifest.version,
         fragment_bitmap,
         super::BuiltScalarIndex::from_created(created_index, &new_store),
     ))
@@ -2827,6 +2866,12 @@ mod tests {
         assert!(sources.iter().all(|source| source.minor_version == 1));
         assert_eq!(winner.minor_version, 1);
         let published = index_file_contents(&dataset, uuid).await;
+        // A new merged UUID gets a build receipt alongside its index files.
+        // A single finalized copy keeps its UUID and has no separate receipt.
+        assert_eq!(
+            published.contains_key(STAGED_COVERAGE_FILE),
+            input_count > 1
+        );
         let reported: BTreeMap<_, _> = winner
             .files
             .as_ref()
@@ -2838,6 +2883,7 @@ mod tests {
             reported,
             published
                 .iter()
+                .filter(|(path, _)| path.as_str() != STAGED_COVERAGE_FILE)
                 .map(|(path, bytes)| (path.clone(), bytes.len() as u64))
                 .collect()
         );

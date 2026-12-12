@@ -53,9 +53,9 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    normalize_staged_coverage, normalize_staged_publication, prune_stale_segment_coverage,
-    record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, with_local_optimize_coverage,
+    StagedCoverageMode, normalize_staged_coverage, normalize_staged_publication,
+    prune_stale_segment_coverage, record_written_coverage, remap_merged_segment_coverage,
+    replay_staged_segments, restore_staged_v0_sources, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -207,16 +207,11 @@ pub(super) async fn build_index_metadata_from_segments(
         covered_fragments |= segment.fragment_bitmap().clone();
     }
 
-    let covered_fts = segments.first().is_some_and(|segment| {
-        !segment.covering_fields().is_empty()
-            && is_inverted_details_type(&segment.index_details().type_url)
-    });
     prune_stale_segment_coverage(
         dataset,
         &mut segments,
-        covered_fts,
         &RoaringBitmap::new(),
-        covered_fts,
+        StagedCoverageMode::Commit,
     )
     .await?;
 
@@ -360,7 +355,8 @@ impl Dataset {
         // coverage: a rewrite since their build may have moved their rows
         // (fine, they translate) or rewritten an indexed column in place (the
         // affected coverage is withdrawn). See `replay_staged_segments`.
-        let source_segments = replay_staged_segments(self, source_segments).await?;
+        let source_segments =
+            replay_staged_segments(self, source_segments, StagedCoverageMode::Merge).await?;
         let mut source_segments = source_segments;
         let source_dataset_version = source_segments
             .iter()
@@ -455,161 +451,223 @@ impl Dataset {
             ));
         }
 
-        // Coverage may only move with the row addresses. A scalar merge loads its
-        // sources through the reuse index as a row-address remapper, so those
-        // addresses land in the current fragment space and the coverage has to
-        // follow them.
-        //
-        // Vector is exempt because its merge cannot remap: it hands the segments
-        // to the distributed file merger with an object store and a directory,
-        // reaching no dataset and so no reuse index.
-        //
-        // Staged segments are unknown to the snapshot plan: on a tagged table
-        // they are planned here as one group and every open below uses that
-        // plan (see `frag_reuse::plan_staged_segments`).
         if all_vector || frag_reuse::TaggedHistory::find(self).await?.is_some() {
             normalize_staged_coverage(self, &mut source_segments).await?;
         }
-        let staged = if all_vector {
-            None
-        } else {
-            frag_reuse::plan_staged_segments(self, &source_segments).await?
-        };
+        if all_vector {
+            let mut merged =
+                crate::index::vector::ivf::merge_segments(self, source_segments).await?;
+            merged.dataset_version = source_dataset_version;
+            if !source_ids.contains(&merged.uuid) {
+                record_written_coverage(self, &merged).await?;
+            }
+            return Ok((merged, false));
+        }
+        // Project staged provenance into the same address space as the opened scalar indices.
+        let staged = frag_reuse::plan_staged_segments(self, &source_segments).await?;
         // Before the staleness pass, which drops the retired fragments this remaps.
         let staged_coverage: Vec<Option<RoaringBitmap>> = source_segments
             .iter()
             .map(|segment| segment.fragment_bitmap.clone())
             .collect();
-        let remapped_fragments = if !all_vector {
-            let index_name = source_segments[0].name.clone();
+        let index_name = source_segments[0].name.clone();
+        let remap =
             remap_merged_segment_coverage(self, &index_name, &mut source_segments, staged.as_ref())
-                .await?
-        } else {
-            None
-        };
-        let has_remapped_source_coverage = remapped_fragments.is_some();
-        // A tagged history reports its remap even when every plan is the
-        // identity, so whether row addresses moved is read off the coverage.
-        let source_coverage_moved = source_segments
-            .iter()
-            .zip(&staged_coverage)
-            .any(|(segment, staged)| &segment.fragment_bitmap != staged);
-
-        let covered_fts = all_inverted && !expected_covering_fields.is_empty();
-        if all_rtree || covered_fts {
-            let mut source_coverage = source_segments
+                .await?;
+        let has_remapped_source_coverage = remap.is_some();
+        let remap = remap.unwrap_or_default();
+        // Publishing a scalar merge at this snapshot makes query-time overlay masking
+        // trust its contents. Check the sources before collapsing their build versions.
+        if source_dataset_version < self.manifest.version
+            && (!has_remapped_source_coverage || staged.is_some())
+        {
+            // Registration at this snapshot proves coverage even if cleanup removed the
+            // build manifest. A tagged group's projection is specific to the input group.
+            let registered = load_all_indices(self).await?;
+            let registered_by_id: HashMap<_, _> = registered.iter().map(|s| (s.uuid, s)).collect();
+            let mut unchecked = Vec::new();
+            for source in source_segments
+                .iter_mut()
+                .filter(|s| s.dataset_version < self.manifest.version)
+            {
+                if staged.is_none()
+                    && let Some(&entry) = registered_by_id.get(&source.uuid)
+                    && entry.name == source.name
+                    && super::provenance::same_physical_segment(entry, source)
+                    && entry.local_fragment_aliases == source.local_fragment_aliases
+                    && entry.fragment_bitmap == source.fragment_bitmap
+                {
+                    // Registration proves coverage, not optional file metadata hints.
+                    continue;
+                }
+                unchecked.push(source);
+            }
+            let mut source_coverage = unchecked
                 .iter()
-                .cloned()
-                .map(|mut segment| {
+                .map(|source| {
+                    let mut segment = (**source).clone();
                     segment.local_fragment_aliases.clear();
                     segment.into_index_segment()
                 })
                 .collect::<Result<Vec<_>>>()?;
             // Only fragments the remap added are exempt.
-            let exempt = remapped_fragments.unwrap_or_default();
-            prune_stale_segment_coverage(self, &mut source_coverage, true, &exempt, true).await?;
-            for (source, coverage) in source_segments.iter_mut().zip(source_coverage) {
+            if !source_coverage.is_empty() {
+                prune_stale_segment_coverage(
+                    self,
+                    &mut source_coverage,
+                    &remap.introduced,
+                    StagedCoverageMode::Merge,
+                )
+                .await?;
+            }
+            for (source, coverage) in unchecked.into_iter().zip(source_coverage) {
                 source.fragment_bitmap = Some(coverage.fragment_bitmap().clone());
             }
         }
 
-        let merged_dataset_version = if all_rtree || covered_fts || has_remapped_source_coverage {
-            self.manifest.version
-        } else {
-            source_dataset_version
-        };
+        let source_coverage_moved = source_segments
+            .iter()
+            .zip(&staged_coverage)
+            .any(|(segment, staged)| &segment.fragment_bitmap != staged);
 
-        let covered_rebuild = covered_fts
-            && source_segments
-                .iter()
-                .any(|s| super::fts_covering::needs_rescan(self, s));
-        // For withdrawn source populations, copying or merging stored postings can
-        // admit the withdrawn rows. Reconstruct only the selected live fragments.
-        if covered_rebuild {
-            let reference = &source_segments[0];
+        let refresh = scalar::merge::MergeRefresh::collect(
+            self,
+            &source_segments.iter().collect::<Vec<_>>(),
+            None,
+            remap.rescan,
+        )?;
+        // Copied document files retain their original snapshot binding. Refresh
+        // postings and stored columns together so publication can verify both.
+        let covered_fts = all_inverted && !expected_covering_fields.is_empty();
+        if covered_fts
+            && (!refresh.is_empty()
+                || source_segments
+                    .iter()
+                    .any(|s| super::fts_covering::needs_rescan(self, s)))
+        {
             let fragments = source_segments
                 .iter()
                 .filter_map(|s| s.fragment_bitmap.as_ref())
-                .fold(RoaringBitmap::new(), |acc, b| acc | b)
+                .fold(refresh.fragments(), |acc, b| acc | b)
                 & self.fragment_bitmap().as_ref();
             // Rebuilt from rows: the output records its own minor version.
-            return super::fts_covering::rebuild_segment(self, reference, fragments, progress)
-                .await
-                .map(|segment| (segment, true));
+            return super::fts_covering::rebuild_segment(
+                self,
+                &source_segments[0],
+                fragments,
+                progress,
+            )
+            .await
+            .map(|segment| (segment, true));
         }
-
         let staged = staged.as_ref();
+        if (all_ngram || all_json_ngram)
+            && !has_remapped_source_coverage
+            && staged_coverage
+                .iter()
+                .flatten()
+                .any(|coverage| !coverage.is_subset(&self.table_state.fragment_bitmap))
+        {
+            return Err(Error::invalid_input(
+                "NGram merge_segments: source segments cover retired fragments but no applicable \
+                 fragment-reuse mapping is available; rebuild the affected segments from the current \
+                 dataset".to_string(),
+            ));
+        }
+        // The remap can move all of a source's coverage into the rescan set.
+        // Its projected bitmap no longer identifies the old posting addresses.
+        let v0_remapped = has_remapped_source_coverage && staged.is_none();
         let mut built_from_rows = false;
         let mut merged_segment = if all_json {
             let (segment, rebuilt) =
-                scalar::json::merge_segments(self, source_segments, staged).await?;
+                scalar::json::merge_segments(self, source_segments, staged, &refresh, v0_remapped)
+                    .await?;
             built_from_rows = rebuilt;
             segment
-        } else if all_vector {
-            crate::index::vector::ivf::merge_segments(self, source_segments).await?
         } else if all_inverted {
+            // A v0 listing can expose the live bitmap while the file still uses old addresses.
+            let requires_rewrite = source_coverage_moved || v0_remapped;
             crate::index::scalar::inverted::merge_segments(
                 self,
                 source_segments,
                 staged,
-                source_coverage_moved,
+                requires_rewrite,
+                &refresh,
                 progress,
             )
             .await?
         } else if all_fmindex {
-            // V0 remapping checks that every carried fragment's indexed values
-            // are current. A tagged plan can be identity and says nothing about
-            // newer overlays on those fragments.
-            let v0_remapped = staged.is_none() && has_remapped_source_coverage;
-            let dataset_version = if v0_remapped {
-                merged_dataset_version
-            } else {
-                source_dataset_version
-            };
-            let (segment, rebuilt) = crate::index::scalar::fmindex::merge_segments(
+            let (segment, rebuilt) = scalar::fmindex::merge_segments(
                 self,
                 source_segments,
-                dataset_version,
-                v0_remapped,
+                &refresh,
+                has_remapped_source_coverage || source_coverage_moved,
                 staged,
             )
             .await?;
             built_from_rows = rebuilt;
             segment
         } else if all_bitmap {
-            crate::index::scalar::bitmap::merge_segments(self, source_segments, staged).await?
+            crate::index::scalar::bitmap::merge_segments(self, source_segments, staged, &refresh)
+                .await?
         } else if all_bloomfilter {
-            crate::index::scalar::bloomfilter::merge_segments(self, source_segments, staged).await?
+            crate::index::scalar::bloomfilter::merge_segments(
+                self,
+                source_segments,
+                staged,
+                &refresh,
+            )
+            .await?
         } else if all_label_list {
-            crate::index::scalar::label_list::merge_segments(self, source_segments, staged).await?
+            crate::index::scalar::label_list::merge_segments(
+                self,
+                source_segments,
+                staged,
+                &refresh,
+            )
+            .await?
         } else if all_zonemap {
-            crate::index::scalar::zonemap::merge_segments(self, source_segments, staged).await?
+            crate::index::scalar::zonemap::merge_segments(self, source_segments, staged, &refresh)
+                .await?
         } else if all_list_element {
-            scalar::list_element::merge_segments(self, &source_segments, staged).await?
+            scalar::list_element::merge_segments(self, &source_segments, staged, &refresh).await?
         } else if all_ngram {
-            let (segment, rebuilt) =
-                crate::index::scalar::ngram::merge_segments(self, source_segments, staged).await?;
+            let (segment, rebuilt) = crate::index::scalar::ngram::merge_segments(
+                self,
+                source_segments,
+                staged,
+                &refresh,
+                v0_remapped,
+            )
+            .await?;
             built_from_rows = rebuilt;
             segment
         } else if all_minhashlsh {
-            crate::index::scalar::minhash_lsh::merge_segments(self, source_segments, staged).await?
+            crate::index::scalar::minhash_lsh::merge_segments(
+                self,
+                source_segments,
+                staged,
+                &refresh,
+            )
+            .await?
         } else if all_rtree {
             #[cfg(feature = "geo")]
             {
-                crate::index::scalar::rtree::merge_segments(self, source_segments, staged).await?
+                crate::index::scalar::rtree::merge_segments(self, source_segments, staged, &refresh)
+                    .await?
             }
             // Refused above, before the coverage work.
             #[cfg(not(feature = "geo"))]
             unreachable!("an RTree merge without `geo` returns before this point")
         } else {
-            crate::index::scalar::btree::merge_segments(self, source_segments, staged).await?
+            crate::index::scalar::btree::merge_segments(self, source_segments, staged, &refresh)
+                .await?
         };
-        if !all_ngram && !all_json_ngram && !all_fmindex {
-            merged_segment.dataset_version = merged_dataset_version;
-        }
         if !source_ids.contains(&merged_segment.uuid) {
             super::fts_covering::record_population(&mut merged_segment, self);
-            record_written_coverage(self, &merged_segment).await?;
+            // A new scalar file represents this snapshot. Staged publication
+            // can use the build receipt to follow later deferred compactions.
+            super::provenance::record_built_coverage(self, &merged_segment).await?;
         }
         Ok((merged_segment, built_from_rows))
     }
@@ -1371,7 +1429,7 @@ pub(in crate::index) async fn decide_segment_commit(
         .into_iter()
         .map(|segment| segment.into_metadata(index_name))
         .collect();
-    let segments = replay_staged_segments(dataset, segments)
+    let segments = replay_staged_segments(dataset, segments, StagedCoverageMode::Commit)
         .await?
         .into_iter()
         .map(IntoIndexSegment::into_index_segment)
