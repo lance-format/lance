@@ -1771,7 +1771,27 @@ async fn find_registered_v0_sources(
     Ok(None)
 }
 
-/// Optimize opens registered sources in the planned snapshot. Its listing
+/// A task serializes the creation time at manifest precision. A writer's
+/// cached listing may still carry the sub-millisecond timestamp. All other
+/// metadata, including the raw coverage bitmap, must match the snapshot.
+fn same_optimize_source_metadata(stored: &IndexMetadata, source: &IndexMetadata) -> bool {
+    if stored.uuid != source.uuid {
+        return false;
+    }
+    if stored.created_at == source.created_at {
+        return stored == source;
+    }
+    if stored.created_at.map(|time| time.timestamp_millis())
+        != source.created_at.map(|time| time.timestamp_millis())
+    {
+        return false;
+    }
+    let mut source = source.clone();
+    source.created_at = stored.created_at;
+    stored == &source
+}
+
+/// Optimize opens committed sources in the planned snapshot. Its listing
 /// supplies their bounds, including FRI remapping and coverage whose build
 /// snapshot has been cleaned up. Other inputs need independent evidence.
 pub(super) async fn normalize_optimize_source_coverage(
@@ -1779,12 +1799,18 @@ pub(super) async fn normalize_optimize_source_coverage(
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
     let listing = load_all_indices(dataset).await?;
-    for segment in segments
-        .iter_mut()
-        .filter(|segment| !listing.contains(segment))
-    {
-        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
-        withdraw_unverified_coverage(segment, &unverified);
+    for segment in segments {
+        let in_listing = if dataset.staged_indices.is_none() {
+            listing
+                .iter()
+                .any(|stored| same_optimize_source_metadata(stored, segment))
+        } else {
+            listing.contains(segment)
+        };
+        if !in_listing {
+            let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
+            withdraw_unverified_coverage(segment, &unverified);
+        }
     }
     Ok(())
 }

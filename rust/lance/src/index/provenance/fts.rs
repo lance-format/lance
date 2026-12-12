@@ -21,7 +21,7 @@ use crate::index::scalar::inverted::{FtsDocumentProofBudget, prove_fts_document_
 use crate::index::segment::{index_is_usable, segment_has_inverted_details};
 use crate::{Dataset, Result};
 
-use super::{read_index_publication, same_physical_segment};
+use super::{read_index_publication, same_optimize_source_metadata, same_physical_segment};
 
 fn is_plain_address_fts(index: &IndexMetadata) -> bool {
     index.covering_fields.is_empty()
@@ -73,15 +73,16 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
         return Ok(None);
     }
     let stored = load_all_indices(dataset).await?;
+    let mut committed_group = stored.iter().filter(|index| index.name == reference.name);
     if stored
         .iter()
         .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
-        || stored
-            .iter()
-            .filter(|index| index.name == reference.name)
-            .count()
-            != segments.len()
-        || segments.iter().any(|index| !stored.contains(index))
+        || committed_group.clone().count() != segments.len()
+        || !committed_group.all(|stored| {
+            segments
+                .iter()
+                .any(|source| same_optimize_source_metadata(stored, source))
+        })
     {
         return Ok(None);
     }

@@ -16,6 +16,7 @@ use arrow_array::{
     ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use chrono::DateTime;
 use lance_core::utils::address::RowAddress;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -52,7 +53,7 @@ use crate::dataset::{
     UpdateBuilder, WhenMatched, WhenNotMatched, WriteDestination, WriteParams,
 };
 use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
-use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
+use crate::index::optimize::{OptimizeIndexTask, commit_optimize_indices, plan_optimize_indices};
 use crate::index::vector::VectorIndexParams;
 use crate::index::{CreateIndexBuilder, DatasetIndexExt, loading::DatasetIndexInternalExt};
 use crate::io::exec::filtered_read::FilteredReadExec;
@@ -5649,6 +5650,137 @@ async fn test_optimize_preserves_fts_overlay_masking(
         assert!(fts_ids_matching(&dataset, "pear").await.is_empty());
         assert_eq!(fts_ids_matching(&dataset, "watermelon").await, vec![7]);
     }
+}
+
+#[tokio::test]
+async fn test_fts_overlay_append_round_trips_optimize_task() {
+    const URI: &str = "shared-memory://fts-overlay-append-task/";
+    let batch = record_batch!(
+        ("id", Int32, [0, 1]),
+        ("text", Utf8, ["apple banana", "banana mango"])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        URI,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut source = CreateIndexBuilder::new(
+        &mut dataset,
+        &["text"],
+        IndexType::Inverted,
+        &InvertedIndexParams::default(),
+    )
+    .name("text_idx".to_string())
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    let source_uuid = source.uuid;
+    // The writer caches this exact timestamp. The task's protobuf rounds it
+    // to milliseconds even when a worker uses the same session.
+    let created_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+    source.created_at = Some(created_at);
+    let transaction = Transaction::new(
+        dataset.version_id(),
+        Operation::CreateIndex {
+            new_indices: vec![source],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    let mut overlay = dataset
+        .get_fragment(0)
+        .unwrap()
+        .write_overlay(&dataset.schema().project_by_ids(&[1], true))
+        .await
+        .unwrap();
+    let batch = record_batch!(
+        (
+            "_rowaddr",
+            UInt64,
+            [u64::from(RowAddress::new_from_parts(0, 0))]
+        ),
+        ("text", Utf8, ["cherry mango"])
+    )
+    .unwrap();
+    overlay.write_batch(&batch).await.unwrap();
+    let transaction = Transaction::new(
+        dataset.version_id(),
+        Operation::DataOverlay {
+            groups: vec![overlay.finish().await.unwrap().unwrap()],
+        },
+        None,
+    );
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    let options = OptimizeOptions::append();
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    let [task] = plan.tasks.as_slice() else {
+        panic!("expected one overlay-only append task");
+    };
+    assert_eq!(task.fragments, vec![0]);
+    assert_eq!(task.old_segments.len(), 1);
+    let cached_source = &task.old_segments[0];
+    assert_eq!(cached_source.uuid, source_uuid);
+    assert_eq!(cached_source.created_at, Some(created_at));
+    assert_eq!(
+        cached_source.fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
+    );
+    let task: OptimizeIndexTask =
+        serde_json::from_str(&serde_json::to_string(task).unwrap()).unwrap();
+    let serialized_source = &task.old_segments[0];
+    assert_ne!(serialized_source.created_at, cached_source.created_at);
+    let mut expected = cached_source.clone();
+    expected.created_at = DateTime::from_timestamp_millis(created_at.timestamp_millis());
+    assert_eq!(serialized_source, &expected);
+
+    let built = task.execute(&dataset).await.unwrap().unwrap();
+    assert_eq!(built.read_version, plan.read_version);
+    assert_eq!(built.replaces, vec![source_uuid]);
+    assert_eq!(built.segment.dataset_version, plan.read_version);
+    assert_eq!(
+        built.segment.fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
+    );
+    let output_uuid = built.segment.uuid;
+    let [merge] = plan.merges.as_slice() else {
+        panic!("expected one append merge");
+    };
+    let merged = merge.execute(&dataset, &[built]).await.unwrap().unwrap();
+    commit_optimize_indices(&mut dataset, vec![merged], &options)
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(URI).await.unwrap();
+    let indices = reopened.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(indices.len(), 1);
+    assert_eq!(indices[0].uuid, output_uuid);
+    assert_eq!(fts_ids_matching(&reopened, "banana").await, vec![1]);
+    let mut scan = reopened.scan();
+    scan.full_text_search(FullTextSearchQuery::new("mango".to_owned()))
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .fast_search();
+    let mut ids = ids_from_batches(&[scan.try_into_batch().await.unwrap()]);
+    ids.sort_unstable();
+    assert_eq!(ids, vec![0, 1]);
 }
 
 /// Vector (IVF): after an overlay moves a row's vector and the index is optimized, the ANN must
