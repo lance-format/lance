@@ -123,23 +123,6 @@ impl TencentStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for TencentStoreProvider {
-    fn bound_credential_filter(&self) -> Option<fn(&str) -> bool> {
-        Some(|key| Self.is_credential_option(key))
-    }
-
-    fn is_credential_option(&self, key: &str) -> bool {
-        matches!(
-            key,
-            "secret_id"
-                | "cos_secret_id"
-                | "secret_key"
-                | "cos_secret_key"
-                | "token"
-                | "security_token"
-                | "cos_security_token"
-        )
-    }
-
     fn calculate_object_store_prefix(
         &self,
         url: &Url,
@@ -195,8 +178,7 @@ impl ObjectStoreProvider for TencentStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
-            cache_binding: None,
-            unbound_route: params.unbound_route("endpoint"),
+            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
             has_explicit_block_size: params.block_size.is_some(),

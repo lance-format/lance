@@ -272,10 +272,10 @@ async fn record_successful_commit(
         .metadata_cache
         .insert_with_key(&manifest_key, cached_manifest.clone())
         .await;
-    dataset.state.session.record_cached_manifest_version(
-        &object_store.dataset_cache_key(&dataset.state.uri),
-        location.version,
-    );
+    dataset
+        .state
+        .session
+        .record_cached_manifest_version(&dataset.state.uri, location.version);
     // Leave unreadable timestamps to the manifest reader. The decoder must be
     // able to narrow the stored u64 and reconstruct the timestamp.
     let cached_indices = if !indices.is_empty()

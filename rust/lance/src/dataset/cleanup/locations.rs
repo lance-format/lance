@@ -174,15 +174,6 @@ impl<'a> CleanupTask<'a> {
         if manifest.base_paths.is_empty() {
             return Ok(references);
         }
-        if let Some(changes) = &self.storage_changes {
-            for base in manifest.base_paths.values() {
-                changes.verify_base(
-                    &registry,
-                    base,
-                    self.dataset.table_view().retention_base_grant(base)?,
-                )?;
-            }
-        }
         let data_files = || {
             manifest
                 .fragments
@@ -256,12 +247,9 @@ impl<'a> CleanupTask<'a> {
                     );
                 }
             } else {
-                let view = self.dataset.table_view();
-                let options = view
-                    .bound_base_store_params(base)?
-                    .and_then(|p| p.storage_options());
+                let params = self.dataset.store_params_for_base(Some(base));
                 let prefix = registry
-                    .calculate_object_store_prefix(&base.path, options)
+                    .calculate_object_store_prefix(&base.path, params.storage_options())
                     .ok();
                 let may_share_store = prefix.as_ref() == Some(&store.store_prefix)
                     || (retained
@@ -380,24 +368,19 @@ impl<'a> CleanupTask<'a> {
         // A source on main may be recorded as `main`, as the Java binding does.
         let branch = normalize_branch(own.branch.as_deref());
         let registry = self.dataset.session.store_registry();
-        let view = self.dataset.table_view();
         let names_this_dataset = |base: &BasePath| {
             // A registration can take the id and path of a branch's root, so
             // only a base listed here unchanged was copied from this dataset.
             let by_lineage = base.is_dataset_root
                 && normalize_branch(base.name.as_deref()) == branch
                 && own.base_paths.get(&base.id) != Some(base);
-            // A branch can also name a path outside the current read grants.
-            let options = view
-                .bound_base_store_params(base)
-                .ok()
-                .flatten()
-                .and_then(|p| p.storage_options());
+            // `base_<id>.account_name` overrides the dataset account.
+            let base_params = self.dataset.store_params_for_base(Some(base));
             by_lineage
                 || may_be_same_location(
                     &registry,
                     &self.dataset.table_state.object_store,
-                    options,
+                    base_params.storage_options(),
                     &base.path,
                     &self.dataset.table_state.base,
                 )

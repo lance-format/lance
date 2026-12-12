@@ -203,7 +203,6 @@ public class OpenDatasetBuilder {
     // Call describe_table to get location and storage options
     DescribeTableRequest request = new DescribeTableRequest();
     request.setId(tableId);
-    request.setVendCredentials(true);
     // Do not set the dataset version here. Some namespace implementations only support describing
     // the latest table metadata; the requested version is applied when opening the dataset below.
 
@@ -251,7 +250,6 @@ public class OpenDatasetBuilder {
         session,
         namespaceClient,
         tableId,
-        Boolean.TRUE.equals(namespaceClientManagedVersioning),
-        Dataset.namespaceOverrideKeys(options.getStorageOptions(), namespaceStorageOptions));
+        Boolean.TRUE.equals(namespaceClientManagedVersioning));
   }
 }

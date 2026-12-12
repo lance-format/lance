@@ -131,9 +131,7 @@ impl TableState {
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Self {
-        let index_cache = session
-            .index_cache()
-            .with_key_prefix(&object_store.dataset_cache_key(&uri));
+        let index_cache = session.index_cache().with_key_prefix(&uri);
         Self {
             object_store,
             base,
@@ -159,23 +157,12 @@ impl TableState {
         }
     }
 
-    /// Index cache bound to this store and dataset URI.
-    #[doc(hidden)]
-    pub fn index_cache(&self) -> &LanceCache {
-        &self.index_cache
-    }
-
     /// Replace the session associated with the runtime bindings.
     pub fn set_session(&mut self, session: Arc<TableSession>) {
-        let cache_key = self.object_store.dataset_cache_key(&self.uri);
-        self.index_cache = session.index_cache().with_key_prefix(&cache_key);
-        self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&cache_key));
-        if Arc::ptr_eq(&self.session.store_registry(), &session.store_registry()) {
-            self.retain_memory_base_stores(|_| true);
-        } else {
-            self.clear_base_object_stores();
-        }
+        self.index_cache = session.index_cache().with_key_prefix(&self.uri);
+        self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
         self.session = session;
+        self.clear_base_object_stores();
         self.clear_loaded_index_metadata();
     }
 
@@ -236,7 +223,7 @@ impl TableState {
 
     fn update_fragment_and_base_state(&mut self, current: &Manifest, new: &Arc<Manifest>) {
         if new.base_paths != current.base_paths {
-            self.retain_memory_base_stores(|_| true);
+            self.clear_base_object_stores();
         }
         self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
         self.snapshot_manifest = Some(Arc::downgrade(new));
@@ -537,7 +524,7 @@ impl<'a> TableView<'a> {
         location: ManifestLocation,
     ) -> Result<Table> {
         let branch = self.refs.location_for_branch(manifest.branch.as_deref())?;
-        let mut table = Table::checkout_manifest_with_read_options(
+        Table::checkout_manifest_with_read_options(
             self.state.object_store.clone(),
             branch.path,
             branch.uri,
@@ -550,11 +537,7 @@ impl<'a> TableView<'a> {
             self.state.base_store_params.clone(),
             self.state.allow_external_blob_outside_bases,
         )
-        .await?;
-        // This checkout uses the same session and grants. Reopening a native
-        // memory base with its read options could allocate an empty backend.
-        table.state.base_object_stores = self.state.base_object_stores.clone();
-        Ok(table)
+        .await
     }
 
     /// Resolve the requested snapshot. A matching manifest needs no replacement.
@@ -1330,11 +1313,7 @@ impl Table {
         refs.rebind(object_store.clone(), commit_handler.clone());
         let branch_identifier =
             Arc::new(refs.identifier_for_read(manifest.branch.as_deref()).await?);
-        let metadata_cache = Arc::new(
-            session
-                .metadata_cache()
-                .for_dataset(&object_store.dataset_cache_key(&uri)),
-        );
+        let metadata_cache = Arc::new(session.metadata_cache().for_dataset(&uri));
         let mut state = TableState::new(
             object_store,
             base_path,

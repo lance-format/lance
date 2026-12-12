@@ -12,7 +12,7 @@ use object_store::path::Path;
 
 use super::{WriteMode, WriteParams, WriteParamsWithSession};
 use crate::blob::{ExternalBaseCandidate, ExternalBaseResolver};
-use crate::{Table, TableSession, TableView, base::log_unregistered_base_scoped_options};
+use crate::{Table, TableSession, base::log_unregistered_base_scoped_options};
 
 /// Reserved base id that refers to the dataset's primary storage in
 /// [`WriteParams::target_bases`]. Real base ids are assigned starting from 1,
@@ -480,51 +480,4 @@ pub struct TargetBaseInfo {
     /// If true, /data will be added when creating file paths.
     /// If false, files will be written directly to base_dir.
     pub is_dataset_root: bool,
-}
-
-impl TargetBaseInfo {
-    /// Reuse the destination's live memory files only for implicit targets.
-    /// An explicit writer has already selected its backend using the exact,
-    /// base-scoped or shared options. A staged commit may supply its own grant.
-    #[doc(hidden)]
-    pub async fn bind_memory_stores(
-        targets: &mut [Self],
-        destination: Option<TableView<'_>>,
-        writer: Option<&WriteParams>,
-        inherited_defaults: bool,
-    ) -> Result<()> {
-        for target in targets {
-            if target.base_id == PRIMARY_BASE_ID || !target.object_store.is_ephemeral_memory() {
-                continue;
-            }
-            let mut store = target.object_store.clone();
-            if let Some(table) = &destination {
-                let base = table
-                    .manifest
-                    .base_paths
-                    .get(&target.base_id)
-                    .ok_or_else(|| {
-                        Error::invalid_input(format!(
-                            "Target base ID {} not found in destination",
-                            target.base_id
-                        ))
-                    })?;
-                let explicit = writer.is_some_and(|params| {
-                    params.store_params.is_some()
-                        || params
-                            .base_store_params
-                            .as_ref()
-                            .is_some_and(|bindings| bindings.contains_key(&base.path))
-                });
-                if !explicit {
-                    let initial = inherited_defaults
-                        .then(|| store.clone().scoped_to(&target.base_dir))
-                        .transpose()?;
-                    store = table.base_object_store(target.base_id, initial).await?;
-                }
-            }
-            target.object_store = store.scoped_to(&target.base_dir)?;
-        }
-        Ok(())
-    }
 }

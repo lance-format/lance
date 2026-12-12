@@ -106,22 +106,6 @@ impl OssStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for OssStoreProvider {
-    fn bound_credential_filter(&self) -> Option<fn(&str) -> bool> {
-        Some(|key| Self.is_credential_option(key))
-    }
-
-    fn is_credential_option(&self, key: &str) -> bool {
-        matches!(
-            key,
-            "access_key_id"
-                | "oss_access_key_id"
-                | "access_key_secret"
-                | "oss_secret_access_key"
-                | "security_token"
-                | "oss_security_token"
-        )
-    }
-
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
@@ -164,8 +148,7 @@ impl ObjectStoreProvider for OssStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
-            cache_binding: None,
-            unbound_route: params.unbound_route("endpoint"),
+            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
             has_explicit_block_size: params.block_size.is_some(),
@@ -287,27 +270,6 @@ mod tests {
                 ]),
             },
         )));
-
-        use crate::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
-        let registry = Arc::new(ObjectStoreRegistry::default());
-        let params = ObjectStoreParams {
-            storage_options_accessor: Some(accessor.clone()),
-            ..Default::default()
-        };
-        let uri = "oss://bucket/path";
-        let (raw, path) = ObjectStore::from_uri_and_params(registry.clone(), uri, &params)
-            .await
-            .unwrap();
-        assert!(
-            raw.scoped_to(&path)
-                .unwrap_err()
-                .to_string()
-                .contains("endpoint can change")
-        );
-        let (bound, _) = ObjectStore::from_uri_and_params_for_table(registry, uri, &params)
-            .await
-            .unwrap();
-        bound.require_fixed_route().unwrap();
 
         let base_options = OssStoreProvider::base_oss_options(
             &Url::parse("oss://bucket/path").unwrap(),

@@ -35,8 +35,7 @@ impl MemoryStoreProvider {
             local_dir_operations: None,
             directory_store: None,
             table_scope: None,
-            cache_binding: None,
-            unbound_route: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme: String::from("memory"),
             block_size,
@@ -61,19 +60,8 @@ impl MemoryStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for MemoryStoreProvider {
-    fn empty_options_are_default(&self) -> bool {
-        // An accessor can carry only a base grant's origin. A cache miss
-        // here would allocate a different set of files for a fresh reader.
-        true
-    }
-
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
-        let mut store =
-            self.new_store_with_backend(&base_path, params, Arc::new(InMemory::new()))?;
-        // Each allocation owns a different set of objects, even if its URI
-        // and all non-credential options match a previous allocation.
-        store.cache_binding = Some(uuid::Uuid::new_v4());
-        Ok(store)
+        self.new_store_with_backend(&base_path, params, Arc::new(InMemory::new()))
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {

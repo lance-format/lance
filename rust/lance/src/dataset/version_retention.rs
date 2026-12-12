@@ -14,9 +14,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_io::object_store::ObjectStore;
-use lance_table::io::commit::{
-    ManifestLocation, RetentionStorageChanges, VersionTag, read_version_hint,
-};
+use lance_table::io::commit::{ManifestLocation, VersionTag, read_version_hint};
 use object_store::path::Path;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -46,7 +44,6 @@ async fn local_manifest_id(store: &ObjectStore, path: &Path) -> Result<Option<Lo
 /// A table-wide inventory, shared by every branch in one maintenance operation.
 #[derive(Default)]
 pub(super) struct RetentionTags {
-    pub(super) storage_changes: Option<std::sync::Arc<RetentionStorageChanges>>,
     by_branch: HashMap<String, HashSet<(String, u64)>>,
     manifests: HashMap<String, HashMap<Path, ManifestLocation>>,
     manifest_keys: HashSet<String>,
@@ -73,21 +70,14 @@ impl RetentionTags {
             .table_state
             .commit_handler
             .resolve_version_tags(
-                &lance_table::io::commit::RetentionStorage {
-                    table_uri: &root.uri,
-                    store: &dataset.table_state.object_store,
-                    registry: &dataset.session().store_registry(),
-                    params: dataset.table_state.store_params.as_deref(),
-                    bases: &dataset.manifest.base_paths,
-                    base_grant: &|base| dataset.table_view().retention_base_grant(base),
-                },
+                &root.uri,
+                &dataset.table_state.object_store,
+                &dataset.session().store_registry(),
+                dataset.table_state.store_params.as_deref(),
                 storage,
             )
             .await?;
-        let mut inventory =
-            Self::from_tags(&dataset.table_state.object_store, resolved.tags).await?;
-        inventory.storage_changes = resolved.storage_changes;
-        Ok(inventory)
+        Self::from_tags(&dataset.table_state.object_store, resolved).await
     }
 
     async fn from_tags(store: &ObjectStore, resolved: Vec<VersionTag>) -> Result<Self> {

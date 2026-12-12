@@ -314,10 +314,6 @@ impl GcsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for GcsStoreProvider {
-    fn is_credential_option(&self, key: &str) -> bool {
-        key == "google_storage_token"
-    }
-
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let mut storage_options =
@@ -389,8 +385,7 @@ impl ObjectStoreProvider for GcsStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
-            cache_binding: None,
-            unbound_route: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme: String::from("gs"),
             block_size,

@@ -343,12 +343,7 @@ impl HuggingfaceStoreProvider {
             local_dir_operations: None,
             directory_store: None,
             table_scope: None,
-            cache_binding: None,
-            unbound_route: params.unbound_route(if hf_revision_can_change {
-                "revision"
-            } else {
-                "root"
-            }),
+            hf_revision_can_change,
             local_fsync: false,
             block_size,
             has_explicit_block_size: params.block_size.is_some(),
@@ -397,14 +392,6 @@ impl HuggingfaceStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for HuggingfaceStoreProvider {
-    fn bound_credential_filter(&self) -> Option<fn(&str) -> bool> {
-        Some(|key| Self.is_credential_option(key))
-    }
-
-    fn is_credential_option(&self, key: &str) -> bool {
-        matches!(key, "hf_token" | "token")
-    }
-
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         self.new_store_impl(base_path, params, None, false).await
     }
@@ -1627,9 +1614,7 @@ mod tests {
 
         assert_eq!(store.store_prefix, "hf$datasets@acme/repo@pinned");
         let payload = Path::from("payload.bin");
-        let store = Arc::new(store);
-        let error = store.clone().scoped_to(&payload).unwrap_err();
-        assert!(error.to_string().contains("root can change"), "{error}");
+        let store = Arc::new(store).scoped_to(&payload).unwrap();
         assert_eq!(
             store.read_one_all(&payload).await.unwrap(),
             Bytes::from_static(b"pinned")

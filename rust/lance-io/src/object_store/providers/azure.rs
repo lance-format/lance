@@ -318,8 +318,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
-            cache_binding: None,
-            unbound_route: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme,
             block_size,
@@ -347,43 +346,35 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
         Self::calculate_object_store_prefix_with_env(url, storage_options, &ENV_OPTIONS.0)
     }
 
-    fn is_credential_option(&self, key: &str) -> bool {
-        matches!(
-            key.to_ascii_lowercase().parse::<AzureConfigKey>(),
-            Ok(AzureConfigKey::AccessKey
-                | AzureConfigKey::SasKey
-                | AzureConfigKey::Token
-                | AzureConfigKey::ClientSecret)
-        )
-    }
-
-    fn storage_option_preserves_route(
+    fn storage_routes_match(
         &self,
-        url: &Url,
         opened: &HashMap<String, String>,
-        key: &str,
-        value: Option<&str>,
+        current: &HashMap<String, String>,
     ) -> bool {
-        match key.to_ascii_lowercase().parse::<AzureConfigKey>() {
-            Ok(kind @ (AzureConfigKey::Endpoint | AzureConfigKey::AccountName))
-                if !opened.get("use_opendal").is_some_and(|v| str_is_truthy(v)) =>
-            {
-                let Some(value) = value else { return false };
-                let options = StorageOptions(opened.clone()).as_azure_options();
-                match options.get(&kind) {
-                    Some(opened_value) => opened_value == value,
-                    // With this URI form the bound store prefix verifies the ambient account.
-                    None => {
-                        kind == AzureConfigKey::AccountName
-                            && !url.authority().contains('@')
-                            && StorageOptions::find_configured_storage_account(&ENV_OPTIONS.0)
-                                .as_deref()
-                                == Some(value)
-                    }
-                }
-            }
-            _ => self.is_credential_option(key),
+        let opendal = |options: &HashMap<String, String>| {
+            options.get("use_opendal").is_some_and(|v| str_is_truthy(v))
+        };
+        if opendal(opened) != opendal(current) {
+            return false;
         }
+        if opendal(opened) {
+            // OpenDAL gives literal keys precedence over Azure aliases.
+            let opened = Self::normalize_opendal_azure_options(opened);
+            let current = Self::normalize_opendal_azure_options(current);
+            return ["endpoint", "account_name"]
+                .iter()
+                .all(|&key| opened.get(key) == current.get(key));
+        }
+        let opened = StorageOptions(opened.clone()).as_azure_options();
+        let current = StorageOptions(current.clone()).as_azure_options();
+        [
+            AzureConfigKey::Endpoint,
+            AzureConfigKey::AccountName,
+            AzureConfigKey::UseEmulator,
+            AzureConfigKey::UseFabricEndpoint,
+        ]
+        .iter()
+        .all(|key| opened.get(key) == current.get(key))
     }
 }
 

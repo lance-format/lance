@@ -15,7 +15,7 @@ use lance_core::utils::tracing::{
 };
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use log::warn;
 use object_store::ObjectMeta;
 use object_store::ObjectStoreExt;
@@ -29,8 +29,8 @@ use super::{
 };
 use crate::format::{IndexMetadata, Manifest, Transaction};
 use crate::io::commit::{
-    CommitError, CommitHandler, PredecessorIdentity, RetentionInventory, RetentionStorage,
-    VersionTag, default_list_manifest_locations, default_list_manifest_locations_since,
+    CommitError, CommitHandler, PredecessorIdentity, VersionTag, default_list_manifest_locations,
+    default_list_manifest_locations_since,
 };
 
 /// Copy `staging_path` to the canonical manifest path for `version`, point
@@ -163,22 +163,16 @@ pub enum Reservation {
 
 #[async_trait]
 pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
-    /// Whether a table must keep this store bound for version retention.
-    #[doc(hidden)]
-    fn manages_version_tags(&self) -> bool {
-        false
-    }
-
     /// Resolve retention roots for [`CommitHandler::resolve_version_tags`].
     async fn resolve_version_tags(
         &self,
-        _storage: &RetentionStorage<'_>,
+        _table_uri: &str,
+        _object_store: &ObjectStore,
+        _registry: &ObjectStoreRegistry,
+        _store_params: Option<&ObjectStoreParams>,
         storage_tags: Vec<VersionTag>,
-    ) -> Result<RetentionInventory> {
-        Ok(RetentionInventory {
-            tags: storage_tags,
-            storage_changes: None,
-        })
+    ) -> Result<Vec<VersionTag>> {
+        Ok(storage_tags)
     }
 
     /// Get the manifest path for a given base_uri and version
@@ -833,17 +827,22 @@ impl ExternalManifestCommitHandler {
 
 #[async_trait]
 impl CommitHandler for ExternalManifestCommitHandler {
-    fn manages_version_tags(&self) -> bool {
-        self.external_manifest_store.manages_version_tags()
-    }
-
     async fn resolve_version_tags(
         &self,
-        storage: &RetentionStorage<'_>,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
         storage_tags: Vec<VersionTag>,
-    ) -> Result<RetentionInventory> {
+    ) -> Result<Vec<VersionTag>> {
         self.external_manifest_store
-            .resolve_version_tags(storage, storage_tags)
+            .resolve_version_tags(
+                table_uri,
+                object_store,
+                registry,
+                store_params,
+                storage_tags,
+            )
             .await
     }
 

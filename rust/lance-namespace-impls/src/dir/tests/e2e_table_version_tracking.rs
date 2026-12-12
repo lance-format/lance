@@ -738,30 +738,6 @@ async fn managed_cleanup_reads_tags_before_cascading() {
     let mut main = Dataset::write_into_namespace(batch(1), catalog.clone(), id.clone(), None)
         .await
         .unwrap();
-    let handler = Arc::new(lance_table::io::commit::ConditionalPutCommitHandler);
-    let open = DatasetBuilder::from_namespace(catalog.clone(), id.clone())
-        .await
-        .unwrap()
-        .with_read_params(lance::dataset::ReadParams {
-            commit_handler: Some(handler.clone()),
-            ..Default::default()
-        })
-        .load()
-        .await;
-    let rebound = main
-        .reconfigure(lance::dataset::DatasetRuntimeConfig {
-            commit_handler: Some(handler),
-            ..Default::default()
-        })
-        .await;
-    for result in [open, rebound] {
-        let error = result.unwrap_err();
-        assert!(
-            matches!(error, lance_core::Error::InvalidInput { .. }),
-            "{error}"
-        );
-        assert!(error.to_string().contains("managed"), "{error}");
-    }
     main.append(batch(2), None).await.unwrap();
     let mut dev = main.create_branch("dev", 1, None).await.unwrap();
     dev.append(batch(7), None).await.unwrap();

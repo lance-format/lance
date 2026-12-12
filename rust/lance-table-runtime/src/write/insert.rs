@@ -11,7 +11,7 @@ use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::tracing::{DATASET_WRITING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result, is_system_column};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
 use lance_table::format::Fragment;
@@ -58,7 +58,6 @@ pub struct InsertBuilder<'a> {
     disable_dictionary_split: bool,
     observed: bool,
     default_session: Option<Arc<TableSession>>,
-    default_store_params: Option<&'a ObjectStoreParams>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     lifecycle_hook: Option<Arc<dyn CommitLifecycleHook>>,
@@ -76,7 +75,6 @@ impl<'a> InsertBuilder<'a> {
             disable_dictionary_split: false,
             observed: true,
             default_session: None,
-            default_store_params: None,
             seed_hook: None,
             index_hook: None,
             lifecycle_hook: None,
@@ -119,13 +117,6 @@ impl<'a> InsertBuilder<'a> {
     #[doc(hidden)]
     pub fn with_default_session(mut self, session: Arc<TableSession>) -> Self {
         self.default_session = Some(session);
-        self
-    }
-
-    /// Keep inherited connection defaults distinct from an explicit writer override.
-    #[doc(hidden)]
-    pub fn with_default_store_params(mut self, params: &'a ObjectStoreParams) -> Self {
-        self.default_store_params = Some(params);
         self
     }
 
@@ -305,23 +296,6 @@ impl<'a> InsertBuilder<'a> {
         .await;
         match result {
             Ok(table) => {
-                // A weak registry entry cannot keep an in-memory base alive.
-                // Retain its scoped store without copying writer credentials.
-                for target in context.target_bases.iter().flatten() {
-                    if target.object_store.is_ephemeral_memory()
-                        && let Some(base) = table.manifest.base_paths.get(&target.base_id)
-                    {
-                        table
-                            .state
-                            .base_object_stores
-                            .lock()
-                            .unwrap()
-                            .entry(base.path.clone())
-                            .or_insert_with(|| {
-                                Arc::new(tokio::sync::OnceCell::from(target.object_store.clone()))
-                            });
-                    }
-                }
                 stage.complete();
                 Ok(table)
             }
@@ -403,19 +377,8 @@ impl<'a> InsertBuilder<'a> {
             reject_staged_non_reusable_create(&context)?;
         }
 
-        let destination = context.dest.table();
-        let existing_base_paths = destination.map(|ds| &ds.manifest.base_paths);
-        // Resolve targets in the destination's registry when the writer did
-        // not supply a session. A fresh registry owns different memory files.
-        if let Some(table) = destination
-            && context.params.session.is_none()
-            && (context.params.target_bases.is_some()
-                || context.params.target_base_names_or_paths.is_some()
-                || context.params.target_all_bases.is_some())
-        {
-            context.params.session = Some(table.session());
-        }
-        let mut target_base_info = validate_and_resolve_target_bases_with_primary(
+        let existing_base_paths = context.dest.table().map(|ds| &ds.manifest.base_paths);
+        let target_base_info = validate_and_resolve_target_bases_with_primary(
             &mut context.params,
             existing_base_paths,
             &context.object_store,
@@ -423,18 +386,6 @@ impl<'a> InsertBuilder<'a> {
             &context.dest.uri(),
         )
         .await?;
-
-        if let Some(targets) = &mut target_base_info {
-            // Inherited connection defaults must not replace an existing
-            // memory store. Only the caller's own options select a new one.
-            TargetBaseInfo::bind_memory_stores(
-                targets,
-                destination.map(Table::view),
-                self.params,
-                self.default_store_params.is_some(),
-            )
-            .await?;
-        }
 
         if self.preassigned_data_file_name.is_some() && target_base_info.is_some() {
             return Err(Error::invalid_input(
@@ -651,9 +602,6 @@ impl<'a> InsertBuilder<'a> {
 
     async fn resolve_context(&self) -> Result<WriteContext<'a>> {
         let mut params = self.params.cloned().unwrap_or_default();
-        if params.store_params.is_none() {
-            params.store_params = self.default_store_params.cloned();
-        }
         if let Some(cb) = self.write_progress.clone() {
             params.write_progress = Some(cb);
         }

@@ -566,5 +566,5 @@ async fn record_new_dataset_commit(
     metadata_cache
         .insert_with_key(&manifest_key, Arc::new(manifest.clone()))
         .await;
-    session.record_cached_manifest_version(&object_store.dataset_cache_key(uri), location.version);
+    session.record_cached_manifest_version(uri, location.version);
 }

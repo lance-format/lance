@@ -18,69 +18,6 @@ from lance import DatasetBasePath
 from lance.fragment import write_fragments
 
 
-@pytest.mark.parametrize("batch", [False, True], ids=["transaction", "batch"])
-@pytest.mark.parametrize("case", ["unused", "matching_grant", "prior_merge"])
-def test_staged_write_retains_inherited_memory_store(batch, case):
-    options = {"primary_option": "value"}
-    dataset = lance.write_dataset(
-        pa.table({"id": [1, 2]}),
-        "memory:///primary",
-        session=lance.Session(),
-        storage_options=options,
-        initial_bases=[DatasetBasePath("memory:///secondary", name="secondary", id=1)],
-        max_rows_per_file=1,
-    )
-    if case == "prior_merge":
-        (
-            dataset.merge_insert("id")
-            .when_not_matched_insert_all()
-            .target_bases(["secondary"])
-            .execute(pa.table({"id": [3]}))
-        )
-    transaction = write_fragments(
-        pa.table({"id": [4, 5]}),
-        dataset,
-        session=dataset.session() if case == "matching_grant" else None,
-        target_bases=["secondary"],
-        return_transaction=True,
-    )
-    grants = {"memory:///secondary": options} if case == "matching_grant" else None
-    if batch:
-        committed = lance.LanceDataset.commit_batch(
-            dataset, [transaction], base_store_params=grants
-        )["dataset"]
-    else:
-        committed = lance.LanceDataset.commit(
-            dataset, transaction, base_store_params=grants
-        )
-    expected = [1, 2, 3, 4, 5] if case == "prior_merge" else [1, 2, 4, 5]
-    assert committed.to_table()["id"].to_pylist() == expected
-
-
-@pytest.mark.parametrize("initial_target", [None, ["secondary"]])
-def test_merge_insert_uses_registered_memory_store(initial_target):
-    session = lance.Session()
-    dataset = lance.write_dataset(
-        pa.table({"id": [1, 2]}),
-        "memory:///primary",
-        session=session,
-        initial_bases=[DatasetBasePath("memory:///secondary", name="secondary", id=1)],
-        target_bases=initial_target,
-        max_rows_per_file=1,
-    )
-    (
-        dataset.merge_insert("id")
-        .when_not_matched_insert_all()
-        .target_bases(["secondary"])
-        .execute(pa.table({"id": [3, 4]}))
-    )
-    reopened = lance.dataset(
-        dataset.uri, session=session, base_store_params={"memory:///secondary": {}}
-    )
-    assert sorted(reopened.to_table()["id"].to_pylist()) == [1, 2, 3, 4]
-    assert sorted(dataset.to_table()["id"].to_pylist()) == [1, 2, 3, 4]
-
-
 class TestMultiBase:
     """Test multi-base dataset functionality with local file system."""
 

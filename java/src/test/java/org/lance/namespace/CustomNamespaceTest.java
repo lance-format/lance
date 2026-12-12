@@ -15,22 +15,15 @@ package org.lance.namespace;
 
 import org.lance.Dataset;
 import org.lance.LockManager;
-import org.lance.ReadOptions;
-import org.lance.WriteParams;
-import org.lance.cleanup.CleanupPolicy;
 import org.lance.namespace.model.CreateTableRequest;
 import org.lance.namespace.model.CreateTableVersionRequest;
 import org.lance.namespace.model.CreateTableVersionResponse;
-import org.lance.namespace.model.DescribeTableRequest;
-import org.lance.namespace.model.DescribeTableResponse;
 
-import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
@@ -39,7 +32,6 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -55,81 +47,6 @@ public class CustomNamespaceTest extends DirectoryNamespaceTest {
   @Override
   protected LanceNamespace wrapNamespace(DirectoryNamespace inner) {
     return new CustomNamespace(inner);
-  }
-
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void testManagedMaintenanceStorageOptions(boolean ignore, @TempDir Path root) throws Exception {
-    try (DirectoryNamespace inner = createManagedVersioningNamespace(root)) {
-      List<String> id = List.of("routing");
-      byte[] data = createTestTableData();
-      inner.createTable(new CreateTableRequest().id(id), data);
-      AtomicReference<Map<String, String>> vended =
-          new AtomicReference<>(Map.of("test_route", "catalog"));
-      AtomicReference<Boolean> lastRequest = new AtomicReference<>();
-      LanceNamespace catalog =
-          new CustomNamespace(inner) {
-            @Override
-            public DescribeTableResponse describeTable(DescribeTableRequest request) {
-              lastRequest.set(request.getVendCredentials());
-              return super.describeTable(request).storageOptions(vended.get());
-            }
-          };
-      CleanupPolicy policy = CleanupPolicy.builder().build();
-      try (Dataset opened =
-              Dataset.open()
-                  .allocator(allocator)
-                  .namespaceClient(catalog)
-                  .tableId(id)
-                  .readOptions(new ReadOptions.Builder().setStorageOptions(vended.get()).build())
-                  .build();
-          ArrowStreamReader reader =
-              new ArrowStreamReader(new ByteArrayInputStream(data), allocator);
-          Dataset written =
-              Dataset.write()
-                  .allocator(allocator)
-                  .namespaceClient(catalog)
-                  .tableId(id)
-                  .mode(WriteParams.WriteMode.APPEND)
-                  .reader(reader)
-                  .ignoreNamespaceStorageOptions(ignore)
-                  .execute()) {
-        assertEquals(!ignore, lastRequest.get());
-        vended.set(Map.of());
-        opened.cleanup(policy).explain();
-        assertEquals(Boolean.TRUE, lastRequest.get());
-        if (ignore) {
-          written.cleanup(policy).explain();
-        } else {
-          RuntimeException error =
-              assertThrows(RuntimeException.class, () -> written.cleanup(policy).explain());
-          assertTrue(error.getMessage().contains("reopen the table"));
-        }
-        assertEquals(!ignore, lastRequest.get());
-      }
-    }
-  }
-
-  @Test
-  void testManagedSchemaOnlyWrite(@TempDir Path root) throws Exception {
-    try (DirectoryNamespace inner = createManagedVersioningNamespace(root);
-        ArrowStreamReader reader =
-            new ArrowStreamReader(new ByteArrayInputStream(createTestTableData()), allocator)) {
-      List<String> id = List.of("empty");
-      try (Dataset created =
-              Dataset.write()
-                  .allocator(allocator)
-                  .namespaceClient(inner)
-                  .tableId(id)
-                  .schema(reader.getVectorSchemaRoot().getSchema())
-                  .execute();
-          Dataset reopened =
-              Dataset.open().allocator(allocator).namespaceClient(inner).tableId(id).build()) {
-        assertEquals(0, reopened.countRows());
-        assertEquals(created.version(), reopened.version());
-        created.cleanup(CleanupPolicy.builder().build()).explain();
-      }
-    }
   }
 
   @Test

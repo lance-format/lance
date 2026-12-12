@@ -22,13 +22,12 @@
 //! terms of a lock. The trait [CommitLock] can be implemented as a simpler
 //! alternative to [CommitHandler].
 
-use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 
 use super::manifest::write_manifest;
 use bytes::{Bytes, BytesMut};
@@ -58,13 +57,12 @@ mod local_initial;
 pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
-use lance_io::object_store::storage_options::BaseGrantOrigin;
 use lance_io::object_store::{
     CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams, ObjectStoreRegistry,
 };
 use lance_io::traits::{WriteExt, Writer};
 
-use crate::format::{BasePath, IndexMetadata, Manifest, Transaction, is_detached_version};
+use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
 use lance_core::utils::tracing::{AUDIT_MODE_CREATE, AUDIT_TYPE_MANIFEST, TRACE_FILE_AUDIT};
 #[cfg(feature = "dynamodb")]
 use {
@@ -262,168 +260,6 @@ pub struct VersionTag {
     /// Catalog-selected manifest, including when stored outside the versions
     /// directory. Storage-backed detached tags have no catalog manifest.
     pub manifest: Option<ManifestLocation>,
-}
-
-/// Storage bindings of the open dataset used to verify its catalog retention roots.
-pub struct RetentionStorage<'a> {
-    /// Root table URI, including when maintenance starts on a branch.
-    pub table_uri: &'a str,
-    /// Store that serves the open snapshot.
-    pub store: &'a ObjectStore,
-    /// Registry that resolves primary and registered base providers.
-    pub registry: &'a ObjectStoreRegistry,
-    /// Parameters bound to the open store.
-    pub params: Option<&'a ObjectStoreParams>,
-    /// Registered bases in the open manifest.
-    pub bases: &'a HashMap<u32, BasePath>,
-    /// Select the same grant used to read this base, including its prefix precedence.
-    pub base_grant: &'a (dyn Fn(&BasePath) -> Result<BaseGrantOrigin> + Send + Sync),
-}
-
-/// Complete tag inventory and any storage checks needed for historical base paths.
-#[derive(Debug)]
-pub struct RetentionInventory {
-    /// Snapshots protected by the tag authorities.
-    pub tags: Vec<VersionTag>,
-    /// Recheck changed catalog options against bases encountered in historical manifests.
-    pub storage_changes: Option<Arc<RetentionStorageChanges>>,
-}
-
-/// Options from the open and the latest catalog response. A base ID belongs to
-/// a manifest, so its provider must be checked using that manifest's URI.
-pub struct RetentionStorageChanges {
-    opened: HashMap<String, String>,
-    fresh: HashMap<String, String>,
-    verified_bases: Mutex<HashSet<(u32, String, bool)>>,
-}
-
-impl Debug for RetentionStorageChanges {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RetentionStorageChanges")
-            .finish_non_exhaustive()
-    }
-}
-
-impl RetentionStorageChanges {
-    /// Capture differing snapshots for the lifetime of one maintenance plan.
-    pub fn new(opened: HashMap<String, String>, fresh: HashMap<String, String>) -> Self {
-        Self {
-            opened,
-            fresh,
-            verified_bases: Default::default(),
-        }
-    }
-
-    /// After verifying the primary, keep the options that can affect other bases.
-    pub fn for_registered_bases(
-        mut self,
-        primary: &dyn lance_io::object_store::ObjectStoreProvider,
-    ) -> Option<Self> {
-        use lance_io::object_store::storage_options::{
-            EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY, parse_base_scoped_key,
-        };
-        // Nested reads use the bound primary store. External read grants use their
-        // own credentials, and a writer-created grant copies only base_<id> options.
-        let keep = |key: &String, _: &mut String| {
-            parse_base_scoped_key(key).is_some()
-                || (!primary.is_credential_option(key)
-                    && !matches!(
-                        key.as_str(),
-                        EXPIRES_AT_MILLIS_KEY | REFRESH_OFFSET_MILLIS_KEY
-                    ))
-        };
-        self.opened.retain(keep);
-        self.fresh.retain(keep);
-        (self.opened != self.fresh).then_some(self)
-    }
-
-    /// Recheck namespace-derived base options at the scope used by the opened grant.
-    pub fn verify_base(
-        &self,
-        registry: &ObjectStoreRegistry,
-        base: &BasePath,
-        origin: BaseGrantOrigin,
-    ) -> Result<()> {
-        match origin {
-            BaseGrantOrigin::Explicit => Ok(()),
-            BaseGrantOrigin::Registered(id) => {
-                self.verify_scope(registry, &base.path, Some(id), true)
-            }
-            BaseGrantOrigin::Unknown => self.verify(registry, &base.path, Some(base.id)),
-        }
-    }
-
-    /// Verify a primary or registered base against the same freshly described registration.
-    pub fn verify(
-        &self,
-        registry: &ObjectStoreRegistry,
-        uri: &str,
-        base_id: Option<u32>,
-    ) -> Result<()> {
-        self.verify_scope(registry, uri, base_id, false)
-    }
-
-    fn verify_scope(
-        &self,
-        registry: &ObjectStoreRegistry,
-        uri: &str,
-        base_id: Option<u32>,
-        scoped_only: bool,
-    ) -> Result<()> {
-        use lance_io::object_store::storage_options::{
-            EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY, registered_base_storage_options,
-            resolve_base_scoped_options,
-        };
-        let base = base_id.map(|id| (id, uri.to_owned(), scoped_only));
-        if base
-            .as_ref()
-            .is_some_and(|key| self.verified_bases.lock().unwrap().contains(key))
-        {
-            return Ok(());
-        }
-        let options_for_grant = |options: &HashMap<String, String>| {
-            if let Some(id) = base_id.filter(|_| scoped_only) {
-                registered_base_storage_options(options, id)
-            } else {
-                resolve_base_scoped_options(options, base_id)
-            }
-        };
-        let opened = options_for_grant(&self.opened);
-        let fresh = options_for_grant(&self.fresh);
-        if opened != fresh {
-            let url = lance_io::object_store::uri_to_url(uri)?;
-            let provider = registry.get_provider(url.scheme()).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Cannot verify namespace storage options for scheme {}",
-                    url.scheme()
-                ))
-            })?;
-            let mut changed = fresh
-                .iter()
-                .filter(|(key, value)| opened.get(*key) != Some(*value))
-                .map(|(key, value)| (key, Some(value.as_str())))
-                .chain(
-                    opened
-                        .keys()
-                        .filter(|key| !fresh.contains_key(*key))
-                        .map(|key| (key, None)),
-                );
-            if changed.any(|(key, value)| {
-                !matches!(
-                    key.as_str(),
-                    EXPIRES_AT_MILLIS_KEY | REFRESH_OFFSET_MILLIS_KEY
-                ) && !provider.storage_option_preserves_route(&url, &opened, key, value)
-            }) {
-                return Err(Error::invalid_input(
-                    "Namespace registration no longer refers to the opened location or its storage options changed; reopen the table before maintenance",
-                ));
-            }
-        }
-        if let Some(base) = base {
-            self.verified_bases.lock().unwrap().insert(base);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1160,37 +996,29 @@ pub enum InitialManifestPublication {
 #[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
-    /// Whether the handler owns a tag inventory beyond the storage refs.
-    #[doc(hidden)]
-    fn manages_version_tags(&self) -> bool {
-        false
-    }
-
     /// Resolve storage and catalog tags to all snapshots a reader can reach on this table.
     /// A handler with an external authority must fail if it cannot obtain the inventory.
     ///
     /// ```
     /// # use lance_core::Result;
-    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler, RetentionStorage};
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
     /// # async fn example() -> Result<()> {
     /// let store = lance_io::object_store::ObjectStore::memory();
     /// let registry = lance_io::object_store::ObjectStoreRegistry::default();
-    /// let bases = Default::default();
-    /// let storage = RetentionStorage { table_uri: "memory://table", store: &store, registry: &registry, params: None, bases: &bases, base_grant: &|_| Ok(Default::default()) };
-    /// let tags = ConditionalPutCommitHandler.resolve_version_tags(&storage, vec![]).await?;
-    /// assert!(tags.tags.is_empty());
+    /// let tags = ConditionalPutCommitHandler.resolve_version_tags("memory://table", &store, &registry, None, vec![]).await?;
+    /// assert!(tags.is_empty());
     /// # Ok(())
     /// # }
     /// ```
     async fn resolve_version_tags(
         &self,
-        _storage: &RetentionStorage<'_>,
+        _table_uri: &str,
+        _object_store: &ObjectStore,
+        _registry: &ObjectStoreRegistry,
+        _store_params: Option<&ObjectStoreParams>,
         storage_tags: Vec<VersionTag>,
-    ) -> Result<RetentionInventory> {
-        Ok(RetentionInventory {
-            tags: storage_tags,
-            storage_changes: None,
-        })
+    ) -> Result<Vec<VersionTag>> {
+        Ok(storage_tags)
     }
 
     /// A successful commit returns the generation from the final-path write.

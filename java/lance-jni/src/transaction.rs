@@ -24,9 +24,7 @@ use lance::dataset::transaction::{
     TransactionBuilder, UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
 };
 use lance::io::ObjectStoreParams;
-use lance::io::commit::namespace_manifest::{
-    LanceNamespaceExternalManifestStore, NamespaceStorageOptions,
-};
+use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::table::format::key_existence::{FilterType, KeyExistenceFilter};
 use lance::table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance::table::format::{ClusteringDefinition, DataFile, Fragment, IndexFile, IndexMetadata};
@@ -2604,7 +2602,6 @@ fn inner_commit_to_uri<'local>(
         open_namespace,
         open_table_id,
         namespace_client_managed_versioning,
-        NamespaceStorageOptions::from_open(None, None),
     )
     .ok();
 
@@ -2643,8 +2640,7 @@ fn inner_commit_to_uri<'local>(
     // Set namespace commit handler only if namespace_client_managed_versioning is true
     if namespace_client_managed_versioning && let Some((namespace_client, tid)) = namespace_info {
         let external_store =
-            LanceNamespaceExternalManifestStore::for_table_uri(namespace_client, tid, &uri_str)?
-                .with_storage_options_origin(NamespaceStorageOptions::from_open(None, None));
+            LanceNamespaceExternalManifestStore::for_table_uri(namespace_client, tid, &uri_str)?;
         let commit_handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
             external_manifest_store: Arc::new(external_store),
         });

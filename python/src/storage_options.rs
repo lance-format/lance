@@ -76,25 +76,18 @@ impl PyStorageOptionsAccessor {
     }
 }
 
-pub fn base_store_params(
-    options: HashMap<String, String>,
-    origin: lance_io::object_store::storage_options::BaseGrantOrigin,
-) -> ObjectStoreParams {
-    ObjectStoreParams {
-        storage_options_accessor: Some(Arc::new(
-            StorageOptionsAccessor::with_static_options(options).with_base_grant_origin(origin),
-        )),
-        ..Default::default()
-    }
-}
-
 pub fn base_store_params_from_options(
     options: HashMap<String, HashMap<String, String>>,
 ) -> HashMap<String, ObjectStoreParams> {
     options
         .into_iter()
         .map(|(prefix, options)| {
-            let params = base_store_params(options, Default::default());
+            let params = ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(options),
+                )),
+                ..Default::default()
+            };
             (prefix, params)
         })
         .collect()

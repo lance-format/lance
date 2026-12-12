@@ -354,35 +354,29 @@ impl AwsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for AwsStoreProvider {
-    fn is_credential_option(&self, key: &str) -> bool {
-        matches!(
-            key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>(),
-            Ok(AmazonS3ConfigKey::AccessKeyId
-                | AmazonS3ConfigKey::SecretAccessKey
-                | AmazonS3ConfigKey::Token)
-        ) || key == "aws_security_token"
-    }
-
-    fn storage_option_preserves_route(
+    fn storage_routes_match(
         &self,
-        _url: &Url,
         opened: &HashMap<String, String>,
-        key: &str,
-        value: Option<&str>,
+        current: &HashMap<String, String>,
     ) -> bool {
-        match key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>() {
-            Ok(kind @ (AmazonS3ConfigKey::S3Endpoint | AmazonS3ConfigKey::Endpoint))
-                if !opened.get("use_opendal").is_some_and(|v| str_is_truthy(v)) =>
-            {
-                // The service-specific endpoint can override a generic endpoint
-                // through the environment. Compare aliases of the same option.
-                StorageOptions(opened.clone())
-                    .as_s3_options()
-                    .get(&kind)
-                    .is_some_and(|opened| Some(opened.as_str()) == value)
-            }
-            _ => self.is_credential_option(key),
-        }
+        // OpenDAL and the native builder can choose different endpoints from
+        // the same options. Bucket addressing also changes the request path.
+        let route = |options: &HashMap<String, String>| {
+            let options = StorageOptions(options.clone());
+            let mut s3 = options.as_s3_options();
+            (
+                options
+                    .0
+                    .get("use_opendal")
+                    .is_some_and(|v| str_is_truthy(v)),
+                explicit_s3_profile(&options).map(str::to_owned),
+                s3.remove(&AmazonS3ConfigKey::S3Endpoint),
+                s3.remove(&AmazonS3ConfigKey::Endpoint),
+                s3.remove(&AmazonS3ConfigKey::VirtualHostedStyleRequest),
+                options.0.get("enable_virtual_host_style").cloned(),
+            )
+        };
+        route(opened) == route(current)
     }
 
     async fn new_store(
@@ -483,8 +477,7 @@ impl ObjectStoreProvider for AwsStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
-            cache_binding: None,
-            unbound_route: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             scheme: String::from(base_path.scheme()),
             block_size,
@@ -1502,40 +1495,6 @@ mod tests {
         assert!(requests[0].ends_with("/file"), "{requests:?}");
     }
 
-    #[test]
-    fn retention_preserves_s3_endpoint_precedence() {
-        let uri = Url::parse("s3://tables/history").unwrap();
-        let opened = HashMap::from([(
-            "aws_endpoint".to_string(),
-            "https://generic.example".to_string(),
-        )]);
-        let mut configured = StorageOptions(opened.clone());
-        configured.merge_env_options(
-            [("AWS_ENDPOINT_URL_S3", "https://service.example")],
-            |key| {
-                key.parse::<AmazonS3ConfigKey>()
-                    .ok()
-                    .map(|kind| kind.as_ref().to_owned())
-            },
-        );
-        assert_eq!(
-            effective_s3_endpoint(&configured.as_s3_options()),
-            Some("https://service.example")
-        );
-        assert!(AwsStoreProvider.storage_option_preserves_route(
-            &uri,
-            &opened,
-            "endpoint",
-            Some("https://generic.example")
-        ));
-        assert!(!AwsStoreProvider.storage_option_preserves_route(
-            &uri,
-            &opened,
-            "aws_endpoint_url_s3",
-            Some("https://generic.example")
-        ));
-    }
-
     #[tokio::test]
     async fn test_resolve_s3_region_from_aws_profile() {
         let profile_config = load_test_profile(
@@ -1543,19 +1502,10 @@ mod tests {
              region = us-west-004\n\
              endpoint_url = https://s3.us-west-004.backblazeb2.com\n\
              aws_access_key_id = test-key\n\
-             aws_secret_access_key = test-secret\n\
-             [profile alternate]\n\
-             endpoint_url = https://alternate.example",
+             aws_secret_access_key = test-secret",
         )
         .await;
         let url = Url::parse("s3://test-bucket/path").unwrap();
-        let opened = HashMap::from([("aws_profile".to_string(), "selected".to_string())]);
-        assert!(!AwsStoreProvider.storage_option_preserves_route(
-            &url,
-            &opened,
-            "aws_profile",
-            Some("alternate")
-        ));
 
         let resolved_s3_options =
             ResolvedS3StorageOptions::new(HashMap::new(), Some(&profile_config), None).unwrap();

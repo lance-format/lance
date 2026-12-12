@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     future::Future,
     sync::{
         Arc, Mutex, RwLock, Weak,
@@ -16,7 +16,6 @@ use url::Url;
 use crate::object_store::WrappingObjectStore;
 use crate::object_store::uri_to_url;
 use crate::scheduler::SchedulerErrorMode;
-use lance_core::cache::{CacheKeySchema, CacheNamespace, InternalCacheKey, KeyBuilder};
 
 use super::{ObjectStore, ObjectStoreParams, StorageOptions, tracing::ObjectStoreTracingExt};
 use lance_core::error::{Error, LanceOptionExt, Result};
@@ -74,13 +73,6 @@ pub enum CommitHandlerType {
 #[lance_derive::async_trait]
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
-
-    /// Whether an empty static options map selects the same backing store
-    /// as an absent map. Custom providers may distinguish the two.
-    #[doc(hidden)]
-    fn empty_options_are_default(&self) -> bool {
-        false
-    }
 
     /// Open the storage location selected when authorizing a read.
     /// Providers with refreshable routing keep that location fixed.
@@ -158,32 +150,15 @@ pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
             .map(Some)
     }
 
-    /// Options allowed to refresh after binding a table or an external read to
-    /// its physical location. Only providers that rebuild their entire backend
-    /// from refreshed options need to supply a filter.
+    /// Compare location options that the store prefix omits before using a
+    /// fresh catalog tag list to delete files through an already open store.
     #[doc(hidden)]
-    fn bound_credential_filter(&self) -> Option<fn(&str) -> bool> {
-        None
-    }
-
-    /// Credentials can rotate on a bound store without changing its physical location.
-    #[doc(hidden)]
-    fn is_credential_option(&self, _key: &str) -> bool {
-        false
-    }
-
-    /// Whether a changed namespace option is known to keep the opened storage location.
-    /// A missing value indicates withdrawal by the namespace. Maintenance must
-    /// reopen the table if the provider cannot establish the same location.
-    #[doc(hidden)]
-    fn storage_option_preserves_route(
+    fn storage_routes_match(
         &self,
-        _url: &Url,
         _opened: &HashMap<String, String>,
-        key: &str,
-        _value: Option<&str>,
+        _current: &HashMap<String, String>,
     ) -> bool {
-        self.is_credential_option(key)
+        true
     }
 }
 
@@ -248,7 +223,7 @@ enum StoreCacheScope {
 ///
 /// The provider identity keeps a store built by a replaced provider from
 /// serving opens that resolve to its replacement.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ObjectStoreCacheKey {
     provider: ProviderIdentity,
     cache_path: String,
@@ -257,19 +232,7 @@ struct ObjectStoreCacheKey {
     pin_hf_revision: bool,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
-    fixed_storage_route: bool,
-    // A refresh provider can vend a different endpoint on a subsequent open.
-    initial_config: Option<InternalCacheKey>,
     scheduler_error_mode: SchedulerErrorMode,
-}
-
-impl std::fmt::Debug for ObjectStoreCacheKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Provider-specific options can contain credentials.
-        f.debug_struct("ObjectStoreCacheKey")
-            .field("scope", &self.scope)
-            .finish_non_exhaustive()
-    }
 }
 
 impl ObjectStoreCacheKey {
@@ -281,44 +244,10 @@ impl ObjectStoreCacheKey {
         scheduler_error_mode: SchedulerErrorMode,
     ) -> Self {
         let mut params = params.clone();
-        let fixed_storage_route = params
+        let accessor_id = params
             .storage_options_accessor
-            .as_ref()
-            .is_some_and(|a| a.credential_filter.is_some());
-        let mut initial_config = None;
-        let accessor_id = params.storage_options_accessor.take().and_then(|accessor| {
-            if !accessor.has_provider()
-                && accessor
-                    .initial_storage_options()
-                    .is_some_and(HashMap::is_empty)
-                && provider.empty_options_are_default()
-            {
-                return None;
-            }
-            if accessor.has_provider()
-                && let Some(options) = accessor.initial_storage_options()
-            {
-                // A cached store retains its first accessor. Even a dynamic provider
-                // may serve its nonexpiring initial credentials indefinitely.
-                let mut key = KeyBuilder::new(
-                    CacheNamespace::root(),
-                    "lance.storage",
-                    CacheKeySchema::new("initial-options", 1),
-                );
-                for (name, value) in options.iter().collect::<BTreeMap<_, _>>() {
-                    if name != super::OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION
-                        && !name.eq_ignore_ascii_case(
-                            crate::scheduler::SCHEDULER_ERROR_MODE_STORAGE_OPTION,
-                        )
-                    {
-                        key.write_str(name);
-                        key.write_str(value);
-                    }
-                }
-                initial_config = Some(key.finish());
-            }
-            Some(accessor.accessor_id())
-        });
+            .take()
+            .map(|accessor| accessor.accessor_id());
         Self {
             provider: ProviderIdentity(Arc::downgrade(provider)),
             cache_path,
@@ -326,8 +255,6 @@ impl ObjectStoreCacheKey {
             pin_hf_revision: scope.pin_hf_revision,
             params,
             accessor_id,
-            fixed_storage_route,
-            initial_config,
             scheduler_error_mode,
         }
     }
@@ -539,38 +466,6 @@ impl ObjectStoreRegistry {
         } else {
             provider.new_store(base_path, params).await?
         };
-        if store.cache_binding.is_none()
-            && let Some(accessor) = params.storage_options_accessor.as_ref()
-            && (accessor.has_provider()
-                || params
-                    .storage_options()
-                    .is_some_and(|opts| !opts.is_empty()))
-        {
-            let mut key = KeyBuilder::new(
-                CacheNamespace::root(),
-                "lance.storage",
-                CacheKeySchema::new("dataset-route", 1),
-            );
-            key.write_str(&store.store_prefix);
-            if let Some(source) = accessor.provider() {
-                key.write_str(&source.provider_id());
-            }
-            if let Some(options) = params.storage_options() {
-                for (name, value) in options.iter().collect::<BTreeMap<_, _>>() {
-                    if !provider.is_credential_option(name)
-                        && !matches!(
-                            name.as_str(),
-                            super::storage_options::EXPIRES_AT_MILLIS_KEY
-                                | super::storage_options::REFRESH_OFFSET_MILLIS_KEY
-                        )
-                    {
-                        key.write_str(name);
-                        key.write_str(value);
-                    }
-                }
-            }
-            store.cache_binding = Some(uuid::Uuid::from_bytes(key.finish().into_bytes()));
-        }
         if let Some(root) = root.filter(|_| is_local) {
             store.apply_table_scope(root, None)?;
         }
@@ -1247,104 +1142,6 @@ mod tests {
         let store_scoped = registry.get_store(url.clone(), &with_scoped).await.unwrap();
         let store_plain = registry.get_store(url, &without_scoped).await.unwrap();
         assert!(Arc::ptr_eq(&store_scoped, &store_plain));
-    }
-
-    #[tokio::test]
-    async fn memory_store_default_options_share_only_the_empty_binding() {
-        let registry = ObjectStoreRegistry::default();
-        let url = Url::parse("memory:///base").unwrap();
-        let params = |options| ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                options,
-            ))),
-            ..Default::default()
-        };
-        let empty = registry
-            .get_store(url.clone(), &params(HashMap::new()))
-            .await
-            .unwrap();
-        let default = registry
-            .get_store(url.clone(), &ObjectStoreParams::default())
-            .await
-            .unwrap();
-        let other = registry
-            .get_store(
-                url,
-                &params(HashMap::from([("route".into(), "other".into())])),
-            )
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(&default, &empty));
-        assert!(!Arc::ptr_eq(&default, &other));
-    }
-
-    #[cfg(feature = "aws")]
-    #[rstest::rstest]
-    #[tokio::test]
-    async fn refreshable_s3_stores_require_the_same_route_and_initial_credentials(
-        #[values(false, true)] use_opendal: bool,
-    ) {
-        use wiremock::{
-            Mock, MockServer, ResponseTemplate,
-            matchers::{header, method},
-        };
-        let endpoint = MockServer::start().await;
-        let backend = use_opendal.to_string();
-        Mock::given(method("HEAD"))
-            .and(header("x-amz-security-token", "new"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("etag", "\"object\"")
-                    .insert_header("last-modified", "Tue, 15 Nov 1994 12:45:26 GMT")
-                    .insert_header("content-length", "0"),
-            )
-            .expect(1)
-            .mount(&endpoint)
-            .await;
-        let registry = ObjectStoreRegistry::default();
-        let url = Url::parse("s3://tables/history").unwrap();
-        let params = |endpoint: &str, token: &str| ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(
-                StorageOptionsAccessor::with_initial_and_provider(
-                    [
-                        ("aws_endpoint", endpoint),
-                        ("use_opendal", &backend),
-                        ("allow_http", "true"),
-                        ("aws_session_token", token),
-                        ("aws_region", "us-east-1"),
-                        ("aws_access_key_id", "id"),
-                        ("aws_secret_access_key", "key"),
-                    ]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                    .collect(),
-                    Arc::new(StableStorageOptionsProvider),
-                ),
-            )),
-            ..Default::default()
-        };
-        let first = registry
-            .get_store(url.clone(), &params(&endpoint.uri(), "old"))
-            .await
-            .unwrap();
-        let same = registry
-            .get_store(url.clone(), &params(&endpoint.uri(), "old"))
-            .await
-            .unwrap();
-        let rotated = registry
-            .get_store(url.clone(), &params(&endpoint.uri(), "new"))
-            .await
-            .unwrap();
-        let other = registry
-            .get_store(url, &params("https://two.example", "new"))
-            .await
-            .unwrap();
-        object_store::ObjectStoreExt::head(rotated.inner.as_ref(), &Path::from("test"))
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(&first, &same));
-        assert!(!Arc::ptr_eq(&first, &rotated));
-        assert!(!Arc::ptr_eq(&first, &other));
     }
 
     #[tokio::test]

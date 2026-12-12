@@ -16,8 +16,6 @@ use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manif
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
 use object_store::path::Path;
 
-use lance_io::object_store::storage_options::{BaseGrantOrigin, registered_base_storage_options};
-
 use crate::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use crate::refs::Refs;
 use crate::{Table, TableState, TableView};
@@ -105,15 +103,18 @@ pub(crate) fn read_params_for_registered_write_base(
     store_params: Option<&ObjectStoreParams>,
     base_id: u32,
 ) -> ObjectStoreParams {
-    let options = store_params
+    let options: HashMap<_, _> = store_params
         .and_then(ObjectStoreParams::storage_options)
-        .map(|options| registered_base_storage_options(options, base_id))
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let (id, name) = parse_base_scoped_key(key)?;
+            (id == base_id).then(|| (name.to_owned(), value.clone()))
+        })
+        .collect();
     ObjectStoreParams {
-        storage_options_accessor: Some(Arc::new(
-            StorageOptionsAccessor::with_static_options(options)
-                .with_base_grant_origin(BaseGrantOrigin::Registered(base_id)),
-        )),
+        storage_options_accessor: (!options.is_empty())
+            .then(|| Arc::new(StorageOptionsAccessor::with_static_options(options))),
         ..Default::default()
     }
 }
@@ -262,73 +263,19 @@ impl TableState {
         store_params: Option<ObjectStoreParams>,
     ) {
         self.object_store = object_store;
-        self.set_session(self.session.clone());
+        self.clear_base_object_stores();
+        self.clear_loaded_index_metadata();
         if let Some(store_params) = store_params {
             self.store_params = Some(Box::new(store_params));
         }
     }
 
-    /// Add read grants and invalidate stores whose binding changed.
-    #[doc(hidden)]
-    pub fn merge_base_store_params(&mut self, params: HashMap<String, ObjectStoreParams>) {
+    pub(crate) fn merge_base_store_params(&mut self, params: HashMap<String, ObjectStoreParams>) {
         if !params.is_empty() {
-            let mut bindings = self.base_store_params.take().unwrap_or_default();
-            let previous = bindings.clone();
-            Arc::make_mut(&mut bindings).extend(params);
-            self.retain_memory_base_stores(|uri| {
-                matches!(
-                    (matching_base_params(uri, Some(&previous)), matching_base_params(uri, Some(&bindings))),
-                    (Ok(Some(old)), Ok(Some(new))) if old == new
-                )
-            });
-            self.base_store_params = Some(bindings);
+            Arc::make_mut(self.base_store_params.get_or_insert_with(Default::default))
+                .extend(params);
+            self.clear_base_object_stores();
         }
-    }
-
-    // Native memory stores own their data. Invalidating a cached store would
-    // drop the files themselves. Access still goes through base_binding.
-    pub(crate) fn retain_memory_base_stores(&mut self, keep: impl Fn(&str) -> bool) {
-        let mut stores = HashMap::new();
-        for (uri, cell) in self.base_object_stores.lock().unwrap().iter() {
-            if cell.get().is_some_and(|store| store.is_ephemeral_memory()) && keep(uri) {
-                stores.insert(uri.clone(), cell.clone());
-            }
-        }
-        self.base_object_stores = Arc::new(std::sync::Mutex::new(stores));
-    }
-
-    /// Carry live memory stores alongside the source grants for shared files.
-    #[doc(hidden)]
-    pub fn inherit_memory_base_stores(
-        &mut self,
-        source: TableView<'_>,
-        manifest: &Manifest,
-    ) -> Result<()> {
-        let primary = &source.state.object_store;
-        let resolved = source.state.base_object_stores.lock().unwrap();
-        if resolved.is_empty() && !primary.is_ephemeral_memory() {
-            return Ok(());
-        }
-        let mut stores = HashMap::new();
-        for base in manifest.base_paths.values() {
-            // The source's primary directory becomes a base in a shallow clone.
-            if primary.is_ephemeral_memory()
-                && let BaseBinding::Primary(path) =
-                    source.state.base_binding(source.refs, &base.path)?
-            {
-                let store = primary.clone().scoped_to(&path)?;
-                stores.insert(
-                    base.path.clone(),
-                    Arc::new(tokio::sync::OnceCell::from(store)),
-                );
-            } else if let Some(cell) = resolved.get(&base.path)
-                && cell.get().is_some_and(|store| store.is_ephemeral_memory())
-            {
-                stores.insert(base.path.clone(), cell.clone());
-            }
-        }
-        self.base_object_stores = Arc::new(std::sync::Mutex::new(stores));
-        Ok(())
     }
 
     /// Discard resolved additional stores when their scope or bindings change.
@@ -351,47 +298,18 @@ impl TableView<'_> {
         }
     }
 
-    /// Identify the grant a retained snapshot will use to read this base.
-    #[doc(hidden)]
-    pub fn retention_base_grant(&self, base: &BasePath) -> Result<BaseGrantOrigin> {
-        Ok(match self.state.base_binding(self.refs, &base.path)? {
-            BaseBinding::Primary(_) | BaseBinding::External(None) => BaseGrantOrigin::Explicit,
-            BaseBinding::External(Some(params)) => params
-                .storage_options_accessor
-                .as_ref()
-                .map_or(BaseGrantOrigin::Explicit, |a| a.base_grant_origin()),
-        })
-    }
-
-    /// Parameters of the store selected by the base reader, including prefix grants.
-    #[doc(hidden)]
-    pub fn bound_base_store_params(&self, base: &BasePath) -> Result<Option<&ObjectStoreParams>> {
-        Ok(match self.state.base_binding(self.refs, &base.path)? {
-            BaseBinding::Primary(_) => self.state.store_params.as_deref(),
-            BaseBinding::External(params) => params,
-        })
-    }
-
     /// Store parameters for files shared by a caller-requested clone.
     #[doc(hidden)]
     pub fn clone_base_store_params(&self, base: &BasePath) -> Result<ObjectStoreParams> {
-        let mut params = self
-            .bound_base_store_params(base)?
-            .cloned()
-            .unwrap_or_default();
-        if let Some(accessor) = params.storage_options_accessor.as_ref()
-            && accessor.base_grant_origin() != BaseGrantOrigin::Explicit
-        {
-            // A copied source grant is independent of the target namespace.
-            let options = accessor
-                .initial_storage_options()
+        match self.state.base_binding(self.refs, &base.path)? {
+            BaseBinding::Primary(_) => Ok(self
+                .state
+                .store_params
+                .as_deref()
                 .cloned()
-                .unwrap_or_default();
-            params.storage_options_accessor = Some(Arc::new(
-                StorageOptionsAccessor::with_static_options(options),
-            ));
+                .unwrap_or_default()),
+            BaseBinding::External(params) => Ok(params.cloned().unwrap_or_default()),
         }
-        Ok(params)
     }
 
     fn bound_base_path(&self, base: &BasePath) -> Result<Path> {
@@ -419,11 +337,7 @@ impl TableView<'_> {
         }
     }
 
-    pub(crate) async fn base_object_store(
-        &self,
-        base_id: u32,
-        initial_memory_store: Option<Arc<ObjectStore>>,
-    ) -> Result<Arc<ObjectStore>> {
+    async fn base_object_store(&self, base_id: u32) -> Result<Arc<ObjectStore>> {
         let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
             Error::invalid_input(format!("Dataset base path with ID {} not found", base_id))
         })?;
@@ -438,22 +352,6 @@ impl TableView<'_> {
         };
         let store = cell
             .get_or_try_init(|| async {
-                // A registered grant omits the primary connection defaults.
-                // On first use keep the writer's live memory files without
-                // copying those defaults into the grant. Explicit grants and
-                // request wrappers must resolve through their own bindings.
-                if let Some(store) = initial_memory_store
-                    && store_params.object_store_wrapper.is_none()
-                    && matches!(
-                        store_params
-                            .storage_options_accessor
-                            .as_ref()
-                            .map(|a| a.base_grant_origin()),
-                        Some(BaseGrantOrigin::Registered(_))
-                    )
-                {
-                    return Ok(store);
-                }
                 // Wrappers define a request or execution scope. Keep the
                 // fully resolved store in this dataset's OnceCell, but do not
                 // also put it in the global registry: provider-local state
@@ -547,7 +445,7 @@ impl TableView<'_> {
     /// when resolving a file whose metadata references an additional base.
     pub async fn object_store(&self, base_id: Option<u32>) -> Result<Arc<ObjectStore>> {
         match base_id {
-            Some(base_id) => self.base_object_store(base_id, None).await,
+            Some(base_id) => self.base_object_store(base_id).await,
             None => Ok(self.state.object_store.clone()),
         }
     }
@@ -598,14 +496,7 @@ impl TableView<'_> {
         // Each wrapper application defines a new store lifetime. Keep base
         // stores alive within the derived dataset without sharing stateful
         // provider layers (such as an AIMD throttle) with other scopes.
-        cloned.state.retain_memory_base_stores(|_| true);
-        for cell in cloned.state.base_object_stores.lock().unwrap().values_mut() {
-            let mut store = cell.get().unwrap().as_ref().clone();
-            for wrapper in &wrappers {
-                store.apply_wrapper(wrapper.as_ref());
-            }
-            *cell = Arc::new(tokio::sync::OnceCell::from(Arc::new(store)));
-        }
+        cloned.state.clear_base_object_stores();
         cloned.state.clear_loaded_index_metadata();
         let mut object_store = self.state.object_store.as_ref().clone();
         for wrapper in &wrappers {

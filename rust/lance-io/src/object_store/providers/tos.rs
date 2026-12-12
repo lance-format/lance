@@ -112,22 +112,6 @@ impl TosStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for TosStoreProvider {
-    fn bound_credential_filter(&self) -> Option<fn(&str) -> bool> {
-        Some(|key| Self.is_credential_option(key))
-    }
-
-    fn is_credential_option(&self, key: &str) -> bool {
-        matches!(
-            key,
-            "access_key_id"
-                | "tos_access_key_id"
-                | "secret_access_key"
-                | "tos_secret_access_key"
-                | "security_token"
-                | "tos_security_token"
-        )
-    }
-
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
@@ -170,8 +154,7 @@ impl ObjectStoreProvider for TosStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             table_scope: None,
-            cache_binding: None,
-            unbound_route: params.unbound_route("endpoint"),
+            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
             has_explicit_block_size: params.block_size.is_some(),

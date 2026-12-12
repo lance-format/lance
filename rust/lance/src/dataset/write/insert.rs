@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_io::object_store::ObjectStoreParams;
 use lance_table_runtime::InsertBuilder as RuntimeInsertBuilder;
 
 use crate::dataset::transaction::Transaction;
@@ -33,7 +32,6 @@ pub struct InsertBuilder<'a> {
     dest: WriteDestination<'a>,
     // TODO: make these parameters a part of the builder, and add specific methods.
     params: Option<&'a WriteParams>,
-    default_store_params: Option<&'a ObjectStoreParams>,
     write_progress: Option<WriteProgressFn>,
     preassigned_data_file_name: Option<Arc<String>>,
     inherited_field_ids: bool,
@@ -46,7 +44,6 @@ impl<'a> InsertBuilder<'a> {
         Self {
             dest: dest.into(),
             params: None,
-            default_store_params: None,
             write_progress: None,
             preassigned_data_file_name: None,
             inherited_field_ids: false,
@@ -57,13 +54,6 @@ impl<'a> InsertBuilder<'a> {
 
     pub fn with_params(mut self, params: &'a WriteParams) -> Self {
         self.params = Some(params);
-        self
-    }
-
-    /// Use inherited connection settings when the writer supplied no override.
-    #[doc(hidden)]
-    pub fn with_default_store_params(mut self, params: &'a ObjectStoreParams) -> Self {
-        self.default_store_params = Some(params);
         self
     }
 
@@ -206,9 +196,6 @@ impl<'a> InsertBuilder<'a> {
             .with_seed_hook(seed_hook)
             .with_index_hook(commit_hook.clone())
             .with_lifecycle_hook(commit_hook);
-        if let Some(defaults) = self.default_store_params {
-            builder = builder.with_default_store_params(defaults);
-        }
         if let Some(name) = &self.preassigned_data_file_name {
             builder = builder.with_preassigned_data_file_name(name.as_str());
         }

@@ -2151,12 +2151,10 @@ async fn test_commit_builder_honors_explicit_handler_for_dataset_dest() {
         .copied()
         .unwrap_or(0);
     let committed = CommitBuilder::new(WriteDestination::Dataset(plain_ds))
-        .with_commit_handler(handler.clone())
+        .with_commit_handler(handler)
         .execute(transaction)
         .await
         .unwrap();
-    let expected: Arc<dyn lance_table::io::commit::CommitHandler> = handler;
-    assert!(Arc::ptr_eq(&committed.commit_handler(), &expected));
     assert_eq!(scan_id_column(&committed).await, vec![1, 2, 3]);
 
     let commits_after = namespace

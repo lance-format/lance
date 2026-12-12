@@ -1849,7 +1849,6 @@ def write_fragments(
 
     reader = _coerce_reader(data, schema)
 
-    inherited_storage_options = False
     if isinstance(dataset_uri, Path):
         dataset_uri = str(dataset_uri)
     elif isinstance(dataset_uri, LanceDataset):
@@ -1857,7 +1856,6 @@ def write_fragments(
             base_store_params = dataset_uri._base_store_params
         if storage_options is None:
             storage_options = dataset_uri._storage_options
-            inherited_storage_options = storage_options is not None
         if session is not None and not session.is_same_as(dataset_uri.session()):
             raise ValueError(
                 "The provided session is not the destination dataset's own "
@@ -1892,7 +1890,6 @@ def write_fragments(
         progress=progress,
         data_storage_version=data_storage_version,
         storage_options=storage_options,
-        inherited_storage_options=inherited_storage_options,
         namespace_client=namespace_client,
         table_id=table_id,
         enable_stable_row_ids=enable_stable_row_ids,
