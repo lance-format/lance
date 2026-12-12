@@ -10,10 +10,9 @@
 //! Reading is fail-closed: an action this build does not recognize is an error,
 //! never a silently skipped element. The commit path collects concurrent
 //! transactions with `try_collect`, so a transaction carrying an unknown action
-//! must abort the commit rather than be treated as a no-op. Every specified action
-//! is implemented, so an unrecognized one can only come from a newer Lance --
-//! which protobuf decodes as no variant at all, since it drops the field it does
-//! not know.
+//! must abort the commit rather than be treated as a no-op. A specified action
+//! without runtime support is also rejected. Protobuf drops unknown fields, so
+//! an action from a newer vocabulary decodes as no variant.
 
 use super::{Action, CompositeOperation, FieldRef, Ref, UserStep};
 use crate::format::pb_actions;
@@ -149,6 +148,15 @@ macro_rules! define_action_proto {
                     $(Some(pb_actions::action::Action::$variant(action)) => {
                         Ok(Self::$variant(action.try_into()?))
                     })*
+                    Some(pb_actions::action::Action::AddClustering(_)) => Err(Error::not_supported(
+                        "AddClustering actions are not supported by this version of Lance",
+                    )),
+                    Some(pb_actions::action::Action::AddFragmentWithMetadata(_)) => Err(Error::not_supported(
+                        "AddFragmentWithMetadata actions are not supported by this version of Lance",
+                    )),
+                    Some(pb_actions::action::Action::AddIndexSegmentWithMetadata(_)) => Err(Error::not_supported(
+                        "AddIndexSegmentWithMetadata actions are not supported by this version of Lance",
+                    )),
                     // An action written by a newer Lance decodes to no known
                     // variant, because protobuf drops the field it does not
                     // know. Reject rather than skip: silently dropping an
@@ -407,6 +415,95 @@ mod tests {
                 .unwrap()
                 .is_data_change()
         );
+    }
+
+    #[rstest]
+    #[case::clustering(
+        pb_actions::action::Action::AddClustering(pb_actions::AddClustering::default()),
+        "AddClustering"
+    )]
+    #[case::fragment(
+        pb_actions::action::Action::AddFragmentWithMetadata(pb_actions::AddFragment::default()),
+        "AddFragmentWithMetadata"
+    )]
+    #[case::index_segment(
+        pb_actions::action::Action::AddIndexSegmentWithMetadata(
+            pb_actions::AddIndexSegment::default()
+        ),
+        "AddIndexSegmentWithMetadata"
+    )]
+    fn test_object_metadata_actions_are_rejected_until_implemented(
+        #[case] action: pb_actions::action::Action,
+        #[case] name: &str,
+    ) {
+        let message = pb_actions::Action {
+            action: Some(action),
+        };
+        let error = Action::try_from(message).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains(name), "{error}");
+    }
+
+    #[rstest]
+    #[case::absent(None, false)]
+    #[case::committed(Some(Ref::Committed(7).into()), false)]
+    #[case::metadata(None, true)]
+    #[case::both(Some(Ref::Committed(7).into()), true)]
+    fn test_object_metadata_is_rejected_until_implemented(
+        #[case] clustering_id: Option<pb_actions::Ref>,
+        #[case] has_metadata: bool,
+        #[values(false, true)] is_index_segment: bool,
+    ) {
+        let unsupported = clustering_id.is_some() || has_metadata;
+        let metadata = if has_metadata {
+            std::collections::HashMap::from([("provider.key".into(), String::new())])
+        } else {
+            Default::default()
+        };
+        let fragment = pb_actions::AddFragment {
+            id: Some(Ref::Local(0).into()),
+            clustering_id,
+            metadata: metadata.clone(),
+            ..Default::default()
+        };
+        let segment = pb_actions::AddIndexSegment {
+            uuid: Some((&Uuid::from_u128(1)).into()),
+            name: "by_a".into(),
+            fields: vec![FieldRef::Committed(0).into()],
+            covered_fragments: Some(pb_actions::FragmentCoverage {
+                fragments: vec![Ref::Committed(0).into()],
+            }),
+            clustering_id,
+            metadata,
+            ..Default::default()
+        };
+        let (action, name) = if is_index_segment {
+            (
+                pb_actions::action::Action::AddIndexSegment(segment),
+                "AddIndexSegment",
+            )
+        } else {
+            (
+                pb_actions::action::Action::AddFragment(fragment),
+                "AddFragment",
+            )
+        };
+        let message = pb_actions::Action {
+            action: Some(action),
+        };
+        let result = Action::try_from(message);
+        if unsupported {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::NotSupported { .. }),
+                "{name}: {error:?}"
+            );
+            assert!(error.to_string().contains(name), "{error}");
+            assert!(error.to_string().contains("clustering_id"), "{error}");
+            assert!(error.to_string().contains("metadata"), "{error}");
+        } else {
+            result.unwrap();
+        }
     }
 
     #[test]
