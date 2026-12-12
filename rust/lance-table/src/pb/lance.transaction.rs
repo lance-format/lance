@@ -581,8 +581,17 @@ pub struct AddClustering {
     ///
     /// Ordered, non-empty list of distinct schema fields. For Committed references,
     /// apply must reject the action if a referenced field no longer exists or its
-    /// type changed since the read version; renames are allowed. Local references
-    /// name earlier AddField actions. Apply stores the resolved field IDs as columns.
+    /// type changed since the read version.
+    ///
+    /// For Committed references, if the read version does not set
+    /// Manifest.max_allocated_field_id, apply must also reject the action if any
+    /// commit since the read version changed the schema, even if the current schema
+    /// matches the read schema. This prevents a dropped field's ID from binding to
+    /// an unrelated field of the same type.
+    /// With non-reusable field IDs at the read version, renames are allowed.
+    ///
+    /// Local references name earlier AddField actions. Apply stores the resolved
+    /// field IDs as columns.
     #[prost(message, repeated, tag = "2")]
     pub columns: ::prost::alloc::vec::Vec<FieldRef>,
     /// Non-empty, case-sensitive clustering implementation name.

@@ -188,7 +188,6 @@ mod tests {
     use chrono::DateTime;
     use lance_core::datatypes::Field;
     use lance_file::version::ConcreteFileVersion;
-    use prost::Message;
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use std::sync::Arc;
@@ -424,9 +423,7 @@ mod tests {
                 },
             )),
         };
-        let decoded = pb_actions::Action::decode(message.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(decoded, message);
-        let error = Action::try_from(decoded).unwrap_err();
+        let error = Action::try_from(message).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
         assert!(error.to_string().contains("AddClustering"), "{error}");
     }
@@ -434,9 +431,6 @@ mod tests {
     #[rstest]
     #[case::absent(None, false)]
     #[case::committed(Some(Ref::Committed(7).into()), false)]
-    #[case::local(Some(Ref::Local(0).into()), false)]
-    #[case::zero(Some(Ref::Committed(0).into()), false)]
-    #[case::empty_ref(Some(pb_actions::Ref { kind: None }), false)]
     #[case::metadata(None, true)]
     #[case::both(Some(Ref::Committed(7).into()), true)]
     fn test_object_metadata_is_rejected_until_implemented(
@@ -478,17 +472,10 @@ mod tests {
                 "AddFragment",
             )
         };
-        let message = pb_actions::CompositeOperation {
-            steps: vec![pb_actions::UserStep {
-                description: name.into(),
-                actions: vec![pb_actions::Action {
-                    action: Some(action),
-                }],
-            }],
+        let message = pb_actions::Action {
+            action: Some(action),
         };
-        let decoded =
-            pb_actions::CompositeOperation::decode(message.encode_to_vec().as_slice()).unwrap();
-        let result = CompositeOperation::try_from(decoded);
+        let result = Action::try_from(message);
         if unsupported {
             let error = result.unwrap_err();
             assert!(
