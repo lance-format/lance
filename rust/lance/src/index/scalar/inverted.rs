@@ -24,10 +24,9 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use lance_core::cache::LanceCache;
 use lance_core::deepsize::DeepSizeOf;
-use lance_core::utils::address::RowAddress;
 use lance_core::{
     ROW_ADDR, ROW_ID,
     datatypes::{Field, LogicalType, Schema, format_field_path, parse_field_path},
@@ -40,7 +39,7 @@ use lance_index::scalar::inverted::builder::{FinalizeOptions, finalize_staged_in
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
     DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams,
-    InvertedIndexPlugin, METADATA_FILE, TOKENS_FILE, doc_file_path, doc_index_storage_column,
+    InvertedIndexPlugin, METADATA_FILE, TOKENS_FILE, doc_index_storage_column,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
@@ -1624,60 +1623,6 @@ async fn read_fts_segment_metadata(
             }
         },
     }
-}
-
-/// Find which candidate fragments have addresses in the segment's document files.
-/// Resolve local fragment aliases, leaving fragment-reuse translation to the caller.
-pub(in crate::index) async fn fragments_with_fts_documents(
-    dataset: &Dataset,
-    segment: &IndexMetadata,
-    candidates: &RoaringBitmap,
-) -> Result<RoaringBitmap> {
-    let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-    let metadata = read_fts_segment_metadata(&store).await?.ok_or_else(|| {
-        Error::index(format!(
-            "Row-address FTS segment {} has no partition metadata",
-            segment.uuid
-        ))
-    })?;
-    let mut found = RoaringBitmap::new();
-    for partition_id in metadata.partition_ids {
-        let reader = store.open_index_file(&doc_file_path(partition_id)).await?;
-        // Read only the address column. Neither token dictionaries nor postings
-        // are needed to tell whether this segment ever indexed a fragment.
-        let mut batches = reader
-            .read_range_stream(0..reader.num_rows(), Some(&[ROW_ADDR]), 8192, 1)
-            .await?;
-        while let Some(batch) = batches.try_next().await? {
-            let addresses = batch
-                .column_by_name(ROW_ADDR)
-                .and_then(|column| column.as_primitive_opt::<UInt64Type>())
-                .ok_or_else(|| {
-                    Error::index(format!(
-                        "FTS segment {} partition {partition_id} is missing UInt64 document addresses",
-                        segment.uuid
-                    ))
-                })?;
-            for address in addresses.iter().flatten() {
-                if address == RowAddress::TOMBSTONE_ROW {
-                    continue;
-                }
-                let fragment = RowAddress::from(address).fragment_id();
-                let fragment = segment
-                    .local_fragment_aliases
-                    .get(&fragment)
-                    .copied()
-                    .unwrap_or(fragment);
-                if candidates.contains(fragment) {
-                    found.insert(fragment);
-                }
-            }
-            if found.len() == candidates.len() {
-                return Ok(found);
-            }
-        }
-    }
-    Ok(found)
 }
 
 /// Read sorted partition IDs from a modern FTS segment's `metadata.lance`.

@@ -4,6 +4,7 @@
 mod compound;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
@@ -32,7 +33,6 @@ use lance_index::scalar::inverted::{
     PreparedBm25Query, prepare_bm25_query,
 };
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -43,6 +43,7 @@ use rstest::rstest;
 use super::dataset_overlay_index_masking::commit_overlay;
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::optimize::tests::undeferrable_withdrawal::open_with_failing_reads;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::scanner::{HitRelation, MetadataRequest, TotalHits, TrackTotalHits};
 use crate::dataset::{UpdateBuilder, WriteMode, WriteParams};
@@ -1302,20 +1303,26 @@ async fn indexed_fts_state_preserves_match_groups() {
 }
 
 #[rstest]
-#[case::without_reuse(None, false)]
-#[case::after_cleanup(None, true)]
-#[case::v0_reuse(Some(0), false)]
-#[case::tagged_reuse(Some(1), false)]
+#[case::publication_retry(false, None, false)]
+#[case::expired_publication(false, None, true)]
+#[cfg_attr(debug_assertions, case::v0_reuse(true, None, false))]
+#[case::eager_mixed_coverage(false, Some(2), false)]
+#[case::eager_no_coverage(false, Some(16), false)]
 #[tokio::test]
 async fn fts_recovers_coverage_after_legacy_row_update(
-    #[case] reuse_version: Option<i32>,
+    #[case] defer_before_update: bool,
+    #[case] eager_target_rows: Option<usize>,
     #[case] clean_up_history: bool,
 ) {
     let dir = TempStrDir::default();
     let batch = record_batch!(
-        ("text", Utf8, [Some("retained"), Some("needle"), None]),
-        ("business_id", Int32, [0, 1, 2]),
-        ("other", Int32, [0, 1, 2])
+        (
+            "text",
+            Utf8,
+            [Some("retained"), Some("needle"), None, Some("retained")]
+        ),
+        ("business_id", Int32, [0, 1, 2, 3]),
+        ("other", Int32, [0, 1, 2, 3])
     )
     .unwrap();
     let schema = batch.schema();
@@ -1330,12 +1337,6 @@ async fn fts_recovers_coverage_after_legacy_row_update(
     )
     .await
     .unwrap();
-    if reuse_version == Some(1) {
-        let manifest = Arc::make_mut(&mut dataset.manifest);
-        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
-        persist_fixture(&mut dataset, vec![]).await;
-    }
     dataset
         .create_index(
             &["text"],
@@ -1346,7 +1347,8 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         )
         .await
         .unwrap();
-    if reuse_version.is_some() {
+    let publication_path = dataset.manifest_location().path.to_string();
+    if defer_before_update {
         let metrics = compact_files(
             &mut dataset,
             CompactionOptions {
@@ -1358,7 +1360,7 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         )
         .await
         .unwrap();
-        assert_eq!(metrics.fragments_removed, 3);
+        assert_eq!(metrics.fragments_removed, 4);
     }
     let before = dataset.clone();
     let before_search = before
@@ -1423,17 +1425,29 @@ async fn fts_recovers_coverage_after_legacy_row_update(
             .iter()
             .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
             .map(|idx| idx.index_version),
-        reuse_version
+        defer_before_update.then_some(0)
     );
     let segment = stored
         .iter_mut()
         .find(|idx| idx.name == "text_idx")
         .unwrap();
     assert!(segment.results_are_row_addrs());
-    let segment_uuid = segment.uuid;
     let build_version = segment.dataset_version;
     assert!(segment.fragment_bitmap.as_mut().unwrap().insert(moved_to));
     persist_fixture(&mut updated, stored).await;
+    if let Some(target_rows_per_fragment) = eager_target_rows {
+        let metrics = compact_files(
+            &mut updated,
+            CompactionOptions {
+                target_rows_per_fragment,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(metrics.fragments_removed, 4);
+    }
     if clean_up_history {
         updated
             .cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
@@ -1441,7 +1455,42 @@ async fn fts_recovers_coverage_after_legacy_row_update(
             .unwrap();
     }
 
-    let reopened = DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap();
+    let query = FullTextSearchQuery::new_query(
+        MatchQuery::new("retained needle".into())
+            .with_column(Some("text".into()))
+            .with_operator(Operator::Or)
+            .with_fuzziness(Some(0))
+            .into(),
+    );
+    let check_retry = !defer_before_update && eager_target_rows.is_none() && !clean_up_history;
+    let (reopened, failing) = if check_retry {
+        let (dataset, failing) = open_with_failing_reads(dir.as_str(), publication_path).await;
+        failing.store(true, Ordering::SeqCst);
+        let error = dataset
+            .scan()
+            .full_text_search(query.clone())
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.inner(), lance_core::Error::IO { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("injected transient read failure"),
+            "{error}"
+        );
+        failing.store(false, Ordering::SeqCst);
+        (dataset, Some(failing))
+    } else {
+        (
+            DatasetBuilder::from_uri(dir.as_str()).load().await.unwrap(),
+            None,
+        )
+    };
     if clean_up_history {
         assert!(matches!(
             reopened.checkout_version(build_version + 1).await,
@@ -1450,48 +1499,79 @@ async fn fts_recovers_coverage_after_legacy_row_update(
                 | lance_core::Error::VersionNotFound { .. })
         ));
     }
+    let full_scan = reopened
+        .scan()
+        .filter("text IN ('retained', 'needle')")
+        .unwrap()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let matches = |batch: &RecordBatch| {
+        let mut rows: Vec<_> = batch[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                batch[ROW_ADDR]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .zip(
+                batch["other"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .map(|((id, address), value)| (id, RowAddress::from(address), value))
+            .collect();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    let expected = matches(&full_scan);
+    assert_eq!(
+        expected
+            .iter()
+            .map(|row| (row.0, row.2))
+            .collect::<Vec<_>>(),
+        [(0, 0), (1, 8), (3, 3)]
+    );
+    let dirty = expected[1].1.fragment_id();
+    if eager_target_rows.is_some() {
+        assert_eq!(expected[2].1.fragment_id(), dirty);
+    }
+    if eager_target_rows == Some(2) {
+        assert_ne!(expected[0].1.fragment_id(), dirty);
+    }
     for dataset in [&reopened, &updated] {
-        let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].uuid, segment_uuid);
-        assert!(
-            !segments[0]
-                .fragment_bitmap
-                .as_ref()
-                .unwrap()
-                .contains(moved_to)
-        );
-        let actual = dataset
-            .scan()
+        let mut scanner = dataset.scan();
+        scanner.with_fts_index_name("text_idx").unwrap();
+        scanner
             .with_row_id()
             .with_row_address()
-            .full_text_search(FullTextSearchQuery::new("needle".into()))
-            .unwrap()
-            .try_into_batch()
-            .await
+            .full_text_search(query.clone())
             .unwrap();
-        for column in [ROW_ID, ROW_ADDR, "other"] {
-            assert_eq!(actual[column].as_ref(), oracle[column].as_ref(), "{column}");
-        }
-        let retained = dataset
-            .scan()
-            .with_row_id()
-            .fast_search()
-            .full_text_search(FullTextSearchQuery::new("retained".into()))
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        assert_eq!(retained[ROW_ID].as_primitive::<UInt64Type>().values(), &[0]);
-        let moved_index_only = dataset
-            .scan()
-            .fast_search()
-            .full_text_search(FullTextSearchQuery::new("needle".into()))
-            .unwrap()
-            .try_into_batch()
-            .await
-            .unwrap();
-        assert_eq!(moved_index_only.num_rows(), 0);
+        let actual = scanner.try_into_batch().await.unwrap();
+        assert_eq!(matches(&actual), expected);
+
+        scanner.fast_search();
+        let fast = scanner.try_into_batch().await.unwrap();
+        let indexed: Vec<_> = expected
+            .iter()
+            .copied()
+            .filter(|row| row.1.fragment_id() != dirty)
+            .collect();
+        assert_eq!(matches(&fast), indexed);
+    }
+    if let Some(failing) = failing {
+        // The successful proof remains pinned, even when a later query
+        // cannot fetch the same historical transaction again.
+        failing.store(true, Ordering::SeqCst);
     }
     let stats = reopened
         .index_scan_statistics(
@@ -1502,7 +1582,7 @@ async fn fts_recovers_coverage_after_legacy_row_update(
         .unwrap();
     assert_eq!(
         stats.coverage.unwrap().uncovered_fragment_ids,
-        [moved_to].into_iter().collect()
+        [dirty].into_iter().collect()
     );
 }
 

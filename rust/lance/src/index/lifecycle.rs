@@ -56,7 +56,7 @@ use crate::index::provenance::{
     normalize_staged_coverage, normalize_staged_publication,
     plain_fts_coverage_requires_verification, prune_stale_segment_coverage,
     record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, verify_plain_fts_coverage, with_local_optimize_coverage,
+    restore_staged_v0_sources, unverified_plain_fts_coverage, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -686,54 +686,18 @@ impl Dataset {
         } else {
             indices
         };
-        let fri = indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME);
-        let (fts_provenance, unverifiable_fts) = if self.manifest.uses_stable_row_ids()
-            && self.staged_indices.is_none()
-            && indices.iter().any(plain_fts_coverage_requires_verification)
-        {
-            let table = self.table_view().to_table();
-            let sources = if fri.is_some_and(|fri| fri.index_version == 0) {
-                // load_all_indices() already applied v0 reuse. Verify the
-                // source bits, then replay v0 coverage for changed segments.
-                table.load_index_metadata().await?
-            } else {
-                indices.clone()
-            };
-            let (mut corrected, unverifiable) =
-                verify_plain_fts_coverage(self, sources.iter(), fri.is_some()).await;
-            if let Some(fri) = fri.filter(|fri| fri.index_version == 0)
-                && !corrected.is_empty()
-            {
-                let reuse =
-                    lance_table_runtime::commit::open_v0_frag_reuse_index(&table, fri).await?;
-                for coverage in corrected.values_mut() {
-                    reuse.remap_fragment_bitmap(coverage)?;
-                }
-            }
-            (corrected, unverifiable)
-        } else {
-            (HashMap::new(), BTreeSet::new())
-        };
-        let mut indices = indices;
-        if !fts_provenance.is_empty() {
-            for segment in Arc::make_mut(&mut indices) {
-                if let Some(coverage) = fts_provenance.get(&segment.uuid) {
-                    segment.fragment_bitmap = Some(coverage.clone());
-                }
-            }
-        }
         let mut listing = match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
             None
             | Some(IndexMetadata {
                 index_version: 0, ..
             }) => DerivedIndexListing {
-                indices: filter_unusable(indices),
+                indices: filter_unusable(indices.clone()),
                 unverifiable: BTreeSet::new(),
                 empty_segments: HashSet::new(),
-                fts_provenance: HashMap::new(),
+                fts_withdrawals: None,
             },
             Some(fri) if fri.index_version == 1 => {
-                frag_reuse_reader::load_indices(self, fri, &indices, fts_provenance).await?
+                frag_reuse_reader::load_indices(self, fri, &indices).await?
             }
             Some(fri) => {
                 return Err(Error::not_supported(format!(
@@ -742,8 +706,51 @@ impl Dataset {
                 )));
             }
         };
-        listing.unverifiable.extend(unverifiable_fts);
+        if self.manifest.uses_stable_row_ids()
+            && self.staged_indices.is_none()
+            && listing
+                .indices
+                .iter()
+                .any(plain_fts_coverage_requires_verification)
+        {
+            let withdrawals = self
+                .fts_coverage_withdrawals
+                .get_or_try_init(|| async {
+                    unverified_plain_fts_coverage(self, &indices)
+                        .await
+                        .map(Arc::new)
+                })
+                .await?;
+            if !withdrawals.is_empty() {
+                for segment in Arc::make_mut(&mut listing.indices) {
+                    if let Some(removed) = withdrawals.get(&segment.uuid)
+                        && let Some(coverage) = &mut segment.fragment_bitmap
+                    {
+                        // Keep the index definition even when its only live
+                        // rows return to the scan, which uses its tokenizer.
+                        *coverage -= removed;
+                    }
+                }
+            }
+            listing.fts_withdrawals = Some(withdrawals.clone());
+        }
         Ok(listing)
+    }
+
+    /// A session cache hit may come from another handle for this snapshot.
+    /// Pin its coverage proof here as well, or derive from the proof already
+    /// pinned here if this handle obtained a different result after cleanup.
+    pub(super) async fn accept_cached_fts_coverage(
+        &self,
+        cached: Option<&Arc<HashMap<Uuid, RoaringBitmap>>>,
+    ) -> bool {
+        let Some(cached) = cached else {
+            return true;
+        };
+        self.fts_coverage_withdrawals
+            .get_or_init(|| std::future::ready(cached.clone()))
+            .await
+            == cached
     }
 
     /// A stable-ID wrapper that may have inherited stale coverage from an
@@ -861,8 +868,8 @@ pub struct DerivedIndexListing {
     /// Logical indices with at least one segment whose coverage could not be
     /// verified. Those indices' listings hold for this call alone.
     pub unverifiable: BTreeSet<String>,
-    /// Corrected FTS coverage in source fragment space for tagged reuse planning.
-    pub(super) fts_provenance: HashMap<Uuid, RoaringBitmap>,
+    /// Unproven FTS claims withdrawn in the live fragment space.
+    pub(super) fts_withdrawals: Option<Arc<HashMap<Uuid, RoaringBitmap>>>,
 }
 
 /// Drop the segments no reader can open, keeping the input allocation when
@@ -1984,6 +1991,7 @@ impl DatasetIndexExt for Dataset {
             Ok(QueryIndexListing {
                 indices: listing.indices,
                 retry_derivation: retry_inference || !listing.unverifiable.is_empty(),
+                fts_withdrawals: listing.fts_withdrawals,
             })
         };
         // The key's e-tag is its generation token. Without one, a dataset
@@ -2008,6 +2016,13 @@ impl DatasetIndexExt for Dataset {
         let (listing, was_cached) = cache
             .get_or_insert_with_key_hit(derived_key, derive)
             .await?;
+        if was_cached
+            && !self
+                .accept_cached_fts_coverage(listing.fts_withdrawals.as_ref())
+                .await
+        {
+            return Ok(derive().await?.indices);
+        }
         if was_cached && listing.retry_derivation {
             let refreshed = Arc::new(derive().await?);
             cache.insert_with_key(&derived_key, refreshed.clone()).await;

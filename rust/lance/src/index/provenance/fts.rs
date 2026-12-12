@@ -2,16 +2,16 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::format::{Fragment, IndexMetadata, RowDatasetVersionMeta};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use crate::Dataset;
-use crate::index::scalar::inverted::fragments_with_fts_documents;
+use crate::index::frag_reuse_reader::FragmentReuseIndex;
 use crate::index::segment::{index_is_usable, segment_has_inverted_details};
+use crate::{Dataset, Result};
 
 use super::{read_index_publication, same_physical_segment};
 
@@ -31,133 +31,202 @@ fn local_build_version(dataset: &Dataset, index: &IndexMetadata) -> Option<u64> 
         .then_some(index.dataset_version)
 }
 
-/// Fragment claims that cannot be ruled out as late row moves from metadata alone.
-pub(in crate::index) fn plain_fts_rewrite_candidates(
+fn rewrite_candidates(
     dataset: &Dataset,
     index: &IndexMetadata,
-    has_fragment_reuse: bool,
+    claimed: &RoaringBitmap,
 ) -> RoaringBitmap {
-    let build_version = local_build_version(dataset, index);
-    if build_version == Some(dataset.manifest.version)
-        || !plain_fts_coverage_requires_verification(index)
-    {
-        return RoaringBitmap::new();
-    }
     let fragments = dataset.fragments();
-    index
-        .fragment_bitmap
+    let build_version = local_build_version(dataset, index);
+    claimed
         .iter()
-        .flatten()
         .filter(|&id| {
-            match fragments.binary_search_by_key(&u64::from(id), |fragment| fragment.id) {
-                Ok(position) => !can_rule_out_late_row_rewrite(&fragments[position], build_version),
-                // Only a reuse mapping could make retired provenance live.
-                Err(_) => has_fragment_reuse,
-            }
+            fragments
+                .binary_search_by_key(&u64::from(id), |fragment| fragment.id)
+                .is_ok_and(|position| {
+                    !can_rule_out_late_row_rewrite(&fragments[position], build_version)
+                })
         })
         .collect()
 }
 
-/// Restrict the stored coverage of plain FTS segments before deriving any
-/// fragment-reuse destinations. Writers that did not recognize the address
-/// domain granted coverage to new fragments on stable-ID updates, even though
-/// the files they kept still address only the old fragments.
-pub(in crate::index) async fn verify_plain_fts_coverage<'a>(
+/// Fragment claims that cannot be ruled out as late row moves from metadata alone.
+pub(in crate::index) fn plain_fts_rewrite_candidates(
     dataset: &Dataset,
-    indices: impl IntoIterator<Item = &'a IndexMetadata>,
-    has_fragment_reuse: bool,
-) -> (HashMap<Uuid, RoaringBitmap>, BTreeSet<String>) {
-    let mut corrected = HashMap::new();
-    let mut unverifiable = BTreeSet::new();
-    let mut published_indices = HashMap::new();
-    let mut build_fragments: HashMap<u64, Option<Arc<RoaringBitmap>>> = HashMap::new();
-    for index in indices {
+    index: &IndexMetadata,
+) -> RoaringBitmap {
+    if plain_fts_coverage_requires_verification(index)
+        && let Some(claimed) = &index.fragment_bitmap
+    {
+        rewrite_candidates(dataset, index, claimed)
+    } else {
+        RoaringBitmap::new()
+    }
+}
+
+/// Find live fragments that must be scanned despite a plain FTS segment's claim.
+/// Old writers granted coverage to the outputs of stable-ID row updates. An
+/// eager compaction can then merge those rows with indexed rows, carrying the
+/// claim forward without adding the missing documents. Compaction preserves
+/// row update versions and the earliest input segment's build watermark.
+///
+/// The usual case needs only manifest metadata. For a suspect fragment, one
+/// CreateIndex record per build version can prove which fragments supplied
+/// the same physical segment. If the record is unavailable or insufficient,
+/// scan the unproven fragment. The existence of some documents in a fragment
+/// does not establish whole-fragment coverage.
+pub(in crate::index) async fn unverified_plain_fts_coverage(
+    dataset: &Dataset,
+    indices: &[IndexMetadata],
+) -> Result<HashMap<Uuid, RoaringBitmap>> {
+    let fri = indices
+        .iter()
+        .find(|index| index.name == FRAG_REUSE_INDEX_NAME);
+    let tagged = match fri.filter(|index| index.index_version == 1) {
+        Some(fri) => Some(FragmentReuseIndex::open(dataset, fri).await?),
+        None => None,
+    };
+    let mut groups: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    for index in indices
+        .iter()
+        .filter(|index| plain_fts_coverage_requires_verification(index))
+    {
         let Some(claimed) = &index.fragment_bitmap else {
             continue;
         };
-        let mut candidates = plain_fts_rewrite_candidates(dataset, index, has_fragment_reuse);
-        if candidates.is_empty() {
-            continue;
-        }
-        let build_version = local_build_version(dataset, index);
-        let published = if let Some(build_version) = build_version {
-            match published_indices.entry(build_version) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(
-                    read_index_publication(dataset, build_version)
-                        .await
-                        .ok()
-                        .flatten(),
-                ),
+        let candidates = match &tagged {
+            // Consider each segment's possible destinations independently of
+            // format-marker reads, which may fail and be retried between calls.
+            Some(tagged) => {
+                let ownership = tagged.segment_ownership(claimed);
+                rewrite_candidates(
+                    dataset,
+                    index,
+                    &(&ownership.stored | &ownership.descendants),
+                )
             }
-            .as_ref()
-            .and_then(|indices| {
-                indices.iter().find(|published| {
-                    same_physical_segment(published, index)
-                        && published.local_fragment_aliases == index.local_fragment_aliases
-                })
-            })
-            .and_then(|segment| segment.fragment_bitmap.as_ref())
-        } else {
-            None
+            None => rewrite_candidates(dataset, index, claimed),
         };
-        if let Some(published) = published {
-            // A normal build already recorded which fragments supplied these
-            // files. Use that evidence without reading the index itself.
-            candidates -= published;
-        } else {
-            if let Some(build_version) = build_version {
-                // A later in-place change can advance the row stamp without
-                // moving addresses. The build snapshot proves that fragment
-                // existed, even if it contained only NULL text.
-                let built = match build_fragments.entry(build_version) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let built = dataset.checkout_version(build_version).await.ok();
-                        entry.insert(built.map(|built| built.fragment_bitmap().clone()))
-                    }
-                };
-                if let Some(built) = built {
-                    candidates -= built.as_ref();
-                }
-            }
-            if !candidates.is_empty() {
-                match fragments_with_fts_documents(dataset, index, &candidates).await {
-                    Ok(found) => candidates -= &found,
-                    Err(error) => {
-                        log::warn!(
-                            "Could not verify coverage of FTS index '{}' ({}): {error}",
-                            index.name,
-                            index.uuid,
-                        );
-                        unverifiable.insert(index.name.clone());
-                    }
-                }
-            }
-        }
-        if !candidates.is_empty() {
-            corrected.insert(index.uuid, claimed - &candidates);
+        if tagged.is_some() || !candidates.is_empty() {
+            groups
+                .entry(&index.name)
+                .or_default()
+                .push((index, candidates));
         }
     }
-    (corrected, unverifiable)
+    if !groups
+        .values()
+        .flatten()
+        .any(|(_, candidates)| !candidates.is_empty())
+    {
+        return Ok(HashMap::new());
+    }
+    let legacy = match fri.filter(|index| index.index_version == 0) {
+        Some(fri) => {
+            let table = dataset.table_view().to_table();
+            Some(lance_table_runtime::commit::open_v0_frag_reuse_index(&table, fri).await?)
+        }
+        None => None,
+    };
+    let mut publications = HashMap::new();
+    let mut unverified = HashMap::new();
+    for group in groups.into_values() {
+        if group.iter().all(|(_, candidates)| candidates.is_empty()) {
+            continue;
+        }
+        let mut proven_coverage = Vec::with_capacity(group.len());
+        for (index, _) in &group {
+            let mut proven = RoaringBitmap::new();
+            if let Some(version) = local_build_version(dataset, index)
+                .filter(|&version| version < dataset.manifest.version)
+            {
+                let published = match publications.entry(version) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(read_index_publication(dataset, version).await?)
+                    }
+                };
+                if let Some(built) = published.as_ref().and_then(|indices| {
+                    indices.iter().find(|built| {
+                        same_physical_segment(built, index)
+                            && built.local_fragment_aliases == index.local_fragment_aliases
+                    })
+                }) && let Some(bitmap) = &built.fragment_bitmap
+                {
+                    proven = bitmap.clone();
+                    if let Some(legacy) = &legacy {
+                        legacy.remap_fragment_bitmap(&mut proven)?;
+                    } else if tagged.is_some()
+                        && let Some(claimed) = &index.fragment_bitmap
+                    {
+                        // Tagged bitmaps are source provenance. Retain withdrawals
+                        // before deciding whether the group covers a destination.
+                        proven &= claimed;
+                    }
+                }
+            }
+            proven_coverage.push(proven);
+        }
+        if let Some(tagged) = &tagged {
+            let proven = tagged.segment_coverage(&proven_coverage);
+            let mut incomplete = RoaringBitmap::new();
+            for ((_, candidates), proven) in group.iter().zip(proven) {
+                incomplete |= candidates - &proven;
+            }
+            // A tagged destination can need postings from several siblings.
+            // Withdrawing any contribution makes the fragment residual for the
+            // entire logical index, including siblings that hold other rows.
+            if !incomplete.is_empty() {
+                for (index, _) in group {
+                    unverified.insert(index.uuid, incomplete.clone());
+                }
+            }
+        } else {
+            for ((index, mut candidates), proven) in group.into_iter().zip(proven_coverage) {
+                candidates -= &proven;
+                if !candidates.is_empty() {
+                    unverified.insert(index.uuid, candidates);
+                }
+            }
+        }
+    }
+    Ok(unverified)
 }
 
-/// A pure row rewrite preserves creation versions and stamps every new
-/// physical row with the update version. Equal creation and update version
-/// sequences prove no such rewrite. An older stamp on the first physical row
-/// proves there was no row rewrite after this segment's build.
-fn can_rule_out_late_row_rewrite(fragment: &Fragment, local_build_version: Option<u64>) -> bool {
-    let Some(last_updated @ RowDatasetVersionMeta::Inline(_)) =
-        &fragment.last_updated_at_version_meta
+fn can_rule_out_late_row_rewrite(fragment: &Fragment, build_version: Option<u64>) -> bool {
+    let Some(updated @ RowDatasetVersionMeta::Inline(_)) = &fragment.last_updated_at_version_meta
     else {
         return false;
     };
-    fragment.created_at_version_meta.as_ref() == Some(last_updated)
-        || local_build_version.is_some_and(|build_version| {
-            last_updated
-                .load_sequence()
-                .ok()
-                .and_then(|versions| versions.version_at(0))
-                .is_some_and(|version| version <= build_version)
-        })
+    let Ok(versions) = updated.load_sequence() else {
+        return false;
+    };
+    if fragment.physical_rows.map(|count| count as u64) != Some(versions.len()) {
+        return false;
+    }
+    // A row move changes the update stamp and preserves the earlier creation
+    // stamp. Check every run, since compaction may have combined old and moved
+    // rows and the first physical row can predate the build.
+    fragment.created_at_version_meta.as_ref() == Some(updated)
+        || build_version
+            .is_some_and(|version| versions.runs.iter().all(|run| run.version() <= version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_table::format::RowDatasetVersionSequence;
+
+    #[test]
+    fn incomplete_lineage_does_not_prove_fts_coverage() {
+        let mut fragment = Fragment::new(0);
+        fragment.physical_rows = Some(2);
+        assert!(!can_rule_out_late_row_rewrite(&fragment, Some(1)));
+
+        let versions = RowDatasetVersionSequence::from_uniform_row_count(1, 1);
+        let partial = RowDatasetVersionMeta::from_sequence(&versions).unwrap();
+        fragment.created_at_version_meta = Some(partial.clone());
+        fragment.last_updated_at_version_meta = Some(partial);
+        assert!(!can_rule_out_late_row_rewrite(&fragment, Some(1)));
+    }
 }

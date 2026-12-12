@@ -41,7 +41,6 @@ pub(super) async fn load_indices(
     dataset: &Dataset,
     fri: &IndexMetadata,
     indices: &[IndexMetadata],
-    fts_provenance: HashMap<Uuid, RoaringBitmap>,
 ) -> Result<DerivedIndexListing> {
     let mapping = FragmentReuseIndex::open(dataset, fri).await?;
     let mut groups: HashMap<&str, Vec<(usize, &IndexMetadata)>> = HashMap::new();
@@ -111,12 +110,10 @@ pub(super) async fn load_indices(
             .into_iter()
             .zip(mapping.segment_coverage(&provenance))
         {
-            if coverage.is_empty() && !fts_provenance.contains_key(&index.uuid) {
+            if coverage.is_empty() {
                 empty_segments.insert(index.uuid);
                 continue;
             }
-            // A legacy bitmap repair can leave no indexed rows. The scan still
-            // needs this FTS definition to tokenize the uncovered fragments.
             let mut index = index.clone();
             index.fragment_bitmap = Some(coverage);
             result[position] = Some(index);
@@ -126,7 +123,7 @@ pub(super) async fn load_indices(
         indices: Arc::new(result.into_iter().flatten().collect()),
         unverifiable,
         empty_segments,
-        fts_provenance,
+        fts_withdrawals: None,
     })
 }
 
