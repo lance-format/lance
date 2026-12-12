@@ -416,23 +416,6 @@ impl ObjectStoreProvider for HuggingfaceStoreProvider {
         Ok(hf_object_store_prefix(url, &parsed, revision.as_deref()))
     }
 
-    fn has_same_read_authority(
-        &self,
-        url: &Url,
-        primary: &HashMap<String, String>,
-        scoped: &HashMap<String, String>,
-    ) -> Result<bool> {
-        let parsed = parse_hf_url(url)?;
-        if parsed.repo_type == "bucket" {
-            return Ok(true);
-        }
-        let revision = |options| {
-            resolve_hf_revision(parsed.revision.as_deref(), Some(options))
-                .map(|revision| revision.unwrap_or_else(|| HF_DEFAULT_REVISION.to_string()))
-        };
-        Ok(revision(primary)? == revision(scoped)?)
-    }
-
     fn calculate_object_store_prefix_for_match(
         &self,
         url: &Url,

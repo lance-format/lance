@@ -354,41 +354,6 @@ impl AwsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for AwsStoreProvider {
-    fn has_same_read_authority(
-        &self,
-        url: &Url,
-        primary: &HashMap<String, String>,
-        scoped: &HashMap<String, String>,
-    ) -> Result<bool> {
-        let route = |options: &HashMap<String, String>| {
-            let mut options = StorageOptions::new(options.clone());
-            options.with_env_s3();
-            let use_opendal = options.get("use_opendal").is_some_and(|v| str_is_truthy(v));
-            let is_express = check_s3_express(url, &options);
-            let s3 = options.as_s3_options();
-            let (endpoint, virtual_hosted) = if use_opendal {
-                (
-                    options.get("endpoint").cloned(),
-                    options.get("enable_virtual_host_style"),
-                )
-            } else {
-                (
-                    effective_s3_endpoint(&s3).map(String::from),
-                    s3.get(&AmazonS3ConfigKey::VirtualHostedStyleRequest),
-                )
-            };
-            // A profile can supply an endpoint when it is absent from the options.
-            let profile = if endpoint.is_none() && !use_opendal {
-                explicit_s3_profile(&options).map(String::from)
-            } else {
-                None
-            };
-            let virtual_hosted = virtual_hosted.is_some_and(|v| str_is_truthy(v));
-            (use_opendal, endpoint, profile, is_express, virtual_hosted)
-        };
-        Ok(route(primary) == route(scoped))
-    }
-
     async fn new_store(
         &self,
         mut base_path: Url,

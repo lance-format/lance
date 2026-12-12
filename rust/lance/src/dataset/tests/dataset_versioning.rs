@@ -7832,11 +7832,7 @@ async fn clone_branch_tree(source: &Dataset, branch: &str) {
         .with_object_store(source.table_state.object_store.clone())
         .with_commit_handler(source.table_state.commit_handler.clone())
         .with_exact_storage_format(source.manifest.data_storage_format.lance_file_format())
-        .execute_with_clone_context(
-            Transaction::new(version, clone, None),
-            Some(source.table_view().to_table()),
-            None,
-        )
+        .execute(Transaction::new(version, clone, None))
         .await
         .unwrap();
 }

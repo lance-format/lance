@@ -104,11 +104,6 @@ pub trait CommitLifecycleHook: Send + Sync {
         None
     }
 
-    /// The source snapshot selected by the host for this clone.
-    fn clone_source(&self) -> Option<&Table> {
-        None
-    }
-
     /// Copy managed blob payloads and rewrite their descriptors before
     /// publishing a deep clone.
     async fn copy_managed_blobs(

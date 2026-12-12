@@ -32,7 +32,6 @@ pub struct LanceCommitHook {
     session: Arc<Session>,
     read_dataset: Option<Arc<Dataset>>,
     transaction_read_version: Option<u64>,
-    clone_source: Option<Table>,
     initial_history_lock: Option<InitialHistoryLock>,
 }
 
@@ -42,7 +41,6 @@ impl LanceCommitHook {
             session,
             read_dataset: None,
             transaction_read_version: None,
-            clone_source: None,
             initial_history_lock: None,
         }
     }
@@ -57,12 +55,7 @@ impl LanceCommitHook {
         self
     }
 
-    pub(crate) fn with_clone_context(
-        mut self,
-        source: Option<Table>,
-        lock: Option<InitialHistoryLock>,
-    ) -> Self {
-        self.clone_source = source;
+    pub(crate) fn with_initial_history_lock(mut self, lock: Option<InitialHistoryLock>) -> Self {
         self.initial_history_lock = lock;
         self
     }
@@ -203,10 +196,6 @@ impl CommitIndexHook for LanceCommitHook {
 impl CommitLifecycleHook for LanceCommitHook {
     fn initial_history_lock(&self) -> Option<&InitialHistoryLock> {
         self.initial_history_lock.as_ref()
-    }
-
-    fn clone_source(&self) -> Option<&Table> {
-        self.clone_source.as_ref()
     }
 
     async fn copy_managed_blobs(

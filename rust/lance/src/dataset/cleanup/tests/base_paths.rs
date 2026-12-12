@@ -861,7 +861,7 @@ async fn parent_base_ids_follow_branch_lineage_then_location(
     let id = base.id;
     manifest.base_paths.insert(id, base);
     assert_eq!(
-        task.parent_base_ids(&manifest).unwrap().contains(&Some(id)),
+        task.parent_base_ids(&manifest).contains(&Some(id)),
         is_parent
     );
 }
@@ -968,7 +968,7 @@ async fn same_path_on_another_azure_account_is_not_a_parent_base() {
         .unwrap();
         (
             opened.store_prefix.clone(),
-            task.parent_base_ids(&manifest).unwrap().contains(&Some(7)),
+            task.parent_base_ids(&manifest).contains(&Some(7)),
         )
     }
 
@@ -1007,7 +1007,7 @@ async fn unnamed_root_keeps_a_relative_uri_recorded_elsewhere() {
         manifest
             .base_paths
             .insert(7, BasePath::new(7, "../dataset".to_string(), None, true));
-        assert!(task.parent_base_ids(&manifest).unwrap().contains(&Some(7)));
+        assert!(task.parent_base_ids(&manifest).contains(&Some(7)));
         return;
     }
 

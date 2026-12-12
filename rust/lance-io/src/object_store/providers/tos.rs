@@ -112,25 +112,6 @@ impl TosStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for TosStoreProvider {
-    fn has_same_read_authority(
-        &self,
-        url: &Url,
-        primary: &HashMap<String, String>,
-        scoped: &HashMap<String, String>,
-    ) -> Result<bool> {
-        let endpoint = |options: &HashMap<String, String>| -> Result<_> {
-            let mut options = Self::base_tos_options(url, &StorageOptions(options.clone()))?;
-            Ok(options
-                .remove("tos_endpoint")
-                .or_else(|| options.remove("endpoint")))
-        };
-        Ok(endpoint(primary)? == endpoint(scoped)?)
-    }
-
-    fn refreshes_read_authority(&self) -> bool {
-        true
-    }
-
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =

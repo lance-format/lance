@@ -10,7 +10,6 @@ use arrow_array::{ArrayRef, StructArray};
 use arrow_schema::Field as ArrowField;
 use lance_datafusion::utils::from_datafusion_stream;
 use object_store::path::Path;
-use roaring::RoaringBitmap;
 
 use super::locate::join_base_and_relative_path;
 use crate::dataset::Dataset;
@@ -22,7 +21,6 @@ pub(super) async fn managed_references(
     dataset: &Dataset,
     mut scan: crate::dataset::scanner::Scanner,
     include_registered_sidecars: bool,
-    external_bases: Option<&mut RoaringBitmap>,
 ) -> Result<HashSet<(Option<u32>, String)>> {
     let names = dataset
         .schema()
@@ -36,11 +34,10 @@ pub(super) async fn managed_references(
     }
     scan.project(&names)?.with_row_address();
     let stream = from_datafusion_stream(scan.try_into_stream().await?.into());
-    lance_table_runtime::blob::scan_blob_references(
+    lance_table_runtime::blob::managed_references(
         &dataset.table_view().to_table(),
         stream,
         include_registered_sidecars,
-        external_bases,
     )
     .await
 }
@@ -66,7 +63,7 @@ pub(in crate::dataset) async fn managed_paths(
     owner_base_ids: &BTreeSet<Option<u32>>,
     scan: crate::dataset::scanner::Scanner,
 ) -> Result<HashSet<Path>> {
-    let references = managed_references(dataset, scan, false, None).await?;
+    let references = managed_references(dataset, scan, false).await?;
     let mut paths = HashSet::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
     let primary = primary_root(dataset, owner);
@@ -339,7 +336,7 @@ mod tests {
         let expected_flags = if enabled { flag } else { 0 };
         assert_eq!(dataset.manifest.reader_feature_flags & flag, expected_flags);
         assert_eq!(dataset.manifest.writer_feature_flags & flag, expected_flags);
-        for (_, uri) in managed_references(&dataset, dataset.scan(), false, None)
+        for (_, uri) in managed_references(&dataset, dataset.scan(), false)
             .await
             .unwrap()
         {

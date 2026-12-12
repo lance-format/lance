@@ -134,7 +134,7 @@ async fn fri_external_location(
     Ok((dataset.object_store(index.base_id).await?, path))
 }
 
-pub(super) async fn read_fri_external_range(
+async fn read_fri_external_range(
     store: &ObjectStore,
     path: &Path,
     file: &ExternalFile,

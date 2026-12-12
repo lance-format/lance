@@ -39,25 +39,11 @@ impl AzureBlobStoreProvider {
     fn normalize_opendal_azure_options(
         options: &HashMap<String, String>,
     ) -> HashMap<String, String> {
-        // OpenDAL lowercases keys during deserialization. Resolve case
-        // conflicts before aliases so reads and operator construction agree.
-        let mut normalized = HashMap::<String, (&str, &str)>::with_capacity(options.len());
-        for (key, value) in options {
-            let lower = key.to_lowercase();
-            let key = key.as_str();
-            if normalized.get(&lower).is_some_and(|(selected, _)| {
-                (key != lower.as_str(), key) >= (*selected != lower.as_str(), *selected)
-            }) {
-                continue;
-            }
-            normalized.insert(lower, (key, value.as_str()));
-        }
-        let mut config_map: HashMap<_, _> = normalized
-            .into_iter()
-            .map(|(key, (_, value))| (key, value.to_string()))
-            .collect();
+        // Start with all options so unknown keys are forwarded to OpenDAL.
+        let mut config_map = options.clone();
 
-        // The OpenDAL key wins when supplied, followed by aliases in order.
+        // Normalize well-known aliases into canonical OpenDAL key names.
+        // Remove the alias after resolving to avoid duplicate/conflicting entries.
         let alias_groups: &[(&str, &[&str])] = &[
             ("account_name", &["azure_storage_account_name"]),
             ("endpoint", &["azure_storage_endpoint", "azure_endpoint"]),
@@ -82,9 +68,17 @@ impl AzureBlobStoreProvider {
         ];
 
         for (canonical, aliases) in alias_groups {
-            for alias in *aliases {
-                if let Some(value) = config_map.remove(*alias) {
-                    config_map.entry(canonical.to_string()).or_insert(value);
+            if !config_map.contains_key(*canonical) {
+                for alias in *aliases {
+                    if let Some(value) = config_map.remove(*alias) {
+                        config_map.insert(canonical.to_string(), value);
+                        break;
+                    }
+                }
+            } else {
+                // Canonical key exists; remove aliases to avoid conflicts.
+                for alias in *aliases {
+                    config_map.remove(*alias);
                 }
             }
         }
@@ -92,10 +86,10 @@ impl AzureBlobStoreProvider {
         config_map
     }
 
-    fn opendal_azure_config(
+    fn build_opendal_operator(
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<Operator> {
         // Start with all storage options as the config map
         // OpenDAL will handle environment variables through its default credentials chain
         let mut config_map = Self::normalize_opendal_azure_options(&storage_options.0);
@@ -114,7 +108,9 @@ impl AzureBlobStoreProvider {
                     config_map.insert("root".to_string(), format!("/{}", prefix));
                 }
 
-                Ok(config_map)
+                Operator::from_iter::<Azblob>(config_map).map_err(|e| {
+                    Error::invalid_input(format!("Failed to create Azure Blob operator: {:?}", e))
+                })
             }
             "abfss" => {
                 let filesystem = base_path.username();
@@ -140,30 +136,17 @@ impl AzureBlobStoreProvider {
                     config_map.insert("root".to_string(), format!("/{}", root_path));
                 }
 
-                Ok(config_map)
+                Operator::from_iter::<Azdls>(config_map).map_err(|e| {
+                    Error::invalid_input(format!(
+                        "Failed to create Azure DFS (ADLS Gen2) operator: {:?}",
+                        e
+                    ))
+                })
             }
             _ => Err(Error::invalid_input(format!(
                 "Unsupported Azure scheme: {}",
                 base_path.scheme()
             ))),
-        }
-    }
-
-    fn build_opendal_operator(
-        base_path: &Url,
-        storage_options: &StorageOptions,
-    ) -> Result<Operator> {
-        let config = Self::opendal_azure_config(base_path, storage_options)?;
-        if base_path.scheme() == "az" {
-            Operator::from_iter::<Azblob>(config).map_err(|error| {
-                Error::invalid_input(format!("Failed to create Azure Blob operator: {error:?}"))
-            })
-        } else {
-            Operator::from_iter::<Azdls>(config).map_err(|error| {
-                Error::invalid_input(format!(
-                    "Failed to create Azure DFS (ADLS Gen2) operator: {error:?}"
-                ))
-            })
         }
     }
 
@@ -360,41 +343,6 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
     ) -> Result<String> {
         Self::calculate_object_store_prefix_with_env(url, storage_options, &ENV_OPTIONS.0)
     }
-
-    fn has_same_read_authority(
-        &self,
-        url: &Url,
-        primary: &HashMap<String, String>,
-        scoped: &HashMap<String, String>,
-    ) -> Result<bool> {
-        let routing_options = |options: &HashMap<String, String>| -> Result<_> {
-            let mut options = StorageOptions::new(options.clone());
-            options.with_env_azure();
-            if options.get("use_opendal").is_some_and(|v| str_is_truthy(v)) {
-                let mut config = Self::opendal_azure_config(url, &options)?;
-                return Ok((
-                    true,
-                    config.remove("account_name"),
-                    config.remove("endpoint"),
-                    false,
-                    false,
-                ));
-            }
-            let mut native = options.as_azure_options();
-            Ok((
-                false,
-                Some(self.calculate_object_store_prefix(url, Some(&options.0))?),
-                native.remove(&AzureConfigKey::Endpoint),
-                native
-                    .get(&AzureConfigKey::UseEmulator)
-                    .is_some_and(|v| str_is_truthy(v)),
-                native
-                    .get(&AzureConfigKey::UseFabricEndpoint)
-                    .is_some_and(|v| str_is_truthy(v)),
-            ))
-        };
-        Ok(routing_options(primary)? == routing_options(scoped)?)
-    }
 }
 
 static ENV_OPTIONS: LazyLock<StorageOptions> = LazyLock::new(StorageOptions::from_env);
@@ -467,29 +415,6 @@ mod tests {
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
     use crate::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
     use std::collections::HashMap;
-
-    #[rstest::rstest]
-    #[case::canonical("account_name", "ACCOUNT_NAME")]
-    #[case::canonical_after_case_normalization("ACCOUNT_NAME", "azure_storage_account_name")]
-    #[case::endpoint_alias_order("AZURE_STORAGE_ENDPOINT", "azure_endpoint")]
-    fn opendal_configuration_resolves_equivalent_keys(
-        #[case] preferred: &str,
-        #[case] conflicting: &str,
-    ) {
-        let options = StorageOptions(HashMap::from([
-            (preferred.to_owned(), "preferred".to_owned()),
-            (conflicting.to_owned(), "conflicting".to_owned()),
-        ]));
-        let url = Url::parse("az://container/table").unwrap();
-        let config = AzureBlobStoreProvider::opendal_azure_config(&url, &options).unwrap();
-        let canonical = if preferred.to_ascii_lowercase().ends_with("endpoint") {
-            "endpoint"
-        } else {
-            "account_name"
-        };
-        assert_eq!(config[canonical], "preferred");
-        assert!(!config.values().any(|value| value == "conflicting"));
-    }
 
     #[rstest::rstest]
     #[case::canonical("azure_storage_account_name", "account_name")]

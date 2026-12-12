@@ -26,7 +26,6 @@ use lance_namespace::LanceNamespace;
 use lance_namespace::models::DescribeTableRequest;
 use tokio::sync::{Mutex, RwLock};
 
-use super::providers::InheritedReadAuthority;
 use crate::{Error, Result};
 
 /// Key for the expiration timestamp in storage options HashMap
@@ -236,58 +235,36 @@ pub fn resolve_base_scoped_options(
 pub struct BaseScopedStorageOptionsProvider {
     inner: Arc<StorageOptionsAccessor>,
     base_id: Option<u32>,
-    read_authority: Option<InheritedReadAuthority>,
 }
 
 impl BaseScopedStorageOptionsProvider {
     pub fn new(inner: Arc<StorageOptionsAccessor>, base_id: Option<u32>) -> Self {
-        Self {
-            inner,
-            base_id,
-            read_authority: None,
-        }
-    }
-
-    async fn read(&self, force: bool) -> Result<super::StorageOptions> {
-        let scope = StorageOptionsScope::Base(self.base_id);
-        if self.read_authority.is_none() {
-            return Box::pin(self.inner.read_storage_options(scope, force)).await;
-        }
-
-        let snapshot = self.inner.read_cached_options(scope, force).await?;
-        let scoped = scope.resolve(&snapshot.options).into_owned();
-        if let (Some(base_id), Some(authority)) = (self.base_id, &self.read_authority) {
-            // Providers that rebuild their store merge initial and current options.
-            // Compare both scopes from the same refresh snapshot and keep initial
-            // values for aliases that the provider did not send this time.
-            let empty = HashMap::new();
-            let initial = self.inner.initial_storage_options().unwrap_or(&empty);
-            let mut primary_config = resolve_base_scoped_options(initial, None);
-            primary_config.extend(resolve_base_scoped_options(&snapshot.options, None));
-            let mut scoped_config = resolve_base_scoped_options(initial, Some(base_id));
-            scoped_config.extend(scoped.clone());
-            authority.validate(base_id, &primary_config, &scoped_config)?;
-        }
-        Ok(super::StorageOptions(scoped))
+        Self { inner, base_id }
     }
 }
 
 #[async_trait]
 impl StorageOptionsProvider for BaseScopedStorageOptionsProvider {
     async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
-        Ok(Some(self.read(false).await?.0))
+        let options = self
+            .inner
+            .read_storage_options(StorageOptionsScope::Base(self.base_id), false)
+            .await?;
+        Ok(Some(options.0))
     }
 
     async fn force_fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
-        Ok(Some(self.read(true).await?.0))
+        let options = self
+            .inner
+            .read_storage_options(StorageOptionsScope::Base(self.base_id), true)
+            .await?;
+        Ok(Some(options.0))
     }
 
     fn provider_id(&self) -> String {
-        let parent = self.inner.accessor_id();
-        match (self.base_id, self.read_authority.is_some()) {
-            (Some(id), true) => format!("base-scoped-read[base_id={id}]({parent})"),
-            (Some(id), false) => format!("base-scoped[base_id={id}]({parent})"),
-            (None, _) => format!("base-scoped[default]({parent})"),
+        match self.base_id {
+            Some(id) => format!("base-scoped[base_id={}]({})", id, self.inner.accessor_id()),
+            None => format!("base-scoped[default]({})", self.inner.accessor_id()),
         }
     }
 }
@@ -311,7 +288,7 @@ impl StorageOptionsProvider for BaseScopedStorageOptionsProvider {
 /// Concurrent reads share a refresh when it makes their options fresh.
 pub struct StorageOptionsAccessor {
     /// Initial/fallback static storage options
-    initial_options: Option<Arc<StorageOptionsSnapshot>>,
+    initial_options: Option<StorageOptionsSnapshot>,
 
     /// Optional dynamic provider for refreshing options
     provider: Option<Arc<dyn StorageOptionsProvider>>,
@@ -374,7 +351,7 @@ struct CachedAbsence {
     fallback_scopes: HashSet<StorageOptionsScope>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct StorageOptionsSnapshot {
     options: HashMap<String, String>,
     /// Earliest expiration across the raw map, including every base.
@@ -400,22 +377,15 @@ impl StorageOptionsSnapshot {
         }
     }
 
-    fn expires_at(&self, scope: StorageOptionsScope) -> Option<u64> {
-        let primary = self.options.get(EXPIRES_AT_MILLIS_KEY);
-        match scope {
+    fn view(&self, scope: StorageOptionsScope) -> (Cow<'_, HashMap<String, String>>, Option<u64>) {
+        let options = scope.resolve(&self.options);
+        let expiry = match scope {
             StorageOptionsScope::Raw => self.raw_expires_at_millis,
-            StorageOptionsScope::Base(None) => primary.and_then(|value| value.parse().ok()),
-            StorageOptionsScope::Base(Some(base_id)) => self
-                .options
-                .iter()
-                .filter_map(|(key, value)| {
-                    (parse_base_scoped_key(key) == Some((base_id, EXPIRES_AT_MILLIS_KEY)))
-                        .then_some(value)
-                })
-                .last()
-                .or(primary)
+            StorageOptionsScope::Base(_) => options
+                .get(EXPIRES_AT_MILLIS_KEY)
                 .and_then(|value| value.parse().ok()),
-        }
+        };
+        (options, expiry)
     }
 }
 
@@ -437,7 +407,7 @@ impl StorageOptionsAccessor {
         let refresh_offset = Self::extract_refresh_offset(&options);
 
         Self {
-            initial_options: Some(Arc::new(StorageOptionsSnapshot::new(options))),
+            initial_options: Some(StorageOptionsSnapshot::new(options)),
             provider: None,
             cache: RwLock::new(Arc::default()),
             refresh_gate: Mutex::new(()),
@@ -483,7 +453,7 @@ impl StorageOptionsAccessor {
         let refresh_offset = Self::extract_refresh_offset(&initial_options);
 
         Self {
-            initial_options: Some(Arc::new(StorageOptionsSnapshot::new(initial_options))),
+            initial_options: Some(StorageOptionsSnapshot::new(initial_options)),
             provider: Some(provider),
             cache: RwLock::new(Arc::default()),
             refresh_gate: Mutex::new(()),
@@ -525,13 +495,10 @@ impl StorageOptionsAccessor {
         force: bool,
     ) -> Result<super::StorageOptions> {
         if let Some(scoped) = &self.scoped_provider {
-            let options = if scoped.read_authority.is_some() {
-                scoped.read(force).await?
-            } else {
-                let base_scope = StorageOptionsScope::Base(scoped.base_id);
-                let snapshot = scoped.inner.read_cached_options(base_scope, force).await?;
-                super::StorageOptions(base_scope.resolve(&snapshot.options).into_owned())
-            };
+            let options = scoped
+                .inner
+                .read_cached_options(StorageOptionsScope::Base(scoped.base_id), force)
+                .await?;
             return Ok(match scope {
                 StorageOptionsScope::Raw => options,
                 StorageOptionsScope::Base(base_id) => {
@@ -540,19 +507,18 @@ impl StorageOptionsAccessor {
             });
         }
 
-        let snapshot = self.read_cached_options(scope, force).await?;
-        Ok(super::StorageOptions(
-            scope.resolve(&snapshot.options).into_owned(),
-        ))
+        self.read_cached_options(scope, force).await
     }
 
     async fn read_cached_options(
         &self,
         scope: StorageOptionsScope,
         force: bool,
-    ) -> Result<Arc<StorageOptionsSnapshot>> {
+    ) -> Result<super::StorageOptions> {
         let Some(provider) = &self.provider else {
-            return Ok(self.initial_options.clone().unwrap_or_default());
+            return Ok(super::StorageOptions(
+                self.fallback_view(scope).0.into_owned(),
+            ));
         };
 
         if !force && let Some(options) = self.fresh_options(scope).await {
@@ -581,18 +547,18 @@ impl StorageOptionsAccessor {
             ))))
         })?;
 
-        let (snapshot, cache) = match fetched {
+        let (options, cache) = match fetched {
             Some(options) => {
                 let snapshot = Arc::new(StorageOptionsSnapshot::new(options));
+                let resolved = snapshot.view(scope).0.into_owned();
                 let cache = CachedStorageOptions {
-                    vended: Some(snapshot.clone()),
+                    vended: Some(snapshot),
                     absence: None,
                 };
-                (snapshot, cache)
+                (resolved, cache)
             }
             None => {
-                let snapshot = self.initial_options.clone().unwrap_or_default();
-                let expiry = snapshot.expires_at(scope);
+                let (options, expiry) = self.fallback_view(scope);
                 let now_millis = Self::now_millis();
                 if let Some(expiration) = expiry
                     && expiration <= now_millis
@@ -611,7 +577,8 @@ impl StorageOptionsAccessor {
                     .unwrap_or_default();
                 if let Some(vended) = &previous.vended
                     && vended
-                        .expires_at(scope)
+                        .view(scope)
+                        .1
                         .is_none_or(|expiry| expiry > now_millis)
                 {
                     fallback_scopes.insert(scope);
@@ -624,29 +591,38 @@ impl StorageOptionsAccessor {
                         fallback_scopes,
                     }),
                 };
-                (snapshot, cache)
+                (options.into_owned(), cache)
             }
         };
         *self.cache.write().await = Arc::new(cache);
-        Ok(snapshot)
+        Ok(super::StorageOptions(options))
     }
 
-    async fn fresh_options(
+    fn fallback_view(
         &self,
         scope: StorageOptionsScope,
-    ) -> Option<Arc<StorageOptionsSnapshot>> {
-        let cache = self.cache.read().await.clone();
-        let vended = cache.vended.as_ref().and_then(|snapshot| {
-            let expiry = snapshot.expires_at(scope);
-            let use_fallback = cache.absence.as_ref().is_some_and(|absence| {
-                absence.fallback_scopes.contains(&scope)
-                    || expiry.is_some_and(|expiry| expiry <= absence.recorded_at_millis)
-            });
-            (!use_fallback).then_some((snapshot.clone(), expiry))
-        });
+    ) -> (Cow<'_, HashMap<String, String>>, Option<u64>) {
+        self.initial_options.as_ref().map_or_else(
+            || (Cow::Owned(HashMap::new()), None),
+            |snapshot| snapshot.view(scope),
+        )
+    }
 
-        let ((snapshot, expiry), refresh_offset) = if let Some(vended) = vended {
-            (vended, self.refresh_offset)
+    async fn fresh_options(&self, scope: StorageOptionsScope) -> Option<super::StorageOptions> {
+        let cache = self.cache.read().await.clone();
+        let vended = cache
+            .vended
+            .as_ref()
+            .map(|snapshot| snapshot.view(scope))
+            .filter(|(_, expiry)| {
+                !cache.absence.as_ref().is_some_and(|absence| {
+                    absence.fallback_scopes.contains(&scope)
+                        || expiry.is_some_and(|expiry| expiry <= absence.recorded_at_millis)
+                })
+            });
+
+        let ((options, expiry), refresh_offset) = if let Some(view) = vended {
+            (view, self.refresh_offset)
         } else {
             let refresh_offset = match &cache.absence {
                 // A fallback retries at the shared deadline or its actual expiry.
@@ -654,9 +630,7 @@ impl StorageOptionsAccessor {
                 None if self.initial_options.is_some() => self.refresh_offset,
                 _ => return None,
             };
-            let snapshot = self.initial_options.clone().unwrap_or_default();
-            let expiry = snapshot.expires_at(scope);
-            ((snapshot, expiry), refresh_offset)
+            (self.fallback_view(scope), refresh_offset)
         };
 
         if expiry.is_some_and(|expiry| {
@@ -664,7 +638,7 @@ impl StorageOptionsAccessor {
         }) {
             return None;
         }
-        Some(snapshot)
+        Some(super::StorageOptions(options.into_owned()))
     }
 
     fn now_millis() -> u64 {
@@ -731,7 +705,17 @@ impl StorageOptionsAccessor {
             return self.clone();
         }
         if self.has_provider() {
-            self.with_scoped_provider(BaseScopedStorageOptionsProvider::new(self.clone(), base_id))
+            let provider = Arc::new(BaseScopedStorageOptionsProvider::new(self.clone(), base_id));
+            let mut scoped = match self.initial_storage_options() {
+                Some(initial) => Self::with_initial_and_provider(
+                    resolve_base_scoped_options(initial, base_id),
+                    provider.clone(),
+                ),
+                None => Self::with_provider(provider.clone()),
+            };
+            scoped.scope_resolved = true;
+            scoped.scoped_provider = Some(provider);
+            Arc::new(scoped)
         } else {
             match self.initial_storage_options() {
                 Some(initial) if has_base_scoped_options(initial) => {
@@ -744,33 +728,6 @@ impl StorageOptionsAccessor {
                 _ => self.clone(),
             }
         }
-    }
-
-    pub(super) fn scoped_to_inherited_read_base(
-        self: &Arc<Self>,
-        base_id: u32,
-        read_authority: InheritedReadAuthority,
-    ) -> Arc<Self> {
-        self.with_scoped_provider(BaseScopedStorageOptionsProvider {
-            inner: self.clone(),
-            base_id: Some(base_id),
-            read_authority: Some(read_authority),
-        })
-    }
-
-    fn with_scoped_provider(&self, provider: BaseScopedStorageOptionsProvider) -> Arc<Self> {
-        let base_id = provider.base_id;
-        let provider = Arc::new(provider);
-        let mut scoped = match self.initial_storage_options() {
-            Some(initial) => Self::with_initial_and_provider(
-                resolve_base_scoped_options(initial, base_id),
-                provider.clone(),
-            ),
-            None => Self::with_provider(provider.clone()),
-        };
-        scoped.scope_resolved = true;
-        scoped.scoped_provider = Some(provider);
-        Arc::new(scoped)
     }
 
     /// Check if this accessor has a dynamic provider

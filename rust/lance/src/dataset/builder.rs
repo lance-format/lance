@@ -225,11 +225,13 @@ impl DatasetBuilder {
     /// scheduler error and cancel the remaining physical reads in the same
     /// logical request. The default is `best_effort`.
     ///
-    /// Unscoped options apply to the primary store and registered bases
-    /// within the same storage authority. A `base_<id>.<key>` entry overrides
-    /// `<key>` for the base with that manifest ID within that authority. Use
-    /// [`Self::with_base_store_params`] to give a base independent options,
-    /// including when it uses a different storage authority.
+    /// For datasets with additional registered base paths, a key of the form
+    /// `base_<id>.<key>` applies `<key>` only to the base path with that
+    /// manifest id, overriding the unscoped options that every base inherits.
+    /// For example `base_1.account_key = abc` makes base 1 use
+    /// `account_key = abc` while all other options are shared. Exact per-base
+    /// bindings set via [`Self::with_base_store_params`] take precedence over
+    /// base-scoped keys.
     pub fn with_storage_options(mut self, storage_options: HashMap<String, String>) -> Self {
         self.table = self.table.with_storage_options(storage_options);
         self
@@ -335,8 +337,7 @@ impl DatasetBuilder {
     /// exact URI or longest matching URI prefix (within the same canonical
     /// scheme and storage authority) whenever the dataset resolves a base
     /// store, taking precedence over primary store reuse and `base_<id>.<key>`
-    /// storage options. If prefixes normalize to the same path, the longer
-    /// spelling wins, followed by the lexicographically greater spelling.
+    /// storage options.
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,

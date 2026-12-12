@@ -48,7 +48,8 @@ impl TencentStoreProvider {
         Ok(options)
     }
 
-    fn normalize_cos_endpoint(config: &mut HashMap<String, String>) -> Result<()> {
+    fn normalize_cos_config(options: &HashMap<String, String>) -> Result<HashMap<String, String>> {
+        let mut config = options.clone();
         // COS namespaces commonly vend a region instead of an endpoint.
         // Prefer the explicitly supplied location over ambient defaults.
         if let Some(endpoint) = config.remove("cos_endpoint") {
@@ -75,12 +76,7 @@ impl TencentStoreProvider {
                 format!("https://cos.{region}.myqcloud.com"),
             );
         }
-        Ok(())
-    }
 
-    fn normalize_cos_config(options: &HashMap<String, String>) -> Result<HashMap<String, String>> {
-        let mut config = options.clone();
-        Self::normalize_cos_endpoint(&mut config)?;
         if !config.contains_key("endpoint") {
             return Err(Error::invalid_input(
                 "COS endpoint or region is required. Provide cos_endpoint or cos_region in storage options, or set COS_ENDPOINT",
@@ -138,24 +134,6 @@ impl ObjectStoreProvider for TencentStoreProvider {
             url.scheme()
         };
         Ok(format!("{scheme}${}", url.authority()))
-    }
-
-    fn has_same_read_authority(
-        &self,
-        url: &Url,
-        primary: &HashMap<String, String>,
-        scoped: &HashMap<String, String>,
-    ) -> Result<bool> {
-        let endpoint = |options: &HashMap<String, String>| -> Result<_> {
-            let mut options = Self::base_cos_options(url, &StorageOptions(options.clone()))?;
-            Self::normalize_cos_endpoint(&mut options)?;
-            Ok(options.remove("endpoint"))
-        };
-        Ok(endpoint(primary)? == endpoint(scoped)?)
-    }
-
-    fn refreshes_read_authority(&self) -> bool {
-        true
     }
 
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {

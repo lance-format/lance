@@ -11,7 +11,7 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::ClusteringDefinition;
 use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
-use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
+use lance_table_runtime::CommitBuilder as RuntimeCommitBuilder;
 
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
@@ -455,21 +455,19 @@ impl<'a> CommitBuilder<'a> {
     }
 
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
-        self.execute_with_clone_context(transaction, None, None)
+        self.execute_with_initial_history_lock(transaction, None)
             .await
     }
 
-    pub(crate) async fn execute_with_clone_context(
+    pub(crate) async fn execute_with_initial_history_lock(
         self,
         transaction: Transaction,
-        clone_source: Option<Table>,
         lock: Option<InitialHistoryLock>,
     ) -> Result<Dataset> {
         if let Some(dataset) = &self.dataset {
             dataset.ensure_published()?;
         }
-        let (inner, hook, session) =
-            self.into_runtime(Some(transaction.read_version), clone_source, lock);
+        let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), lock);
         let table =
             Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?;
         Ok(Dataset::from_committed_table(table, session))
@@ -478,7 +476,6 @@ impl<'a> CommitBuilder<'a> {
     fn into_runtime(
         self,
         read_version: Option<u64>,
-        clone_source: Option<Table>,
         lock: Option<InitialHistoryLock>,
     ) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
         let destination_session = self.dataset.as_ref().map(|dataset| dataset.session.clone());
@@ -489,7 +486,7 @@ impl<'a> CommitBuilder<'a> {
         let hook = Arc::new(
             LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
                 .with_read_dataset(self.dataset, read_version)
-                .with_clone_context(clone_source, lock),
+                .with_initial_history_lock(lock),
         );
         let inner = self
             .inner
@@ -513,7 +510,7 @@ impl<'a> CommitBuilder<'a> {
         if let Some(dataset) = &self.dataset {
             dataset.ensure_published()?;
         }
-        let (inner, hook, session) = self.into_runtime(None, None, None);
+        let (inner, hook, session) = self.into_runtime(None, None);
         let result =
             Box::pin(inner.execute_batch_with_lifecycle(transactions, Some(hook.as_ref()))).await?;
         let dataset = Dataset::from_committed_table(result.table, session);
@@ -672,7 +669,7 @@ mod tests {
 
         assert_eq!(committed.version().version, version + 1);
         let base = &committed.manifest.base_paths[&1];
-        let store_params = committed.store_params_for_base(Some(base)).unwrap();
+        let store_params = committed.store_params_for_base(Some(base));
         assert_eq!(store_params.block_size, Some(8192));
         assert_eq!(
             committed.scan().try_into_batch().await.unwrap().num_rows(),

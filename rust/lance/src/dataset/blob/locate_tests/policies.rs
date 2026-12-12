@@ -4,8 +4,7 @@
 use super::*;
 use crate::blob::{BlobArrayBuilder, blob_field};
 use crate::dataset::blob::test_util::create_multi_base_blob_v2_fixture;
-use crate::dataset::transaction::{Operation, Transaction};
-use crate::dataset::{CommitBuilder, DatasetBuilder, ReadParams, WriteParams};
+use crate::dataset::{DatasetBuilder, ReadParams, WriteParams};
 use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use arrow_array::{RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema;
@@ -18,8 +17,6 @@ use lance_io::object_store::{
     WrappingObjectStore,
 };
 use lance_io::utils::tracking_store::IOTracker;
-use lance_namespace::LanceNamespace;
-use lance_namespace::models::{DescribeTableRequest, DescribeTableResponse};
 use lance_table_runtime::blob::execution::{
     BlobEntry, ReadBlobsExecution, execute_blob_entries_with_execution,
 };
@@ -34,11 +31,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use url::Url;
-#[cfg(feature = "huggingface")]
-use {
-    lance_io::object_store::StorageOptionsAccessor,
-    lance_table::{format::BasePath, io::commit::ConditionalPutCommitHandler},
-};
 
 #[derive(Debug, Default)]
 struct BlobProvider {
@@ -75,13 +67,10 @@ impl ObjectStoreProvider for BlobProvider {
     fn calculate_object_store_prefix(
         &self,
         _uri: &Url,
-        options: Option<&HashMap<String, String>>,
+        _options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(options
-            .and_then(|options| options.get("account"))
-            .cloned()
-            .unwrap_or_else(|| "probe".to_string()))
+        Ok("probe".to_string())
     }
 }
 
@@ -1148,424 +1137,8 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
     );
 }
 
-#[rstest]
 #[tokio::test]
-async fn test_raw_clone_rejects_ungranted_source_base_before_publication(
-    #[values(false, true)] explicit_store: bool,
-) {
-    let registry = Arc::new(ObjectStoreRegistry::default());
-    let foreign = Arc::new(BlobProvider::default());
-    registry.insert("probe", Arc::new(BlobProvider::default()));
-    registry.insert("probe-external", foreign.clone());
-    let session = Arc::new(Session::new(0, 0, registry));
-    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
-    let source = Arc::new(
-        Dataset::write(
-            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-            "probe://container/table",
-            Some(WriteParams {
-                session: Some(session.clone()),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap(),
-    );
-    let source_with_base = source
-        .add_bases(
-            vec![lance_table::format::BasePath::new(
-                1,
-                "probe-external://other/base".to_string(),
-                None,
-                false,
-            )],
-            None,
-        )
-        .await
-        .unwrap();
-    let source_version = source_with_base.version_id();
-    let calls = foreign.calls.load(Ordering::Relaxed);
-
-    let directory = TempStdDir::default();
-    let target = directory.join("clone");
-    let mut builder = CommitBuilder::new(target.to_str().unwrap()).with_session(session);
-    if explicit_store {
-        builder = builder.with_source_store(source.table_state.object_store.clone());
-    }
-    let error = builder
-        .execute(Transaction::new(
-            source_version,
-            Operation::Clone {
-                is_shallow: true,
-                ref_name: None,
-                ref_version: source_version,
-                ref_path: source.uri().to_owned(),
-                branch_name: None,
-            },
-            None,
-        ))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains("outside the dataset's storage authority"),
-        "{error}"
-    );
-    assert_eq!(foreign.calls.load(Ordering::Relaxed), calls);
-    assert!(!target.join("_versions").exists());
-    assert!(!target.join("_transactions").exists());
-}
-
-#[rstest]
-#[case::missing_destination_grant(false)]
-#[case::explicit_source_and_destination_grant(true)]
-#[tokio::test]
-async fn test_raw_shallow_clone_validates_destination_bases(#[case] grant_source: bool) {
-    let source_uri = format!(
-        "shared-memory://clone-source-{}/table",
-        uuid::Uuid::new_v4()
-    );
-    let target_uri = format!(
-        "shared-memory://clone-target-{}/table",
-        uuid::Uuid::new_v4()
-    );
-    let batch = arrow_array::record_batch!(("id", Int32, [17])).unwrap();
-    let source = Dataset::write(
-        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-        &source_uri,
-        None,
-    )
-    .await
-    .unwrap();
-    let version = source.version_id();
-    let mut builder = CommitBuilder::new(target_uri.as_str());
-    if grant_source {
-        builder = builder
-            .with_source_store(source.table_state.object_store.clone())
-            .with_base_store_params(Some(HashMap::from([(
-                source_uri.clone(),
-                ObjectStoreParams::default(),
-            )])));
-    }
-    let result = builder
-        .execute(Transaction::new(
-            version,
-            Operation::Clone {
-                is_shallow: true,
-                ref_name: None,
-                ref_version: version,
-                ref_path: source_uri.clone(),
-                branch_name: None,
-            },
-            None,
-        ))
-        .await;
-    if grant_source {
-        let clone = result.unwrap();
-        assert_eq!(clone.scan().try_into_batch().await.unwrap(), batch);
-        let reopened = DatasetBuilder::from_uri(target_uri.as_str())
-            .with_base_store_params(source_uri, ObjectStoreParams::default())
-            .load()
-            .await
-            .unwrap();
-        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
-    } else {
-        let error = result.unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains("outside the dataset's storage authority"),
-            "{error}"
-        );
-        let (store, base) = ObjectStore::from_uri(&target_uri).await.unwrap();
-        for directory in ["_versions", "_transactions"] {
-            assert!(
-                store
-                    .read_dir(base.clone().join(directory))
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_raw_clone_with_default_ref_requires_main() {
-    let directory = TempStdDir::default();
-    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
-    let mut source = Dataset::write(
-        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-        directory.join("source").to_str().unwrap(),
-        None,
-    )
-    .await
-    .unwrap();
-    let branch = source
-        .create_branch("branch", source.version_id(), None)
-        .await
-        .unwrap();
-    let version = branch.version_id();
-    let target = directory.join("clone");
-    let error = CommitBuilder::new(target.to_str().unwrap())
-        .execute(Transaction::new(
-            version,
-            Operation::Clone {
-                is_shallow: true,
-                ref_name: None,
-                ref_version: version,
-                ref_path: branch.uri().to_string(),
-                branch_name: None,
-            },
-            None,
-        ))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(
-        error.to_string().contains("requested branch and version"),
-        "{error}"
-    );
-    assert!(!target.join("_versions").exists());
-}
-
-#[cfg(feature = "huggingface")]
-#[rstest]
-#[case::hf_revision("hf_revision", None, None, true)]
-#[case::revision("revision", None, None, true)]
-#[case::different_uri_revision("hf_revision", Some("other"), None, false)]
-#[case::different_scoped_revision("hf_revision", None, Some("other"), false)]
-#[tokio::test]
-async fn test_loaded_hf_base_inherits_primary_revision(
-    #[case] revision_key: &str,
-    #[case] uri_revision: Option<&str>,
-    #[case] scoped_revision: Option<&str>,
-    #[case] inherited: bool,
-) {
-    // Keep real Hugging Face URI and option resolution with an in-memory backend.
-    let backing = Arc::new(InMemory::new());
-    let primary_uri = "hf://datasets/fixture/repo/table";
-    let base_uri = format!(
-        "hf://datasets/fixture/repo{}/external",
-        uri_revision.map_or_else(String::new, |revision| format!("@{revision}"))
-    );
-    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
-    let params_with_revision = |revision: &str, scoped: Option<&str>| {
-        let mut options = HashMap::from([(revision_key.to_string(), revision.to_string())]);
-        if let Some(scoped) = scoped {
-            options.insert(format!("base_1.{revision_key}"), scoped.to_owned());
-        }
-        #[allow(deprecated)]
-        ObjectStoreParams {
-            object_store: Some((backing.clone(), Url::parse("memory:///table").unwrap())),
-            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                options,
-            ))),
-            ..Default::default()
-        }
-    };
-    let source = Arc::new(
-        Dataset::write(
-            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-            primary_uri,
-            Some(WriteParams {
-                store_params: Some(params_with_revision("pinned", None)),
-                commit_handler: Some(Arc::new(ConditionalPutCommitHandler)),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap(),
-    );
-    source
-        .add_bases(vec![BasePath::new(1, base_uri.clone(), None, false)], None)
-        .await
-        .unwrap();
-    let path = Path::from("external/payload");
-    backing
-        .put(&path, bytes::Bytes::from_static(b"fixture").into())
-        .await
-        .unwrap();
-    let builder = || {
-        DatasetBuilder::from_uri(primary_uri)
-            .with_store_params(params_with_revision("pinned", scoped_revision))
-            .with_commit_handler(Arc::new(ConditionalPutCommitHandler))
-    };
-    let opened = if inherited {
-        builder().load().await.unwrap()
-    } else {
-        let error = builder().load().await.unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        let reason = if scoped_revision.is_some() {
-            "change its storage authority"
-        } else {
-            "outside the dataset's storage authority"
-        };
-        assert!(error.to_string().contains(reason), "{error}");
-        builder()
-            .with_base_store_params(&base_uri, params_with_revision("other", None))
-            .load()
-            .await
-            .unwrap()
-    };
-    let store = opened.object_store(Some(1)).await.unwrap();
-    let expected_revision = if inherited { "pinned" } else { "other" };
-    assert!(
-        store
-            .store_prefix
-            .ends_with(&format!("@{expected_revision}")),
-        "{}",
-        store.store_prefix
-    );
-    assert_eq!(
-        store.read_one_all(&path).await.unwrap().as_ref(),
-        b"fixture"
-    );
-}
-
-#[derive(Debug)]
-struct BaseOptionsNamespace {
-    uri: String,
-    options: HashMap<String, String>,
-}
-
-#[async_trait]
-impl LanceNamespace for BaseOptionsNamespace {
-    fn namespace_id(&self) -> String {
-        "fixture-base-options".to_string()
-    }
-
-    async fn describe_table(
-        &self,
-        request: DescribeTableRequest,
-    ) -> lance_namespace::Result<DescribeTableResponse> {
-        assert_eq!(request.vend_credentials, Some(true));
-        Ok(DescribeTableResponse {
-            location: Some(self.uri.clone()),
-            storage_options: Some(self.options.clone()),
-            ..Default::default()
-        })
-    }
-}
-
-#[rstest]
-#[case::same_storage_authority("primary")]
-#[case::changed_storage_authority("other")]
-#[tokio::test]
-async fn test_namespace_base_options_cannot_change_authority_without_a_grant(
-    #[case] account: &str,
-) {
-    let provider = Arc::new(BlobProvider::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
-    registry.insert("probe", provider.clone());
-    let session = Arc::new(Session::new(0, 0, registry));
-    let batch = arrow_array::record_batch!(("id", Int32, [1])).unwrap();
-    let uri = "probe://container/table";
-    let base_uri = "probe://container/external";
-    let dataset = Arc::new(
-        Dataset::write(
-            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-            uri,
-            Some(WriteParams {
-                session: Some(session.clone()),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap(),
-    );
-    dataset
-        .add_bases(
-            vec![lance_table::format::BasePath::new(
-                1,
-                base_uri.to_owned(),
-                None,
-                false,
-            )],
-            None,
-        )
-        .await
-        .unwrap();
-
-    let namespace = Arc::new(BaseOptionsNamespace {
-        uri: uri.to_owned(),
-        options: HashMap::from([
-            ("account".into(), "primary".into()),
-            ("credential".into(), "fixture-primary".into()),
-            ("base_1.account".into(), account.into()),
-            ("base_1.credential".into(), "fixture-base".into()),
-        ]),
-    });
-    let builder = DatasetBuilder::from_namespace(namespace.clone(), vec!["table".to_owned()])
-        .await
-        .unwrap()
-        .with_session(session.clone());
-    if account == "primary" {
-        let opened = builder.load().await.unwrap();
-        opened.object_store(Some(1)).await.unwrap();
-    } else {
-        let error = builder
-            .with_allow_external_blob_outside_bases(true)
-            .load()
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(
-            error.to_string().contains("change its storage authority"),
-            "{error}"
-        );
-        assert!(error.to_string().contains("base_store_params"), "{error}");
-        let independent = ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(
-                lance_io::object_store::StorageOptionsAccessor::with_static_options(HashMap::from(
-                    [
-                        ("account".into(), account.into()),
-                        ("credential".into(), "fixture-base".into()),
-                    ],
-                )),
-            )),
-            ..Default::default()
-        };
-        let opened = DatasetBuilder::from_namespace(namespace, vec!["table".to_owned()])
-            .await
-            .unwrap()
-            .with_session(session)
-            .with_base_store_params(base_uri, independent)
-            .load()
-            .await
-            .unwrap();
-        opened.object_store(Some(1)).await.unwrap();
-    }
-    let recorded = provider.params.lock().unwrap();
-    let base_calls: Vec<_> = recorded
-        .iter()
-        .filter_map(|params| params.storage_options())
-        .filter(|options| {
-            options
-                .get("credential")
-                .is_some_and(|credential| credential == "fixture-base")
-        })
-        .collect();
-    assert_eq!(
-        base_calls,
-        [&HashMap::from([
-            ("account".to_owned(), account.to_owned()),
-            ("credential".to_owned(), "fixture-base".to_owned()),
-        ])]
-    );
-}
-
-#[rstest]
-#[case::longest_prefix(false, "specific")]
-#[case::exact_uri(true, "exact")]
-#[tokio::test]
-async fn test_explicit_base_store_params_override_same_store(
-    #[case] exact_grant: bool,
-    #[case] expected_account: &str,
-) {
+async fn test_explicit_base_store_params_override_same_store_and_pick_longest_prefix() {
     let provider = Arc::new(BlobProvider::default());
     let registry = Arc::new(ObjectStoreRegistry::default());
     registry.insert("probe", provider.clone());
@@ -1589,12 +1162,11 @@ async fn test_explicit_base_store_params_override_same_store(
         .await
         .unwrap(),
     );
-    let base_uri = "probe://container/dir/sub/base";
     dataset
         .add_bases(
             vec![lance_table::format::BasePath::new(
                 1,
-                base_uri.to_string(),
+                "probe://container/dir/sub/base".to_string(),
                 None,
                 false,
             )],
@@ -1603,36 +1175,41 @@ async fn test_explicit_base_store_params_override_same_store(
         .await
         .unwrap();
 
-    let params_for_account = |account: &str| ObjectStoreParams {
-        storage_options_accessor: Some(Arc::new(
-            lance_io::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([(
-                "account".to_string(),
-                account.to_string(),
-            )])),
-        )),
-        ..Default::default()
-    };
+    let broad_opts = HashMap::from([("account".to_string(), "broad".to_string())]);
+    let specific_opts = HashMap::from([("account".to_string(), "specific".to_string())]);
     provider.params.lock().unwrap().clear();
-    let mut builder = DatasetBuilder::from_uri(dataset.uri())
+    let opened = DatasetBuilder::from_uri(dataset.uri())
         .with_session(session)
-        .with_base_store_params("probe://container/dir", params_for_account("broad"))
-        .with_base_store_params("probe://container/dir/sub", params_for_account("specific"));
-    if exact_grant {
-        builder = builder
-            .with_base_store_params(format!("{base_uri}/"), params_for_account("same-prefix"))
-            .with_base_store_params(base_uri, params_for_account("exact"));
-    }
-    let opened = builder.load().await.unwrap();
+        .with_base_store_params(
+            "probe://container/dir",
+            ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    lance_io::object_store::StorageOptionsAccessor::with_static_options(broad_opts),
+                )),
+                ..Default::default()
+            },
+        )
+        .with_base_store_params(
+            "probe://container/dir/sub",
+            ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                        specific_opts.clone(),
+                    ),
+                )),
+                ..Default::default()
+            },
+        )
+        .load()
+        .await
+        .unwrap();
     let base_store = opened.object_store(Some(1)).await.unwrap();
     assert!(!Arc::ptr_eq(&base_store, &opened.table_state.object_store));
-    let recorded = provider.params.lock().unwrap();
+    let recorded = provider.params.lock().unwrap().clone();
     assert!(
-        recorded.iter().any(|params| {
-            params
-                .storage_options()
-                .and_then(|options| options.get("account"))
-                .is_some_and(|account| account == expected_account)
-        }),
+        recorded
+            .iter()
+            .any(|p| p.storage_options() == Some(&specific_opts)),
         "{recorded:?}"
     );
 }
