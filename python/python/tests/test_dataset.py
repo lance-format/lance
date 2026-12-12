@@ -14749,10 +14749,16 @@ class TestLanceScannerTake:
             ds.scanner().take(0)
 
     @pytest.mark.parametrize(
-        "positions", [pa.array([0, 2]), np.array([0, 2], dtype=np.uint64)]
+        "positions",
+        [
+            pa.array([0, 2]),
+            np.array([0, 2], dtype=np.uint64),
+            pa.chunked_array([[0], [], [2]], type=pa.int32()),
+        ],
+        ids=["arrow", "numpy", "chunked-arrow"],
     )
     def test_take_accepts_integer_arrays(self, tmp_path, positions):
-        ds = self._make_dataset(tmp_path)
+        ds = self._make_dataset(tmp_path, max_rows_per_file=5)
         scanner = ds.scanner(filter="id >= 4")
         assert scanner.take(positions)["id"].to_pylist() == [4, 6]
 
