@@ -129,10 +129,6 @@ impl ObjectStoreProvider for OssStoreProvider {
 
         let base_options = Self::base_oss_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
-        let unbound_route = accessor
-            .as_ref()
-            .filter(|a| a.has_provider() && a.credential_filter.is_none())
-            .map(|_| "endpoint");
 
         let inner: Arc<dyn OSObjectStore> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
@@ -167,7 +163,7 @@ impl ObjectStoreProvider for OssStoreProvider {
             local_dir_operations: None,
             table_scope: None,
             cache_binding: None,
-            unbound_route,
+            unbound_route: params.unbound_route("endpoint"),
             local_fsync: false,
             block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,

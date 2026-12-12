@@ -302,16 +302,6 @@ impl HuggingfaceStoreProvider {
             .filter(|accessor| accessor.has_provider());
         let hf_revision_can_change =
             accessor.is_some() && bound_revision.is_none() && repo_type != "bucket";
-        let unbound_route = accessor
-            .as_ref()
-            .filter(|a| a.credential_filter.is_none())
-            .map(|_| {
-                if hf_revision_can_change {
-                    "revision"
-                } else {
-                    "root"
-                }
-            });
         let inner: Arc<dyn OSObjectStore> = if let Some(accessor) = accessor {
             let mut protected_keys = vec!["repo_type", "repo_id"];
             if !hf_revision_can_change {
@@ -353,7 +343,11 @@ impl HuggingfaceStoreProvider {
             local_dir_operations: None,
             table_scope: None,
             cache_binding: None,
-            unbound_route,
+            unbound_route: params.unbound_route(if hf_revision_can_change {
+                "revision"
+            } else {
+                "root"
+            }),
             local_fsync: false,
             block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,

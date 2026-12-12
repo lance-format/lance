@@ -715,6 +715,19 @@ impl ObjectStoreParams {
         self.storage_options_accessor.clone()
     }
 
+    #[cfg(any(
+        feature = "oss",
+        feature = "tencent",
+        feature = "tos",
+        feature = "huggingface"
+    ))]
+    fn unbound_route(&self, component: &'static str) -> Option<&'static str> {
+        self.storage_options_accessor
+            .as_ref()
+            .filter(|a| a.has_provider() && a.credential_filter.is_none())
+            .map(|_| component)
+    }
+
     /// Get storage options from the accessor, if any
     ///
     /// Returns the initial storage options from the accessor without triggering refresh.

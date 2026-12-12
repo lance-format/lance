@@ -159,10 +159,6 @@ impl ObjectStoreProvider for TencentStoreProvider {
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
         let base_options = Self::base_cos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
-        let unbound_route = accessor
-            .as_ref()
-            .filter(|a| a.has_provider() && a.credential_filter.is_none())
-            .map(|_| "endpoint");
         let inner: Arc<dyn OSObjectStore> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
                 Arc::new(
@@ -197,7 +193,7 @@ impl ObjectStoreProvider for TencentStoreProvider {
             local_dir_operations: None,
             table_scope: None,
             cache_binding: None,
-            unbound_route,
+            unbound_route: params.unbound_route("endpoint"),
             local_fsync: false,
             block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
